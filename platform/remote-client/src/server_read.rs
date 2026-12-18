@@ -23,7 +23,8 @@ use crate::{
 };
 use maka_remote_pairing::{DevicePublicKey, RelayEndpoint, parse_peer_id, valid_relay_bearer};
 use maka_remote_transport::{
-    PeerEndpoint, Relay, RelayAuthRejected, ServerApiRelayTransport, ServerRelayTarget, TlsTrust,
+    PeerEndpoint, Relay, RelayAuthRejected, ServerApiRelayTransport, ServerProfile,
+    ServerRelayTarget, TlsTrust,
 };
 use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -369,6 +370,7 @@ struct HealthInfo {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Membership {
+    server_profile: Option<ServerProfile>,
     #[serde(default)]
     enrollment_id: Uuid,
     server_url: String,
@@ -393,7 +395,23 @@ pub struct ServerEnrollment {
     pub allow_insecure_http: bool,
 }
 
+impl ServerEnrollment {
+    pub fn from_invite(uri: &str, device_name: String) -> Result<Self, ServerReadError> {
+        let link =
+            maka_remote_transport::ServerInvitation::parse(uri).map_err(ServerReadError::Relay)?;
+        Ok(Self {
+            server_url: link.server_url,
+            server_urls: link.server_urls,
+            invite_token: link.token,
+            cert_sha256: link.cert_sha256,
+            device_name,
+            allow_insecure_http: false,
+        })
+    }
+}
+
 struct ActiveServerState {
+    server_profile: Option<ServerProfile>,
     client: MakaServerReadClient,
     candidate_urls: Vec<String>,
     cert_sha256: Option<String>,
@@ -483,10 +501,13 @@ impl ServerConnection {
         let membership =
             tokio::task::spawn_blocking(move || match std::fs::File::open(&read_path) {
                 Ok(file) => {
-                    let mut membership: Membership =
-                        serde_json::from_reader(io::BufReader::new(file))?;
-                    if membership.enrollment_id.is_nil() {
-                        membership.enrollment_id = Uuid::new_v4();
+                    let value: Value = serde_json::from_reader(io::BufReader::new(file))?;
+                    let upgrade = value.get("serverProfile").is_none();
+                    let mut membership: Membership = serde_json::from_value(value)?;
+                    if upgrade || membership.enrollment_id.is_nil() {
+                        if membership.enrollment_id.is_nil() {
+                            membership.enrollment_id = Uuid::new_v4();
+                        }
                         write_membership_atomic_sync(&read_path, &membership)?;
                     }
                     Ok(Some(membership))
@@ -495,34 +516,40 @@ impl ServerConnection {
                 Err(error) => Err(ServerReadError::Storage(error)),
             })
             .await??;
-        membership
-            .map(|membership| {
-                let active = client(
-                    &membership.server_url,
-                    membership.cert_sha256.as_deref(),
-                    membership.allow_insecure_http,
-                )?;
-                let candidate_urls = collect_valid_urls(
-                    active.origin.as_str(),
-                    &membership.server_urls,
-                    membership.cert_sha256.as_deref(),
-                    membership.allow_insecure_http,
-                );
-                Ok(Self {
-                    state: std::sync::Arc::new(std::sync::RwLock::new(ActiveServerState {
-                        client: active,
-                        candidate_urls,
-                        cert_sha256: membership.cert_sha256,
-                        allow_insecure_http: membership.allow_insecure_http,
-                        persist_path: Some(persist_path),
-                    })),
-                    persist_guard: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
-                    enrollment_id: membership.enrollment_id,
-                    token: membership.device_token.into(),
-                    endpoints: Default::default(),
-                })
-            })
-            .transpose()
+        let Some(membership) = membership else {
+            return Ok(None);
+        };
+        let active = match &membership.server_profile {
+            Some(profile) => {
+                MakaServerReadClient::via_relay(profile.target().map_err(ServerReadError::Relay)?)
+                    .await?
+            }
+            None => client(
+                &membership.server_url,
+                membership.cert_sha256.as_deref(),
+                membership.allow_insecure_http,
+            )?,
+        };
+        let candidate_urls = collect_valid_urls(
+            active.origin.as_str(),
+            &membership.server_urls,
+            membership.cert_sha256.as_deref(),
+            membership.allow_insecure_http,
+        );
+        Ok(Some(Self {
+            state: std::sync::Arc::new(std::sync::RwLock::new(ActiveServerState {
+                server_profile: membership.server_profile,
+                client: active,
+                candidate_urls,
+                cert_sha256: membership.cert_sha256,
+                allow_insecure_http: membership.allow_insecure_http,
+                persist_path: Some(persist_path),
+            })),
+            persist_guard: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
+            enrollment_id: membership.enrollment_id,
+            token: membership.device_token.into(),
+            endpoints: Default::default(),
+        }))
     }
 
     pub async fn enroll(
@@ -531,8 +558,15 @@ impl ServerConnection {
         input: ServerEnrollment,
         replacing: Option<&ServerConnection>,
     ) -> Result<Self, ServerReadError> {
+        let profile = ServerProfile::from_url(&input.server_url).map_err(ServerReadError::Relay)?;
         let raw_candidates = merge_raw_candidates(&input.server_url, &input.server_urls);
-        let (client, server_urls) = if raw_candidates.len() > 1 {
+        let (client, server_urls) = if let Some(profile) = &profile {
+            (
+                MakaServerReadClient::via_relay(profile.target().map_err(ServerReadError::Relay)?)
+                    .await?,
+                Vec::new(),
+            )
+        } else if raw_candidates.len() > 1 {
             let (winner, health) = probe_fastest_client(
                 &raw_candidates,
                 input.cert_sha256.as_deref(),
@@ -566,6 +600,7 @@ impl ServerConnection {
         Self::persist_membership(
             path,
             client,
+            profile,
             server_urls,
             token,
             input.cert_sha256,
@@ -602,6 +637,7 @@ impl ServerConnection {
             state: std::sync::Arc::new(std::sync::RwLock::new(ActiveServerState {
                 client,
                 candidate_urls,
+                server_profile: None,
                 cert_sha256: None,
                 allow_insecure_http: false,
                 persist_path: None,
@@ -623,7 +659,14 @@ impl ServerConnection {
         allow_insecure_http: bool,
         replacing: Option<&ServerConnection>,
     ) -> Result<Self, ServerReadError> {
-        let client = client(server_url, cert_sha256.as_deref(), allow_insecure_http)?;
+        let profile = ServerProfile::from_url(server_url).map_err(ServerReadError::Relay)?;
+        let client = match &profile {
+            Some(profile) => {
+                MakaServerReadClient::via_relay(profile.target().map_err(ServerReadError::Relay)?)
+                    .await?
+            }
+            None => client(server_url, cert_sha256.as_deref(), allow_insecure_http)?,
+        };
         let urls = collect_valid_urls(
             client.origin.as_str(),
             &server_urls,
@@ -633,6 +676,7 @@ impl ServerConnection {
         Self::persist_membership(
             path,
             client,
+            profile,
             urls,
             device_token,
             cert_sha256,
@@ -645,6 +689,7 @@ impl ServerConnection {
     async fn persist_membership(
         path: &Path,
         client: MakaServerReadClient,
+        server_profile: Option<ServerProfile>,
         server_urls: Vec<String>,
         token: String,
         cert_sha256: Option<String>,
@@ -653,6 +698,7 @@ impl ServerConnection {
     ) -> Result<Self, ServerReadError> {
         let enrollment_id = Uuid::new_v4();
         let membership = Membership {
+            server_profile: server_profile.clone(),
             enrollment_id,
             server_url: client.origin.to_string(),
             server_urls: server_urls.clone(),
@@ -679,6 +725,7 @@ impl ServerConnection {
         Ok(Self {
             state: std::sync::Arc::new(std::sync::RwLock::new(ActiveServerState {
                 client,
+                server_profile,
                 candidate_urls: server_urls,
                 cert_sha256,
                 allow_insecure_http,
@@ -702,6 +749,7 @@ impl ServerConnection {
                 (
                     path,
                     Membership {
+                        server_profile: guard.server_profile.clone(),
                         enrollment_id: self.enrollment_id,
                         server_url: guard.client.origin.to_string(),
                         server_urls: guard.candidate_urls.clone(),
@@ -727,7 +775,7 @@ impl ServerConnection {
         }
         let changed = {
             let mut guard = self.state.write().unwrap();
-            if guard.persist_path.is_none() {
+            if guard.persist_path.is_none() || guard.server_profile.is_some() {
                 // Ephemeral loopback built-in server attachment stays pinned to loopback.
                 return;
             }
@@ -759,7 +807,7 @@ impl ServerConnection {
                 guard.candidate_urls.clone(),
                 guard.cert_sha256.clone(),
                 guard.allow_insecure_http,
-                guard.persist_path.is_none(),
+                guard.persist_path.is_none() || guard.server_profile.is_some(),
             )
         };
         if is_ephemeral || candidates.len() <= 1 {

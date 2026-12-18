@@ -25,13 +25,13 @@ publish.workspace = true
 [features]
 default = []
 host = ["dep:maka-host-runtime", "dep:tokio-util", "dep:tracing"]
-server-api-client = ["dep:hyper", "dep:hyper-util", "dep:reqwest", "dep:tracing"]
+server-api-client = ["dep:serde", "dep:serde_json", "dep:hyper", "dep:hyper-util", "dep:reqwest", "dep:tracing"]
 relay-server = [
     "server-api-client", "hyper/server", "hyper-util/service",
     "reqwest/json", "reqwest/rustls", "reqwest/http2", "reqwest/gzip", "reqwest/brotli", "reqwest/deflate", "reqwest/socks",
     "iroh-relay/server", "dep:axum", "dep:flate2", "dep:futures-util",
     "dep:maka-event-log", "dep:netdev", "dep:rcgen", "dep:rusqlite", "dep:socket2",
-    "dep:serde", "dep:serde_json", "dep:subtle", "dep:tempfile", "dep:tokio-util", "dep:tracing", "dep:uuid",
+    "dep:subtle", "dep:tempfile", "dep:tokio-util", "dep:tracing", "dep:uuid",
 ]
 
 [dependencies]

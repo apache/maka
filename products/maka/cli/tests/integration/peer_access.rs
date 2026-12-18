@@ -27,6 +27,7 @@ use maka_event_log::{
     root::{ROOT_MARKER, RootNamespaces, RootOwner},
     root_store::RootStore,
 };
+use maka_host_runtime::application::host::remote_access::PathSource;
 use maka_host_runtime::{
     application::{
         host::{
@@ -244,7 +245,7 @@ async fn host_access_invite_redeems_over_the_running_hosts_advertised_relay() {
             ..route.clone()
         };
         assert!(
-            host.set_native_relays(vec![invalid])
+            host.set_native_relays(PathSource::ManualPublic, vec![invalid])
                 .unwrap_err()
                 .contains("requires https://")
         );
@@ -255,7 +256,8 @@ async fn host_access_invite_redeems_over_the_running_hosts_advertised_relay() {
             .await
             .unwrap();
         endpoint.online().await;
-        host.set_native_relays(vec![route]).unwrap();
+        host.set_native_relays(PathSource::ManualPublic, vec![route])
+            .unwrap();
 
         let now = u64::try_from(
             SystemTime::now()

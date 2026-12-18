@@ -32,7 +32,8 @@ use maka_host_runtime::{
         AuthenticatedPeerStream, Host, PeerAccessSync,
         remote_access::{
             BuiltinServerBlockedReason, BuiltinServerConfig, BuiltinServerState,
-            BuiltinServerStatus, RemoteAccessCommand, RemoteAccessControl, RemoteTransport,
+            BuiltinServerStatus, PathSource, RelayAuthUpdate, RemoteAccessCommand,
+            RemoteAccessControl, RemoteAccessUpdate, RemoteRelayUpdate, RemoteTransport,
         },
     },
 };
@@ -44,29 +45,79 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 
-enum ActiveRouting {
-    Saved(Option<Running>),
-    /// Directory-managed peer revocation failed; manual saved relays MUST NOT start
-    /// until a subsequent revocation attempt succeeds.
-    SavedBlockedOnRevocation,
-    Managed(Option<Running>),
+enum Directory {
+    None(Option<Running>),
+    Joined(Option<Running>),
     Builtin(builtin_server::BuiltinRunning),
-    Override(Running),
 }
 
-impl ActiveRouting {
+impl Directory {
     async fn stop(self) -> Result<(), HostError> {
         match self {
-            Self::Saved(Some(running)) | Self::Managed(Some(running)) | Self::Override(running) => {
-                running.stop().await
-            }
+            Self::None(Some(running)) | Self::Joined(Some(running)) => running.stop().await,
             Self::Builtin(running) => running.stop().await,
-            Self::Saved(None) | Self::SavedBlockedOnRevocation | Self::Managed(None) => Ok(()),
+            Self::None(None) | Self::Joined(None) => Ok(()),
         }
     }
+}
+
+#[derive(Default)]
+pub(super) struct PublicRelay {
+    pub(super) relays: Vec<Relay>,
+    pub(super) relay_only: bool,
+    pub(super) output: Option<std::sync::mpsc::SyncSender<String>>,
+    pub(super) force_relay_only: bool,
+}
+
+struct Public {
+    config: watch::Sender<Arc<PublicRelay>>,
+    initial: Option<HostPeerTransport>,
+}
+
+impl Public {
+    fn current(&self) -> Arc<PublicRelay> {
+        self.config.borrow().clone()
+    }
+    async fn load(host: &Host, relay: Option<(HostPeerTransport, PublicRelay)>) -> Self {
+        let (initial, config) = match relay {
+            Some((transport, config)) => (Some(transport), config),
+            None => (None, Self::saved(host).await),
+        };
+        Self {
+            config: watch::channel(Arc::new(config)).0,
+            initial,
+        }
+    }
+
+    async fn saved(host: &Host) -> PublicRelay {
+        match read_public_relay(host).await {
+            Ok(config) => {
+                if config.relays.is_empty() {
+                    host.stop_remote_path(PathSource::ManualPublic);
+                }
+                config
+            }
+            Err(error) => {
+                host.remote_path_error(PathSource::ManualPublic, error.to_string());
+                PublicRelay::default()
+            }
+        }
+    }
+}
+
+pub(crate) async fn require_builtin_disabled(root: &Path) -> Result<(), HostError> {
+    if builtin_server::load_config(root).await?.enabled {
+        return Err(
+            "disable the built-in Maka Server before joining an external Maka Server".into(),
+        );
+    }
+    Ok(())
 }
 
 pub(super) async fn supervise(
@@ -82,12 +133,35 @@ pub(super) async fn supervise(
     let loaded_builtin = builtin_server::load_config(host.root_owner().canonical_path()).await;
     let saved_builtin = loaded_builtin.as_ref().cloned().unwrap_or_default();
     let mut active_builtin_config = saved_builtin.clone();
-    let mut routing = match routing {
-        ReadyRouting::Background(BackgroundRouting::Saved) => match loaded_builtin {
+    let mut public = Public::load(host, routing.relay).await;
+    let sync = async |membership, public: &mut Public| {
+        start_sync(
+            product,
+            socket,
+            &ingress,
+            &stop,
+            membership,
+            router.clone(),
+            public,
+        )
+        .await
+    };
+    let directory = match routing.directory {
+        BackgroundRouting::Joined(membership) => match membership.verify_identity(
+            host.root_id(),
+            &host.device_identity().public_key().to_string(),
+        ) {
+            Ok(()) => BackgroundRouting::Joined(membership),
+            Err(error) => BackgroundRouting::InvalidMembership(error.to_string()),
+        },
+        directory => directory,
+    };
+    let mut routing = match directory {
+        BackgroundRouting::None => match loaded_builtin {
             Err(error) => {
                 log::warn!("could not read built-in Maka Server configuration: {error}");
                 let (next_routing, clear_err) =
-                    start_saved_after_clearing_server_peers(host, &router, &ingress, &stop).await;
+                    start_unmanaged(host, &router, &ingress, &stop, &mut public).await;
                 let msg = match clear_err {
                     Some(ce) => format!(
                         "could not read built-in server config ({error}); also failed to revoke server peer grants ({ce})"
@@ -109,6 +183,7 @@ pub(super) async fn supervise(
                         host.device_identity(),
                         config.clone(),
                         &stop,
+                        &public.current().relays,
                     )
                     .await
                     {
@@ -131,15 +206,8 @@ pub(super) async fn supervise(
                 match launch_result {
                     Ok(started) => {
                         host.set_builtin_server_status(started.status);
-                        let sync = start_sync(
-                            product,
-                            socket,
-                            &ingress,
-                            &stop,
-                            started.membership,
-                            router.clone(),
-                        );
-                        ActiveRouting::Builtin(started.handle.into_running(sync))
+                        let sync = sync(started.membership, &mut public).await;
+                        Directory::Builtin(started.handle.into_running(sync))
                     }
                     Err(launch_err) => {
                         log::warn!(
@@ -174,8 +242,7 @@ pub(super) async fn supervise(
                             config
                         };
                         let (next_routing, clear_err) =
-                            start_saved_after_clearing_server_peers(host, &router, &ingress, &stop)
-                                .await;
+                            start_unmanaged(host, &router, &ingress, &stop, &mut public).await;
                         if let Some(ce) = clear_err {
                             msg = format!(
                                 "{msg}; also failed to revoke server peer grants so manual relay stayed off ({ce})"
@@ -194,7 +261,7 @@ pub(super) async fn supervise(
             }
             Ok(config) => {
                 let (next_routing, clear_err) =
-                    start_saved_after_clearing_server_peers(host, &router, &ingress, &stop).await;
+                    start_unmanaged(host, &router, &ingress, &stop, &mut public).await;
                 if let Some(ce) = clear_err {
                     host.set_builtin_server_status(BuiltinServerStatus {
                         config,
@@ -214,7 +281,7 @@ pub(super) async fn supervise(
                 next_routing
             }
         },
-        ReadyRouting::Background(BackgroundRouting::Joined(membership)) => {
+        BackgroundRouting::Joined(membership) => {
             host.set_external_server_status(Some(membership.external_status()));
             host.set_builtin_server_status(BuiltinServerStatus {
                 config: BuiltinServerConfig {
@@ -225,55 +292,23 @@ pub(super) async fn supervise(
                 blocked_reason: Some(BuiltinServerBlockedReason::ExternalServer),
                 ..Default::default()
             });
-            ActiveRouting::Managed(start_sync(
-                product,
-                socket,
-                &ingress,
-                &stop,
-                *membership,
-                router.clone(),
-            ))
+            Directory::Joined(sync(*membership, &mut public).await)
         }
-        ReadyRouting::Background(BackgroundRouting::InvalidMembership) => {
-            host.remote_access_error("could not read Maka Server membership".into());
+        BackgroundRouting::InvalidMembership(error) => {
+            host.remote_path_error(PathSource::ServerDefault, error);
             host.set_builtin_server_status(BuiltinServerStatus {
                 config: saved_builtin,
                 state: BuiltinServerState::Stopped,
                 blocked_reason: Some(BuiltinServerBlockedReason::InvalidMembership),
                 ..Default::default()
             });
-            ActiveRouting::Managed(None)
-        }
-        ReadyRouting::Override(transport, pairing_output) => {
-            host.set_builtin_server_status(BuiltinServerStatus {
-                config: BuiltinServerConfig {
-                    enabled: false,
-                    ..saved_builtin
-                },
-                state: BuiltinServerState::Stopped,
-                blocked_reason: Some(BuiltinServerBlockedReason::CliOverride),
-                ..Default::default()
-            });
-            let cancel = stop.child_token();
-            let task = tokio::spawn({
-                let ingress = ingress.clone();
-                let cancel = cancel.clone();
-                async move {
-                    transport.serve(ingress, cancel, move |peer, sas| {
-                        let event = serde_json::json!({"kind":"peerSas","peerId":peer.as_str(),"sas":sas});
-                        // Local pairing notices cannot backpressure peer admission.
-                        let _ = pairing_output.try_send(format!("{event}\n"));
-                    }).await
-                }
-            });
-            ActiveRouting::Override(Running { cancel, task })
+            Directory::Joined(None)
         }
     };
     let mut commands = control.into_commands();
     loop {
         enum LoopEvent {
             Command(Box<RemoteAccessCommand>),
-            OverrideExited(Result<Result<(), HostError>, tokio::task::JoinError>),
             BuiltinExited(Result<Result<(), HostError>, tokio::task::JoinError>),
         }
         let event = tokio::select! {
@@ -282,10 +317,7 @@ pub(super) async fn supervise(
             () = ingress.closed() => break,
             event = async {
                 match &mut routing {
-                    ActiveRouting::Override(running) => {
-                        LoopEvent::OverrideExited((&mut running.task).await)
-                    }
-                    ActiveRouting::Builtin(running) => {
+                    Directory::Builtin(running) => {
                         LoopEvent::BuiltinExited(running.wait_server().await)
                     }
                     _ => std::future::pending().await,
@@ -299,13 +331,9 @@ pub(super) async fn supervise(
         };
         let command = match event {
             LoopEvent::Command(command) => *command,
-            LoopEvent::OverrideExited(result) => {
-                host.remote_access_reset(false, false);
-                return result?;
-            }
             LoopEvent::BuiltinExited(result) => {
-                let prev = std::mem::replace(&mut routing, ActiveRouting::Saved(None));
-                if let ActiveRouting::Builtin(running) = prev {
+                let prev = std::mem::replace(&mut routing, Directory::None(None));
+                if let Directory::Builtin(running) = prev {
                     running.stop_sync_only().await;
                 }
                 let reason = match result {
@@ -314,7 +342,7 @@ pub(super) async fn supervise(
                     Err(join_err) => join_err.to_string(),
                 };
                 let (next_routing, clear_err) =
-                    start_saved_after_clearing_server_peers(host, &router, &ingress, &stop).await;
+                    start_unmanaged(host, &router, &ingress, &stop, &mut public).await;
                 let error_msg = match clear_err {
                     Some(ce) => format!(
                         "{reason}; also failed to revoke server peer grants so manual relay stayed off ({ce})"
@@ -332,63 +360,111 @@ pub(super) async fn supervise(
             }
         };
         match command {
-            RemoteAccessCommand::Update { update, reply } => {
-                let result = match &mut routing {
-                    ActiveRouting::Saved(running) => {
-                        let result = host.save_remote_access(update).await;
-                        if result.is_ok() {
-                            if let Some(previous) = running.take() {
-                                previous.stop().await?;
+            RemoteAccessCommand::Update { .. }
+            | RemoteAccessCommand::UpdateBuiltinServer { .. } => {
+                type Reply = Box<dyn FnOnce(Result<BuiltinServerStatus, String>) + Send>;
+                let (mut config, reply, prev_public_rollback): (
+                    _,
+                    Reply,
+                    Option<(Arc<PublicRelay>, Option<RemoteTransport>)>,
+                ) = match command {
+                    RemoteAccessCommand::UpdateBuiltinServer { config, reply } => (
+                        config,
+                        Box::new(move |result| {
+                            let _ = reply.send(result);
+                        }),
+                        None,
+                    ),
+                    RemoteAccessCommand::Update { update, reply } => {
+                        let prev_transport = match host.remote_transport_config().await {
+                            Ok(config) => Some(config),
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                                continue;
                             }
-                            *running = start(host, &ingress, &stop).await;
-                        }
-                        result
-                    }
-                    ActiveRouting::SavedBlockedOnRevocation => {
-                        // A previous directory-peer revocation failed; retry revocation before
-                        // ever permitting manual relay settings to start.
-                        match clear_server_peers(host, &router).await {
-                            Ok(()) => {
-                                let result = host.save_remote_access(update).await;
-                                if result.is_ok() {
-                                    routing =
-                                        ActiveRouting::Saved(start(host, &ingress, &stop).await);
-                                } else {
-                                    routing = ActiveRouting::Saved(None);
+                        };
+                        let prev_public = public.current();
+                        let saved = match host.save_remote_access(update).await {
+                            Ok(config) => config,
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                                continue;
+                            }
+                        };
+                        let next = if let Some(output) = &prev_public.output {
+                            if prev_public.force_relay_only
+                                || prev_public.relay_only == saved.relay_only
+                            {
+                                let _ = reply.send(Ok(saved));
+                                continue;
+                            }
+                            PublicRelay {
+                                relays: prev_public.relays.clone(),
+                                relay_only: saved.relay_only,
+                                output: Some(output.clone()),
+                                force_relay_only: false,
+                            }
+                        } else {
+                            match read_public_relay(host).await {
+                                Ok(config) => {
+                                    if config.relays.is_empty() {
+                                        host.stop_remote_path(PathSource::ManualPublic);
+                                    }
+                                    config
                                 }
-                                result
+                                Err(error) => {
+                                    let mut message = error.to_string();
+                                    if let Some(prev_tr) = prev_transport
+                                        && let Err(rb_err) = host
+                                            .save_remote_access(remote_transport_to_update(prev_tr))
+                                            .await
+                                    {
+                                        log::warn!(
+                                            "failed to roll back remote access config after load error: {rb_err}"
+                                        );
+                                        message = format!(
+                                            "{message}; also failed to restore previous public relay config: {rb_err}"
+                                        );
+                                    }
+                                    let _ = reply.send(Err(message));
+                                    continue;
+                                }
                             }
-                            Err(clear_err) => {
-                                let msg = format!(
-                                    "manual remote access cannot start until server-managed peer grants are revoked: {clear_err}"
-                                );
-                                host.remote_access_reset(false, false);
-                                host.remote_access_error(msg.clone());
-                                Err(msg)
+                        };
+                        if matches!(routing, Directory::Builtin(_)) {
+                            public.config = watch::channel(Arc::new(next)).0;
+                        } else {
+                            public.config.send_replace(Arc::new(next));
+                        }
+                        match &mut routing {
+                            Directory::None(running) => {
+                                if let Some(previous) = running.take() {
+                                    previous.stop().await?;
+                                }
+                                let (next, error) =
+                                    start_unmanaged(host, &router, &ingress, &stop, &mut public)
+                                        .await;
+                                routing = next;
+                                let _ = reply.send(error.map_or(Ok(saved), Err));
+                                continue;
                             }
+                            Directory::Joined(_) => {
+                                let _ = reply.send(Ok(saved));
+                                continue;
+                            }
+                            Directory::Builtin(_) => (
+                                active_builtin_config.clone(),
+                                Box::new(move |result: Result<BuiltinServerStatus, String>| {
+                                    let _ = reply.send(result.map(|_| saved));
+                                }) as Reply,
+                                Some((prev_public, prev_transport)),
+                            ),
                         }
                     }
-                    ActiveRouting::Managed(_) => {
-                        Err("relay settings are managed by Maka Server enrollment".into())
-                    }
-                    ActiveRouting::Builtin(_) => {
-                        Err("disable the built-in Maka Server before editing manual relays".into())
-                    }
-                    ActiveRouting::Override(_) => {
-                        Err("relay settings are controlled by the Host command line".into())
-                    }
+                    _ => unreachable!(),
                 };
-                let _ = reply.send(result);
-            }
-            RemoteAccessCommand::UpdateBuiltinServer { mut config, reply } => {
-                if matches!(routing, ActiveRouting::Override(_)) {
-                    let _ = reply.send(Err(
-                        "Relay settings are controlled by Host launch flags.".into()
-                    ));
-                    continue;
-                }
-                if matches!(routing, ActiveRouting::Managed(_)) {
-                    let _ = reply.send(Err(
+                if matches!(routing, Directory::Joined(_)) {
+                    reply(Err(
                         "This computer is already joined to an external Maka Server.".into(),
                     ));
                     continue;
@@ -409,14 +485,14 @@ pub(super) async fn supervise(
                 config.relay_auth_token_clear = false;
 
                 if let Err(error) = builtin_server::validate_config(&mut config) {
-                    let _ = reply.send(Err(error));
+                    reply(Err(error));
                     continue;
                 }
                 let prev_config = active_builtin_config.clone();
-                let was_builtin = matches!(routing, ActiveRouting::Builtin(_));
+                let was_builtin = matches!(routing, Directory::Builtin(_));
 
                 // Stop previous routing first so reusing the same port when changing settings succeeds.
-                let previous = std::mem::replace(&mut routing, ActiveRouting::Saved(None));
+                let previous = std::mem::replace(&mut routing, Directory::None(None));
                 if let Err(error) = previous.stop().await {
                     log::warn!("error stopping previous remote access routing: {error}");
                 }
@@ -428,6 +504,7 @@ pub(super) async fn supervise(
                         host.device_identity(),
                         config.clone(),
                         &stop,
+                        &public.current().relays,
                     )
                     .await
                     {
@@ -445,16 +522,8 @@ pub(super) async fn supervise(
                                     active_builtin_config = config.clone();
                                     let redacted = started.status.redacted();
                                     host.set_builtin_server_status(redacted.clone());
-                                    let sync = start_sync(
-                                        product,
-                                        socket,
-                                        &ingress,
-                                        &stop,
-                                        started.membership,
-                                        router.clone(),
-                                    );
-                                    routing =
-                                        ActiveRouting::Builtin(started.handle.into_running(sync));
+                                    let sync = sync(started.membership, &mut public).await;
+                                    routing = Directory::Builtin(started.handle.into_running(sync));
                                     Ok(redacted)
                                 }
                                 Err(commit_err) => {
@@ -473,8 +542,7 @@ pub(super) async fn supervise(
                 } else {
                     active_builtin_config = config.clone();
                     let (next_routing, clear_err) =
-                        start_saved_after_clearing_server_peers(host, &router, &ingress, &stop)
-                            .await;
+                        start_unmanaged(host, &router, &ingress, &stop, &mut public).await;
                     routing = next_routing;
                     if let Some(ce) = clear_err {
                         let msg = format!(
@@ -486,7 +554,7 @@ pub(super) async fn supervise(
                             error: Some(msg.clone()),
                             ..Default::default()
                         });
-                        let _ = reply.send(Err(msg));
+                        reply(Err(msg));
                         continue;
                     }
                     let stopped = BuiltinServerStatus {
@@ -501,7 +569,7 @@ pub(super) async fn supervise(
 
                 match outcome {
                     Ok(status) => {
-                        let _ = reply.send(Ok(status));
+                        reply(Ok(status));
                     }
                     Err(err_msg) => {
                         // Restore previous built-in server through the same start-first 3-phase
@@ -509,12 +577,29 @@ pub(super) async fn supervise(
                         // has bound and any rotated TLS identity has been committed safely.
                         // If the previous TLS identity could not be confirmed restored on disk, stay
                         // stopped instead of silently minting a third certificate.
+                        let mut err_msg = err_msg;
+                        if let Some((prev_pub, prev_tr)) = prev_public_rollback {
+                            public.config = watch::channel(prev_pub).0;
+                            if let Some(prev_tr) = prev_tr
+                                && let Err(rb_err) = host
+                                    .save_remote_access(remote_transport_to_update(prev_tr))
+                                    .await
+                            {
+                                log::warn!(
+                                    "failed to roll back remote access config after built-in update error: {rb_err}"
+                                );
+                                err_msg = format!(
+                                    "{err_msg}; also failed to restore previous public relay config: {rb_err}"
+                                );
+                            }
+                        }
                         if was_builtin && prev_config.enabled && !tls_identity_dirty {
                             match builtin_server::start(
                                 host.root_owner(),
                                 host.device_identity(),
                                 prev_config.clone(),
                                 &stop,
+                                &public.current().relays,
                             )
                             .await
                             {
@@ -531,18 +616,11 @@ pub(super) async fn supervise(
                                         Ok(restored) => {
                                             active_builtin_config = prev_config.clone();
                                             host.set_builtin_server_status(restored.status);
-                                            let sync = start_sync(
-                                                product,
-                                                socket,
-                                                &ingress,
-                                                &stop,
-                                                restored.membership,
-                                                router.clone(),
-                                            );
-                                            routing = ActiveRouting::Builtin(
+                                            let sync = sync(restored.membership, &mut public).await;
+                                            routing = Directory::Builtin(
                                                 restored.handle.into_running(sync),
                                             );
-                                            let _ = reply.send(Err(err_msg));
+                                            reply(Err(err_msg));
                                             continue;
                                         }
                                         Err(restore_err) => {
@@ -579,8 +657,7 @@ pub(super) async fn supervise(
                         }
                         active_builtin_config = disabled_cfg.clone();
                         let (next_routing, clear_err) =
-                            start_saved_after_clearing_server_peers(host, &router, &ingress, &stop)
-                                .await;
+                            start_unmanaged(host, &router, &ingress, &stop, &mut public).await;
                         if let Some(ce) = clear_err {
                             final_err = format!(
                                 "{final_err}; also failed to revoke server peer grants so manual relay stayed off ({ce})"
@@ -594,21 +671,14 @@ pub(super) async fn supervise(
                         };
                         host.set_builtin_server_status(failed);
                         routing = next_routing;
-                        let _ = reply.send(Err(final_err));
+                        reply(Err(final_err));
                     }
                 }
             }
             RemoteAccessCommand::Join { request, reply } => {
-                if matches!(routing, ActiveRouting::Builtin(_)) {
+                if matches!(routing, Directory::Builtin(_)) {
                     let _ = reply.send(Err(
                         "disable the built-in Maka Server before joining an external Maka Server"
-                            .into(),
-                    ));
-                    continue;
-                }
-                if matches!(routing, ActiveRouting::Override(_)) {
-                    let _ = reply.send(Err(
-                        "relay settings are controlled by the Host command line; restart without --relay before joining Maka Server"
                             .into(),
                     ));
                     continue;
@@ -623,27 +693,22 @@ pub(super) async fn supervise(
                     };
                 // Directory sync can persist refreshed routes. Retire that writer before
                 // committing the replacement membership under the same Root lease.
-                if let ActiveRouting::Managed(running) = &mut routing
+                if let Directory::Joined(running) = &mut routing
                     && let Some(previous) = running.take()
                 {
                     previous.stop().await?;
                 }
                 if let Err(error) = membership.persist(host.root_owner().clone()).await {
-                    if let ActiveRouting::Managed(running) = &mut routing {
+                    if let Directory::Joined(running) = &mut routing {
                         match Membership::load(host.root_owner().canonical_path().to_owned()).await
                         {
-                            Ok(Some(previous)) => {
-                                *running = start_sync(
-                                    product,
-                                    socket,
-                                    &ingress,
-                                    &stop,
-                                    previous,
-                                    router.clone(),
-                                )
+                            Ok(Some(previous)) => *running = sync(previous, &mut public).await,
+                            Ok(None) => {
+                                host.remote_path_error(PathSource::ServerDefault, error.to_string())
                             }
-                            Ok(None) => host.remote_access_error(error.to_string()),
-                            Err(load) => host.remote_access_error(load.to_string()),
+                            Err(load) => {
+                                host.remote_path_error(PathSource::ServerDefault, load.to_string())
+                            }
                         }
                     }
                     let _ = reply.send(Err(error.to_string()));
@@ -662,87 +727,44 @@ pub(super) async fn supervise(
                     blocked_reason: Some(BuiltinServerBlockedReason::ExternalServer),
                     ..Default::default()
                 });
-                routing = ActiveRouting::Managed(start_sync(
-                    product,
-                    socket,
-                    &ingress,
-                    &stop,
-                    membership,
-                    router.clone(),
-                ));
+                routing = Directory::Joined(sync(membership, &mut public).await);
                 let _ = reply.send(result.map_err(|error| error.to_string()));
             }
             RemoteAccessCommand::LeaveServer { reply } => {
-                if matches!(routing, ActiveRouting::Builtin(_)) {
+                if matches!(routing, Directory::Builtin(_)) {
                     let _ = reply.send(Err(
                         "built-in Maka Server is running; turn it off instead of leaving an external server"
                             .into(),
                     ));
                     continue;
                 }
-                if matches!(routing, ActiveRouting::Override(_)) {
-                    let _ = reply.send(Err(
-                        "relay settings are controlled by the Host command line".into(),
-                    ));
-                    continue;
-                }
-                // Keep routing behind SavedBlockedOnRevocation while tearing down so an early
-                // failure can never allow manual saved relays to start with stale server peer grants.
-                let previous =
-                    std::mem::replace(&mut routing, ActiveRouting::SavedBlockedOnRevocation);
+                let previous = std::mem::replace(&mut routing, Directory::None(None));
                 if let Err(error) = previous.stop().await {
                     log::warn!("error stopping managed Maka Server routing on leave: {error}");
                 }
-                let existing_membership =
-                    Membership::load(host.root_owner().canonical_path().to_owned())
-                        .await
-                        .ok()
-                        .flatten();
-                if let Some(existing) = existing_membership.as_ref()
-                    && let Ok(client) = existing.client()
-                {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        client.host_offline(&existing.host_token),
-                    )
-                    .await;
+                let leave = async {
+                    config_sync::clear_adopted(host.root_owner()).await?;
+                    Membership::remove(host.root_owner().clone()).await
                 }
-                // Clear Server-owned shared-config adoption BEFORE deleting maka-server.json so
-                // membership removal is the final commit point: a failure or crash between the
-                // two operations leaves maka-server.json intact for retry and cannot strand stale
-                // shared skills after restart.
-                if let Err(error) = config_sync::clear_adopted(host.root_owner()).await {
-                    if let Some(existing) = existing_membership {
-                        routing = ActiveRouting::Managed(start_sync(
-                            product,
-                            socket,
-                            &ingress,
-                            &stop,
-                            existing,
-                            router.clone(),
-                        ));
-                    }
-                    let _ = reply.send(Err(format!(
-                        "Failed to clear adopted shared server config before leaving: {error}"
-                    )));
-                    continue;
-                }
-                if let Err(error) = Membership::remove(host.root_owner().clone()).await {
-                    if let Some(existing) = existing_membership {
-                        routing = ActiveRouting::Managed(start_sync(
-                            product,
-                            socket,
-                            &ingress,
-                            &stop,
-                            existing,
-                            router.clone(),
-                        ));
-                    }
+                .await;
+                if let Err(error) = leave {
+                    routing = Directory::Joined(
+                        match Membership::load(host.root_owner().canonical_path().to_owned()).await
+                        {
+                            Ok(Some(existing)) => sync(existing, &mut public).await,
+                            Ok(None) => None,
+                            Err(load) => {
+                                host.remote_path_error(PathSource::ServerDefault, load.to_string());
+                                None
+                            }
+                        },
+                    );
                     let _ = reply.send(Err(error.to_string()));
                     continue;
                 }
+                host.set_external_server_status(None);
                 let (next_routing, clear_err) =
-                    start_saved_after_clearing_server_peers(host, &router, &ingress, &stop).await;
+                    start_unmanaged(host, &router, &ingress, &stop, &mut public).await;
                 routing = next_routing;
                 if let Some(ce) = clear_err {
                     let msg = format!(
@@ -757,7 +779,6 @@ pub(super) async fn supervise(
                     let _ = reply.send(Err(msg));
                     continue;
                 }
-                host.set_external_server_status(None);
                 host.set_builtin_server_status(BuiltinServerStatus {
                     config: active_builtin_config.clone(),
                     state: BuiltinServerState::Stopped,
@@ -767,7 +788,7 @@ pub(super) async fn supervise(
             }
             RemoteAccessCommand::BuiltinServerInvite { request, reply } => {
                 let result = match &routing {
-                    ActiveRouting::Builtin(running) => running
+                    Directory::Builtin(running) => running
                         .create_invite(request)
                         .await
                         .map_err(|error| error.to_string()),
@@ -779,7 +800,6 @@ pub(super) async fn supervise(
     }
     drop(commands);
     let shutdown = routing.stop().await;
-    host.remote_access_reset(false, false);
     shutdown
 }
 
@@ -958,59 +978,56 @@ async fn clear_server_peers(
     .map_err(|error| HostError::from(error.to_string()))
 }
 
-/// Revocation of directory-managed grants is a strict precondition for opening manual saved
-/// relay routing. If revocation fails, manual routing remains closed and the error is returned.
-async fn start_saved_after_clearing_server_peers(
+async fn start_unmanaged(
     host: &Arc<Host>,
     router: &Arc<DirectoryRouter>,
     ingress: &mpsc::Sender<AuthenticatedPeerStream>,
     stop: &CancellationToken,
-) -> (ActiveRouting, Option<String>) {
+    public: &mut Public,
+) -> (Directory, Option<String>) {
+    host.stop_remote_path(PathSource::ServerDefault);
     if let Err(error) = clear_server_peers(host, router).await {
-        log::error!(
-            "refusing to start manual remote access because server peer revocation failed: {error}"
-        );
-        host.remote_access_reset(false, false);
-        host.remote_access_error(format!(
+        host.remote_path_error(PathSource::ManualPublic, format!(
             "manual remote access kept off until server-managed peer grants are revoked: {error}"
         ));
-        return (
-            ActiveRouting::SavedBlockedOnRevocation,
-            Some(error.to_string()),
-        );
+        return (Directory::None(None), Some(error.to_string()));
     }
-    (ActiveRouting::Saved(start(host, ingress, stop).await), None)
+    let running = start_public(
+        host,
+        ingress,
+        stop,
+        router,
+        public.config.borrow().clone(),
+        public.initial.take(),
+        &[],
+    );
+    (Directory::None(running), None)
 }
 
-async fn start(
-    host: &Arc<Host>,
-    ingress: &mpsc::Sender<AuthenticatedPeerStream>,
-    stop: &CancellationToken,
-) -> Option<Running> {
-    let config = match host.remote_transport_config().await {
-        Ok(config) => config,
-        Err(_) => {
-            host.remote_access_error("could not read remote access configuration".into());
-            return None;
+async fn read_public_relay(host: &Host) -> Result<PublicRelay, HostError> {
+    let RemoteTransport {
+        enabled,
+        relay_only,
+        relays: saved,
+    } = host.remote_transport_config().await?;
+    let mut relays = Vec::new();
+    if enabled {
+        for relay in saved {
+            let ca = match relay.ca_der_path {
+                Some(path) => Some(read_ca(path).await?),
+                None => None,
+            };
+            relays.push(Relay::new(&relay.endpoint, ca, relay.auth_token).map_err(
+                |_| "invalid relay configuration; check the URL, TLS trust and Bearer settings",
+            )?);
         }
-    };
-    host.remote_access_reset(config.enabled, false);
-    if !config.enabled {
-        return None;
     }
-    let cancel = stop.child_token();
-    let task = tokio::spawn({
-        let cancel = cancel.clone();
-        let ingress = ingress.clone();
-        let host = host.clone();
-        async move {
-            if let Err(error) = run(&host, config, ingress, cancel).await {
-                host.remote_access_error(error.to_string());
-            }
-            Ok(())
-        }
-    });
-    Some(Running { cancel, task })
+    Ok(PublicRelay {
+        relays,
+        relay_only,
+        output: None,
+        force_relay_only: false,
+    })
 }
 
 struct Running {
@@ -1025,77 +1042,114 @@ impl Running {
     }
 }
 
-async fn run(
-    host: &Arc<Host>,
-    config: RemoteTransport,
-    ingress: mpsc::Sender<AuthenticatedPeerStream>,
-    cancel: CancellationToken,
-) -> Result<(), HostError> {
-    let bind = async {
-        let mut relays = Vec::with_capacity(config.relays.len());
-        for relay in config.relays {
-            let ca = match relay.ca_der_path {
-                Some(path) => Some(read_ca(path).await?),
-                None => None,
-            };
-            relays.push(Relay::new(&relay.endpoint, ca, relay.auth_token).map_err(
-                |_| "invalid relay configuration; check the URL, TLS trust and Bearer settings",
-            )?);
-        }
-        HostPeerTransport::bind(host, &relays, config.relay_only)
-            .await
-            .map_err(|_| -> HostError {
-                "could not start relay transport; check relay configuration and local networking"
-                    .into()
+fn remote_transport_to_update(transport: RemoteTransport) -> RemoteAccessUpdate {
+    RemoteAccessUpdate {
+        enabled: transport.enabled,
+        relay_only: transport.relay_only,
+        relays: transport
+            .relays
+            .into_iter()
+            .map(|relay| RemoteRelayUpdate {
+                endpoint: relay.endpoint,
+                ca_der_path: relay.ca_der_path,
+                auth: match relay.auth_token {
+                    Some(token) => RelayAuthUpdate::Replace(token),
+                    None => RelayAuthUpdate::Clear,
+                },
             })
-    };
-    let transport = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Ok(()),
-        () = ingress.closed() => return Ok(()),
-        result = bind => result?,
-    };
-    let result = tokio::select! {
-        biased;
-        () = cancel.cancelled() => Ok(false),
-        () = ingress.closed() => Ok(false),
-        result = tokio::time::timeout(Duration::from_secs(30), transport.wait_for_relay()) => {
-            match result {
-                Ok(result) => result.map(|_| true),
-                Err(_) => Err("timed out waiting for a relay connection".into()),
-            }
-        }
-    };
-    match result {
-        Ok(true) => transport
-            .serve(ingress, cancel, |_, _| {})
-            .await
-            .map_err(|_| "relay transport stopped unexpectedly".into()),
-        result => {
-            transport.close().await;
-            result.map(|_| ())
-        }
+            .collect(),
     }
 }
 
-fn start_sync(
+fn start_public(
+    host: &Arc<Host>,
+    ingress: &mpsc::Sender<AuthenticatedPeerStream>,
+    stop: &CancellationToken,
+    router: &Arc<DirectoryRouter>,
+    config: Arc<PublicRelay>,
+    initial: Option<HostPeerTransport>,
+    defaults: &[maka_remote_pairing::RelayEndpoint],
+) -> Option<Running> {
+    let shared: Vec<_> = defaults
+        .iter()
+        .filter(|route| config.relays.iter().any(|relay| relay.matches_url(route)))
+        .cloned()
+        .collect();
+    host.set_shared_pairing_relays(shared);
+    let relays: Vec<_> = config
+        .relays
+        .iter()
+        .filter(|relay| !defaults.iter().any(|route| relay.matches_url(route)))
+        .cloned()
+        .collect();
+    if relays.is_empty() {
+        host.stop_remote_path(PathSource::ManualPublic);
+        return None;
+    }
+    let initial = initial.filter(|_| relays.len() == config.relays.len());
+    let cancel = stop.child_token();
+    host.start_remote_path(PathSource::ManualPublic);
+    let task = tokio::spawn({
+        let host = host.clone();
+        let router = router.clone();
+        let ingress = ingress.clone();
+        let cancel = cancel.clone();
+        async move {
+            let bind = async {
+                if let Some(initial) = initial {
+                    return Ok(initial);
+                }
+                let transport = HostPeerTransport::bind(&host, &relays, config.relay_only)
+                    .await
+                    .map_err(|_| "could not start relay transport; check relay configuration and local networking")?;
+                tokio::time::timeout(Duration::from_secs(30), transport.wait_for_relay())
+                    .await
+                    .map_err(|_| "timed out waiting for a relay connection")??;
+                Ok::<_, HostError>(transport)
+            };
+            let transport = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {host.stop_remote_path(PathSource::ManualPublic);return Ok(());},
+                result = bind => result,
+            };
+            let result = match transport {
+                Ok(transport) => {
+                    router.set_dialer(PathSource::ManualPublic, Some(transport.dialer()));
+                    let result = transport.serve(ingress, cancel, |peer, sas| {
+                        if let Some(output) = &config.output {
+                            let event = serde_json::json!({"kind":"peerSas","peerId":peer.as_str(),"sas":sas});
+                            let _ = output.try_send(format!("{event}\n"));
+                        }
+                    }).await;
+                    router.set_dialer(PathSource::ManualPublic, None);
+                    result
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                host.remote_path_error(PathSource::ManualPublic, error.to_string());
+            }
+            Ok(())
+        }
+    });
+    Some(Running { cancel, task })
+}
+
+async fn start_sync(
     product: &crate::application::ProductHost,
     socket: &Path,
     ingress: &mpsc::Sender<AuthenticatedPeerStream>,
     stop: &CancellationToken,
     membership: Membership,
     router: Arc<DirectoryRouter>,
+    public: &mut Public,
 ) -> Option<Running> {
     let host = &product.host;
-    let setup = membership
-        .verify_identity(
-            host.root_id(),
-            &host.device_identity().public_key().to_string(),
-        )
-        .and_then(|()| membership.client());
-    match setup {
+    match membership.client().await {
         Ok(client) => {
-            host.remote_access_reset(true, true);
+            host.start_remote_path(PathSource::ServerDefault);
+            let config = public.config.subscribe();
+            let initial = public.initial.take();
             let cancel = stop.child_token();
             let task = tokio::spawn({
                 let host = host.clone();
@@ -1116,6 +1170,8 @@ fn start_sync(
                                 web_enabled,
                                 &cancel,
                                 router,
+                                config,
+                                initial,
                             )
                             .await;
                             cancel.cancel();
@@ -1156,7 +1212,7 @@ fn start_sync(
             Some(Running { cancel, task })
         }
         Err(error) => {
-            host.remote_access_error(error.to_string());
+            host.remote_path_error(PathSource::ServerDefault, error.to_string());
             log::warn!("could not configure Maka Server membership: {error}");
             None
         }
@@ -1171,6 +1227,8 @@ async fn sync_directory(
     web_enabled: tokio::sync::watch::Sender<bool>,
     stop: &CancellationToken,
     router: Arc<DirectoryRouter>,
+    mut public: watch::Receiver<Arc<PublicRelay>>,
+    mut initial: Option<HostPeerTransport>,
 ) {
     use maka_host_runtime::application::host::{PeerAccessSync, PeerId};
     use maka_remote_transport::maka_server::{ApiError, DirectoryUpdateKind, HeartbeatRequest};
@@ -1189,13 +1247,70 @@ async fn sync_directory(
         capabilities.push("host-update".into());
     }
     let mut request = HeartbeatRequest {
-        relay_urls: membership.relay_urls.clone(),
+        relay_urls: vec![],
         capabilities,
         since_revision: None,
     };
     let mut delay = HEARTBEAT;
+    let initial_public = public.borrow_and_update().clone();
     let mut transport: Option<Running> = None;
+    let mut manual: Option<Running> = if membership.ephemeral && !initial_public.relays.is_empty() {
+        host.stop_remote_path(PathSource::ServerDefault);
+        transport = start_public(
+            host,
+            &ingress,
+            stop,
+            &router,
+            initial_public,
+            initial.take(),
+            &[],
+        );
+        None
+    } else {
+        start_public(
+            host,
+            &ingress,
+            stop,
+            &router,
+            initial_public,
+            initial.take(),
+            &membership.relay_urls,
+        )
+    };
     loop {
+        if matches!(public.has_changed(), Ok(true)) {
+            let next = public.borrow_and_update().clone();
+            if membership.ephemeral && !next.relays.is_empty() {
+                if let Some(previous) = manual.take()
+                    && let Err(error) = previous.stop().await
+                {
+                    host.remote_path_error(PathSource::ManualPublic, error.to_string());
+                }
+                if let Some(previous) = transport.take()
+                    && let Err(error) = previous.stop().await
+                {
+                    host.remote_path_error(PathSource::ManualPublic, error.to_string());
+                }
+                host.stop_remote_path(PathSource::ServerDefault);
+                transport = start_public(host, &ingress, stop, &router, next, None, &[]);
+            } else {
+                if let Some(previous) = manual.take()
+                    && let Err(error) = previous.stop().await
+                {
+                    host.remote_path_error(PathSource::ManualPublic, error.to_string());
+                }
+                manual = start_public(
+                    host,
+                    &ingress,
+                    stop,
+                    &router,
+                    next,
+                    None,
+                    &membership.relay_urls,
+                );
+            }
+        }
+        request.relay_urls = host.native_relays();
         let update = tokio::select! {
             biased;
             () = stop.cancelled() => break,
@@ -1299,6 +1414,26 @@ async fn sync_directory(
             let _ = membership
                 .refresh_server_urls(host.root_owner().clone(), update.server_urls)
                 .await?;
+            if membership.ephemeral && !public.borrow().relays.is_empty() {
+                if transport.is_none() {
+                    host.stop_remote_path(PathSource::ServerDefault);
+                    transport = start_public(
+                        host,
+                        &ingress,
+                        stop,
+                        &router,
+                        public.borrow().clone(),
+                        initial.take(),
+                        &[],
+                    );
+                }
+                return Ok(Some(revision));
+            }
+            let reconcile_public = membership.relay_urls != update.relay_urls
+                && public.borrow().relays.iter().any(|relay| {
+                    membership.relay_urls.iter().any(|d| relay.matches_url(d))
+                        != update.relay_urls.iter().any(|d| relay.matches_url(d))
+                });
             let changed = membership
                 .refresh_relays(
                     host.root_owner().clone(),
@@ -1306,9 +1441,6 @@ async fn sync_directory(
                     update.relay_auth_token,
                 )
                 .await?;
-            if changed {
-                request.relay_urls.clone_from(&membership.relay_urls);
-            }
             if (changed
                 || transport
                     .as_ref()
@@ -1317,10 +1449,31 @@ async fn sync_directory(
             {
                 running.stop().await?;
             }
+            if reconcile_public {
+                if let Some(previous) = manual.take() {
+                    previous.stop().await?;
+                }
+                manual = start_public(
+                    host,
+                    &ingress,
+                    stop,
+                    &router,
+                    public.borrow().clone(),
+                    initial.take(),
+                    &membership.relay_urls,
+                );
+            }
             if transport.is_none() {
+                let config = public.borrow().clone();
+                let relays = membership.relays()?;
                 transport = Some(start_joined(
                     host,
-                    membership.relays()?,
+                    relays,
+                    config.relay_only
+                        && config
+                            .relays
+                            .iter()
+                            .any(|r| membership.relay_urls.iter().any(|d| r.matches_url(d))),
                     ingress.clone(),
                     stop,
                     router.clone(),
@@ -1346,25 +1499,24 @@ async fn sync_directory(
                     .downcast_ref::<ApiError>()
                     .is_some_and(|error| error.status == reqwest::StatusCode::UNAUTHORIZED) =>
             {
-                router.clear_hosts();
-                if let Err(error) = host
-                    .sync_peer_access(
-                        PeerAccessSync::Snapshot,
-                        Vec::new(),
-                        Default::default(),
-                        Vec::new(),
-                    )
-                    .await
-                {
+                for running in [manual.take(), transport.take()].into_iter().flatten() {
+                    if let Err(error) = running.stop().await {
+                        log::warn!("Maka Server peer transport cleanup failed: {error}");
+                    }
+                }
+                if let Err(error) = clear_server_peers(host, &router).await {
                     log::warn!(
                         "could not clear grants after Maka Server rejected membership: {error}"
                     );
                 }
-                host.remote_access_error(error.to_string());
+                host.remote_path_error(PathSource::ServerDefault, error.to_string());
                 break;
             }
             Err(error) => {
                 // A running transport continues to admit the last synchronized grants.
+                if transport.is_none() {
+                    host.remote_path_error(PathSource::ServerDefault, error.to_string());
+                }
                 host.set_server_directory_error(Some(error.to_string()));
                 request.since_revision = None;
                 let is_api_error = error.downcast_ref::<ApiError>().is_some();
@@ -1397,6 +1549,10 @@ async fn sync_directory(
             tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
+                Ok(()) = public.changed() => {
+                    public.mark_changed();
+                    break;
+                }
                 () = host.directory_refresh_requested() => {
                     request.since_revision = None;
                     break;
@@ -1443,10 +1599,10 @@ async fn sync_directory(
     router.clear_hosts();
     tokio::join!(
         async {
-            if let Some(running) = transport
-                && let Err(error) = running.stop().await
-            {
-                log::warn!("Maka Server peer transport cleanup failed: {error}");
+            for running in [transport, manual].into_iter().flatten() {
+                if let Err(error) = running.stop().await {
+                    log::warn!("Maka Server peer transport cleanup failed: {error}");
+                }
             }
         },
         async {
@@ -1460,6 +1616,7 @@ async fn sync_directory(
 fn start_joined(
     host: &Arc<Host>,
     relays: Vec<Relay>,
+    relay_only: bool,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
     stop: &CancellationToken,
     router: Arc<DirectoryRouter>,
@@ -1474,21 +1631,24 @@ fn start_joined(
             let transport = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Ok(()),
-                result = HostPeerTransport::bind(&host, &relays, false) => {
+                result = HostPeerTransport::bind(&host, &relays, relay_only) => {
                     result.and_then(|transport| transport.require_directory_grant(client, host_token))
                 },
             };
             let result = match transport {
                 Ok(transport) => {
-                    router.set_dialer(Some(transport.dialer()));
+                    router.set_dialer(PathSource::ServerDefault, Some(transport.dialer()));
                     let result = transport.serve(ingress, cancel, |_, _| {}).await;
-                    router.set_dialer(None);
+                    router.set_dialer(PathSource::ServerDefault, None);
                     result
                 }
                 Err(error) => Err(error),
             };
             if let Err(error) = result {
-                host.remote_access_error("could not run the Maka Server peer transport".into());
+                host.remote_path_error(
+                    PathSource::ServerDefault,
+                    "could not run the Maka Server peer transport".into(),
+                );
                 log::warn!("Maka Server peer transport stopped: {error}");
             }
             Ok(())
@@ -1830,7 +1990,7 @@ mod tests {
             state_dir: Some(state_a.to_string_lossy().into_owned()),
             ..Default::default()
         };
-        let started_a = builtin_server::start(&owner, &identity, config_a.clone(), &stop)
+        let started_a = builtin_server::start(&owner, &identity, config_a.clone(), &stop, &[])
             .await
             .unwrap();
         let started_a = commit_builtin_launch(owner.clone(), started_a, &config_a, &config_a, true)
@@ -1881,7 +2041,7 @@ mod tests {
             state_dir: Some(state_b.to_string_lossy().into_owned()),
             ..Default::default()
         };
-        let mut started_b = builtin_server::start(&owner, &identity, config_b.clone(), &stop)
+        let mut started_b = builtin_server::start(&owner, &identity, config_b.clone(), &stop, &[])
             .await
             .unwrap();
         assert!(
@@ -1923,7 +2083,7 @@ mod tests {
         assert!(!err.config_disarmed);
 
         // Rollback starts and commits Server A again.
-        let restored_a = builtin_server::start(&owner, &identity, config_a.clone(), &stop)
+        let restored_a = builtin_server::start(&owner, &identity, config_a.clone(), &stop, &[])
             .await
             .unwrap();
         let restored_a =

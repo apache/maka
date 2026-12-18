@@ -237,6 +237,11 @@ fn parse_peer(value: &str) -> Result<ServerPeerId, maka_remote_pairing::PairingE
 pub(super) struct ServerUp {
     #[arg(long)]
     state_dir: PathBuf,
+    /// External relay used for the native control API and peer connections.
+    #[arg(long)]
+    relay: Vec<String>,
+    #[arg(long, requires = "relay")]
+    relay_cert_sha256: Option<String>,
     /// Plain HTTP relay listener.
     #[arg(long)]
     http: Option<SocketAddr>,
@@ -358,14 +363,17 @@ pub(super) struct MirrorSessionsArgs {
 
 #[derive(Args)]
 pub(super) struct HostJoin {
-    server_url: String,
+    #[arg(required_unless_present = "invite_link")]
+    server_url: Option<String>,
+    #[arg(long, conflicts_with_all=["server_url","token","token_stdin"])]
+    invite_link: Option<String>,
     /// Additional Maka Server addresses (repeatable).
     #[arg(long = "alt-url")]
     server_urls: Vec<String>,
     /// Invitation token.
     #[arg(
         long,
-        required_unless_present = "token_stdin",
+        required_unless_present_any = ["token_stdin","invite_link"],
         conflicts_with = "token_stdin"
     )]
     token: Option<String>,
@@ -516,6 +524,9 @@ impl ServerCommand {
                     if let Some(pin) = admin_pin.as_ref().or(invite.cert_sha256.as_ref()) {
                         query.append_pair("pin", pin);
                     }
+                }
+                if let Some(profile) = &invite.profile {
+                    profile.append_to(&mut link)?;
                 }
                 #[derive(serde::Serialize)]
                 #[serde(rename_all = "camelCase")]
@@ -894,7 +905,22 @@ impl ServerUp {
             tickets: self.web_tickets.unwrap_or(defaults.tickets),
             host_offers: self.web_host_offers.unwrap_or(defaults.host_offers),
         };
-        let (server, ready) = MakaServer::bind(MakaServerConfig {
+        let relays = self
+            .relay
+            .into_iter()
+            .map(|url| {
+                maka_remote_transport::Relay::new(
+                    &maka_remote_pairing::RelayEndpoint {
+                        url,
+                        quic_port: None,
+                        cert_sha256: self.relay_cert_sha256.clone(),
+                    },
+                    None,
+                    None,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let options = MakaServerConfig {
             state_dir: self.state_dir,
             relay_http: self.http,
             relay_https: self.https,
@@ -915,8 +941,8 @@ impl ServerUp {
             updates,
             web_ui: self.web.then(embedded_web_assets),
             allow_insecure_http: self.allow_insecure_http,
-        })
-        .await?;
+        };
+        let (server, ready) = MakaServer::bind_with_control_relays(options, &relays).await?;
         let initialize_host = async {
             let mut event = serde_json::to_value(&ready)?;
             event["kind"] = "ready".into();
@@ -1039,14 +1065,26 @@ impl HostJoin {
         use crate::host_client::HostClient;
         use std::io::ErrorKind;
 
-        let (trust, allow_insecure_http) = self.trust.read_server_trust().await?;
+        let mut trust = self.trust;
+        let (server_url, server_urls, invite) = if let Some(uri) = self.invite_link {
+            let link = maka_remote_transport::ServerInvitation::parse(&uri)?;
+            trust.cert_sha256 = link.cert_sha256;
+            (link.server_url, link.server_urls, link.token)
+        } else {
+            (
+                self.server_url.expect("required by clap"),
+                self.server_urls,
+                match self.token {
+                    Some(token) => token,
+                    None => read_join_token().await?,
+                },
+            )
+        };
+        let (trust, allow_insecure_http) = trust.read_server_trust().await?;
         let request = JoinServer {
-            server_url: self.server_url,
-            server_urls: self.server_urls,
-            invite: match self.token {
-                Some(token) => token,
-                None => read_join_token().await?,
-            },
+            server_url,
+            server_urls,
+            invite,
             name: self.name,
             trust,
             no_mirror: self.no_mirror,

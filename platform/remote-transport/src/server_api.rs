@@ -21,7 +21,7 @@ use crate::{PeerEndpoint, Relay, Result};
 use hyper::{Request, client::conn::http1, header::HOST};
 use hyper_util::rt::TokioIo;
 use iroh::endpoint::Connection;
-use maka_remote_pairing::{DeviceIdentity, DevicePublicKey, parse_peer_id};
+use maka_remote_pairing::{DeviceIdentity, DevicePublicKey, RelayEndpoint, parse_peer_id};
 use reqwest::{Body, RequestBuilder, Response, Url};
 use std::time::Duration;
 use tokio::{
@@ -31,6 +31,104 @@ use tokio::{
 };
 
 pub const SERVER_API_ALPN: &[u8] = b"maka-server-api/v1";
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProfile {
+    pub control_peer_id: String,
+    pub control_relays: Vec<RelayEndpoint>,
+}
+
+impl ServerProfile {
+    pub fn target(&self) -> Result<ServerRelayTarget> {
+        Ok(ServerRelayTarget {
+            server_peer_id: self.control_peer_id.clone(),
+            relays: self
+                .control_relays
+                .iter()
+                .map(|route| Relay::new(route, None, None))
+                .collect::<Result<_>>()?,
+            relay_only: true,
+        })
+    }
+
+    pub fn locator(&self) -> Result<String> {
+        let mut url = Url::parse("maka://server/v1")?;
+        self.append_to(&mut url)?;
+        Ok(url.into())
+    }
+
+    pub fn append_to(&self, url: &mut Url) -> Result<()> {
+        url.query_pairs_mut()
+            .append_pair("controlPeerId", &self.control_peer_id)
+            .append_pair(
+                "controlRelays",
+                &serde_json::to_string(&self.control_relays)?,
+            );
+        Ok(())
+    }
+
+    pub fn from_url(input: &str) -> Result<Option<Self>> {
+        if !input.starts_with("maka://server/") {
+            return Ok(None);
+        }
+        let url = Url::parse(input)?;
+        if url.path() != "/v1" {
+            return Err("unsupported Maka Server link".into());
+        }
+        let mut peer = None;
+        let mut relays = None;
+        for (key, value) in url.query_pairs() {
+            match key.as_ref() {
+                "controlPeerId" => peer = Some(value.into_owned()),
+                "controlRelays" => relays = Some(serde_json::from_str(&value)?),
+                _ => {}
+            }
+        }
+        match (peer, relays) {
+            (Some(control_peer_id), Some(control_relays)) => Ok(Some(Self {
+                control_peer_id,
+                control_relays,
+            })),
+            (None, None) => Ok(None),
+            _ => Err("incomplete Maka Server control route".into()),
+        }
+    }
+}
+
+pub struct ServerInvitation {
+    pub server_url: String,
+    pub server_urls: Vec<String>,
+    pub token: String,
+    pub cert_sha256: Option<String>,
+}
+
+impl ServerInvitation {
+    pub fn parse(uri: &str) -> Result<Self> {
+        let link = Url::parse(uri)?;
+        if link.scheme() != "maka" || link.host_str() != Some("server") || link.path() != "/v1" {
+            return Err("invalid Maka Server invitation".into());
+        }
+        let field = |key: &str| {
+            link.query_pairs()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.into_owned())
+        };
+        Ok(Self {
+            server_url: match ServerProfile::from_url(uri)? {
+                Some(profile) => profile.locator()?,
+                None => field("url").ok_or("missing server URL")?,
+            },
+            server_urls: link
+                .query_pairs()
+                .filter(|(k, _)| k == "alt")
+                .map(|(_, v)| v.into_owned())
+                .collect(),
+            token: field("invite").ok_or("missing invitation token")?,
+            cert_sha256: field("pin"),
+        })
+    }
+}
 
 pub struct ServerRelayTarget {
     pub server_peer_id: String,

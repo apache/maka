@@ -222,13 +222,6 @@ async fn run_owned_timed(
     log_source: Option<maka_host_runtime::logs::Source>,
 ) -> Result<(), HostError> {
     let background = BackgroundRouting::load(owner.canonical_path()).await;
-    let routing = match (remote, background) {
-        (Some(remote), BackgroundRouting::Saved) => Routing::Override(remote),
-        (Some(_), BackgroundRouting::Joined(_)) => {
-            return Err("this State Root uses Maka Server relay settings; omit --relay".into());
-        }
-        (_, background) => Routing::Background(background),
-    };
     let deployment = crate::deployment::admit(&owner, crate::deployment::Mode::Supervised).await?;
     if expected_root.is_some() && deployment.is_none() {
         return Err("service State Root must have a supervised deployment".into());
@@ -261,7 +254,7 @@ async fn run_owned_timed(
     serve_product(
         host,
         websocket,
-        routing,
+        (background, remote),
         cancellation,
         router,
         startup_started,
@@ -270,40 +263,35 @@ async fn run_owned_timed(
     )
     .await
 }
-enum Routing {
-    Override(Remote),
-    Background(BackgroundRouting),
-}
-
 pub(super) enum BackgroundRouting {
-    Saved,
+    None,
     Joined(Box<crate::server::Membership>),
-    InvalidMembership,
+    InvalidMembership(String),
 }
 
 impl BackgroundRouting {
     pub(super) async fn load(root: &Path) -> Self {
         match crate::server::Membership::load(root.to_owned()).await {
-            Ok(None) => Self::Saved,
+            Ok(None) => Self::None,
             Ok(Some(membership)) => Self::Joined(Box::new(membership)),
             Err(error) => {
                 log::warn!("could not read Maka Server membership: {error}");
-                Self::InvalidMembership
+                Self::InvalidMembership(format!("could not read Maka Server membership: {error}"))
             }
         }
     }
 }
 
-enum ReadyRouting {
-    Override(HostPeerTransport, std::sync::mpsc::SyncSender<String>),
-    Background(BackgroundRouting),
+struct ReadyRouting {
+    directory: BackgroundRouting,
+    relay: Option<(HostPeerTransport, remote_access::PublicRelay)>,
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn serve_product(
     mut product: crate::application::ProductHost,
     websocket: Option<WebSocketListener>,
-    routing: Routing,
+    (directory, remote): (BackgroundRouting, Option<Remote>),
     cancellation: CancellationToken,
     router: Arc<root_routes::DirectoryRouter>,
     startup_started: tokio::time::Instant,
@@ -318,14 +306,16 @@ async fn serve_product(
         if let Some(address) = websocket_addr {
             ready["websocketUrl"] = format!("ws://{address}/runtime-host").into();
         }
-        let routing = match routing {
-            Routing::Override(remote) => {
-                host.remote_access_reset(true, true);
+        let relay = match remote {
+            Some(remote) => {
+                host.set_cli_relay_override(remote.relay_only);
+                let relay_only = remote.relay_only || host.remote_transport_config().await?.relay_only;
                 let pairing_output = pairing_notices(remote.pairing_output)?;
-                let transport = HostPeerTransport::bind(host, &remote.relays, remote.relay_only).await.map_err(|_| "could not start relay transport; check relay configuration and local networking")?;
+                let transport = HostPeerTransport::bind(host, &remote.relays, relay_only).await.map_err(|_| "could not start relay transport; check relay configuration and local networking")?;
+                let dialer = transport.dialer();
                 let registered = tokio::select! {
                     () = cancellation.cancelled() => None,
-                    result = tokio::time::timeout(std::time::Duration::from_secs(30), transport.wait_for_relay()) => {
+                    result = tokio::time::timeout(std::time::Duration::from_secs(30), dialer.wait_for_relay()) => {
                         Some(result.unwrap_or_else(|_| Err("timed out waiting for a relay connection".into())))
                     },
                 };
@@ -342,13 +332,18 @@ async fn serve_product(
                 };
                 ready["peerId"] = host.device_identity().public_key().to_string().into();
                 ready["relays"] = serde_json::to_value(relays)?;
-                ReadyRouting::Override(transport, pairing_output)
+                Some((transport, remote_access::PublicRelay {
+                    relays: remote.relays,
+                    relay_only,
+                    force_relay_only: remote.relay_only,
+                    output: Some(pairing_output),
+                }))
             }
-            Routing::Background(routing) => {
-                if matches!(routing, BackgroundRouting::Joined(_)) {
+            None => {
+                if matches!(directory, BackgroundRouting::Joined(_)) {
                     ready["peerId"] = host.device_identity().public_key().to_string().into();
                 }
-                ReadyRouting::Background(routing)
+                None
             }
         };
         let publish_started = tokio::time::Instant::now();
@@ -365,7 +360,7 @@ async fn serve_product(
             websocket,
             &product,
             cancellation,
-            routing,
+            ReadyRouting { directory, relay },
             router,
             log_source,
         )
@@ -410,7 +405,10 @@ pub(super) async fn listen(
         websocket,
         product,
         cancellation,
-        ReadyRouting::Background(routing),
+        ReadyRouting {
+            directory: routing,
+            relay: None,
+        },
         router,
         log_source,
     )
