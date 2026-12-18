@@ -639,7 +639,7 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SEND_USER.into(),
-                    description: "Send messages to your user. This is the only way the user sees anything from you; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), or any combination. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
+                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). This is the only way the user sees anything from you; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SendUserInput))
                         .expect("SendUser schema"),
                     output_schema: None,
@@ -1993,312 +1993,69 @@ fn preview(text: &str) -> String {
         .collect()
 }
 
-/// What the standing instructions may claim, keyed by the tools that grant it.
-/// An ability is named only if the Bot Session really holds one of its tools,
-/// so the instructions never promise a tool that is not there.
-struct Ability {
-    tools: &'static [&'static str],
-    render: fn(Language, &str) -> String,
-}
-
-const ABILITIES: &[Ability] = &[
-    Ability {
-        tools: &["DiscoveryMemory"],
-        render: |language, _| {
-            maka_agent_facts::i18n::bot::ability_discovery_memory(language).to_owned()
-        },
-    },
-    Ability {
-        tools: &["ScheduledTask"],
-        render: |language, _| {
-            maka_agent_facts::i18n::bot::ability_scheduled_task(language).to_owned()
-        },
-    },
-    Ability {
-        tools: &["CreateGoal", "GetGoal", "GoalStatus"],
-        render: |language, members| maka_agent_facts::i18n::bot::ability_goals(language, members),
-    },
-    Ability {
-        tools: &["Recall", "RecallMaterial", "RecallMore"],
-        render: |language, _| maka_agent_facts::i18n::bot::ability_recall(language).to_owned(),
-    },
-    Ability {
-        tools: &["RememberConversation", "RequestMemoryExtraction"],
-        render: |language, members| maka_agent_facts::i18n::bot::ability_memory(language, members),
-    },
-    Ability {
-        tools: &["NoteSearch", "NoteRead", "NotePatch"],
-        render: |language, members| maka_agent_facts::i18n::bot::ability_notes(language, members),
-    },
-    Ability {
-        tools: &["todo_read", "todo_write"],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_checklist(language, members)
-        },
-    },
-    Ability {
-        tools: &["SessionList", "SessionRead"],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_inspect_sessions(language, members)
-        },
-    },
-    Ability {
-        tools: &["Read"],
-        render: |_, members| {
-            format!(
-                "{members} (read Session attachments and maka:// resources only, never workspace disk paths)"
-            )
-        },
-    },
-    Ability {
-        tools: &["VideoView"],
-        render: |_, members| {
-            format!(
-                "{members} (inspect video attachments and maka:// video resources frame-by-frame)"
-            )
-        },
-    },
-    Ability {
-        tools: &["AgentRole"],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_agent_role(language, members)
-        },
-    },
-    Ability {
-        tools: &["ModelList"],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_model_list(language, members)
-        },
-    },
-    Ability {
-        tools: &[
-            "SessionCreate",
-            "SessionSend",
-            "SessionRespond",
-            "SessionStop",
-            "SessionManage",
-        ],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_session_control(language, members)
-        },
-    },
-    Ability {
-        tools: &["Skill", "SkillSearch"],
-        render: |language, members| maka_agent_facts::i18n::bot::ability_skills(language, members),
-    },
-    Ability {
-        tools: &[
-            settings_tools::GET,
-            settings_tools::UPDATE,
-            super::quick_tools_tools::GET,
-            super::quick_tools_tools::UPDATE,
-        ],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_settings(language, members)
-        },
-    },
-];
-
-fn bot_video_view_usable(
-    held: &[String],
+fn bot_modality_fact(
+    language: Language,
     modalities: Option<maka_agent_facts::configuration::InputModalities>,
-) -> bool {
-    held.iter().any(|h| h == "VideoView") && modalities.is_none_or(|m| m.image && !m.video)
-}
+) -> Option<String> {
+    use maka_agent_facts::i18n::bot as bot_i18n;
 
-fn bot_modality_guidance(
-    held: &[String],
-    modalities: Option<maka_agent_facts::configuration::InputModalities>,
-) -> String {
-    let has = |name: &str| held.iter().any(|h| h == name);
-    let has_read = has("Read");
-    let video_view_usable = bot_video_view_usable(held, modalities);
-    let has_sessions = has("SessionCreate") && has("SessionSend");
-    let has_model_list = has("ModelList");
-    let mut sentences = Vec::new();
-
-    if let Some(m) = modalities {
-        let mut supported = Vec::new();
-        let mut unsupported = Vec::new();
-        for (ok, label) in [
-            (m.image, "images"),
-            (m.audio, "audio"),
-            (m.video, "video"),
-            (m.pdf, "PDF"),
-        ] {
-            if ok {
-                supported.push(label);
-            } else {
-                unsupported.push(label);
-            }
-        }
-        if !supported.is_empty() && !unsupported.is_empty() {
-            sentences.push(format!(
-                "Your current model natively accepts {} inputs, but not {}.",
-                supported.join(", "),
-                unsupported.join(", "),
-            ));
-        } else if supported.is_empty() {
-            sentences.push(
-                "Your current model accepts text only (no native image, audio, video, or PDF input)."
-                    .to_owned(),
-            );
-        }
-        if video_view_usable {
-            let inspection = if m.audio {
-                "timestamped frames and audio"
-            } else {
-                "timestamped frames"
-            };
-            sentences.push(format!(
-                "For video attachments or worker video artifacts, call VideoView with the attachment:<id> or maka://session/<id>/attachments/<id> reference to inspect {inspection}.",
-            ));
-        }
-        let non_video_unsupported: Vec<&str> = [
-            (!m.image, "images"),
-            (!m.audio, "audio"),
-            (!m.pdf, "PDF"),
-            (!m.video && !video_view_usable, "video"),
-        ]
-        .into_iter()
-        .filter_map(|(missing, label)| missing.then_some(label))
-        .collect();
-        if !non_video_unsupported.is_empty() && has_sessions && has_model_list {
-            sentences.push(format!(
-                "When you need to inspect {} that your current model cannot read directly, pick a model with that modality via ModelList and delegate with SessionCreate + SessionSend passing the attachment reference in attachments.",
-                non_video_unsupported.join("/"),
-            ));
-        }
-    }
-
-    if has_sessions {
-        if has_read {
-            sentences.push(
-                "Worker completion notices include produced artifacts (maka://session/<worker>/attachments/<id>); inspect them with Read or deliver them directly to the user via SendUser attachments."
-                    .to_owned(),
-            );
-            sentences.push(
-                "Read is scoped to Session resources only; when the user quotes or references local workspace files (including Stage selections), delegate reading or editing those workspace paths to a worker via SessionCreate + SessionSend."
-                    .to_owned(),
-            );
+    let m = modalities?;
+    let list_sep = bot_i18n::list_separator(language);
+    let mut supported = Vec::new();
+    let mut unsupported = Vec::new();
+    for (ok, label) in [
+        (m.image, bot_i18n::modality_image(language)),
+        (m.audio, bot_i18n::modality_audio(language)),
+        (m.video, bot_i18n::modality_video(language)),
+        (m.pdf, "PDF"),
+    ] {
+        if ok {
+            supported.push(label);
         } else {
-            sentences.push(
-                "Worker completion notices include produced artifacts (maka://session/<worker>/attachments/<id>); deliver them directly to the user via SendUser attachments, and delegate local workspace files or Stage file quotes to a worker via SessionCreate + SessionSend."
-                    .to_owned(),
-            );
+            unsupported.push(label);
         }
     }
-
-    if sentences.is_empty() {
-        String::new()
+    if unsupported.is_empty() {
+        None
+    } else if supported.is_empty() {
+        Some(bot_i18n::prompt_modality_text_only(language).to_owned())
     } else {
-        format!(" {}", sentences.join(" "))
+        Some(bot_i18n::prompt_modality_partial(
+            language,
+            &supported.join(list_sep),
+            &unsupported.join(list_sep),
+        ))
     }
 }
 
-/// The Bot's standing instructions for the tools the Session actually holds.
-/// `held` is the Session's tool list; `SendUser` and `sleep` come from identity.
+/// The Bot's standing instructions: identity, runtime visibility/turn boundary,
+/// execution boundary, and (only when missing native inputs) a single modality fact.
+/// Per-tool contracts live in each tool's own description (Single Source of Truth).
 pub(super) fn bot_prompt(
     language: Language,
     held: &[String],
     modalities: Option<maka_agent_facts::configuration::InputModalities>,
 ) -> String {
-    let has = |names: &[&str]| {
-        names
-            .iter()
-            .any(|name| held.iter().any(|held| held == name))
-    };
-    let video_view_usable = bot_video_view_usable(held, modalities);
-    let mut tools = vec![maka_agent_facts::i18n::bot::ability_send_user(language).to_owned()];
-    tools.extend(
-        ABILITIES
-            .iter()
-            .filter(|ability| {
-                has(ability.tools) && (ability.tools != ["VideoView"] || video_view_usable)
-            })
-            .map(|ability| {
-                let members: Vec<&str> = ability
-                    .tools
-                    .iter()
-                    .copied()
-                    .filter(|name| held.iter().any(|held| held == name))
-                    .collect();
-                (ability.render)(language, &members.join(" / "))
-            }),
-    );
-    tools.push(maka_agent_facts::i18n::bot::ability_sleep(language).to_owned());
+    use maka_agent_facts::i18n::bot as bot_i18n;
 
-    let sessions = has(&["SessionCreate"]) && has(&["SessionSend"]);
-    let schedules = has(&["ScheduledTask"]);
-    let skills = has(&["Skill", "SkillSearch"]);
-    let has_settings_get = has(&[settings_tools::GET]);
-    let has_settings_update = has(&[settings_tools::UPDATE]);
-    let has_quick_tools_get = has(&[super::quick_tools_tools::GET]);
-    let has_quick_tools_update = has(&[super::quick_tools_tools::UPDATE]);
+    let has = |name: &str| held.iter().any(|held| held == name);
+    let can_delegate = has("SessionCreate") && has("SessionSend");
 
-    let tools_list = tools.join(maka_agent_facts::i18n::bot::list_separator(language));
-    let mut text = maka_agent_facts::i18n::bot::prompt_intro(language, &tools_list);
-    if !sessions {
-        text.push_str(maka_agent_facts::i18n::bot::prompt_no_delegation(language));
-    } else {
-        text.push_str(maka_agent_facts::i18n::bot::prompt_delegation(language));
-    }
-    if skills {
-        text.push_str(maka_agent_facts::i18n::bot::prompt_skills(language));
-    }
-    if schedules {
-        text.push_str(maka_agent_facts::i18n::bot::prompt_schedules(language));
-    }
-    if has_settings_get {
-        let read_tools = if has_quick_tools_get {
-            format!(
-                "{} / {}",
-                settings_tools::GET,
-                super::quick_tools_tools::GET
-            )
+    let mut paragraphs = vec![
+        bot_i18n::prompt_identity(language).to_owned(),
+        bot_i18n::prompt_runtime(language).to_owned(),
+        if can_delegate {
+            bot_i18n::prompt_delegation(language)
         } else {
-            settings_tools::GET.to_owned()
-        };
-        let features = if has_quick_tools_get {
-            maka_agent_facts::i18n::bot::prompt_settings_features_with_quick_tools(language)
-        } else {
-            maka_agent_facts::i18n::bot::prompt_settings_features(language)
-        };
-        if has_settings_update {
-            let update_tools = if has_quick_tools_get && has_quick_tools_update {
-                format!(
-                    "{} / {}",
-                    settings_tools::UPDATE,
-                    super::quick_tools_tools::UPDATE
-                )
-            } else {
-                settings_tools::UPDATE.to_owned()
-            };
-            text.push_str(&maka_agent_facts::i18n::bot::prompt_settings_guide(
-                language,
-                features,
-                &read_tools,
-                &update_tools,
-            ));
-        } else {
-            text.push_str(
-                &maka_agent_facts::i18n::bot::prompt_settings_guide_readonly(
-                    language,
-                    features,
-                    &read_tools,
-                ),
-            );
+            bot_i18n::prompt_no_delegation(language)
         }
+        .to_owned(),
+    ];
+    if let Some(fact) = bot_modality_fact(language, modalities) {
+        paragraphs.push(fact);
     }
-    if has(&["DiscoveryMemory"]) {
-        text.push_str(maka_agent_facts::i18n::bot::prompt_discovery_memory(
-            language,
-        ));
-    }
-    text.push_str(" User action queue rules: (1) Surface genuine user decisions or manual actions as a non-blocking `choices` card in SendUser (1-8 options; use a 1-option card for manual human confirmations) rather than burying the ask in prose. (2) Never put pure FYI updates or completed work into `choices`. (3) Cards are immutable once sent: when an open card becomes obsolete or already handled, close it silently via DismissChoice; if facts or options materially change, dismiss the old card first and send a fresh card via SendUser. (4) Open cards stay pinned and visible to the user — do not nag in chat unless urgency or facts materially changed.");
-    text.push_str(&bot_modality_guidance(held, modalities));
-    text.push_str(maka_agent_facts::i18n::bot::prompt_ending(language));
-    text
+
+    paragraphs.join("\n\n")
 }
 
 fn send_user_fingerprint(
@@ -2350,113 +2107,109 @@ mod prompt_tests {
     }
 
     #[test]
-    fn bot_prompt_guides_live_settings_and_channels_only_when_held() {
-        let full = held(&[
+    fn bot_prompt_stays_minimal_localized_and_switches_on_delegation_and_modalities() {
+        use maka_agent_facts::configuration::InputModalities;
+
+        let delegating = held(&[
+            SEND_USER,
+            DISMISS_CHOICE,
+            SLEEP,
+            "Read",
+            "VideoView",
+            "ModelList",
+            "SessionCreate",
+            "SessionSend",
+            "ScheduledTask",
+            "DiscoveryMemory",
             settings_tools::GET,
             settings_tools::UPDATE,
             super::super::quick_tools_tools::GET,
             super::super::quick_tools_tools::UPDATE,
         ]);
-        let en = bot_prompt(Language::EN, &full, None);
-        assert!(en.contains("Quick Tools"), "{en}");
-        assert!(en.contains("SettingsGet / QuickToolsSettingsGet"), "{en}");
-        assert!(
-            en.contains("SettingsUpdate / QuickToolsSettingsUpdate"),
-            "{en}"
-        );
-        assert!(en.contains("Settings → Channels"), "{en}");
+        let all_modalities = InputModalities {
+            image: true,
+            audio: true,
+            video: true,
+            pdf: true,
+        };
+        let image_only = InputModalities {
+            image: true,
+            audio: false,
+            video: false,
+            pdf: false,
+        };
+        let text_only = InputModalities {
+            image: false,
+            audio: false,
+            video: false,
+            pdf: false,
+        };
 
-        let zh = bot_prompt(Language::ZH_CN, &full, None);
-        assert!(zh.contains("快捷工具"), "{zh}");
-        assert!(zh.contains("SettingsGet / QuickToolsSettingsGet"), "{zh}");
+        let en_full = bot_prompt(Language::EN, &delegating, Some(all_modalities));
         assert!(
-            zh.contains("SettingsUpdate / QuickToolsSettingsUpdate"),
-            "{zh}"
+            en_full.starts_with(
+                "You are the user's persistent personal Agent in Maka. Here, you can have a soul of your own."
+            ),
+            "{en_full}"
         );
-        assert!(zh.contains("设置 → 通道"), "{zh}");
+        assert!(en_full.contains("SendUser"), "{en_full}");
+        assert!(en_full.contains("sleep"), "{en_full}");
+        assert!(en_full.contains("delegate hands-on work"), "{en_full}");
+        for forbidden in [
+            "ModelList",
+            "VideoView",
+            "DismissChoice",
+            "SettingsGet",
+            "QuickToolsSettingsGet",
+            "DiscoveryMemory",
+            "ScheduledTask",
+            "Settings → Channels",
+            "natively accepts",
+        ] {
+            assert!(
+                !en_full.contains(forbidden),
+                "bot_prompt must not duplicate per-tool instructions ({forbidden}): {en_full}"
+            );
+        }
 
-        let de = bot_prompt(Language::DE, &full, None);
-        assert!(de.contains("Schnelltools"), "{de}");
-        let zh_tw = bot_prompt(Language::ZH_TW, &full, None);
-        assert!(zh_tw.contains("快速工具"), "{zh_tw}");
+        let en_no_del = bot_prompt(Language::EN, &held(&["ScheduledTask"]), None);
+        assert!(en_no_del.contains("cannot delegate"), "{en_no_del}");
+        assert!(!en_no_del.contains("worker sessions"), "{en_no_del}");
 
-        let settings_only = bot_prompt(
-            Language::EN,
-            &held(&[settings_tools::GET, settings_tools::UPDATE]),
-            None,
-        );
-        assert!(settings_only.contains("SettingsGet"), "{settings_only}");
-        assert!(settings_only.contains("SettingsUpdate"), "{settings_only}");
+        let en_partial = bot_prompt(Language::EN, &delegating, Some(image_only));
         assert!(
-            settings_only.contains("Settings → Channels"),
-            "{settings_only}"
+            en_partial
+                .contains("Your current model natively accepts images, not audio, video, PDF."),
+            "{en_partial}"
         );
-        assert!(!settings_only.contains("Quick Tools"), "{settings_only}");
-        assert!(
-            !settings_only.contains("QuickToolsSettings"),
-            "{settings_only}"
-        );
+        assert!(!en_partial.contains("VideoView"), "{en_partial}");
+        assert!(!en_partial.contains("ModelList"), "{en_partial}");
 
-        let readonly = bot_prompt(Language::EN, &held(&[settings_tools::GET]), None);
-        assert!(readonly.contains("SettingsGet"), "{readonly}");
-        assert!(readonly.contains("Settings → Channels"), "{readonly}");
-        assert!(!readonly.contains("Quick Tools"), "{readonly}");
-        assert!(!readonly.contains("SettingsUpdate"), "{readonly}");
-        assert!(!readonly.contains("QuickToolsSettings"), "{readonly}");
-
-        let mismatched_update = bot_prompt(
-            Language::EN,
-            &held(&[settings_tools::GET, super::super::quick_tools_tools::UPDATE]),
-            None,
-        );
+        let en_text_only = bot_prompt(Language::EN, &delegating, Some(text_only));
         assert!(
-            mismatched_update.contains("SettingsGet"),
-            "{mismatched_update}"
-        );
-        assert!(
-            mismatched_update.contains("Settings → Channels"),
-            "{mismatched_update}"
-        );
-        assert!(
-            !mismatched_update.contains("Quick Tools"),
-            "{mismatched_update}"
-        );
-        assert!(
-            !mismatched_update.contains("via QuickToolsSettingsUpdate"),
-            "{mismatched_update}"
+            en_text_only.contains("Your current model accepts text only"),
+            "{en_text_only}"
         );
 
-        let quick_tools_only = bot_prompt(
-            Language::EN,
-            &held(&[super::super::quick_tools_tools::GET]),
-            None,
+        let zh_partial = bot_prompt(Language::ZH_CN, &delegating, Some(image_only));
+        assert!(
+            zh_partial
+                .starts_with("你是用户在 Maka 里的常驻个人 Agent。在这里，你可以有自己的灵魂。"),
+            "{zh_partial}"
         );
         assert!(
-            quick_tools_only.contains("QuickToolsSettingsGet"),
-            "{quick_tools_only}"
+            zh_partial.contains("当前模型原生支持图片，不支持音频、视频、PDF。"),
+            "{zh_partial}"
         );
         assert!(
-            !quick_tools_only.contains("Settings → Channels"),
-            "{quick_tools_only}"
-        );
-        assert!(
-            !quick_tools_only.contains("live state"),
-            "{quick_tools_only}"
+            !zh_partial.contains("Your current model")
+                && !zh_partial.contains("User action queue")
+                && !zh_partial.contains("Worker completion notices"),
+            "zh-CN prompt must not contain hardcoded English patches: {zh_partial}"
         );
 
-        let without_settings = bot_prompt(Language::EN, &held(&["ScheduledTask"]), None);
-        assert!(
-            !without_settings.contains("Settings → Channels"),
-            "{without_settings}"
-        );
-        assert!(
-            !without_settings.contains("SettingsGet"),
-            "{without_settings}"
-        );
-        assert!(
-            !without_settings.contains("SettingsUpdate"),
-            "{without_settings}"
-        );
+        let zh_no_del = bot_prompt(Language::ZH_CN, &[], None);
+        assert!(zh_no_del.contains("当前也无法委派"), "{zh_no_del}");
 
         let ordinary = maka_assistant::prompt::compose(
             maka_agent_ports::preferences::Snapshot {
@@ -2468,97 +2221,6 @@ mod prompt_tests {
             "",
         );
         assert!(!ordinary.text.contains("SendUser"), "{}", ordinary.text);
-        assert!(
-            !ordinary.text.contains("Settings → Channels"),
-            "{}",
-            ordinary.text
-        );
-    }
-
-    #[test]
-    fn bot_prompt_surfaces_modalities_video_view_and_stage_routing_only_when_relevant() {
-        use maka_agent_facts::configuration::InputModalities;
-        let full_tools = held(&[
-            "Read",
-            "VideoView",
-            "ModelList",
-            "SessionCreate",
-            "SessionSend",
-        ]);
-        let image_only = InputModalities {
-            image: true,
-            audio: false,
-            video: false,
-            pdf: false,
-        };
-        let prompt = bot_prompt(Language::EN, &full_tools, Some(image_only));
-        assert!(
-            prompt.contains("natively accepts images inputs, but not audio, video, PDF"),
-            "{prompt}"
-        );
-        assert!(prompt.contains("call VideoView"), "{prompt}");
-        assert!(prompt.contains("inspect timestamped frames."), "{prompt}");
-        assert!(!prompt.contains("with audio"), "{prompt}");
-        assert!(prompt.contains("inspect audio/PDF"), "{prompt}");
-        assert!(prompt.contains("via ModelList"), "{prompt}");
-        assert!(
-            prompt.contains("Read is scoped to Session resources only"),
-            "{prompt}"
-        );
-        assert!(prompt.contains("Stage selections"), "{prompt}");
-
-        let image_and_audio = InputModalities {
-            image: true,
-            audio: true,
-            video: false,
-            pdf: false,
-        };
-        let ia_prompt = bot_prompt(Language::EN, &full_tools, Some(image_and_audio));
-        assert!(
-            ia_prompt.contains("inspect timestamped frames and audio."),
-            "{ia_prompt}"
-        );
-
-        let text_only = InputModalities {
-            image: false,
-            audio: false,
-            video: false,
-            pdf: false,
-        };
-        let text_only_prompt = bot_prompt(Language::EN, &full_tools, Some(text_only));
-        assert!(
-            !text_only_prompt.contains("VideoView"),
-            "text-only model must not be told VideoView is available: {text_only_prompt}"
-        );
-        assert!(
-            text_only_prompt.contains("inspect images/audio/PDF/video"),
-            "text-only model must delegate video too: {text_only_prompt}"
-        );
-
-        let all_modalities = InputModalities {
-            image: true,
-            audio: true,
-            video: true,
-            pdf: true,
-        };
-        let full_modal_prompt = bot_prompt(Language::EN, &full_tools, Some(all_modalities));
-        assert!(
-            !full_modal_prompt.contains("VideoView"),
-            "native-video model must not be advertised VideoView: {full_modal_prompt}"
-        );
-        assert!(
-            !full_modal_prompt.contains("cannot read directly"),
-            "{full_modal_prompt}"
-        );
-        assert!(
-            full_modal_prompt.contains("SendUser attachments"),
-            "{full_modal_prompt}"
-        );
-
-        let minimal = bot_prompt(Language::EN, &held(&["ScheduledTask"]), Some(image_only));
-        assert!(!minimal.contains("VideoView"), "{minimal}");
-        assert!(!minimal.contains("ModelList"), "{minimal}");
-        assert!(!minimal.contains("Stage selections"), "{minimal}");
     }
 
     #[test]
@@ -3889,15 +3551,56 @@ mod prompt_tests {
         );
     }
 
-    #[test]
-    fn bot_prompt_states_action_queue_and_dismiss_choice_principles() {
-        let prompt = bot_prompt(
-            Language::default(),
-            &[SEND_USER.into(), DISMISS_CHOICE.into(), SLEEP.into()],
-            None,
+    #[tokio::test]
+    async fn bot_and_settings_tool_descriptions_own_their_contracts() {
+        let (_dir, _store, bot) = temp_bot_store("tool_desc_").await;
+        let defs = bot.tools();
+        let send_user = defs
+            .iter()
+            .find(|t| t.definition.name == SEND_USER)
+            .expect("SendUser registered");
+        assert!(
+            send_user.definition.description.contains("1-option card")
+                && send_user.definition.description.contains("immutable"),
+            "{}",
+            send_user.definition.description
         );
-        assert!(prompt.contains("1-8 options"), "{prompt}");
-        assert!(prompt.contains("DismissChoice"), "{prompt}");
+        let dismiss = defs
+            .iter()
+            .find(|t| t.definition.name == DISMISS_CHOICE)
+            .expect("DismissChoice registered");
+        assert!(
+            dismiss.definition.description.contains("SendUser"),
+            "{}",
+            dismiss.definition.description
+        );
+
+        let settings_defs = settings_tools::declarations();
+        let settings_get = settings_defs
+            .iter()
+            .find(|t| t.definition.name == settings_tools::GET)
+            .expect("SettingsGet registered");
+        assert!(
+            settings_get
+                .definition
+                .description
+                .contains("Settings → Channels"),
+            "{}",
+            settings_get.definition.description
+        );
+        let quick_tools_defs = super::super::quick_tools_tools::declarations();
+        let qt_get = quick_tools_defs
+            .iter()
+            .find(|t| t.definition.name == super::super::quick_tools_tools::GET)
+            .expect("QuickToolsSettingsGet registered");
+        assert!(
+            qt_get
+                .definition
+                .description
+                .contains("instead of guessing"),
+            "{}",
+            qt_get.definition.description
+        );
     }
 
     #[tokio::test]

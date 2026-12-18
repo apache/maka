@@ -122,7 +122,7 @@ pub(in crate::owner) fn declarations() -> Vec<ToolRegistration> {
     [
         (
             GET,
-            "Read current non-sensitive Maka application settings (personalization, language, memory, workspace instructions, composer predictions, compaction prompt, shell titles, and recommendation toggles), a redacted messaging channels summary (channel kinds and account/connection/pairing counts only, never credentials or PII), and the current revision for optimistic concurrency.",
+            "Read current non-sensitive Maka application settings (personalization, language, memory, workspace instructions, composer predictions, compaction prompt, shell titles, and recommendation toggles), a redacted messaging channels summary (channel kinds and account/connection/pairing counts only, never credentials or PII), and the current revision for optimistic concurrency. Call this before answering questions about enabling or configuring Maka settings or IM channels instead of guessing; for IM channels requiring credentials or QR sign-in, direct the user to Settings → Channels.",
             schema_for::<GetInput>(),
             ToolSemantics::Parallel,
         ),
