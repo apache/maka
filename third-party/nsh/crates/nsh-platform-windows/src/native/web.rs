@@ -2263,6 +2263,48 @@ impl WebItem {
         }
     }
 
+    /// Updates WebView2's rasterization scale whenever the host window's DPI
+    /// scale changes.
+    fn sync_rasterization_scale(&self, controller: &ICoreWebView2Controller) {
+        let scale = self.scale();
+        if self.raster.replace(scale) != scale
+            && let Ok(c) = controller.cast::<ICoreWebView2Controller3>()
+        {
+            // SAFETY: WebView2 call on the live controller, on its thread.
+            let _ = unsafe { c.SetRasterizationScale(scale as f64) };
+        }
+    }
+
+    /// Whether this web view is currently hosted inside `hwnd`.
+    pub(crate) fn is_hosted_in(&self, hwnd: HWND) -> bool {
+        self.host.get().is_some_and(|(_, h)| h == hwnd)
+    }
+
+    /// Tells WebView2 that its host window moved on screen so popups
+    /// (`<select>`, autofill, IME candidate windows) follow the new position.
+    pub(crate) fn parent_moved(&self) {
+        if self.bounds.get().is_none() {
+            return;
+        }
+        let Some(controller) = self.controller.borrow().clone() else {
+            return;
+        };
+        // SAFETY: WebView2 call on the live controller, on its thread.
+        let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
+    }
+
+    /// Refreshes the rasterization scale after a host DPI change even when
+    /// client-relative physical bounds remain unchanged.
+    pub(crate) fn dpi_changed(&self) {
+        if self.bounds.get().is_none() {
+            return;
+        }
+        let Some(controller) = self.controller.borrow().clone() else {
+            return;
+        };
+        self.sync_rasterization_scale(&controller);
+    }
+
     /// Gives the controller the bounds, visibility and scale of where the
     /// last frame put the page.
     fn place(&self) {
@@ -2273,17 +2315,15 @@ impl WebItem {
         let bounds = at.map(|p| p.bounds());
         let before = self.bounds.replace(bounds);
         if before == bounds {
+            if bounds.is_some() {
+                self.sync_rasterization_scale(&controller);
+            }
             return;
         }
         // SAFETY: WebView2 calls on the live controller, on its thread.
         unsafe {
             if let Some(b) = bounds {
-                let scale = self.scale();
-                if self.raster.replace(scale) != scale
-                    && let Ok(c) = controller.cast::<ICoreWebView2Controller3>()
-                {
-                    let _ = c.SetRasterizationScale(scale as f64);
-                }
+                self.sync_rasterization_scale(&controller);
                 let _ = controller.SetBounds(b);
                 if before.is_none() {
                     let _ = controller.SetIsVisible(true);

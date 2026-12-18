@@ -769,6 +769,52 @@ pub(crate) fn take_keyboard(surface: &Surface, window: NodeId) {
     crate::window::reclaim_keyboard(hwnd);
 }
 
+/// Notifies visible WebView2 controllers hosted in `hwnd` that their host
+/// window moved on screen so WebView2 popups and IME candidate windows follow.
+pub(crate) fn window_position_changed(surface: &Surface, hwnd: HWND) {
+    #[cfg(feature = "webview")]
+    {
+        let items: Vec<_> = surface
+            .native
+            .hosts
+            .borrow()
+            .values()
+            .filter_map(|host| match host {
+                Host::Web(item) if item.is_hosted_in(hwnd) => Some(item.clone()),
+                _ => None,
+            })
+            .collect();
+        for item in items {
+            item.parent_moved();
+        }
+    }
+    #[cfg(not(feature = "webview"))]
+    let _ = (surface, hwnd);
+}
+
+/// Refreshes WebView2 rasterization scale for visible pages hosted in `hwnd`
+/// after a DPI change, even when client-relative physical bounds are unchanged.
+pub(crate) fn dpi_changed(surface: &Surface, hwnd: HWND) {
+    #[cfg(feature = "webview")]
+    {
+        let items: Vec<_> = surface
+            .native
+            .hosts
+            .borrow()
+            .values()
+            .filter_map(|host| match host {
+                Host::Web(item) if item.is_hosted_in(hwnd) => Some(item.clone()),
+                _ => None,
+            })
+            .collect();
+        for item in items {
+            item.dpi_changed();
+        }
+    }
+    #[cfg(not(feature = "webview"))]
+    let _ = (surface, hwnd);
+}
+
 /// The web view of node `id`.
 #[cfg(feature = "webview")]
 fn web_item(surface: &Surface, id: NodeId) -> Option<Rc<web::WebItem>> {
