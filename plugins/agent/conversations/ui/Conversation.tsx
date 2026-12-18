@@ -38,6 +38,7 @@ import {
   unsettledSends,
   workingRowActive,
 } from './sendReceipt';
+import { resolveConversationHeaderWorkspace } from './botWorkspaceUi';
 import { createHistoryPrefetch, HISTORY_LOOKAHEAD_VIEWPORTS } from './historyPrefetch';
 import { quietWaits, retrying, waitActivity } from './runWaits';
 import { ConversationSkeleton } from '../../../../products/maka/workbench/app/Loading';
@@ -730,6 +731,10 @@ export function Conversation(props: ConversationProps) {
   let workspaceCheck = 0;
   const refreshWorkspace = async () => {
     const check = ++workspaceCheck;
+    if (props.botSession?.() === sessionId) {
+      workspaceUnavailable.set(false);
+      return;
+    }
     const available = await host.query('agent', 'sessionWorkspaceAvailable', { sessionId });
     if (alive && check === workspaceCheck) workspaceUnavailable.set(!available);
   };
@@ -4935,7 +4940,14 @@ export function Conversation(props: ConversationProps) {
         });
     } catch (reason) {
       if (alive && errorMessage(reason) === 'agent_workspace_unavailable') {
-        sendError(id, new UiError('Not sent. Choose a workspace, then retry.'));
+        sendError(
+          id,
+          new UiError(
+            props.botSession?.() === sessionId
+              ? 'Bot workspace is unavailable. Check your home folder or restart Bot, then retry.'
+              : 'Not sent. Choose a workspace, then retry.',
+          ),
+        );
         void refreshWorkspace().catch(report);
       } else {
         sendError(id, reason);
@@ -5385,8 +5397,9 @@ export function Conversation(props: ConversationProps) {
         ?.entries.filter((entry) => entry.kind === 'followup')
         .map((entry) => entry.messageId),
     );
+    const isBot = props.botSession?.() === sessionId;
     for (const original of unresolved()) {
-      const receiptFailure = sendReceiptFailure(original.receipt);
+      const receiptFailure = sendReceiptFailure(original.receipt, { isBot });
       const cancelled = sendDeliveries().get(original.id) === 'cancelled';
       const canRetry = cancelled || original.abandoned || receiptFailure?.retryable === true;
       const failed = canRetry || receiptFailure !== null;
@@ -8277,6 +8290,17 @@ export function Conversation(props: ConversationProps) {
         <MessageSelectionBar controller={batchExport} />
       </View>
     );
+  const headerWorkspace = computed(() =>
+    resolveConversationHeaderWorkspace({
+      isBotHeader: isBotHeader(),
+      isTerminal: platform.idiom === 'terminal',
+      empty: ownHandle.empty(),
+      workspace: workspace(),
+      files: props.files,
+      filesOpener: props.filesOpener,
+      stage: props.stage?.(),
+    }),
+  );
   return (
     <View
       onFocusIn={() => focused.set(true)}
@@ -8312,10 +8336,10 @@ export function Conversation(props: ConversationProps) {
             props.botHeaderSlot?.()
           )
         }
-        workspace={workspace()}
+        workspace={headerWorkspace().workspace}
         commands={props.commands}
         browser={props.browser()}
-        files={props.files}
+        files={headerWorkspace().files}
         role={
           permissions.snapshot()?.appliedRole && props.openRole
             ? {
@@ -8328,7 +8352,7 @@ export function Conversation(props: ConversationProps) {
               }
             : undefined
         }
-        filesOpener={props.filesOpener}
+        filesOpener={headerWorkspace().filesOpener}
         inspector={
           platform.idiom === 'terminal' || ownHandle.empty()
             ? undefined
@@ -8340,7 +8364,7 @@ export function Conversation(props: ConversationProps) {
                 },
               }
         }
-        stage={platform.idiom === 'terminal' || ownHandle.empty() ? undefined : props.stage?.()}
+        stage={headerWorkspace().stage}
         actions={
           isBotHeader() && props.restartBot ? (
             <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
@@ -8881,12 +8905,12 @@ export function Conversation(props: ConversationProps) {
             >
               <SessionInspector
                 sessionId={sessionId}
-                workspacePath={workspace() || undefined}
+                workspacePath={isBotHeader() ? undefined : workspace() || undefined}
                 floating={!inspectorSideBySide()}
                 assetsFocusTick={assetsFocusTick}
-                activeWorktree={props.activeWorktree}
-                selectWorktree={props.selectWorktree}
-                sources={props.sources}
+                activeWorktree={isBotHeader() ? undefined : props.activeWorktree}
+                selectWorktree={isBotHeader() ? undefined : props.selectWorktree}
+                sources={isBotHeader() ? undefined : props.sources}
                 answerSources={inspectorSources}
                 links={inspectorLinks}
                 scanError={assetsScanError}
@@ -8895,12 +8919,14 @@ export function Conversation(props: ConversationProps) {
                 jumpToAsset={jumpToAsset}
                 openLink={openLink}
                 openChanges={
-                  props.openChangesWithWorktree ??
-                  (props.changes ? () => props.changes!() : undefined)
+                  isBotHeader()
+                    ? undefined
+                    : (props.openChangesWithWorktree ??
+                      (props.changes ? () => props.changes!() : undefined))
                 }
-                openFiles={props.files}
-                openLaunchpad={props.openLaunchpad}
-                openPullRequest={props.openPullRequest}
+                openFiles={isBotHeader() ? undefined : props.files}
+                openLaunchpad={isBotHeader() ? undefined : props.openLaunchpad}
+                openPullRequest={isBotHeader() ? undefined : props.openPullRequest}
               />
             </View>
           </View>

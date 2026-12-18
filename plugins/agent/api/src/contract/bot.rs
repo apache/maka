@@ -26,8 +26,8 @@ use super::*;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentBotOpen")]
 pub struct BotOpen {
-    /// Where the Bot Session is created on first use. Absent: the Host's default
-    /// filesystem root (home directory when available), so opening the Bot never needs another conversation.
+    /// Deprecated wire field retained for client compatibility; ignored on Bot creation
+    /// because the Bot workspace is always fixed to the user's home directory.
     #[serde(default)]
     pub workspace: Option<WorkspaceSelection>,
     #[serde(default)]

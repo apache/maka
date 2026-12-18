@@ -1395,12 +1395,33 @@ impl Owner {
                 (prepared.workspace, Some(prepared.project), None)
             }
             WorkspaceSelection::Directory { path } => {
-                let Some(prepared) = self.create_project_workspace(&path).await? else {
-                    return Ok(creation::PreparedCreation::Rejected(
-                        Rejection::WorkspaceUnavailable,
-                    ));
-                };
-                (prepared.workspace, Some(prepared.project), None)
+                if matches!(purpose, creation::Purpose::Bot { .. }) {
+                    let root = self
+                        .store
+                        .owned_root()
+                        .map_err(|_| "agent_root_unavailable")?;
+                    let Some(workspace) = workspace::initialize(
+                        &path,
+                        self.home.as_deref(),
+                        &self.managed_worktrees,
+                        root.canonical_path(),
+                        root.control_directory(),
+                    )
+                    .await?
+                    else {
+                        return Ok(creation::PreparedCreation::Rejected(
+                            Rejection::WorkspaceUnavailable,
+                        ));
+                    };
+                    (workspace, None, None)
+                } else {
+                    let Some(prepared) = self.create_project_workspace(&path).await? else {
+                        return Ok(creation::PreparedCreation::Rejected(
+                            Rejection::WorkspaceUnavailable,
+                        ));
+                    };
+                    (prepared.workspace, Some(prepared.project), None)
+                }
             }
             WorkspaceSelection::Session { session_id } => {
                 if !self.owns(&session_id) {

@@ -53,6 +53,7 @@ import {
   hasOpenModalSurface,
   WindowDialog,
 } from '../../../../products/maka/workbench/app/ModalDialog';
+import { resolveSessionWorkspaceCommands } from './botWorkspaceUi';
 import { CompactComposer } from './CompactComposer';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import {
@@ -1443,6 +1444,7 @@ export function createConversationUi(
     }
   };
   const chooseSessionWorkspace = async (owner: ConversationHandle) => {
+    if (owner.sessionId === botSession()) return;
     try {
       const { session } = await owner.refresh();
       if (handle() === owner && !session.archived)
@@ -2023,6 +2025,14 @@ export function createConversationUi(
     const botId = botSession();
     return Boolean(botId) && selected() === botId;
   });
+  const sessionWorkspaceUi = computed(() =>
+    resolveSessionWorkspaceCommands({
+      isBotSession: isBotSession(),
+      hasHandle: handle() !== null,
+      hasWorkspace: workspace() !== null,
+      workspaceUnavailable: Boolean(handle()?.workspaceUnavailable()),
+    }),
+  );
   effect(() => {
     const bot = isBotSession();
     const lost = connectionLost();
@@ -2413,6 +2423,7 @@ export function createConversationUi(
     await browsing.refresh();
   };
   const commandWorkspace = (context: ActionContext) => {
+    if (context.sessionId && context.sessionId === botSession()) return;
     if (closeCommand(context)) void openWorkspacePicker(context.sessionId);
   };
   const commandModels = (context: ActionContext) => {
@@ -2428,6 +2439,7 @@ export function createConversationUi(
       open({ kind: 'settings', sessionId: context.sessionId, page: 'connections' });
   };
   const commandFiles = (context: ActionContext) => {
+    if (context.sessionId && context.sessionId === botSession()) return;
     if (closeCommand(context) && context.sessionId)
       resources.openFiles({ sessionId: context.sessionId });
   };
@@ -4140,7 +4152,7 @@ export function createConversationUi(
 
       const request = (
         <View style={{ minHeight: 0, flexShrink: 1 }}>
-          <If when={handle()?.workspaceUnavailable()}>
+          <If when={sessionWorkspaceUi().showWorkspaceUnavailableBanner}>
             <InlineCallout
               tone="warning"
               message={tr('The workspace for this task is unavailable.')}
@@ -4870,6 +4882,7 @@ export function createConversationUi(
                     id: 'workspace',
                     sessionId: selected(),
                   })}
+                  hideWorkspace={() => sessionWorkspaceUi().hideComposerWorkspace}
                   usageLimits={
                     platform.idiom === 'terminal' ? undefined : (
                       <ComposerUsageLimits
@@ -5191,7 +5204,10 @@ export function createConversationUi(
       if (!shell() || reloading()) return false;
       // A side pane holds one open conversation; navigation belongs to the main pane.
       if (side && ['new', 'workspace', 'browse', 'sessions'].includes(id)) return false;
-      if (id === 'files') return handle() !== null && workspace() !== null;
+      if (id === 'workspace' || id === 'files') {
+        const policy = sessionWorkspaceUi();
+        return id === 'workspace' ? policy.allowWorkspaceCommand : policy.allowFilesCommand;
+      }
       if (id === 'bot') return true;
       if (id === 'goal') return handle()?.goal.view()?.enabled ?? pendingWorkspace() !== null;
       if (['compact', 'latest', 'history-focus', 'activity-focus'].includes(id))

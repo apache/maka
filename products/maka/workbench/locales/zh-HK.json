@@ -48,6 +48,7 @@
   "Binary file · {bytes} bytes. A text preview is unavailable.": "二進制檔案 · {bytes} 位元組，無法顯示文字預覽。",
   "Binary file. A text diff is unavailable.": "二進制檔案，無法顯示文字差異。",
   "Bot shortcuts and active tasks": "Bot 快捷提示詞與執行中的任務",
+  "Bot workspace is unavailable. Check your home folder or restart Bot, then retry.": "Bot 工作區不可用。請檢查主目錄或重啟 Bot 後重試。",
   "Browse folder {name}": "瀏覽檔案夾 {name}",
   "Browser file uploads for this session": "此對話的瀏覽器檔案上載權限",
   "Browsing history for this browser profile": "此瀏覽器設定檔的瀏覽記錄權限",

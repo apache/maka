@@ -39,6 +39,7 @@ fn home(path: &Path) -> sources::CapturedSource {
     let policy = Arc::new(Policy::uniform(Access::Read).compile().unwrap());
     sources::home(path.to_str().unwrap(), policy)
         .unwrap()
+        .1
         .into_iter()
         .find(|source| source.location == Some(LocationId::UserMaka))
         .unwrap()

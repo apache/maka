@@ -1005,9 +1005,6 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
         </If>
         <If when={!editing() && snapshot() !== null}>
           <View style={{ gap: 4 }}>
-            <Text style={{ ...captionTextStyle, color: C.secondary, userSelect: 'text' }}>
-              {tr('Discovery workspace')}: {snapshot()!.target.workspace.path}
-            </Text>
             <Text style={{ ...captionTextStyle, color: C.secondary }}>
               {tr('Discovery permissions')}:{' '}
               {resolvedWorkerTools() === 'session'
@@ -1093,20 +1090,6 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
             </If>
           </View>
           <View style={formDivider()}>
-            <View style={formRow}>
-              <Text style={formLabel()}>{tr('Workspace')}</Text>
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  flexShrink: 1,
-                  textAlign: 'right',
-                  color: C.secondary,
-                  userSelect: 'text',
-                }}
-              >
-                {formTarget()?.workspace.path ?? '—'}
-              </Text>
-            </View>
             <DiscoveryModelField
               host={props.host}
               model={formModel()?.model ?? basis()?.model ?? null}
