@@ -20,9 +20,10 @@ use nsh_core::{
 use windows::{
     Win32::{
         Foundation::{
-            E_FAIL, E_OUTOFMEMORY, ERROR_ACCESS_DENIED, ERROR_BAD_FORMAT, ERROR_CANCELLED,
-            ERROR_DLL_NOT_FOUND, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION,
-            ERROR_NOT_ENOUGH_MEMORY, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, HWND,
+            E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, ERROR_ACCESS_DENIED, ERROR_BAD_FORMAT,
+            ERROR_CANCELLED, ERROR_DLL_NOT_FOUND, ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE,
+            ERROR_NO_ASSOCIATION, ERROR_NOT_ENOUGH_MEMORY, ERROR_PATH_NOT_FOUND,
+            ERROR_SHARING_VIOLATION, HWND, MAX_PATH,
         },
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -144,74 +145,166 @@ fn answer(id: u32, owner: HWND, request: &FileRequest) -> EventPayload {
     }
 }
 
+/// Strips a Windows verbatim prefix (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share...` -> `\\server\share...`) only when the plain Win32
+/// path names the exact same filesystem target (matching `nsh-core`'s
+/// `access::without_verbatim_prefix` rules: `< MAX_PATH` UTF-16 code units,
+/// valid root, and no empty, `.`, `..`, `/`-bearing, trailing-dot/space, or
+/// DOS-device components).
+fn plain_from_verbatim(units: &[u16]) -> Option<Vec<u16>> {
+    const BACKSLASH: u16 = b'\\' as u16;
+    const SLASH: u16 = b'/' as u16;
+    const QUESTION: u16 = b'?' as u16;
+    const DOT: u16 = b'.' as u16;
+    const SPACE: u16 = b' ' as u16;
+    const COLON: u16 = b':' as u16;
+
+    if units.len() < 4
+        || units[0] != BACKSLASH
+        || units[1] != BACKSLASH
+        || units[2] != QUESTION
+        || units[3] != BACKSLASH
+    {
+        return None;
+    }
+
+    let rest = &units[4..];
+    let (plain, tail, is_unc) = if rest.len() >= 4
+        && matches!(rest[0], 0x55 | 0x75)
+        && matches!(rest[1], 0x4E | 0x6E)
+        && matches!(rest[2], 0x43 | 0x63)
+        && rest[3] == BACKSLASH
+    {
+        let unc = &rest[4..];
+        let mut out = Vec::with_capacity(unc.len() + 2);
+        out.push(BACKSLASH);
+        out.push(BACKSLASH);
+        out.extend_from_slice(unc);
+        (out, unc, true)
+    } else if rest.len() >= 3
+        && u8::try_from(rest[0]).is_ok_and(|b| b.is_ascii_alphabetic())
+        && rest[1] == COLON
+        && rest[2] == BACKSLASH
+    {
+        (rest.to_vec(), &rest[3..], false)
+    } else {
+        return None;
+    };
+
+    if plain.len() >= MAX_PATH as usize {
+        return None;
+    }
+
+    let tail = tail.strip_suffix(&[BACKSLASH]).unwrap_or(tail);
+    if is_unc {
+        // UNC requires non-empty `server\share` (or `server\share\...`).
+        let mut parts = tail.split(|&u| u == BACKSLASH);
+        if parts.next().is_none_or(<[u16]>::is_empty) || parts.next().is_none_or(<[u16]>::is_empty)
+        {
+            return None;
+        }
+    }
+
+    let is_dos_device = |comp: &[u16]| {
+        let stem = comp.split(|&u| u == DOT).next().unwrap_or(comp);
+        let trimmed = match stem.iter().rposition(|&u| u != SPACE) {
+            Some(last) => &stem[..=last],
+            None => &[],
+        };
+        let eq_ascii = |lit: &[u8]| {
+            trimmed.len() == lit.len()
+                && trimmed
+                    .iter()
+                    .zip(lit)
+                    .all(|(&u, &b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
+        };
+        if [&b"CON"[..], b"PRN", b"AUX", b"NUL", b"CONIN$", b"CONOUT$"]
+            .into_iter()
+            .any(eq_ascii)
+        {
+            return true;
+        }
+        trimmed.len() == 4
+            && (trimmed[..3]
+                .iter()
+                .zip(b"COM")
+                .all(|(&u, &b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
+                || trimmed[..3]
+                    .iter()
+                    .zip(b"LPT")
+                    .all(|(&u, &b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b))))
+            && matches!(
+                trimmed[3],
+                0x31..=0x39 | 0x00B9 | 0x00B2 | 0x00B3 // '1'..='9', '¹', '²', '³'
+            )
+    };
+
+    let valid_component = |comp: &[u16]| {
+        !comp.is_empty()
+            && comp != [DOT]
+            && comp != [DOT, DOT]
+            && !comp.contains(&SLASH)
+            && !comp.ends_with(&[DOT])
+            && !comp.ends_with(&[SPACE])
+            && !is_dos_device(comp)
+    };
+
+    if !tail.is_empty() && !tail.split(|&u| u == BACKSLASH).all(valid_component) {
+        return None;
+    }
+
+    Some(plain)
+}
+
 /// Normalizes `path` for Win32 shell APIs (`ShellExecuteW`, `ILCreateFromPathW`,
 /// `SHCreateItemFromParsingName`), which reject `\\?\` verbatim prefixes and
 /// forward slashes.
-fn shell_path(path: &Path) -> HSTRING {
+///
+/// Verbatim (`\\?\`) paths are stripped only when the plain Win32 spelling is
+/// guaranteed to refer to the exact same filesystem target; non-equivalent or
+/// over-`MAX_PATH` verbatim paths fail explicitly instead of silently retargeting.
+fn shell_path(path: &Path) -> windows::core::Result<HSTRING> {
     use std::os::windows::ffi::OsStrExt;
 
     const BACKSLASH: u16 = b'\\' as u16;
     const SLASH: u16 = b'/' as u16;
     const QUESTION: u16 = b'?' as u16;
     const DOT: u16 = b'.' as u16;
-    const COLON: u16 = b':' as u16;
 
     let units: Vec<u16> = path.as_os_str().encode_wide().collect();
 
-    // Verbatim UNC: `\\?\UNC\server\share...` -> `\\server\share...`
-    if units.len() >= 8
-        && units[0] == BACKSLASH
-        && units[1] == BACKSLASH
-        && units[2] == QUESTION
-        && units[3] == BACKSLASH
-        && matches!(units[4], 0x55 | 0x75)
-        && matches!(units[5], 0x4E | 0x6E)
-        && matches!(units[6], 0x43 | 0x63)
-        && units[7] == BACKSLASH
-    {
-        let mut out = Vec::with_capacity(units.len() - 6);
-        out.push(BACKSLASH);
-        out.push(BACKSLASH);
-        out.extend(
-            units[8..]
-                .iter()
-                .map(|&u| if u == SLASH { BACKSLASH } else { u }),
-        );
-        return HSTRING::from_wide(&out);
-    }
-
-    // Verbatim disk: `\\?\C:\...` or `\\?\C:` -> `C:\...` or `C:`
-    if units.len() >= 6
-        && units[0] == BACKSLASH
-        && units[1] == BACKSLASH
-        && units[2] == QUESTION
-        && units[3] == BACKSLASH
-        && u8::try_from(units[4]).is_ok_and(|b| b.is_ascii_alphabetic())
-        && units[5] == COLON
-        && (units.len() == 6 || units[6] == BACKSLASH)
-    {
-        let normalized: Vec<u16> = units[4..]
-            .iter()
-            .map(|&u| if u == SLASH { BACKSLASH } else { u })
-            .collect();
-        return HSTRING::from_wide(&normalized);
-    }
-
-    // Leave other verbatim (`\\?\Volume{...}\...`) or Win32 device (`\\.\...`) paths untouched.
     if units.len() >= 4
         && units[0] == BACKSLASH
         && units[1] == BACKSLASH
-        && (units[2] == QUESTION || units[2] == DOT)
+        && units[2] == QUESTION
         && units[3] == BACKSLASH
     {
-        return HSTRING::from_wide(&units);
+        if let Some(plain) = plain_from_verbatim(&units) {
+            return Ok(HSTRING::from_wide(&plain));
+        }
+        return Err(windows::core::Error::new(
+            E_INVALIDARG,
+            "Windows shell APIs cannot safely address this verbatim path",
+        ));
+    }
+
+    if units.len() >= 4
+        && units[0] == BACKSLASH
+        && units[1] == BACKSLASH
+        && units[2] == DOT
+        && units[3] == BACKSLASH
+    {
+        return Err(windows::core::Error::new(
+            E_INVALIDARG,
+            "Windows shell APIs cannot address device paths",
+        ));
     }
 
     let normalized: Vec<u16> = units
         .into_iter()
         .map(|u| if u == SLASH { BACKSLASH } else { u })
         .collect();
-    HSTRING::from_wide(&normalized)
+    Ok(HSTRING::from_wide(&normalized))
 }
 
 /// Maps a failing `ShellExecuteW` return code (`<= 32`) to a non-OK `Error`.
@@ -231,16 +324,11 @@ fn shell_execute_error(code: usize) -> windows::core::Error {
     if let Some(err) = win32 {
         return windows::core::Error::from_hresult(HRESULT::from_win32(err.0));
     }
-    let thread = windows::core::Error::from_thread();
-    if thread.code().is_err() {
-        thread
-    } else {
-        windows::core::Error::new(E_FAIL, format!("ShellExecuteW failed with code {code}"))
-    }
+    windows::core::Error::new(E_FAIL, format!("ShellExecuteW failed with code {code}"))
 }
 
 fn item(path: &Path) -> windows::core::Result<IShellItem> {
-    let target = shell_path(path);
+    let target = shell_path(path)?;
     // SAFETY: a NUL-terminated path that outlives the call.
     unsafe { SHCreateItemFromParsingName(&target, None) }
 }
@@ -417,7 +505,7 @@ fn pick_save_path(owner: HWND, request: &SaveDialog) -> windows::core::Result<Op
 
 /// Opens `path` with its default app (its `open` verb).
 fn open(path: &Path) -> windows::core::Result<()> {
-    let target = shell_path(path);
+    let target = shell_path(path)?;
     // SAFETY: plain call with valid NUL-terminated strings.
     let instance = unsafe {
         ShellExecuteW(
@@ -440,7 +528,13 @@ fn open(path: &Path) -> windows::core::Result<()> {
 
 /// Shows `path` selected in File Explorer.
 fn reveal(path: &Path) -> windows::core::Result<()> {
-    let target = shell_path(path);
+    let target = shell_path(path)?;
+    if target.len() >= MAX_PATH as usize {
+        return Err(windows::core::Error::new(
+            HRESULT::from_win32(ERROR_FILENAME_EXCED_RANGE.0),
+            "path exceeds the Windows Explorer MAX_PATH limit",
+        ));
+    }
     // SAFETY: the ID list made of a NUL-terminated path is freed after the
     // call that reads it; with no items, the shell selects the item the
     // list names.
@@ -490,47 +584,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shell_path_normalizes_verbatim_and_forward_slash_paths() {
+    fn shell_path_normalizes_safe_verbatim_and_forward_slash_paths() {
         assert_eq!(
-            shell_path(Path::new(r"C:/Users/alice/demo.txt")).to_string_lossy(),
+            shell_path(Path::new(r"C:/Users/alice/demo.txt"))
+                .unwrap()
+                .to_string_lossy(),
             r"C:\Users\alice\demo.txt"
         );
         assert_eq!(
-            shell_path(Path::new("//server/share/dir/demo.txt")).to_string_lossy(),
+            shell_path(Path::new("//server/share/dir/demo.txt"))
+                .unwrap()
+                .to_string_lossy(),
             r"\\server\share\dir\demo.txt"
         );
         assert_eq!(
-            shell_path(Path::new(r"\\?\C:\Users\alice\demo.txt")).to_string_lossy(),
+            shell_path(Path::new(r"\\?\C:\Users\alice\demo.txt"))
+                .unwrap()
+                .to_string_lossy(),
             r"C:\Users\alice\demo.txt"
         );
         assert_eq!(
-            shell_path(Path::new(r"\\?\C:\Users\alice/demo.txt")).to_string_lossy(),
-            r"C:\Users\alice\demo.txt"
+            shell_path(Path::new(r"\\?\C:\")).unwrap().to_string_lossy(),
+            r"C:\"
         );
-        assert_eq!(shell_path(Path::new(r"\\?\C:")).to_string_lossy(), r"C:");
         assert_eq!(
-            shell_path(Path::new(r"\\?\UNC\server\share\dir\demo.txt")).to_string_lossy(),
+            shell_path(Path::new(r"\\?\UNC\server\share\dir\demo.txt"))
+                .unwrap()
+                .to_string_lossy(),
             r"\\server\share\dir\demo.txt"
         );
         assert_eq!(
-            shell_path(Path::new(r"\\?\UNC\server\share\dir/demo.txt")).to_string_lossy(),
-            r"\\server\share\dir\demo.txt"
-        );
-        assert_eq!(
-            shell_path(Path::new(r"\\?\unc\server\share\demo.txt")).to_string_lossy(),
+            shell_path(Path::new(r"\\?\unc\server\share\demo.txt"))
+                .unwrap()
+                .to_string_lossy(),
             r"\\server\share\demo.txt"
         );
-        assert_eq!(
-            shell_path(Path::new(
-                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\a.txt"
-            ))
-            .to_string_lossy(),
-            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\a.txt"
-        );
-        assert_eq!(
-            shell_path(Path::new(r"\\.\pipe\maka")).to_string_lossy(),
-            r"\\.\pipe\maka"
-        );
+    }
+
+    #[test]
+    fn shell_path_rejects_non_equivalent_verbatim_and_device_paths() {
+        let over_max = format!(r"\\?\C:\{}file.txt", "segment_0123456789\\".repeat(15));
+        for unsafe_path in [
+            r"\\?\C:\work\report.",
+            r"\\?\C:\work\report ",
+            r"\\?\C:\work\NUL.txt",
+            r"\\?\C:\work\COM1",
+            r"\\?\C:\work\COM¹.txt",
+            r"\\?\C:\work\..\a.txt",
+            r"\\?\C:\work\.\a.txt",
+            r"\\?\C:\work\a/b.txt",
+            r"\\?\C:/Users/alice/demo.txt",
+            r"\\?\C:",
+            r"\\?\C:\work\\a.txt",
+            r"\\?\UNC\server",
+            r"\\?\UNC\server\share\dir/demo.txt",
+            r"\\?\UNC\server\share\report.",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\a.txt",
+            r"\\.\pipe\maka",
+            over_max.as_str(),
+        ] {
+            let err = shell_path(Path::new(unsafe_path)).unwrap_err();
+            assert_eq!(
+                err.code(),
+                E_INVALIDARG,
+                "expected E_INVALIDARG for {unsafe_path:?}, got {err}"
+            );
+        }
     }
 
     #[test]
@@ -552,11 +671,11 @@ mod tests {
             HRESULT::from_win32(ERROR_NO_ASSOCIATION.0)
         );
         assert_eq!(shell_execute_error(0).code(), E_OUTOFMEMORY);
-        assert!(shell_execute_error(29).code().is_err());
+        assert_eq!(shell_execute_error(29).code(), E_FAIL);
     }
 
     #[test]
-    fn shell_apis_accept_normalized_forward_slash_and_verbatim_paths() {
+    fn shell_apis_accept_normalized_paths_and_reject_over_max_path_reveal() {
         let dir =
             std::env::temp_dir().join(format!("nsh_file_requests_probe_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -575,14 +694,10 @@ mod tests {
                 .to_owned()
         };
         let forward = PathBuf::from(stripped.replace('\\', "/"));
-        let canonical_dir_slash_file = PathBuf::from(format!(
-            "{}/sample.txt",
-            canonical.parent().unwrap().display()
-        ));
 
         with_com(|| {
-            for candidate in [&canonical, &forward, &canonical_dir_slash_file] {
-                let target = shell_path(candidate);
+            for candidate in [&canonical, &forward] {
+                let target = shell_path(candidate).unwrap();
                 // SAFETY: `ILCreateFromPathW` returns an owned PIDL freed immediately.
                 unsafe {
                     let pidl = ILCreateFromPathW(&target);
@@ -604,6 +719,20 @@ mod tests {
                 err.code().is_err(),
                 "reveal error must never be S_OK: {err}"
             );
+
+            // Paths exceeding MAX_PATH (260 UTF-16 code units including NUL) fail cleanly
+            // without violating ILCreateFromPathW's MAX_PATH contract.
+            let long_plain = format!(r"C:\{}sample.txt", "segment_0123456789\\".repeat(15));
+            assert!(long_plain.encode_utf16().count() >= MAX_PATH as usize);
+            let long_plain_err = reveal(Path::new(&long_plain)).unwrap_err();
+            assert_eq!(
+                long_plain_err.code(),
+                HRESULT::from_win32(ERROR_FILENAME_EXCED_RANGE.0)
+            );
+
+            let long_verbatim = format!(r"\\?\{long_plain}");
+            let long_verbatim_err = reveal(Path::new(&long_verbatim)).unwrap_err();
+            assert_eq!(long_verbatim_err.code(), E_INVALIDARG);
         })
         .unwrap();
 
