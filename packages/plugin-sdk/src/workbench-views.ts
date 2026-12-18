@@ -94,6 +94,8 @@ export interface ConversationShell {
 export interface SideQuestionRequest {
   /** The passages it asks about. */
   readonly quotes: readonly QuoteRef[];
+  /** Optional vertical page coordinate (px) where the side chat was triggered. */
+  readonly anchorTop?: number;
   /** Creates the side question's conversation and returns its id. */
   ask(question: string): Promise<string>;
   /** Discards a side question that `ask` created after its card had closed. */

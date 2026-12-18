@@ -23,7 +23,7 @@ import { UiError, errorText, message as uiMessage, renderText } from './text';
 import { tr } from './locale';
 import { toast } from './toastStore';
 import { cleanup, computed, inputAction, signal, Text, View } from 'nsh';
-import type { JSX } from 'nsh';
+import type { Bounds, JSX } from 'nsh';
 import { useHost } from './host';
 import { sameHistoryRow, type Row } from './history';
 import type { HistoryRowAddress, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
@@ -88,7 +88,7 @@ export function FinalActions(props: {
   comment?(quote: QuoteRef): boolean;
   /** Asks a side question beside this reply. */
   side?: {
-    ask(row: Row, passage: string | null): boolean | void;
+    ask(row: Row, passage: string | null, anchorTop?: number): boolean | void;
     canAsk?(row: Row): boolean;
   };
   exporter?: MessageExporter;
@@ -159,9 +159,12 @@ export function FinalActions(props: {
     props.selection?.current()?.trim() ? tr('Ask about the selection beside') : tr('Ask beside');
   const canAskBeside = () =>
     props.side !== undefined && target() !== null && props.side.canAsk?.(props.row()) !== false;
-  const askBeside = (passage: string | null) => {
+  const askBeside = (passage: string | null, pageBounds?: Bounds) => {
     if (!canAskBeside()) return;
-    if (props.side?.ask(props.row(), passage?.trim() ? passage : null) !== false) {
+    if (
+      props.side?.ask(props.row(), passage?.trim() ? passage : null, pageBounds?.origin.y) !==
+      false
+    ) {
       props.selection?.clear();
     }
   };
@@ -174,7 +177,8 @@ export function FinalActions(props: {
       action: () => {
         if (!canAskBeside()) return null;
         const passage = props.selection?.current() ?? null;
-        return () => askBeside(passage);
+        const pageBounds = props.selection?.currentPageBounds?.();
+        return () => askBeside(passage, pageBounds);
       },
     });
 

@@ -99,7 +99,11 @@ export function BotReply(props: {
   userScroll(): void;
   quote?(message: BotTranscriptMessage, text: string): boolean | void;
   comment?(message: BotTranscriptMessage, text: string): boolean | void;
-  askBeside?(message: BotTranscriptMessage, text: string | null): boolean | void;
+  askBeside?(
+    message: BotTranscriptMessage,
+    text: string | null,
+    anchorTop?: number,
+  ): boolean | void;
   sideMarks?(message: BotTranscriptMessage): readonly SideMark[];
   openSide?(sessionId: string): void;
   replyNotes?(marked: () => ReadonlySet<string>): JSX.Element;
@@ -224,10 +228,14 @@ export function BotReply(props: {
             if (!props.comment || !selected?.trim()) return;
             if (props.comment(message(), selected) !== false) selection.clear();
           };
-          const runAskBeside = (selected: string | null) => {
+          const runAskBeside = (
+            selected: string | null,
+            pageBounds?: { origin: { y: number } },
+          ) => {
             if (!props.askBeside) return;
             const passage = selected?.trim() ? selected! : null;
-            if (props.askBeside(message(), passage) !== false) selection.clear();
+            if (props.askBeside(message(), passage, pageBounds?.origin.y) !== false)
+              selection.clear();
           };
           const quotePress = selection.bindPress(runQuote);
           const askPress = selection.bindPress(runAskBeside);
@@ -452,7 +460,9 @@ export function BotReply(props: {
                               <If when={!!props.askBeside}>
                                 <MenuItem
                                   accessibilityLabel={askLabel()}
-                                  onSelect={() => runAskBeside(selection.current())}
+                                  onSelect={() =>
+                                    runAskBeside(selection.current(), selection.currentPageBounds())
+                                  }
                                   style={{ ...menuRowStyle(), minWidth: 160 }}
                                   hoverStyle={menuRowHoverStyle()}
                                   focusStyle={menuRowHoverStyle()}
@@ -655,7 +665,9 @@ export function BotReply(props: {
                       : undefined
                   }
                   onAsk={
-                    props.askBeside ? (passage) => props.askBeside?.(message(), passage) : undefined
+                    props.askBeside
+                      ? (passage, anchorTop) => props.askBeside?.(message(), passage, anchorTop)
+                      : undefined
                   }
                 />
               </If>

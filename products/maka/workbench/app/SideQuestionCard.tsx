@@ -22,6 +22,7 @@ import {
   createAnimatedValue,
   effect,
   keymap,
+  Scroll,
   signal,
   Text,
   untracked,
@@ -53,6 +54,7 @@ import {
   C,
   captionTextStyle,
   controlDisabledStyle,
+  floatingElevation,
   IconButton,
   layered,
   lineWidth,
@@ -88,6 +90,7 @@ export function SideCardFrame(props: { children: JSX.Element }) {
         // Beside the conversation, in the tone of what stands beside it (the
         // sidebar's); what is said inside steps back up to the panel's.
         backgroundColor: C.chrome,
+        boxShadow: floatingElevation(),
         overflow: 'hidden',
         opacity: shown,
         transform: [
@@ -148,6 +151,7 @@ function InputRow(props: {
       style={{
         flexDirection: 'row',
         alignItems: 'flex-end',
+        flexShrink: 0,
         gap: 8,
         paddingLeft: INSET,
         paddingRight: 8,
@@ -203,12 +207,18 @@ export function SideAskCard(props: {
     });
   };
   return (
-    <View onFocusIn={() => focused.set(true)} onFocusOut={() => focused.set(false)}>
+    <View
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
+      style={{ flexShrink: 1, minHeight: 0 }}
+    >
       <SideHeader title={() => ''} close={props.close} />
       <If when={props.quotes.length > 0}>
-        <View style={{ paddingTop: INSET, paddingHorizontal: INSET }}>
-          <SideQuotes quotes={props.quotes} />
-        </View>
+        <Scroll style={{ flexShrink: 1, minHeight: 0, maxHeight: 160 }}>
+          <View style={{ paddingTop: INSET, paddingHorizontal: INSET }}>
+            <SideQuotes quotes={props.quotes} />
+          </View>
+        </Scroll>
       </If>
       <InputRow
         label={tr('Ask a side question')}

@@ -1408,9 +1408,14 @@ export function Conversation(props: ConversationProps) {
   };
   // Side questions copy the selected/draft quotes without clearing the main draft,
   // so edits made while the side card is open or a cancelled card never lose user notes.
-  const askAbout = (position: HistoryRowAddress, sidePassages: readonly QuoteRef[]) =>
+  const askAbout = (
+    position: HistoryRowAddress,
+    sidePassages: readonly QuoteRef[],
+    anchorTop?: number,
+  ) =>
     props.askBeside!({
       quotes: sidePassages,
+      ...(anchorTop !== undefined ? { anchorTop } : {}),
       ask: async (question) => {
         const observed = await host.query('agent', 'observe', { sessionId });
         const forked = await props.control('fork', {
@@ -1454,7 +1459,7 @@ export function Conversation(props: ConversationProps) {
             !!row.position && row.turnId !== runTurn() && !hasRunningDraftQuote(),
           canAskBot: (turnId: string) =>
             turnId !== runTurn() && !hasRunningDraftQuote() && positionOfTurn(turnId) !== null,
-          ask: (row: Row, passage: string | null) => {
+          ask: (row: Row, passage: string | null, anchorTop?: number) => {
             if (!row.position || row.turnId === runTurn()) return false;
             const currentQuotes = quotes();
             if (currentQuotes.some(isRunningQuote)) return false;
@@ -1478,10 +1483,15 @@ export function Conversation(props: ConversationProps) {
                 .map(positionOfQuote)
                 .filter((pos): pos is HistoryRowAddress => pos !== null),
             ];
-            askAbout(latestOf(positions), combined);
+            askAbout(latestOf(positions), combined, anchorTop);
             return true;
           },
-          askBot: (turnId: string, message: BotTranscriptMessage, passage: string | null) => {
+          askBot: (
+            turnId: string,
+            message: BotTranscriptMessage,
+            passage: string | null,
+            anchorTop?: number,
+          ) => {
             if (turnId === runTurn()) return false;
             const position = positionOfTurn(turnId);
             if (!position) return false;
@@ -1503,7 +1513,7 @@ export function Conversation(props: ConversationProps) {
                 .map(positionOfQuote)
                 .filter((pos): pos is HistoryRowAddress => pos !== null),
             ];
-            askAbout(latestOf(positions), combined);
+            askAbout(latestOf(positions), combined, anchorTop);
             return true;
           },
           asked: (position: HistoryRowAddress) => sideQuestionsAt(sideQuestions(), position),
@@ -7942,7 +7952,8 @@ export function Conversation(props: ConversationProps) {
                 }
                 askBeside={
                   sideActions && sideActions.canAskBot(initial.turnId)
-                    ? (message, passage) => sideActions.askBot(initial.turnId, message, passage)
+                    ? (message, passage, anchorTop) =>
+                        sideActions.askBot(initial.turnId, message, passage, anchorTop)
                     : undefined
                 }
                 sideMarks={(message) => {
@@ -8164,7 +8175,9 @@ export function Conversation(props: ConversationProps) {
               quoteMessage={quoteDraft}
               commentMessage={commentDraft}
               askSelection={
-                sideActions ? (row, passage) => sideActions.ask(row, passage) : undefined
+                sideActions
+                  ? (row, passage, anchorTop) => sideActions.ask(row, passage, anchorTop)
+                  : undefined
               }
               canAskSelection={sideActions ? (row) => sideActions.canAsk(row) : undefined}
               scrollTick={selectionScrollTick}
