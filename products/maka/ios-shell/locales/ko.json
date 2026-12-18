@@ -57,6 +57,7 @@
   "Base URL": "기본 URL",
   "Bearer token": "Bearer 토큰",
   "Bindings": "바인딩",
+  "Bot workspace is unavailable. Check your home folder or restart Bot, then retry.": "Bot 워크스페이스를 사용할 수 없습니다. 홈 폴더를 확인하거나 Bot을 다시 시작한 후 다시 시도하세요.",
   "Bring to Main Draft": "원래 대화의 초안에 링크 추가",
   "Browser profile: {browser} · {generation}": "브라우저 프로필: {browser} · {generation}",
   "Bundled skills": "기본 제공 스킬",
@@ -956,5 +957,10 @@
   "No available projects": "사용 가능한 프로젝트 없음",
   "Maka Bot can’t be edited in bulk.": "Maka Bot은 일괄 편집할 수 없습니다.",
   "Already in this project: {count}": "이미 이 프로젝트에 있는 대화: {count}개",
-  "The project directory is unavailable.": "프로젝트 디렉터리를 사용할 수 없습니다."
+  "The project directory is unavailable.": "프로젝트 디렉터리를 사용할 수 없습니다.",
+  "Notifications are off in Settings.": "설정에서 알림이 꺼져 있습니다.",
+  "Notifications": "알림",
+  "Turn completed": "턴 완료",
+  "Turn failed": "턴 실패",
+  "You may not receive notifications when Maka is in the background or disconnected.": "Maka가 백그라운드에서 실행 중이거나 연결이 끊기면 알림을 받지 못할 수 있습니다."
 }

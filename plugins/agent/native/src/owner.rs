@@ -701,6 +701,7 @@ impl Owner {
             .collect();
         let always_visible: Vec<_> = [
             bot::SEND_USER,
+            bot::DISMISS_CHOICE,
             bot::SLEEP,
             image_generation::NAME,
             video_view::NAME,
@@ -1329,9 +1330,9 @@ impl Owner {
         let mut tools = intersect_tools(input.tools, tool_ceiling);
         // SendUser and sleep follow Bot identity, never a requested tool list.
         if tools.as_ref().is_some_and(|names| {
-            names
-                .iter()
-                .any(|name| name == bot::SEND_USER || name == bot::SLEEP)
+            names.iter().any(|name| {
+                name == bot::SEND_USER || name == bot::DISMISS_CHOICE || name == bot::SLEEP
+            })
         }) {
             return Ok(creation::PreparedCreation::Rejected(
                 Rejection::ToolsUnavailable,
@@ -1395,12 +1396,33 @@ impl Owner {
                 (prepared.workspace, Some(prepared.project), None)
             }
             WorkspaceSelection::Directory { path } => {
-                let Some(prepared) = self.create_project_workspace(&path).await? else {
-                    return Ok(creation::PreparedCreation::Rejected(
-                        Rejection::WorkspaceUnavailable,
-                    ));
-                };
-                (prepared.workspace, Some(prepared.project), None)
+                if matches!(purpose, creation::Purpose::Bot { .. }) {
+                    let root = self
+                        .store
+                        .owned_root()
+                        .map_err(|_| "agent_root_unavailable")?;
+                    let Some(workspace) = workspace::initialize(
+                        &path,
+                        self.home.as_deref(),
+                        &self.managed_worktrees,
+                        root.canonical_path(),
+                        root.control_directory(),
+                    )
+                    .await?
+                    else {
+                        return Ok(creation::PreparedCreation::Rejected(
+                            Rejection::WorkspaceUnavailable,
+                        ));
+                    };
+                    (workspace, None, None)
+                } else {
+                    let Some(prepared) = self.create_project_workspace(&path).await? else {
+                        return Ok(creation::PreparedCreation::Rejected(
+                            Rejection::WorkspaceUnavailable,
+                        ));
+                    };
+                    (prepared.workspace, Some(prepared.project), None)
+                }
             }
             WorkspaceSelection::Session { session_id } => {
                 if !self.owns(&session_id) {
@@ -1844,7 +1866,8 @@ impl Owner {
             .definitions()
             .map(|definition| definition.name.as_str())
             .filter(|name| {
-                let bot_only = *name == bot::SEND_USER || *name == bot::SLEEP;
+                let bot_only =
+                    *name == bot::SEND_USER || *name == bot::DISMISS_CHOICE || *name == bot::SLEEP;
                 let memory = *name == discovery::MEMORY;
                 (*name == discovery::COMPLETE && !investigation)
                     || (memory && (!self.settings.scheduled_tasks || !(bot || investigation)))

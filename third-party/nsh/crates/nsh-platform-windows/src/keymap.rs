@@ -247,7 +247,7 @@ fn keystroke(event: &KeyEvent) -> Option<Keystroke> {
         alt: m.alt,
         shift: m.shift,
         cmd: m.meta,
-        alt_graph: false,
+        alt_graph: crate::keyboard::alt_graph(event),
     };
     virtual_keystroke(event.vk, modifiers)
 }
@@ -328,5 +328,85 @@ mod tests {
         assert!(super::typed_modifiers(m(true, true)).alt_graph);
         assert!(!super::typed_modifiers(m(true, false)).alt_graph);
         assert!(!super::typed_modifiers(m(false, true)).alt_graph);
+    }
+
+    #[test]
+    fn alt_graph_key_does_not_fire_ctrl_alt_shortcut_or_drop_char() {
+        use nsh_core::{
+            EventKind, EventPayload, PayloadValue, ROOT_ID,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+        use std::sync::Arc;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, PostMessageW, WM_CHAR},
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.record_events();
+        let binding = KeyBinding::new(
+            7,
+            Keystroke::parse("ctrl+alt+0", Os::Windows).unwrap(),
+            When::Always,
+            false,
+        );
+        super::set(surface, Arc::new(Keymap::new(vec![binding])));
+
+        let event = crate::input::KeyEvent {
+            vk: 0x30, // '0'
+            down: true,
+            repeat: false,
+            modifiers: crate::input::Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Default::default()
+            },
+            scan: 0x0B,
+            extended: false,
+            sys: false,
+            translated: true,
+            time: None,
+        };
+
+        // AltGr+0 (e.g. `}` on DE/Nordic or `@` on FR) must neither fire `ctrl+alt+0`
+        // nor drop its queued `WM_CHAR`.
+        let hwnd = super::keyboard_window(surface);
+        // SAFETY: posts a test WM_CHAR to this thread's own window.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CHAR, WPARAM('}' as usize), LPARAM(0));
+        }
+        let consumed =
+            crate::keyboard::with_alt_graph_for_test(true, || super::key(surface, &event));
+        assert!(!consumed);
+        assert!(surface.take_events().is_empty());
+        let mut msg = MSG::default();
+        // SAFETY: drains the posted WM_CHAR from this thread's queue.
+        let still_queued =
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_REMOVE).as_bool() };
+        assert!(still_queued, "AltGr WM_CHAR must not be dropped by keymap");
+        assert_eq!(msg.wParam.0, '}' as usize);
+
+        // Genuine Ctrl+LeftAlt+0 (alt_graph == false) still fires the shortcut and drops its char.
+        // SAFETY: posts a test WM_CHAR to this thread's own window.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CHAR, WPARAM('0' as usize), LPARAM(0));
+        }
+        let consumed =
+            crate::keyboard::with_alt_graph_for_test(false, || super::key(surface, &event));
+        assert!(consumed);
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(7.0)),
+            )]
+        );
+        // SAFETY: verifies the shortcut's translated WM_CHAR was removed.
+        let leftover =
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_REMOVE).as_bool() };
+        assert!(!leftover);
     }
 }

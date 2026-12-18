@@ -56,6 +56,8 @@ pub(crate) struct ComposerInputProps {
     #[prop(default)]
     pub open_session_references: Prop<bool>,
     #[prop(default)]
+    pub paste_files: Prop<bool>,
+    #[prop(default)]
     pub placeholder: Prop<String>,
     #[prop(default)]
     pub accessibility_label: Prop<String>,
@@ -455,7 +457,9 @@ impl PluginSpec for ComposerBehavior {
         dispatch: &mut dyn FnMut(Transaction),
     ) -> bool {
         let text = model::fragment_source(&slice.content);
-        if let Some(uris) = nsh_core::platform::clipboard::files_from_text(&text) {
+        if self.props.paste_files.get_untracked()
+            && let Some(uris) = nsh_core::platform::clipboard::files_from_text(&text)
+        {
             self.events.flush_state(state);
             let mut paste = RichEditorPastedFiles::default();
             paste.uris = uris;

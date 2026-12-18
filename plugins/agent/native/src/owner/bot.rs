@@ -36,6 +36,7 @@ use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock, Weak};
 
 pub(super) const SEND_USER: &str = "SendUser";
+pub(super) const DISMISS_CHOICE: &str = "DismissChoice";
 /// Ends the Turn and waits for events; it has no duration.
 pub(super) const SLEEP: &str = "sleep";
 pub(super) const COORDINATION_TOOLS: &[&str] = &[
@@ -114,6 +115,48 @@ struct Head {
     choice_resolution: Option<BotChoiceResolutionUpdate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     choice_resolutions: Vec<BotChoiceResolutionUpdate>,
+}
+
+impl Head {
+    pub(super) fn push_choice_resolution(
+        &mut self,
+        sequence: u64,
+        turn_id: Option<String>,
+        choice_id: String,
+        resolution: BotChoiceResolution,
+    ) -> u64 {
+        let next_revision = self
+            .choice_resolution
+            .as_ref()
+            .map_or(1, |prev| prev.revision + 1);
+        let update = BotChoiceResolutionUpdate {
+            revision: next_revision,
+            sequence,
+            turn_id,
+            choice_id,
+            resolution,
+        };
+        if self.choice_resolutions.is_empty()
+            && let Some(prev) = self.choice_resolution.clone()
+        {
+            self.choice_resolutions.push(prev);
+        }
+        self.choice_resolution = Some(update.clone());
+        self.choice_resolutions.push(update);
+        if self.choice_resolutions.len() > choices::BOT_CHOICE_RESOLUTION_HISTORY_LIMIT {
+            let overflow =
+                self.choice_resolutions.len() - choices::BOT_CHOICE_RESOLUTION_HISTORY_LIMIT;
+            self.choice_resolutions.drain(..overflow);
+        }
+        next_revision
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct OpenChoicesIndex {
+    #[serde(default)]
+    pub items: Vec<BotOpenChoice>,
 }
 /// One `SendUser` call. Calls are never evicted, so a reused `messageId` is always
 /// recognized.
@@ -241,6 +284,23 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
         let count = self.messages.len() as u64;
         head.through += count;
 
+        let has_choices = self.messages.iter().any(|m| m.choices.is_some());
+        let mut open_state = if has_choices {
+            Some(read_open_choices_in_tx(
+                &self.storage,
+                db,
+                &self.writer,
+                &self.session,
+                through,
+            )?)
+        } else {
+            None
+        };
+        let mut open_ids: std::collections::HashSet<String> = open_state
+            .as_ref()
+            .map(|(_, idx)| idx.items.iter().map(|e| e.choices.id.clone()).collect())
+            .unwrap_or_default();
+
         let mut mutations = vec![
             Mutation {
                 key: head_key(&self.session),
@@ -261,6 +321,23 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
         ];
         for (index, item) in self.messages.iter().enumerate() {
             let sequence = through + index as u64 + 1;
+            let prompt = item.choices.clone().map(|c| c.into_prompt(sequence));
+            if let (Some(open_prompt), Some((_, open_index))) =
+                (prompt.as_ref(), open_state.as_mut())
+            {
+                if !open_ids.insert(open_prompt.id.clone()) {
+                    return Err(RootError::InvalidTransition(format!(
+                        "An open choice card with id '{}' already exists; dismiss it first or choose another id.",
+                        open_prompt.id
+                    )));
+                }
+                open_index.items.push(BotOpenChoice {
+                    sequence,
+                    turn_id: Some(self.turn.clone()),
+                    at: self.at,
+                    choices: open_prompt.clone(),
+                });
+            }
             mutations.push(Mutation {
                 key: message_key(&self.session, sequence),
                 expected_revision: None,
@@ -271,10 +348,17 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
                     index: index as u32,
                     text: item.text.clone(),
                     attachments: item.attachments.clone(),
-                    choices: item.choices.clone().map(|c| c.into_prompt(sequence)),
+                    choices: prompt,
                     at: self.at,
                     turn_id: Some(self.turn.clone()),
                 })?),
+            });
+        }
+        if let Some((open_rev, open_index)) = open_state {
+            mutations.push(Mutation {
+                key: open_choices_key(&self.session),
+                expected_revision: open_rev,
+                data: Data::Present(serde_json::to_value(&open_index)?),
             });
         }
 
@@ -334,6 +418,35 @@ fn read_key(session: &str) -> String {
 fn head_key(session: &str) -> String {
     format!("outbox/{session}/head")
 }
+pub(super) fn open_choices_key(session: &str) -> String {
+    format!("outbox/{session}/open_choices")
+}
+
+pub(super) fn read_open_choices_in_tx(
+    storage: &maka_host_runtime::storage::Storage,
+    db: &rusqlite::Connection,
+    writer: &maka_event_log::root_store::DataWriter,
+    session: &str,
+    through: u64,
+) -> Result<(Option<u64>, OpenChoicesIndex), maka_event_log::StoreError> {
+    let key = open_choices_key(session);
+    if let Some(entry) = storage.read_in_transaction(db, &key, writer)? {
+        let index = match entry.data.value() {
+            Some(value) => serde_json::from_value::<OpenChoicesIndex>(value.clone())?,
+            None => OpenChoicesIndex::default(),
+        };
+        return Ok((Some(entry.revision), index));
+    }
+    if through == 0 {
+        return Ok((None, OpenChoicesIndex::default()));
+    }
+    // Cold backfill runs asynchronously via `Bot::open_choices` outside SQLite
+    // write locks; never synchronously scan `1..=through` inside a write transaction.
+    Err(maka_event_log::StoreError::InvalidTransition(
+        "bot_open_choices_index_uninitialized".into(),
+    ))
+}
+
 fn call_key(session: &str, message_id: &str) -> String {
     format!(
         "outbox/{session}/call/{}",
@@ -351,10 +464,12 @@ mod choices;
 mod publication;
 mod wake;
 
+#[cfg(test)]
+pub(in crate::owner) use choices::OPEN_CHOICES_TRANSIENT_PREFIX;
 pub(in crate::owner) use choices::{
     BotChoiceImSelection, combine_bot_message_text_and_choices,
     format_bot_choice_im_already_resolved, format_bot_choice_im_invalid,
-    parse_bot_choice_im_command, parse_bot_choice_im_selection,
+    format_open_choices_transient_note, parse_bot_choice_im_command, parse_bot_choice_im_selection,
 };
 
 #[derive(Clone)]
@@ -524,9 +639,25 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SEND_USER.into(),
-                    description: "Send messages to your user. This is the only way the user sees anything from you; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 2..8 single/multi options, multiple cards may coexist across messages), or any combination. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
+                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). This is the only way the user sees anything from you; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SendUserInput))
                         .expect("SendUser schema"),
+                    output_schema: None,
+                    freeform: None,
+                },
+                nesting: ToolNesting::Nestable,
+                semantics: ToolSemantics::ExclusiveStep,
+                handler: ToolHandler::Prepared(self.clone()),
+            },
+            ToolRegistration {
+                definition: ToolDefinition {
+                    provider: None,
+                    name: DISMISS_CHOICE.into(),
+                    description: "Silently close an open user action card without sending a chat message when it is obsolete, superseded, or already handled. If options or facts changed, dismiss the old card first and send a fresh card via SendUser.".into(),
+                    input_schema: serde_json::to_value(schemars::schema_for!(
+                        choices::DismissChoiceInput
+                    ))
+                    .expect("DismissChoice schema"),
                     output_schema: None,
                     freeform: None,
                 },
@@ -579,10 +710,6 @@ impl Bot {
             ),
         })
     }
-    /// Append one `SendUser` call atomically: its call record, its messages and the
-    /// advanced head commit together. A retried call with the same id and content is
-    /// a duplicate; the same id with different content is refused.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn existing_call(
         &self,
         session: &str,
@@ -605,6 +732,74 @@ impl Bot {
             ))
         }
     }
+    pub(in crate::owner) async fn open_choices(
+        &self,
+        session: &str,
+    ) -> Result<Vec<BotOpenChoice>, StoreError> {
+        let key = open_choices_key(session);
+        if let (_, Some(index)) = self.read::<OpenChoicesIndex>(&key).await? {
+            return Ok(index.items);
+        }
+        let head = self
+            .read::<Head>(&head_key(session))
+            .await?
+            .1
+            .unwrap_or_default();
+        if head.through == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = messages_prefix(session);
+        let mut cursor = None;
+        let mut items = Vec::new();
+        loop {
+            let page = self
+                .storage
+                .scan(Scan {
+                    prefix: prefix.clone(),
+                    after: cursor.clone(),
+                })
+                .await?;
+            for entry in page.entries {
+                let Some(value) = entry.record.data.value() else {
+                    continue;
+                };
+                let message: BotMessage = serde_json::from_value(value.clone())
+                    .map_err(|error| StoreError::Unavailable(error.to_string()))?;
+                if let Some(choices) = message.choices
+                    && choices.is_open()
+                {
+                    items.push(BotOpenChoice {
+                        sequence: message.sequence,
+                        turn_id: message.turn_id,
+                        at: message.at,
+                        choices,
+                    });
+                }
+            }
+            if page.next_after.is_none() {
+                break;
+            }
+            cursor = page.next_after;
+        }
+        let index = OpenChoicesIndex { items };
+        match self
+            .storage
+            .batch(vec![Self::mutation(key.clone(), None, &index)?])
+            .await
+        {
+            Ok(_) => Ok(index.items),
+            Err(StoreError::Conflict { .. }) => Ok(self
+                .read::<OpenChoicesIndex>(&key)
+                .await?
+                .1
+                .map_or(index.items, |existing| existing.items)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Append one `SendUser` call atomically: its call record, its messages and the
+    /// advanced head commit together. A retried call with the same id and content is
+    /// a duplicate; the same id with different content is refused.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn append(
         &self,
@@ -620,6 +815,9 @@ impl Bot {
         at: i64,
         discovery: Option<DiscoveryPublication>,
     ) -> Result<Appended, ToolError> {
+        if messages.iter().any(|m| m.choices.is_some()) {
+            self.open_choices(session).await.map_err(storage)?;
+        }
         writer
             .write(AppendBotOutbox {
                 storage: self.storage.clone(),
@@ -909,7 +1107,7 @@ struct SleepInput {
 
 impl ToolPreparer for Bot {
     fn names(&self) -> Vec<String> {
-        vec![SEND_USER.into(), SLEEP.into()]
+        vec![SEND_USER.into(), DISMISS_CHOICE.into(), SLEEP.into()]
     }
     fn prepare(
         &self,
@@ -923,10 +1121,90 @@ impl ToolPreparer for Bot {
             if cancellation.is_cancelled() {
                 return Err(ToolRejection::Cancelled);
             }
-            if name != SEND_USER && name != SLEEP {
+            if name != SEND_USER && name != DISMISS_CHOICE && name != SLEEP {
                 return Err(ToolRejection::Unavailable);
             }
             let owner = owner.ok_or(ToolRejection::Unavailable)?;
+            if name == DISMISS_CHOICE {
+                let raw: choices::DismissChoiceInput =
+                    serde_json::from_value(input).map_err(invalid)?;
+                let (choice_id, reason) =
+                    choices::validate_dismiss_choice_input(raw).map_err(invalid)?;
+                owner
+                    .check_bot_invocation(&context)
+                    .await
+                    .map_err(|message| ToolRejection::PreparationFailed { message })?;
+                return Ok(PreparedEffect::new(move |cancellation| {
+                    Box::pin(async move {
+                        if cancellation.is_cancelled() {
+                            return Err(ToolError::Failed("DismissChoice call cancelled".into()));
+                        }
+                        owner
+                            .check_bot_invocation(&context)
+                            .await
+                            .map_err(ToolError::Failed)?;
+                        let writer = owner
+                            .store
+                            .data_writer()
+                            .map_err(|error| ToolError::Failed(error.to_string()))?;
+                        let outcome = owner
+                            .bot
+                            .dismiss_open_choice_by_id(
+                                writer,
+                                &context.execution.session_id,
+                                &choice_id,
+                                reason,
+                                now(),
+                            )
+                            .await?;
+                        let (payload, text) = match outcome {
+                            Some(BotChoiceDismissResult::Dismissed {
+                                sequence,
+                                choice_id,
+                                resolution,
+                                choice_resolution_revision,
+                            }) => (
+                                serde_json::json!({
+                                    "id": choice_id,
+                                    "sequence": sequence,
+                                    "dismissed": true,
+                                    "reason": resolution.note,
+                                    "choiceResolutionRevision": choice_resolution_revision,
+                                }),
+                                format!("Dismissed open choice '{choice_id}' (seq {sequence})."),
+                            ),
+                            Some(BotChoiceDismissResult::AlreadyResolved {
+                                sequence,
+                                choice_id,
+                                ..
+                            }) => (
+                                serde_json::json!({
+                                    "id": choice_id,
+                                    "sequence": sequence,
+                                    "dismissed": false,
+                                    "status": "already_closed",
+                                }),
+                                format!(
+                                    "Choice '{choice_id}' (seq {sequence}) was already closed."
+                                ),
+                            ),
+                            None => (
+                                serde_json::json!({
+                                    "id": choice_id,
+                                    "dismissed": false,
+                                    "status": "not_open",
+                                }),
+                                format!("No open choice card with id '{choice_id}'."),
+                            ),
+                        };
+                        Ok(ToolSuccess::projected(
+                            ToolOutput::Json(payload),
+                            DurableToolProjection::Text { text },
+                        ))
+                    })
+                })
+                .presented("maka.agent.Builtin@1/DismissChoice".into()));
+            }
             if name == SLEEP {
                 let input: SleepInput = serde_json::from_value(input).map_err(invalid)?;
                 owner
@@ -1314,16 +1592,11 @@ impl Owner {
                 Err(error) => return Err(error),
             }
         }
-        let workspace = match input.workspace {
-            Some(workspace) => workspace,
-            None => match self.default_bot_workspace().await? {
-                Some(workspace) => workspace,
-                None => {
-                    return Ok(NativeMutation::Returned(BotOpened::Rejected {
-                        reason: BotRejection::NoWorkspace,
-                    }));
-                }
-            },
+        let _ = input.workspace;
+        let Some(workspace) = self.default_bot_workspace().await? else {
+            return Ok(NativeMutation::Returned(BotOpened::Rejected {
+                reason: BotRejection::NoWorkspace,
+            }));
         };
         let mine = self.operation_id(operation);
         let marker_key = former_key(&mine);
@@ -1373,22 +1646,28 @@ impl Owner {
         })
         .await
     }
-    /// The Host's default workspace directory for the Bot.
+    /// The Host's default workspace directory for the Bot: always the user's home directory,
+    /// without falling back to filesystem roots.
     async fn default_bot_workspace(&self) -> Result<Option<WorkspaceSelection>, String> {
+        let Some(home) = self
+            .settings
+            .assistant
+            .as_ref()
+            .and_then(|assistant| assistant.home.as_deref())
+            .map(std::path::PathBuf::from)
+            .or_else(|| self.home.clone())
+        else {
+            return Ok(None);
+        };
+        let Some(home_str) = home.to_str() else {
+            return Ok(None);
+        };
         let excluded = self.private_exclusions()?;
-        let page = maka_workspace_support::browse(
-            crate::contract::Directories::Roots,
-            self.home.as_deref(),
-            excluded,
+        Ok(
+            workspace::observed(home_str, self.home.as_deref(), &excluded)
+                .await?
+                .map(|located| WorkspaceSelection::Directory { path: located.path }),
         )
-        .await?;
-        Ok(match page {
-            crate::contract::DirectoryPage::Roots { roots } => roots
-                .into_iter()
-                .next()
-                .map(|root| WorkspaceSelection::Directory { path: root.path }),
-            _ => None,
-        })
     }
     /// The Bot uses the available coordination tools within its Session's explicit
     /// ceiling. Admitted work retains the authority captured for it.
@@ -1612,6 +1891,14 @@ impl Owner {
         } else {
             head.choice_resolution.clone().into_iter().collect()
         };
+        let open_choices = match target.as_deref() {
+            Some(session) => self
+                .bot
+                .open_choices(session)
+                .await
+                .map_err(|error| error.to_string())?,
+            None => Vec::new(),
+        };
         Ok(BotOutbox {
             enabled: self.settings.bot,
             session_id,
@@ -1622,6 +1909,7 @@ impl Owner {
             discovery_link: head.discovery_link,
             choice_resolution: head.choice_resolution,
             choice_resolutions,
+            open_choices,
             messages,
             next_after,
         })
@@ -1705,312 +1993,69 @@ fn preview(text: &str) -> String {
         .collect()
 }
 
-/// What the standing instructions may claim, keyed by the tools that grant it.
-/// An ability is named only if the Bot Session really holds one of its tools,
-/// so the instructions never promise a tool that is not there.
-struct Ability {
-    tools: &'static [&'static str],
-    render: fn(Language, &str) -> String,
-}
-
-const ABILITIES: &[Ability] = &[
-    Ability {
-        tools: &["DiscoveryMemory"],
-        render: |language, _| {
-            maka_agent_facts::i18n::bot::ability_discovery_memory(language).to_owned()
-        },
-    },
-    Ability {
-        tools: &["ScheduledTask"],
-        render: |language, _| {
-            maka_agent_facts::i18n::bot::ability_scheduled_task(language).to_owned()
-        },
-    },
-    Ability {
-        tools: &["CreateGoal", "GetGoal", "GoalStatus"],
-        render: |language, members| maka_agent_facts::i18n::bot::ability_goals(language, members),
-    },
-    Ability {
-        tools: &["Recall", "RecallMaterial", "RecallMore"],
-        render: |language, _| maka_agent_facts::i18n::bot::ability_recall(language).to_owned(),
-    },
-    Ability {
-        tools: &["RememberConversation", "RequestMemoryExtraction"],
-        render: |language, members| maka_agent_facts::i18n::bot::ability_memory(language, members),
-    },
-    Ability {
-        tools: &["NoteSearch", "NoteRead", "NotePatch"],
-        render: |language, members| maka_agent_facts::i18n::bot::ability_notes(language, members),
-    },
-    Ability {
-        tools: &["todo_read", "todo_write"],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_checklist(language, members)
-        },
-    },
-    Ability {
-        tools: &["SessionList", "SessionRead"],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_inspect_sessions(language, members)
-        },
-    },
-    Ability {
-        tools: &["Read"],
-        render: |_, members| {
-            format!(
-                "{members} (read Session attachments and maka:// resources only, never workspace disk paths)"
-            )
-        },
-    },
-    Ability {
-        tools: &["VideoView"],
-        render: |_, members| {
-            format!(
-                "{members} (inspect video attachments and maka:// video resources frame-by-frame)"
-            )
-        },
-    },
-    Ability {
-        tools: &["AgentRole"],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_agent_role(language, members)
-        },
-    },
-    Ability {
-        tools: &["ModelList"],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_model_list(language, members)
-        },
-    },
-    Ability {
-        tools: &[
-            "SessionCreate",
-            "SessionSend",
-            "SessionRespond",
-            "SessionStop",
-            "SessionManage",
-        ],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_session_control(language, members)
-        },
-    },
-    Ability {
-        tools: &["Skill", "SkillSearch"],
-        render: |language, members| maka_agent_facts::i18n::bot::ability_skills(language, members),
-    },
-    Ability {
-        tools: &[
-            settings_tools::GET,
-            settings_tools::UPDATE,
-            super::quick_tools_tools::GET,
-            super::quick_tools_tools::UPDATE,
-        ],
-        render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_settings(language, members)
-        },
-    },
-];
-
-fn bot_video_view_usable(
-    held: &[String],
+fn bot_modality_fact(
+    language: Language,
     modalities: Option<maka_agent_facts::configuration::InputModalities>,
-) -> bool {
-    held.iter().any(|h| h == "VideoView") && modalities.is_none_or(|m| m.image && !m.video)
-}
+) -> Option<String> {
+    use maka_agent_facts::i18n::bot as bot_i18n;
 
-fn bot_modality_guidance(
-    held: &[String],
-    modalities: Option<maka_agent_facts::configuration::InputModalities>,
-) -> String {
-    let has = |name: &str| held.iter().any(|h| h == name);
-    let has_read = has("Read");
-    let video_view_usable = bot_video_view_usable(held, modalities);
-    let has_sessions = has("SessionCreate") && has("SessionSend");
-    let has_model_list = has("ModelList");
-    let mut sentences = Vec::new();
-
-    if let Some(m) = modalities {
-        let mut supported = Vec::new();
-        let mut unsupported = Vec::new();
-        for (ok, label) in [
-            (m.image, "images"),
-            (m.audio, "audio"),
-            (m.video, "video"),
-            (m.pdf, "PDF"),
-        ] {
-            if ok {
-                supported.push(label);
-            } else {
-                unsupported.push(label);
-            }
-        }
-        if !supported.is_empty() && !unsupported.is_empty() {
-            sentences.push(format!(
-                "Your current model natively accepts {} inputs, but not {}.",
-                supported.join(", "),
-                unsupported.join(", "),
-            ));
-        } else if supported.is_empty() {
-            sentences.push(
-                "Your current model accepts text only (no native image, audio, video, or PDF input)."
-                    .to_owned(),
-            );
-        }
-        if video_view_usable {
-            let inspection = if m.audio {
-                "timestamped frames and audio"
-            } else {
-                "timestamped frames"
-            };
-            sentences.push(format!(
-                "For video attachments or worker video artifacts, call VideoView with the attachment:<id> or maka://session/<id>/attachments/<id> reference to inspect {inspection}.",
-            ));
-        }
-        let non_video_unsupported: Vec<&str> = [
-            (!m.image, "images"),
-            (!m.audio, "audio"),
-            (!m.pdf, "PDF"),
-            (!m.video && !video_view_usable, "video"),
-        ]
-        .into_iter()
-        .filter_map(|(missing, label)| missing.then_some(label))
-        .collect();
-        if !non_video_unsupported.is_empty() && has_sessions && has_model_list {
-            sentences.push(format!(
-                "When you need to inspect {} that your current model cannot read directly, pick a model with that modality via ModelList and delegate with SessionCreate + SessionSend passing the attachment reference in attachments.",
-                non_video_unsupported.join("/"),
-            ));
-        }
-    }
-
-    if has_sessions {
-        if has_read {
-            sentences.push(
-                "Worker completion notices include produced artifacts (maka://session/<worker>/attachments/<id>); inspect them with Read or deliver them directly to the user via SendUser attachments."
-                    .to_owned(),
-            );
-            sentences.push(
-                "Read is scoped to Session resources only; when the user quotes or references local workspace files (including Stage selections), delegate reading or editing those workspace paths to a worker via SessionCreate + SessionSend."
-                    .to_owned(),
-            );
+    let m = modalities?;
+    let list_sep = bot_i18n::list_separator(language);
+    let mut supported = Vec::new();
+    let mut unsupported = Vec::new();
+    for (ok, label) in [
+        (m.image, bot_i18n::modality_image(language)),
+        (m.audio, bot_i18n::modality_audio(language)),
+        (m.video, bot_i18n::modality_video(language)),
+        (m.pdf, "PDF"),
+    ] {
+        if ok {
+            supported.push(label);
         } else {
-            sentences.push(
-                "Worker completion notices include produced artifacts (maka://session/<worker>/attachments/<id>); deliver them directly to the user via SendUser attachments, and delegate local workspace files or Stage file quotes to a worker via SessionCreate + SessionSend."
-                    .to_owned(),
-            );
+            unsupported.push(label);
         }
     }
-
-    if sentences.is_empty() {
-        String::new()
+    if unsupported.is_empty() {
+        None
+    } else if supported.is_empty() {
+        Some(bot_i18n::prompt_modality_text_only(language).to_owned())
     } else {
-        format!(" {}", sentences.join(" "))
+        Some(bot_i18n::prompt_modality_partial(
+            language,
+            &supported.join(list_sep),
+            &unsupported.join(list_sep),
+        ))
     }
 }
 
-/// The Bot's standing instructions for the tools the Session actually holds.
-/// `held` is the Session's tool list; `SendUser` and `sleep` come from identity.
+/// The Bot's standing instructions: identity, runtime visibility/turn boundary,
+/// execution boundary, and (only when missing native inputs) a single modality fact.
+/// Per-tool contracts live in each tool's own description (Single Source of Truth).
 pub(super) fn bot_prompt(
     language: Language,
     held: &[String],
     modalities: Option<maka_agent_facts::configuration::InputModalities>,
 ) -> String {
-    let has = |names: &[&str]| {
-        names
-            .iter()
-            .any(|name| held.iter().any(|held| held == name))
-    };
-    let video_view_usable = bot_video_view_usable(held, modalities);
-    let mut tools = vec![maka_agent_facts::i18n::bot::ability_send_user(language).to_owned()];
-    tools.extend(
-        ABILITIES
-            .iter()
-            .filter(|ability| {
-                has(ability.tools) && (ability.tools != ["VideoView"] || video_view_usable)
-            })
-            .map(|ability| {
-                let members: Vec<&str> = ability
-                    .tools
-                    .iter()
-                    .copied()
-                    .filter(|name| held.iter().any(|held| held == name))
-                    .collect();
-                (ability.render)(language, &members.join(" / "))
-            }),
-    );
-    tools.push(maka_agent_facts::i18n::bot::ability_sleep(language).to_owned());
+    use maka_agent_facts::i18n::bot as bot_i18n;
 
-    let sessions = has(&["SessionCreate"]) && has(&["SessionSend"]);
-    let schedules = has(&["ScheduledTask"]);
-    let skills = has(&["Skill", "SkillSearch"]);
-    let has_settings_get = has(&[settings_tools::GET]);
-    let has_settings_update = has(&[settings_tools::UPDATE]);
-    let has_quick_tools_get = has(&[super::quick_tools_tools::GET]);
-    let has_quick_tools_update = has(&[super::quick_tools_tools::UPDATE]);
+    let has = |name: &str| held.iter().any(|held| held == name);
+    let can_delegate = has("SessionCreate") && has("SessionSend");
 
-    let tools_list = tools.join(maka_agent_facts::i18n::bot::list_separator(language));
-    let mut text = maka_agent_facts::i18n::bot::prompt_intro(language, &tools_list);
-    if !sessions {
-        text.push_str(maka_agent_facts::i18n::bot::prompt_no_delegation(language));
-    } else {
-        text.push_str(maka_agent_facts::i18n::bot::prompt_delegation(language));
-    }
-    if skills {
-        text.push_str(maka_agent_facts::i18n::bot::prompt_skills(language));
-    }
-    if schedules {
-        text.push_str(maka_agent_facts::i18n::bot::prompt_schedules(language));
-    }
-    if has_settings_get {
-        let read_tools = if has_quick_tools_get {
-            format!(
-                "{} / {}",
-                settings_tools::GET,
-                super::quick_tools_tools::GET
-            )
+    let mut paragraphs = vec![
+        bot_i18n::prompt_identity(language).to_owned(),
+        bot_i18n::prompt_runtime(language).to_owned(),
+        if can_delegate {
+            bot_i18n::prompt_delegation(language)
         } else {
-            settings_tools::GET.to_owned()
-        };
-        let features = if has_quick_tools_get {
-            maka_agent_facts::i18n::bot::prompt_settings_features_with_quick_tools(language)
-        } else {
-            maka_agent_facts::i18n::bot::prompt_settings_features(language)
-        };
-        if has_settings_update {
-            let update_tools = if has_quick_tools_get && has_quick_tools_update {
-                format!(
-                    "{} / {}",
-                    settings_tools::UPDATE,
-                    super::quick_tools_tools::UPDATE
-                )
-            } else {
-                settings_tools::UPDATE.to_owned()
-            };
-            text.push_str(&maka_agent_facts::i18n::bot::prompt_settings_guide(
-                language,
-                features,
-                &read_tools,
-                &update_tools,
-            ));
-        } else {
-            text.push_str(
-                &maka_agent_facts::i18n::bot::prompt_settings_guide_readonly(
-                    language,
-                    features,
-                    &read_tools,
-                ),
-            );
+            bot_i18n::prompt_no_delegation(language)
         }
+        .to_owned(),
+    ];
+    if let Some(fact) = bot_modality_fact(language, modalities) {
+        paragraphs.push(fact);
     }
-    if has(&["DiscoveryMemory"]) {
-        text.push_str(maka_agent_facts::i18n::bot::prompt_discovery_memory(
-            language,
-        ));
-    }
-    text.push_str(" When asking the user to make a structured decision, you may attach a non-blocking `choices` card (2-8 single/multi options, optional free-text note) inside SendUser; multiple choice cards may remain open at once without blocking other work.");
-    text.push_str(&bot_modality_guidance(held, modalities));
-    text.push_str(maka_agent_facts::i18n::bot::prompt_ending(language));
-    text
+
+    paragraphs.join("\n\n")
 }
 
 fn send_user_fingerprint(
@@ -2062,113 +2107,109 @@ mod prompt_tests {
     }
 
     #[test]
-    fn bot_prompt_guides_live_settings_and_channels_only_when_held() {
-        let full = held(&[
+    fn bot_prompt_stays_minimal_localized_and_switches_on_delegation_and_modalities() {
+        use maka_agent_facts::configuration::InputModalities;
+
+        let delegating = held(&[
+            SEND_USER,
+            DISMISS_CHOICE,
+            SLEEP,
+            "Read",
+            "VideoView",
+            "ModelList",
+            "SessionCreate",
+            "SessionSend",
+            "ScheduledTask",
+            "DiscoveryMemory",
             settings_tools::GET,
             settings_tools::UPDATE,
             super::super::quick_tools_tools::GET,
             super::super::quick_tools_tools::UPDATE,
         ]);
-        let en = bot_prompt(Language::EN, &full, None);
-        assert!(en.contains("Quick Tools"), "{en}");
-        assert!(en.contains("SettingsGet / QuickToolsSettingsGet"), "{en}");
-        assert!(
-            en.contains("SettingsUpdate / QuickToolsSettingsUpdate"),
-            "{en}"
-        );
-        assert!(en.contains("Settings → Channels"), "{en}");
+        let all_modalities = InputModalities {
+            image: true,
+            audio: true,
+            video: true,
+            pdf: true,
+        };
+        let image_only = InputModalities {
+            image: true,
+            audio: false,
+            video: false,
+            pdf: false,
+        };
+        let text_only = InputModalities {
+            image: false,
+            audio: false,
+            video: false,
+            pdf: false,
+        };
 
-        let zh = bot_prompt(Language::ZH_CN, &full, None);
-        assert!(zh.contains("快捷工具"), "{zh}");
-        assert!(zh.contains("SettingsGet / QuickToolsSettingsGet"), "{zh}");
+        let en_full = bot_prompt(Language::EN, &delegating, Some(all_modalities));
         assert!(
-            zh.contains("SettingsUpdate / QuickToolsSettingsUpdate"),
-            "{zh}"
+            en_full.starts_with(
+                "You are the user's persistent personal Agent in Maka. Here, you can have a soul of your own."
+            ),
+            "{en_full}"
         );
-        assert!(zh.contains("设置 → 通道"), "{zh}");
+        assert!(en_full.contains("SendUser"), "{en_full}");
+        assert!(en_full.contains("sleep"), "{en_full}");
+        assert!(en_full.contains("delegate hands-on work"), "{en_full}");
+        for forbidden in [
+            "ModelList",
+            "VideoView",
+            "DismissChoice",
+            "SettingsGet",
+            "QuickToolsSettingsGet",
+            "DiscoveryMemory",
+            "ScheduledTask",
+            "Settings → Channels",
+            "natively accepts",
+        ] {
+            assert!(
+                !en_full.contains(forbidden),
+                "bot_prompt must not duplicate per-tool instructions ({forbidden}): {en_full}"
+            );
+        }
 
-        let de = bot_prompt(Language::DE, &full, None);
-        assert!(de.contains("Schnelltools"), "{de}");
-        let zh_tw = bot_prompt(Language::ZH_TW, &full, None);
-        assert!(zh_tw.contains("快速工具"), "{zh_tw}");
+        let en_no_del = bot_prompt(Language::EN, &held(&["ScheduledTask"]), None);
+        assert!(en_no_del.contains("cannot delegate"), "{en_no_del}");
+        assert!(!en_no_del.contains("worker sessions"), "{en_no_del}");
 
-        let settings_only = bot_prompt(
-            Language::EN,
-            &held(&[settings_tools::GET, settings_tools::UPDATE]),
-            None,
-        );
-        assert!(settings_only.contains("SettingsGet"), "{settings_only}");
-        assert!(settings_only.contains("SettingsUpdate"), "{settings_only}");
+        let en_partial = bot_prompt(Language::EN, &delegating, Some(image_only));
         assert!(
-            settings_only.contains("Settings → Channels"),
-            "{settings_only}"
+            en_partial
+                .contains("Your current model natively accepts images, not audio, video, PDF."),
+            "{en_partial}"
         );
-        assert!(!settings_only.contains("Quick Tools"), "{settings_only}");
-        assert!(
-            !settings_only.contains("QuickToolsSettings"),
-            "{settings_only}"
-        );
+        assert!(!en_partial.contains("VideoView"), "{en_partial}");
+        assert!(!en_partial.contains("ModelList"), "{en_partial}");
 
-        let readonly = bot_prompt(Language::EN, &held(&[settings_tools::GET]), None);
-        assert!(readonly.contains("SettingsGet"), "{readonly}");
-        assert!(readonly.contains("Settings → Channels"), "{readonly}");
-        assert!(!readonly.contains("Quick Tools"), "{readonly}");
-        assert!(!readonly.contains("SettingsUpdate"), "{readonly}");
-        assert!(!readonly.contains("QuickToolsSettings"), "{readonly}");
-
-        let mismatched_update = bot_prompt(
-            Language::EN,
-            &held(&[settings_tools::GET, super::super::quick_tools_tools::UPDATE]),
-            None,
-        );
+        let en_text_only = bot_prompt(Language::EN, &delegating, Some(text_only));
         assert!(
-            mismatched_update.contains("SettingsGet"),
-            "{mismatched_update}"
-        );
-        assert!(
-            mismatched_update.contains("Settings → Channels"),
-            "{mismatched_update}"
-        );
-        assert!(
-            !mismatched_update.contains("Quick Tools"),
-            "{mismatched_update}"
-        );
-        assert!(
-            !mismatched_update.contains("via QuickToolsSettingsUpdate"),
-            "{mismatched_update}"
+            en_text_only.contains("Your current model accepts text only"),
+            "{en_text_only}"
         );
 
-        let quick_tools_only = bot_prompt(
-            Language::EN,
-            &held(&[super::super::quick_tools_tools::GET]),
-            None,
+        let zh_partial = bot_prompt(Language::ZH_CN, &delegating, Some(image_only));
+        assert!(
+            zh_partial
+                .starts_with("你是用户在 Maka 里的常驻个人 Agent。在这里，你可以有自己的灵魂。"),
+            "{zh_partial}"
         );
         assert!(
-            quick_tools_only.contains("QuickToolsSettingsGet"),
-            "{quick_tools_only}"
+            zh_partial.contains("当前模型原生支持图片，不支持音频、视频、PDF。"),
+            "{zh_partial}"
         );
         assert!(
-            !quick_tools_only.contains("Settings → Channels"),
-            "{quick_tools_only}"
-        );
-        assert!(
-            !quick_tools_only.contains("live state"),
-            "{quick_tools_only}"
+            !zh_partial.contains("Your current model")
+                && !zh_partial.contains("User action queue")
+                && !zh_partial.contains("Worker completion notices"),
+            "zh-CN prompt must not contain hardcoded English patches: {zh_partial}"
         );
 
-        let without_settings = bot_prompt(Language::EN, &held(&["ScheduledTask"]), None);
-        assert!(
-            !without_settings.contains("Settings → Channels"),
-            "{without_settings}"
-        );
-        assert!(
-            !without_settings.contains("SettingsGet"),
-            "{without_settings}"
-        );
-        assert!(
-            !without_settings.contains("SettingsUpdate"),
-            "{without_settings}"
-        );
+        let zh_no_del = bot_prompt(Language::ZH_CN, &[], None);
+        assert!(zh_no_del.contains("当前也无法委派"), "{zh_no_del}");
 
         let ordinary = maka_assistant::prompt::compose(
             maka_agent_ports::preferences::Snapshot {
@@ -2180,97 +2221,6 @@ mod prompt_tests {
             "",
         );
         assert!(!ordinary.text.contains("SendUser"), "{}", ordinary.text);
-        assert!(
-            !ordinary.text.contains("Settings → Channels"),
-            "{}",
-            ordinary.text
-        );
-    }
-
-    #[test]
-    fn bot_prompt_surfaces_modalities_video_view_and_stage_routing_only_when_relevant() {
-        use maka_agent_facts::configuration::InputModalities;
-        let full_tools = held(&[
-            "Read",
-            "VideoView",
-            "ModelList",
-            "SessionCreate",
-            "SessionSend",
-        ]);
-        let image_only = InputModalities {
-            image: true,
-            audio: false,
-            video: false,
-            pdf: false,
-        };
-        let prompt = bot_prompt(Language::EN, &full_tools, Some(image_only));
-        assert!(
-            prompt.contains("natively accepts images inputs, but not audio, video, PDF"),
-            "{prompt}"
-        );
-        assert!(prompt.contains("call VideoView"), "{prompt}");
-        assert!(prompt.contains("inspect timestamped frames."), "{prompt}");
-        assert!(!prompt.contains("with audio"), "{prompt}");
-        assert!(prompt.contains("inspect audio/PDF"), "{prompt}");
-        assert!(prompt.contains("via ModelList"), "{prompt}");
-        assert!(
-            prompt.contains("Read is scoped to Session resources only"),
-            "{prompt}"
-        );
-        assert!(prompt.contains("Stage selections"), "{prompt}");
-
-        let image_and_audio = InputModalities {
-            image: true,
-            audio: true,
-            video: false,
-            pdf: false,
-        };
-        let ia_prompt = bot_prompt(Language::EN, &full_tools, Some(image_and_audio));
-        assert!(
-            ia_prompt.contains("inspect timestamped frames and audio."),
-            "{ia_prompt}"
-        );
-
-        let text_only = InputModalities {
-            image: false,
-            audio: false,
-            video: false,
-            pdf: false,
-        };
-        let text_only_prompt = bot_prompt(Language::EN, &full_tools, Some(text_only));
-        assert!(
-            !text_only_prompt.contains("VideoView"),
-            "text-only model must not be told VideoView is available: {text_only_prompt}"
-        );
-        assert!(
-            text_only_prompt.contains("inspect images/audio/PDF/video"),
-            "text-only model must delegate video too: {text_only_prompt}"
-        );
-
-        let all_modalities = InputModalities {
-            image: true,
-            audio: true,
-            video: true,
-            pdf: true,
-        };
-        let full_modal_prompt = bot_prompt(Language::EN, &full_tools, Some(all_modalities));
-        assert!(
-            !full_modal_prompt.contains("VideoView"),
-            "native-video model must not be advertised VideoView: {full_modal_prompt}"
-        );
-        assert!(
-            !full_modal_prompt.contains("cannot read directly"),
-            "{full_modal_prompt}"
-        );
-        assert!(
-            full_modal_prompt.contains("SendUser attachments"),
-            "{full_modal_prompt}"
-        );
-
-        let minimal = bot_prompt(Language::EN, &held(&["ScheduledTask"]), Some(image_only));
-        assert!(!minimal.contains("VideoView"), "{minimal}");
-        assert!(!minimal.contains("ModelList"), "{minimal}");
-        assert!(!minimal.contains("Stage selections"), "{minimal}");
     }
 
     #[test]
@@ -3188,5 +3138,674 @@ mod prompt_tests {
         let bot_b_cached = bot.landmark_labels("s_cache_b", &stop).await.unwrap();
         assert_eq!(bot_b_cached, bot_b_labels);
         assert_eq!(bot.landmark_scan_count.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn bot_workspace_fixed_to_home_without_project_pollution_or_workspace_change() {
+        use maka_agent_state::DriverDomain;
+        use maka_capabilities::call::Identity;
+        use maka_event_log::{
+            ROOT_MIGRATIONS, RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        use maka_host_runtime::application::{
+            Attachments, NativeActivation, NativeRegistry, NativeServices,
+            host::{Configuration as HostConfiguration, Host, LifecycleMode, Options},
+        };
+        use maka_packages::Package;
+        use maka_plugin_core::{
+            contract::{Availability, Cardinality, Export, Import},
+            operation::{OperationOutcome, OperationResult, Receipt},
+            package::{Declaration, EntryDeclaration, Implementation},
+        };
+        use serde_json::{Value, json};
+        use std::collections::BTreeMap;
+        use tokio::sync::Mutex;
+        use tokio_util::sync::CancellationToken;
+
+        fn test_pkg(id: &str, declaration: Declaration) -> Package {
+            let manifest = json!({
+                "schemaVersion": 1,
+                "id": id,
+                "displayName": id,
+                "description": "test",
+                "application": declaration,
+            });
+            let files = BTreeMap::from([(
+                "maka.extension.json".into(),
+                serde_json::to_vec(&manifest).expect("manifest json"),
+            )]);
+            Package::new(files).expect("test package")
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_home = dir.path().join("fake-home");
+        let other_dir = dir.path().join("other-workspace");
+        std::fs::create_dir_all(fake_home.join(".maka/agents")).expect("create home agents dir");
+        std::fs::create_dir_all(&other_dir).expect("create other dir");
+        std::fs::write(
+            fake_home.join(".maka/agents/home-reviewer.md"),
+            "---\nname: Home Reviewer\ndescription: User-level role\n---\nReview carefully.\n",
+        )
+        .expect("write home role");
+        let expected_home = maka_fs_tools::workspace::project::host_path(
+            &std::fs::canonicalize(&fake_home).expect("canonical fake home"),
+        )
+        .expect("host path for fake home")
+        .to_string();
+
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let root_store = Arc::new(
+            RootStore::open(root_owner, &migrations)
+                .await
+                .expect("open root store"),
+        );
+        let data = root_store.data_writer().expect("data writer");
+        let state = maka_agent_state::Store::new(
+            data.clone(),
+            DriverDomain::new(data).expect("driver domain"),
+        )
+        .expect("agent state");
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<NativeServices>();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let mut native = NativeRegistry::default();
+        crate::provide(
+            &mut native,
+            Arc::new(maka_providers::catalog::Catalog::new(
+                maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+            )),
+            state,
+            std::env::current_exe().expect("current exe"),
+        )
+        .expect("provide agent");
+        native
+            .insert(
+                "test.gateway".into(),
+                Arc::new(move |ctx, _| {
+                    let tx = tx.clone();
+                    Box::pin(async move {
+                        if let Some(sender) = tx.lock().await.take() {
+                            let _ = sender.send(ctx.services());
+                        }
+                        NativeActivation {
+                            exports: Ok(BTreeMap::new()),
+                            owner: Arc::new(()),
+                        }
+                    })
+                }),
+            )
+            .expect("insert gateway");
+
+        let agent_pkg = test_pkg(
+            "test.agent",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: crate::IMPLEMENTATION.into(),
+                    },
+                    configuration: crate::configuration_schema().into(),
+                    imports: BTreeMap::new(),
+                    exports: BTreeMap::from([(
+                        crate::EXPORT.into(),
+                        Export {
+                            contract: crate::contract(),
+                            availability: Availability::Required,
+                        },
+                    )]),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+        let gateway_pkg = test_pkg(
+            "test.gateway",
+            Declaration {
+                host: Some(EntryDeclaration {
+                    implementation: Implementation::Native {
+                        implementation: "test.gateway".into(),
+                    },
+                    configuration: json!({ "type": "object" }).into(),
+                    imports: BTreeMap::from([(
+                        "agent".into(),
+                        Import {
+                            contract: crate::contract(),
+                            cardinality: Cardinality::One,
+                        },
+                    )]),
+                    exports: BTreeMap::new(),
+                }),
+                hosts: BTreeMap::new(),
+                ui: None,
+                composition: None,
+            },
+        );
+
+        let deployment = Uuid::new_v4();
+        let gateway_key = Uuid::from_u128(1);
+        let agent_key = Uuid::from_u128(2);
+        let source = root_store
+            .commit_application(
+                deployment,
+                0,
+                serde_json::from_value(json!({
+                    "instances": {
+                        "agent": {
+                            "key": agent_key,
+                            "package": { "source": "pinned", "package": agent_pkg.application_ref() },
+                            "usePackage": "host",
+                            "configuration": {
+                                "values": {
+                                    "bot": true,
+                                    "assistant": {
+                                        "home": fake_home.to_string_lossy()
+                                    },
+                                    "permissions": {
+                                        "access": "read_only",
+                                        "requestPermissions": false
+                                    },
+                                    "tools": []
+                                }
+                            }
+                        },
+                        "gateway": {
+                            "key": gateway_key,
+                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                            "usePackage": "host",
+                            "bindings": {
+                                "agent": [{ "kind": "instance", "path": ["agent"], "export": crate::EXPORT }]
+                            }
+                        }
+                    }
+                }))
+                .expect("application spec"),
+                vec![],
+                vec![agent_pkg, gateway_pkg],
+            )
+            .await
+            .expect("commit application");
+
+        let configuration = HostConfiguration::PublicHost {
+            endpoints: serde_json::from_value(json!({
+                "agent": {
+                    "consumer": [gateway_key],
+                    "import": "agent",
+                    "grant": {
+                        "methods": [
+                            "openBot",
+                            "observe",
+                            "sessionRead",
+                            "projects",
+                            "roles",
+                            "changeSessionWorkspace"
+                        ],
+                        "recovery": false
+                    }
+                }
+            }))
+            .expect("endpoints"),
+            product_methods: Default::default(),
+        };
+        root_store
+            .select_committed_application_launch(
+                source,
+                serde_json::to_value(&configuration).expect("host config json"),
+            )
+            .await
+            .expect("select launch");
+
+        let host = Host::open_with_options(
+            root_store.clone(),
+            deployment,
+            native,
+            None,
+            configuration,
+            Options {
+                lifecycle_mode: LifecycleMode::Ephemeral,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("open host");
+        let services = rx.await.expect("gateway services");
+
+        let query = |method: &str, payload: Value| {
+            let services = services.clone();
+            let method = method.to_owned();
+            async move {
+                let req = services
+                    .request(
+                        Identity::Remote {
+                            request_id: Uuid::new_v4(),
+                        },
+                        CancellationToken::new(),
+                    )
+                    .expect("request");
+                req.call("agent", 0, method, payload, Attachments::new())
+                    .expect("query")
+                    .await
+                    .expect("reply")
+            }
+        };
+        let mutate = |method: &str, payload: Value| {
+            let services = services.clone();
+            let method = method.to_owned();
+            async move {
+                let req = services
+                    .request(
+                        Identity::Remote {
+                            request_id: Uuid::new_v4(),
+                        },
+                        CancellationToken::new(),
+                    )
+                    .expect("request");
+                let reply = req
+                    .mutate(
+                        "agent",
+                        0,
+                        method,
+                        payload,
+                        Uuid::new_v4(),
+                        json!({}),
+                        Attachments::new(),
+                    )
+                    .expect("mutate")
+                    .await
+                    .expect("mutate reply");
+                match reply.receipt {
+                    Receipt::Recorded {
+                        outcome:
+                            OperationOutcome::Returned {
+                                result: OperationResult::Success { value },
+                            },
+                        ..
+                    } => value,
+                    other => panic!("unexpected mutation receipt: {other:?}"),
+                }
+            }
+        };
+
+        // 1. openBot accepts legacy workspace field for wire compat, but pins Bot to $HOME.
+        let opened = mutate(
+            "openBot",
+            json!({
+                "title": "Bot Home",
+                "workspace": { "kind": "directory", "path": other_dir.to_string_lossy() }
+            }),
+        )
+        .await;
+        assert_eq!(opened["kind"], "opened", "{opened}");
+        let bot_id = opened["sessionId"].as_str().expect("bot id").to_owned();
+
+        let session = query("sessionRead", json!({ "sessionId": bot_id })).await;
+        assert_eq!(
+            session["session"]["workspacePath"].as_str(),
+            Some(expected_home.as_str()),
+            "Bot workspace must be pinned to home directory: {session}"
+        );
+        let observed = query("observe", json!({ "sessionId": bot_id })).await;
+        assert!(
+            observed["session"]["workspace"]["projectId"].is_null(),
+            "Bot workspace must not attach a projectId: {observed}"
+        );
+
+        // 2. Opening Bot must not register $HOME into the persisted projects table.
+        let projects = query("projects", json!({ "kind": "list", "cursor": null })).await;
+        assert_eq!(
+            projects["projects"].as_array().map(Vec::len),
+            Some(0),
+            "Bot creation must not pollute projects table with $HOME: {projects}"
+        );
+
+        // 3. Roles for Bot ($HOME) must not duplicate user roles as project scope.
+        let roles = query("roles", json!({ "sessionId": bot_id })).await;
+        let role_list = roles["roles"].as_array().expect("roles array");
+        assert_eq!(role_list.len(), 1, "home role must appear once: {roles}");
+        assert_eq!(role_list[0]["slug"], "home-reviewer");
+        assert_eq!(role_list[0]["scope"], "user");
+        let writable = roles["writableLocations"]
+            .as_array()
+            .expect("writable locations");
+        assert!(
+            !writable.iter().any(|loc| loc == "project:maka"),
+            "home workspace must not advertise project:maka as writable: {roles}"
+        );
+        assert!(
+            writable.iter().any(|loc| loc == "user:maka"),
+            "home workspace must advertise user:maka as writable: {roles}"
+        );
+
+        // 4. changeSessionWorkspace rejects Bot sessions and leaves workspace untouched.
+        let changed = mutate(
+            "changeSessionWorkspace",
+            json!({
+                "sessionId": bot_id,
+                "expectedRevision": session["session"]["revision"],
+                "path": other_dir.to_string_lossy()
+            }),
+        )
+        .await;
+        assert_eq!(changed["kind"], "rejected", "{changed}");
+        assert_eq!(changed["reason"], "session_unavailable", "{changed}");
+        let after = query("sessionRead", json!({ "sessionId": bot_id })).await;
+        assert_eq!(
+            after["session"]["workspacePath"].as_str(),
+            Some(expected_home.as_str()),
+        );
+
+        while !host.retire(false, true, false).await.expect("retire host") {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn temp_bot_store(
+        prefix: &str,
+    ) -> (tempfile::TempDir, Arc<maka_event_log::RootStore>, Arc<Bot>) {
+        use maka_event_log::{
+            ROOT_MIGRATIONS, RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let store = Arc::new(RootStore::open(root_owner, ROOT_MIGRATIONS).await.unwrap());
+        let bot = Arc::new(Bot::new(store.clone(), prefix.into()));
+        (dir, store, bot)
+    }
+
+    #[test]
+    fn dismiss_choice_tool_schema_is_flat_object_without_top_level_combinators() {
+        let schema = serde_json::to_value(schemars::schema_for!(choices::DismissChoiceInput))
+            .expect("DismissChoice schema");
+        assert_eq!(schema.get("type").and_then(Value::as_str), Some("object"));
+        for forbidden in ["oneOf", "anyOf", "allOf"] {
+            assert!(
+                schema.get(forbidden).is_none(),
+                "forbidden {forbidden}: {schema}"
+            );
+        }
+        let props = schema["properties"].as_object().expect("properties");
+        assert!(
+            props.contains_key("id") && props.contains_key("reason"),
+            "{schema}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_and_settings_tool_descriptions_own_their_contracts() {
+        let (_dir, _store, bot) = temp_bot_store("tool_desc_").await;
+        let defs = bot.tools();
+        let send_user = defs
+            .iter()
+            .find(|t| t.definition.name == SEND_USER)
+            .expect("SendUser registered");
+        assert!(
+            send_user.definition.description.contains("1-option card")
+                && send_user.definition.description.contains("immutable"),
+            "{}",
+            send_user.definition.description
+        );
+        let dismiss = defs
+            .iter()
+            .find(|t| t.definition.name == DISMISS_CHOICE)
+            .expect("DismissChoice registered");
+        assert!(
+            dismiss.definition.description.contains("SendUser"),
+            "{}",
+            dismiss.definition.description
+        );
+
+        let settings_defs = settings_tools::declarations();
+        let settings_get = settings_defs
+            .iter()
+            .find(|t| t.definition.name == settings_tools::GET)
+            .expect("SettingsGet registered");
+        assert!(
+            settings_get
+                .definition
+                .description
+                .contains("Settings → Channels"),
+            "{}",
+            settings_get.definition.description
+        );
+        let quick_tools_defs = super::super::quick_tools_tools::declarations();
+        let qt_get = quick_tools_defs
+            .iter()
+            .find(|t| t.definition.name == super::super::quick_tools_tools::GET)
+            .expect("QuickToolsSettingsGet registered");
+        assert!(
+            qt_get
+                .definition
+                .description
+                .contains("instead of guessing"),
+            "{}",
+            qt_get.definition.description
+        );
+    }
+
+    #[tokio::test]
+    async fn open_choices_backfills_legacy_outbox_once_and_reads_o1() {
+        let (_dir, _store, bot) = temp_bot_store("legacy_").await;
+        let session = "s_legacy";
+        let mk_prompt = |id: &str, resolved: bool| BotChoicePrompt {
+            id: id.into(),
+            prompt: format!("Prompt {id}"),
+            mode: BotChoiceMode::Single,
+            options: vec![BotChoiceOption {
+                id: "ok".into(),
+                label: "OK".into(),
+                description: None,
+            }],
+            allow_other: false,
+            resolution: resolved.then(|| BotChoiceResolution {
+                selected_option_ids: vec!["ok".into()],
+                selected_labels: vec!["OK".into()],
+                note: None,
+                resolved_at: 10,
+                message_id: None,
+                turn_id: None,
+                dismissed_by: None,
+            }),
+        };
+        bot.storage
+            .batch(vec![
+                Mutation {
+                    key: message_key(session, 1),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 1,
+                            message_id: "m1".into(),
+                            index: 0,
+                            text: String::new(),
+                            attachments: Vec::new(),
+                            choices: Some(mk_prompt("closed_old", true)),
+                            at: 100,
+                            turn_id: Some("t1".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: message_key(session, 2),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 2,
+                            message_id: "m2".into(),
+                            index: 0,
+                            text: String::new(),
+                            attachments: Vec::new(),
+                            choices: Some(mk_prompt("open_old", false)),
+                            at: 101,
+                            turn_id: Some("t2".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: head_key(session),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(Head {
+                            through: 2,
+                            ..Head::default()
+                        })
+                        .unwrap(),
+                    ),
+                },
+            ])
+            .await
+            .expect("seed legacy db");
+
+        let first = bot.open_choices(session).await.expect("backfill");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].sequence, 2);
+        assert_eq!(first[0].choices.id, "open_old");
+        let persisted = bot
+            .read::<OpenChoicesIndex>(&open_choices_key(session))
+            .await
+            .unwrap()
+            .1
+            .expect("persisted index");
+        assert_eq!(persisted.items, first);
+    }
+
+    #[tokio::test]
+    async fn append_rejects_duplicate_open_choice_ids_and_dismiss_allows_reuse() {
+        let (_dir, store, bot) = temp_bot_store("dup_").await;
+        let writer = store.data_writer().expect("data writer");
+        let artifacts = maka_agent_state::artifacts::ArtifactStore::new(writer.clone());
+        let session = "s_dup";
+        let mk_msg = |id: Option<&str>, prompt: &str| RecordedBotMessage {
+            text: String::new(),
+            attachments: Vec::new(),
+            choices: Some(choices::NormalizedChoiceInput {
+                id: id.map(str::to_owned),
+                prompt: prompt.into(),
+                mode: BotChoiceMode::Single,
+                options: vec![BotChoiceOption {
+                    id: "done".into(),
+                    label: "Done".into(),
+                    description: None,
+                }],
+                allow_other: false,
+            }),
+        };
+
+        // Same-batch duplicate (auto-derived D1 colliding with explicit D1) is rejected.
+        let batch_err = bot
+            .append(
+                writer.clone(),
+                artifacts.clone(),
+                Vec::new(),
+                session,
+                "t0",
+                false,
+                "m0",
+                "fp0",
+                vec![mk_msg(None, "First"), mk_msg(Some("D1"), "Second")],
+                99,
+                None,
+            )
+            .await;
+        assert!(batch_err.is_err(), "same-batch collision must fail");
+
+        bot.append(
+            writer.clone(),
+            artifacts.clone(),
+            Vec::new(),
+            session,
+            "t1",
+            false,
+            "m1",
+            "fp1",
+            vec![mk_msg(Some("dns_cutover"), "Cut over to 10.0.0.1")],
+            100,
+            None,
+        )
+        .await
+        .expect("append initial card");
+
+        // Second open card with the same id is rejected while first is still open.
+        let dup_err = bot
+            .append(
+                writer.clone(),
+                artifacts.clone(),
+                Vec::new(),
+                session,
+                "t2",
+                false,
+                "m2",
+                "fp2",
+                vec![mk_msg(Some("dns_cutover"), "Duplicate")],
+                101,
+                None,
+            )
+            .await;
+        assert!(dup_err.is_err(), "duplicate open choice id must fail");
+
+        // After dismissing the first card, the id can be reused cleanly for a fresh card.
+        let dismissed = bot
+            .dismiss_open_choice_by_id(
+                writer.clone(),
+                session,
+                "dns_cutover",
+                Some("IP changed".into()),
+                200,
+            )
+            .await
+            .expect("dismiss")
+            .expect("dismissed");
+        assert!(matches!(
+            dismissed,
+            BotChoiceDismissResult::Dismissed {
+                choice_resolution_revision: 1,
+                ..
+            }
+        ));
+        assert!(bot.open_choices(session).await.unwrap().is_empty());
+
+        bot.append(
+            writer,
+            artifacts,
+            Vec::new(),
+            session,
+            "t3",
+            false,
+            "m3",
+            "fp3",
+            vec![mk_msg(Some("dns_cutover"), "Cut over to 10.0.0.9")],
+            300,
+            None,
+        )
+        .await
+        .expect("reused id after dismiss succeeds");
+        let open = bot.open_choices(session).await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].sequence, 2);
+        assert_eq!(open[0].choices.prompt, "Cut over to 10.0.0.9");
     }
 }

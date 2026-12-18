@@ -1923,7 +1923,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: KeyEvent) -> bool {
         crate::text_input::disarm(surface);
     }
     if crate::text_input::hold_key(surface, &event) {
-        if event.down {
+        if event.down && event.translated {
             crate::keymap::drop_char(surface);
         }
         return true;
@@ -1957,7 +1957,7 @@ pub(crate) fn key_now(surface: &Rc<Surface>, event: KeyEvent) -> bool {
     {
         let m = event.modifiers;
         let is_copy =
-            m.ctrl && !m.alt && !m.shift && !m.meta && (event.vk == 0x43 || event.vk == 0x2D);
+            m.ctrl && !m.alt && !m.meta && (event.vk == 0x43 || (event.vk == 0x2D && !m.shift));
         let is_escape = event.vk == 0x1B
             && !m.ctrl
             && !m.alt
@@ -1969,7 +1969,9 @@ pub(crate) fn key_now(surface: &Rc<Surface>, event: KeyEvent) -> bool {
         }
         if is_copy || is_escape {
             if crate::text::key(surface, &event) || crate::selectable_view::key(surface, &event) {
-                crate::keymap::drop_char(surface);
+                if event.translated {
+                    crate::keymap::drop_char(surface);
+                }
                 return true;
             }
         } else {
@@ -4444,6 +4446,71 @@ mod tests {
             ));
             assert_eq!(surface.events_sent(), sent_before_copy);
 
+            // With a `for_focus` `ctrl+c` binding (as Terminal registers for SIGINT),
+            // Ctrl+Shift+C must copy the selection without clearing it or firing `ctrl+c`,
+            // while plain Ctrl+C still fires the focused binding.
+            surface.record_events();
+            surface.take_events();
+            crate::keymap::set(
+                &surface,
+                std::sync::Arc::new(nsh_core::keymap::Keymap::new(vec![
+                    nsh_core::keymap::KeyBinding::new(
+                        2,
+                        nsh_core::keymap::Keystroke::parse(
+                            "ctrl+c",
+                            nsh_core::platform::Os::Windows,
+                        )
+                        .unwrap(),
+                        nsh_core::keymap::When::Always,
+                        false,
+                    )
+                    .focus_keys(true),
+                ])),
+            );
+            assert!(key(
+                &surface,
+                KeyEvent::synthetic(
+                    0x43,
+                    true,
+                    false,
+                    Modifiers {
+                        ctrl: true,
+                        shift: true,
+                        ..Default::default()
+                    }
+                )
+            ));
+            assert!(
+                surface.take_events().is_empty(),
+                "Ctrl+Shift+C must not fire the focused ctrl+c binding"
+            );
+            assert!(
+                crate::text::has_selection(&surface)
+                    || crate::selectable_view::has_selection(&surface),
+                "Ctrl+Shift+C must preserve the selection while copying it"
+            );
+            assert!(key(
+                &surface,
+                KeyEvent::synthetic(
+                    0x43,
+                    true,
+                    false,
+                    Modifiers {
+                        ctrl: true,
+                        ..Default::default()
+                    }
+                )
+            ));
+            assert_eq!(
+                surface.take_events(),
+                vec![(
+                    ROOT_ID,
+                    EventKind::KeyCommand,
+                    EventPayload::Value(PayloadValue::Number(2.0)),
+                )],
+                "plain Ctrl+C must still reach the focused ctrl+c binding"
+            );
+
             assert!(key(
                 &surface,
                 KeyEvent::synthetic(
@@ -6306,5 +6373,108 @@ mod tests {
             take_kinds(&surface),
             vec![EventKind::PressDown, EventKind::PressUp]
         );
+    }
+
+    #[test]
+    fn hold_key_skips_alt_graph_and_replay_does_not_double_drop_wm_char() {
+        use nsh_core::{
+            EventKind, EventPayload, PayloadValue, ROOT_ID,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+        use std::sync::Arc;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, PostMessageW, WM_CHAR},
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.record_events();
+        crate::keymap::set(
+            surface,
+            Arc::new(Keymap::new(vec![KeyBinding::new(
+                9,
+                Keystroke::parse("backspace", Os::Windows).unwrap(),
+                When::Always,
+                false,
+            )])),
+        );
+        let hwnd = surface.hwnd();
+
+        // Arm behind the engine (as happens right after a consumed terminal key).
+        crate::text_input::arm_behind_for_test(surface);
+
+        // 1. AltGr keydown must NOT be held as a shortcut chord or drop its WM_CHAR.
+        let alt_gr_event = KeyEvent {
+            vk: 0x30,
+            down: true,
+            repeat: false,
+            modifiers: Modifiers {
+                ctrl: true,
+                alt: true,
+                ..Default::default()
+            },
+            scan: 0x0B,
+            extended: false,
+            sys: false,
+            translated: true,
+            time: None,
+        };
+        // SAFETY: posts a test WM_CHAR to this thread's own window.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CHAR, WPARAM('}' as usize), LPARAM(0));
+        }
+        let handled = crate::keyboard::with_alt_graph_for_test(true, || key(surface, alt_gr_event));
+        assert!(!handled);
+        assert!(!crate::text_input::has_pending(surface));
+        let mut msg = MSG::default();
+        // SAFETY: drains the posted WM_CHAR from this thread's queue.
+        assert!(unsafe {
+            PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_REMOVE).as_bool()
+        });
+        assert_eq!(msg.wParam.0, '}' as usize);
+
+        // 2. A held Backspace with `translated: true` drops its own WM_CHAR once on hold;
+        //    replaying it on `engine_caught_up` must NOT drop a subsequent unrelated WM_CHAR('a').
+        let backspace = KeyEvent {
+            vk: 0x08,
+            down: true,
+            repeat: false,
+            modifiers: Modifiers::default(),
+            scan: 0x0E,
+            extended: false,
+            sys: false,
+            translated: true,
+            time: None,
+        };
+        // SAFETY: posts Backspace's WM_CHAR followed by an unrelated 'a' WM_CHAR.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CHAR, WPARAM(0x08), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), WM_CHAR, WPARAM('a' as usize), LPARAM(0));
+        }
+        assert!(key(surface, backspace));
+        assert!(crate::text_input::has_pending(surface));
+
+        crate::text_input::clear_behind_for_test(surface);
+        crate::text_input::engine_caught_up(surface);
+        assert!(!crate::text_input::has_pending(surface));
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(9.0)),
+            )]
+        );
+        // SAFETY: verifies 'a' survived replay of the held Backspace.
+        let kept =
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_REMOVE).as_bool() };
+        assert!(
+            kept,
+            "replayed Held::Key must not double-drop the next WM_CHAR"
+        );
+        assert_eq!(msg.wParam.0, 'a' as usize);
+        crate::text_input::stopped(surface);
     }
 }

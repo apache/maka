@@ -25,6 +25,7 @@ import {
   createMotion,
   effect,
   keyboardFrame,
+  lifecycle,
   nativeComponent,
   Overlay,
   platform,
@@ -99,6 +100,7 @@ import {
 import { ConnectionModelScreen } from './screens/settings/ConnectionModelScreen';
 import { WebSearchSettingsScreen } from './screens/settings/WebSearchSettingsScreen';
 import { NetworkSettingsScreen } from './screens/settings/NetworkSettingsScreen';
+import { NotificationsSettingsScreen } from './screens/settings/NotificationsSettingsScreen';
 import { SettingsRootScreen } from './screens/settings/SettingsRootScreen';
 import type { ConnectionCatalog } from './state/settings/models';
 import { seedSideDraft, sendDraft, type ParsedDiffFile } from './state/chat';
@@ -125,6 +127,8 @@ import {
   savedHosts,
   type SessionLink,
 } from './state/hostPool';
+import { notificationBinding } from './state/notificationPolicy';
+import { startNotifications, viewingSession } from './state/notifications';
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
 import {
@@ -154,6 +158,7 @@ type ChatsRoute =
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile };
 type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem };
 type SettingsRoute =
+  | { name: 'notifications' }
   | { name: 'serverSettings' }
   | { name: 'server'; invitation?: ServerInvite }
   | { name: 'scan'; purpose: 'server' }
@@ -285,6 +290,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 
 function MainTabShell() {
   const activeTab = signal(0);
+  const runningOpen = signal(false);
   const chatSelection = signal<Selection | null>(null);
   const selectingChats = () => activeTab() === 0 && chatSelection() !== null;
   let tabEpoch = 0;
@@ -295,6 +301,21 @@ function MainTabShell() {
   };
   const chatsNav = createNavStack<ChatsRoute>([{ name: 'list' }]);
   const inboxNav = createNavStack<InboxRoute>([{ name: 'list' }]);
+  effect(() => {
+    const route =
+      activeTab() === 0
+        ? chatsNav.routes().at(-1)
+        : activeTab() === 1
+          ? inboxNav.routes().at(-1)
+          : undefined;
+    if (lifecycle() !== 'active' || isPairingModalOpen()) return viewingSession();
+    if (route?.name === 'chat')
+      viewingSession({ rootId: route.item.rootId, sessionId: route.item.session.id });
+    else if (route?.name === 'review')
+      viewingSession({ rootId: route.item.rootId, sessionId: route.item.sessionId });
+    else viewingSession();
+  });
+  cleanup(() => viewingSession());
   const modelSettingsRevision = signal(0);
   const modelSettingsChanged = () => modelSettingsRevision.update((value) => value + 1);
   const settingsNav = createNavStack<SettingsRoute>([{ name: 'root' }]);
@@ -465,7 +486,11 @@ function MainTabShell() {
   const followSessionLink = (link: SessionLink) => {
     const request = ++openRequest;
     const hosts = savedHosts();
-    const paired = hosts.filter((host) => !host.mirrored && !host.ephemeral);
+    const eligible = (host: (typeof hosts)[number]) =>
+      link.binding !== undefined
+        ? host.rootId === link.rootId && notificationBinding(host) === link.binding
+        : !host.mirrored && !host.ephemeral;
+    const paired = hosts.filter(eligible);
     const fail = () => {
       if (currentDeepLink() !== link) return;
       clearDeepLink();
@@ -519,8 +544,7 @@ function MainTabShell() {
       if (
         (implicit && savedHosts().length !== 1) ||
         !host ||
-        host.mirrored ||
-        host.ephemeral ||
+        !eligible(host) ||
         !paired.some((h) => h.rootId === rootId && h.peerId === host.peerId)
       )
         return fail();
@@ -533,7 +557,7 @@ function MainTabShell() {
       }
       if (
         state.status === 'connecting' ||
-        (state.status === 'offline' && state.autoReconnect !== false)
+        ((state.status === 'offline' || state.status === 'error') && state.autoReconnect !== false)
       )
         return;
       if (state.status !== 'connected' || !hasAgentEndpoint(state.connection)) return fail();
@@ -647,6 +671,7 @@ function MainTabShell() {
     if (route.name === 'chat') {
       return (
         <ChatScreen
+          covered={runningOpen()}
           item={route.item}
           backToChat={chatsNav.routes().indexOf(route) > 1}
           mainChat={route.main}
@@ -744,6 +769,8 @@ function MainTabShell() {
           }
         />
       );
+    if (route.name === 'notifications')
+      return <NotificationsSettingsScreen onBack={() => settingsNav.pop()} />;
     if (route.name === 'serverSettings')
       return (
         <ServerSettingsScreen
@@ -997,6 +1024,7 @@ function MainTabShell() {
       <SettingsRootScreen
         bottomPadding={rootBottomPadding()}
         modelSettingsRevision={modelSettingsRevision()}
+        onOpenNotifications={() => settingsNav.push({ name: 'notifications' })}
         onOpenServer={() =>
           settingsNav.push(joinedServer() ? { name: 'serverSettings' } : { name: 'server' })
         }
@@ -1014,7 +1042,6 @@ function MainTabShell() {
     const accessoryVisible = computed(
       () => runningChats().length > 0 && !keyboardFrame().height && !isPairingModalOpen(),
     );
-    const runningOpen = signal(false);
     effect(() => {
       if (!accessoryVisible() || runningChats().length < 2 || selectingChats())
         runningOpen.set(false);
@@ -1247,6 +1274,7 @@ export function App() {
   startHostPool();
   startSessionsStore();
   startInboxStore();
+  startNotifications();
 
   return (
     <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>

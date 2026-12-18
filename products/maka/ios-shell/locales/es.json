@@ -57,6 +57,7 @@
   "Base URL": "URL base",
   "Bearer token": "Token Bearer",
   "Bindings": "Vínculos",
+  "Bot workspace is unavailable. Check your home folder or restart Bot, then retry.": "El espacio de trabajo del Bot no está disponible. Comprueba tu carpeta de inicio o reinicia el Bot e inténtalo de nuevo.",
   "Bring to Main Draft": "Añadir al borrador principal",
   "Browser profile: {browser} · {generation}": "Perfil del navegador: {browser} · {generation}",
   "Bundled skills": "Habilidades incluidas",
@@ -956,5 +957,10 @@
   "No available projects": "No hay proyectos disponibles",
   "Maka Bot can’t be edited in bulk.": "Maka Bot no se puede editar en lote.",
   "Already in this project: {count}": "Ya en este proyecto: {count}",
-  "The project directory is unavailable.": "El directorio del proyecto no está disponible."
+  "The project directory is unavailable.": "El directorio del proyecto no está disponible.",
+  "Notifications are off in Settings.": "Las notificaciones están desactivadas en Ajustes.",
+  "Notifications": "Notificaciones",
+  "Turn completed": "Turno completado",
+  "Turn failed": "Turno fallido",
+  "You may not receive notifications when Maka is in the background or disconnected.": "Es posible que no recibas notificaciones si Maka está en segundo plano o sin conexión."
 }

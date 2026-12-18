@@ -38,6 +38,7 @@ import {
   unsettledSends,
   workingRowActive,
 } from './sendReceipt';
+import { resolveConversationHeaderWorkspace } from './botWorkspaceUi';
 import { createHistoryPrefetch, HISTORY_LOOKAHEAD_VIEWPORTS } from './historyPrefetch';
 import { quietWaits, retrying, waitActivity } from './runWaits';
 import { ConversationSkeleton } from '../../../../products/maka/workbench/app/Loading';
@@ -246,7 +247,10 @@ import type {
   BackendIdentity,
   ModelDetails,
 } from '../../../../products/maka/workbench/app/modelSelection';
-import { CompactionDivider } from '../../../../products/maka/workbench/app/CompactionDivider';
+import {
+  CompactionDivider,
+  NoteDivider,
+} from '../../../../products/maka/workbench/app/CompactionDivider';
 import {
   currentTimeZone,
   useLocalDayClock,
@@ -275,9 +279,14 @@ import {
   createScopedCatalog,
   loadScopedCatalog,
 } from '../../../../products/maka/workbench/app/scopedCatalog';
-import type {
-  BotChoiceRespondInput,
-  BotChoiceRespondResultLike,
+import {
+  createBotChoiceDispatcher,
+  type BotChoiceDispatcher,
+  type BotChoiceDismissInput,
+  type BotChoiceDismissResultLike,
+  type BotChoiceResolutionLike,
+  type BotChoiceRespondInput,
+  type BotChoiceRespondResultLike,
 } from '../../../../products/maka/workbench/app/botChoicesCore';
 import { BotNote, BotReply, BotWorking } from '../../../../products/maka/workbench/app/BotReply';
 import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetails';
@@ -536,6 +545,7 @@ type ConversationProps = {
   continuationPending(): boolean;
   /** The Bot Session when the application knows it; `null` for none; `undefined` if unknown. */
   botSession?(): string | null | undefined;
+  botChoiceActions?: BotChoiceDispatcher;
   fork(action: Extract<SessionAction, { kind: 'fork' }>): Promise<void>;
   changeSession?(action: SessionAction): Promise<void>;
   sessionActionBusy?(): boolean;
@@ -693,6 +703,14 @@ export function Conversation(props: ConversationProps) {
   const live = computed(() => transient().rows);
   const toolActivity = computed(() => transient().tools);
   const parts = computed(() => transient().parts);
+  const liveRecovery = computed(() => transient().recovery);
+  const liveRecoveryLabel = () => {
+    const recovery = liveRecovery();
+    if (!recovery || stoppingRun() !== null) return null;
+    return recovery.kind === 'transport_fallback'
+      ? tr('Connection interrupted · continuing over fallback')
+      : tr('Response interrupted · retrying');
+  };
   const pendingMessages = signal<Row[]>([]);
   const queued = signal<AgentQueue | null>(null);
   // Held messages wait for the user's next message; they do not keep the Session busy.
@@ -730,6 +748,10 @@ export function Conversation(props: ConversationProps) {
   let workspaceCheck = 0;
   const refreshWorkspace = async () => {
     const check = ++workspaceCheck;
+    if (props.botSession?.() === sessionId) {
+      workspaceUnavailable.set(false);
+      return;
+    }
     const available = await host.query('agent', 'sessionWorkspaceAvailable', { sessionId });
     if (alive && check === workspaceCheck) workspaceUnavailable.set(!available);
   };
@@ -912,6 +934,30 @@ export function Conversation(props: ConversationProps) {
   // In the Bot Session, Chat shows what the Bot told the user (SendUser); its own
   // replies and steps stay in Trajectory.
   const bot = createBotTranscript(host, sessionId, () => props.botSession?.());
+  const botChoiceActions =
+    props.botChoiceActions ??
+    createBotChoiceDispatcher((method, payload) => host.control(method, payload));
+  const patchBotChoiceSettlement = (
+    sequence: number,
+    choiceId: string,
+    resolution: BotChoiceResolutionLike,
+    turnId: string,
+  ) => {
+    bot.applyChoiceResolution(
+      sequence,
+      choiceId,
+      {
+        selectedOptionIds: [...resolution.selectedOptionIds],
+        selectedLabels: [...resolution.selectedLabels],
+        note: resolution.note ?? undefined,
+        resolvedAt: resolution.resolvedAt,
+        messageId: resolution.messageId ?? undefined,
+        turnId: resolution.turnId ?? undefined,
+        dismissedBy: resolution.dismissedBy ?? undefined,
+      },
+      turnId,
+    );
+  };
   // A Bot that was replaced is a Bot only as an archived record of what it told the user.
   // Restored, it is an ordinary conversation again: it holds no SendUser, so its own
   // replies must show in Chat.
@@ -1909,6 +1955,24 @@ export function Conversation(props: ConversationProps) {
     return headed ? sections : [...sections, workingEntries];
   });
   const display = () => (ordinaryChat() ? ordinaryChatSections().flat() : otherDisplay());
+  const hasInlineRecoveryIndicator = computed(() => {
+    const running = runTurn();
+    const entries = display();
+    const tool = latestToolActivity(toolActivity(), runId(), running);
+    return entries.some((item) => {
+      if (item.kind === 'botWorking') {
+        return (
+          (run() === 'waiting' && retrying(quietWaits(execution()))) ||
+          (props.compact && !ordinaryChat()) ||
+          !tool
+        );
+      }
+      if (item.kind === 'summary' && running !== null && item.turnKey === running) {
+        return activity().kind !== 'waiting_for_user';
+      }
+      return false;
+    });
+  });
   function chatEntries(section: ProcessProjection, botChat: boolean): DisplayEntry[] {
     const showWork = !(botChat && props.compact);
     const result: DisplayEntry[] = [];
@@ -3450,6 +3514,8 @@ export function Conversation(props: ConversationProps) {
           changed = true;
           break;
         case 'step_ended':
+        case 'transport_fallback':
+        case 'stop_requested':
           void observe().catch(report);
           changed = true;
           break;
@@ -4935,7 +5001,14 @@ export function Conversation(props: ConversationProps) {
         });
     } catch (reason) {
       if (alive && errorMessage(reason) === 'agent_workspace_unavailable') {
-        sendError(id, new UiError('Not sent. Choose a workspace, then retry.'));
+        sendError(
+          id,
+          new UiError(
+            props.botSession?.() === sessionId
+              ? 'Bot workspace is unavailable. Check your home folder or restart Bot, then retry.'
+              : 'Not sent. Choose a workspace, then retry.',
+          ),
+        );
         void refreshWorkspace().catch(report);
       } else {
         sendError(id, reason);
@@ -5385,8 +5458,9 @@ export function Conversation(props: ConversationProps) {
         ?.entries.filter((entry) => entry.kind === 'followup')
         .map((entry) => entry.messageId),
     );
+    const isBot = props.botSession?.() === sessionId;
     for (const original of unresolved()) {
-      const receiptFailure = sendReceiptFailure(original.receipt);
+      const receiptFailure = sendReceiptFailure(original.receipt, { isBot });
       const cancelled = sendDeliveries().get(original.id) === 'cancelled';
       const canRetry = cancelled || original.abandoned || receiptFailure?.retryable === true;
       const failed = canRetry || receiptFailure !== null;
@@ -7206,7 +7280,7 @@ export function Conversation(props: ConversationProps) {
         });
       acceptReadState(result.session);
     })()
-      .catch(report)
+      .catch((reason) => report(reason, 'Could not mark conversations as read.'))
       .finally(() => {
         if (alive) acknowledging.set(false);
       });
@@ -7332,7 +7406,7 @@ export function Conversation(props: ConversationProps) {
         throw new UiError('The read confirmation is still unknown.');
       if (reply.receipt.outcome.result.kind === 'failure')
         throw new Error(reply.receipt.outcome.result.diagnostic);
-    })().catch(report);
+    })().catch((reason) => report(reason, 'Could not mark conversations as read.'));
   });
 
   const historyWidth = signal(0);
@@ -7687,6 +7761,7 @@ export function Conversation(props: ConversationProps) {
                 waiting={() =>
                   initial.turnKey === runTurn() && activity().kind === 'waiting_for_user'
                 }
+                recovery={() => (initial.turnKey === runTurn() ? liveRecoveryLabel() : null)}
                 loaderState={() => {
                   if (initial.turnKey !== runTurn()) return 'thinking';
                   const live = activity();
@@ -7818,11 +7893,12 @@ export function Conversation(props: ConversationProps) {
                   return tool ? 'working' : 'thinking';
                 }}
                 detail={() => {
+                  const recovery = liveRecoveryLabel();
                   if (run() === 'waiting' && retrying(quietWaits(execution())))
-                    return tr('Waiting to retry');
-                  if (props.compact && !ordinaryChat()) return '';
+                    return recovery ?? tr('Waiting to retry');
+                  if (props.compact && !ordinaryChat()) return recovery ?? '';
                   const tool = latestToolActivity(toolActivity(), runId(), runTurn());
-                  return tool ? `${tool.name}` : '';
+                  return tool ? `${tool.name}` : (recovery ?? '');
                 }}
               />
             );
@@ -7951,31 +8027,28 @@ export function Conversation(props: ConversationProps) {
                   formerBot()
                     ? undefined
                     : async (input: BotChoiceRespondInput): Promise<BotChoiceRespondResultLike> => {
-                        const attempt = await host.control('respondBotChoice', input);
-                        const reply = attempt.reply as OperationReply;
-                        if (
-                          reply.receipt.kind !== 'recorded' ||
-                          reply.receipt.outcome.kind !== 'returned'
-                        ) {
-                          throw new Error('bot_choice_outcome_unknown');
-                        }
-                        if (reply.receipt.outcome.result.kind === 'failure') {
-                          throw new Error(reply.receipt.outcome.result.diagnostic);
-                        }
-                        const result = reply.receipt.outcome.result
-                          .value as BotChoiceRespondResultLike;
+                        const result = await botChoiceActions.submit(input);
                         if (result.kind === 'resolved' || result.kind === 'already_resolved') {
-                          bot.applyChoiceResolution(
+                          patchBotChoiceSettlement(
                             result.sequence,
                             result.choiceId,
-                            {
-                              selectedOptionIds: [...result.resolution.selectedOptionIds],
-                              selectedLabels: [...result.resolution.selectedLabels],
-                              note: result.resolution.note ?? undefined,
-                              resolvedAt: result.resolution.resolvedAt,
-                              messageId: result.resolution.messageId ?? undefined,
-                              turnId: result.resolution.turnId ?? undefined,
-                            },
+                            result.resolution,
+                            initial.turnId,
+                          );
+                        }
+                        return result;
+                      }
+                }
+                onDismissChoice={
+                  formerBot()
+                    ? undefined
+                    : async (input: BotChoiceDismissInput): Promise<BotChoiceDismissResultLike> => {
+                        const result = await botChoiceActions.dismiss(input);
+                        if (result.kind === 'dismissed' || result.kind === 'already_resolved') {
+                          patchBotChoiceSettlement(
+                            result.sequence,
+                            result.choiceId,
+                            result.resolution,
                             initial.turnId,
                           );
                         }
@@ -8277,6 +8350,17 @@ export function Conversation(props: ConversationProps) {
         <MessageSelectionBar controller={batchExport} />
       </View>
     );
+  const headerWorkspace = computed(() =>
+    resolveConversationHeaderWorkspace({
+      isBotHeader: isBotHeader(),
+      isTerminal: platform.idiom === 'terminal',
+      empty: ownHandle.empty(),
+      workspace: workspace(),
+      files: props.files,
+      filesOpener: props.filesOpener,
+      stage: props.stage?.(),
+    }),
+  );
   return (
     <View
       onFocusIn={() => focused.set(true)}
@@ -8312,10 +8396,10 @@ export function Conversation(props: ConversationProps) {
             props.botHeaderSlot?.()
           )
         }
-        workspace={workspace()}
+        workspace={headerWorkspace().workspace}
         commands={props.commands}
         browser={props.browser()}
-        files={props.files}
+        files={headerWorkspace().files}
         role={
           permissions.snapshot()?.appliedRole && props.openRole
             ? {
@@ -8328,7 +8412,7 @@ export function Conversation(props: ConversationProps) {
               }
             : undefined
         }
-        filesOpener={props.filesOpener}
+        filesOpener={headerWorkspace().filesOpener}
         inspector={
           platform.idiom === 'terminal' || ownHandle.empty()
             ? undefined
@@ -8340,7 +8424,7 @@ export function Conversation(props: ConversationProps) {
                 },
               }
         }
-        stage={platform.idiom === 'terminal' || ownHandle.empty() ? undefined : props.stage?.()}
+        stage={headerWorkspace().stage}
         actions={
           isBotHeader() && props.restartBot ? (
             <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
@@ -8786,6 +8870,21 @@ export function Conversation(props: ConversationProps) {
               </View>
             )}
           </Each>
+          <If
+            when={
+              compacting() === null &&
+              liveRecoveryLabel() !== null &&
+              !hasInlineRecoveryIndicator() &&
+              run() !== 'idle' &&
+              run() !== 'loading'
+            }
+          >
+            <View style={{ paddingLeft: railInset() }}>
+              <View style={[readingColumn, { paddingRight: 16 }]}>
+                <NoteDivider label={liveRecoveryLabel()!} />
+              </View>
+            </View>
+          </If>
           <MessageSelectionBar controller={batchExport} />
         </View>
         <Each
@@ -8881,12 +8980,12 @@ export function Conversation(props: ConversationProps) {
             >
               <SessionInspector
                 sessionId={sessionId}
-                workspacePath={workspace() || undefined}
+                workspacePath={isBotHeader() ? undefined : workspace() || undefined}
                 floating={!inspectorSideBySide()}
                 assetsFocusTick={assetsFocusTick}
-                activeWorktree={props.activeWorktree}
-                selectWorktree={props.selectWorktree}
-                sources={props.sources}
+                activeWorktree={isBotHeader() ? undefined : props.activeWorktree}
+                selectWorktree={isBotHeader() ? undefined : props.selectWorktree}
+                sources={isBotHeader() ? undefined : props.sources}
                 answerSources={inspectorSources}
                 links={inspectorLinks}
                 scanError={assetsScanError}
@@ -8895,12 +8994,14 @@ export function Conversation(props: ConversationProps) {
                 jumpToAsset={jumpToAsset}
                 openLink={openLink}
                 openChanges={
-                  props.openChangesWithWorktree ??
-                  (props.changes ? () => props.changes!() : undefined)
+                  isBotHeader()
+                    ? undefined
+                    : (props.openChangesWithWorktree ??
+                      (props.changes ? () => props.changes!() : undefined))
                 }
-                openFiles={props.files}
-                openLaunchpad={props.openLaunchpad}
-                openPullRequest={props.openPullRequest}
+                openFiles={isBotHeader() ? undefined : props.files}
+                openLaunchpad={isBotHeader() ? undefined : props.openLaunchpad}
+                openPullRequest={isBotHeader() ? undefined : props.openPullRequest}
               />
             </View>
           </View>

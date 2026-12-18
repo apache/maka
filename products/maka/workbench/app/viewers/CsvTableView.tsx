@@ -22,7 +22,8 @@ import type { DataTableColumn, DataTableRange } from 'nsh/base';
 import type { CurrentFileModel } from '../CurrentFile';
 import { PreviewTable } from './PreviewTable';
 import { spreadsheetColumnName } from './spreadsheet';
-import { createTableAsk, type TableAskController, type TableAsk } from './TableAsk';
+import { createTableAsk, type TableAskController } from './TableAsk';
+import type { SelectionAsk } from './SelectionAsk';
 import { InlineCallout } from '../Feedback';
 import type { FileView } from '../host';
 import { Icon } from '../Icon';
@@ -138,7 +139,7 @@ export type CsvPage = {
 export function CsvTableView(props: {
   model: CurrentFileModel;
   view: () => TextFile;
-  ask: TableAsk;
+  ask: SelectionAsk;
   register(ask: TableAskController): () => void;
   onOpenSource: () => void;
 }) {

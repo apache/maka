@@ -37,6 +37,7 @@ type Props = {
   placeholder: string;
   autoFocus: boolean;
   fill?: boolean;
+  contentPaddingRight?: number;
   style?: StyleProp<TextStyle>;
   onChange?(event: { value: string }): void;
   onSelectionChange?(event: Selection): void;
@@ -56,8 +57,22 @@ type Props = {
 };
 type Binding = { key: string; action: () => void; options?: EditorKeyOptions };
 
+function styleMaxHeight(style: StyleProp<TextStyle> | undefined): number | undefined {
+  if (!style || typeof style !== 'object') return undefined;
+  if (Array.isArray(style)) {
+    let result: number | undefined;
+    for (const item of style) {
+      const value = styleMaxHeight(item);
+      if (value !== undefined) result = value;
+    }
+    return result;
+  }
+  const value = (style as { maxHeight?: unknown }).maxHeight;
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
 /** A source-preserving Markdown composer with native reference tokens. */
-export function SkillInput(props: Props) {
+export function RichInput(props: Props) {
   const native = signal<ComposerInputRef | null>(null);
   const status = signal<ComposerInputState | null>(null);
   const composition = signal(false);
@@ -190,13 +205,17 @@ export function SkillInput(props: Props) {
     if (binding) binding.action();
     else if (key === 'escape') props.onEscape?.();
   };
+  const boxHeight = () => {
+    const cap = styleMaxHeight(props.style);
+    return cap !== undefined ? Math.min(height(), cap) : height();
+  };
   return (
     <View
       style={[
         props.style,
         props.fill
           ? { minHeight: inputTextStyle.lineHeight }
-          : { height: height(), minHeight: inputTextStyle.lineHeight },
+          : { height: boxHeight(), minHeight: inputTextStyle.lineHeight },
       ]}
       onFileDrop={props.onFileDrop}
       onFileDragEnter={props.onFileDragEnter}
@@ -213,6 +232,7 @@ export function SkillInput(props: Props) {
         valueCount={valueCount()}
         readOnly={props.readonly}
         openSessionReferences={props.onOpenSessionReference !== undefined}
+        pasteFiles={props.onPaste !== undefined}
         onOpenSessionReference={props.onOpenSessionReference}
         placeholder={props.placeholder}
         tokenColor={C.accentText}
@@ -221,7 +241,7 @@ export function SkillInput(props: Props) {
         captureKeys={captureKeys()}
         styles={{
           root: { ...inputTextStyle, color: C.text },
-          content: { padding: 0 },
+          content: { padding: 0, paddingRight: props.contentPaddingRight ?? 0 },
           caret: { backgroundColor: C.text },
           placeholder: { color: C.muted },
           nodes: {

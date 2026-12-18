@@ -1185,7 +1185,16 @@ pub enum DeliveryFact {
         attempt_id: maka_agent_facts::durable::ModelAttemptId,
         /// The model/executor completed; this says nothing about tool business success.
         completed: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interrupted: bool,
     },
+    /// Primary streaming transport fell back to HTTP for subsequent attempts in this run.
+    TransportFallback {
+        step_id: maka_agent_facts::durable::StepId,
+        attempt_id: maka_agent_facts::durable::ModelAttemptId,
+    },
+    /// Stop or cancellation was requested for this run.
+    StopRequested,
     PartCommitted {
         step_id: maka_agent_facts::durable::StepId,
         attempt_id: maka_agent_facts::durable::ModelAttemptId,
@@ -1369,6 +1378,16 @@ pub struct Run {
     pub run_id: maka_agent_facts::durable::RunId,
     pub turn_id: String,
     pub state: RunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RunRecovery>,
+}
+/// Live recovery state while an active run is retrying after an interruption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentRunRecovery")]
+pub enum RunRecovery {
+    Interrupted,
+    TransportFallback,
 }
 /// Execution kind frozen at admission, independent of the next-turn preference.
 #[derive(Clone, Copy, Debug, Serialize, JsonSchema, Deserialize)]
@@ -2579,6 +2598,10 @@ pub fn contract() -> Contract {
                 (
                     "respondBotChoice".into(),
                     method::<BotChoiceRespond, BotChoiceRespondResult>(MethodMode::Mutation),
+                ),
+                (
+                    "dismissBotChoice".into(),
+                    method::<BotChoiceDismiss, BotChoiceDismissResult>(MethodMode::Mutation),
                 ),
                 (
                     "botOutbox".into(),
