@@ -4756,5 +4756,12 @@
   "Model & external agent sharing": "모델 및 외부 에이전트 공유",
   "Share external agents": "외부 에이전트 공유",
   "Share models with peer computers": "피어 컴퓨터와 모델 공유",
-  "Share with co-located local peers (WSL)": "동일 기기 로컬 피어(WSL)와 공유"
+  "Share with co-located local peers (WSL)": "동일 기기 로컬 피어(WSL)와 공유",
+  "Dismissed": "닫힘",
+  "Dismissed by Maka": "Maka가 닫음",
+  "This item is already closed.": "이 항목은 이미 닫혔습니다.",
+  "Dismiss item": "항목 닫기",
+  "Waiting on you": "응답 대기 중",
+  "{count} waiting on you": "응답 대기 중 {count}건",
+  "Open waiting task {title}": "대기 중인 작업 {title} 열기"
 }
