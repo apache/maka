@@ -50,7 +50,8 @@ pub(crate) use fork::{FORK_ADMITTED_RUNS_SQL, FORK_RUN_END_SQL, FORK_VALIDATE_BA
 pub use sql::decode_prefix_digest;
 #[cfg(test)]
 pub(crate) use sql::{
-    HISTORY_HEAD_SQL, HISTORY_ITEMS_SQL, HISTORY_LATEST_RUN_SQL, RUNS_REPLAY_COVERED_REV_SQL,
+    HISTORY_HEAD_SQL, HISTORY_ITEMS_SQL, HISTORY_LATEST_RUN_SQL, RUN_STOPPED_AT_SQL,
+    RUNS_REPLAY_COVERED_REV_SQL,
 };
 pub(crate) use sql::{
     HistoryBatchCursor, encode_prefix_digest, index_new_fact, index_queue, index_retained_known,
@@ -611,6 +612,10 @@ impl SessionHistory {
         self.query_hot(Request(self.clone(), cut.clone(), run, step))
             .await
     }
+    pub async fn run_stopped_at(&self, cut: &HistoryCut, run: RunId) -> Result<bool, StoreError> {
+        self.query_hot(RunStopped(self.clone(), cut.clone(), run))
+            .await
+    }
     pub async fn content(&self, run: RunId, reference: &ContentRef) -> Result<Vec<u8>, StoreError> {
         self.query_hot(Content(self.clone(), run, reference.clone()))
             .await
@@ -953,6 +958,13 @@ impl Query for Request {
     type Output = (RequestSpec, UnixMillis);
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::request_preparation(c, &self.0.namespace, &self.1, self.2, self.3)
+    }
+}
+struct RunStopped(SessionHistory, HistoryCut, RunId);
+impl Query for RunStopped {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::run_stopped_at(c, &self.0.namespace, &self.1, self.2)
     }
 }
 struct Content(SessionHistory, RunId, ContentRef);

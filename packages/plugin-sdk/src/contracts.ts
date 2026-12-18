@@ -40475,6 +40475,16 @@ export const contracts: {
                   state: {
                     $ref: '#/$defs/AgentRunState',
                   },
+                  recovery: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentRunRecovery',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['backend', 'runId', 'turnId', 'state'],
@@ -40488,6 +40498,12 @@ export const contracts: {
               AgentRunState: {
                 type: 'string',
                 enum: ['admitted', 'running', 'waiting_for_user'],
+              },
+              AgentRunRecovery: {
+                description:
+                  'Live recovery state while an active run is retrying after an interruption.',
+                type: 'string',
+                enum: ['interrupted', 'transport_fallback'],
               },
               AgentPart: {
                 type: 'object',
@@ -71122,9 +71138,43 @@ export const contracts: {
                           'The model/executor completed; this says nothing about tool business success.',
                         type: 'boolean',
                       },
+                      interrupted: {
+                        type: 'boolean',
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'stepId', 'attemptId', 'completed'],
+                  },
+                  {
+                    description:
+                      'Primary streaming transport fell back to HTTP for subsequent attempts in this run.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'transport_fallback',
+                      },
+                      stepId: {
+                        $ref: '#/$defs/StepId',
+                      },
+                      attemptId: {
+                        $ref: '#/$defs/ModelAttemptId',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'stepId', 'attemptId'],
+                  },
+                  {
+                    description: 'Stop or cancellation was requested for this run.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'stop_requested',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
                   },
                   {
                     type: 'object',

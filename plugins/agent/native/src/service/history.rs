@@ -1170,6 +1170,7 @@ pub(super) async fn observation(
                 } else {
                     ui::RunState::Running
                 },
+                recovery: run_recovery(&view),
             });
             let mut active_tools: Vec<_> = view
                 .tools
@@ -1251,6 +1252,58 @@ pub(super) async fn observation(
         parts: Vec::new(),
         tool_seeds,
     })
+}
+
+fn run_recovery(view: &maka_agent_state::fold::RunView) -> Option<ui::RunRecovery> {
+    use maka_agent_facts::model::retry_transport::RetryTransportPhase;
+    use maka_agent_state::fold::RetryStreak;
+    if view.stopped {
+        return None;
+    }
+    if view.retry_pending.is_none()
+        && view
+            .current_attempt
+            .and_then(|id| view.attempts.get(&id))
+            .is_some_and(|attempt| attempt.observed > 0)
+    {
+        return None;
+    }
+    let initial_fallback = view.retry_phase == RetryTransportPhase::Fallback
+        && match view.retry_streak {
+            RetryStreak::FallbackTransitionPending { .. } => true,
+            RetryStreak::AfterFallbackTransition { charged: 0 } => view
+                .retry_pending
+                .and_then(|id| view.attempts.get(&id))
+                .is_none_or(|attempt| attempt.retry.is_some()),
+            _ => false,
+        };
+    if initial_fallback {
+        return Some(ui::RunRecovery::TransportFallback);
+    }
+    if let Some(pending) = view.retry_pending {
+        return view
+            .attempts
+            .get(&pending)
+            .is_some_and(|attempt| attempt.interrupted.is_some())
+            .then_some(ui::RunRecovery::Interrupted);
+    }
+    if matches!(
+        view.retry_streak,
+        RetryStreak::Regular { charged } | RetryStreak::AfterFallbackTransition { charged }
+            if charged > 0
+    ) {
+        let latest_charged = view
+            .attempts
+            .iter()
+            .filter(|(id, _)| Some(**id) != view.proactive_summary)
+            .filter_map(|(_, attempt)| attempt.retry.as_ref().map(|retry| (retry.due_at, attempt)))
+            .max_by_key(|(due_at, _)| *due_at)
+            .map(|(_, attempt)| attempt);
+        if latest_charged.is_some_and(|attempt| attempt.interrupted.is_some()) {
+            return Some(ui::RunRecovery::Interrupted);
+        }
+    }
+    None
 }
 
 pub(crate) struct ReadableContextTail {
@@ -3229,5 +3282,178 @@ mod readable_context_tail_tests {
                 .await
                 .unwrap();
         only_tool_result(&chunks, "winner");
+    }
+
+    #[test]
+    fn run_recovery_transitions_cover_fallback_reinterrupt_output_and_stop() {
+        use maka_agent_facts::{
+            accounting::Outcome,
+            durable::{
+                AttemptRecovery as Rec, Fact::*, RecordedFact, RunSpec, SCHEMA_VERSION,
+                StopRequester,
+            },
+            model::{
+                ModelPart, TextKind,
+                retry_transport::RetryTransportPhase::{Fallback, Primary},
+            },
+        };
+        use maka_plugin_core::operation::OperationCleanup::Confirmed;
+
+        struct H(maka_agent_state::fold::RunView, i64, StepId);
+        impl H {
+            fn put(&mut self, fact: Fact) {
+                self.1 += 1;
+                let next_t = match &fact {
+                    RetryCharged { due_at, .. } => due_at.0,
+                    _ => self.1,
+                };
+                let (run, rev, at) = (self.0.run, self.0.revision + 1, UnixMillis(self.1));
+                self.0
+                    .apply(&RecordedFact {
+                        schema_version: SCHEMA_VERSION,
+                        id: FactId::new(),
+                        run,
+                        revision: rev,
+                        at,
+                        fact,
+                    })
+                    .unwrap();
+                self.1 = self.1.max(next_t);
+            }
+            fn admit(&mut self) -> ModelAttemptId {
+                let a = ModelAttemptId::new();
+                self.put(ModelAttemptPrepared {
+                    attempt: a,
+                    step: self.2,
+                });
+                self.put(ModelAttemptAdmitted {
+                    attempt: a,
+                    upstream: serde_json::json!({}),
+                });
+                a
+            }
+            fn end(&mut self, a: ModelAttemptId, end: Fact) {
+                self.put(end);
+                self.put(AttemptRecoveryRecorded {
+                    attempt: a,
+                    recovery: Rec::FrozenRetrySafe { not_before: None },
+                });
+                self.put(ModelCleanupObserved {
+                    attempt: a,
+                    cleanup: Confirmed,
+                });
+            }
+        }
+
+        let src = maka_agent_state::ContentBlob::new(Vec::new())
+            .reference()
+            .clone();
+        let (d, n, b, j) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            serde_json::to_string(&src).unwrap(),
+        );
+        let spec: RunSpec = serde_json::from_str(&format!(
+            r#"{{"schemaVersion":{SCHEMA_VERSION},"sessionId":"rec","owner":{{"deployment":"{d}","namespace":["{n}"]}},"turnId":"t","origin":{{"kind":"local"}},"trigger":{{"kind":"message","message_id":"m"}},"workspace":"/","permissionBasis":{{"boundaryRevision":0,"binding":{{"id":"{b}","permissionEpoch":0}}}},"permissionCeiling":{{"sandbox":{{"kind":"disabled"}},"approval":{{"kind":"never"}}}},"backend":{{"kind":"model","binding":{{"connection_id":"c","connection_slug":"c","model":"m"}},"descriptor":{j}}},"collaboration":"agent","language":"en","toolDiscovery":false,"systemPrompt":{j},"toolSelection":{j},"input":{j},"budget":{{"retries":9}}}}"#,
+        )).unwrap();
+        let mut h = H(
+            maka_agent_state::fold::RunView::admitted(RunId::new(), spec).unwrap(),
+            1,
+            StepId::new(),
+        );
+        h.put(RunAdmitted { spec: src.clone() });
+        h.put(StepPrepared {
+            step: h.2,
+            request: src.clone(),
+            adjudications: vec![],
+        });
+
+        let a0 = h.admit();
+        h.end(
+            a0,
+            ModelClosed {
+                attempt: a0,
+                outcome: Outcome::Error,
+                diagnostic: Some("429".into()),
+                usage: Default::default(),
+                protocol: serde_json::json!({}),
+            },
+        );
+        h.put(RetryCharged {
+            attempt: a0,
+            phase: Primary,
+            due_at: UnixMillis(100),
+            diagnostic: "429".into(),
+        });
+        assert_eq!(run_recovery(&h.0), None);
+
+        let a1 = h.admit();
+        h.put(ModelSourceFailureCaptured {
+            attempt: a1,
+            failure: src.clone(),
+        });
+        h.end(
+            a1,
+            ModelInterrupted {
+                attempt: a1,
+                diagnostic: "ws".into(),
+            },
+        );
+        assert_eq!(run_recovery(&h.0), Some(ui::RunRecovery::Interrupted));
+
+        h.put(ModelTransportSelected {
+            attempt: a1,
+            phase: Fallback,
+        });
+        assert_eq!(run_recovery(&h.0), Some(ui::RunRecovery::TransportFallback));
+        h.put(RetryCharged {
+            attempt: a1,
+            phase: Fallback,
+            due_at: UnixMillis(200),
+            diagnostic: "fb".into(),
+        });
+        assert_eq!(run_recovery(&h.0), Some(ui::RunRecovery::TransportFallback));
+
+        let a2 = h.admit();
+        assert_eq!(run_recovery(&h.0), Some(ui::RunRecovery::TransportFallback));
+        h.put(ModelSourceFailureCaptured {
+            attempt: a2,
+            failure: src,
+        });
+        h.end(
+            a2,
+            ModelInterrupted {
+                attempt: a2,
+                diagnostic: "http".into(),
+            },
+        );
+        h.put(RetryCharged {
+            attempt: a2,
+            phase: Fallback,
+            due_at: UnixMillis(300),
+            diagnostic: "http".into(),
+        });
+        assert_eq!(run_recovery(&h.0), Some(ui::RunRecovery::Interrupted));
+
+        let a3 = h.admit();
+        let part = ModelPart::Text {
+            text_kind: TextKind::Text,
+            text: "ok".into(),
+            provider_options: None,
+        };
+        h.put(ModelObserved {
+            attempt: a3,
+            index: 0,
+            part,
+            continuation: None,
+        });
+        assert_eq!(run_recovery(&h.0), None);
+
+        h.put(StopRequested {
+            diagnostic: "u".into(),
+            requester: StopRequester::User,
+        });
+        assert_eq!(run_recovery(&h.0), None);
     }
 }

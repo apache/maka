@@ -3734,6 +3734,12 @@ mod external_steering_index {
             "SEARCH h USING INDEX agent_session_history_run (run=? AND step=? AND kind=? AND rowid<?)",
         );
         assert_indexed(
+            "run_stopped_at",
+            crate::session_history::RUN_STOPPED_AT_SQL,
+            params!["r1", 1i64, 100i64],
+            "SEARCH agent_session_history USING INDEX agent_session_history_run (run=? AND step=? AND kind=? AND rowid<?)",
+        );
+        assert_indexed(
             "final_attempt_at",
             crate::session_history::source_tree::FINAL_ATTEMPT_AT_SQL,
             params!["r1", "owner", "s1", 100i64, 1i64],

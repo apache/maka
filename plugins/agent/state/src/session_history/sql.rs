@@ -2203,6 +2203,46 @@ pub(super) fn executor_view_at(
     })
 }
 
+pub(crate) const RUN_STOPPED_AT_SQL: &str =
+    "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run
+     WHERE run=?1 AND step IS NULL AND kind IN ('stop_requested','risk_adjudicated')
+       AND kind NOT IN ('cell','external_task_observed','external_effect')
+       AND namespace_id=?2 AND sequence<=?3";
+
+pub(super) fn run_stopped_at(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    run: RunId,
+) -> Result<bool, StoreError> {
+    let (_, ns_id) = resolve_cut(c, history, cut)?;
+    let Some(ns_id) = ns_id else {
+        return Ok(false);
+    };
+    let sequences = c
+        .prepare_cached(RUN_STOPPED_AT_SQL)?
+        .query_map(
+            params![run.to_string(), ns_id, bind_u64(cut.through_sequence)?],
+            |row| read_u64(row, 0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    if sequences.is_empty() {
+        return Ok(false);
+    }
+    Ok(window_items(c, history, cut, &sequences)?
+        .into_values()
+        .any(|item| {
+            matches!(
+                item.recorded.fact,
+                Fact::StopRequested { .. }
+                    | Fact::RiskAdjudicated {
+                        scope: maka_agent_facts::durable::RiskActionScope::RunCancellation,
+                        ..
+                    }
+            )
+        }))
+}
+
 pub(super) fn preview_evidence(
     c: &Connection,
     preview: &PreviewEvidence,

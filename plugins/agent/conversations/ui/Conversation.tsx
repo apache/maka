@@ -247,7 +247,10 @@ import type {
   BackendIdentity,
   ModelDetails,
 } from '../../../../products/maka/workbench/app/modelSelection';
-import { CompactionDivider } from '../../../../products/maka/workbench/app/CompactionDivider';
+import {
+  CompactionDivider,
+  NoteDivider,
+} from '../../../../products/maka/workbench/app/CompactionDivider';
 import {
   currentTimeZone,
   useLocalDayClock,
@@ -694,6 +697,14 @@ export function Conversation(props: ConversationProps) {
   const live = computed(() => transient().rows);
   const toolActivity = computed(() => transient().tools);
   const parts = computed(() => transient().parts);
+  const liveRecovery = computed(() => transient().recovery);
+  const liveRecoveryLabel = () => {
+    const recovery = liveRecovery();
+    if (!recovery || stoppingRun() !== null) return null;
+    return recovery.kind === 'transport_fallback'
+      ? tr('Connection interrupted · continuing over fallback')
+      : tr('Response interrupted · retrying');
+  };
   const pendingMessages = signal<Row[]>([]);
   const queued = signal<AgentQueue | null>(null);
   // Held messages wait for the user's next message; they do not keep the Session busy.
@@ -1914,6 +1925,24 @@ export function Conversation(props: ConversationProps) {
     return headed ? sections : [...sections, workingEntries];
   });
   const display = () => (ordinaryChat() ? ordinaryChatSections().flat() : otherDisplay());
+  const hasInlineRecoveryIndicator = computed(() => {
+    const running = runTurn();
+    const entries = display();
+    const tool = latestToolActivity(toolActivity(), runId(), running);
+    return entries.some((item) => {
+      if (item.kind === 'botWorking') {
+        return (
+          (run() === 'waiting' && retrying(quietWaits(execution()))) ||
+          (props.compact && !ordinaryChat()) ||
+          !tool
+        );
+      }
+      if (item.kind === 'summary' && running !== null && item.turnKey === running) {
+        return activity().kind !== 'waiting_for_user';
+      }
+      return false;
+    });
+  });
   function chatEntries(section: ProcessProjection, botChat: boolean): DisplayEntry[] {
     const showWork = !(botChat && props.compact);
     const result: DisplayEntry[] = [];
@@ -3455,6 +3484,8 @@ export function Conversation(props: ConversationProps) {
           changed = true;
           break;
         case 'step_ended':
+        case 'transport_fallback':
+        case 'stop_requested':
           void observe().catch(report);
           changed = true;
           break;
@@ -7700,6 +7731,7 @@ export function Conversation(props: ConversationProps) {
                 waiting={() =>
                   initial.turnKey === runTurn() && activity().kind === 'waiting_for_user'
                 }
+                recovery={() => (initial.turnKey === runTurn() ? liveRecoveryLabel() : null)}
                 loaderState={() => {
                   if (initial.turnKey !== runTurn()) return 'thinking';
                   const live = activity();
@@ -7831,11 +7863,12 @@ export function Conversation(props: ConversationProps) {
                   return tool ? 'working' : 'thinking';
                 }}
                 detail={() => {
+                  const recovery = liveRecoveryLabel();
                   if (run() === 'waiting' && retrying(quietWaits(execution())))
-                    return tr('Waiting to retry');
-                  if (props.compact && !ordinaryChat()) return '';
+                    return recovery ?? tr('Waiting to retry');
+                  if (props.compact && !ordinaryChat()) return recovery ?? '';
                   const tool = latestToolActivity(toolActivity(), runId(), runTurn());
-                  return tool ? `${tool.name}` : '';
+                  return tool ? `${tool.name}` : (recovery ?? '');
                 }}
               />
             );
@@ -8810,6 +8843,21 @@ export function Conversation(props: ConversationProps) {
               </View>
             )}
           </Each>
+          <If
+            when={
+              compacting() === null &&
+              liveRecoveryLabel() !== null &&
+              !hasInlineRecoveryIndicator() &&
+              run() !== 'idle' &&
+              run() !== 'loading'
+            }
+          >
+            <View style={{ paddingLeft: railInset() }}>
+              <View style={[readingColumn, { paddingRight: 16 }]}>
+                <NoteDivider label={liveRecoveryLabel()!} />
+              </View>
+            </View>
+          </If>
           <MessageSelectionBar controller={batchExport} />
         </View>
         <Each

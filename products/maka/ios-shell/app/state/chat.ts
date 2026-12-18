@@ -3010,7 +3010,12 @@ export function createConversationController(
           if (!obs?.run && sequence > observedThrough) needsObserve = true;
         }
         if (sequence <= observedThrough) continue;
-        if (fact.kind === 'step_ended') needsObserve = true;
+        if (
+          fact.kind === 'step_ended' ||
+          fact.kind === 'transport_fallback' ||
+          fact.kind === 'stop_requested'
+        )
+          needsObserve = true;
         if (fact.kind === 'opened' || fact.kind === 'executor_started' || fact.kind === 'ended') {
           if (fact.kind === 'ended') completedEventTurn.set(fact.failed ? null : ev.turnId);
           needsObserve = true;
