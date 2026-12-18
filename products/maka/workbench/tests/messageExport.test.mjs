@@ -192,6 +192,13 @@ test('formatMessagesAsMarkdown and formatMessagesAsPlainText handle single and m
   assert.equal(formatMessagesAsPlainText([]), '');
 });
 
+test('exports preserve spaced asterisks alongside emphasis', () => {
+  const text = 'Volume: 2 * 3 * 4 = *24*';
+  const messages = [exportMessageFromHistoryRow({ key: 'row-1', role: 'assistant', text })];
+  assert.ok(formatMessagesAsPlainText(messages).includes('Volume: 2 * 3 * 4 = 24'));
+  assert.ok(buildMessageExportHtml(messages).includes('Volume: 2 * 3 * 4 = <em>24</em>'));
+});
+
 test('markdownToPlainText strips syntax while preserving code blocks and readable structure', () => {
   const input = [
     '# Heading',
