@@ -202,17 +202,19 @@ impl Directory {
             if self.excluded(candidate) || has_git_segment(candidate) {
                 return Ok(None);
             }
-            candidate
-                .strip_prefix(self.root_path())
-                .ok()
-                .and_then(|rel| {
-                    if rel.as_os_str().is_empty() {
-                        None
-                    } else {
-                        Some(WorkspacePath::from_path(rel).map(FileReadPath::Workspace))
-                    }
-                })
-                .transpose()
+            crate::scoped::relative_to_captured(
+                candidate,
+                self.root_path(),
+                &self.anchors[0].directory,
+            )
+            .and_then(|rel| {
+                if rel.as_os_str().is_empty() {
+                    None
+                } else {
+                    Some(WorkspacePath::from_path(rel).map(FileReadPath::Workspace))
+                }
+            })
+            .transpose()
         };
         if let Some(relative) = workspace(path)? {
             return Ok(relative);
@@ -507,8 +509,12 @@ impl Directory {
             }
             let directory = parent.directory.open_dir_nofollow(component.as_os_str())?;
             let identity = crate::directory::identity(&directory)?;
+            let canonical = canonicalize_anchor(&path).map_err(|_| error("files_changed"))?;
+            if !crate::scoped::same_path_spelling(&canonical, &path) || self.excluded(&canonical) {
+                return Err(error("files_changed"));
+            }
             self.anchors.push(Anchor {
-                path,
+                path: canonical,
                 directory,
                 identity,
             });
@@ -545,9 +551,10 @@ impl Directory {
         Ok(())
     }
     fn excluded(&self, path: &Path) -> bool {
-        path.starts_with(&self.control)
-            || (path.starts_with(&self.private_root)
-                && !(self.managed && path.starts_with(&self.anchors[0].path)))
+        crate::scoped::within_canonical_root(path, &self.control)
+            || (crate::scoped::within_canonical_root(path, &self.private_root)
+                && !(self.managed
+                    && crate::scoped::within_canonical_root(path, &self.anchors[0].path)))
     }
     fn excluded_child(&self, directory: &Path, name: &std::ffi::OsStr) -> bool {
         name.as_encoded_bytes().eq_ignore_ascii_case(b".git")
@@ -723,5 +730,53 @@ fn interrupted(cancel: &AtomicBool) -> io::Result<()> {
         Err(error("files_cancelled"))
     } else {
         Ok(())
+    }
+}
+
+pub(super) fn policy_access(
+    policy: &maka_sandbox::filesystem::Compiled,
+    resolved: &Path,
+) -> maka_sandbox::filesystem::Access {
+    maka_sandbox::policy_path_from_resolved(resolved)
+        .map(|path| policy.access(&path))
+        .unwrap_or(maka_sandbox::filesystem::Access::Deny)
+}
+
+pub(super) fn canonicalize_anchor(path: &Path) -> io::Result<PathBuf> {
+    match dunce::canonicalize(path) {
+        Ok(canonical) => Ok(canonical),
+        Err(err) => {
+            #[cfg(windows)]
+            if let Some(verbatim) = to_verbatim_path(path) {
+                return dunce::canonicalize(&verbatim);
+            }
+            Err(err)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn to_verbatim_path(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return None;
+    };
+    match prefix.kind() {
+        Prefix::Disk(_) => {
+            let mut out = OsString::from(r"\\?\");
+            out.push(path.as_os_str());
+            Some(out.into())
+        }
+        Prefix::UNC(..) => {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            let rest = bytes.strip_prefix(br"\\")?;
+            let mut out = OsString::from(r"\\?\UNC\");
+            // SAFETY: `bytes` is valid WTF-8 from `OsStr::as_encoded_bytes`,
+            // and stripping the ASCII prefix `\\` preserves UTF-8/WTF-8 boundaries.
+            out.push(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(rest) });
+            Some(out.into())
+        }
+        _ => None,
     }
 }
