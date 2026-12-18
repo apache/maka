@@ -96,10 +96,6 @@ struct Presentation {
 
 impl Presentation {
     fn dismiss(&self) {
-        if self.controller.isBeingPresented() {
-            // The presentation completion will dismiss it.
-            return;
-        }
         if self.controller.isBeingDismissed()
             && let Some(coordinator) = self.controller.transitionCoordinator()
         {
@@ -151,7 +147,7 @@ fn present(
     mtm: MainThreadMarker,
     path: &Path,
     closed: oneshot::Sender<()>,
-    cancel: CancellationToken,
+    shown: oneshot::Sender<()>,
 ) -> Result<MainThreadBound<Presentation>, JsError> {
     let top = presenter(mtm)?;
     let url = file_url(path);
@@ -178,23 +174,15 @@ fn present(
         }
         source
     };
-    let weak = Weak::from_retained(&controller);
-    let shown_source = source.clone();
-    let shown = RcBlock::new(move || {
-        if cancel.is_cancelled()
-            && let Some(controller) = weak.load()
-        {
-            Presentation {
-                controller,
-                source: shown_source.clone(),
-            }
-            .dismiss();
+    // UIKit may attach the presenter asynchronously. A rejected presentation drops
+    // its completion without calling it, closing the channel instead.
+    let shown = Cell::new(Some(shown));
+    let completion = RcBlock::new(move || {
+        if let Some(done) = shown.take() {
+            let _ = done.send(());
         }
     });
-    top.presentViewController_animated_completion(&controller, true, Some(&shown));
-    if controller.presentingViewController().is_none() {
-        return Err(error("Could not present Quick Look"));
-    }
+    top.presentViewController_animated_completion(&controller, true, Some(&completion));
     Ok(MainThreadBound::new(
         Presentation { controller, source },
         mtm,
@@ -203,6 +191,7 @@ fn present(
 
 pub(in crate::media) async fn show(path: &Path, cancel: CancellationToken) -> Result<(), JsError> {
     let (tx, rx) = oneshot::channel();
+    let (shown, presented) = oneshot::channel();
     let (closed, mut dismissed) = oneshot::channel();
     let path = path.to_owned();
     let pending = cancel.clone();
@@ -214,12 +203,16 @@ pub(in crate::media) async fn show(path: &Path, cancel: CancellationToken) -> Re
             let _ = tx.send(Ok(None));
         } else {
             let mtm = MainThreadMarker::new().expect("main queue");
-            let _ = tx.send(present(mtm, &path, closed, pending).map(Some));
+            let _ = tx.send(present(mtm, &path, closed, shown).map(Some));
         }
     });
     let Some(presentation) = rx.await.map_err(error)?? else {
         return Ok(());
     };
+    // Even on cancellation, wait for UIKit to accept dismissal before releasing the file.
+    presented
+        .await
+        .map_err(|_| error("Could not present Quick Look"))?;
     // Keep the weak UIKit data source and the staged file alive until either
     // UIKit's delegate or our programmatic dismissal signals completion.
     let presentation = std::sync::Arc::new(presentation);
