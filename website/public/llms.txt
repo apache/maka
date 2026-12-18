@@ -1,6 +1,6 @@
 # Apache Maka (Incubating)
 
-Apache Maka (Incubating) is a local-first, native AI agent workspace powered by one Rust + NSH engine across desktop (zero Electron), iOS, terminal, and Web.
+Apache Maka (Incubating) is a local-first, native AI agent workspace powered by one Rust + NSH engine across desktop (zero Electron), iOS, pixel terminal, and Web — featuring your always-on personal partner Baka, a native code and Office document stage with cross-format select-and-ask, local Notes with diff approval, zero-WebView interactive UI and live re-theming, silent background compaction with model handoff, zero-token JS/Python event automation, and end-to-end encrypted multi-machine control you can self-host.
 
 ## Website
 

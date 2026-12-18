@@ -45,47 +45,130 @@ export interface Copy {
     download: string;
     github: string;
     fine: string;
-    workbenchAlt: string;
     platforms: string[];
     stageCaption: string;
+    demoTabsLabel: string;
+    demoLiveBadge: string;
+    demoPrevLabel: string;
+    demoNextLabel: string;
+    demos: Array<{
+      id:
+        | 'baka'
+        | 'terminal'
+        | 'theme'
+        | 'stage'
+        | 'genui'
+        | 'notes'
+        | 'automation'
+        | 'compaction'
+        | 'detach';
+      number: string;
+      label: string;
+      tagline: string;
+      caption: string;
+      duration: string;
+      video: string;
+      poster: string;
+      ariaLabel: string;
+    }>;
   };
-  capabilities: {
+  workspace: {
     eyebrow: string;
     h2: string;
     lede: string;
-    native: {
+    baka: {
       eyebrow: string;
       h3: string;
       p: string;
-      surfaces: Array<{ name: string; detail: string }>;
-      status: string;
-    };
-    bot: {
-      eyebrow: string;
-      h3: string;
-      p: string;
+      highlights: Array<{ title: string; detail: string }>;
+      cardHeader: string;
+      cardBadge: string;
+      cardTitle: string;
+      cardBody: string;
+      cardActions: [string, string];
+      channelsLabel: string;
       channels: string[];
-      pillars: string[];
+      watchDemo: string;
     };
-    rooms: {
+    stage: {
+      eyebrow: string;
+      h3: string;
+      p: string;
+      formats: Array<{ name: string; detail: string }>;
+      quoteCalloutLabel: string;
+      quotes: string[];
+      quoteAction: string;
+      watchDemo: string;
+    };
+    daily: {
+      eyebrow: string;
+      h3: string;
+      p: string;
+      notesTitle: string;
+      notesBody: string;
+      notesTags: string[];
+      launcherTitle: string;
+      launcherBody: string;
+      launcherTags: string[];
+      watchNotesDemo: string;
+    };
+  };
+  beyond: {
+    eyebrow: string;
+    h2: string;
+    lede: string;
+    nativeUi: {
+      eyebrow: string;
+      h3: string;
+      p: string;
+      themePrompt: string;
+      themeBadge: string;
+      applyLabel: string;
+      presets: Array<{ name: string; bg: string; fg: string; accent: string }>;
+      diffStatus: string;
+      tags: string[];
+      watchThemeDemo: string;
+      watchGenUiDemo: string;
+      watchSettingsDemo: string;
+    };
+    longRun: {
+      eyebrow: string;
+      h3: string;
+      p: string;
+      handoffLabel: string;
+      handoffSteps: Array<{ title: string; detail: string }>;
+      autoLabel: string;
+      autoFlow: string[];
+      status: string;
+      watchCompactionDemo: string;
+      watchAutomationDemo: string;
+    };
+    openCollab: {
       eyebrow: string;
       h3: string;
       p: string;
       highlights: Array<{ title: string; detail: string }>;
       imageAlt: string;
+      importStripLabel: string;
+      importSources: string[];
     };
-    ecosystem: {
+    infra: {
       eyebrow: string;
       h3: string;
       p: string;
-      groups: Array<{ label: string; items: string[] }>;
-    };
-    workspace: {
-      eyebrow: string;
-      h3: string;
-      p: string;
-      stats: Array<{ value: string; label: string }>;
-      tags: string[];
+      surfaces: {
+        title: string;
+        body: string;
+        items: string[];
+      };
+      security: {
+        title: string;
+        body: string;
+        items: string[];
+      };
+      strip: string[];
+      watchTerminalDemo: string;
+      watchDetachDemo: string;
     };
   };
   get: {
