@@ -33,9 +33,9 @@
   <p><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 </div>
 
-<p align="center">
-  <img src="assets/screenshots/hero-workbench.png" alt="Apache Maka native desktop workbench with inline Generative UI dashboard" width="100%" />
-</p>
+**Baka in action** — dispatch parallel workers and triage approvals from one Waiting-on-you action queue:
+
+https://github.com/user-attachments/assets/074b684d-0a70-4a21-8990-2184ce08be92
 
 ## Why Maka
 
@@ -48,15 +48,13 @@ Most agent tools are either a thin chat box wrapped in Electron or a headless CL
 - **iOS & Self-Hosted Web**: Native UIKit companion for iPhone/iPad plus an embedded Web workspace and **Fleet** console for managing multiple computers over your own server or relay.
 - **Detach Safely**: Closing any window only detaches the frontend; accepted background runs finish cleanly on the Host.
 
-<p align="center">
-  <img src="assets/screenshots/terminal-workbench.png" alt="The same Maka conversation and live charts running natively inside a terminal" width="100%" />
-  <br />
-  <sub><em>The same session, sidebar, and live dashboard — running natively inside your terminal against the same background Host.</em></sub>
-</p>
+**Pixel-accurate graphical workbench inside your terminal** — same session, sidebar, and live UI against the same background Host:
 
-### Personal Bot, Action Queue & 6 IM Channels
+https://github.com/user-attachments/assets/0a63945d-d5e0-4342-ac10-f143a66797bf
 
-- **Maka Bot**: An always-on personal assistant with a single **Waiting on you** action queue for approvals and decisions, plus **Proactive Discovery**, persistent **Goals**, and scheduled **Automations**.
+### Baka, Action Queue & 6 IM Channels
+
+- **Baka**: Your always-on personal agent with a single **Waiting on you** action queue for approvals and decisions, plus **Proactive Discovery**, persistent **Goals**, and scheduled **Automations**.
 - **Built-in IM Bridges**: Connect your local workspace to **WeChat**, **Feishu**, **DingTalk**, **Slack**, **Discord**, and **Telegram**.
 
 ### Rooms & Parallel Workers
@@ -77,11 +75,51 @@ Most agent tools are either a thin chat box wrapped in Electron or a headless CL
 - **Quick Tools**: System-wide launcher with application search, clipboard history, screenshot, file search, calculator, symbols, and dictation.
 - **Generative UI & Personalization**: Interactive dashboards, charts, tables, and forms rendered natively on GPU and Terminal — with **12 UI languages**, **40 app icon palettes**, and an extensible **Plugin & Skills** system.
 
-<p align="center">
-  <img src="assets/screenshots/notes-workspace.png" alt="Built-in Notes workspace with unified Markdown browser, checklists, and live Agent follow-up" width="100%" />
-  <br />
-  <sub><em>Built-in Notes with unified workspace Markdown indexing, task checklists, and live Agent follow-up.</em></sub>
-</p>
+---
+
+## Feature Demos
+
+<details>
+<summary><strong>Live native theming in one sentence</strong> — restyle colors, contrast, and typography on the fly</summary>
+
+https://github.com/user-attachments/assets/e6b93884-c5ef-4e78-a6db-0f2df6a9f697
+
+</details>
+
+<details>
+<summary><strong>Stage PDF & Excel region ask</strong> — drag-select tables or clauses and ask directly inline</summary>
+
+https://github.com/user-attachments/assets/e5edd96c-95c4-4645-ae87-002bcc57853a
+
+</details>
+
+<details>
+<summary><strong>Zero-WebView Generative UI</strong> — native interactive calculators and cards rendered directly on GPU</summary>
+
+https://github.com/user-attachments/assets/8ffb3221-5210-4bf0-8550-a8004e602758
+
+</details>
+
+<details>
+<summary><strong>More workflow demos (4)</strong> — Notes Diff review, V8 Code Mode & zero-token automation, Compaction & model handoff, Settings Diff & detachable sessions</summary>
+
+#### Agent-Native Notes & Diff Approval
+
+https://github.com/user-attachments/assets/64da544e-10fb-470a-b80d-80aecde608ac
+
+#### Single-Turn V8 Code Mode & Zero-Token Automation
+
+https://github.com/user-attachments/assets/ae72e594-e296-42f6-8529-007889758fb9
+
+#### Context Compaction, Model Handoff & Recall
+
+https://github.com/user-attachments/assets/ad583750-7190-4914-a637-7657ef5c77d6
+
+#### Conversational Settings Diff & Detachable Terminal Takeover
+
+https://github.com/user-attachments/assets/066956b0-90a0-4f7c-b9c4-77db134f546d
+
+</details>
 
 ---
 
