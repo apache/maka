@@ -4756,5 +4756,12 @@
   "Model & external agent sharing": "Condivisione di modelli e agenti esterni",
   "Share external agents": "Condividi agenti esterni",
   "Share models with peer computers": "Condividi modelli con i computer peer",
-  "Share with co-located local peers (WSL)": "Condividi con peer locali colocalizzati (WSL)"
+  "Share with co-located local peers (WSL)": "Condividi con peer locali colocalizzati (WSL)",
+  "Dismissed": "Ignorato",
+  "Dismissed by Maka": "Chiuso da Maka",
+  "This item is already closed.": "Questo elemento è già chiuso.",
+  "Dismiss item": "Ignora elemento",
+  "Waiting on you": "In attesa di te",
+  "{count} waiting on you": "{count} in attesa di te",
+  "Open waiting task {title}": "Apri attività in attesa {title}"
 }

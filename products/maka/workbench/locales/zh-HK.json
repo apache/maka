@@ -609,5 +609,7 @@
   "Allow co-located local peer Hosts such as WSL to use this computer’s model connections and external agents.": "允許同機本地對等 Host（例如 WSL）使用本機嘅模型連線同外部 Agent。",
   "Let authorized peers invoke this computer’s external agents (Claude, AGY, Codex, ACP) against their own Maka MCP workspace.": "允許已授權嘅對等主機呼叫本機嘅外部 Agent（Claude、AGY、Codex、ACP），並透過對方自己嘅 Maka MCP 操作其工作區。",
   "Let enrolled Maka Server computers use this computer’s model connections without copying credentials.": "允許同一 Maka Server 下已接入嘅電腦使用本機嘅模型連線，唔使複製憑證。",
-  "Share with co-located local peers (WSL)": "向同機本地節點（如 WSL）共享"
+  "Share with co-located local peers (WSL)": "向同機本地節點（如 WSL）共享",
+  "This item is already closed.": "呢個事項已經關閉。",
+  "Open waiting task {title}": "開啟等待處理嘅任務 {title}"
 }

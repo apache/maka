@@ -18,6 +18,7 @@
  */
 
 export type BotChoiceMode = 'single' | 'multi';
+export type BotChoiceDismissActor = 'bot' | 'user';
 
 export interface BotChoiceOptionLike {
   readonly id: string;
@@ -32,6 +33,14 @@ export interface BotChoiceResolutionLike {
   readonly resolvedAt: number;
   readonly messageId?: string | null;
   readonly turnId?: string | null;
+  readonly dismissedBy?: BotChoiceDismissActor | null;
+}
+
+export interface BotOpenChoiceLike {
+  readonly sequence: number;
+  readonly turnId?: string | null;
+  readonly at: number;
+  readonly choices: BotChoicePromptLike;
 }
 
 export interface BotChoicePromptLike {
@@ -49,6 +58,13 @@ export interface BotChoiceRespondInput {
   choiceId: string;
   selectedOptionIds: string[];
   note?: string;
+}
+
+export interface BotChoiceDismissInput {
+  sessionId: string;
+  sequence: number;
+  choiceId: string;
+  reason?: string;
 }
 
 export type BotChoiceRespondResultLike =
@@ -72,6 +88,22 @@ export type BotChoiceRespondResultLike =
       readonly reason: string;
     };
 
+export type BotChoiceDismissResultLike =
+  | {
+      readonly kind: 'dismissed';
+      readonly sequence: number;
+      readonly choiceId: string;
+      readonly resolution: BotChoiceResolutionLike;
+      readonly choiceResolutionRevision: number;
+    }
+  | {
+      readonly kind: 'already_resolved';
+      readonly sequence: number;
+      readonly choiceId: string;
+      readonly resolution: BotChoiceResolutionLike;
+      readonly choiceResolutionRevision?: number | null;
+    };
+
 export interface BotChoiceDraft {
   readonly selectedIds: readonly string[];
   readonly note: string;
@@ -82,7 +114,29 @@ export type BotChoiceErrorMessageKey =
   | 'Model is unavailable right now. Try again.'
   | 'That option is no longer valid.'
   | 'Your note is too long. Shorten it and try again.'
+  | 'This item is already closed.'
   | 'Could not submit your decision. Try again.';
+
+export function isBotChoiceDismissed(
+  resolution: BotChoiceResolutionLike | null | undefined,
+): boolean {
+  return resolution?.dismissedBy === 'bot' || resolution?.dismissedBy === 'user';
+}
+
+export function isSingleActionChoice(prompt: BotChoicePromptLike): boolean {
+  return prompt.mode === 'single' && prompt.options.length === 1;
+}
+
+export function resolveChoiceSubmitDraft(
+  prompt: BotChoicePromptLike,
+  draft: BotChoiceDraft,
+  selectSingleAction: boolean,
+): BotChoiceDraft {
+  if (selectSingleAction && isSingleActionChoice(prompt)) {
+    return { ...draft, selectedIds: [prompt.options[0]!.id] };
+  }
+  return draft;
+}
 
 export function createChoiceDraft(): BotChoiceDraft {
   return { selectedIds: [], note: '' };
@@ -257,12 +311,17 @@ export function formatBotChoicePlainText(prompt: BotChoicePromptLike, sequence?:
     lines.push(description ? `${i + 1}. ${label} — ${description}` : `${i + 1}. ${label}`);
   }
   if (prompt.resolution) {
-    const labels = prompt.resolution.selectedLabels
-      .map(collapseSingleLine)
-      .filter((label) => label.length > 0);
-    if (labels.length > 0) lines.push(`Selected: ${labels.join(', ')}`);
-    const note = prompt.resolution.note?.trim();
-    if (note) lines.push(`Note: ${note}`);
+    if (isBotChoiceDismissed(prompt.resolution)) {
+      const reason = prompt.resolution.note?.trim();
+      lines.push(reason ? `Closed: ${reason}` : 'Closed.');
+    } else {
+      const labels = prompt.resolution.selectedLabels
+        .map(collapseSingleLine)
+        .filter((label) => label.length > 0);
+      if (labels.length > 0) lines.push(`Selected: ${labels.join(', ')}`);
+      const note = prompt.resolution.note?.trim();
+      if (note) lines.push(`Note: ${note}`);
+    }
   } else if (prompt.mode === 'single') {
     lines.push(
       prompt.allowOther
@@ -315,6 +374,9 @@ export function mapBotChoiceErrorKey(error: unknown): BotChoiceErrorMessageKey {
   }
   if (code.includes('bot_choice_note_too_long')) {
     return 'Your note is too long. Shorten it and try again.';
+  }
+  if (code.includes('bot_choice_already_resolved') || code.includes('bot_choice_not_found')) {
+    return 'This item is already closed.';
   }
   return 'Could not submit your decision. Try again.';
 }
@@ -488,3 +550,121 @@ export function handleBotChoiceOptionPress(
     submit: false,
   };
 }
+
+export interface WaitingBotWorkerLike {
+  readonly id: string;
+  readonly title: string;
+  readonly activity: string;
+}
+
+export interface BotActionQueueState<W extends WaitingBotWorkerLike = WaitingBotWorkerLike> {
+  readonly openChoices: readonly BotOpenChoiceLike[];
+  readonly waitingWorkers: readonly W[];
+  readonly totalCount: number;
+  readonly isEmpty: boolean;
+  readonly firstSummary: string;
+  readonly itemKeys: readonly string[];
+}
+
+export function deriveBotActionQueue<W extends WaitingBotWorkerLike>(
+  openChoices: readonly BotOpenChoiceLike[],
+  workers: readonly W[],
+): BotActionQueueState<W> {
+  const open = openChoices.filter((item) => !item.choices.resolution);
+  const waitingWorkers = workers.filter((worker) => worker.activity === 'waiting');
+  const totalCount = open.length + waitingWorkers.length;
+  const firstSummary =
+    open.length > 0
+      ? collapseSingleLine(open[0]!.choices.prompt)
+      : waitingWorkers.length > 0
+        ? collapseSingleLine(waitingWorkers[0]!.title)
+        : '';
+  const itemKeys = [
+    ...open.map((item) => `c:${item.sequence}:${item.choices.id}`),
+    ...waitingWorkers.map((worker) => `w:${worker.id}`),
+  ];
+  return {
+    openChoices: open,
+    waitingWorkers,
+    totalCount,
+    isEmpty: totalCount === 0,
+    firstSummary,
+    itemKeys,
+  };
+}
+
+export function hasNewBotActionQueueItems(
+  previousKeys: ReadonlySet<string>,
+  nextKeys: readonly string[],
+): boolean {
+  return nextKeys.some((key) => !previousKeys.has(key));
+}
+
+export interface BotChoiceOperationReplyLike {
+  readonly receipt?: {
+    readonly kind?: string;
+    readonly outcome?: {
+      readonly kind?: string;
+      readonly result?:
+        | { readonly kind: 'success'; readonly value: unknown }
+        | { readonly kind: 'failure'; readonly diagnostic: string };
+    };
+  };
+}
+
+/**
+ * Per-card (`sessionId:sequence`) dispatcher for `respondBotChoice` / `dismissBotChoice`.
+ * Distinct cards execute concurrently without blocking each other, while concurrent presses
+ * on the exact same card coalesce onto the in-flight request.
+ */
+export type BotChoiceMutationMethod = 'respondBotChoice' | 'dismissBotChoice';
+
+export function createBotChoiceDispatcher(
+  invoke: (
+    method: BotChoiceMutationMethod,
+    input: BotChoiceRespondInput | BotChoiceDismissInput,
+  ) => Promise<{ reply: unknown }>,
+) {
+  const inFlight = new Map<
+    string,
+    { readonly method: BotChoiceMutationMethod; readonly promise: Promise<unknown> }
+  >();
+
+  const run = <T>(
+    method: BotChoiceMutationMethod,
+    input: BotChoiceRespondInput | BotChoiceDismissInput,
+  ): Promise<T> => {
+    const key = `${input.sessionId}:${input.sequence}`;
+    const existing = inFlight.get(key);
+    if (existing) {
+      if (existing.method === method) return existing.promise as Promise<T>;
+      return Promise.reject(new Error('bot_choice_action_in_flight'));
+    }
+    const promise = (async () => {
+      const attempt = await invoke(method, input);
+      const reply = attempt.reply as BotChoiceOperationReplyLike | undefined;
+      if (reply?.receipt?.kind !== 'recorded' || reply.receipt.outcome?.kind !== 'returned') {
+        throw new Error('bot_choice_outcome_unknown');
+      }
+      const outcomeResult = reply.receipt.outcome.result;
+      if (!outcomeResult) throw new Error('bot_choice_outcome_unknown');
+      if (outcomeResult.kind === 'failure') {
+        throw new Error(outcomeResult.diagnostic);
+      }
+      return outcomeResult.value as T;
+    })().finally(() => {
+      if (inFlight.get(key)?.promise === promise) inFlight.delete(key);
+    });
+    inFlight.set(key, { method, promise });
+    return promise;
+  };
+
+  return {
+    submit: (input: BotChoiceRespondInput) =>
+      run<BotChoiceRespondResultLike>('respondBotChoice', input),
+    dismiss: (input: BotChoiceDismissInput) =>
+      run<BotChoiceDismissResultLike>('dismissBotChoice', input),
+  };
+}
+
+export type BotChoiceDispatcher = ReturnType<typeof createBotChoiceDispatcher>;

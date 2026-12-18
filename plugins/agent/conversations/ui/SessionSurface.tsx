@@ -252,6 +252,11 @@ import {
   type ActiveWorker,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
 import { BotWorkerPills } from '../../../../products/maka/workbench/app/BotWorkerPills';
+import { BotActionQueueShelf } from '../../../../products/maka/workbench/app/ComposerDetails';
+import {
+  createBotChoiceDispatcher,
+  type BotOpenChoiceLike,
+} from '../../../../products/maka/workbench/app/botChoicesCore';
 import {
   hasWorkerReferenceInDraft,
   insertWorkerReferenceDraft,
@@ -2043,9 +2048,9 @@ export function createConversationUi(
         .catch(() => undefined);
     });
   });
-  const activeBotWorkers = computed(() => {
+  const allActiveBotWorkers = computed(() => {
     const botId = botSession();
-    if (!botId || selected() !== botId) return [];
+    if (!botId) return [];
     return activeWorkers(
       botWorkers.sessions(),
       botId,
@@ -2053,6 +2058,21 @@ export function createConversationUi(
       botWorkers.receipts(),
     );
   });
+  const activeBotWorkers = computed(() => {
+    const botId = botSession();
+    if (!botId || selected() !== botId) return [];
+    return allActiveBotWorkers();
+  });
+  const localWaitingBotWorkersCount = computed(
+    () => allActiveBotWorkers().filter((worker) => worker.activity === 'waiting').length,
+  );
+  // Waiting workers surface in BotActionQueueShelf so they are not duplicated in BotWorkerPills.
+  const pillBotWorkers = computed(() =>
+    activeBotWorkers().filter((worker) => worker.activity !== 'waiting'),
+  );
+  const botChoiceActions = createBotChoiceDispatcher((method, payload) =>
+    host.control(method, payload),
+  );
   const pinnedBotTemplates = computed(() =>
     isBotSession() ? pinnedPromptTemplates(promptTemplates.templates(host.rootId)) : [],
   );
@@ -2809,6 +2829,13 @@ export function createConversationUi(
         readSession: (sessionId) =>
           host.query('agent', 'sessionRead', { sessionId, view: 'status_only' }),
       });
+    } else if (!side) {
+      const botHead = watchBotHead(host);
+      effect(() => {
+        const head = botHead();
+        if (alive && head) botSession.set(head.sessionId ?? null);
+      });
+      notificationBotHeadRef.set(() => botHead());
     }
   }
   const recoverControls = async () => {
@@ -3099,6 +3126,16 @@ export function createConversationUi(
   const navigationFleet = signal<WorkspaceBrowserProps['fleet']>(undefined);
   const effectiveFleet = () =>
     navigationFleet() ?? (shell()?.fleet as WorkspaceBrowserProps['fleet']);
+  const botOpenChoices = computed<readonly BotOpenChoiceLike[]>(() => {
+    const fromHead = notificationBotHead()?.openChoices;
+    if (fromHead) return fromHead;
+    return effectiveFleet()?.catalog.botStates().get(host.rootId)?.openChoices ?? [];
+  });
+  const activeBotOpenChoices = computed<readonly BotOpenChoiceLike[]>(() => {
+    const botId = botSession();
+    if (!botId || selected() !== botId) return [];
+    return botOpenChoices();
+  });
   const ensureLocalSurface = async (): Promise<boolean> => {
     const fleet = navigationFleet();
     if (!fleet || fleet.localRootId === null || fleet.activeRootId() === fleet.localRootId) {
@@ -3420,6 +3457,7 @@ export function createConversationUi(
     openAutomations: side ? undefined : () => openAutomations(null),
     botSession,
     botWorkers: botWorkers.sessions,
+    botOpenChoicesCount: () => botOpenChoices().length + localWaitingBotWorkersCount(),
     bubbledChildren,
     onSelectBubble: (bubble) => stickyBubble.set(bubble),
     selectedRoot,
@@ -4491,6 +4529,7 @@ export function createConversationUi(
                     client={host.session(id())}
                     connectionLost={connectionLost}
                     botSession={botSession}
+                    botChoiceActions={botChoiceActions}
                     visible={() => selected() === id() && paneVisible() && !automationsOpen()}
                     foreground={foreground}
                     control={control}
@@ -4710,21 +4749,31 @@ export function createConversationUi(
                     };
                   }}
                   aboveTray={
-                    <BotWorkerPills
-                      workers={activeBotWorkers}
-                      pinnedTemplates={pinnedBotTemplates}
-                      onActivatePinnedTemplate={activatePinnedPrompt}
-                      canSendPinnedTemplate={canSendPinnedPrompt}
-                      canInsertPinnedTemplate={canInsertPinnedPrompt}
-                      pinnedSendBlockMessage={pinnedSendBlockMessage}
-                      open={openBotWorker}
-                      reference={referenceBotWorker}
-                      canReference={() => Boolean(handle()?.editable())}
-                      measureDropTarget={() =>
-                        measureComposerCard ? measureComposerCard() : Promise.resolve(null)
-                      }
-                      onDragOverTarget={(label) => draggedWorkerLabel.set(label)}
-                    />
+                    <View style={{ alignSelf: 'stretch' }}>
+                      <BotWorkerPills
+                        workers={pillBotWorkers}
+                        pinnedTemplates={pinnedBotTemplates}
+                        onActivatePinnedTemplate={activatePinnedPrompt}
+                        canSendPinnedTemplate={canSendPinnedPrompt}
+                        canInsertPinnedTemplate={canInsertPinnedPrompt}
+                        pinnedSendBlockMessage={pinnedSendBlockMessage}
+                        open={openBotWorker}
+                        reference={referenceBotWorker}
+                        canReference={() => Boolean(handle()?.editable())}
+                        measureDropTarget={() =>
+                          measureComposerCard ? measureComposerCard() : Promise.resolve(null)
+                        }
+                        onDragOverTarget={(label) => draggedWorkerLabel.set(label)}
+                      />
+                      <BotActionQueueShelf
+                        sessionId={() => (isBotSession() ? (botSession() ?? null) : null)}
+                        openChoices={activeBotOpenChoices}
+                        waitingWorkers={activeBotWorkers}
+                        onSubmitChoice={botChoiceActions.submit}
+                        onDismissChoice={botChoiceActions.dismiss}
+                        onOpenWorker={(worker) => openBotWorker(worker.id)}
+                      />
+                    </View>
                   }
                   blocked={reloading}
                   active={() =>

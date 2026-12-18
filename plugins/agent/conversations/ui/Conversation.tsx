@@ -279,9 +279,14 @@ import {
   createScopedCatalog,
   loadScopedCatalog,
 } from '../../../../products/maka/workbench/app/scopedCatalog';
-import type {
-  BotChoiceRespondInput,
-  BotChoiceRespondResultLike,
+import {
+  createBotChoiceDispatcher,
+  type BotChoiceDispatcher,
+  type BotChoiceDismissInput,
+  type BotChoiceDismissResultLike,
+  type BotChoiceResolutionLike,
+  type BotChoiceRespondInput,
+  type BotChoiceRespondResultLike,
 } from '../../../../products/maka/workbench/app/botChoicesCore';
 import { BotNote, BotReply, BotWorking } from '../../../../products/maka/workbench/app/BotReply';
 import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetails';
@@ -540,6 +545,7 @@ type ConversationProps = {
   continuationPending(): boolean;
   /** The Bot Session when the application knows it; `null` for none; `undefined` if unknown. */
   botSession?(): string | null | undefined;
+  botChoiceActions?: BotChoiceDispatcher;
   fork(action: Extract<SessionAction, { kind: 'fork' }>): Promise<void>;
   changeSession?(action: SessionAction): Promise<void>;
   sessionActionBusy?(): boolean;
@@ -928,6 +934,30 @@ export function Conversation(props: ConversationProps) {
   // In the Bot Session, Chat shows what the Bot told the user (SendUser); its own
   // replies and steps stay in Trajectory.
   const bot = createBotTranscript(host, sessionId, () => props.botSession?.());
+  const botChoiceActions =
+    props.botChoiceActions ??
+    createBotChoiceDispatcher((method, payload) => host.control(method, payload));
+  const patchBotChoiceSettlement = (
+    sequence: number,
+    choiceId: string,
+    resolution: BotChoiceResolutionLike,
+    turnId: string,
+  ) => {
+    bot.applyChoiceResolution(
+      sequence,
+      choiceId,
+      {
+        selectedOptionIds: [...resolution.selectedOptionIds],
+        selectedLabels: [...resolution.selectedLabels],
+        note: resolution.note ?? undefined,
+        resolvedAt: resolution.resolvedAt,
+        messageId: resolution.messageId ?? undefined,
+        turnId: resolution.turnId ?? undefined,
+        dismissedBy: resolution.dismissedBy ?? undefined,
+      },
+      turnId,
+    );
+  };
   // A Bot that was replaced is a Bot only as an archived record of what it told the user.
   // Restored, it is an ordinary conversation again: it holds no SendUser, so its own
   // replies must show in Chat.
@@ -7997,31 +8027,28 @@ export function Conversation(props: ConversationProps) {
                   formerBot()
                     ? undefined
                     : async (input: BotChoiceRespondInput): Promise<BotChoiceRespondResultLike> => {
-                        const attempt = await host.control('respondBotChoice', input);
-                        const reply = attempt.reply as OperationReply;
-                        if (
-                          reply.receipt.kind !== 'recorded' ||
-                          reply.receipt.outcome.kind !== 'returned'
-                        ) {
-                          throw new Error('bot_choice_outcome_unknown');
-                        }
-                        if (reply.receipt.outcome.result.kind === 'failure') {
-                          throw new Error(reply.receipt.outcome.result.diagnostic);
-                        }
-                        const result = reply.receipt.outcome.result
-                          .value as BotChoiceRespondResultLike;
+                        const result = await botChoiceActions.submit(input);
                         if (result.kind === 'resolved' || result.kind === 'already_resolved') {
-                          bot.applyChoiceResolution(
+                          patchBotChoiceSettlement(
                             result.sequence,
                             result.choiceId,
-                            {
-                              selectedOptionIds: [...result.resolution.selectedOptionIds],
-                              selectedLabels: [...result.resolution.selectedLabels],
-                              note: result.resolution.note ?? undefined,
-                              resolvedAt: result.resolution.resolvedAt,
-                              messageId: result.resolution.messageId ?? undefined,
-                              turnId: result.resolution.turnId ?? undefined,
-                            },
+                            result.resolution,
+                            initial.turnId,
+                          );
+                        }
+                        return result;
+                      }
+                }
+                onDismissChoice={
+                  formerBot()
+                    ? undefined
+                    : async (input: BotChoiceDismissInput): Promise<BotChoiceDismissResultLike> => {
+                        const result = await botChoiceActions.dismiss(input);
+                        if (result.kind === 'dismissed' || result.kind === 'already_resolved') {
+                          patchBotChoiceSettlement(
+                            result.sequence,
+                            result.choiceId,
+                            result.resolution,
                             initial.turnId,
                           );
                         }

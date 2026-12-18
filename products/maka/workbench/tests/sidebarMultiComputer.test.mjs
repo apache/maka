@@ -22,6 +22,7 @@ import test from 'node:test';
 import {
   buildSessionSubtitle,
   collectMultiComputerBotWorkers,
+  countBotOpenChoices,
   collectMultiComputerUnreadTargets,
   collectRemoteProjectUnreadTargets,
   hasAnyBotUnread,
@@ -681,4 +682,54 @@ test('multi-computer mark-read collects remote sessions, remote Bots, pinned pro
     { kind: 'session', rootId: 'root-wsl', sessionId: 'wsl-1' },
     { kind: 'session', rootId: 'root-wsl', sessionId: 'wsl-pin' },
   ]);
+});
+
+test('countBotOpenChoices sums local count with connected remote open choices and waiting workers', () => {
+  const roots = [localRoot, wslRoot, remoteRoot];
+  const botStates = new Map([
+    [
+      'root-wsl',
+      {
+        sessionId: 'bot-wsl',
+        unread: false,
+        openChoiceCount: 2,
+        workers: [
+          makeSession('w-wait', { activity: 'waiting' }),
+          makeSession('w-run', { activity: 'working' }),
+          makeSession('w-arch', { activity: 'waiting', archived: true }),
+        ],
+      },
+    ],
+    ['root-remote', { sessionId: 'bot-off', unread: false, openChoiceCount: 5, workers: [] }],
+  ]);
+  assert.equal(
+    countBotOpenChoices({
+      localRootId: 'root-local',
+      localOpenChoiceCount: 1,
+      roots,
+      botStates,
+      computerFilter: null,
+    }),
+    4,
+  );
+  assert.equal(
+    countBotOpenChoices({
+      localRootId: 'root-local',
+      localOpenChoiceCount: 1,
+      roots,
+      botStates,
+      computerFilter: 'root-wsl',
+    }),
+    3,
+  );
+  assert.equal(
+    countBotOpenChoices({
+      localRootId: null,
+      localOpenChoiceCount: 2,
+      roots,
+      botStates,
+      computerFilter: null,
+    }),
+    3,
+  );
 });
