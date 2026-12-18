@@ -20,7 +20,9 @@
 //! Disposable UI notifications from canonical facts. No execution state lives here.
 use super::{encode, history, preview};
 use crate::{contract::*, owner::Owner};
-use maka_agent_facts::{durable::*, model::ModelPart, tool_call::ToolSettlement};
+use maka_agent_facts::{
+    durable::*, model::ModelPart, operation::recorded_settlement, tool_call::ToolSettlement,
+};
 use maka_agent_state::session_history::HistoryItem;
 use maka_host_runtime::application::Context;
 use std::sync::Arc;
@@ -122,32 +124,6 @@ pub(crate) fn executor_tool_display(
     }
 }
 
-pub(super) fn recorded_settlement(
-    reply: &maka_agent_facts::operation::RecordedOperationReply,
-) -> Option<ToolSettlement> {
-    use maka_plugin_core::operation::{OperationOutcome, Receipt};
-    if !maka_agent_facts::operation::has_recorded_settlement(reply) {
-        return None;
-    }
-    Some(match &reply.receipt {
-        Receipt::Recorded {
-            outcome: OperationOutcome::Returned { result },
-            ..
-        } => {
-            if result.is_error() {
-                ToolSettlement::Failed
-            } else {
-                ToolSettlement::Returned
-            }
-        }
-        Receipt::Recorded {
-            outcome: OperationOutcome::NotExecuted { .. },
-            ..
-        } => ToolSettlement::Rejected,
-        _ => ToolSettlement::Unknown,
-    })
-}
-
 pub(super) type DispatchedTool = (String, Option<maka_agent_facts::display::Text>);
 
 pub(super) async fn dispatched_tool(
@@ -207,7 +183,6 @@ pub(super) async fn dispatched_tool(
     }
     Ok(name.map(|name| (name, title)))
 }
-
 pub(super) fn project(
     item: &HistoryItem,
     turn_id: String,

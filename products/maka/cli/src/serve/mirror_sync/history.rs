@@ -45,7 +45,7 @@ const BODY_PART_BYTES: usize = 64 * 1024;
 const PUSH_PARTS: usize = 512;
 const PUSH_BODY_BYTES: usize = 1024 * 1024;
 const PUSH_WIRE_BUDGET_BYTES: usize = 3 * 1024 * 1024;
-const MIRROR_AGENT_PROJECTION_VERSION: u32 = 2;
+const MIRROR_AGENT_PROJECTION_VERSION: u32 = 3;
 const MIRROR_ROOM_PROJECTION_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
