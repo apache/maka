@@ -149,5 +149,11 @@
   "title.Your persistent Baka conversation, created on first use": "Sua conversa persistente com o Baka, criada no primeiro uso",
   "pkg.maka.channel.dingtalk.description": "Conecte bots do DingTalk via Stream Mode para mensagens e pareamento de remetentes.",
   "pkg.maka.channel.dingtalk.displayName": "DingTalk",
-  "title.DingTalk": "DingTalk"
+  "title.DingTalk": "DingTalk",
+  "pkg.maka.stage-browser.description": "Navegador web integrado, leve e opcional no Stage direito com múltiplas guias, validação estrita de URL e pré-visualização pelo agente.",
+  "pkg.maka.stage-browser.displayName": "Navegador integrado",
+  "title.Browser": "Navegador",
+  "title.Open Browser": "Abrir navegador",
+  "title.Open the built-in Stage web browser": "Abrir o navegador web integrado do Stage",
+  "title.Open in Browser": "Abrir no navegador"
 }
