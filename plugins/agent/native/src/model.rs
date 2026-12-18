@@ -649,6 +649,11 @@ impl Source {
                 &self.accepted.provider.name,
                 &mut request_headers,
             );
+            request_headers = maka_providers::api::with_session_header(
+                &self.accepted.provider.name,
+                &self.session,
+                request_headers,
+            );
         }
         Ok(PreparedModel {
             provider_id: self.accepted.provider.name.clone(),

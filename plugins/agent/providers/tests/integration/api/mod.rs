@@ -1228,3 +1228,81 @@ fn custom_openai_endpoints_advertise_a_versioned_example_base() {
             .unwrap();
     }
 }
+
+#[test]
+fn opencode_go_requests_carry_the_session_without_overriding_configuration() {
+    use maka_providers::api::{OPENCODE_SESSION_HEADER, with_session_header};
+    use std::collections::BTreeMap;
+
+    let headers = with_session_header("opencode-go", " session-a ", BTreeMap::new());
+    assert_eq!(
+        headers.get(OPENCODE_SESSION_HEADER).map(String::as_str),
+        Some("session-a")
+    );
+    for provider in ["opencode", "openai", "deepseek"] {
+        assert!(with_session_header(provider, "session-a", BTreeMap::new()).is_empty());
+    }
+    assert!(with_session_header("opencode-go", "  ", BTreeMap::new()).is_empty());
+    let explicit = BTreeMap::from([("X-OpenCode-Session".into(), "operator".into())]);
+    assert_eq!(
+        with_session_header("opencode-go", "session-a", explicit.clone()),
+        explicit
+    );
+}
+
+#[tokio::test]
+async fn opencode_go_probe_identifies_its_session() {
+    use super::DiscoveryTransport;
+    use maka_agent_ports::provider::authentication::Credential;
+    use maka_agent_ports::provider::{Context, Verification};
+    use maka_providers::api::OPENCODE_SESSION_HEADER;
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    for (provider, expected) in [("opencode-go", true), ("opencode", false)] {
+        let binding = binding(provider);
+        let transport = Arc::new(DiscoveryTransport {
+            requests: Mutex::new(vec![]),
+            response: json!({}),
+        });
+        binding
+            .verify(
+                Verification {
+                    connection: Connection {
+                        id: "conn".into(),
+                        revision: 1,
+                        configuration: binding.configure(json!({})).unwrap(),
+                    },
+                    credential: Some(Credential {
+                        secret: "sk-test".into(),
+                        refresh_at: None,
+                    }),
+                    request_headers: Default::default(),
+                    model: ModelInfo::new("glm-5"),
+                    overrides: None,
+                    request_body_overlay: None,
+                },
+                Context {
+                    transport: transport.clone(),
+                    cancellation: CancellationToken::new(),
+                    interaction: None,
+                },
+            )
+            .await
+            .unwrap();
+        let requests = transport.requests.lock().unwrap();
+        let session = requests[0]
+            .headers
+            .iter()
+            .find(|(name, _)| name == OPENCODE_SESSION_HEADER)
+            .map(|(_, value)| value.clone());
+        assert_eq!(session.is_some(), expected, "{provider}");
+        if let Some(session) = session {
+            assert!(uuid_like(&session), "{session}");
+        }
+    }
+}
+
+fn uuid_like(value: &str) -> bool {
+    value.len() == 36 && value.chars().filter(|c| *c == '-').count() == 4
+}

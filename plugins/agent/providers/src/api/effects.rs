@@ -73,6 +73,11 @@ pub(super) async fn verify(
     };
     let mut custom_headers = request.request_headers;
     super::strip_managed_request_headers(provider.id, &mut custom_headers);
+    let custom_headers = super::with_session_header(
+        provider.id,
+        &uuid::Uuid::new_v4().to_string(),
+        custom_headers,
+    );
     let mut headers = headers(kind, credentials, custom_headers)?;
     if let Some(encoding) = configuration.request_compression.header_value() {
         if let Some((_, existing)) = headers
