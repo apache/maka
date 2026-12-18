@@ -36,11 +36,13 @@ import {
   lineWidth,
   radius,
 } from '../ui';
+import type { PdfFileView } from './PdfViewer';
 import type { DocxFileView } from './DocxDocumentView';
 import type { CsvPage } from './CsvTableView';
 import type { SpreadsheetPreviewReady } from './SpreadsheetView';
 
 export type SelectionDelivery = {
+  insideDialog?: boolean;
   mode(): SelectionAskMode;
   deliver(quote: QuoteRef, text: string, action: 'insert' | 'send'): boolean;
   viewChat?: () => void;
@@ -106,7 +108,10 @@ export function selectionLeaveDialog(
   );
 }
 
-export function SelectionQuestionGuard(props: { question: SelectionQuestion; docx: boolean }) {
+export function SelectionQuestionGuard(props: {
+  question: SelectionQuestion;
+  textSelection: boolean;
+}) {
   const q = props.question;
   const discard = () => {
     const next = q.pending();
@@ -120,7 +125,7 @@ export function SelectionQuestionGuard(props: { question: SelectionQuestion; doc
         <Text style={{ ...captionTextStyle, color: C.text }}>
           {q.pending()
             ? tr('Discard the unsent question?')
-            : props.docx
+            : props.textSelection
               ? tr('Select text again to use your unsent question.')
               : tr('Select cells again to use your unsent question.')}
         </Text>
@@ -164,6 +169,11 @@ type Point = { x: number; y: number; top?: number };
 type TablePage = SpreadsheetPreviewReady | CsvPage;
 
 export type Snapshot =
+  | {
+      kind: 'pdf';
+      page: PdfFileView;
+      quote: QuoteRef;
+    }
   | {
       kind: 'docx';
       page: DocxFileView;
@@ -260,6 +270,8 @@ export function createSelectionEditor(
   const panelWidth = () => Math.min(370, width());
   return {
     point,
+    width,
+    height,
     mode,
     error,
     close,
@@ -325,7 +337,7 @@ function SelectionEditor(props: {
   const q = props.question;
   const expanded = signal(false);
   const placeholder = () =>
-    s.kind === 'docx' ? tr('Ask about this text…') : tr('Ask about these cells…');
+    s.kind === 'table' ? tr('Ask about these cells…') : tr('Ask about this text…');
   const focused = signal(false);
   const disabled = () => props.checking() || props.mode() === 'unavailable' || !!q.pending();
   const notice = () => {
@@ -365,7 +377,7 @@ function SelectionEditor(props: {
           {[
             tr('Quoted'),
             ...(s.kind === 'table' ? [s.range.address, ...pageLabels(s.page)] : []),
-            props.source,
+            s.kind === 'pdf' ? s.quote.label : props.source,
           ].join(' · ')}
         </Text>
         <ActionButton

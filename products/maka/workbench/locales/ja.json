@@ -4574,6 +4574,7 @@
   "Show excerpt": "抜粋を表示",
   "Hide excerpt": "抜粋を隠す",
   "Ask about this text…": "このテキストについて質問…",
+  "Select text on a single PDF page.": "PDF の 1 ページ内でテキストを選択してください。",
   "Select text again to use your unsent question.": "未送信の質問を使うには、テキストを選択し直してください。",
   "Selection exceeds 4,000 bytes. Select less text.": "選択範囲が 4,000 バイトを超えています。選択するテキストを減らしてください。",
   "Could not verify the entire selection. Select less text.": "選択範囲全体を確認できませんでした。選択するテキストを減らしてください。",

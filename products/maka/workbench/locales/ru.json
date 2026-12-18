@@ -4574,6 +4574,7 @@
   "Show excerpt": "Показать отрывок",
   "Hide excerpt": "Скрыть отрывок",
   "Ask about this text…": "Задать вопрос об этом тексте…",
+  "Select text on a single PDF page.": "Выберите текст на одной странице PDF.",
   "Select text again to use your unsent question.": "Выберите текст ещё раз, чтобы использовать неотправленный вопрос.",
   "Selection exceeds 4,000 bytes. Select less text.": "Размер выделенного фрагмента превышает 4 000 байт. Выберите меньше текста.",
   "Could not verify the entire selection. Select less text.": "Не удалось проверить весь выделенный фрагмент. Выделите меньше текста.",

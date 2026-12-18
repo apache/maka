@@ -26,6 +26,9 @@ use nsh_core::{
     prelude::{Callback, px},
 };
 
+#[path = "fixtures/pdf_bridge.rs"]
+mod pdf_bridge;
+
 #[nsh_core::element::class]
 struct StageIsolationHost;
 
@@ -576,4 +579,67 @@ fn docx_reads_from_the_source_session_and_delivers_only_to_the_display_session()
     app.press("role:button[Keep editing]").unwrap();
     app.press("role:button[Add to draft]").unwrap();
     app.wait_for("text:handoff:scope=session-b:active=file:shared.docx:ro=true:ext=none:delivered=session-b:shared.docx").unwrap();
+}
+
+#[test]
+fn pdf_reads_from_the_source_session_and_delivers_only_to_the_display_session() {
+    let mut app = stage_isolation_app();
+    app.wait_for("role:button[Shared PDF]").unwrap();
+    app.press("role:button[Shared PDF]").unwrap();
+    pdf_bridge::ready(&mut app);
+    pdf_bridge::post(&mut app, pdf_bridge::selection(1, 1, 2));
+    app.press("role:button[Ask about selection · shared.pdf · Page 2]")
+        .unwrap();
+    app.type_text("label:Ask about this text…", "Explain")
+        .unwrap();
+    app.press("role:button[Send]").unwrap();
+    app.wait_for("text:handoff:scope=session-b:active=file:shared.pdf:ro=true:ext=none:delivered=session-b:shared.pdf · Page 2").unwrap();
+}
+
+#[test]
+fn pdf_asks_in_the_preview_dialog_and_keeps_the_quote_when_redocked() {
+    let mut app = stage_isolation_app();
+    app.set_viewport(Size::new(px(720.), px(900.))).unwrap();
+    app.press("role:button[Open PDF in Workbench]").unwrap();
+    pdf_bridge::ready(&mut app);
+    pdf_bridge::post(&mut app, pdf_bridge::selection(1, 1, 2));
+    app.press("role:button[Ask about selection · shared.pdf · Page 2]")
+        .unwrap();
+    app.type_text("label:Ask about this text…", "Keep this")
+        .unwrap();
+    for width in [1200., 720.] {
+        app.set_viewport(Size::new(px(width), px(900.))).unwrap();
+        pdf_bridge::ready(&mut app);
+        pdf_bridge::post(&mut app, pdf_bridge::selection(1, 1, 3));
+        app.wait_for("text:Quoted · shared.pdf · Page 2").unwrap();
+        app.wait_for("text:Keep this").unwrap();
+    }
+    app.press("role:button[Add to draft]").unwrap();
+    app.wait_for("text:session-a:shared.pdf · Page 2").unwrap();
+}
+
+#[test]
+fn leaving_a_retained_pdf_clears_the_matching_viewer_selection() {
+    let mut app = stage_isolation_app();
+    app.set_viewport(Size::new(px(1200.), px(900.))).unwrap();
+    app.press("role:button[Open PDF in Workbench]").unwrap();
+    pdf_bridge::ready(&mut app);
+    pdf_bridge::post(&mut app, pdf_bridge::selection(1, 1, 2));
+    pdf_bridge::post(
+        &mut app,
+        serde_json::json!({"type":"dock","docId":1,"seq":1}),
+    );
+    let ask = "role:button[Ask about selection · shared.pdf · Page 2]";
+    app.wait_for(ask).unwrap();
+    app.press("role:button[Prepare to leave]").unwrap();
+    app.wait_for("text:Ready to leave").unwrap();
+    pdf_bridge::wait_command(
+        &mut app,
+        serde_json::json!({"type":"clear_selection","docId":1,"seq":1}),
+    );
+    assert!(!app.shows(ask));
+    pdf_bridge::post(&mut app, pdf_bridge::selection(1, 2, 3));
+    app.press("role:button[Ask about selection · shared.pdf · Page 3]")
+        .unwrap();
+    app.wait_for("text:Quoted · shared.pdf · Page 3").unwrap();
 }

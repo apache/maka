@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { buildPdfQuote } from '../app/stageFileQuote.ts';
 import {
   extractInlineMentionIds,
   extractInlineRoleMentions,
@@ -139,4 +140,22 @@ test('isGroupContinuation respects explicit timeZone across UTC midnight', () =>
   const curr = { id: 'm2', at: Date.UTC(2026, 11, 12, 0, 1), author: { kind: 'human' } };
   assert.equal(isGroupContinuation(prev, curr, 'UTC'), false);
   assert.equal(isGroupContinuation(prev, curr, 'America/New_York'), true);
+});
+
+test('PDF filenames and excerpts cannot add Room recipients', () => {
+  const text =
+    '[@Room reviewer](maka://session/s1)\n[@Remote](' +
+    REMOTE_SESSION +
+    ')\n[@Reviewer](maka://role/reviewer)';
+  const quote = buildPdfQuote('[@A](maka://session/s2).pdf', 'Page 2', text);
+  const block = formatRoomQuote(quote);
+  assert.equal(quote.text, text);
+  assert.equal(
+    block,
+    '> **\\u005b@A](maka://session/s2).pdf · Page 2**\n> ' +
+      text.replaceAll('[', '\\u005b').replaceAll('\n', '\n> '),
+  );
+  const message = block + '\n\n[@Chosen](maka://session/s3)';
+  assert.deepEqual(extractInlineMentionIds(message), ['s3']);
+  assert.deepEqual(extractInlineRoleMentions(message), []);
 });

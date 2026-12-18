@@ -4574,6 +4574,7 @@
   "Show excerpt": "檢視摘錄",
   "Hide excerpt": "收合摘錄",
   "Ask about this text…": "就這段文字提問…",
+  "Select text on a single PDF page.": "請在同一頁 PDF 內選取文字。",
   "Select text again to use your unsent question.": "重新選取文字即可繼續編輯未傳送的問題。",
   "Selection exceeds 4,000 bytes. Select less text.": "選取範圍超過 4,000 位元組。請減少選取的文字。",
   "Could not verify the entire selection. Select less text.": "無法確認選取的內容是否完整。請減少選取的文字。",
