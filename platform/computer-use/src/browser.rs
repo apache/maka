@@ -869,7 +869,6 @@ impl Browsers {
         tab.connect_metadata().await?;
         tab.refs.clear();
         tab.observation = None;
-        tab.origin_proof = None;
         check_input(call.cancellation)?;
         tab.check_navigation(&url).await?;
         let result = tab.request("Page.navigate", json!({"url":url})).await?;
@@ -879,6 +878,9 @@ impl Browsers {
         tab.navigation = result["loaderId"]
             .as_str()
             .map(|loader| Navigation::Loader(loader.into()));
+        if tab.navigation.is_some() {
+            tab.origin_proof = None;
+        }
         tab.wait_ready(call.language).await
     }
     pub(crate) async fn retire_epoch(
