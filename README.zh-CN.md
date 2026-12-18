@@ -33,9 +33,9 @@
   <p><a href="README.md">English</a> · <strong>简体中文</strong></p>
 </div>
 
-<p align="center">
-  <img src="assets/screenshots/hero-workbench.png" alt="Apache Maka 原生桌面工作台与行内 Generative UI 仪表盘" width="100%" />
-</p>
+**Baka 实战演示** — 并行派发多个 Worker，并在「待你处理」行动卡中一站收口审批与决策：
+
+https://github.com/user-attachments/assets/074b684d-0a70-4a21-8990-2184ce08be92
 
 ## 为什么选择 Maka
 
@@ -48,15 +48,13 @@
 - **iOS 与自托管 Web**：原生 UIKit 移动端配套应用，以及内嵌于自托管 Server 的 Web 工作台与多机 **Fleet** 控制台。
 - **安全热分离**：关掉任意窗口只是断开前端视图，已接纳的后台任务会在 Host 中安静跑完。
 
-<p align="center">
-  <img src="assets/screenshots/terminal-workbench.png" alt="完全相同的 Maka 对话与实时图表原生运行在终端工作台中" width="100%" />
-  <br />
-  <sub><em>同一场会话、同一套侧栏与实时仪表盘——连接同一个后台 Host，直接原生跑在你的终端里。</em></sub>
-</p>
+**终端内的像素级图形工作台** — 同一场会话、同一套侧栏与实时 UI，直连同一个后台 Host：
 
-### 常驻个人 Bot、待办队列与 6 大 IM 渠道
+https://github.com/user-attachments/assets/0a63945d-d5e0-4342-ac10-f143a66797bf
 
-- **Maka Bot**：常驻个人搭档，内置聚焦的「待你处理」队列集中收口审批与决策，支持**主动发现**、持久 **Goals** 与定时**自动化**任务。
+### Baka 常驻搭档、待办队列与 6 大 IM 渠道
+
+- **Baka**：常驻个人搭档，内置聚焦的「待你处理」队列集中收口审批与决策，支持**主动发现**、持久 **Goals** 与定时**自动化**任务。
 - **开箱即用的 6 个 IM 渠道**：将你的本地工作台直接接通**微信**、**飞书**、**钉钉**、**Slack**、**Discord** 与 **Telegram**。
 
 ### 多方协作 Rooms 与并行分身
@@ -77,11 +75,51 @@
 - **Quick Tools 快捷工具集**：系统级启动器，集成应用搜索、剪贴板历史、截图、文件检索、计算器、符号选择与语音听写。
 - **Generative UI 与个性化**：GPU 与终端双端原生渲染交互式仪表盘、图表、表格与表单；支持 **12 种界面语言**、**40 款图标主题**与可扩展的**插件和技能体系**。
 
-<p align="center">
-  <img src="assets/screenshots/notes-workspace.png" alt="内置 Notes 工作台，包含工作区 Markdown 索引、任务清单与实时 Agent 追问栏" width="100%" />
-  <br />
-  <sub><em>内置 Notes 活文档工作台：统一工作区 Markdown 索引、任务清单与实时 Agent 联动。</em></sub>
-</p>
+---
+
+## 核心功能演示
+
+<details>
+<summary><strong>一句话原生桌面换肤</strong> — 实时调整配色、对比度与视觉风格</summary>
+
+https://github.com/user-attachments/assets/e6b93884-c5ef-4e78-a6db-0f2df6a9f697
+
+</details>
+
+<details>
+<summary><strong>Stage PDF + Excel 框选追问</strong> — 直接框选文档或表格区域发起上下文追问</summary>
+
+https://github.com/user-attachments/assets/e5edd96c-95c4-4645-ae87-002bcc57853a
+
+</details>
+
+<details>
+<summary><strong>零 WebView 原生交互 UI</strong> — GPU 直接渲染实时交互计算器与数据卡片</summary>
+
+https://github.com/user-attachments/assets/8ffb3221-5210-4bf0-8550-a8004e602758
+
+</details>
+
+<details>
+<summary><strong>更多硬核工作流演示（4 条）</strong> — Notes 活文档 Diff 审批、V8 并发编排与零 Token 自动化、上下文压缩与换模型接力、对话改设置与关窗不掉线</summary>
+
+#### Notes 活文档 + 红绿 Diff 审批
+
+https://github.com/user-attachments/assets/64da544e-10fb-470a-b80d-80aecde608ac
+
+#### 单回合 V8 并发编排 + 零 Token 脚本自动化
+
+https://github.com/user-attachments/assets/ae72e594-e296-42f6-8529-007889758fb9
+
+#### 上下文压缩 + 自主换模型接力 + Recall
+
+https://github.com/user-attachments/assets/ad583750-7190-4914-a637-7657ef5c77d6
+
+#### 对话 Diff 改设置 + 关窗不掉线终端接管
+
+https://github.com/user-attachments/assets/066956b0-90a0-4f7c-b9c4-77db134f546d
+
+</details>
 
 ---
 
