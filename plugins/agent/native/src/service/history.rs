@@ -1514,6 +1514,7 @@ fn public_context_field(field: wire::SourceField) -> bool {
         wire::SourceField::Thinking
             | wire::SourceField::ProviderMetadata
             | wire::SourceField::Original
+            | wire::SourceField::Receipt
     )
 }
 

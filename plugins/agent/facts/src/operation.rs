@@ -27,15 +27,38 @@ pub type RecordedOperationReply = OperationReply<RecordedOperationResult>;
 pub type RecordedReceipt = Receipt<RecordedOperationResult>;
 pub type RecordedOutcome = OperationOutcome<RecordedOperationResult>;
 
-/// Whether a recorded operation receipt settles the tool call for transcript visibility.
-pub fn has_recorded_settlement(reply: &RecordedOperationReply) -> bool {
-    !matches!(
-        reply.receipt,
+pub fn recorded_settlement(
+    reply: &RecordedOperationReply,
+) -> Option<crate::tool_call::ToolSettlement> {
+    use crate::tool_call::ToolSettlement;
+    match &reply.receipt {
         Receipt::Recorded {
             outcome: OperationOutcome::Unresolved,
             ..
+        } => None,
+        Receipt::Recorded {
+            outcome: OperationOutcome::Returned { result },
+            ..
+        } => Some(if result.is_error() {
+            ToolSettlement::Failed
+        } else {
+            ToolSettlement::Returned
+        }),
+        Receipt::Recorded {
+            outcome: OperationOutcome::NotExecuted { .. },
+            ..
+        } => Some(ToolSettlement::Rejected),
+        Receipt::NotRecorded
+        | Receipt::Recorded {
+            outcome: OperationOutcome::Unknown { .. },
+            ..
         }
-    )
+        | Receipt::Unavailable { .. } => Some(ToolSettlement::Unknown),
+    }
+}
+
+pub fn has_recorded_settlement(reply: &RecordedOperationReply) -> bool {
+    recorded_settlement(reply).is_some()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -157,4 +180,38 @@ pub fn resolve_reply(
             Ok(stored)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool_call::ToolSettlement;
+    use maka_plugin_core::operation::OperationCleanup;
+
+    #[test]
+    fn recorded_settlement_classifies_not_recorded_as_unknown_and_unresolved_as_none() {
+        let digest = format!("sha256-{}", "a".repeat(64));
+        let reference: maka_plugin_core::operation::RecoveryRef = serde_json::from_value(serde_json::json!({
+            "source":{"stateDomain":"a".repeat(64),"deployment":uuid::Uuid::from_u128(1),"revision":1},
+            "namespace":[uuid::Uuid::from_u128(2)], "export":"t", "method":"m",
+            "operation":uuid::Uuid::from_u128(3), "fingerprint":digest, "recovery":"journal_v1",
+            "contract":{"name":"c","version":1,"transport":"local","digest":digest}
+        })).unwrap();
+        let unresolved = Receipt::Recorded {
+            outcome: OperationOutcome::Unresolved,
+            cleanup: OperationCleanup::Unconfirmed,
+        };
+        for (receipt, expected) in [
+            (Receipt::NotRecorded, Some(ToolSettlement::Unknown)),
+            (unresolved, None),
+        ] {
+            assert_eq!(
+                recorded_settlement(&RecordedOperationReply {
+                    reference: reference.clone(),
+                    receipt
+                }),
+                expected
+            );
+        }
+    }
 }
