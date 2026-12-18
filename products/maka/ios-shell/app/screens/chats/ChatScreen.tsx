@@ -855,6 +855,7 @@ export function ChatScreen(
   const hostOnline = () => isHostConnected(rootId);
   const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
+  const mainDraft = () => !sideDraft && !ctrl.isRoom();
   const quotes = computed(() => (sideDraft ? sideDraft.quotes() : draft().quotes));
   const links = computed(() => (sideDraft ? [] : draft().links));
   const composerText = () => (sideDraft ? sideDraft.text() : draft().input.text);
@@ -2021,7 +2022,6 @@ export function ChatScreen(
     }
     return dedupePromptHistory(entries);
   });
-  const mainDraft = () => !sideDraft && !ctrl.isRoom();
   const suggestions = createSuggestions({
     rootId,
     sessionId,
