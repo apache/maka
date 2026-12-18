@@ -17,24 +17,118 @@
  * under the License.
  */
 
-use super::ExecutorTranscript;
+use super::{ExecutorTranscript, HistoryCut, RunOwner};
 use crate::fold::RunView;
-use maka_agent_facts::durable::RunId;
+use maka_agent_facts::{durable::RunId, history_snapshot::SnapshotId};
 use maka_event_log::StoreError;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 const EXECUTOR_VIEW_CACHE_MAX_ENTRIES: usize = 64;
+const EXECUTOR_SCAN_CACHE_MAX_ENTRIES: usize = 32;
 const EXECUTOR_VIEW_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
-pub(super) type ExecutorViewPair = (Arc<RunView>, Arc<ExecutorTranscript>);
+pub(in crate::session_history) type ExecutorViewPair = (Arc<RunView>, Arc<ExecutorTranscript>);
+
+#[derive(Clone, Eq, PartialEq)]
+pub(in crate::session_history) enum ExecutorScanScope {
+    Live {
+        store_id: Option<u64>,
+        owner: RunOwner,
+        session: String,
+        cut: HistoryCut,
+    },
+    Snapshot {
+        store_id: Option<u64>,
+        snapshot: SnapshotId,
+    },
+}
+
+struct ExecutorScanEntry {
+    scope: ExecutorScanScope,
+    run: RunId,
+    pair: ExecutorViewPair,
+    estimated_bytes: usize,
+}
+
+#[derive(Default)]
+pub struct ExecutorScanCache {
+    entries: VecDeque<ExecutorScanEntry>,
+    total_bytes: usize,
+}
+
+impl ExecutorScanCache {
+    pub(in crate::session_history) fn get(
+        &mut self,
+        scope: &ExecutorScanScope,
+        run: RunId,
+    ) -> Option<ExecutorViewPair> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| &entry.scope == scope && entry.run == run)?;
+        let entry = self.entries.remove(index)?;
+        let pair = entry.pair.clone();
+        self.entries.push_back(entry);
+        Some(pair)
+    }
+
+    pub(in crate::session_history) fn scope_runs(
+        &self,
+        scope: &ExecutorScanScope,
+    ) -> BTreeMap<RunId, ExecutorViewPair> {
+        self.entries
+            .iter()
+            .filter(|entry| &entry.scope == scope)
+            .map(|entry| (entry.run, entry.pair.clone()))
+            .collect()
+    }
+
+    pub(in crate::session_history) fn insert(
+        &mut self,
+        scope: ExecutorScanScope,
+        run: RunId,
+        pair: ExecutorViewPair,
+    ) {
+        let estimated_bytes = estimate_bytes(&pair.0, &pair.1);
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.scope == scope && entry.run == run)
+            && let Some(entry) = self.entries.remove(index)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.estimated_bytes);
+        }
+        while self.entries.len() >= EXECUTOR_SCAN_CACHE_MAX_ENTRIES
+            || (self.entries.len() > 2
+                && self.total_bytes.saturating_add(estimated_bytes) > EXECUTOR_VIEW_CACHE_MAX_BYTES)
+        {
+            let Some(entry) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(entry.estimated_bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(estimated_bytes);
+        self.entries.push_back(ExecutorScanEntry {
+            scope,
+            run,
+            pair,
+            estimated_bytes,
+        });
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ExecutorRunKey {
     pub(super) store_id: u64,
-    pub(super) owner_key: String,
-    pub(super) session: String,
+    pub(super) scope: ExecutorScope,
     pub(super) run: RunId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ExecutorScope {
+    Live { owner_key: String, session: String },
+    Snapshot { snapshot: SnapshotId },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -214,43 +308,24 @@ impl ExecutorViewCache {
             run_key: key.clone(),
             revision: target_revision,
         };
-        let lookup = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = state.get_exact(&key, target_revision) {
-                return Ok(hit);
-            }
-            if let Some(existing) = state.in_flight.get(&flight_key) {
-                Err(Arc::clone(existing))
-            } else {
-                let prefix = state.get_prefix(&key, target_revision);
-                let created = Arc::new(InFlightExecutorView::new());
-                state
-                    .in_flight
-                    .insert(flight_key.clone(), Arc::clone(&created));
-                Ok((created, prefix))
-            }
-        };
-
-        let (flight, prefix) = match lookup {
-            Ok(leader) => leader,
-            Err(waiter) => {
-                if let Some(pair) = waiter.wait() {
-                    return Ok(pair);
+        let (flight, prefix) = loop {
+            let waiter = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(hit) = state.get_exact(&key, target_revision) {
+                    return Ok(hit);
                 }
-                let prefix = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_prefix(&key, target_revision);
-                let pair = load(prefix)?;
-                let estimated_bytes = estimate_bytes(&pair.0, &pair.1);
-                self.state.lock().unwrap_or_else(|e| e.into_inner()).insert(
-                    key,
-                    target_revision,
-                    Arc::clone(&pair.0),
-                    Arc::clone(&pair.1),
-                    estimated_bytes,
-                );
+                if let Some(existing) = state.in_flight.get(&flight_key) {
+                    Arc::clone(existing)
+                } else {
+                    let prefix = state.get_prefix(&key, target_revision);
+                    let flight = Arc::new(InFlightExecutorView::new());
+                    state
+                        .in_flight
+                        .insert(flight_key.clone(), Arc::clone(&flight));
+                    break (flight, prefix);
+                }
+            };
+            if let Some(pair) = waiter.wait() {
                 return Ok(pair);
             }
         };
@@ -272,15 +347,9 @@ impl ExecutorViewCache {
                 Arc::clone(&pair.1),
                 estimated_bytes,
             );
-            if state
-                .in_flight
-                .get(&flight_key)
-                .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
-            {
-                state.in_flight.remove(&flight_key);
-            }
+            flight.finish(Some(pair.clone()));
+            state.in_flight.remove(&flight_key);
         }
-        flight.finish(Some((Arc::clone(&pair.0), Arc::clone(&pair.1))));
         guard.settled = true;
         Ok(pair)
     }
@@ -404,6 +473,30 @@ pub(super) fn executor_view_cache() -> &'static ExecutorViewCache {
 }
 
 #[cfg(test)]
+static COLD_LOADS: OnceLock<Mutex<HashMap<RunId, usize>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(super) fn record_cold_load(run: RunId) {
+    *COLD_LOADS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap()
+        .entry(run)
+        .or_default() += 1;
+}
+
+#[cfg(test)]
+fn cold_loads(run: RunId) -> usize {
+    COLD_LOADS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap()
+        .get(&run)
+        .copied()
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Admission, Change, ContentBlob, DriverDomain, Store};
@@ -413,7 +506,7 @@ mod tests {
             SCHEMA_VERSION, Trigger, UnixMillis,
         },
         execution::CollaborationMode,
-        executor::{self, Selection},
+        executor::Selection,
         input::{DeliveredMessage, MessageInput, RunInput},
         language::Language,
         message::{MessageDisposition, Placement, RootSourceMessage},
@@ -504,82 +597,81 @@ mod tests {
 
     #[test]
     fn executor_view_cache_singleflight_and_error_recovery() {
-        let owner: RunOwner = serde_json::from_value(
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let owner = serde_json::from_value(
             json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
         )
         .unwrap();
-        let run = RunId::new();
         let key = ExecutorRunKey {
             store_id: 2,
-            owner_key: "owner".into(),
-            session: "s1".into(),
-            run,
-        };
-        let cache = Arc::new(ExecutorViewCache::with_limits(8, 1024 * 1024));
-        let loads = Arc::new(AtomicUsize::new(0));
-        let start = Arc::new(Barrier::new(8));
-        let release = Arc::new((Mutex::new(false), Condvar::new()));
-
-        let mut handles = Vec::new();
-        for _ in 0..8 {
-            let cache = Arc::clone(&cache);
-            let loads = Arc::clone(&loads);
-            let start = Arc::clone(&start);
-            let release = Arc::clone(&release);
-            let key = key.clone();
-            let owner = owner.clone();
-            handles.push(std::thread::spawn(move || {
-                start.wait();
-                cache
-                    .get_or_load(key, 4, |_| {
-                        loads.fetch_add(1, Ordering::SeqCst);
-                        let (l, cv) = &*release;
-                        let mut go = l.lock().unwrap();
-                        while !*go {
-                            go = cv.wait(go).unwrap();
-                        }
-                        Ok(dummy_pair(&owner, run, 4))
-                    })
-                    .unwrap()
-            }));
-        }
-
-        while loads.load(Ordering::SeqCst) == 0 {
-            std::thread::yield_now();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        {
-            let (l, cv) = &*release;
-            *l.lock().unwrap() = true;
-            cv.notify_all();
-        }
-        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        assert_eq!(loads.load(Ordering::SeqCst), 1);
-        for (view, _) in &results {
-            assert!(Arc::ptr_eq(view, &results[0].0));
-        }
-
-        let key_err = ExecutorRunKey {
+            scope: ExecutorScope::Live {
+                owner_key: "owner".into(),
+                session: "s1".into(),
+            },
             run: RunId::new(),
-            ..key
         };
-        assert!(
-            cache
-                .get_or_load(key_err.clone(), 1, |_| {
-                    Err(StoreError::InvalidTransition("fail".into()))
+        let cache = ExecutorViewCache::with_limits(8, 1024 * 1024);
+        let loads = AtomicUsize::new(0);
+        let start = Barrier::new(5);
+        let (entered, leader_entered) = mpsc::channel();
+        let (cancel, leader_cancelled) = mpsc::channel();
+        let (done, waiter_done) = mpsc::channel();
+
+        thread::scope(|scope| {
+            let (leader_cache, leader_key, loads) = (&cache, &key, &loads);
+            let load = move || {
+                leader_cache.get_or_load(leader_key.clone(), 1, move |_| {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    entered.send(()).unwrap();
+                    leader_cancelled.recv().unwrap();
+                    Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into())
                 })
-                .is_err()
-        );
-        let recovered = cache
-            .get_or_load(key_err.clone(), 1, |_| {
-                Ok(dummy_pair(&owner, key_err.run, 1))
-            })
-            .unwrap();
-        assert_eq!(recovered.0.revision, 1);
+            };
+            let leader = scope.spawn(load);
+            leader_entered.recv().unwrap();
+            let waiters: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        let pair = cache
+                            .get_or_load(key.clone(), 1, |_| {
+                                loads.fetch_add(1, Ordering::SeqCst);
+                                Ok(dummy_pair(&owner, key.run, 1))
+                            })
+                            .unwrap();
+                        done.send(()).unwrap();
+                        pair
+                    })
+                })
+                .collect();
+            start.wait();
+            let blocked = waiter_done.recv_timeout(Duration::from_millis(50)).is_err();
+            cancel.send(()).unwrap();
+
+            assert!(blocked);
+            assert!(
+                matches!(leader.join().unwrap(), Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted)
+            );
+            let views: Vec<_> = waiters
+                .into_iter()
+                .map(|handle| handle.join().unwrap().0)
+                .collect();
+            assert_eq!(loads.load(Ordering::SeqCst), 2);
+            assert!(views.iter().all(|view| Arc::ptr_eq(view, &views[0])));
+        });
     }
 
-    #[tokio::test]
-    async fn executor_view_at_incremental_matches_cold_fold_across_cuts() {
+    struct ExecutorFixture {
+        _temp: tempfile::TempDir,
+        _root: Arc<RootStore>,
+        history: super::super::SessionHistory,
+        store: Store,
+        run: RunId,
+        head: crate::Head,
+    }
+
+    async fn executor_fixture() -> ExecutorFixture {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
         let root_owner = RootOwner::create(
@@ -645,10 +737,45 @@ mod tests {
             .await
             .unwrap()
             .head;
+        let history = super::super::SessionHistory::new(data, owner, session.into());
+        ExecutorFixture {
+            _temp: temp,
+            _root: root,
+            history,
+            store,
+            run,
+            head,
+        }
+    }
+
+    #[tokio::test]
+    async fn executor_view_at_incremental_matches_cold_fold_across_cuts() {
+        let ExecutorFixture {
+            history,
+            store,
+            run,
+            head,
+            ..
+        } = &executor_fixture().await;
+        let (run, head) = (*run, *head);
         let claim = store.claim(run).await.unwrap();
         let task = ExternalTaskId::new();
         let descriptor = ContentBlob::json(&json!({"executor": "codex"})).unwrap();
 
+        use super::super::{snapshot::CaptureRequest, source_tree::SourceTree};
+        use maka_agent_facts::tool_call::{ToolStageResolution, tool_use_id};
+
+        let observed = |index, output| {
+            Change::new(
+                Fact::ExternalTaskObserved {
+                    task,
+                    index,
+                    output: serde_json::from_value(output).unwrap(),
+                    model_time_ms: Some(8),
+                },
+                UnixMillis(40),
+            )
+        };
         let head = store
             .append(
                 &claim,
@@ -663,17 +790,21 @@ mod tests {
                         UnixMillis(20),
                     ),
                     Change::new(Fact::ExternalTaskAdmitted { task }, UnixMillis(30)),
-                    Change::new(
-                        Fact::ExternalTaskObserved {
-                            task,
-                            index: 0,
-                            output: executor::Output::ThinkingDelta {
-                                message_id: "m1".into(),
-                                text: "step 1 ".into(),
-                            },
-                            model_time_ms: Some(12),
-                        },
-                        UnixMillis(40),
+                    observed(
+                        0,
+                        json!({"type":"thinking_delta","messageId":"m1","text":"step 1 "}),
+                    ),
+                    observed(
+                        1,
+                        json!({"type":"tool_start","toolCallId":"shell","name":"shell","input":{}}),
+                    ),
+                    observed(
+                        2,
+                        json!({"type":"tool_progress","toolCallId":"shell","text":"a"}),
+                    ),
+                    observed(
+                        3,
+                        json!({"type":"tool_progress","toolCallId":"shell","text":"ab"}),
                     ),
                 ],
                 vec![descriptor],
@@ -682,47 +813,85 @@ mod tests {
             .unwrap()
             .head;
 
-        let history =
-            super::super::SessionHistory::new(data.clone(), owner.clone(), session.into());
+        let stop = tokio_util::sync::CancellationToken::new();
         let cut1 = history.capture().await.unwrap();
-        let src1 = super::super::source_tree::HistoryDataSource::Live {
-            history: history.clone(),
-            cut: cut1.clone(),
+        let live = SourceTree::live(history, &cut1).await.unwrap();
+        let snapshot = history
+            .capture_snapshot(
+                CaptureRequest {
+                    id: SnapshotId::new(),
+                    cut: cut1,
+                },
+                stop.clone(),
+            )
+            .await
+            .unwrap();
+        let snapshot_tree = SourceTree::snapshot(&snapshot).await.unwrap();
+        let snapshot_id = Some(snapshot.id());
+        let id = tool_use_id(run, &format!("{task}:shell"));
+        let stages = async |tree: &SourceTree, snapshot| {
+            tree.resolve_tools_in_segment(
+                &[],
+                snapshot,
+                vec![id.clone()],
+                &mut ExecutorScanCache::default(),
+                &stop,
+            )
+            .await
+            .unwrap()
+            .remove(&id)
+            .unwrap()
         };
-        let (v1, t1) = src1.executor_view(run).await.unwrap();
-        let (v1_hit, t1_hit) = src1.executor_view(run).await.unwrap();
-        assert!(Arc::ptr_eq(&v1, &v1_hit));
-        assert!(Arc::ptr_eq(&t1, &t1_hit));
+        for (tree, snapshot) in [(&live, None), (&snapshot_tree, snapshot_id)] {
+            assert!(matches!(
+                stages(tree, snapshot).await,
+                ToolStageResolution::Resolved {
+                    call: Some(_),
+                    winner: None
+                }
+            ));
+        }
+        let src1 = live.source_for_path(&[], None).await.unwrap();
+        let snapshot_src = snapshot_tree
+            .source_for_path(&[], snapshot_id)
+            .await
+            .unwrap();
+        let (v1, t1) = src1
+            .executor_view(run, &mut ExecutorScanCache::default())
+            .await
+            .unwrap();
+        let (snap_view, snap_text) = snapshot_src
+            .executor_view(run, &mut ExecutorScanCache::default())
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&v1, &snap_view));
+        assert!(!Arc::ptr_eq(&t1, &snap_text));
+        assert_eq!(*t1, *snap_text);
         assert_eq!(t1.text("m1", true).unwrap().body.to_string(), "step 1 ");
+        for (source, view, text) in [(&src1, &v1, &t1), (&snapshot_src, &snap_view, &snap_text)] {
+            let (cached_view, cached_text) = source
+                .executor_view(run, &mut ExecutorScanCache::default())
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(view, &cached_view) && Arc::ptr_eq(text, &cached_text));
+        }
 
-        let _head = store
+        store
             .append(
                 &claim,
                 head,
                 vec![
-                    Change::new(
-                        Fact::ExternalTaskObserved {
-                            task,
-                            index: 1,
-                            output: executor::Output::ThinkingDelta {
-                                message_id: "m1".into(),
-                                text: "step 2".into(),
-                            },
-                            model_time_ms: Some(8),
-                        },
-                        UnixMillis(50),
+                    observed(
+                        4,
+                        json!({"type":"thinking_delta","messageId":"m1","text":"step 2"}),
                     ),
-                    Change::new(
-                        Fact::ExternalTaskObserved {
-                            task,
-                            index: 2,
-                            output: executor::Output::OutputDelta {
-                                message_id: "a1".into(),
-                                text: "final answer".into(),
-                            },
-                            model_time_ms: Some(5),
-                        },
-                        UnixMillis(60),
+                    observed(
+                        5,
+                        json!({"type":"output_delta","messageId":"a1","text":"final answer"}),
+                    ),
+                    observed(
+                        6,
+                        json!({"type":"tool_result","toolCallId":"shell","text":"returned"}),
                     ),
                 ],
                 Vec::new(),
@@ -731,11 +900,27 @@ mod tests {
             .unwrap();
 
         let cut2 = history.capture().await.unwrap();
-        let src2 = super::super::source_tree::HistoryDataSource::Live {
-            history: history.clone(),
-            cut: cut2.clone(),
-        };
-        let (v2_inc, t2_inc) = src2.executor_view(run).await.unwrap();
+        let tree2 = SourceTree::live(history, &cut2).await.unwrap();
+        assert!(matches!(
+            stages(&tree2, None).await,
+            ToolStageResolution::Resolved {
+                call: Some(_),
+                winner: Some(_)
+            }
+        ));
+        assert!(matches!(
+            stages(&snapshot_tree, snapshot_id).await,
+            ToolStageResolution::Resolved {
+                call: Some(_),
+                winner: None
+            }
+        ));
+
+        let src2 = tree2.source_for_path(&[], None).await.unwrap();
+        let (v2_inc, t2_inc) = src2
+            .executor_view(run, &mut ExecutorScanCache::default())
+            .await
+            .unwrap();
         assert_eq!(
             t2_inc.text("m1", true).unwrap().body.to_string(),
             "step 1 step 2"
@@ -748,11 +933,143 @@ mod tests {
         let cold_v2 = history.view_at(&cut2, run).await.unwrap();
         assert_eq!(*v2_inc, cold_v2);
 
-        // Older cut matches original cut1 without downgrading cached cut2.
-        let (v1_again, t1_again) = src1.executor_view(run).await.unwrap();
+        let (v1_again, t1_again) = src1
+            .executor_view(run, &mut ExecutorScanCache::default())
+            .await
+            .unwrap();
         assert_eq!(*v1_again, *v1);
         assert_eq!(*t1_again, *t1);
-        let (v2_still_cached, _) = src2.executor_view(run).await.unwrap();
+        let (v2_still_cached, _) = src2
+            .executor_view(run, &mut ExecutorScanCache::default())
+            .await
+            .unwrap();
         assert!(Arc::ptr_eq(&v2_inc, &v2_still_cached));
+    }
+    #[tokio::test]
+    async fn older_cut_reuses_executor_replay_between_tool_batches_and_projection() {
+        use super::super::{snapshot::CaptureRequest, source_tree::SourceTree};
+        use maka_agent_facts::tool_call::{ToolStageResolution, tool_use_id};
+        use tokio_util::sync::CancellationToken;
+
+        let ExecutorFixture {
+            history,
+            store,
+            run,
+            head,
+            ..
+        } = &executor_fixture().await;
+        let run = *run;
+        let claim = store.claim(run).await.unwrap();
+        let task = ExternalTaskId::new();
+        let descriptor = ContentBlob::json(&json!({"executor":"codex"})).unwrap();
+        let at = UnixMillis(40);
+        let observed = |index, output| {
+            Change::new(
+                Fact::ExternalTaskObserved {
+                    task,
+                    index,
+                    output: serde_json::from_value(output).unwrap(),
+                    model_time_ms: None,
+                },
+                at,
+            )
+        };
+        let changes = [
+            Change::new(
+                Fact::ExternalTaskPrepared {
+                    task,
+                    descriptor: descriptor.reference().clone(),
+                    live_workspace: false,
+                },
+                at,
+            ),
+            Change::new(Fact::ExternalTaskAdmitted { task }, at),
+        ]
+        .into_iter()
+        .chain((0..64).map(|index| {
+            observed(
+                index,
+                json!({
+                    "type":"tool_start","toolCallId":index.to_string(),"name":"shell","input":{}
+                }),
+            )
+        }));
+        let head = store
+            .append(&claim, *head, changes.collect(), vec![descriptor])
+            .await
+            .unwrap()
+            .head;
+        let cut1 = history.capture().await.unwrap();
+        store
+            .append(
+                &claim,
+                head,
+                vec![observed(
+                    64,
+                    json!({
+                        "type":"output_delta","messageId":"future","text":"later"
+                    }),
+                )],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        let cut2 = history.capture().await.unwrap();
+        let latest = SourceTree::live(history, &cut2)
+            .await
+            .unwrap()
+            .source_for_path(&[], None)
+            .await
+            .unwrap();
+        let (latest_view, _) = latest
+            .executor_view(run, &mut ExecutorScanCache::default())
+            .await
+            .unwrap();
+        let stop = CancellationToken::new();
+        let live = SourceTree::live(history, &cut1).await.unwrap();
+        let snapshot = history
+            .capture_snapshot(
+                CaptureRequest {
+                    id: SnapshotId::new(),
+                    cut: cut1,
+                },
+                stop.clone(),
+            )
+            .await
+            .unwrap();
+        let snapshot_tree = SourceTree::snapshot(&snapshot).await.unwrap();
+
+        for (tree, snapshot) in [(&live, None), (&snapshot_tree, Some(snapshot.id()))] {
+            let source = tree.source_for_path(&[], snapshot).await.unwrap();
+            let before = cold_loads(run);
+            let mut scan = ExecutorScanCache::default();
+            for page in 0..4 {
+                let ids = (page * 16..(page + 1) * 16)
+                    .map(|id| tool_use_id(run, &format!("{task}:{id}")))
+                    .collect();
+                let stages = tree
+                    .resolve_tools_in_segment(&[], snapshot, ids, &mut scan, &stop)
+                    .await
+                    .unwrap();
+                assert_eq!(stages.len(), 16);
+                assert!(stages.values().all(|value| matches!(
+                    value,
+                    ToolStageResolution::Resolved {
+                        call: Some(_),
+                        winner: None
+                    }
+                )));
+                let (view, transcript) = source.executor_view(run, &mut scan).await.unwrap();
+                assert!(view.revision < latest_view.revision);
+                assert!(transcript.text("future", false).is_none());
+            }
+            assert_eq!(cold_loads(run) - before, 1);
+        }
+        let (cached_latest, _) = latest
+            .executor_view(run, &mut ExecutorScanCache::default())
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&latest_view, &cached_latest));
     }
 }

@@ -1841,70 +1841,9 @@ fn next_action(
                 })
             }
         }
-        Some(
-            AttemptRecovery::FrozenRetrySafe { .. } | AttemptRecovery::ContinueFromHistory { .. },
-        ) => {
-            let resume = matches!(
-                attempt.recovery,
-                Some(AttemptRecovery::ContinueFromHistory { .. })
-            );
-            if resume
-                && model.is_some_and(|m| {
-                    m.request.as_ref().is_some_and(|r| {
-                        r.accounting.purpose == maka_agent_facts::context::ModelPurpose::Summary
-                    })
-                })
-            {
-                return Action::Terminate(Terminal::Failed);
-            }
-            if !resume && attempt.semantic {
-                return Action::Terminate(Terminal::Failed);
-            }
-            if attempt.retry.is_none() {
-                let phase = if model.is_some_and(|model| {
-                    model.request.as_ref().is_some_and(|request| {
-                        request.accounting.purpose
-                            == maka_agent_facts::context::ModelPurpose::Summary
-                    })
-                }) {
-                    maka_agent_facts::model::retry_transport::RetryTransportPhase::Primary
-                } else {
-                    view.retry_phase
-                };
-                return if view.can_charge_retry(id) {
-                    Action::ChargeRetry(id, phase)
-                } else if !resume && phase == maka_agent_facts::model::retry_transport::RetryTransportPhase::Primary
-                    && model.is_some_and(|model| {
-                        model.request.as_ref().is_some_and(|request| request.accounting.purpose == maka_agent_facts::context::ModelPurpose::Main)
-                            && model.fallback_available
-                            && matches!(model.failure.as_ref().map(|evidence| &evidence.failure),
-                                Some(maka_model::ModelError::Provider(failure)) if failure.retryable() && failure.replay_safe())
-                    })
-                    && !attempt.has_tools
-                {
-                    if attempt.admission.is_none() || attempt.cleanup == maka_plugin_core::operation::OperationCleanup::Confirmed {
-                        Action::SelectTransport(id, maka_agent_facts::model::retry_transport::RetryTransportPhase::Fallback)
-                    } else {
-                        wait(view, WaitReason::Model { attempt: id }, None, now)
-                    }
-                } else {
-                    Action::Terminate(Terminal::Failed)
-                };
-            }
-            let due = attempt.retry.as_ref().expect("charged retry").due_at;
-            if now < due {
-                wait(view, WaitReason::Retry { attempt: id }, Some(due), now)
-            } else if attempt.admission.is_some()
-                && attempt.cleanup != maka_plugin_core::operation::OperationCleanup::Confirmed
-            {
-                wait(view, WaitReason::Model { attempt: id }, None, now)
-            } else if resume {
-                Action::Prepare(Preparation::ResumeFromHistory)
-            } else {
-                Action::Attempt(attempt.step)
-            }
-        }
-        Some(AttemptRecovery::ProjectPrefixSafe { prefix, not_before }) => {
+        Some(AttemptRecovery::ProjectPrefixSafe { prefix, not_before })
+            if !attempt.has_provider_failure_evidence() =>
+        {
             if let Some(due) = not_before.filter(|due| *due > now) {
                 return wait(
                     view,
@@ -1918,17 +1857,136 @@ fn next_action(
                 proof: prefix.clone(),
             })
         }
-        _ if attempt.source_failure.is_some()
-            || attempt.closed.as_ref().is_some_and(|closed| {
-                closed.outcome == maka_agent_facts::accounting::Outcome::Error
-            }) =>
-        {
-            Action::Terminate(Terminal::Failed)
+        Some(
+            AttemptRecovery::FrozenRetrySafe { .. }
+            | AttemptRecovery::ContinueFromHistory { .. }
+            | AttemptRecovery::ProjectPrefixSafe { .. },
+        ) => {
+            if matches!(
+                attempt.recovery,
+                Some(AttemptRecovery::ContinueFromHistory { .. })
+            ) && model.is_some_and(|m| {
+                m.request.as_ref().is_some_and(|r| {
+                    r.accounting.purpose == maka_agent_facts::context::ModelPurpose::Summary
+                })
+            }) {
+                return Action::Terminate(Terminal::Failed);
+            }
+            if matches!(
+                attempt.recovery,
+                Some(AttemptRecovery::FrozenRetrySafe { .. })
+            ) && attempt.semantic
+            {
+                return Action::Terminate(Terminal::Failed);
+            }
+            if attempt.retry.is_none() {
+                return select_retry_or_fallback(view, id, attempt, model, now);
+            }
+            let due = attempt.retry.as_ref().expect("charged retry").due_at;
+            if now < due {
+                wait(view, WaitReason::Retry { attempt: id }, Some(due), now)
+            } else if attempt.admission.is_some()
+                && attempt.cleanup != maka_plugin_core::operation::OperationCleanup::Confirmed
+            {
+                wait(view, WaitReason::Model { attempt: id }, None, now)
+            } else {
+                match &attempt.recovery {
+                    Some(AttemptRecovery::ContinueFromHistory { .. }) => {
+                        Action::Prepare(Preparation::ResumeFromHistory)
+                    }
+                    Some(AttemptRecovery::ProjectPrefixSafe { prefix, .. }) => {
+                        Action::Prepare(Preparation::Prefix {
+                            attempt: id,
+                            proof: prefix.clone(),
+                        })
+                    }
+                    _ => Action::Attempt(attempt.step),
+                }
+            }
         }
+        _ if attempt.has_provider_failure_evidence() => Action::Terminate(Terminal::Failed),
         _ => Action::Block(BlockerKind::UnsupportedProtocol {
             protocol: "adapter supplied no safe interrupted-attempt recovery evidence".into(),
             version: 1,
         }),
+    }
+}
+
+fn fallback_provider_failure<'a>(
+    view: &RunView,
+    id: ModelAttemptId,
+    attempt: &maka_agent_state::fold::Attempt,
+    model: Option<&'a ModelLevel>,
+    phase: maka_agent_facts::model::retry_transport::RetryTransportPhase,
+) -> Option<&'a maka_model::ProviderFailure> {
+    if phase != maka_agent_facts::model::retry_transport::RetryTransportPhase::Primary
+        || view.retry_pending != Some(id)
+        || attempt.admission.is_none()
+        || !attempt.recovery_allows_fallback()
+        || (attempt
+            .closed
+            .as_ref()
+            .is_some_and(|closed| closed.outcome == maka_agent_facts::accounting::Outcome::Unknown)
+            && attempt.source_failure.is_none())
+        || !view.replans.is_empty()
+        || !view.attempts.iter().all(|(other, a)| {
+            Some(*other) == view.proactive_summary || a.closed.is_some() || a.interrupted.is_some()
+        })
+    {
+        return None;
+    }
+    let model = model.filter(|m| {
+        m.fallback_available
+            && m.request.as_ref().is_some_and(|r| {
+                r.accounting.purpose == maka_agent_facts::context::ModelPurpose::Main
+            })
+    })?;
+    let Some(maka_model::ModelError::Provider(failure)) =
+        model.failure.as_ref().map(|e| &e.failure)
+    else {
+        return None;
+    };
+    attempt
+        .recovery
+        .as_ref()
+        .filter(|rec| failure.supports_transport_fallback(rec))
+        .map(|_| failure)
+}
+
+fn select_retry_or_fallback(
+    view: &RunView,
+    id: ModelAttemptId,
+    attempt: &maka_agent_state::fold::Attempt,
+    model: Option<&ModelLevel>,
+    now: UnixMillis,
+) -> Action {
+    let phase = if model.is_some_and(|m| {
+        m.request.as_ref().is_some_and(|r| {
+            r.accounting.purpose == maka_agent_facts::context::ModelPurpose::Summary
+        })
+    }) {
+        maka_agent_facts::model::retry_transport::RetryTransportPhase::Primary
+    } else {
+        view.retry_phase
+    };
+    if fallback_provider_failure(view, id, attempt, model, phase)
+        .is_some_and(|f| f.reason().is_immediate_transport_failure() || !view.can_charge_retry(id))
+    {
+        return if attempt.admission.is_none()
+            || attempt.cleanup == maka_plugin_core::operation::OperationCleanup::Confirmed
+        {
+            Action::SelectTransport(
+                id,
+                maka_agent_facts::model::retry_transport::RetryTransportPhase::Fallback,
+            )
+        } else {
+            wait(view, WaitReason::Model { attempt: id }, None, now)
+        };
+    }
+    if view.can_charge_retry(id) {
+        Action::ChargeRetry(id, phase)
+    } else {
+        Action::Terminate(Terminal::Failed)
     }
 }
 
@@ -2457,5 +2515,309 @@ mod tests {
             .expect("frontier");
         let missing_blocked: BTreeMap<_, _> = missing_blocked.into_iter().collect();
         assert!(!view_blocked.can_interrupt_host_calls(&missing_blocked));
+    }
+
+    #[test]
+    fn ws_fallback_decision_matrix() {
+        use maka_agent_facts::{
+            accounting::Outcome,
+            context::ModelFailureProtocol,
+            durable::{AttemptRecovery as Rec, Fact::*, RecordedFact},
+            input::{MessageInput, RunInput},
+            model::{
+                ModelPart, TextKind,
+                retry_transport::RetryTransportPhase::{self, Fallback, Primary},
+            },
+        };
+        use maka_agent_state::fold::{ModelClosure, RetryStreak};
+        use maka_model::{ModelError, ProviderFailure, ProviderFailureReason as Reason};
+        use maka_plugin_core::operation::OperationCleanup::Confirmed;
+
+        struct S(RunView, ContentRef, i64);
+        impl S {
+            fn new(retries: u32) -> Self {
+                let src = ContentBlob::new(Vec::new()).reference().clone();
+                let (d, n, b, j) = (
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    serde_json::to_string(&src).unwrap(),
+                );
+                let spec: RunSpec = serde_json::from_str(&format!(
+                    r#"{{"schemaVersion":{SCHEMA_VERSION},"sessionId":"ws","owner":{{"deployment":"{d}","namespace":["{n}"]}},"turnId":"t","origin":{{"kind":"local"}},"trigger":{{"kind":"message","message_id":"m"}},"workspace":"/","permissionBasis":{{"boundaryRevision":0,"binding":{{"id":"{b}","permissionEpoch":0}}}},"permissionCeiling":{{"sandbox":{{"kind":"disabled"}},"approval":{{"kind":"never"}}}},"backend":{{"kind":"model","binding":{{"connection_id":"c","connection_slug":"c","model":"m"}},"descriptor":{j}}},"collaboration":"agent","language":"en","toolDiscovery":false,"systemPrompt":{j},"toolSelection":{j},"input":{j},"budget":{{"retries":{retries}}}}}"#,
+                )).unwrap();
+                let mut s = Self(RunView::admitted(RunId::new(), spec).unwrap(), src, 1);
+                s.put(RunAdmitted { spec: s.1.clone() });
+                s
+            }
+            fn ok(&mut self, fact: Fact) -> bool {
+                self.2 += 1;
+                let (run, rev, at) = (self.0.run, self.0.revision + 1, UnixMillis(self.2));
+                self.0
+                    .apply(&RecordedFact {
+                        schema_version: SCHEMA_VERSION,
+                        id: FactId::new(),
+                        run,
+                        revision: rev,
+                        at,
+                        fact,
+                    })
+                    .is_ok()
+            }
+            fn put(&mut self, fact: Fact) {
+                assert!(self.ok(fact));
+            }
+            fn admit(&mut self, step: StepId) -> ModelAttemptId {
+                let a = ModelAttemptId::new();
+                self.put(ModelAttemptPrepared { attempt: a, step });
+                self.put(ModelAttemptAdmitted {
+                    attempt: a,
+                    upstream: json!({}),
+                });
+                a
+            }
+            fn step(&mut self) -> (StepId, ModelAttemptId) {
+                let step = StepId::new();
+                self.put(StepPrepared {
+                    step,
+                    request: self.1.clone(),
+                    adjudications: vec![],
+                });
+                (step, self.admit(step))
+            }
+            fn end(&mut self, a: ModelAttemptId, end: Fact, rec: Option<Rec>) {
+                self.put(end);
+                if let Some(recovery) = rec {
+                    self.put(AttemptRecoveryRecorded {
+                        attempt: a,
+                        recovery,
+                    });
+                }
+                self.put(ModelCleanupObserved {
+                    attempt: a,
+                    cleanup: Confirmed,
+                });
+            }
+            fn fail(&mut self, a: ModelAttemptId, thinking: bool, rec: Rec) {
+                if thinking {
+                    let part = ModelPart::Text {
+                        text_kind: TextKind::Thinking,
+                        text: "".into(),
+                        provider_options: None,
+                    };
+                    self.put(ModelObserved {
+                        attempt: a,
+                        index: 0,
+                        part,
+                        continuation: None,
+                    });
+                }
+                self.put(ModelSourceFailureCaptured {
+                    attempt: a,
+                    failure: self.1.clone(),
+                });
+                self.end(
+                    a,
+                    ModelInterrupted {
+                        attempt: a,
+                        diagnostic: "ws".into(),
+                    },
+                    Some(rec),
+                );
+            }
+            fn charge(&mut self, attempt: ModelAttemptId, phase: RetryTransportPhase) -> i64 {
+                let due = self.2 + 250;
+                self.put(RetryCharged {
+                    attempt,
+                    phase,
+                    due_at: UnixMillis(due),
+                    diagnostic: "r".into(),
+                });
+                due
+            }
+            fn act(
+                &self,
+                at: i64,
+                step: StepId,
+                fail: Option<ProviderFailure>,
+                fb: bool,
+            ) -> &'static str {
+                let (j, d) = (serde_json::to_string(&self.1).unwrap(), &self.1.digest);
+                let req = serde_json::from_str(&format!(
+                    r#"{{"schemaVersion":{SCHEMA_VERSION},"step":"{step}","composition":{{"surface":{j},"dynamicContext":[],"toolCatalogDigest":"{d}"}},"sourceCapture":{j},"sourceDigest":"{d}","effectiveSourceDigest":"{d}","provenance":{j},"adjudications":[],"steering":[],"request":{j},"protocol":"maka.agent.native.model/v1","protocolVersion":1,"recoveryContract":{j},"requestContents":[{j}],"accounting":{{"binding":{{"connection_id":"c","connection_slug":"c","model":"m"}},"modelId":"m","purpose":"main"}}}}"#,
+                )).unwrap();
+                let lvl = ModelLevel {
+                    handoff: None,
+                    request: Some(req),
+                    baseline: None,
+                    fallback_available: fb,
+                    codex: false,
+                    input: RunInput::Message {
+                        content: MessageInput::from("hi"),
+                        request_fingerprint: None,
+                        source_messages: vec![],
+                    },
+                    compaction: CompactionLevel::Fresh {
+                        prepare: false,
+                        adopt: false,
+                    },
+                    failure: fail.map(|f| ModelFailureProtocol {
+                        failure: ModelError::Provider(f),
+                        transport: None,
+                    }),
+                };
+                match next(&self.0, &Live::default(), UnixMillis(at), Some(&lvl), false) {
+                    Action::SelectTransport(_, Fallback) => "fb",
+                    Action::ChargeRetry(_, Primary) => "c:p",
+                    Action::ChargeRetry(_, Fallback) => "c:f",
+                    Action::Wait(WaitReason::Retry { .. }, Some(_)) => "wait",
+                    Action::Prepare(Preparation::Prefix { .. }) => "pfx",
+                    Action::Prepare(Preparation::ResumeFromHistory) => "hist",
+                    Action::Terminate(Terminal::Failed) => "fail",
+                    _ => "other",
+                }
+            }
+        }
+
+        let err = |r, rep, ret| ProviderFailure::new(r, "e", rep, None).with_retained_output(ret);
+        let closed = |attempt, outcome, d: Option<&str>| ModelClosed {
+            attempt,
+            outcome,
+            diagnostic: d.map(str::to_owned),
+            usage: Default::default(),
+            protocol: json!({}),
+        };
+        let pfx = ContentBlob::new(b"p".to_vec()).reference().clone();
+        let rec_pfx = || Rec::ProjectPrefixSafe {
+            prefix: pfx.clone(),
+            not_before: None,
+        };
+        let rec_frz = Rec::FrozenRetrySafe { not_before: None };
+
+        let (mut h, f) = (S::new(9), err(Reason::StreamTruncated, false, true));
+        let (st, a) = h.step();
+        h.fail(a, true, rec_pfx());
+        assert_eq!(h.act(h.2 + 1, st, Some(f.clone()), true), "fb");
+        h.put(ModelTransportSelected {
+            attempt: a,
+            phase: Fallback,
+        });
+        assert_eq!(h.act(h.2 + 1, st, Some(f.clone()), true), "c:f");
+        let due = h.charge(a, Fallback);
+        assert_eq!(h.act(due - 1, st, Some(f.clone()), true), "wait");
+        assert_eq!(h.act(due, st, Some(f), true), "pfx");
+
+        let (mut c, f) = (S::new(9), err(Reason::StreamTruncated, false, false));
+        let (st, a) = c.step();
+        c.fail(a, false, Rec::ContinueFromHistory { not_before: None });
+        assert_eq!(c.act(c.2 + 1, st, Some(f.clone()), true), "fb");
+        c.put(ModelTransportSelected {
+            attempt: a,
+            phase: Fallback,
+        });
+        let due = c.charge(a, Fallback);
+        assert_eq!(c.act(due, st, Some(f), true), "hist");
+
+        let mut j = S::new(9);
+        let (s1, a1) = j.step();
+        j.end(
+            a1,
+            closed(a1, Outcome::Error, Some("429")),
+            Some(rec_frz.clone()),
+        );
+        assert_eq!(
+            j.act(j.2 + 1, s1, Some(err(Reason::RateLimit, true, false)), true),
+            "c:p"
+        );
+        j.2 = j.charge(a1, Primary);
+        let ok1 = j.admit(s1);
+        j.end(ok1, closed(ok1, Outcome::Success, None), None);
+        assert_eq!(
+            (j.0.retry_streak, j.0.retry_phase),
+            (RetryStreak::default(), Primary)
+        );
+        let (s2, a2) = j.step();
+        j.fail(a2, false, rec_frz.clone());
+        assert_eq!(
+            j.act(
+                j.2 + 1,
+                s2,
+                Some(err(Reason::StreamTruncated, true, false)),
+                true
+            ),
+            "fb"
+        );
+        j.put(ModelTransportSelected {
+            attempt: a2,
+            phase: Fallback,
+        });
+        j.2 = j.charge(a2, Fallback);
+        let ok2 = j.admit(s2);
+        j.end(ok2, closed(ok2, Outcome::Success, None), None);
+        assert_eq!(
+            (j.0.retry_streak, j.0.retry_phase),
+            (RetryStreak::default(), Fallback)
+        );
+
+        let (mut b, f) = (S::new(2), err(Reason::StreamTruncated, false, true));
+        for round in 0..3 {
+            let (st, a) = b.step();
+            b.fail(a, true, rec_pfx());
+            assert_eq!(
+                b.act(b.2 + 1, st, Some(f.clone()), false),
+                if round < 2 { "c:p" } else { "fail" }
+            );
+            if round < 2 {
+                b.2 = b.charge(a, Primary);
+            }
+        }
+
+        let mut s = S::new(0);
+        let (st, a) = s.step();
+        s.end(
+            a,
+            closed(a, Outcome::Aborted, Some(ModelClosure::STEERED_DIAGNOSTIC)),
+            Some(rec_pfx()),
+        );
+        assert_eq!(s.act(s.2 + 1, st, None, true), "pfx");
+        assert!(!s.ok(ModelTransportSelected {
+            attempt: a,
+            phase: Fallback
+        }));
+        let due = UnixMillis(s.2 + 10);
+        assert!(!s.ok(RetryCharged {
+            attempt: a,
+            phase: Primary,
+            due_at: due,
+            diagnostic: "n".into()
+        }));
+
+        let mut p = S::new(9);
+        let (st, a) = p.step();
+        let sum = ModelAttemptId::new();
+        p.put(ProactiveSummaryPrepared {
+            step: StepId::new(),
+            attempt: sum,
+            request: p.1.clone(),
+        });
+        p.put(ModelAttemptAdmitted {
+            attempt: sum,
+            upstream: json!({}),
+        });
+        p.fail(a, false, rec_frz);
+        assert_eq!(
+            p.act(
+                p.2 + 1,
+                st,
+                Some(err(Reason::StreamTruncated, true, false)),
+                true
+            ),
+            "fb"
+        );
+        p.put(ModelTransportSelected {
+            attempt: a,
+            phase: Fallback,
+        });
+        assert_eq!(p.0.retry_phase, Fallback);
     }
 }

@@ -57,6 +57,7 @@
   "Base URL": "기본 URL",
   "Bearer token": "Bearer 토큰",
   "Bindings": "바인딩",
+  "Bot workspace is unavailable. Check your home folder or restart Bot, then retry.": "Bot 워크스페이스를 사용할 수 없습니다. 홈 폴더를 확인하거나 Bot을 다시 시작한 후 다시 시도하세요.",
   "Bring to Main Draft": "원래 대화의 초안에 링크 추가",
   "Browser profile: {browser} · {generation}": "브라우저 프로필: {browser} · {generation}",
   "Bundled skills": "기본 제공 스킬",

@@ -80,7 +80,7 @@ impl Owner {
         else {
             return Ok(rejected(Rejection::SessionUnavailable));
         };
-        if record.is_room || record.metadata.archived {
+        if record.is_room || record.metadata.archived || self.bot.is(&id) {
             return Ok(rejected(Rejection::SessionUnavailable));
         }
         if record.metadata.revision != input.expected_revision {

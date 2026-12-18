@@ -420,3 +420,349 @@ impl ToolCallIdentity {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ToolResultTier {
+    ObservedReceipt = 1,
+    RecordedReturn = 2,
+    AcceptedOutcome = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ToolResultRank {
+    pub known_settlement: bool,
+    pub tier: ToolResultTier,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolHistoryStage {
+    Start { reusable: bool },
+    Result(ToolResultRank),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolStageResolution<A> {
+    Collision,
+    Resolved { call: Option<A>, winner: Option<A> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolStageReducer<A> {
+    collision: bool,
+    call: Option<A>,
+    winner: Option<A>,
+    best_rank: Option<ToolResultRank>,
+}
+
+impl<A> Default for ToolStageReducer<A> {
+    fn default() -> Self {
+        Self {
+            collision: false,
+            call: None,
+            winner: None,
+            best_rank: None,
+        }
+    }
+}
+
+impl<A: PartialEq> ToolStageReducer<A> {
+    pub fn is_collision(&self) -> bool {
+        self.collision
+    }
+
+    pub fn observe(&mut self, address: A, stage: Option<ToolHistoryStage>) {
+        if self.collision {
+            return;
+        }
+        match stage {
+            Some(ToolHistoryStage::Start { reusable }) => {
+                if let Some(existing) = &self.call {
+                    if reusable && *existing != address {
+                        self.collision = true;
+                    }
+                } else {
+                    self.call = Some(address);
+                }
+            }
+            Some(ToolHistoryStage::Result(rank)) => {
+                if self.best_rank.is_none_or(|best| rank >= best) {
+                    self.best_rank = Some(rank);
+                    self.winner = Some(address);
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub fn finish(self) -> ToolStageResolution<A> {
+        if self.collision {
+            ToolStageResolution::Collision
+        } else {
+            ToolStageResolution::Resolved {
+                call: self.call,
+                winner: self.winner,
+            }
+        }
+    }
+}
+
+enum ToolOperation<'a> {
+    Provider(crate::durable::ModelAttemptId, &'a str),
+    Child(crate::cells::CellId, uuid::Uuid),
+    Executor(crate::durable::ExternalTaskId, &'a str),
+    External(crate::external_effects::ExternalEffectKey),
+}
+
+pub fn fact_tool_use_id(
+    run: crate::durable::RunId,
+    fact: &crate::durable::Fact,
+) -> Option<(String, bool)> {
+    let (operation, start) = tool_identity(fact)?;
+    let operation = match operation {
+        ToolOperation::Provider(attempt, call) => format!("{attempt}:{call}"),
+        ToolOperation::Child(cell, operation) => format!("cell:{cell}:{operation}"),
+        ToolOperation::Executor(task, call) => format!("{task}:{call}"),
+        ToolOperation::External(key) => format!("external:{}:{}", key.task, key.operation),
+    };
+    Some((tool_use_id(run, &operation), start))
+}
+
+fn tool_identity(fact: &crate::durable::Fact) -> Option<(ToolOperation<'_>, bool)> {
+    use crate::{
+        cells::CellEvent, durable::Fact, executor::Output, external_effects::ExternalEffectEvent,
+        model::ModelPart,
+    };
+    use ToolOperation::*;
+    let (operation, start) = match fact {
+        Fact::ModelObserved {
+            attempt,
+            part: ModelPart::ToolCall { call },
+            ..
+        } => (Provider(*attempt, &call.id), true),
+        Fact::ModelObserved {
+            attempt,
+            part: ModelPart::ToolResult { id, .. },
+            ..
+        } => (Provider(*attempt, id), false),
+        Fact::ToolsLoaded { tool, .. }
+        | Fact::HostToolResultRecorded { tool, .. }
+        | Fact::ToolDecided { tool, .. }
+        | Fact::ToolAdmitted { tool, .. }
+        | Fact::ToolPreventedBeforeHostAdmission { tool, .. }
+        | Fact::ApprovalConsumed { tool, .. }
+        | Fact::ToolOriginalBound { tool, .. }
+        | Fact::LocalToolReturned { tool, .. }
+        | Fact::OperationObserved { tool, .. }
+        | Fact::ToolResultAccepted { tool, .. }
+        | Fact::ApprovalRecorded { tool, .. }
+        | Fact::ApprovalRefused { tool, .. } => (Provider(tool.attempt, &tool.call), false),
+        Fact::Cell { event } => match event {
+            CellEvent::ChildPrepared {
+                cell, operation, ..
+            } => (Child(*cell, *operation), true),
+            CellEvent::ChildDisplayRecorded {
+                cell, operation, ..
+            }
+            | CellEvent::ChildRejected {
+                cell, operation, ..
+            }
+            | CellEvent::ChildApprovalRecorded {
+                cell, operation, ..
+            }
+            | CellEvent::ChildApprovalConsumed {
+                cell, operation, ..
+            }
+            | CellEvent::ChildAdmitted {
+                cell, operation, ..
+            }
+            | CellEvent::ChildBound {
+                cell, operation, ..
+            }
+            | CellEvent::ChildResultRecorded {
+                cell, operation, ..
+            }
+            | CellEvent::LocalChildReturned {
+                cell, operation, ..
+            }
+            | CellEvent::ChildObserved {
+                cell, operation, ..
+            } => (Child(*cell, *operation), false),
+            _ => return None,
+        },
+        Fact::ExternalTaskObserved { task, output, .. } => match output {
+            Output::ToolStart { tool_call_id, .. } => (Executor(*task, tool_call_id), true),
+            Output::ToolProgress { tool_call_id, .. } | Output::ToolResult { tool_call_id, .. } => {
+                (Executor(*task, tool_call_id), false)
+            }
+            _ => return None,
+        },
+        Fact::ExternalEffect { event } => {
+            let key = event.key();
+            // external_effects::persist enforces descriptor.operation_id == "external:{task}:{operation}"
+            // within the same transaction, so tool_identity does not need to re-decode the descriptor.
+            (
+                External(key),
+                matches!(event, ExternalEffectEvent::Prepared { .. }),
+            )
+        }
+        _ => return None,
+    };
+    Some((operation, start))
+}
+
+pub fn tool_history_stage(
+    fact: &crate::durable::Fact,
+    external_settlement: Option<ToolSettlement>,
+) -> Option<ToolHistoryStage> {
+    use crate::{
+        cells::CellEvent,
+        durable::{AcceptedResult, Fact},
+        executor::Output,
+        external_effects::ExternalEffectEvent,
+        model::ModelPart,
+        operation::recorded_settlement,
+        tool_output::ended_unknown_diagnostic,
+    };
+    let (operation, start) = tool_identity(fact)?;
+    if start {
+        return Some(ToolHistoryStage::Start {
+            reusable: matches!(operation, ToolOperation::Executor(..)),
+        });
+    }
+    let (known_settlement, tier) = match fact {
+        Fact::ModelObserved {
+            part: ModelPart::ToolResult { .. },
+            ..
+        }
+        | Fact::HostToolResultRecorded { .. }
+        | Fact::Cell {
+            event: CellEvent::ChildResultRecorded { .. } | CellEvent::ChildRejected { .. },
+        }
+        | Fact::ExternalTaskObserved {
+            output: Output::ToolResult { .. },
+            ..
+        } => (true, ToolResultTier::RecordedReturn),
+        Fact::LocalToolReturned { settlement, .. }
+        | Fact::Cell {
+            event: CellEvent::LocalChildReturned { settlement, .. },
+        } => (
+            *settlement != ToolSettlement::Unknown,
+            ToolResultTier::RecordedReturn,
+        ),
+        Fact::ToolResultAccepted { outcome, .. } => match outcome {
+            AcceptedResult::ProviderOutcomeUnknown
+            | AcceptedResult::OutcomeUnknown
+            | AcceptedResult::RiskAdjudicated { .. } => (false, ToolResultTier::AcceptedOutcome),
+            AcceptedResult::CellRecovered { .. } => (true, ToolResultTier::RecordedReturn),
+            _ => (true, ToolResultTier::AcceptedOutcome),
+        },
+        Fact::OperationObserved { reply, .. }
+        | Fact::Cell {
+            event: CellEvent::ChildObserved { reply, .. },
+        } => (
+            recorded_settlement(reply)? != ToolSettlement::Unknown,
+            ToolResultTier::ObservedReceipt,
+        ),
+        Fact::ExternalEffect {
+            event: ExternalEffectEvent::Observed { observation, .. },
+        } => {
+            ended_unknown_diagnostic(observation)?;
+            (false, ToolResultTier::RecordedReturn)
+        }
+        Fact::ExternalEffect {
+            event: ExternalEffectEvent::Returned { .. },
+        } => (
+            external_settlement != Some(ToolSettlement::Unknown),
+            ToolResultTier::RecordedReturn,
+        ),
+        _ => return None,
+    };
+    Some(ToolHistoryStage::Result(ToolResultRank {
+        known_settlement,
+        tier,
+    }))
+}
+
+#[cfg(test)]
+mod history_stage_invariants {
+    use super::{ToolSettlement, ToolStageReducer, ToolStageResolution::*, tool_history_stage};
+    use crate::{
+        durable::{AcceptedResult, ContentRef, ExternalTaskId, Fact, ModelAttemptId, ToolKey},
+        executor::Output,
+        model::{ModelPart, ModelToolCall, ToolInput},
+    };
+
+    fn reduce_facts(facts: &[Fact]) -> super::ToolStageResolution<usize> {
+        let mut reducer = ToolStageReducer::default();
+        for (idx, fact) in facts.iter().enumerate() {
+            reducer.observe(idx, tool_history_stage(fact, None));
+        }
+        reducer.finish()
+    }
+
+    #[test]
+    fn provider_duplicate_start_and_unknown_acceptance_preserve_known_winner() {
+        let attempt = ModelAttemptId::new();
+        let tool = ToolKey {
+            attempt,
+            call: "c1".into(),
+        };
+        let call = |index| Fact::ModelObserved {
+            attempt,
+            index,
+            continuation: None,
+            part: ModelPart::ToolCall {
+                call: ModelToolCall {
+                    id: "c1".into(),
+                    name: "shell".into(),
+                    input: ToolInput::Json(serde_json::json!({})),
+                    provider_options: None,
+                    provider_executed: false,
+                },
+            },
+        };
+        let dummy = ContentRef {
+            digest: "sha256-00".into(),
+            bytes: 2,
+        };
+        let facts = [
+            call(0),
+            Fact::LocalToolReturned {
+                tool: tool.clone(),
+                result: dummy.clone(),
+                is_error: false,
+                settlement: ToolSettlement::Returned,
+                cell_observation: None,
+            },
+            call(1),
+            Fact::ToolResultAccepted {
+                tool,
+                result: dummy,
+                outcome: AcceptedResult::OutcomeUnknown,
+            },
+        ];
+        assert_eq!(
+            reduce_facts(&facts),
+            Resolved {
+                call: Some(0),
+                winner: Some(1)
+            }
+        );
+    }
+
+    #[test]
+    fn executor_reused_tool_start_triggers_collision() {
+        let task = ExternalTaskId::new();
+        let start = |index, name: &str| Fact::ExternalTaskObserved {
+            task,
+            index,
+            output: Output::ToolStart {
+                tool_call_id: "reused".into(),
+                name: name.into(),
+                input: serde_json::json!({}),
+            },
+            model_time_ms: None,
+        };
+        assert_eq!(reduce_facts(&[start(0, "a"), start(1, "b")]), Collision);
+    }
+}

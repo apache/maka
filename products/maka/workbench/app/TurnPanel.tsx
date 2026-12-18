@@ -228,6 +228,8 @@ export function TurnSummary(props: {
   doing?: () => string | null;
   /** The turn at work waits for the user: its header says so even with its work open. */
   waiting?: () => boolean;
+  /** Live interruption or transport fallback notice, shown whether work is open or folded. */
+  recovery?: () => string | null;
   loaderState?: () => AgentLoaderState;
   toggle(open: boolean): void;
   /** Folded work keeps its images in reach; open work shows them on each tool. */
@@ -311,6 +313,8 @@ export function TurnSummary(props: {
         : tr('Working…'),
   );
   const stableDoing = stableActivityTitle(activeTitle, () => marked() && !props.expanded(), 600);
+  const displayTitle = () =>
+    props.waiting?.() ? tr('Waiting for your response') : (props.recovery?.() ?? stableDoing());
   const elapsedLabel = () => {
     const time = elapsed(props.turn(), clock());
     return time !== null && time >= 1000 ? formatDuration(time) : null;
@@ -323,6 +327,9 @@ export function TurnSummary(props: {
         return time !== null && time >= 1000
           ? `${tr('Waiting for your response')} · ${formatDuration(time)}`
           : tr('Waiting for your response');
+      const recovery = props.recovery?.();
+      if (recovery)
+        return time !== null && time >= 1000 ? `${recovery} · ${formatDuration(time)}` : recovery;
       return time !== null && time >= 1000
         ? tr('Working for {duration}', { duration: formatDuration(time) })
         : tr('Working…');
@@ -429,7 +436,7 @@ export function TurnSummary(props: {
             style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 4 }}
           >
             <FadingText
-              text={stableDoing()}
+              text={displayTitle()}
               style={captionTextStyle}
               color={C.secondary}
               shimmer={loaderState() === 'thinking' || loaderState() === 'working'}

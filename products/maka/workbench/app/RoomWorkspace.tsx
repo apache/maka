@@ -1303,6 +1303,7 @@ export function RoomTimeline(props: {
   const topicDraft = signal('');
   const editingMessageId = signal<string | null>(null);
   const editDraft = signal('');
+  const savingEdit = signal(false);
   // The human message the composer is sending, shown until history holds the posted one.
   // Matched by the loaded tail sequence at send time, not by clocks: a remote Host's clock
   // can differ from this machine's.
@@ -2103,8 +2104,9 @@ export function RoomTimeline(props: {
 
   const saveEdit = async () => {
     const id = editingMessageId();
-    const nextText = editDraft().trim();
-    if (!id || !nextText) return;
+    const nextText = editDraft();
+    if (!id || !nextText.trim() || savingEdit()) return;
+    savingEdit.set(true);
     try {
       roomResult<RoomManageOutput>(
         (
@@ -2114,6 +2116,7 @@ export function RoomTimeline(props: {
           })
         ).reply,
       );
+      if (!alive) return;
       editingMessageId.set(null);
       editDraft.set('');
       // Re-read inside the serial queue instead of patching from the RPC snapshot so a late
@@ -2121,6 +2124,8 @@ export function RoomTimeline(props: {
       void runTimeline(() => refreshVisibleMetadata()).catch(() => {});
     } catch (reason) {
       if (alive) error.set(reasonText(reason));
+    } finally {
+      if (alive) savingEdit.set(false);
     }
   };
 
@@ -2315,6 +2320,7 @@ export function RoomTimeline(props: {
                     isHighlighted={() => highlightedId() === message().id}
                     highlightTick={highlightTick}
                     isEditing={() => editingMessageId() === message().id}
+                    isSavingEdit={savingEdit}
                     editDraft={editDraft}
                     setEditDraft={(v) => editDraft.set(v)}
                     inspecting={() => props.inspecting?.() ?? null}
@@ -2331,11 +2337,16 @@ export function RoomTimeline(props: {
                     onReact={toggleReaction}
                     onTogglePin={togglePin}
                     onStartEdit={(msg) => {
+                      if (savingEdit()) return;
                       editingMessageId.set(msg.id);
                       editDraft.set(msg.content.text);
                     }}
                     onSaveEdit={() => void saveEdit()}
-                    onCancelEdit={() => editingMessageId.set(null)}
+                    onCancelEdit={() => {
+                      if (savingEdit()) return;
+                      editingMessageId.set(null);
+                      editDraft.set('');
+                    }}
                     onDelete={deleteMessage}
                     onOpenAgent={openAgent}
                     onOpenLink={openLink}

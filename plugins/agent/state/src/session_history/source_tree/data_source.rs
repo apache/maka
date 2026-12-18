@@ -16,7 +16,10 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-use super::*;
+use super::{
+    super::executor_cache::{ExecutorScanScope, ExecutorViewPair},
+    *,
+};
 impl HistoryDataSource {
     pub async fn run_source(&self, run: RunId) -> Result<RunSource, StoreError> {
         match self {
@@ -58,24 +61,40 @@ impl HistoryDataSource {
             }
         }
     }
+    pub(super) fn scan_scope(&self) -> ExecutorScanScope {
+        match self {
+            Self::Live { history, cut } => ExecutorScanScope::Live {
+                store_id: history.data.store_instance_id(),
+                owner: history.namespace.owner.clone(),
+                session: history.namespace.session.clone(),
+                cut: cut.clone(),
+            },
+            Self::Snapshot(snapshot) => ExecutorScanScope::Snapshot {
+                store_id: snapshot.store_instance_id(),
+                snapshot: snapshot.id(),
+            },
+        }
+    }
+
     pub async fn executor_view(
         &self,
         run: RunId,
-    ) -> Result<
-        (
-            std::sync::Arc<crate::fold::RunView>,
-            std::sync::Arc<ExecutorTranscript>,
-        ),
-        StoreError,
-    > {
-        match self {
+        cache: &mut ExecutorScanCache,
+    ) -> Result<ExecutorViewPair, StoreError> {
+        let scope = self.scan_scope();
+        if let Some(pair) = cache.get(&scope, run) {
+            return Ok(pair);
+        }
+        let pair = match self {
             Self::Live { history, cut } => {
                 history
                     .query_hot(ExecutorViewAt(history.clone(), cut.clone(), run))
-                    .await
+                    .await?
             }
-            Self::Snapshot(snapshot) => snapshot.executor_view(run).await,
-        }
+            Self::Snapshot(snapshot) => snapshot.executor_view(run).await?,
+        };
+        cache.insert(scope, run, pair.clone());
+        Ok(pair)
     }
     pub async fn terminated(
         &self,
@@ -284,24 +303,61 @@ impl HistoryDataSource {
     pub(super) async fn tool_positions(
         &self,
         id: &str,
-        after: Option<(u64, u64)>,
+        bound: Option<(u64, u64)>,
+        reverse: bool,
         min_admission: u64,
         limit: u32,
     ) -> Result<Vec<SnapshotPosition>, StoreError> {
         match self {
-            Self::Snapshot(source) => source.tool_positions(id, after, min_admission, limit).await,
+            Self::Snapshot(source) => {
+                source
+                    .tool_positions(id, bound, reverse, min_admission, limit)
+                    .await
+            }
             Self::Live { history, cut } => {
                 history
                     .query_hot(LiveToolPositions(
                         history.namespace.clone(),
                         cut.clone(),
-                        id.to_owned(),
-                        after,
-                        min_admission,
-                        limit,
+                        sql::ToolPositionWindow {
+                            id: id.to_owned(),
+                            bound,
+                            reverse,
+                            admission: min_admission,
+                            limit,
+                        },
                     ))
                     .await
             }
+        }
+    }
+    pub(super) async fn resolve_tools(
+        &self,
+        request: tool_stages::Request,
+    ) -> Result<tool_stages::Output, StoreError> {
+        match self {
+            Self::Snapshot(source) => source.resolve_tools(request).await,
+            Self::Live { history, cut } => {
+                history
+                    .query_hot(queries::LiveToolStages(
+                        history.clone(),
+                        cut.clone(),
+                        request,
+                    ))
+                    .await
+            }
+        }
+    }
+    pub(super) async fn canonical_items(
+        &self,
+        sequences: Vec<u64>,
+    ) -> Result<std::collections::BTreeMap<u64, HistoryItem>, StoreError> {
+        if sequences.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        match self {
+            Self::Snapshot(source) => source.items(sequences).await,
+            Self::Live { history, cut } => history.items(cut, sequences).await,
         }
     }
     pub(in crate::session_history) fn latest_source_in_snapshot(
@@ -315,7 +371,7 @@ impl HistoryDataSource {
             }
         }
     }
-    pub(super) fn snapshot_id(&self) -> Option<SnapshotId> {
+    pub fn snapshot_id(&self) -> Option<SnapshotId> {
         match self {
             Self::Live { .. } => None,
             Self::Snapshot(source) => Some(source.id()),

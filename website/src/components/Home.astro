@@ -17,9 +17,12 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import Site from '../layouts/Site.astro';
-import { links, localized } from '../copy/links';
+import { Image } from 'astro:assets';
+import desktopWorkers from '../assets/desktop-workers.png';
+import desktopWorkbench from '../assets/desktop-workbench.png';
+import { links } from '../copy/links';
 import type { Copy } from '../copy/types';
+import Site from '../layouts/Site.astro';
 
 interface Props {
   copy: Copy;
@@ -28,89 +31,185 @@ interface Props {
 const { copy } = Astro.props;
 const l = copy.locale;
 const downloads = `/${l}/downloads/`;
-
+const cap = copy.capabilities;
 ---
 
 <Site copy={copy} page="home" title={copy.siteName} description={copy.positioning}>
   <header class="hero">
-    <h1 class="display">{copy.hero.headline[0]}<b>{copy.hero.headline[1]}</b>{copy.hero.headline[2]}</h1>
+    <div class="eyebrow">
+      <span class="dot" aria-hidden="true"></span>
+      <span>{copy.hero.eyebrow}</span>
+    </div>
+    <h1 class="display">{copy.hero.headline[0]}<b>{copy.hero.headline[1]}</b></h1>
     <p class="lede">{copy.hero.lede}</p>
     <div class="cta">
-      <a class="btn primary" href={links.cli}>{copy.hero.nightly} <span class="arr">→</span></a>
-      <a class="btn secondary" href={`${downloads}#source`}>{copy.hero.source}</a>
+      <a class="btn primary lg" href={downloads}>{copy.hero.download} <span class="arr" aria-hidden="true">→</span></a>
+      <a class="btn secondary lg" href={links.repo}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.02c-3.34.73-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.5 1 .11-.78.42-1.31.76-1.61-2.66-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.25 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.62-5.48 5.92.43.37.81 1.1.81 2.22v3.29c0 .32.22.7.82.58A12 12 0 0 0 12 .5Z" /></svg>
+        <span>{copy.hero.github}</span>
+      </a>
     </div>
-    <div class="fine">{copy.hero.fine} · <a href={localized.architecture[l]}>{copy.hero.architecture}</a></div>
+    <div class="fine">{copy.hero.fine}</div>
 
-    <div class="scene" aria-hidden="true">
-      <div class="turn">
-        <div class="rail"></div>
-        <div class="hwline" style="--i: 5"><span>{copy.scene.highWater}</span></div>
-        {copy.scene.events.map((event, index) => (
-          <div class:list={['ev-pill', event.tone]} style={`--i: ${index}`}><b>{event.label}</b><small>{event.detail}</small></div>
-        ))}
+    <div class="hero-stage">
+      <figure class="shot-frame">
+        <Image
+          src={desktopWorkbench}
+          widths={[960, 1440, 1920]}
+          sizes="(max-width: 900px) 100vw, 1136px"
+          loading="eager"
+          decoding="sync"
+          alt={copy.hero.workbenchAlt}
+        />
+      </figure>
+      <div class="stage-bar">
+        <div class="platform-strip" aria-label="Supported surfaces">
+          {copy.hero.platforms.map((platform) => <span class="pill">{platform}</span>)}
+        </div>
+        <span class="stage-cap">{copy.hero.stageCaption}</span>
       </div>
-      <div class="tape-cap"><span>{copy.scene.caption}</span><span class="hw">{copy.scene.formula}</span></div>
     </div>
   </header>
 
-  <section class="sec">
+  <section class="sec" id="features">
     <div class="sec-h">
-      <h2>{copy.features.h2}</h2>
-      <p>{copy.features.p}</p>
+      <div>
+        <div class="sec-eyebrow">{cap.eyebrow}</div>
+        <h2>{cap.h2}</h2>
+      </div>
+      <p>{cap.lede}</p>
     </div>
+
     <div class="bento">
-      <div class="tile c5 plain">
-        <h3>{copy.host.h3}</h3>
-        <p>{copy.host.p}</p>
-        <a class="more" href={localized.architecture[l]}>{copy.host.more}</a>
-        <div class="fig host">
-          <div class="col">{copy.host.clients.map((client) => <span class="chip">{client}</span>)}</div>
-          <div class="lines">→</div>
-          <div class="core">{copy.host.core}<small>{copy.host.coreSmall}</small></div>
+      <!-- 01. Native Everywhere -->
+      <article class="tile c7">
+        <div class="tile-eyebrow">{cap.native.eyebrow}</div>
+        <h3>{cap.native.h3}</h3>
+        <p>{cap.native.p}</p>
+        <div class="fig">
+          <div class="surface-grid">
+            {cap.native.surfaces.map((s) => (
+              <div class="surface-item">
+                <b>{s.name}</b>
+                <span>{s.detail}</span>
+              </div>
+            ))}
+          </div>
+          <div class="live-strip">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span>{cap.native.status}</span>
+          </div>
         </div>
-      </div>
-      <div class="tile c7">
-        <h3>{copy.log.h3}</h3>
-        <p>{copy.log.p}</p>
-        <a class="more" href={links.eventLog}>{copy.log.more}</a>
-        <div class="fig evs">
-          {copy.scene.events.map((event, index) => (
-            <span class:list={['e', event.tone.replace('dim', '').trim()]} style={`--i: ${index}`}>{event.name}</span>
+      </article>
+
+      <!-- 02. Personal Bot & 6 IM Channels -->
+      <article class="tile c5 accent">
+        <div class="tile-eyebrow">{cap.bot.eyebrow}</div>
+        <h3>{cap.bot.h3}</h3>
+        <p>{cap.bot.p}</p>
+        <div class="fig">
+          <div class="chip-grid">
+            {cap.bot.channels.map((ch) => <span class="ch-chip">{ch}</span>)}
+          </div>
+          <div class="pillar-row">
+            {cap.bot.pillars.map((item) => <span class="pillar">{item}</span>)}
+          </div>
+        </div>
+      </article>
+
+      <!-- 03. Rooms & Parallel Workers (Full-width showcase with live screenshot) -->
+      <article class="tile c12 showcase">
+        <div class="showcase-copy">
+          <div class="tile-eyebrow">{cap.rooms.eyebrow}</div>
+          <h3>{cap.rooms.h3}</h3>
+          <p>{cap.rooms.p}</p>
+          <ul class="hl-list">
+            {cap.rooms.highlights.map((item) => (
+              <li>
+                <b>{item.title}</b>
+                <span>{item.detail}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+        <figure class="shot-frame compact">
+          <Image
+            src={desktopWorkers}
+            widths={[760, 1280, 1920]}
+            sizes="(max-width: 900px) 100vw, 660px"
+            alt={cap.rooms.imageAlt}
+          />
+        </figure>
+      </article>
+
+      <!-- 04. Any Model, Any Coding Agent, Real Action -->
+      <article class="tile c6">
+        <div class="tile-eyebrow">{cap.ecosystem.eyebrow}</div>
+        <h3>{cap.ecosystem.h3}</h3>
+        <p>{cap.ecosystem.p}</p>
+        <div class="fig eco-groups">
+          {cap.ecosystem.groups.map((group) => (
+            <div class="eco-row">
+              <span class="eco-label">{group.label}</span>
+              <div class="eco-tags">
+                {group.items.map((item) => <span class="tag">{item}</span>)}
+              </div>
+            </div>
           ))}
-          <span class="cur" style={`--i: ${copy.scene.events.length}`}></span>
         </div>
-      </div>
-      <div class="tile c12 plain get">
-        <div class="get-h"><h3>{copy.get.h3}</h3><p>{copy.get.p}</p></div>
-        <div class="paths3">
-          <a class="path" href={links.cli}>
-            <div><b>{copy.get.nightly.title}</b><span>{copy.get.nightly.body}</span></div>
-            <span class="note">{copy.get.nightly.note}</span>
-          </a>
-          <a class="path" href={`${downloads}#source`}>
-            <div><b>{copy.get.source.title}</b><span>{copy.get.source.body}</span></div>
-            <span class="note mut">{copy.get.source.note}</span>
-          </a>
-          <a class="path" href={`${downloads}#apache-releases`}>
-            <div><b>{copy.get.releases.title}</b><span>{copy.get.releases.body}</span></div>
-            <span class="note mut">{copy.get.releases.note}</span>
-          </a>
+      </article>
+
+      <!-- 05. Built-In Daily Workspace & Multi-Machine Fleet -->
+      <article class="tile c6 plain">
+        <div class="tile-eyebrow">{cap.workspace.eyebrow}</div>
+        <h3>{cap.workspace.h3}</h3>
+        <p>{cap.workspace.p}</p>
+        <div class="fig">
+          <div class="stat-row">
+            {cap.workspace.stats.map((st) => (
+              <div class="mini-stat">
+                <strong>{st.value}</strong>
+                <span>{st.label}</span>
+              </div>
+            ))}
+          </div>
+          <div class="pillar-row">
+            {cap.workspace.tags.map((tag) => <span class="pillar">{tag}</span>)}
+          </div>
         </div>
-      </div>
+      </article>
     </div>
   </section>
 
-  <script is:inline>
-    // The hero scene and the log tile append their events one by one the first time they are seen.
-    (() => {
-      for (const el of document.querySelectorAll('.turn, .evs')) {
-        el.classList.add('armed');
-        new IntersectionObserver((entries, observer) => {
-          if (!entries.some((entry) => entry.isIntersecting)) return;
-          el.classList.add('play');
-          observer.disconnect();
-        }, { threshold: 0.4 }).observe(el);
-      }
-    })();
-  </script>
+  <section class="sec get-sec">
+    <div class="tile c12 get">
+      <div class="get-h">
+        <h2>{copy.get.h2}</h2>
+        <p>{copy.get.p}</p>
+      </div>
+      <div class="paths3">
+        <a class="path" href={`${downloads}#convenience`}>
+          <div>
+            <b>{copy.get.installers.title}</b>
+            <span>{copy.get.installers.body}</span>
+          </div>
+          <span class="note">{copy.get.installers.note}</span>
+        </a>
+        <a class="path" href={`${downloads}#convenience`}>
+          <div>
+            <b>{copy.get.cli.title}</b>
+            <span>{copy.get.cli.body}</span>
+          </div>
+          <span class="note">{copy.get.cli.note}</span>
+        </a>
+        <a class="path" href={`${downloads}#apache-releases`}>
+          <div>
+            <b>{copy.get.releases.title}</b>
+            <span>{copy.get.releases.body}</span>
+          </div>
+          <span class="note mut">{copy.get.releases.note}</span>
+        </a>
+      </div>
+    </div>
+  </section>
 </Site>

@@ -19,7 +19,7 @@
 
 import { mount, signal, Text, View } from 'nsh';
 import { Button } from 'nsh/base';
-import { SkillInput } from '../../app/SkillInput';
+import { RichInput } from '../../app/RichInput';
 
 const SINGLE_LINE =
   'Follow [#Engineering Guidelines](maka://session/s_guide) and @AGENTS.md when landing changes';
@@ -31,7 +31,7 @@ mount(() => {
   return (
     <View style={{ width: '100%', padding: 16, gap: 12 }}>
       <View testID="fixed-shell" style={{ width: 460 }}>
-        <SkillInput
+        <RichInput
           testID="fixed-input"
           accessibilityLabel="Fixed width skill input"
           value={value()}
@@ -42,7 +42,7 @@ mount(() => {
         />
       </View>
       <View testID="fluid-shell" style={{ width: '100%' }}>
-        <SkillInput
+        <RichInput
           testID="fluid-input"
           accessibilityLabel="Fluid width skill input"
           value={SINGLE_LINE}

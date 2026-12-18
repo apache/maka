@@ -122,7 +122,7 @@ import {
   UiError,
 } from '../../../../products/maka/workbench/app/text';
 import { createComposerPaste } from '../../../../products/maka/workbench/app/composerPaste';
-import { SkillInput } from '../../../../products/maka/workbench/app/SkillInput';
+import { RichInput } from '../../../../products/maka/workbench/app/RichInput';
 import type { ComposerEditor } from '../../../../products/maka/workbench/app/ComposerEditor';
 import { HeroMark } from '../../../../products/maka/workbench/app/QuickBar';
 import logo from '../../../../products/maka/workbench/app/assets/maka.png';
@@ -522,54 +522,59 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
           .at(-1) ?? path)
       : tr('Choose workspace');
   };
+  const workspaceHidden = () => Boolean(props.hideWorkspace?.());
   const workspaceControl = () =>
-    props.workspacePicker || (
-      <Button
-        accessibilityLabel={tr('Choose composer workspace')}
-        tooltip={textTooltip(() => props.session()?.workspace() || tr('Choose workspace'))}
-        onPress={props.chooseWorkspace}
-        style={
-          narrowToolbar()
-            ? { ...composerIconSlot, borderRadius: radius(8) }
-            : {
-                ...(platform.idiom === 'terminal' ? controlStyle() : composerToolbarControlStyle()),
-                flexDirection: 'row',
-                alignItems: 'center',
-                maxWidth: '100%',
-                minWidth: 0,
-                flexShrink: 1,
-                gap: platform.idiom === 'terminal' ? 8 : 4,
-              }
-        }
-        hoverStyle={{
-          backgroundColor: platform.idiom === 'terminal' ? C.card : stateLayer('hover'),
-        }}
-        activeStyle={{
-          backgroundColor: platform.idiom === 'terminal' ? C.pressed : stateLayer('press'),
-        }}
-      >
-        <Icon
-          name="folder"
-          size={composerToolbarIconSize}
-          color={platform.idiom === 'terminal' || !narrowToolbar() ? C.secondary : C.muted}
-        />
-        <If when={!narrowToolbar()}>
-          <Text
-            style={[
-              { ...captionTextStyle, color: C.secondary, minWidth: 0, flexShrink: 1 },
-              { numberOfLines: 1, textOverflow: 'ellipsis' },
-            ]}
+    workspaceHidden()
+      ? null
+      : props.workspacePicker || (
+          <Button
+            accessibilityLabel={tr('Choose composer workspace')}
+            tooltip={textTooltip(() => props.session()?.workspace() || tr('Choose workspace'))}
+            onPress={props.chooseWorkspace}
+            style={
+              narrowToolbar()
+                ? { ...composerIconSlot, borderRadius: radius(8) }
+                : {
+                    ...(platform.idiom === 'terminal'
+                      ? controlStyle()
+                      : composerToolbarControlStyle()),
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    maxWidth: '100%',
+                    minWidth: 0,
+                    flexShrink: 1,
+                    gap: platform.idiom === 'terminal' ? 8 : 4,
+                  }
+            }
+            hoverStyle={{
+              backgroundColor: platform.idiom === 'terminal' ? C.card : stateLayer('hover'),
+            }}
+            activeStyle={{
+              backgroundColor: platform.idiom === 'terminal' ? C.pressed : stateLayer('press'),
+            }}
           >
-            {workspaceLabel()}
-          </Text>
-          <Icon
-            name="down"
-            size={composerToolbarChevronSize}
-            color={platform.idiom === 'terminal' ? C.secondary : C.muted}
-          />
-        </If>
-      </Button>
-    );
+            <Icon
+              name="folder"
+              size={composerToolbarIconSize}
+              color={platform.idiom === 'terminal' || !narrowToolbar() ? C.secondary : C.muted}
+            />
+            <If when={!narrowToolbar()}>
+              <Text
+                style={[
+                  { ...captionTextStyle, color: C.secondary, minWidth: 0, flexShrink: 1 },
+                  { numberOfLines: 1, textOverflow: 'ellipsis' },
+                ]}
+              >
+                {workspaceLabel()}
+              </Text>
+              <Icon
+                name="down"
+                size={composerToolbarChevronSize}
+                color={platform.idiom === 'terminal' ? C.secondary : C.muted}
+              />
+            </If>
+          </Button>
+        );
   const primaryButton = () => (
     <View
       role="button"
@@ -817,7 +822,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                 gap: 8,
               }}
             >
-              {workspaceControl()}
+              <If when={!workspaceHidden()}>{workspaceControl()}</If>
               <Button
                 accessibilityLabel={tr('Connections & models')}
                 onPress={props.settings}
@@ -1077,7 +1082,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                         maxHeight: compact() ? 64 : 144,
                       }}
                     >
-                      <SkillInput
+                      <RichInput
                         ref={(node) => {
                           editor.set(node);
                           const target = owner ?? local;
@@ -1369,7 +1374,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                         );
                       }
                       if (slot === 'workspace') {
-                        return <If when={hero()}>{workspaceControl()}</If>;
+                        return <If when={hero() && !workspaceHidden()}>{workspaceControl()}</If>;
                       }
                       if (slot === 'usage') {
                         return (

@@ -23,6 +23,7 @@ import {
   fontScale,
   inputAction,
   keymap,
+  platform,
   Scroll,
   signal,
   Text,
@@ -162,8 +163,9 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
         { when: 'notEditing' },
       ),
     );
-    cleanup(keymap.bind('mod+[', () => resources.goBack()));
-    cleanup(keymap.bind('mod+]', () => resources.goForward()));
+    const historyOptions = platform.os === 'macos' ? undefined : ({ when: 'notEditing' } as const);
+    cleanup(keymap.bind('mod+[', () => resources.goBack(), historyOptions));
+    cleanup(keymap.bind('mod+]', () => resources.goForward(), historyOptions));
   });
 
   effect(() => {
@@ -941,6 +943,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                   navigation={resources.fileNavigation(current.model.target, current.sessionId)}
                   canAsk={resources.canPrompt}
                   selectionAsk={{
+                    insideDialog: !props.docked,
                     mode: () => resources.selectionAskMode(current.sessionId, current.instance),
                     get viewChat() {
                       return resources.fullscreen()

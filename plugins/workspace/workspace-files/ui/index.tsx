@@ -63,7 +63,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     confirmLeaveSession: resources.confirmLeaveSession,
     editingSelection() {
       const tab = resources.activeTab();
-      return tab?.kind === 'file' && !!tab.model.tableQuestion?.editing();
+      return tab?.kind === 'file' && !!tab.model.selectionQuestion?.editing();
     },
     setFullscreen: resources.setFullscreen,
     hide: resources.hide,

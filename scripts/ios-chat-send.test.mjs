@@ -191,6 +191,23 @@ function fixture() {
   return { ...mod.exports, open, sends, recover, queue };
 }
 
+test('the composer hides automated followups and holds without dropping user messages', async () => {
+  const f = fixture();
+  const { ctrl } = f.open();
+  const origin = { kind: 'automation', automationId: 'watch', title: 'Review watcher' };
+  f.queue.entries = [
+    { kind: 'followup', messageId: 'trigger', origin },
+    { kind: 'followup', messageId: 'mine' },
+    { kind: 'held', messageId: 'held-trigger', origin },
+    { kind: 'held', messageId: 'held-mine', origin: null },
+  ];
+  await ctrl.refreshAll();
+  assert.deepEqual(
+    ctrl.queuedMessages().map((entry) => entry.messageId),
+    ['mine', 'held-mine'],
+  );
+});
+
 test('a prepared steer settles after leaving and reopening the chat', async () => {
   const f = fixture();
   const first = f.open();
