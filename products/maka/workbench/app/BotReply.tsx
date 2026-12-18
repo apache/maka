@@ -73,18 +73,27 @@ import type { SideMark } from './sideQuestions';
 import {
   Button,
   C,
+  DISCLOSURE_GAP,
+  DISCLOSURE_LEADING_SLOT,
   IconButton,
   captionTextStyle,
   chatBodyTextStyle,
+  controlStyle,
+  disclosureInset,
   durations,
   easeOut,
   floatingStyle,
+  interactiveTransition,
   isTouchIdiom,
   layered,
   menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
+  quietActiveStyle,
+  quietFocusStyle,
+  quietHoverStyle,
   radius,
+  singleLineText,
   textTooltip,
 } from './ui';
 
@@ -702,27 +711,57 @@ export function BotReply(props: {
       </Each>
       <If when={props.replyNotes !== undefined && !props.metrics}>{props.replyNotes?.(marked)}</If>
       <If when={props.worker?.exists() && !props.messages().some((message) => !!message.discovery)}>
-        <Button
-          accessibilityLabel={recordLabel()}
+        <View
           style={{
             flexDirection: 'row',
             alignItems: 'center',
-            gap: 6,
-            alignSelf: 'flex-start',
-            maxWidth: '100%',
+            minWidth: 0,
+            marginHorizontal: platform.idiom === 'terminal' ? 0 : -8,
           }}
-          onPress={() => props.worker?.open()}
         >
-          <Icon name="split" color={C.accentText} />
-          <Text
-            style={[
-              { ...captionTextStyle, color: C.accentText, flexShrink: 1 },
-              { numberOfLines: 1 },
-            ]}
+          <Button
+            accessibilityLabel={recordLabel()}
+            style={{
+              ...controlStyle(),
+              ...interactiveTransition(),
+              paddingHorizontal: disclosureInset(0),
+              flex: 1,
+              minWidth: 0,
+              flexDirection: 'row',
+              justifyContent: 'flex-start',
+              alignItems: 'center',
+              gap: DISCLOSURE_GAP,
+            }}
+            hoverStyle={quietHoverStyle()}
+            activeStyle={quietActiveStyle()}
+            focusStyle={quietFocusStyle()}
+            onPress={() => props.worker?.open()}
           >
-            {recordLabel()}
-          </Text>
-        </Button>
+            <View
+              style={
+                platform.idiom === 'terminal'
+                  ? { flexShrink: 0 }
+                  : {
+                      width: DISCLOSURE_LEADING_SLOT,
+                      height: DISCLOSURE_LEADING_SLOT,
+                      flexShrink: 0,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }
+              }
+            >
+              <Icon name="split" color={C.accentText} />
+            </View>
+            <Text
+              style={[
+                { ...captionTextStyle, color: C.accentText, flex: 1, minWidth: 0 },
+                singleLineText,
+              ]}
+            >
+              {recordLabel()}
+            </Text>
+          </Button>
+        </View>
       </If>
     </View>
   );
