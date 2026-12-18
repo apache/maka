@@ -500,7 +500,8 @@ pub(crate) fn landmarks_selected_index(
         WHERE d.namespace_id=?1 AND d.sequence<=?2 AND d.internal=0
           AND d.role='\"user\"'
           AND (d.origin_json IS NULL
-               OR (?6 IS NOT NULL AND d.turn IN (SELECT value FROM json_each(?6))))
+               OR (?6 IS NOT NULL AND d.turn IN (SELECT value FROM json_each(?6)))
+               OR EXISTS(SELECT 1 FROM agent_room_reply_landmarks WHERE session=?7 AND turn=d.turn))
           AND EXISTS(SELECT 1 FROM agent_session_history h
                      WHERE h.namespace_id=d.namespace_id AND h.sequence=d.sequence
                        AND h.admission_sequence>?4)
@@ -533,8 +534,8 @@ pub(crate) fn landmarks_selected_index(
         number(min_admission)?,
         ranks_json,
         extra_turns_json,
+        cut.session,
     ])?;
-    let has_extra = extra_turns_json.is_some();
     let unsealed =
         index::unsealed_external_segment_headers(c, ns_id, cut.through_sequence, min_admission)?;
     let mut out = vec![];
@@ -543,14 +544,14 @@ pub(crate) fn landmarks_selected_index(
         let turn: String = row.get(0)?;
         let first: i64 = row.get(1)?;
         let last: i64 = row.get(2)?;
-        let detail_sql = r#"SELECT ordinal,substr(maka_content_text(body,body_encoding),1,96),origin_json,block_id,block_slot FROM agent_recall_messages WHERE namespace_id=?1 AND turn=?2 AND sequence=?3 AND internal=0 AND role='"user"' AND (origin_json IS NULL OR ?4) ORDER BY (origin_json IS NULL) DESC, ordinal LIMIT 1"#;
+        let detail_sql = r#"SELECT ordinal,substr(maka_content_text(body,body_encoding),1,96),origin_json,block_id,block_slot FROM agent_recall_messages WHERE namespace_id=?1 AND turn=?2 AND sequence=?3 AND internal=0 AND role='"user"' ORDER BY (origin_json IS NULL) DESC, ordinal LIMIT 1"#;
         let (ordinal, inline_body, origin_raw, block_id, block_slot): (
             i64,
             String,
             Option<String>,
             Option<i64>,
             Option<i64>,
-        ) = c.query_row(detail_sql, params![ns_id, turn, first, has_extra], |r| {
+        ) = c.query_row(detail_sql, params![ns_id, turn, first], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?;
         let origin: Option<maka_agent_facts::message::MessageOrigin> =
@@ -732,12 +733,14 @@ pub(crate) fn landmarks_count_index(
         return Ok(0);
     };
     let count: i64 = c.query_row(
-        "SELECT COUNT(*) FROM(SELECT d.turn FROM agent_recall_messages d JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence WHERE d.namespace_id=?1 AND d.sequence<=?2 AND h.admission_sequence>?3 AND d.internal=0 AND d.role='\"user\"' AND (d.origin_json IS NULL OR (?4 IS NOT NULL AND d.turn IN (SELECT value FROM json_each(?4)))) GROUP BY d.turn)",
+        "SELECT COUNT(*) FROM(SELECT d.turn FROM agent_recall_messages d JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence WHERE d.namespace_id=?1 AND d.sequence<=?2 AND h.admission_sequence>?3 AND d.internal=0 AND d.role='\"user\"' AND (d.origin_json IS NULL OR (?4 IS NOT NULL AND d.turn IN (SELECT value FROM json_each(?4)))
+            OR EXISTS(SELECT 1 FROM agent_room_reply_landmarks WHERE session=?5 AND turn=d.turn)) GROUP BY d.turn)",
         params![
             ns_id,
             number(cut.through_sequence)?,
             number(min_admission)?,
             extra_turns_json,
+            cut.session,
         ],
         |r| r.get(0),
     )?;

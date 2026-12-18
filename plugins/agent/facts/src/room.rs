@@ -264,6 +264,25 @@ pub struct RoomMember {
     pub added_at: Option<u64>,
 }
 
+impl RoomMember {
+    pub fn projected(session_id: String, title: String, added_at: Option<u64>) -> Self {
+        Self {
+            session_id,
+            title,
+            added_at,
+            root_id: None,
+            root_name: None,
+            role_name: None,
+            role_slug: None,
+            workspace_path: String::new(),
+            activity: RoomParticipantActivity::Idle,
+            pending_interactions: 0,
+            archived: false,
+            unavailable: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentPublishedRoomEvidence")]

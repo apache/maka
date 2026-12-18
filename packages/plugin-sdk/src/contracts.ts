@@ -24336,6 +24336,16 @@ export const contracts: {
               AgentHistoryLandmark: {
                 type: 'object',
                 properties: {
+                  roomReply: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentRoomReply',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                   importedTurn: {
                     type: ['integer', 'null'],
                     format: 'uint64',
@@ -24383,6 +24393,18 @@ export const contracts: {
                   'lastPosition',
                   'label',
                 ],
+              },
+              AgentRoomReply: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  messageId: {
+                    type: 'string',
+                  },
+                },
+                required: ['sessionId', 'messageId'],
               },
               HistoryOrder: {
                 description:
@@ -61570,18 +61592,84 @@ export const contracts: {
             type: 'object',
             properties: {
               sessionId: {
-                type: 'string',
-                minLength: 1,
+                description: 'Required except for join_room, which defaults to the caller.',
+                type: ['string', 'null'],
               },
               action: {
                 $ref: '#/$defs/AgentSessionManageAction',
               },
             },
             additionalProperties: false,
-            required: ['sessionId', 'action'],
+            required: ['action'],
             $defs: {
               AgentSessionManageAction: {
                 oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'create_room_invite',
+                      },
+                      mode: {
+                        $ref: '#/$defs/AgentRoomInviteMode',
+                      },
+                      maxUses: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                      expiresAtMs: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'mode', 'maxUses', 'expiresAtMs'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'revoke_room_invite',
+                      },
+                      inviteId: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'inviteId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'leave_room',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'join_room',
+                      },
+                      uri: {
+                        type: 'string',
+                      },
+                      name: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'uri', 'name'],
+                  },
                   {
                     type: 'object',
                     properties: {
@@ -61875,6 +61963,10 @@ export const contracts: {
                   },
                 ],
               },
+              AgentRoomInviteMode: {
+                type: 'string',
+                enum: ['collaborate', 'chat_only'],
+              },
               AgentQueueAction: {
                 oneOf: [
                   {
@@ -61981,6 +62073,62 @@ export const contracts: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             title: 'AgentSessionManageOutput',
             oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'room_invite_created',
+                  },
+                  inviteId: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'inviteId', 'uri'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'room_invite_revoked',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'room_joined',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  membershipId: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId', 'membershipId'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'room_left',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
               {
                 type: 'object',
                 properties: {

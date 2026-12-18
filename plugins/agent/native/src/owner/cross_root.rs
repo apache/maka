@@ -68,7 +68,7 @@ use uuid::Uuid;
 /// Matches the transport RESOURCE_WINDOW (64 MiB) so cross-Root attachment transfers
 /// stay within the native streaming window without inventing an arbitrary smaller cap.
 const CROSS_ROOT_ATTACHMENT_BUDGET: u64 = 64 * 1024 * 1024;
-const CROSS_ROOT_ATTACHMENT_SLOT: &str = "attachments";
+pub(super) const CROSS_ROOT_ATTACHMENT_SLOT: &str = "attachments";
 
 pub(super) fn validate_id(id: &str) -> Result<(), String> {
     entity_id(id).map_err(|_| format!("Invalid Root or Session ID '{id}'"))
@@ -148,18 +148,23 @@ struct CompletionRoute {
     destination: CompletionDestination,
 }
 
+pub(super) enum RelaySource {
+    Root(Inbox),
+    Member(maka_agent_state::room::invite::Membership),
+}
 pub(super) struct RoomRelay {
-    pub inbox: Inbox,
+    pub source: RelaySource,
     pub author: RoomAuthor,
     pub hop: u8,
+    pub chat_only: bool,
     pub uploads: Vec<PreparedUpload>,
     pub attachment_refs: Vec<AttachmentRef>,
 }
 
 #[derive(Default)]
-struct PreparedCrossRootAttachments {
-    uploads: Vec<PreparedUpload>,
-    refs: Vec<AttachmentRef>,
+pub(super) struct PreparedCrossRootAttachments {
+    pub uploads: Vec<PreparedUpload>,
+    pub refs: Vec<AttachmentRef>,
     ingested_items: BTreeSet<(String, String)>,
 }
 
@@ -263,7 +268,7 @@ impl Owner {
                 .ok_or("Cross-Root SessionSend attachments require an Agent caller session")?;
             let ids = std::mem::take(&mut input.attachments);
             let sourced = self
-                .prepare_caller_attachment_manifests(&caller.session_id, &ids, scope)
+                .prepare_caller_attachment_manifests(Some(&caller.session_id), &ids, scope)
                 .await?;
             stream_attachments = self
                 .load_sourced_cross_root_attachments(&sourced, true)
@@ -320,9 +325,9 @@ impl Owner {
         Ok(NativeMutation::Returned(receipt))
     }
 
-    async fn prepare_caller_attachment_manifests(
+    pub(super) async fn prepare_caller_attachment_manifests(
         &self,
-        caller_session_id: &str,
+        caller_session_id: Option<&str>,
         ids: &[String],
         scope: &Scope,
     ) -> Result<Vec<(String, CrossRootAttachment)>, String> {
@@ -335,19 +340,24 @@ impl Owner {
             if trimmed.is_empty() {
                 return Err("agent_attachments_invalid".into());
             }
-            let (source_session, id_or_prefix) =
-                match super::attachments::parse_explicit_attachment_input(
-                    trimmed,
-                    caller_session_id,
-                )? {
-                    Some((src, id)) => (src, id),
+            let (source_session, id_or_prefix) = if let Some(caller) = caller_session_id {
+                match super::attachments::parse_explicit_attachment_input(trimmed, caller)? {
+                    Some(source) => source,
                     None => {
-                        if entity_id(trimmed).is_err() {
-                            return Err("agent_attachments_invalid".into());
-                        }
-                        (caller_session_id.to_owned(), trimmed.to_owned())
+                        entity_id(trimmed).map_err(|_| "agent_attachments_invalid")?;
+                        (caller.to_owned(), trimmed.to_owned())
                     }
+                }
+            } else {
+                let Some(ResourceAddress::SessionAttachment {
+                    session_id,
+                    attachment_id,
+                }) = ResourceAddress::parse(trimmed)?
+                else {
+                    return Err("Room uploads require a local Session attachment URI".into());
                 };
+                (session_id, attachment_id)
+            };
             let source_meta = self.scoped_session(scope, &source_session).await?;
             if source_meta.configuration.incognito {
                 return Err("Private Session attachments cannot be forwarded across Roots".into());
@@ -420,6 +430,22 @@ impl Owner {
         manifests: &[(String, CrossRootAttachment)],
         strict: bool,
     ) -> Result<Attachments, String> {
+        let bundle = self.attachment_bundle(manifests, strict).await?;
+        let mut attachments = BTreeMap::new();
+        if !bundle.is_empty() {
+            attachments.insert(
+                CROSS_ROOT_ATTACHMENT_SLOT.into(),
+                immutable_bytes(CROSS_ROOT_ATTACHMENT_SLOT.into(), bundle),
+            );
+        }
+        Ok(attachments)
+    }
+
+    pub(super) async fn attachment_bundle(
+        &self,
+        manifests: &[(String, CrossRootAttachment)],
+        strict: bool,
+    ) -> Result<Vec<u8>, String> {
         let mut bundle = Vec::new();
         let mut remaining = CROSS_ROOT_ATTACHMENT_BUDGET;
         for (source_session_id, manifest) in manifests {
@@ -495,17 +521,10 @@ impl Owner {
                 }
             }
         }
-        let mut attachments = BTreeMap::new();
-        if !bundle.is_empty() {
-            attachments.insert(
-                CROSS_ROOT_ATTACHMENT_SLOT.into(),
-                immutable_bytes(CROSS_ROOT_ATTACHMENT_SLOT.into(), bundle),
-            );
-        }
-        Ok(attachments)
+        Ok(bundle)
     }
 
-    async fn prepare_cross_root_attachments(
+    pub(super) async fn prepare_cross_root_attachments(
         &self,
         target_session_id: &str,
         manifests: &[CrossRootAttachment],
@@ -626,7 +645,7 @@ impl Owner {
         .map_err(|e| e.to_string())?
     }
 
-    async fn outgoing_hop(&self, scope: &Scope) -> Result<u8, String> {
+    pub(super) async fn outgoing_hop(&self, scope: &Scope) -> Result<u8, String> {
         let hop = match scope.identity.agent() {
             None => 0,
             Some(execution) => self
@@ -994,9 +1013,10 @@ impl Owner {
                             transport_operation,
                             scope,
                             Some(RoomRelay {
-                                inbox,
+                                source: RelaySource::Root(inbox),
                                 author,
                                 hop,
+                                chat_only: false,
                                 uploads: prepared_attachments.uploads,
                                 attachment_refs: prepared_attachments.refs,
                             }),

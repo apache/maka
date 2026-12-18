@@ -26,7 +26,7 @@ mod web_gateway;
 
 use super::{BackgroundRouting, ReadyRouting, root_routes::DirectoryRouter};
 use crate::server::{Membership, enroll};
-use maka_cli::room_protocol::{GuestRooms, RoomHome};
+use maka_cli::room_protocol::GuestRooms;
 use maka_host_runtime::{
     HostError,
     application::host::{
@@ -77,53 +77,14 @@ pub(super) struct PublicRelay {
 }
 
 #[derive(Clone)]
-struct RoomListener {
-    socket: Arc<Path>,
-    data: maka_event_log::root_store::DataWriter,
-    home: Arc<tokio::sync::OnceCell<RoomHome>>,
-}
+struct RoomListener(Arc<GuestRooms>);
 
 impl RoomListener {
-    fn attach(
-        &self,
-        host: &Arc<Host>,
-        transport: HostPeerTransport,
-    ) -> Result<HostPeerTransport, HostError> {
-        let rooms = self.clone();
-        let host = host.clone();
+    fn attach(&self, transport: HostPeerTransport) -> Result<HostPeerTransport, HostError> {
+        let rooms = self.0.clone();
         transport.with_alpn(maka_remote_transport::ROOM_ALPN, move |connection| {
             let rooms = rooms.clone();
-            let host = host.clone();
-            async move {
-                let home = rooms
-                    .home
-                    .get_or_try_init(|| async {
-                        let mut client =
-                            maka_host_runtime::application::host::Client::connect_internal(
-                                &rooms.socket,
-                                host.epoch(),
-                            )
-                            .await?;
-                        let namespace = client
-                            .catalogue()
-                            .select(maka_agent_api::EXPORT)?
-                            .description()
-                            .provider
-                            .clone();
-                        let deployment = client.source().deployment;
-                        client.close().await?;
-                        Ok::<_, HostError>(RoomHome::new(
-                            host,
-                            rooms.data.clone(),
-                            maka_agent_facts::durable::RunOwner {
-                                deployment,
-                                namespace,
-                            },
-                        ))
-                    })
-                    .await?;
-                home.clone().serve(connection).await
-            }
+            async move { rooms.home()?.serve(connection).await }
         })
     }
 }
@@ -192,14 +153,9 @@ pub(super) async fn supervise(
     let loaded_builtin = builtin_server::load_config(host.root_owner().canonical_path()).await;
     let saved_builtin = loaded_builtin.as_ref().cloned().unwrap_or_default();
     let mut active_builtin_config = saved_builtin.clone();
-    let data = product.store.data_writer()?;
-    let guests = GuestRooms::new(data.clone(), host.root_owner().canonical_path().to_owned());
+    let guests = product.rooms.as_ref().ok_or("Missing Room runtime")?;
     guests.resume().await?;
-    let rooms = RoomListener {
-        socket: socket.into(),
-        data,
-        home: Default::default(),
-    };
+    let rooms = RoomListener(guests.clone());
     let mut public = Public::load(host, rooms, routing.relay).await;
     let sync = async |membership, public: &mut Public| {
         start_sync(
@@ -1182,7 +1138,7 @@ fn start_public(
                 () = cancel.cancelled() => {host.stop_remote_path(PathSource::ManualPublic);return Ok(());},
                 result = bind => result,
             };
-            let result = match transport.and_then(|transport| rooms.attach(&host, transport)) {
+            let result = match transport.and_then(|transport| rooms.attach(transport)) {
                 Ok(transport) => {
                     router.set_dialer(PathSource::ManualPublic, Some(transport.dialer()));
                     let result = transport.serve(ingress, cancel, |peer, sas| {
@@ -1716,7 +1672,7 @@ fn start_joined(
                     result.and_then(|transport| transport.require_directory_grant(client, host_token))
                 },
             };
-            let result = match transport.and_then(|transport| rooms.attach(&host, transport)) {
+            let result = match transport.and_then(|transport| rooms.attach(transport)) {
                 Ok(transport) => {
                     router.set_dialer(PathSource::ServerDefault, Some(transport.dialer()));
                     let result = transport.serve(ingress, cancel, |_, _| {}).await;

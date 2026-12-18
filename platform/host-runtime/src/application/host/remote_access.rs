@@ -786,6 +786,25 @@ impl Host {
         relays
     }
 
+    pub fn room_relays(&self) -> Vec<RelayEndpoint> {
+        let state = self.remote_access.state.lock().unwrap();
+        let manual = state
+            .paths
+            .get(&PathSource::ManualPublic)
+            .and_then(|p| p.as_ref().ok())
+            .filter(|relays| !relays.is_empty())
+            .cloned();
+        if let Some(relays) = manual {
+            return relays;
+        }
+        state
+            .paths
+            .get(&PathSource::ServerDefault)
+            .and_then(|p| p.as_ref().ok())
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub(super) fn pairing_relays(&self) -> Vec<RelayEndpoint> {
         let state = self.remote_access.state.lock().unwrap();
         let mut relays = state

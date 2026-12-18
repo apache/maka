@@ -101,7 +101,7 @@ enum DispatchOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum BackendError {
+pub(super) enum BackendError {
     Transient(String),
     Terminal(String),
 }
@@ -581,17 +581,18 @@ impl Owner {
         operation: Uuid,
         stop: &CancellationToken,
     ) -> Result<Value, BackendError> {
-        self.channel_mutation_with_attachments(method, input, operation, Attachments::new(), stop)
+        self.native_mutation(method, input, operation, Attachments::new(), stop, None)
             .await
     }
 
-    async fn channel_mutation_with_attachments(
+    pub(super) async fn native_mutation(
         &self,
         method: &str,
         input: Value,
         operation: Uuid,
         attachments: Attachments,
         stop: &CancellationToken,
+        room: Option<super::joined_rooms::Ingress>,
     ) -> Result<Value, BackendError> {
         let target = ServiceTarget::Export {
             name: maka_agent_api::EXPORT.into(),
@@ -600,9 +601,18 @@ impl Owner {
             .services
             .select_method(&target, method)
             .map_err(BackendError::Transient)?;
-        let request = services
-            .request(Identity::Native, stop.child_token())
-            .map_err(BackendError::Transient)?;
+        let recovery = if room.is_some() {
+            json!({"room":true})
+        } else {
+            json!({"channel":true})
+        };
+        let request = match room {
+            Some(room) => {
+                services.request_with_context(Identity::Native, stop.child_token(), Arc::new(room))
+            }
+            None => services.request(Identity::Native, stop.child_token()),
+        }
+        .map_err(BackendError::Transient)?;
         let result = async {
             if let Some(intent) = request
                 .lookup_intent(operation)
@@ -626,7 +636,7 @@ impl Owner {
                     method.into(),
                     input,
                     operation,
-                    json!({ "channel": true }),
+                    recovery,
                     attachments,
                 )
                 .map_err(BackendError::Transient)?
@@ -781,7 +791,7 @@ impl Owner {
             resources.insert("file".into(), immutable_bytes(meta.name.clone(), bytes));
             let upload_op = derive_upload_operation_id(pending.operation_id, idx);
             let raw = self
-                .channel_mutation_with_attachments(
+                .native_mutation(
                     "uploadAttachment",
                     json!({
                         "sessionId": session_id,
@@ -792,6 +802,7 @@ impl Owner {
                     upload_op,
                     resources,
                     stop,
+                    None,
                 )
                 .await?;
             let parsed: AttachmentUploadResult = serde_json::from_value(raw).map_err(|error| {
@@ -1523,6 +1534,51 @@ impl Owner {
         }
     }
 
+    async fn room_triggered(&self, run: maka_agent_facts::durable::RunId) -> Result<bool, String> {
+        use maka_agent_facts::{durable::Trigger, input::RunInput, message::MessageOrigin};
+        let mut pending = vec![run];
+        let mut seen = BTreeSet::new();
+        while let Some(run) = pending.pop() {
+            if !seen.insert(run) {
+                continue;
+            }
+            let Some(view) = self
+                .durable
+                .find_run(run)
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                continue;
+            };
+            match view.spec.trigger {
+                Trigger::Continuation { source } | Trigger::CheckpointHandoff { source } => {
+                    pending.push(source)
+                }
+                Trigger::Message { .. } => {
+                    if let RunInput::Message {
+                        source_messages, ..
+                    } = self
+                        .run_content(run, &view.spec.input)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        for source in source_messages {
+                            match source.message.origin {
+                                Some(MessageOrigin::Room { .. }) => return Ok(true),
+                                Some(MessageOrigin::Session { execution, .. }) => {
+                                    pending.push(execution.run_id)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
     async fn collect_channel_prompts(
         &self,
         account: &WorkerAccount,
@@ -1636,6 +1692,9 @@ impl Owner {
             } else {
                 continue;
             };
+            if self.room_triggered(record.execution.run_id).await? {
+                continue;
+            }
             let mut child_summary = None;
             if !is_worker
                 && let InteractionRequest::SessionApproval {
@@ -1651,11 +1710,11 @@ impl Owner {
                     .interactions()
                     .read(child_session, child_request)
                     .await
-                    .ok()
-                    .flatten();
-                if child_record.as_ref().is_some_and(|child| {
-                    interactive::is_desktop_only_settings_approval(&child.request)
-                }) {
+                    .map_err(|error| error.to_string())?;
+                if let Some(child) = &child_record
+                    && (interactive::is_desktop_only_settings_approval(&child.request)
+                        || self.room_triggered(child.execution.run_id).await?)
+                {
                     continue;
                 }
                 child_summary = Some(interactive::summarize_child_approval(
@@ -3506,6 +3565,8 @@ mod tests {
                         "grant": {
                             "methods": [
                                 "openBot",
+                                "create",
+                                "sessionList",
                                 "send",
                                 "work",
                                 "botOutbox",
@@ -4168,6 +4229,74 @@ mod tests {
         })
         .await
         .expect("timed out retiring host");
+    }
+
+    #[tokio::test]
+    async fn room_wake_queues_behind_im_and_keeps_worker_questions_local() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new_interactive(&mock).await;
+        script.backend.set(h.backend.clone()).unwrap();
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let room=gateway_mutate(&services,"create",json!({"kind":"room","title":"Private Room","labels":[],"workspace":{"kind":"session","sessionId":bot}})).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "pro", PairingDecision::Approved, Some(true))
+            .await;
+        let seq = h
+            .accepted(ch, generation, "pro", "inbound inflight", "tok-im")
+            .await;
+        script.wait_held(1).await;
+        let post=gateway_mutate(&services,"send",json!({"sessionId":room["session"]["id"],"message":"spawn worker question","mentions":[bot],"delivery":"steer"})).await;
+        let message = post["deliveries"][0]["messageId"].as_str().unwrap();
+        let work = gateway_query(
+            &services,
+            "work",
+            json!({"sessionId":bot,"target":{"kind":"message","messageId":message}}),
+        )
+        .await;
+        assert_eq!(work["kind"], "pending", "{work}");
+        script.release.notify_one();
+        let out = h.wait_completed(ch, generation, &[seq]).await;
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].text, "private in-flight reply");
+        h.ack(ch, generation, out[0].id, None).await;
+        h.ack_feedback(ch, generation, seq).await;
+        for answer in ["Staging", "Default"] {
+            let (worker, request_id) = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let children = gateway_query(
+                        &services,
+                        "sessionList",
+                        json!({"scope":"children","parentSessionId":bot}),
+                    )
+                    .await;
+                    if let Some(worker) = children["sessions"][0]["id"].as_str() {
+                        let pending = gateway_query(
+                            &services,
+                            "pendingInteractions",
+                            json!({"sessionId":worker}),
+                        )
+                        .await;
+                        if pending["entries"][0]["kind"] == "question" {
+                            break (
+                                worker.to_owned(),
+                                pending["entries"][0]["requestId"].clone(),
+                            );
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            })
+            .await
+            .expect("Room worker question available on desktop");
+            h.assert_quiet(ch, generation, "Room question leaked to IM")
+                .await;
+            let reply=gateway_mutate(&services,"respond",json!({"sessionId":worker,"requestId":request_id,"answer":{"kind":"question","answers":[answer]}})).await;
+            assert_eq!(reply["kind"], "recorded");
+        }
+        retire(&host).await;
+        h.finish(mock).await;
     }
 
     #[tokio::test]

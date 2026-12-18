@@ -3054,6 +3054,24 @@ export type AgentSessionListOutput_AgentWorkspaceAccess =
   | 'danger_full_access';
 export type AgentSessionManageInput_AgentSessionManageAction =
   | {
+      kind: 'create_room_invite';
+      mode: AgentSessionManageInput_AgentRoomInviteMode;
+      maxUses: number;
+      expiresAtMs: number;
+    }
+  | {
+      kind: 'revoke_room_invite';
+      inviteId: string;
+    }
+  | {
+      kind: 'leave_room';
+    }
+  | {
+      kind: 'join_room';
+      uri: string;
+      name: string;
+    }
+  | {
       kind: 'update';
       title?: string | null;
       labels?: string[] | null;
@@ -3125,6 +3143,7 @@ export type AgentSessionManageInput_AgentSessionManageAction =
       kind: 'room_delete';
       messageId: string;
     };
+export type AgentSessionManageInput_AgentRoomInviteMode = 'collaborate' | 'chat_only';
 export type AgentSessionManageInput_AgentQueueAction =
   | {
       kind: 'retract';
@@ -6969,10 +6988,29 @@ export interface ServiceMethods {
     sessionManage: {
       mode: 'mutation';
       input: {
-        sessionId: string;
+        /**
+         * Required except for join_room, which defaults to the caller.
+         */
+        sessionId?: string | null;
         action: AgentSessionManageInput_AgentSessionManageAction;
       };
       output:
+        | {
+            kind: 'room_invite_created';
+            inviteId: string;
+            uri: string;
+          }
+        | {
+            kind: 'room_invite_revoked';
+          }
+        | {
+            kind: 'room_joined';
+            sessionId: string;
+            membershipId: string;
+          }
+        | {
+            kind: 'room_left';
+          }
         | {
             kind: 'updated';
             session: AgentSessionManageOutput_AgentSessionSummary;

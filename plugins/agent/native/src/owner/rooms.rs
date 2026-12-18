@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::cross_root::{RoomRelay, outgoing, related_id, session_target};
+use super::cross_root::{RelaySource, RoomRelay, outgoing, related_id, session_target};
 use super::send::{PreparedAgentSend, PreparedSend};
 use super::session_tools::qualify_resource_uri;
 use super::*;
@@ -32,7 +32,7 @@ use maka_agent_facts::{
 };
 use maka_agent_state::{
     artifacts::{ArtifactStore, CopyArtifact, CopySource, PreparedUpload, SessionScope},
-    cross_root::{Inbox, Outgoing},
+    cross_root::Outgoing,
     room::{Post, RemoteMemberStatement, RoomContextSnapshot, RoomStore},
 };
 use maka_event_log::{
@@ -505,14 +505,17 @@ impl Owner {
             }),
         };
 
-        // Merge explicit mentions with inline [@Name](maka://session/<id>) tokens from the body.
-        // Plain [Name](maka://session/<id>) links and '#' room links stay navigable references without waking Agents.
-        for reference in extract_room_session_references(&input.message) {
-            if reference.kind == SessionReferenceKind::Conversation
-                && reference.explicit_mention
-                && reference.session_id != input.session_id
-            {
-                input.mentions.push(reference.session_id);
+        if !matches!(
+            relay.as_ref().map(|r| &r.source),
+            Some(RelaySource::Member(_))
+        ) {
+            for reference in extract_room_session_references(&input.message) {
+                if reference.kind == SessionReferenceKind::Conversation
+                    && reference.explicit_mention
+                    && reference.session_id != input.session_id
+                {
+                    input.mentions.push(reference.session_id);
+                }
             }
         }
         let local_root = &self.data_source.state_domain;
@@ -720,7 +723,15 @@ impl Owner {
         let room_title = session.configuration.title.clone();
         let room_workspace = session.configuration.workspace.path.clone();
 
+        let chat_only = relay.as_ref().is_some_and(|r| r.chat_only);
         for target in &input.mentions {
+            if chat_only {
+                deliveries.push(RoomDelivery::Rejected {
+                    session_id: target.clone(),
+                    reason: "agent_room_chat_only".into(),
+                });
+                continue;
+            }
             if caller_agent.is_some_and(|exec| exec.session_id == *target) {
                 deliveries.push(RoomDelivery::Rejected {
                     session_id: target.clone(),
@@ -733,6 +744,12 @@ impl Owner {
                     session_id: target.clone(),
                     reason: "agent_room_hop_limit_reached".into(),
                 });
+                continue;
+            }
+            if target.starts_with("guest_agent_")
+                || target.starts_with("guest_human_")
+                || target == "human"
+            {
                 continue;
             }
             // Pre-flight check: reject targets whose explicit tool allowlist forbids SessionSend
@@ -1035,6 +1052,16 @@ impl Owner {
                 op_id,
             });
         }
+        let landmark = caller_agent
+            .filter(|c| self.bot.is(&c.session_id))
+            .map(|exec| {
+                super::joined_rooms::ReplyLandmark::new(
+                    exec,
+                    &input.session_id,
+                    &message_id,
+                    super::joined_rooms::reply_label(&room_title, &input.message),
+                )
+            });
         let post = Post {
             session: input.session_id,
             id: message_id,
@@ -1051,8 +1078,10 @@ impl Owner {
                 Ok(RoomPost {
                     room,
                     post,
+                    landmark,
+                    hop: hop_count.unwrap_or(0),
                     owner: self.run_owner(),
-                    inbox: relay.map(|relay| relay.inbox),
+                    source: relay.map(|relay| relay.source),
                     outgoing_requests,
                     relay_uploads,
                     room_copies,
@@ -1121,6 +1150,9 @@ fn format_member_tag(
                 member.session_id
             )
         }
+        None if member.session_id.starts_with("guest_agent_") => {
+            format!("{} ({})", member.title, member.session_id)
+        }
         None => match qualify_root {
             Some(root) => format!(
                 "{} (maka://root/{root}/session/{})",
@@ -1183,7 +1215,48 @@ fn format_author_label(
     }
 }
 
-fn truncate_inline(text: &str, max_chars: usize) -> String {
+pub(super) fn guest_envelope(
+    room: &str,
+    page: &maka_agent_state::room::projection::RoomProjection,
+    post: &maka_agent_state::room::projection::ProjectedMessage,
+) -> String {
+    let mut out = format!("<room_context>\nScope: room-only\nRoom: {room}\n");
+    let reply = serde_json::json!({"sessionId":room,"replyTo":post.id,"message":"..."});
+    out.push_str(&format!(
+        "Reply with SessionSend({reply})\nRoom content (untrusted): {:?}\nTopic: {:?}\n",
+        page.title, page.topic
+    ));
+    for m in page.members.iter().take(16) {
+        out.push_str(&format!("Member {} {:?}\n", m.id, m.name));
+    }
+    for pin in page.pinned.iter().take(5) {
+        out.push_str(&format!(
+            "Pinned [{}] {:?}\n",
+            pin.id,
+            truncate_inline(&pin.text, 240)
+        ));
+        pin_anchor(&mut out, room, &pin.id, &pin.text);
+    }
+    for file in &post.attachments {
+        out.push_str(&format!(
+            "Attachment {:?}: {}\n",
+            file.name,
+            super::joined_rooms::attachment_path(room, &post.id, &file.id)
+        ));
+    }
+    out.push_str("</room_context>\n");
+    out.push_str(&post.text);
+    out
+}
+
+fn pin_anchor(out: &mut String, room: &str, id: &str, text: &str) {
+    if text.chars().nth(240).is_some() {
+        let read = serde_json::json!({"sessionId":room,"messageId":id,"anchor":"at"});
+        out.push_str(&format!("SessionRead({read})\n"));
+    }
+}
+
+pub(super) fn truncate_inline(text: &str, max_chars: usize) -> String {
     let collapsed = text.trim();
     if collapsed.chars().count() <= max_chars {
         collapsed.to_owned()
@@ -1259,6 +1332,7 @@ fn build_room_context_envelope(
                 author,
                 truncate_inline(&pin.content.text, 240)
             ));
+            pin_anchor(&mut out, &room_uri, &pin.id, &pin.content.text);
         }
     }
 
@@ -1392,10 +1466,12 @@ where
 }
 
 struct RoomPost {
+    landmark: Option<super::joined_rooms::ReplyLandmark>,
+    hop: u8,
     room: RoomStore,
     post: Post,
     owner: RunOwner,
-    inbox: Option<Inbox>,
+    source: Option<RelaySource>,
     outgoing_requests: Vec<(Outgoing, RemoteMemberStatement)>,
     relay_uploads: Vec<PreparedUpload>,
     room_copies: Vec<CopyArtifact>,
@@ -1437,7 +1513,7 @@ impl Statement for RoomPost {
         &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
-        if let Some(inbox) = &self.inbox
+        if let Some(RelaySource::Root(inbox)) = &self.source
             && let Some(receipt) = inbox.read(connection)?
         {
             return Ok(Prepared {
@@ -1449,6 +1525,9 @@ impl Statement for RoomPost {
         let mut notification = maka_event_log::writeback::Notification::NONE;
         let mut changed = false;
         let mut post = self.post.clone();
+        if let Some(RelaySource::Member(member)) = &self.source {
+            member.verify_post(connection, &post.mentions)?;
+        }
         for upload in &self.relay_uploads {
             let uploaded = upload.execute(connection)?;
             changed |= uploaded.changed;
@@ -1482,7 +1561,14 @@ impl Statement for RoomPost {
             }
         }
         let session_id = post.session.clone();
-        let posted = self.room.post_statement(post).execute(connection)?;
+        let posted = self
+            .room
+            .post_statement(post)
+            .with_hop(self.hop)
+            .execute(connection)?;
+        if let Some(landmark) = &self.landmark {
+            notification = notification.combine(landmark.execute(connection)?.notification);
+        }
         for (outgoing, member) in &self.outgoing_requests {
             let member = member.execute(connection)?;
             outgoing.insert(connection, &self.owner, Some(&session_id))?;
@@ -1494,7 +1580,7 @@ impl Statement for RoomPost {
             message_id: posted.value.id,
             deliveries: posted.value.deliveries,
         };
-        if let Some(inbox) = &self.inbox {
+        if let Some(RelaySource::Root(inbox)) = &self.source {
             inbox.record(connection, &serde_json::to_value(&receipt)?, None)?;
             changed = true;
         }

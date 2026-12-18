@@ -641,6 +641,11 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         "room invitations and guest memberships",
         include_str!("../migrations/0102_room_invites.sql"),
     ),
+    maka_event_log::migration::Migration::sql(
+        103,
+        "room wake delivery and reply landmarks",
+        include_str!("../migrations/0103_room_wakes.sql"),
+    ),
 ];
 
 fn v87_session_is_quiescent(

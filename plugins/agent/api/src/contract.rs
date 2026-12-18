@@ -1763,6 +1763,8 @@ pub struct HistoryLandmarks {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentHistoryLandmark")]
 pub struct HistoryLandmark {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_reply: Option<RoomReply>,
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<u64>")]
     pub imported_turn: Option<maka_agent_facts::history_snapshot::ImportedTurnOrdinal>,
     pub order: HistoryOrder,
@@ -3198,4 +3200,12 @@ mod compatibility_tests {
             .check_accepts(&current)
             .expect("older full Agent@1 import snapshot must accept additive output field");
     }
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "AgentRoomReply")]
+pub struct RoomReply {
+    pub session_id: String,
+    pub message_id: String,
 }
