@@ -132,7 +132,7 @@ function escapeMentionLabel(label: string): string {
   return label.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ').replace(/[\\[\]]/g, '\\$&');
 }
 
-/** Format an inline clickable mention (`@`) or Room reference (`#`) token understood by SkillInput and the Host. */
+/** Format an inline clickable mention (`@`) or Room reference (`#`) token understood by RichInput and the Host. */
 export function formatInlineMention(
   sessionId: string,
   title: string,

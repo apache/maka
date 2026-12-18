@@ -122,7 +122,7 @@ import {
   UiError,
 } from '../../../../products/maka/workbench/app/text';
 import { createComposerPaste } from '../../../../products/maka/workbench/app/composerPaste';
-import { SkillInput } from '../../../../products/maka/workbench/app/SkillInput';
+import { RichInput } from '../../../../products/maka/workbench/app/RichInput';
 import type { ComposerEditor } from '../../../../products/maka/workbench/app/ComposerEditor';
 import { HeroMark } from '../../../../products/maka/workbench/app/QuickBar';
 import logo from '../../../../products/maka/workbench/app/assets/maka.png';
@@ -1082,7 +1082,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                         maxHeight: compact() ? 64 : 144,
                       }}
                     >
-                      <SkillInput
+                      <RichInput
                         ref={(node) => {
                           editor.set(node);
                           const target = owner ?? local;

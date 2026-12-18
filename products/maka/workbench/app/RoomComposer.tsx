@@ -71,7 +71,7 @@ import { projectComposerAttachments } from './composerSession';
 import { createComposerPaste } from './composerPaste';
 import { DraftAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
-import { SkillInput } from './SkillInput';
+import { RichInput } from './RichInput';
 import type { ComposerEditor } from './ComposerEditor';
 import { Icon } from './Icon';
 import { isObservationCancelled } from './text';
@@ -1481,7 +1481,7 @@ export function RoomComposer(props: {
             openAttachment={props.openAttachment}
           />
 
-          <SkillInput
+          <RichInput
             ref={(node) => editor.set(node)}
             testID="room-message-input"
             accessibilityLabel={tr('Message room')}

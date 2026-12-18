@@ -39,7 +39,7 @@ import { DayDivider, NewDivider, type DayLabel } from './TimelineDividers';
 import { isCopyableLinkUrl, openInlineLinkContextMenu } from './LinkContextMenu';
 import { MarkdownBody } from './MarkdownBody';
 import { hasOpenModalSurface } from './ModalDialog';
-import { SkillInput } from './SkillInput';
+import { RichInput } from './RichInput';
 import { UserMessageBody } from './UserMessageBody';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import {
@@ -338,7 +338,7 @@ export function RoomMessageRow(props: {
     );
 
   const editField = (scrollbarGutter: number) => (
-    <SkillInput
+    <RichInput
       autoFocus
       accessibilityLabel={tr('Edit message')}
       placeholder=""
