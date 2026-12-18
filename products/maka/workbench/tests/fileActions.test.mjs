@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { diskFileActions, treeFileActions } from '../app/fileActions.ts';
+import { diskFileActions, externalBasename, treeFileActions } from '../app/fileActions.ts';
 
 const host = {
   localFolderPicker: true,
@@ -109,4 +109,13 @@ test('a tree menu cannot act after deactivation or a session switch', async () =
     await actions.reveal();
     await directory.reveal();
   }
+});
+
+test('externalBasename strips trailing forward and backward slashes on Windows and POSIX paths', () => {
+  assert.equal(externalBasename('C:\\Users\\ELAINA\\proj\\'), 'proj');
+  assert.equal(externalBasename('C:\\Users\\ELAINA\\proj\\\\'), 'proj');
+  assert.equal(externalBasename('C:\\'), 'C:');
+  assert.equal(externalBasename('\\\\server\\share\\'), 'share');
+  assert.equal(externalBasename('/Users/dev/proj/'), 'proj');
+  assert.equal(externalBasename('/'), '/');
 });

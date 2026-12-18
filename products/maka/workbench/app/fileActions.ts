@@ -26,6 +26,13 @@ export type FileActions = {
   openInDefaultApp?: () => Promise<void>;
 };
 
+export function externalBasename(absolute: string): string {
+  const trimmed = absolute.replace(/[\\/]+$/, '');
+  if (!trimmed) return absolute;
+  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  return idx >= 0 && idx < trimmed.length - 1 ? trimmed.slice(idx + 1) : trimmed;
+}
+
 export function localDesktop(host: Host, idiom: string) {
   return idiom === 'desktop' && host.localFolderPicker;
 }
