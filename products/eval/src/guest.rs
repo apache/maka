@@ -854,12 +854,10 @@ async fn resolve_backend(
             choice.selection.model_id, req.model_id
         ));
     }
-    Ok(BackendPreference::Model {
-        service_tier: None,
-        connection_id: choice.selection.connection_id,
-        model_id: choice.selection.model_id,
-        thinking_level: req.thinking_level,
-    })
+    Ok(BackendPreference::model(
+        choice.selection,
+        req.thinking_level,
+    ))
 }
 
 async fn query_execution(

@@ -29,10 +29,11 @@ test('computeFloatingSideCardFrame defaults to top/bottom edge inset when unanch
     layout.computeFloatingSideCardFrame({ containerHeight: 800, containerTop: 40 }),
     { top: 12, bottom: 12, maxHeight: 776 },
   );
-  assert.deepEqual(
-    layout.computeFloatingSideCardFrame({ containerHeight: 800, anchorTop: null }),
-    { top: 12, bottom: 12, maxHeight: 776 },
-  );
+  assert.deepEqual(layout.computeFloatingSideCardFrame({ containerHeight: 800, anchorTop: null }), {
+    top: 12,
+    bottom: 12,
+    maxHeight: 776,
+  });
   assert.deepEqual(
     layout.computeFloatingSideCardFrame({ containerHeight: 800, anchorTop: Number.NaN }),
     { top: 12, bottom: 12, maxHeight: 776 },

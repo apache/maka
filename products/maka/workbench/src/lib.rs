@@ -369,7 +369,7 @@ mod tests {
         let dec_12_1200z = SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_076_800);
         start_export_fixture(
             "selection-context-copy.tsx",
-            (800.0, 900.0),
+            (800.0, 1080.0),
             Some(nsh_engine::Clock::manual(dec_12_1200z)),
             Environment {
                 os: Os::MacOs,
