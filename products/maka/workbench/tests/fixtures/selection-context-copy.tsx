@@ -609,7 +609,7 @@ mount(() => {
               }),
             );
           } else {
-            resolved.push(exportMessageFromBotMessage(entry.message, { botLabel: 'Maka' }));
+            resolved.push(exportMessageFromBotMessage(entry.message, { botLabel: 'Baka' }));
           }
         }
         return resolved;

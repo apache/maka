@@ -1040,7 +1040,7 @@ export function createConversationUi(
     respondBotChoice: 'Submit decision',
     markRead: 'Mark conversation as read',
     metadata: 'Update conversation',
-    openBot: 'Open Maka Bot',
+    openBot: 'Open Baka',
     project: 'Update project',
     respond: 'Submit response',
     selectBackend: 'Change model',
@@ -2371,7 +2371,7 @@ export function createConversationUi(
           const result = await control('openBot', {});
           if (!alive) return;
           if (result.kind !== 'opened')
-            throw new UiError('Bot could not be opened: {reason}', {
+            throw new UiError('Baka could not be opened: {reason}', {
               reason: result.reason ?? result.kind,
             });
           botSession.set(result.sessionId);
@@ -2401,7 +2401,7 @@ export function createConversationUi(
       labels: originalLabels,
     });
     if (renamed.kind !== 'committed')
-      throw new UiError('The current Bot could not be renamed: {reason}', {
+      throw new UiError('The current Baka could not be renamed: {reason}', {
         reason: renamed.reason ?? renamed.kind,
       });
     const revertRename = () =>
@@ -2426,16 +2426,16 @@ export function createConversationUi(
       if (archived.kind !== 'revision_conflict') await revertRename();
       if (archived.kind === 'rejected' && archived.reason === 'busy')
         throw new UiError(
-          'Maka Bot or one of its sub-conversations is still active, has queued messages, or needs your input. Finish it before starting over.',
+          'Baka or one of its sub-conversations is still active, has queued messages, or needs your input. Finish it before starting over.',
         );
-      throw new UiError('The current Bot could not be archived: {reason}', {
+      throw new UiError('The current Baka could not be archived: {reason}', {
         reason: archived.reason ?? archived.kind,
       });
     }
     const result = await control('openBot', {});
     if (!alive) return;
     if (result.kind !== 'opened')
-      throw new UiError('Bot could not be opened: {reason}', {
+      throw new UiError('Baka could not be opened: {reason}', {
         reason: result.reason ?? result.kind,
       });
     botSession.set(result.sessionId);
@@ -3690,7 +3690,7 @@ export function createConversationUi(
             activeHandle: handle(),
             sources: knownSessionSources,
             labels: {
-              botTitle: tr('Maka Bot'),
+              botTitle: tr('Baka'),
               untitledTitle: tr('Untitled conversation'),
             },
           }),
@@ -3807,7 +3807,7 @@ export function createConversationUi(
     async openBot() {
       const result = await control('openBot', {});
       if (result.kind !== 'opened')
-        throw new UiError('Bot could not be opened: {reason}', {
+        throw new UiError('Baka could not be opened: {reason}', {
           reason: result.reason ?? result.kind,
         });
       if (alive) botSession.set(result.sessionId);
@@ -4476,10 +4476,10 @@ export function createConversationUi(
                                     { numberOfLines: 1, textOverflow: 'ellipsis' },
                                   ]}
                                 >
-                                  {tr('Maka Bot')}
+                                  {tr('Baka')}
                                 </Text>
                                 <ComputerSwitcher
-                                  title={tr('Maka Bot')}
+                                  title={tr('Baka')}
                                   testID="bot-computer-switcher"
                                   roots={() => effectiveFleet()?.roots() ?? []}
                                   wslEnvs={() => effectiveFleet()?.wslEnvs() ?? []}
@@ -5363,7 +5363,7 @@ function projectComposerCompletion(
     ({
       id: options.id,
       kind: 'agent',
-      title: tr('Maka Bot'),
+      title: tr('Baka'),
       updatedAt: 0,
       pinned: false,
       activity: 'idle',

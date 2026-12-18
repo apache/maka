@@ -126,8 +126,8 @@ export default localizePackage({
         },
         bot: {
           kind: 'command',
-          title: localizedTitle('Open Bot'),
-          description: localizedTitle('Your persistent Bot conversation, created on first use'),
+          title: localizedTitle('Open Baka'),
+          description: localizedTitle('Your persistent Baka conversation, created on first use'),
           order: 25,
           trigger: 'bot',
         },

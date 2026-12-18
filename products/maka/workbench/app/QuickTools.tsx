@@ -1333,7 +1333,7 @@ export function QuickToolsSettings(props: {
             <SettingsSwitch
               label={tr('Turn on quick tools')}
               description={tr(
-                'Press {shortcut} anywhere to open the quick launcher, with its tools, commands and Maka Bot. Still being refined.',
+                'Press {shortcut} anywhere to open the quick launcher, with its tools, commands and Baka. Still being refined.',
                 { shortcut: keymap.label(quick.commands.launcher()) },
               )}
               checked={quick.enabled()}

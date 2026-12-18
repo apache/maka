@@ -145,7 +145,7 @@ export function exportMessageFromBotMessage(
   return {
     id: message.messageId || `bot-${message.sequence}`,
     role: 'bot',
-    author: options.botLabel?.trim() || 'Maka',
+    author: options.botLabel?.trim() || 'Baka',
     timestamp: message.at,
     markdown: formatBotMessagePlainText(message),
     modelName: options.modelName?.trim() || undefined,

@@ -873,7 +873,7 @@ function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' }>, i
     case 'workspace_unavailable':
       return tr(
         isBot
-          ? 'Bot workspace is unavailable. Check your home folder or restart Bot, then retry.'
+          ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
           : 'Not sent. Choose a workspace, then retry.',
       );
     case 'model_unavailable':

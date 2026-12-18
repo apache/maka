@@ -594,6 +594,8 @@ test('cross-computer Bot @ mentions qualify computer name, match computer names,
   assert.equal(matchesBotMentionQuery('makabot', 'Windows PC'), true);
   assert.equal(matchesBotMentionQuery('windows', 'Windows PC'), true);
   assert.equal(matchesBotMentionQuery('windowspc', 'Windows PC'), true);
+  assert.equal(matchesBotMentionQuery('baka', 'Windows PC'), true);
+  assert.equal(matchesBotMentionQuery('baka windows', 'Windows PC'), true);
   assert.equal(matchesBotMentionQuery('maka bot windows', 'Windows PC'), true);
   assert.equal(matchesBotMentionQuery('ubuntu', 'Windows PC'), false);
 

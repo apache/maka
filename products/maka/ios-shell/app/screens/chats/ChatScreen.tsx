@@ -804,9 +804,14 @@ export function ChatScreen(
         ? tr('Side Question · {title}', { title: source.preview })
         : tr('Side Question');
     }
+    const rawTitle = session().title;
+    const resolvedTitle =
+      isBot() && (!rawTitle || rawTitle === 'Bot' || rawTitle === 'Maka Bot' || rawTitle === 'Baka')
+        ? 'Baka'
+        : rawTitle;
     return side() && !showContext()
-      ? tr('Side Question · {title}', { title: session().title })
-      : session().title;
+      ? tr('Side Question · {title}', { title: resolvedTitle })
+      : resolvedTitle;
   };
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
   const isBot = computed(

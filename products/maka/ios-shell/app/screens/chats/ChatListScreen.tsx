@@ -1153,7 +1153,7 @@ export function ChatListScreen(props: {
                   <Each of={scopedBots()} key={(bot) => bot.host.rootId}>
                     {(bot) => (
                       <GroupRow
-                        title="Maka Bot"
+                        title="Baka"
                         subtitle={bot().outbox?.preview || undefined}
                         chevron
                         leading={
@@ -1169,7 +1169,7 @@ export function ChatListScreen(props: {
                               }
                             />
                           ) : (
-                            <Icon name="sparkles" color={token('primary')} size={16} />
+                            <Icon name="baka" color={token('primary')} size={16} />
                           )
                         }
                         trailing={
@@ -1202,7 +1202,7 @@ export function ChatListScreen(props: {
                     {(bot) => (
                       <View
                         role="button"
-                        accessibilityLabel={tr('{name} Bot', { name: bot().host.hostName })}
+                        accessibilityLabel={tr('{name} Baka', { name: bot().host.hostName })}
                         onPress={() => void openBot(bot().host.rootId, bot().host.hostName)}
                         class="active:bg-row-pressed"
                         style={{
@@ -1227,7 +1227,7 @@ export function ChatListScreen(props: {
                             bot().session?.session.hasUnread ? (
                               <StatusDot kind="working" size={7} />
                             ) : (
-                              <Icon name="sparkles" color={token('muted-foreground')} size={14} />
+                              <Icon name="baka" color={token('muted-foreground')} size={14} />
                             )
                           }
                         >
@@ -1248,7 +1248,7 @@ export function ChatListScreen(props: {
                             flexShrink: 1,
                           }}
                         >
-                          {tr('{name} Bot', { name: bot().host.hostName })}
+                          {tr('{name} Baka', { name: bot().host.hostName })}
                         </Text>
                       </View>
                     )}

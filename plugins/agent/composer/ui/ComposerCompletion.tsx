@@ -490,13 +490,13 @@ export function createComposerCompletion(options: Options) {
                       return resolvedId ? sessionInvocation({ ...session, id: resolvedId }) : null;
                     },
                   }),
-              title: session.title || tr('Maka Bot'),
+              title: session.title || tr('Baka'),
               detail: session.rootName,
               get heading() {
-                return tr('Maka Bot');
+                return tr('Baka');
               },
               divider: index === 0 && groupIndex > 0,
-              icon: 'bot',
+              icon: 'baka',
             });
           }
           const room = group.kind === 'room';
@@ -1388,7 +1388,7 @@ const commandIcons: Partial<Record<string, IconName>> = {
   resume: 'conversation',
   find: 'search',
   new: 'plus',
-  bot: 'bot',
+  bot: 'baka',
   workspace: 'folder',
   model: 'thinking',
   settings: 'settings',

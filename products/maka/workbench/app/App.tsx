@@ -1475,7 +1475,7 @@ function App(
               return reply.value;
             })();
       if (value.kind !== 'opened') {
-        throw new UiError('Bot could not be opened: {reason}', {
+        throw new UiError('Baka could not be opened: {reason}', {
           reason: value.reason ?? value.kind,
         });
       }

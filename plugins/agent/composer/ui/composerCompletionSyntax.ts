@@ -210,7 +210,7 @@ export function sessionInvocation(
     readonly isBot?: boolean;
   },
 ): string {
-  const baseTitle = session.title || (session.isBot ? 'Maka Bot' : session.id);
+  const baseTitle = session.title || (session.isBot ? 'Baka' : session.id);
   const displayTitle =
     session.isBot && session.rootId && session.rootName
       ? `${baseTitle} (${session.rootName})`
@@ -228,8 +228,14 @@ export function matchesBotMentionQuery(rawQuery: string, computerName?: string):
   if (!query) return true;
   const compactQuery = query.replace(/\s+/g, '');
   const targets = computerName
-    ? ['maka bot', computerName.toLowerCase(), `maka bot ${computerName}`.toLowerCase()]
-    : ['maka bot'];
+    ? [
+        'baka',
+        'maka bot',
+        computerName.toLowerCase(),
+        `baka ${computerName}`.toLowerCase(),
+        `maka bot ${computerName}`.toLowerCase(),
+      ]
+    : ['baka', 'maka bot'];
   return targets.some(
     (target) => target.includes(query) || target.replace(/\s+/g, '').includes(compactQuery),
   );

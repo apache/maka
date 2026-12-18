@@ -959,7 +959,7 @@ export async function editCatalogSession(
       rootId,
       generation,
     );
-    if (head.sessionId === sessionId) throw new Error(tr('Maka Bot can’t be edited in bulk.'));
+    if (head.sessionId === sessionId) throw new Error(tr('Baka can’t be edited in bulk.'));
   }
   // The visible catalog can be frozen while scrolling. Confirm a no-op without writing.
   if (typeof action !== 'string' && session.workspace.path === action.path) {

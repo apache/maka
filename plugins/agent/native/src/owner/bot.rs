@@ -1626,7 +1626,7 @@ impl Owner {
             automatic_title: false,
             tools: None,
             system_prompt: None,
-            title: input.title.unwrap_or_else(|| "Bot".into()),
+            title: input.title.unwrap_or_else(|| "Baka".into()),
             labels: vec![],
             workspace,
         };

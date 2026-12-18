@@ -134,7 +134,7 @@ test('workspace_unavailable send failure instructs Bot users to check home or re
   assert.equal(botFailure?.retryable, true);
   assert.equal(
     botFailure?.detail.key,
-    'Bot workspace is unavailable. Check your home folder or restart Bot, then retry.',
+    'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.',
   );
 
   const regularFailure = sendReceiptFailure(receipt, { isBot: false });
