@@ -87,6 +87,125 @@ test('computeFloatingSideCardFrame degrades safely on short or unmeasured contai
   );
 });
 
+test('computeFloatingSideCardFrame respects minTop to stay clear of the 48px title bar', () => {
+  const minTop = 48 + layout.SIDE_CARD_EDGE_INSET; // 60px
+
+  assert.deepEqual(
+    layout.computeFloatingSideCardFrame({
+      containerHeight: 800,
+      containerTop: 40,
+      minTop,
+    }),
+    { top: 60, bottom: 12, maxHeight: 728 },
+  );
+
+  assert.deepEqual(
+    layout.computeFloatingSideCardFrame({
+      containerHeight: 800,
+      containerTop: 40,
+      anchorTop: 65,
+      minTop,
+    }),
+    { top: 60, bottom: 12, maxHeight: 728 },
+  );
+
+  assert.deepEqual(
+    layout.computeFloatingSideCardFrame({
+      containerHeight: 800,
+      containerTop: 40,
+      anchorTop: 300,
+      minTop,
+    }),
+    { top: 260, bottom: 12, maxHeight: 528 },
+  );
+
+  assert.deepEqual(
+    layout.computeFloatingSideCardFrame({
+      containerHeight: 0,
+      minTop,
+    }),
+    { top: 60, bottom: 12, maxHeight: 0 },
+  );
+});
+
+test('computeFloatingSideCardWidth clamps narrow panes such as CENTER_MIN=384 to preserve insets', () => {
+  assert.equal(layout.computeFloatingSideCardWidth(layout.SIDE_CARD_WIDTH, 384), 360);
+  assert.equal(
+    layout.computeFloatingSideCardWidth(layout.SIDE_CARD_WIDTH, 1200),
+    layout.SIDE_CARD_WIDTH,
+  );
+  assert.equal(
+    layout.computeFloatingSideCardWidth(layout.SIDE_CARD_WIDTH, 0),
+    layout.SIDE_CARD_WIDTH,
+  );
+});
+
+test('computeFloatingSideCardContentPaddingRight avoids reading-column overlap on laptops while staying zero-squeeze on wide screens', () => {
+  const cardWidth = layout.SIDE_CARD_WIDTH;
+  const footprint = cardWidth + layout.SIDE_CARD_EDGE_INSET;
+  const wideThreshold = layout.CONVERSATION_READING_COLUMN_WIDTH + footprint * 2;
+  assert.equal(wideThreshold, 1576);
+
+  assert.equal(
+    layout.computeFloatingSideCardContentPaddingRight({
+      active: true,
+      compact: false,
+      paneWidth: wideThreshold,
+      cardWidth,
+    }),
+    0,
+  );
+
+  assert.equal(
+    layout.computeFloatingSideCardContentPaddingRight({
+      active: true,
+      compact: false,
+      paneWidth: wideThreshold - 1,
+      cardWidth,
+    }),
+    footprint,
+  );
+  assert.equal(
+    layout.computeFloatingSideCardContentPaddingRight({
+      active: true,
+      compact: false,
+      paneWidth: 1168,
+      cardWidth,
+    }),
+    footprint,
+  );
+
+  assert.equal(
+    layout.computeFloatingSideCardContentPaddingRight({
+      active: false,
+      compact: false,
+      paneWidth: 1168,
+      cardWidth,
+    }),
+    0,
+  );
+  assert.equal(
+    layout.computeFloatingSideCardContentPaddingRight({
+      active: true,
+      compact: true,
+      paneWidth: 700,
+      cardWidth: 336,
+    }),
+    0,
+  );
+
+  const clampedAt384 = layout.computeFloatingSideCardWidth(cardWidth, 384);
+  assert.equal(
+    layout.computeFloatingSideCardContentPaddingRight({
+      active: true,
+      compact: false,
+      paneWidth: 384,
+      cardWidth: clampedAt384,
+    }),
+    0,
+  );
+});
+
 test('floating side card claims zero dock budget for browser, preview, and side panes', () => {
   assert.equal(layout.sideCardBudget(), 0);
 

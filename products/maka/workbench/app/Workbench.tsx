@@ -43,14 +43,16 @@ import {
 } from 'nsh/base';
 import { C, floatingElevation, lineWidth, radius } from './ui';
 import { tr } from './locale';
-import { dialogTop, ownTitleBar, PANEL_INSET, topChromeBar } from './chrome';
+import { dialogTop, ownTitleBar, PANEL_INSET, TITLE_BAR_HEIGHT, topChromeBar } from './chrome';
 import {
   BROWSER_MAX,
   BROWSER_MIN,
   canDockBrowserWidth,
   canDockPreviewWidth,
   CENTER_MIN,
+  computeFloatingSideCardContentPaddingRight,
   computeFloatingSideCardFrame,
+  computeFloatingSideCardWidth,
   DEFAULT_SIDEBAR_WIDTH,
   MOBILE_BREAKPOINT,
   PREVIEW_MIN,
@@ -310,17 +312,36 @@ export function Workbench(props: {
   const centerMin = () =>
     isCompactViewport() ? Math.min(CENTER_MIN, Math.max(0, available())) : CENTER_MIN;
   const mobileDrawer = () => isCompactViewport() && props.expanded() && !browser() && !fullscreen();
+  const paneWidth = signal(0);
   const paneHeight = signal(0);
   const paneTop = signal(0);
   let paneRef: ViewRef | undefined;
+  let measureSeq = 0;
   const measurePaneTop = () => {
+    const seq = ++measureSeq;
     void paneRef
       ?.measure()
       .then((measured) => {
-        if (measured) paneTop.set(measured.pagePosition.y);
+        if (seq === measureSeq && measured) paneTop.set(measured.pagePosition.y);
       })
       .catch(() => {});
   };
+  let hadCard = false;
+  effect(() => {
+    const hasCard = card() !== null;
+    if (hasCard && !hadCard) measurePaneTop();
+    hadCard = hasCard;
+  });
+  const effectiveCardWidth = () =>
+    computeFloatingSideCardWidth(sideCardWidth(), paneWidth(), SIDE_CARD_EDGE_INSET);
+  const cardContentPaddingRight = () =>
+    computeFloatingSideCardContentPaddingRight({
+      active: card() !== null,
+      compact: isCompactViewport(),
+      paneWidth: paneWidth(),
+      cardWidth: effectiveCardWidth(),
+      inset: SIDE_CARD_EDGE_INSET,
+    });
   const panes = () => (
     <>
       <ResizablePanel
@@ -333,12 +354,22 @@ export function Workbench(props: {
             paneRef = node;
           }}
           onLayout={({ bounds }) => {
+            paneWidth.set(bounds.size.width);
             paneHeight.set(bounds.size.height);
             measurePaneTop();
           }}
           style={{ position: 'relative', flex: 1, minWidth: 0, minHeight: 0 }}
         >
-          <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>{props.children}</View>
+          <View
+            style={{
+              flex: 1,
+              minWidth: 0,
+              minHeight: 0,
+              paddingRight: cardContentPaddingRight(),
+            }}
+          >
+            {props.children}
+          </View>
           <Each of={card() ? [card()!] : []} key={(shown) => shown}>
             {(shown) => {
               const frame = () =>
@@ -346,6 +377,7 @@ export function Workbench(props: {
                   containerHeight: paneHeight(),
                   containerTop: paneTop(),
                   anchorTop: shown().anchorTop,
+                  minTop: TITLE_BAR_HEIGHT + SIDE_CARD_EDGE_INSET,
                 });
               return (
                 <View
@@ -367,7 +399,7 @@ export function Workbench(props: {
                             top: frame().top,
                             right: SIDE_CARD_EDGE_INSET,
                             bottom: frame().bottom,
-                            width: sideCardWidth(),
+                            width: effectiveCardWidth(),
                             minHeight: 0,
                             zIndex: SIDE_CARD_Z_INDEX,
                           },

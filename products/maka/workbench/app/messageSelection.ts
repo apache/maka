@@ -248,11 +248,11 @@ export function createMessageSelection(
           }, 0);
         },
         onPress() {
-          const selected = captured !== undefined ? captured : captureForPress();
           const bounds =
             captured !== undefined
               ? capturedBounds
               : (live()?.pageBounds ?? floatingTarget()?.pageBounds);
+          const selected = captured !== undefined ? captured : captureForPress();
           reset();
           run(selected, bounds);
         },
