@@ -1971,36 +1971,78 @@ async fn mark_read_without_message_id_commits_current_durable_tail_atomically() 
         .clone();
     assert_ne!(first_tail, second_tail);
 
-    // Exact-tail CAS still rejects a stale message_id.
-    let stale_err = catalog
-        .apply(
-            "s_stream".into(),
-            maka_agent_state::session_catalog::ControlCommand {
-                id: maka_agent_facts::durable::FactId::new(),
-                at: UnixMillis(1_500),
-                expected_revision: second_record.control_revision,
-                edit: maka_agent_state::session_catalog::ControlEdit::MarkRead {
-                    message_id: Some(first_tail),
-                },
-            },
-        )
-        .await;
-    assert!(stale_err.is_err());
+    struct MarkReadTx {
+        catalog: SessionCatalog,
+        session: String,
+        id: maka_agent_facts::durable::FactId,
+        at: UnixMillis,
+        expected_message_id: Option<String>,
+    }
+    impl maka_event_log::writeback::Statement for MarkReadTx {
+        type Value = Option<(maka_agent_state::session_catalog::Record, bool)>;
+        type Output = Self::Value;
+        fn execute(
+            &self,
+            c: &rusqlite::Connection,
+        ) -> Result<maka_event_log::writeback::Prepared<Self::Value>, maka_event_log::StoreError>
+        {
+            let value = self.catalog.mark_read_in_tx(
+                c,
+                &self.session,
+                self.id,
+                self.at,
+                self.expected_message_id.as_deref(),
+            )?;
+            let changed = value.as_ref().is_some_and(|(_, changed)| *changed);
+            Ok(maka_event_log::writeback::Prepared {
+                value,
+                changed,
+                notification: maka_event_log::writeback::Notification::NONE,
+            })
+        }
+        fn committed(value: Self::Value) -> Self::Output {
+            value
+        }
+        fn isolated_rejection(_: &maka_event_log::StoreError) -> bool {
+            false
+        }
+    }
 
-    // Omitting message_id atomically marks read through the current durable tail.
-    catalog
-        .apply(
-            "s_stream".into(),
-            maka_agent_state::session_catalog::ControlCommand {
-                id: maka_agent_facts::durable::FactId::new(),
-                at: UnixMillis(1_600),
-                expected_revision: second_record.control_revision,
-                edit: maka_agent_state::session_catalog::ControlEdit::MarkRead { message_id: None },
-            },
-        )
+    let (observed, changed) = data
+        .write(MarkReadTx {
+            catalog: catalog.clone(),
+            session: "s_stream".into(),
+            id: maka_agent_facts::durable::FactId::new(),
+            at: UnixMillis(1_500),
+            expected_message_id: Some(first_tail),
+        })
         .await
+        .unwrap()
         .unwrap();
-    let after = catalog.record("s_stream").await.unwrap().unwrap();
+    assert!(!changed);
+    assert!(observed.read_state.has_unread);
+    assert_eq!(
+        observed
+            .last_message
+            .as_ref()
+            .map(|m| m.tail_message_id.as_str()),
+        Some(second_tail.as_str())
+    );
+    assert_eq!(observed.read_state.last_read_message_id, None);
+    assert_eq!(observed.control_revision, second_record.control_revision);
+
+    let (after, changed) = data
+        .write(MarkReadTx {
+            catalog: catalog.clone(),
+            session: "s_stream".into(),
+            id: maka_agent_facts::durable::FactId::new(),
+            at: UnixMillis(1_600),
+            expected_message_id: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(changed);
     assert!(!after.read_state.has_unread);
     assert_eq!(
         after.read_state.last_read_message_id.as_deref(),

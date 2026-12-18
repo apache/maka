@@ -7280,7 +7280,7 @@ export function Conversation(props: ConversationProps) {
         });
       acceptReadState(result.session);
     })()
-      .catch(report)
+      .catch((reason) => report(reason, 'Could not mark conversations as read.'))
       .finally(() => {
         if (alive) acknowledging.set(false);
       });
@@ -7406,7 +7406,7 @@ export function Conversation(props: ConversationProps) {
         throw new UiError('The read confirmation is still unknown.');
       if (reply.receipt.outcome.result.kind === 'failure')
         throw new Error(reply.receipt.outcome.result.diagnostic);
-    })().catch(report);
+    })().catch((reason) => report(reason, 'Could not mark conversations as read.'));
   });
 
   const historyWidth = signal(0);
