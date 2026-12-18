@@ -177,7 +177,8 @@ export function FinalActions(props: {
       action: () => {
         if (!canAskBeside()) return null;
         const passage = props.selection?.current() ?? null;
-        return () => askBeside(passage);
+        const pageBounds = props.selection?.currentPageBounds?.();
+        return () => askBeside(passage, pageBounds);
       },
     });
 

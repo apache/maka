@@ -19,8 +19,10 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { drainCleanups } from './settingsTestHost.mjs';
 
 const layout = await import('../app/sideCardLayout.ts');
+const { createMessageSelection } = await import('../app/messageSelection.ts');
 
 test('computeFloatingSideCardFrame defaults to top/bottom edge inset when unanchored', () => {
   assert.deepEqual(
@@ -38,7 +40,6 @@ test('computeFloatingSideCardFrame defaults to top/bottom edge inset when unanch
 });
 
 test('computeFloatingSideCardFrame converts page anchorTop to container coordinates and clamps', () => {
-  // Mid-viewport selection: 300 - 40 = 260, well within [12, 800 - 12 - 280 = 508]
   assert.deepEqual(
     layout.computeFloatingSideCardFrame({
       containerHeight: 800,
@@ -48,7 +49,6 @@ test('computeFloatingSideCardFrame converts page anchorTop to container coordina
     { top: 260, bottom: 12, maxHeight: 528 },
   );
 
-  // Near-bottom selection: clamped so card reserves minHeight (280) and never overflows bottom
   const bottomClamped = layout.computeFloatingSideCardFrame({
     containerHeight: 800,
     containerTop: 40,
@@ -57,7 +57,6 @@ test('computeFloatingSideCardFrame converts page anchorTop to container coordina
   assert.deepEqual(bottomClamped, { top: 508, bottom: 12, maxHeight: 280 });
   assert.equal(bottomClamped.top + bottomClamped.maxHeight + bottomClamped.bottom, 800);
 
-  // Above-container selection: clamped to top inset
   assert.deepEqual(
     layout.computeFloatingSideCardFrame({
       containerHeight: 800,
@@ -88,7 +87,7 @@ test('computeFloatingSideCardFrame degrades safely on short or unmeasured contai
 });
 
 test('computeFloatingSideCardFrame respects minTop to stay clear of the 48px title bar', () => {
-  const minTop = 48 + layout.SIDE_CARD_EDGE_INSET; // 60px
+  const minTop = 48 + layout.SIDE_CARD_EDGE_INSET;
 
   assert.deepEqual(
     layout.computeFloatingSideCardFrame({
@@ -140,91 +139,70 @@ test('computeFloatingSideCardWidth clamps narrow panes such as CENTER_MIN=384 to
   );
 });
 
-test('computeFloatingSideCardContentPaddingRight avoids reading-column overlap on laptops while staying zero-squeeze on wide screens', () => {
-  const cardWidth = layout.SIDE_CARD_WIDTH;
-  const footprint = cardWidth + layout.SIDE_CARD_EDGE_INSET;
-  const wideThreshold = layout.CONVERSATION_READING_COLUMN_WIDTH + footprint * 2;
-  assert.equal(wideThreshold, 1576);
-
-  assert.equal(
-    layout.computeFloatingSideCardContentPaddingRight({
-      active: true,
-      compact: false,
-      paneWidth: wideThreshold,
-      cardWidth,
-    }),
-    0,
-  );
-
-  assert.equal(
-    layout.computeFloatingSideCardContentPaddingRight({
-      active: true,
-      compact: false,
-      paneWidth: wideThreshold - 1,
-      cardWidth,
-    }),
-    footprint,
-  );
-  assert.equal(
-    layout.computeFloatingSideCardContentPaddingRight({
-      active: true,
-      compact: false,
-      paneWidth: 1168,
-      cardWidth,
-    }),
-    footprint,
-  );
-
-  assert.equal(
-    layout.computeFloatingSideCardContentPaddingRight({
-      active: false,
-      compact: false,
-      paneWidth: 1168,
-      cardWidth,
-    }),
-    0,
-  );
-  assert.equal(
-    layout.computeFloatingSideCardContentPaddingRight({
-      active: true,
-      compact: true,
-      paneWidth: 700,
-      cardWidth: 336,
-    }),
-    0,
-  );
-
-  const clampedAt384 = layout.computeFloatingSideCardWidth(cardWidth, 384);
-  assert.equal(
-    layout.computeFloatingSideCardContentPaddingRight({
-      active: true,
-      compact: false,
-      paneWidth: 384,
-      cardWidth: clampedAt384,
-    }),
-    0,
-  );
-});
-
-test('floating side card claims zero dock budget for browser, preview, and side panes', () => {
-  assert.equal(layout.sideCardBudget(), 0);
-
-  // Exact threshold for docking sidebar without stage preview
+test('dock width calculations claim zero horizontal budget for the floating side card', () => {
   const sidebarThreshold = layout.CENTER_DOCK_WIDTH + layout.BROWSER_MIN;
   assert.equal(layout.canDockBrowserWidth(sidebarThreshold, false), true);
   assert.equal(layout.canDockBrowserWidth(sidebarThreshold - 1, false), false);
 
-  // Exact threshold for docking stage preview
   const previewThreshold = layout.CENTER_DOCK_WIDTH + layout.PREVIEW_MIN;
   assert.equal(layout.canDockPreviewWidth(previewThreshold), true);
   assert.equal(layout.canDockPreviewWidth(previewThreshold - 1), false);
 
-  // Exact threshold for docking both sidebar and stage preview
   const bothThreshold = layout.CENTER_DOCK_WIDTH + layout.BROWSER_MIN + layout.PREVIEW_MIN;
   assert.equal(layout.canDockBrowserWidth(bothThreshold, true), true);
   assert.equal(layout.canDockPreviewWidth(bothThreshold), true);
 
-  // Side pane room is computed solely from available width, browser, and preview
   const twoPaneWidth = layout.BROWSER_MIN + layout.PREVIEW_MIN + layout.CENTER_MIN * 2;
   assert.equal(layout.sidePaneRoomWidth(twoPaneWidth, true, true), 1);
+});
+
+test('messageSelection.dismissFloating invalidates stale pageBounds after scrolling', () => {
+  const selection = createMessageSelection();
+  const bounds = { origin: { x: 100, y: 260 }, size: { width: 120, height: 20 } };
+  selection.set('selected passage', 'body', { pageBounds: bounds });
+  assert.deepEqual(selection.currentPageBounds(), bounds);
+
+  selection.dismissFloating();
+  assert.equal(selection.floating(), null);
+  assert.equal(selection.current(), 'selected passage');
+  assert.equal(selection.currentPageBounds(), undefined);
+
+  let received = null;
+  const press = selection.bindPress((passage, pageBounds) => {
+    received = { passage, pageBounds };
+  });
+  press.onPressDown();
+  press.onPress();
+  assert.deepEqual(received, { passage: 'selected passage', pageBounds: undefined });
+  drainCleanups();
+});
+
+test('messageSelection.holdForMenu preserves pageBounds for context-menu askBeside', () => {
+  const selection = createMessageSelection();
+  const bounds = { origin: { x: 80, y: 340 }, size: { width: 150, height: 22 } };
+  selection.set('quoted text', 'body', { pageBounds: bounds });
+
+  selection.holdForMenu(true);
+  assert.equal(selection.floating(), null);
+  assert.equal(selection.current(), 'quoted text');
+  assert.deepEqual(selection.currentPageBounds(), bounds);
+
+  // Even if native selection clears while the context menu is open, held bounds stay intact.
+  selection.set('', 'body');
+  assert.equal(selection.current(), 'quoted text');
+  assert.deepEqual(selection.currentPageBounds(), bounds);
+
+  selection.holdForMenu(false);
+  assert.equal(selection.current(), null);
+  assert.equal(selection.currentPageBounds(), undefined);
+
+  // Also preserves bounds when selection cleared right before holdForMenu(true) (justCleared path).
+  const bounds2 = { origin: { x: 90, y: 410 }, size: { width: 140, height: 20 } };
+  selection.set('second quote', 'body', { pageBounds: bounds2 });
+  selection.set('', 'body');
+  selection.holdForMenu(true);
+  assert.equal(selection.current(), 'second quote');
+  assert.deepEqual(selection.currentPageBounds(), bounds2);
+  selection.holdForMenu(false);
+  drainCleanups();
 });

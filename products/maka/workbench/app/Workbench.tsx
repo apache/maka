@@ -50,7 +50,6 @@ import {
   canDockBrowserWidth,
   canDockPreviewWidth,
   CENTER_MIN,
-  computeFloatingSideCardContentPaddingRight,
   computeFloatingSideCardFrame,
   computeFloatingSideCardWidth,
   DEFAULT_SIDEBAR_WIDTH,
@@ -334,14 +333,6 @@ export function Workbench(props: {
   });
   const effectiveCardWidth = () =>
     computeFloatingSideCardWidth(sideCardWidth(), paneWidth(), SIDE_CARD_EDGE_INSET);
-  const cardContentPaddingRight = () =>
-    computeFloatingSideCardContentPaddingRight({
-      active: card() !== null,
-      compact: isCompactViewport(),
-      paneWidth: paneWidth(),
-      cardWidth: effectiveCardWidth(),
-      inset: SIDE_CARD_EDGE_INSET,
-    });
   const panes = () => (
     <>
       <ResizablePanel
@@ -360,16 +351,7 @@ export function Workbench(props: {
           }}
           style={{ position: 'relative', flex: 1, minWidth: 0, minHeight: 0 }}
         >
-          <View
-            style={{
-              flex: 1,
-              minWidth: 0,
-              minHeight: 0,
-              paddingRight: cardContentPaddingRight(),
-            }}
-          >
-            {props.children}
-          </View>
+          <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>{props.children}</View>
           <Each of={card() ? [card()!] : []} key={(shown) => shown}>
             {(shown) => {
               const frame = () =>

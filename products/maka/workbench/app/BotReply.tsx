@@ -460,7 +460,9 @@ export function BotReply(props: {
                               <If when={!!props.askBeside}>
                                 <MenuItem
                                   accessibilityLabel={askLabel()}
-                                  onSelect={() => runAskBeside(selection.current())}
+                                  onSelect={() =>
+                                    runAskBeside(selection.current(), selection.currentPageBounds())
+                                  }
                                   style={{ ...menuRowStyle(), minWidth: 160 }}
                                   hoverStyle={menuRowHoverStyle()}
                                   focusStyle={menuRowHoverStyle()}

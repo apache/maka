@@ -29,18 +29,8 @@ export const SIDE_CARD_WIDTH = 47 * WORKBENCH_CELL;
 
 export const SIDE_CARD_EDGE_INSET = 12;
 export const SIDE_CARD_MIN_HEIGHT = 280;
-/** Width of the centered conversation reading column in Conversation.tsx. */
-export const CONVERSATION_READING_COLUMN_WIDTH = 800;
-/** Minimum conversation content width preserved before falling back to pure overlay. */
-export const SIDE_CARD_MIN_CONTENT_WIDTH = 240;
 /** Above the main conversation stream, below the hover sidebar (20) and modal dialogs. */
 export const SIDE_CARD_Z_INDEX = 10;
-
-/**
- * The floating side-chat card overlays the conversation pane's right edge without
- * claiming horizontal flex budget from the conversation, sidebar, or stage preview.
- */
-export const sideCardBudget = () => 0;
 
 export const canDockPreviewWidth = (availableWidth: number, gap = 0) =>
   availableWidth >= CENTER_DOCK_WIDTH + PREVIEW_MIN + gap;
@@ -78,46 +68,6 @@ export function computeFloatingSideCardWidth(
   const safeInset = Math.max(0, inset);
   if (!Number.isFinite(paneWidth) || paneWidth <= 0) return safeDesired;
   return Math.max(0, Math.min(safeDesired, paneWidth - 2 * safeInset));
-}
-
-export interface FloatingSideCardOverlapInput {
-  /** Whether a side-chat card is currently open. */
-  active: boolean;
-  /** Whether the viewport is in compact (full-screen card) mode. */
-  compact: boolean;
-  /** Measured width of the conversation pane container (px). */
-  paneWidth: number;
-  /** Effective floating card width (px). */
-  cardWidth: number;
-  /** Centered reading column width (px). Defaults to 800. */
-  readingColumnWidth?: number;
-  /** Right edge inset of the floating card (px). Defaults to 12. */
-  inset?: number;
-  /** Minimum content width preserved before falling back to pure overlay (px). */
-  minContentWidth?: number;
-}
-
-/**
- * Computes right padding for the main conversation content when the right-edge
- * floating card would otherwise overlap the centered 800px reading column or
- * composer send button. Returns 0 on wide screens (pure zero-squeeze overlay)
- * and when reserving padding would crush a narrow multi-pane conversation column.
- */
-export function computeFloatingSideCardContentPaddingRight(
-  input: FloatingSideCardOverlapInput,
-): number {
-  if (!input.active || input.compact) return 0;
-  if (!Number.isFinite(input.paneWidth) || input.paneWidth <= 0) return 0;
-  const inset = Math.max(0, input.inset ?? SIDE_CARD_EDGE_INSET);
-  const cardFootprint =
-    (Number.isFinite(input.cardWidth) ? Math.max(0, input.cardWidth) : 0) + inset;
-  if (cardFootprint <= inset) return 0;
-  const readingColumnWidth = input.readingColumnWidth ?? CONVERSATION_READING_COLUMN_WIDTH;
-  const minContentWidth = input.minContentWidth ?? SIDE_CARD_MIN_CONTENT_WIDTH;
-  const rightGutter = (input.paneWidth - readingColumnWidth) / 2;
-  if (rightGutter >= cardFootprint) return 0;
-  if (input.paneWidth - cardFootprint < minContentWidth) return 0;
-  return cardFootprint;
 }
 
 export interface FloatingSideCardFrameInput {

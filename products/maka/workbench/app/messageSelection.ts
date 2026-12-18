@@ -34,6 +34,8 @@ export type SelectionMeta = {
 export type MessageSelection = {
   /** Live non-empty selection in this message, preserving original whitespace. */
   current(): string | null;
+  /** Current non-stale selection page bounds (including menu-held selections), if any. */
+  currentPageBounds(): Bounds | undefined;
   /** Settled desktop selection with page bounds for anchoring a floating action bar. */
   floating(): { text: string; pageBounds: Bounds } | null;
   /** Record a selection update from one body source inside this message. */
@@ -64,7 +66,7 @@ export function createMessageSelection(
     pageBounds?: Bounds;
     dragging: boolean;
   } | null>(null);
-  const menuPassage = signal<string | null>(null);
+  const menuHold = signal<{ text: string; pageBounds?: Bounds } | null>(null);
   // Single signal for floating toolbar visibility so live -> justCleared -> pressHeld
   // handovers never emit an intermediate null that would unmount the pressed button.
   const floatingTarget = signal<FloatingTarget | null>(null);
@@ -74,9 +76,9 @@ export function createMessageSelection(
   let pressOwner: symbol | null = null;
   const areas = new Map<string, ViewRef>();
   // A button mouse-down clears text selection immediately before firing
-  // `onPressDown` in the same event turn. Hold that just-cleared text only
+  // `onPressDown` in the same event turn. Hold that just-cleared selection only
   // until the end of the turn so a real click-away clears immediately.
-  let justCleared: string | null = null;
+  let justCleared: { text: string; pageBounds?: Bounds } | null = null;
   let clearTimer: ReturnType<typeof setTimeout> | null = null;
 
   const cancelClearTimer = () => {
@@ -121,14 +123,23 @@ export function createMessageSelection(
     areas.clear();
   });
 
+  const currentPageBounds = () => menuHold()?.pageBounds ?? live()?.pageBounds;
+
+  const captureBoundsForPress = () =>
+    menuHold()?.pageBounds ??
+    live()?.pageBounds ??
+    floatingTarget()?.pageBounds ??
+    justCleared?.pageBounds;
+
   const captureForPress = () => {
-    const value = menuPassage() ?? live()?.text ?? floatingTarget()?.text ?? justCleared;
+    const value = menuHold()?.text ?? live()?.text ?? floatingTarget()?.text ?? justCleared?.text ?? null;
     dropJustCleared();
     return value;
   };
 
   return {
-    current: () => menuPassage() ?? live()?.text ?? null,
+    current: () => menuHold()?.text ?? live()?.text ?? null,
+    currentPageBounds,
     floating: () => floatingTarget(),
     set(text: string, source: string, meta?: SelectionMeta) {
       if (text.length > 0) {
@@ -149,7 +160,7 @@ export function createMessageSelection(
       const current = live();
       if (current !== null && current.source === source) {
         live.set(null);
-        justCleared = current.text;
+        justCleared = { text: current.text, pageBounds: current.pageBounds };
         // Keep floatingTarget untouched when transitioning from live to justCleared
         // so the toolbar overlay and its pressed button stay mounted atomically.
         if (floatingPhase === 'live') floatingPhase = 'justCleared';
@@ -172,7 +183,14 @@ export function createMessageSelection(
     holdForMenu(open: boolean) {
       if (open) {
         menuOpenCount += 1;
-        menuPassage.set(live()?.text ?? justCleared);
+        const current = live();
+        menuHold.set(
+          current
+            ? { text: current.text, pageBounds: current.pageBounds }
+            : justCleared
+              ? { text: justCleared.text, pageBounds: justCleared.pageBounds }
+              : null,
+        );
         justCleared = null;
         cancelClearTimer();
         pressOwner = null;
@@ -182,7 +200,7 @@ export function createMessageSelection(
       }
       menuOpenCount = Math.max(0, menuOpenCount - 1);
       if (menuOpenCount === 0) {
-        menuPassage.set(null);
+        menuHold.set(null);
         if (floatingPhase === null) syncFloatingFromLive();
       }
     },
@@ -191,6 +209,17 @@ export function createMessageSelection(
       pressOwner = null;
       floatingPhase = null;
       floatingTarget.set(null);
+      const current = live();
+      if (current?.pageBounds !== undefined) {
+        live.set({ ...current, pageBounds: undefined });
+      }
+      if (justCleared?.pageBounds !== undefined) {
+        justCleared = { text: justCleared.text };
+      }
+      const held = menuHold();
+      if (held?.pageBounds !== undefined) {
+        menuHold.set({ text: held.text });
+      }
     },
     clear() {
       const source = live()?.source;
@@ -200,7 +229,7 @@ export function createMessageSelection(
       floatingDismissed = false;
       floatingPhase = null;
       floatingTarget.set(null);
-      menuPassage.set(null);
+      menuHold.set(null);
       live.set(null);
       if (source) areas.get(source)?.clearSelection?.();
     },
@@ -232,7 +261,7 @@ export function createMessageSelection(
             floatingPhase = 'pressHeld';
             pressOwner = token;
           }
-          capturedBounds = live()?.pageBounds ?? floatingTarget()?.pageBounds;
+          capturedBounds = captureBoundsForPress();
           captured = captureForPress();
         },
         onPressUp() {
@@ -248,10 +277,7 @@ export function createMessageSelection(
           }, 0);
         },
         onPress() {
-          const bounds =
-            captured !== undefined
-              ? capturedBounds
-              : (live()?.pageBounds ?? floatingTarget()?.pageBounds);
+          const bounds = captured !== undefined ? capturedBounds : captureBoundsForPress();
           const selected = captured !== undefined ? captured : captureForPress();
           reset();
           run(selected, bounds);
