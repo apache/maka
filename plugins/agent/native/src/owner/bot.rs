@@ -36,6 +36,7 @@ use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock, Weak};
 
 pub(super) const SEND_USER: &str = "SendUser";
+pub(super) const DISMISS_CHOICE: &str = "DismissChoice";
 /// Ends the Turn and waits for events; it has no duration.
 pub(super) const SLEEP: &str = "sleep";
 pub(super) const COORDINATION_TOOLS: &[&str] = &[
@@ -114,6 +115,48 @@ struct Head {
     choice_resolution: Option<BotChoiceResolutionUpdate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     choice_resolutions: Vec<BotChoiceResolutionUpdate>,
+}
+
+impl Head {
+    pub(super) fn push_choice_resolution(
+        &mut self,
+        sequence: u64,
+        turn_id: Option<String>,
+        choice_id: String,
+        resolution: BotChoiceResolution,
+    ) -> u64 {
+        let next_revision = self
+            .choice_resolution
+            .as_ref()
+            .map_or(1, |prev| prev.revision + 1);
+        let update = BotChoiceResolutionUpdate {
+            revision: next_revision,
+            sequence,
+            turn_id,
+            choice_id,
+            resolution,
+        };
+        if self.choice_resolutions.is_empty()
+            && let Some(prev) = self.choice_resolution.clone()
+        {
+            self.choice_resolutions.push(prev);
+        }
+        self.choice_resolution = Some(update.clone());
+        self.choice_resolutions.push(update);
+        if self.choice_resolutions.len() > choices::BOT_CHOICE_RESOLUTION_HISTORY_LIMIT {
+            let overflow =
+                self.choice_resolutions.len() - choices::BOT_CHOICE_RESOLUTION_HISTORY_LIMIT;
+            self.choice_resolutions.drain(..overflow);
+        }
+        next_revision
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct OpenChoicesIndex {
+    #[serde(default)]
+    pub items: Vec<BotOpenChoice>,
 }
 /// One `SendUser` call. Calls are never evicted, so a reused `messageId` is always
 /// recognized.
@@ -241,6 +284,23 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
         let count = self.messages.len() as u64;
         head.through += count;
 
+        let has_choices = self.messages.iter().any(|m| m.choices.is_some());
+        let mut open_state = if has_choices {
+            Some(read_open_choices_in_tx(
+                &self.storage,
+                db,
+                &self.writer,
+                &self.session,
+                through,
+            )?)
+        } else {
+            None
+        };
+        let mut open_ids: std::collections::HashSet<String> = open_state
+            .as_ref()
+            .map(|(_, idx)| idx.items.iter().map(|e| e.choices.id.clone()).collect())
+            .unwrap_or_default();
+
         let mut mutations = vec![
             Mutation {
                 key: head_key(&self.session),
@@ -261,6 +321,23 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
         ];
         for (index, item) in self.messages.iter().enumerate() {
             let sequence = through + index as u64 + 1;
+            let prompt = item.choices.clone().map(|c| c.into_prompt(sequence));
+            if let (Some(open_prompt), Some((_, open_index))) =
+                (prompt.as_ref(), open_state.as_mut())
+            {
+                if !open_ids.insert(open_prompt.id.clone()) {
+                    return Err(RootError::InvalidTransition(format!(
+                        "An open choice card with id '{}' already exists; dismiss it first or choose another id.",
+                        open_prompt.id
+                    )));
+                }
+                open_index.items.push(BotOpenChoice {
+                    sequence,
+                    turn_id: Some(self.turn.clone()),
+                    at: self.at,
+                    choices: open_prompt.clone(),
+                });
+            }
             mutations.push(Mutation {
                 key: message_key(&self.session, sequence),
                 expected_revision: None,
@@ -271,10 +348,17 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
                     index: index as u32,
                     text: item.text.clone(),
                     attachments: item.attachments.clone(),
-                    choices: item.choices.clone().map(|c| c.into_prompt(sequence)),
+                    choices: prompt,
                     at: self.at,
                     turn_id: Some(self.turn.clone()),
                 })?),
+            });
+        }
+        if let Some((open_rev, open_index)) = open_state {
+            mutations.push(Mutation {
+                key: open_choices_key(&self.session),
+                expected_revision: open_rev,
+                data: Data::Present(serde_json::to_value(&open_index)?),
             });
         }
 
@@ -334,6 +418,35 @@ fn read_key(session: &str) -> String {
 fn head_key(session: &str) -> String {
     format!("outbox/{session}/head")
 }
+pub(super) fn open_choices_key(session: &str) -> String {
+    format!("outbox/{session}/open_choices")
+}
+
+pub(super) fn read_open_choices_in_tx(
+    storage: &maka_host_runtime::storage::Storage,
+    db: &rusqlite::Connection,
+    writer: &maka_event_log::root_store::DataWriter,
+    session: &str,
+    through: u64,
+) -> Result<(Option<u64>, OpenChoicesIndex), maka_event_log::StoreError> {
+    let key = open_choices_key(session);
+    if let Some(entry) = storage.read_in_transaction(db, &key, writer)? {
+        let index = match entry.data.value() {
+            Some(value) => serde_json::from_value::<OpenChoicesIndex>(value.clone())?,
+            None => OpenChoicesIndex::default(),
+        };
+        return Ok((Some(entry.revision), index));
+    }
+    if through == 0 {
+        return Ok((None, OpenChoicesIndex::default()));
+    }
+    // Cold backfill runs asynchronously via `Bot::open_choices` outside SQLite
+    // write locks; never synchronously scan `1..=through` inside a write transaction.
+    Err(maka_event_log::StoreError::InvalidTransition(
+        "bot_open_choices_index_uninitialized".into(),
+    ))
+}
+
 fn call_key(session: &str, message_id: &str) -> String {
     format!(
         "outbox/{session}/call/{}",
@@ -351,10 +464,12 @@ mod choices;
 mod publication;
 mod wake;
 
+#[cfg(test)]
+pub(in crate::owner) use choices::OPEN_CHOICES_TRANSIENT_PREFIX;
 pub(in crate::owner) use choices::{
     BotChoiceImSelection, combine_bot_message_text_and_choices,
     format_bot_choice_im_already_resolved, format_bot_choice_im_invalid,
-    parse_bot_choice_im_command, parse_bot_choice_im_selection,
+    format_open_choices_transient_note, parse_bot_choice_im_command, parse_bot_choice_im_selection,
 };
 
 #[derive(Clone)]
@@ -524,9 +639,25 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SEND_USER.into(),
-                    description: "Send messages to your user. This is the only way the user sees anything from you; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 2..8 single/multi options, multiple cards may coexist across messages), or any combination. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
+                    description: "Send messages to your user. This is the only way the user sees anything from you; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), or any combination. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SendUserInput))
                         .expect("SendUser schema"),
+                    output_schema: None,
+                    freeform: None,
+                },
+                nesting: ToolNesting::Nestable,
+                semantics: ToolSemantics::ExclusiveStep,
+                handler: ToolHandler::Prepared(self.clone()),
+            },
+            ToolRegistration {
+                definition: ToolDefinition {
+                    provider: None,
+                    name: DISMISS_CHOICE.into(),
+                    description: "Silently close an open user action card without sending a chat message when it is obsolete, superseded, or already handled. If options or facts changed, dismiss the old card first and send a fresh card via SendUser.".into(),
+                    input_schema: serde_json::to_value(schemars::schema_for!(
+                        choices::DismissChoiceInput
+                    ))
+                    .expect("DismissChoice schema"),
                     output_schema: None,
                     freeform: None,
                 },
@@ -579,10 +710,6 @@ impl Bot {
             ),
         })
     }
-    /// Append one `SendUser` call atomically: its call record, its messages and the
-    /// advanced head commit together. A retried call with the same id and content is
-    /// a duplicate; the same id with different content is refused.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn existing_call(
         &self,
         session: &str,
@@ -605,6 +732,74 @@ impl Bot {
             ))
         }
     }
+    pub(in crate::owner) async fn open_choices(
+        &self,
+        session: &str,
+    ) -> Result<Vec<BotOpenChoice>, StoreError> {
+        let key = open_choices_key(session);
+        if let (_, Some(index)) = self.read::<OpenChoicesIndex>(&key).await? {
+            return Ok(index.items);
+        }
+        let head = self
+            .read::<Head>(&head_key(session))
+            .await?
+            .1
+            .unwrap_or_default();
+        if head.through == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = messages_prefix(session);
+        let mut cursor = None;
+        let mut items = Vec::new();
+        loop {
+            let page = self
+                .storage
+                .scan(Scan {
+                    prefix: prefix.clone(),
+                    after: cursor.clone(),
+                })
+                .await?;
+            for entry in page.entries {
+                let Some(value) = entry.record.data.value() else {
+                    continue;
+                };
+                let message: BotMessage = serde_json::from_value(value.clone())
+                    .map_err(|error| StoreError::Unavailable(error.to_string()))?;
+                if let Some(choices) = message.choices
+                    && choices.is_open()
+                {
+                    items.push(BotOpenChoice {
+                        sequence: message.sequence,
+                        turn_id: message.turn_id,
+                        at: message.at,
+                        choices,
+                    });
+                }
+            }
+            if page.next_after.is_none() {
+                break;
+            }
+            cursor = page.next_after;
+        }
+        let index = OpenChoicesIndex { items };
+        match self
+            .storage
+            .batch(vec![Self::mutation(key.clone(), None, &index)?])
+            .await
+        {
+            Ok(_) => Ok(index.items),
+            Err(StoreError::Conflict { .. }) => Ok(self
+                .read::<OpenChoicesIndex>(&key)
+                .await?
+                .1
+                .map_or(index.items, |existing| existing.items)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Append one `SendUser` call atomically: its call record, its messages and the
+    /// advanced head commit together. A retried call with the same id and content is
+    /// a duplicate; the same id with different content is refused.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn append(
         &self,
@@ -620,6 +815,9 @@ impl Bot {
         at: i64,
         discovery: Option<DiscoveryPublication>,
     ) -> Result<Appended, ToolError> {
+        if messages.iter().any(|m| m.choices.is_some()) {
+            self.open_choices(session).await.map_err(storage)?;
+        }
         writer
             .write(AppendBotOutbox {
                 storage: self.storage.clone(),
@@ -909,7 +1107,7 @@ struct SleepInput {
 
 impl ToolPreparer for Bot {
     fn names(&self) -> Vec<String> {
-        vec![SEND_USER.into(), SLEEP.into()]
+        vec![SEND_USER.into(), DISMISS_CHOICE.into(), SLEEP.into()]
     }
     fn prepare(
         &self,
@@ -923,10 +1121,90 @@ impl ToolPreparer for Bot {
             if cancellation.is_cancelled() {
                 return Err(ToolRejection::Cancelled);
             }
-            if name != SEND_USER && name != SLEEP {
+            if name != SEND_USER && name != DISMISS_CHOICE && name != SLEEP {
                 return Err(ToolRejection::Unavailable);
             }
             let owner = owner.ok_or(ToolRejection::Unavailable)?;
+            if name == DISMISS_CHOICE {
+                let raw: choices::DismissChoiceInput =
+                    serde_json::from_value(input).map_err(invalid)?;
+                let (choice_id, reason) =
+                    choices::validate_dismiss_choice_input(raw).map_err(invalid)?;
+                owner
+                    .check_bot_invocation(&context)
+                    .await
+                    .map_err(|message| ToolRejection::PreparationFailed { message })?;
+                return Ok(PreparedEffect::new(move |cancellation| {
+                    Box::pin(async move {
+                        if cancellation.is_cancelled() {
+                            return Err(ToolError::Failed("DismissChoice call cancelled".into()));
+                        }
+                        owner
+                            .check_bot_invocation(&context)
+                            .await
+                            .map_err(ToolError::Failed)?;
+                        let writer = owner
+                            .store
+                            .data_writer()
+                            .map_err(|error| ToolError::Failed(error.to_string()))?;
+                        let outcome = owner
+                            .bot
+                            .dismiss_open_choice_by_id(
+                                writer,
+                                &context.execution.session_id,
+                                &choice_id,
+                                reason,
+                                now(),
+                            )
+                            .await?;
+                        let (payload, text) = match outcome {
+                            Some(BotChoiceDismissResult::Dismissed {
+                                sequence,
+                                choice_id,
+                                resolution,
+                                choice_resolution_revision,
+                            }) => (
+                                serde_json::json!({
+                                    "id": choice_id,
+                                    "sequence": sequence,
+                                    "dismissed": true,
+                                    "reason": resolution.note,
+                                    "choiceResolutionRevision": choice_resolution_revision,
+                                }),
+                                format!("Dismissed open choice '{choice_id}' (seq {sequence})."),
+                            ),
+                            Some(BotChoiceDismissResult::AlreadyResolved {
+                                sequence,
+                                choice_id,
+                                ..
+                            }) => (
+                                serde_json::json!({
+                                    "id": choice_id,
+                                    "sequence": sequence,
+                                    "dismissed": false,
+                                    "status": "already_closed",
+                                }),
+                                format!(
+                                    "Choice '{choice_id}' (seq {sequence}) was already closed."
+                                ),
+                            ),
+                            None => (
+                                serde_json::json!({
+                                    "id": choice_id,
+                                    "dismissed": false,
+                                    "status": "not_open",
+                                }),
+                                format!("No open choice card with id '{choice_id}'."),
+                            ),
+                        };
+                        Ok(ToolSuccess::projected(
+                            ToolOutput::Json(payload),
+                            DurableToolProjection::Text { text },
+                        ))
+                    })
+                })
+                .presented("maka.agent.Builtin@1/DismissChoice".into()));
+            }
             if name == SLEEP {
                 let input: SleepInput = serde_json::from_value(input).map_err(invalid)?;
                 owner
@@ -1613,6 +1891,14 @@ impl Owner {
         } else {
             head.choice_resolution.clone().into_iter().collect()
         };
+        let open_choices = match target.as_deref() {
+            Some(session) => self
+                .bot
+                .open_choices(session)
+                .await
+                .map_err(|error| error.to_string())?,
+            None => Vec::new(),
+        };
         Ok(BotOutbox {
             enabled: self.settings.bot,
             session_id,
@@ -1623,6 +1909,7 @@ impl Owner {
             discovery_link: head.discovery_link,
             choice_resolution: head.choice_resolution,
             choice_resolutions,
+            open_choices,
             messages,
             next_after,
         })
@@ -2008,7 +2295,7 @@ pub(super) fn bot_prompt(
             language,
         ));
     }
-    text.push_str(" When asking the user to make a structured decision, you may attach a non-blocking `choices` card (2-8 single/multi options, optional free-text note) inside SendUser; multiple choice cards may remain open at once without blocking other work.");
+    text.push_str(" User action queue rules: (1) Surface genuine user decisions or manual actions as a non-blocking `choices` card in SendUser (1-8 options; use a 1-option card for manual human confirmations) rather than burying the ask in prose. (2) Never put pure FYI updates or completed work into `choices`. (3) Cards are immutable once sent: when an open card becomes obsolete or already handled, close it silently via DismissChoice; if facts or options materially change, dismiss the old card first and send a fresh card via SendUser. (4) Open cards stay pinned and visible to the user — do not nag in chat unless urgency or facts materially changed.");
     text.push_str(&bot_modality_guidance(held, modalities));
     text.push_str(maka_agent_facts::i18n::bot::prompt_ending(language));
     text
@@ -3559,5 +3846,263 @@ mod prompt_tests {
         while !host.retire(false, true, false).await.expect("retire host") {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+    }
+
+    async fn temp_bot_store(
+        prefix: &str,
+    ) -> (tempfile::TempDir, Arc<maka_event_log::RootStore>, Arc<Bot>) {
+        use maka_event_log::{
+            ROOT_MIGRATIONS, RootStore,
+            root::{RootNamespaces, RootOwner},
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let store = Arc::new(RootStore::open(root_owner, ROOT_MIGRATIONS).await.unwrap());
+        let bot = Arc::new(Bot::new(store.clone(), prefix.into()));
+        (dir, store, bot)
+    }
+
+    #[test]
+    fn dismiss_choice_tool_schema_is_flat_object_without_top_level_combinators() {
+        let schema = serde_json::to_value(schemars::schema_for!(choices::DismissChoiceInput))
+            .expect("DismissChoice schema");
+        assert_eq!(schema.get("type").and_then(Value::as_str), Some("object"));
+        for forbidden in ["oneOf", "anyOf", "allOf"] {
+            assert!(
+                schema.get(forbidden).is_none(),
+                "forbidden {forbidden}: {schema}"
+            );
+        }
+        let props = schema["properties"].as_object().expect("properties");
+        assert!(
+            props.contains_key("id") && props.contains_key("reason"),
+            "{schema}"
+        );
+    }
+
+    #[test]
+    fn bot_prompt_states_action_queue_and_dismiss_choice_principles() {
+        let prompt = bot_prompt(
+            Language::default(),
+            &[SEND_USER.into(), DISMISS_CHOICE.into(), SLEEP.into()],
+            None,
+        );
+        assert!(prompt.contains("1-8 options"), "{prompt}");
+        assert!(prompt.contains("DismissChoice"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn open_choices_backfills_legacy_outbox_once_and_reads_o1() {
+        let (_dir, _store, bot) = temp_bot_store("legacy_").await;
+        let session = "s_legacy";
+        let mk_prompt = |id: &str, resolved: bool| BotChoicePrompt {
+            id: id.into(),
+            prompt: format!("Prompt {id}"),
+            mode: BotChoiceMode::Single,
+            options: vec![BotChoiceOption {
+                id: "ok".into(),
+                label: "OK".into(),
+                description: None,
+            }],
+            allow_other: false,
+            resolution: resolved.then(|| BotChoiceResolution {
+                selected_option_ids: vec!["ok".into()],
+                selected_labels: vec!["OK".into()],
+                note: None,
+                resolved_at: 10,
+                message_id: None,
+                turn_id: None,
+                dismissed_by: None,
+            }),
+        };
+        bot.storage
+            .batch(vec![
+                Mutation {
+                    key: message_key(session, 1),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 1,
+                            message_id: "m1".into(),
+                            index: 0,
+                            text: String::new(),
+                            attachments: Vec::new(),
+                            choices: Some(mk_prompt("closed_old", true)),
+                            at: 100,
+                            turn_id: Some("t1".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: message_key(session, 2),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(BotMessage {
+                            discovery: None,
+                            sequence: 2,
+                            message_id: "m2".into(),
+                            index: 0,
+                            text: String::new(),
+                            attachments: Vec::new(),
+                            choices: Some(mk_prompt("open_old", false)),
+                            at: 101,
+                            turn_id: Some("t2".into()),
+                        })
+                        .unwrap(),
+                    ),
+                },
+                Mutation {
+                    key: head_key(session),
+                    expected_revision: None,
+                    data: Data::Present(
+                        serde_json::to_value(Head {
+                            through: 2,
+                            ..Head::default()
+                        })
+                        .unwrap(),
+                    ),
+                },
+            ])
+            .await
+            .expect("seed legacy db");
+
+        let first = bot.open_choices(session).await.expect("backfill");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].sequence, 2);
+        assert_eq!(first[0].choices.id, "open_old");
+        let persisted = bot
+            .read::<OpenChoicesIndex>(&open_choices_key(session))
+            .await
+            .unwrap()
+            .1
+            .expect("persisted index");
+        assert_eq!(persisted.items, first);
+    }
+
+    #[tokio::test]
+    async fn append_rejects_duplicate_open_choice_ids_and_dismiss_allows_reuse() {
+        let (_dir, store, bot) = temp_bot_store("dup_").await;
+        let writer = store.data_writer().expect("data writer");
+        let artifacts = maka_agent_state::artifacts::ArtifactStore::new(writer.clone());
+        let session = "s_dup";
+        let mk_msg = |id: Option<&str>, prompt: &str| RecordedBotMessage {
+            text: String::new(),
+            attachments: Vec::new(),
+            choices: Some(choices::NormalizedChoiceInput {
+                id: id.map(str::to_owned),
+                prompt: prompt.into(),
+                mode: BotChoiceMode::Single,
+                options: vec![BotChoiceOption {
+                    id: "done".into(),
+                    label: "Done".into(),
+                    description: None,
+                }],
+                allow_other: false,
+            }),
+        };
+
+        // Same-batch duplicate (auto-derived D1 colliding with explicit D1) is rejected.
+        let batch_err = bot
+            .append(
+                writer.clone(),
+                artifacts.clone(),
+                Vec::new(),
+                session,
+                "t0",
+                false,
+                "m0",
+                "fp0",
+                vec![mk_msg(None, "First"), mk_msg(Some("D1"), "Second")],
+                99,
+                None,
+            )
+            .await;
+        assert!(batch_err.is_err(), "same-batch collision must fail");
+
+        bot.append(
+            writer.clone(),
+            artifacts.clone(),
+            Vec::new(),
+            session,
+            "t1",
+            false,
+            "m1",
+            "fp1",
+            vec![mk_msg(Some("dns_cutover"), "Cut over to 10.0.0.1")],
+            100,
+            None,
+        )
+        .await
+        .expect("append initial card");
+
+        // Second open card with the same id is rejected while first is still open.
+        let dup_err = bot
+            .append(
+                writer.clone(),
+                artifacts.clone(),
+                Vec::new(),
+                session,
+                "t2",
+                false,
+                "m2",
+                "fp2",
+                vec![mk_msg(Some("dns_cutover"), "Duplicate")],
+                101,
+                None,
+            )
+            .await;
+        assert!(dup_err.is_err(), "duplicate open choice id must fail");
+
+        // After dismissing the first card, the id can be reused cleanly for a fresh card.
+        let dismissed = bot
+            .dismiss_open_choice_by_id(
+                writer.clone(),
+                session,
+                "dns_cutover",
+                Some("IP changed".into()),
+                200,
+            )
+            .await
+            .expect("dismiss")
+            .expect("dismissed");
+        assert!(matches!(
+            dismissed,
+            BotChoiceDismissResult::Dismissed {
+                choice_resolution_revision: 1,
+                ..
+            }
+        ));
+        assert!(bot.open_choices(session).await.unwrap().is_empty());
+
+        bot.append(
+            writer,
+            artifacts,
+            Vec::new(),
+            session,
+            "t3",
+            false,
+            "m3",
+            "fp3",
+            vec![mk_msg(Some("dns_cutover"), "Cut over to 10.0.0.9")],
+            300,
+            None,
+        )
+        .await
+        .expect("reused id after dismiss succeeds");
+        let open = bot.open_choices(session).await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].sequence, 2);
+        assert_eq!(open[0].choices.prompt, "Cut over to 10.0.0.9");
     }
 }

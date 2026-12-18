@@ -78,6 +78,7 @@ const CONTROL_METHODS: &[&str] = &[
     "markRead",
     "markBotRead",
     "respondBotChoice",
+    "dismissBotChoice",
     "roomManage",
     "stop",
     "respond",
