@@ -2508,12 +2508,17 @@ test('normalizeAssetTarget preserves Windows UNC paths and deduplicates Windows 
   const rel = normalizeAssetTarget('src/app.ts', winOpts);
   const mixedAbs = normalizeAssetTarget('C:\\Users\\elaina\\proj\\src\\app.ts', winOpts);
   const fileUrl = normalizeAssetTarget('file:///c:/users/elaina/proj/src/app.ts', winOpts);
-  const verbatimAbs = normalizeAssetTarget('\\\\?\\C:\\Users\\elaina\\proj\\src\\app.ts', winOpts);
+  const verbatimAbs = normalizeAssetTarget(
+    '\\\\?\\C:\\Users\\elaina\\proj\\src\\app.ts:10-20',
+    winOpts,
+  );
   assert.ok(rel && mixedAbs && fileUrl && verbatimAbs);
   assert.equal(rel.canonicalPath, 'src/app.ts');
   assert.equal(mixedAbs.canonicalPath, 'src/app.ts');
   assert.equal(fileUrl.canonicalPath, 'src/app.ts');
   assert.equal(verbatimAbs.canonicalPath, 'src/app.ts');
+  assert.equal(verbatimAbs.openTarget, 'C:\\Users\\elaina\\proj\\src\\app.ts#L10-L20');
+  assert.equal(verbatimAbs.copyTarget, '\\\\?\\C:\\Users\\elaina\\proj\\src\\app.ts:10-20');
   assert.equal(mixedAbs.key, rel.key);
   assert.equal(fileUrl.key, rel.key);
   assert.equal(verbatimAbs.key, rel.key);
@@ -2524,6 +2529,8 @@ test('normalizeAssetTarget preserves Windows UNC paths and deduplicates Windows 
   assert.equal(unc.canonicalPath, '//server/share/docs/spec.pdf');
   assert.equal(verbatimUnc.canonicalPath, '//server/share/docs/spec.pdf');
   assert.equal(unc.openTarget, '\\\\server\\share\\docs\\spec.pdf');
+  assert.equal(verbatimUnc.openTarget, '\\\\server\\share\\docs\\spec.pdf');
+  assert.equal(verbatimUnc.copyTarget, '\\\\?\\UNC\\server\\share\\docs\\spec.pdf');
   assert.equal(unc.key, verbatimUnc.key);
 
   const uncWsOpts = {
@@ -2534,6 +2541,30 @@ test('normalizeAssetTarget preserves Windows UNC paths and deduplicates Windows 
   const uncWsFile = normalizeAssetTarget('\\\\server\\share\\repo\\src\\app.ts', uncWsOpts);
   assert.ok(uncWsFile);
   assert.equal(uncWsFile.canonicalPath, 'src/app.ts');
+
+  const fwdUncWsFile = normalizeAssetTarget('\\\\server\\share\\repo\\src\\app.ts', {
+    anchorSessionId: 's1',
+    defaultTargetSessionId: 's1',
+    workspacePath: '//SERVER/Share/repo/',
+  });
+  assert.ok(fwdUncWsFile);
+  assert.equal(fwdUncWsFile.canonicalPath, 'src/app.ts');
+
+  // Slash-only root workspacePath ('/') must not strip Windows UNC paths into relative paths.
+  const uncUnderRootWs = normalizeAssetTarget('\\\\server\\share\\docs\\spec.pdf', {
+    anchorSessionId: 's1',
+    defaultTargetSessionId: 's1',
+    workspacePath: '/',
+  });
+  assert.ok(uncUnderRootWs);
+  assert.equal(uncUnderRootWs.canonicalPath, '//server/share/docs/spec.pdf');
+
+  // Drive-root paths normalize drive letter case consistently.
+  const lowerDriveRoot = normalizeAssetTarget('c:\\', winOpts);
+  const upperDriveRoot = normalizeAssetTarget('C:\\', winOpts);
+  assert.ok(lowerDriveRoot && upperDriveRoot);
+  assert.equal(lowerDriveRoot.canonicalPath, 'C:');
+  assert.equal(lowerDriveRoot.key, upperDriveRoot.key);
 
   // Protocol-relative URLs remain rejected.
   assert.equal(normalizeAssetTarget('//cdn.example.com/spec.pdf', winOpts), null);

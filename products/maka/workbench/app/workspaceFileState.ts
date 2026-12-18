@@ -29,7 +29,8 @@ type FileReadPath = ServiceMethods['agent']['readFile']['input']['path'];
 type DiskFileReadPath = ServiceMethods['agent']['resolveRevealTarget']['input']['path'];
 import { basenameLabel, parentPathOf } from './reviewState';
 import type { TreeEntry, TreeItem } from 'nsh/base';
-import { treeFileActions } from './fileActions';
+import { externalBasename, treeFileActions } from './fileActions';
+export { externalBasename };
 import { pathTree } from './fileTreePaths';
 import { watchDirectory } from './workspaceDirectory';
 import { createText, errorText } from './text';
@@ -62,13 +63,6 @@ export function filePathKey(path: FileReadPath): string {
   if (isWorkspacePath(path)) return `ws:${path.bytesBase64}`;
   if (isExternalFilePath(path)) return `ext:${path.absolute}`;
   return `att:${JSON.stringify(path.attachment)}`;
-}
-
-export function externalBasename(absolute: string): string {
-  const trimmed = absolute.replace(/[\\/]+$/, '');
-  if (!trimmed) return absolute;
-  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
-  return idx >= 0 && idx < trimmed.length - 1 ? trimmed.slice(idx + 1) : trimmed;
 }
 
 export type WorkspaceFileTarget = {

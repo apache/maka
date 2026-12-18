@@ -273,11 +273,11 @@ function stripColonLineSuffix(rawPath: string): string {
 }
 
 function toHostCompatibleRangeTarget(raw: string): string {
-  if (raw.includes('#')) return raw;
-  const searchFrom = /^\\\\\?\\/.test(raw) ? 4 : 0;
-  const qIdx = raw.indexOf('?', searchFrom);
-  const beforeQuery = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
-  const queryRest = qIdx >= 0 ? raw.slice(qIdx) : '';
+  const normalized = stripWindowsVerbatimPrefix(raw);
+  if (normalized.includes('#')) return normalized;
+  const qIdx = normalized.indexOf('?');
+  const beforeQuery = qIdx >= 0 ? normalized.slice(0, qIdx) : normalized;
+  const queryRest = qIdx >= 0 ? normalized.slice(qIdx) : '';
   const rangeMatch = COLON_RANGE_SUFFIX_RE.exec(beforeQuery);
   if (rangeMatch && !/^[A-Za-z]$/.test(rangeMatch[1]!)) {
     const [, prefix, startLine, startCol, endLine] = rangeMatch;
@@ -294,7 +294,7 @@ function toHostCompatibleRangeTarget(raw: string): string {
     const frag = col ? `L${line}C${col}` : `L${line}`;
     return `${prefix}${queryRest}#${frag}`;
   }
-  return raw;
+  return normalized;
 }
 
 function looksLikeUnsupportedScheme(target: string): boolean {
@@ -313,7 +313,7 @@ function looksLikeUnsupportedScheme(target: string): boolean {
 }
 
 function normalizeDriveLetter(path: string): string {
-  return /^[a-z]:\//.test(path) ? path[0]!.toUpperCase() + path.slice(1) : path;
+  return /^[a-z]:(?:\/|$)/.test(path) ? path[0]!.toUpperCase() + path.slice(1) : path;
 }
 
 function stripWindowsVerbatimPrefix(raw: string): string {
@@ -332,7 +332,7 @@ function isWindowsAbsoluteSlashPath(path: string): boolean {
 
 function collapseSlashPath(raw: string): string {
   const normalized = stripWindowsVerbatimPrefix(raw);
-  const isUnc = /^\\\\[^\\/]+\\[^\\/]+/.test(normalized);
+  const isUnc = /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/.test(normalized);
   const slashed = normalized.replace(/\\/g, '/');
   if (isUnc) {
     const tail = slashed.slice(2).replace(/\/+/g, '/').replace(/\/+$/, '');
@@ -344,7 +344,8 @@ function collapseSlashPath(raw: string): string {
 function normalizeWorkspacePrefix(workspacePath: string | undefined): string | null {
   if (!workspacePath) return null;
   const normalized = collapseSlashPath(workspacePath);
-  return normalized.length > 0 ? normalized : null;
+  if (!normalized || /^\/+$/.test(normalized)) return null;
+  return normalized;
 }
 
 function normalizeDiskCanonicalPath(raw: string, workspacePath?: string): string {
