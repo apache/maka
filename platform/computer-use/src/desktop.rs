@@ -110,10 +110,7 @@ fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(error.to_string())
 }
 
-#[cfg(any(
-    test,
-    all(feature = "native-desktop", any(windows, target_os = "linux"))
-))]
+#[cfg(any(test, all(windows, feature = "native-desktop")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PhysicalStop {
     Activity,
@@ -141,19 +138,15 @@ impl InterruptState {
     }
 }
 
-#[cfg(any(
-    test,
-    all(feature = "native-desktop", any(windows, target_os = "linux"))
-))]
+#[cfg(any(test, all(windows, feature = "native-desktop")))]
 pub(crate) fn cancel_stop_reason(
     physical: Option<PhysicalStop>,
-    external_cancelled: bool,
-    batch_cancelled: bool,
+    cancelled: bool,
 ) -> Option<&'static str> {
     match physical {
         Some(PhysicalStop::Escape) => Some("emergency"),
         Some(PhysicalStop::Activity) => Some("user_input"),
-        None if external_cancelled || batch_cancelled => Some("cancelled"),
+        None if cancelled => Some("cancelled"),
         None => None,
     }
 }
@@ -314,30 +307,18 @@ mod interrupt_tests {
     #[test]
     fn physical_stop_distinguishes_escape_from_activity_and_preserves_escape() {
         let state = InterruptState::default();
-        assert_eq!(cancel_stop_reason(state.get(), false, false), None);
-        assert_eq!(
-            cancel_stop_reason(state.get(), true, true),
-            Some("cancelled")
-        );
+        assert_eq!(cancel_stop_reason(state.get(), false), None);
+        assert_eq!(cancel_stop_reason(state.get(), true), Some("cancelled"));
 
         state.record(PhysicalStop::Activity);
-        assert_eq!(
-            cancel_stop_reason(state.get(), false, true),
-            Some("user_input")
-        );
+        assert_eq!(cancel_stop_reason(state.get(), true), Some("user_input"));
 
         state.record(PhysicalStop::Escape);
-        assert_eq!(
-            cancel_stop_reason(state.get(), false, true),
-            Some("emergency")
-        );
+        assert_eq!(cancel_stop_reason(state.get(), true), Some("emergency"));
 
         // Subsequent mouse/key activity must not downgrade a recorded Escape emergency stop.
         state.record(PhysicalStop::Activity);
-        assert_eq!(
-            cancel_stop_reason(state.get(), true, true),
-            Some("emergency")
-        );
+        assert_eq!(cancel_stop_reason(state.get(), true), Some("emergency"));
     }
 }
 

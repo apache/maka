@@ -738,8 +738,7 @@ impl Desktop {
         cursor: &crate::cursor::Spec,
     ) -> Result<Value, ToolError> {
         let rt = Handle::current();
-        let external_cancel = cancel;
-        let cancel = external_cancel.child_token();
+        let cancel = cancel.child_token();
         let mut results = vec![];
         let mut stop = None;
         let mut unknown = None;
@@ -1096,19 +1095,16 @@ impl Desktop {
             Some((monitor, state)) => (Some(monitor.close()), state.get()),
             None => (None, None),
         };
-        #[cfg(not(windows))]
-        let physical_stop: Option<super::PhysicalStop> = None;
         if let Err(e) = rt.block_on(self.cursor.remove(&cursor.id)) {
             tracing::warn!("Cursor cleanup failed: {e}")
         }
         releases.map_err(|e| ToolError::CleanupUnconfirmed(e.to_string()))?;
         #[cfg(windows)]
         stopped.transpose().map_err(ToolError::CleanupUnconfirmed)?;
-        let interrupt_stop = super::cancel_stop_reason(
-            physical_stop,
-            external_cancel.is_cancelled(),
-            cancel.is_cancelled(),
-        );
+        #[cfg(windows)]
+        let interrupt_stop = super::cancel_stop_reason(physical_stop, cancel.is_cancelled());
+        #[cfg(not(windows))]
+        let interrupt_stop = cancel.is_cancelled().then_some("cancelled");
         if let Err(e) = work {
             if let Some(cleanup @ ToolError::CleanupUnconfirmed(_)) = e.downcast_ref::<ToolError>()
             {

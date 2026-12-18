@@ -109,10 +109,6 @@ pub(super) struct DocumentOrigin {
     context: Option<String>,
 }
 impl DocumentOrigin {
-    pub(super) fn document(&self) -> &crate::BrowserDocument {
-        &self.document
-    }
-
     pub(super) fn document_identity(&self) -> &DocumentIdentity {
         &self.identity
     }
