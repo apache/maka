@@ -5459,7 +5459,7 @@ async fn loopback_control_relay_is_never_handed_to_non_loopback_callers() {
                 .parse()
                 .unwrap();
         let local_joined = local_client
-            .join_host(&local_inv.token, &local_id, local_root, "LocalHost".into())
+            .join_host(&local_inv.token, &local_id, local_root.clone(), "LocalHost".into())
             .await
             .unwrap();
         assert_eq!(local_joined.directory.relay_auth_token, None);
@@ -5500,7 +5500,7 @@ async fn loopback_control_relay_is_never_handed_to_non_loopback_callers() {
                 .parse()
                 .unwrap();
         let joined = remote_client
-            .join_host(&inv.token, &win_id, win_root, "Windows".into())
+            .join_host(&inv.token, &win_id, win_root.clone(), "Windows".into())
             .await
             .unwrap();
         assert_eq!(
@@ -5515,16 +5515,37 @@ async fn loopback_control_relay_is_never_handed_to_non_loopback_callers() {
             joined.directory.relay_auth_token.as_deref(),
             Some("co-located-secret")
         );
-        assert!(
-            joined.directory.hosts.iter().all(|h| {
-                !h.relay_urls.is_empty()
-                    && h.relay_urls
-                        .iter()
-                        .all(|r| r.url == expected_remote_relay && !r.url.contains("127.0.0.1"))
-            }),
-            "joined.directory.hosts must project away loopback control relays: {:?}",
-            joined.directory.hosts
-        );
+        let check_remote_hosts = |dir: &maka_remote_transport::maka_server::ServerDirectorySnapshot| {
+            let hosts = &dir.hosts;
+            assert!(
+                hosts
+                    .iter()
+                    .all(|h| h.relay_urls.iter().all(|r| !r.url.contains("127.0.0.1"))),
+                "non-loopback directory must never contain 127.0.0.1 control relay: {hosts:?}"
+            );
+            let local_entry = hosts
+                .iter()
+                .find(|h| h.root_id.as_str() == local_root.as_str())
+                .expect("LocalHost in directory");
+            assert!(
+                local_entry.relay_urls.is_empty(),
+                "host registered only on standalone loopback control relay must not get a fabricated co-located relay: {:?}",
+                local_entry.relay_urls
+            );
+            let win_entry = hosts
+                .iter()
+                .find(|h| h.root_id.as_str() == win_root.as_str())
+                .expect("Windows host in directory");
+            assert_eq!(
+                win_entry
+                    .relay_urls
+                    .iter()
+                    .map(|r| r.url.as_str())
+                    .collect::<Vec<_>>(),
+                vec![expected_remote_relay.as_str()]
+            );
+        };
+        check_remote_hosts(&joined.directory);
 
         let hb = remote_client
             .heartbeat(
@@ -5546,17 +5567,44 @@ async fn loopback_control_relay_is_never_handed_to_non_loopback_callers() {
         );
         assert_eq!(hb.relay_auth_token.as_deref(), Some("co-located-secret"));
 
-        let dir = remote_client.directory(&joined.host_token).await.unwrap();
-        assert_eq!(dir.relay_auth_token.as_deref(), Some("co-located-secret"));
-        assert!(
-            dir.hosts.iter().all(|h| {
-                !h.relay_urls.is_empty()
-                    && h.relay_urls
-                        .iter()
-                        .all(|r| r.url == expected_remote_relay && !r.url.contains("127.0.0.1"))
-            }),
-            "/directory must not leak loopback control relays to non-loopback callers: {:?}",
-            dir.hosts
+        let snapshot = remote_client.directory(&joined.host_token).await.unwrap();
+        assert_eq!(
+            snapshot.relay_auth_token.as_deref(),
+            Some("co-located-secret")
+        );
+        check_remote_hosts(&snapshot);
+
+        // If LocalHost also advertises an external relay alongside the loopback control relay,
+        // non-loopback directory readers strip 127.0.0.1 while preserving the external relay.
+        let external_relay = RelayEndpoint {
+            url: "https://relay.example.com/".into(),
+            quic_port: None,
+            cert_sha256: None,
+        };
+        local_client
+            .heartbeat(
+                &local_joined.host_token,
+                &HeartbeatRequest {
+                    relay_urls: vec![control_ep.clone(), external_relay.clone()],
+                    capabilities: vec!["native-peer".into()],
+                    since_revision: None,
+                },
+            )
+            .await
+            .unwrap();
+        let dir_after = remote_client.directory(&joined.host_token).await.unwrap();
+        let local_after = dir_after
+            .hosts
+            .iter()
+            .find(|h| h.root_id.as_str() == local_root.as_str())
+            .expect("LocalHost in directory");
+        assert_eq!(
+            local_after
+                .relay_urls
+                .iter()
+                .map(|r| r.url.as_str())
+                .collect::<Vec<_>>(),
+            vec!["https://relay.example.com/"]
         );
 
         server.shutdown().await.unwrap();

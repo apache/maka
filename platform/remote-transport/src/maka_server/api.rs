@@ -224,17 +224,30 @@ impl Public {
     pub(super) fn project_directory(
         &self,
         snapshot: &mut ServerDirectorySnapshot,
+        scope: ListenerScope,
+        headers: Option<&HeaderMap>,
         caller_relays: &[RelayEndpoint],
     ) {
-        if caller_relays.is_empty() || self.uses_control_relays(caller_relays) {
+        let is_loopback = scope == ListenerScope::LoopbackOnly
+            || headers
+                .and_then(parse_request_host)
+                .as_deref()
+                .is_some_and(is_loopback_host_str);
+        let drop_loopback_control = scope == ListenerScope::External && !is_loopback;
+        let replace_own = !caller_relays.is_empty() && !self.uses_control_relays(caller_relays);
+        if !drop_loopback_control && !replace_own {
             return;
         }
         for host in &mut snapshot.hosts {
             let mut projected = Vec::with_capacity(host.relay_urls.len());
             for route in &host.relay_urls {
-                if self.relay_urls.contains(route)
-                    || (self.control_relay_urls.contains(route) && is_loopback_relay_url(route))
+                if drop_loopback_control
+                    && self.control_relay_urls.contains(route)
+                    && is_loopback_relay_url(route)
                 {
+                    continue;
+                }
+                if replace_own && self.relay_urls.contains(route) {
                     for candidate in caller_relays {
                         if !projected.contains(candidate) {
                             projected.push(candidate.clone());
@@ -470,7 +483,8 @@ async fn device_join(
             directory::snapshot(db, None, now, relay_auth_token)
         })
         .await?;
-    api.public.project_directory(&mut directory, &caller_relays);
+    api.public
+        .project_directory(&mut directory, scope, Some(&headers), &caller_relays);
     Ok(Json(DeviceJoined {
         device_token,
         directory,
@@ -518,7 +532,8 @@ async fn directory(
         .store
         .transaction(move |db, now| directory::snapshot(db, Some(token), now, relay_auth_token))
         .await?;
-    api.public.project_directory(&mut snapshot, &caller_relays);
+    api.public
+        .project_directory(&mut snapshot, scope, Some(&headers), &caller_relays);
     Ok(Json(snapshot))
 }
 
@@ -733,7 +748,7 @@ impl Api {
             })
             .await?;
         self.public
-            .project_directory(&mut directory, &caller_relays);
+            .project_directory(&mut directory, scope, headers, &caller_relays);
         let device = dev_token_out.map(|device_token| DeviceJoined {
             device_token,
             directory: directory.clone(),
@@ -784,5 +799,89 @@ impl Webhook {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maka_server::{RegisteredRootId, ServerPeerId, ServerUpdates};
+    use axum::http::HeaderValue;
+    use maka_remote_pairing::directory::ServerHostEntry;
+    use tokio_util::sync::CancellationToken;
+
+    fn ep(url: &str) -> RelayEndpoint {
+        RelayEndpoint {
+            url: url.into(),
+            quic_port: None,
+            cert_sha256: None,
+        }
+    }
+
+    #[test]
+    fn mixed_control_relays_strip_loopback_for_external_callers() {
+        let loopback = ep("http://127.0.0.1:4444/");
+        let public_relay = ep("https://relay.example.com/");
+        let co_located = ep("https://vpn.maka.test:3340/");
+        let public = Public {
+            update: Update::new(
+                "0.1.0".into(),
+                ServerUpdates::Development,
+                CancellationToken::new(),
+            ),
+            web_ui: None,
+            server_url: "https://vpn.maka.test:3341/".into(),
+            server_urls: vec!["https://vpn.maka.test:3341/".into()],
+            cert_sha256: None,
+            relay_urls: vec![co_located.clone()],
+            control_relay_urls: vec![loopback.clone(), public_relay.clone()],
+            profile: None,
+            local_relay_url: Some(ep("http://127.0.0.1:3340/")),
+            co_located_relay: None,
+            own_relay_routes: vec![co_located.clone()],
+            relay_auth_token: Some("co-located-secret".into()),
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("vpn.maka.test:3341"));
+        let caller_relays = public.caller_relay_urls(ListenerScope::External, Some(&headers));
+        assert_eq!(caller_relays, vec![public_relay.clone()]);
+        assert_eq!(public.caller_relay_auth_token(&caller_relays), None);
+
+        let mut snapshot = ServerDirectorySnapshot {
+            directory_revision: 1,
+            relay_auth_token: None,
+            hosts: vec![ServerHostEntry {
+                root_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .parse::<RegisteredRootId>()
+                    .unwrap(),
+                peer_id: ServerPeerId::try_from(
+                    maka_remote_pairing::DeviceIdentity::generate()
+                        .unwrap()
+                        .public_key()
+                        .to_string(),
+                )
+                .unwrap(),
+                display_name: "Local".into(),
+                relay_urls: vec![loopback.clone(), public_relay.clone()],
+                capabilities: vec![],
+                last_heartbeat_at_ms: Some(1),
+                authorization_id: None,
+                joined_at_ms: 1,
+                revoked_at_ms: None,
+                revision: 1,
+                online: true,
+            }],
+            devices: vec![],
+            revoked_peers: vec![],
+            revoked_hosts: vec![],
+        };
+        public.project_directory(
+            &mut snapshot,
+            ListenerScope::External,
+            Some(&headers),
+            &caller_relays,
+        );
+        assert_eq!(snapshot.hosts[0].relay_urls, vec![public_relay]);
     }
 }
