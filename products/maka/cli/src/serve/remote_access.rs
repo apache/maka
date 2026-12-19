@@ -399,6 +399,30 @@ pub(super) async fn supervise(
                         None,
                     ),
                     RemoteAccessCommand::Update { update, reply } => {
+                        if matches!(routing, Directory::Builtin(_)) && update.enabled {
+                            let reachable = host
+                                .builtin_server_status()
+                                .await
+                                .map(|status| status.reachable_addresses)
+                                .unwrap_or_default();
+                            let detected =
+                                builtin_server::detected_network_addresses(&active_builtin_config)
+                                    .await;
+                            if update.relays.iter().any(|relay| {
+                                builtin_server::is_own_relay_with_addresses(
+                                    &active_builtin_config,
+                                    &reachable,
+                                    &detected,
+                                    &relay.endpoint.url,
+                                )
+                            }) {
+                                let _ = reply.send(Err(
+                                    "Public relay cannot point to the built-in Maka Server's own relay; remove it or disable Public Relay to use the built-in relay."
+                                        .into(),
+                                ));
+                                continue;
+                            }
+                        }
                         let prev_transport = match host.remote_transport_config().await {
                             Ok(config) => Some(config),
                             Err(error) => {
@@ -1283,18 +1307,32 @@ async fn sync_directory(
     let mut delay = HEARTBEAT;
     let initial_public = public.borrow_and_update().clone();
     let mut transport: Option<Running> = None;
-    let mut manual: Option<Running> = if membership.ephemeral && !initial_public.relays.is_empty() {
-        host.stop_remote_path(PathSource::ServerDefault);
-        transport = start_public(
-            rooms,
-            host,
-            &ingress,
-            stop,
-            &router,
-            initial_public,
-            initial.take(),
-            &[],
-        );
+    let builtin_control_relays = std::mem::take(&mut membership.builtin_control_relays);
+    let builtin_public = |base: &PublicRelay| -> Arc<PublicRelay> {
+        Arc::new(PublicRelay {
+            relays: builtin_control_relays.clone(),
+            relay_only: base.relay_only,
+            output: base.output.clone(),
+            force_relay_only: base.force_relay_only,
+        })
+    };
+    let mut manual: Option<Running> = if membership.ephemeral {
+        if !builtin_control_relays.is_empty() {
+            host.stop_remote_path(PathSource::ServerDefault);
+            transport = start_public(
+                rooms,
+                host,
+                &ingress,
+                stop,
+                &router,
+                builtin_public(&initial_public),
+                initial.take(),
+                &[],
+            );
+        } else {
+            host.set_shared_pairing_relays(Vec::new());
+            host.stop_remote_path(PathSource::ManualPublic);
+        }
         None
     } else {
         start_public(
@@ -1311,19 +1349,33 @@ async fn sync_directory(
     loop {
         if matches!(public.has_changed(), Ok(true)) {
             let next = public.borrow_and_update().clone();
-            if membership.ephemeral && !next.relays.is_empty() {
+            if membership.ephemeral {
                 if let Some(previous) = manual.take()
                     && let Err(error) = previous.stop().await
                 {
                     host.remote_path_error(PathSource::ManualPublic, error.to_string());
                 }
-                if let Some(previous) = transport.take()
-                    && let Err(error) = previous.stop().await
-                {
-                    host.remote_path_error(PathSource::ManualPublic, error.to_string());
+                if !builtin_control_relays.is_empty() {
+                    if let Some(previous) = transport.take()
+                        && let Err(error) = previous.stop().await
+                    {
+                        host.remote_path_error(PathSource::ManualPublic, error.to_string());
+                    }
+                    host.stop_remote_path(PathSource::ServerDefault);
+                    transport = start_public(
+                        rooms,
+                        host,
+                        &ingress,
+                        stop,
+                        &router,
+                        builtin_public(&next),
+                        None,
+                        &[],
+                    );
+                } else {
+                    host.set_shared_pairing_relays(Vec::new());
+                    host.stop_remote_path(PathSource::ManualPublic);
                 }
-                host.stop_remote_path(PathSource::ServerDefault);
-                transport = start_public(rooms, host, &ingress, stop, &router, next, None, &[]);
             } else {
                 if let Some(previous) = manual.take()
                     && let Err(error) = previous.stop().await
@@ -1446,7 +1498,7 @@ async fn sync_directory(
             let _ = membership
                 .refresh_server_urls(host.root_owner().clone(), update.server_urls)
                 .await?;
-            if membership.ephemeral && !public.borrow().relays.is_empty() {
+            if membership.ephemeral && !builtin_control_relays.is_empty() {
                 if transport.is_none() {
                     host.stop_remote_path(PathSource::ServerDefault);
                     transport = start_public(
@@ -1455,15 +1507,20 @@ async fn sync_directory(
                         &ingress,
                         stop,
                         &router,
-                        public.borrow().clone(),
+                        builtin_public(&public.borrow()),
                         initial.take(),
                         &[],
                     );
                 }
                 return Ok(Some(revision));
             }
+            let effective_public = if membership.ephemeral {
+                builtin_public(&public.borrow())
+            } else {
+                public.borrow().clone()
+            };
             let reconcile_public = membership.relay_urls != update.relay_urls
-                && public.borrow().relays.iter().any(|relay| {
+                && effective_public.relays.iter().any(|relay| {
                     membership.relay_urls.iter().any(|d| relay.matches_url(d))
                         != update.relay_urls.iter().any(|d| relay.matches_url(d))
                 });
@@ -1492,20 +1549,19 @@ async fn sync_directory(
                     &ingress,
                     stop,
                     &router,
-                    public.borrow().clone(),
+                    effective_public.clone(),
                     initial.take(),
                     &membership.relay_urls,
                 );
             }
             if transport.is_none() {
-                let config = public.borrow().clone();
                 let relays = membership.relays()?;
                 transport = Some(start_joined(
                     rooms,
                     host,
                     relays,
-                    config.relay_only
-                        && config
+                    effective_public.relay_only
+                        && effective_public
                             .relays
                             .iter()
                             .any(|r| membership.relay_urls.iter().any(|d| r.matches_url(d))),

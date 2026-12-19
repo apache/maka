@@ -5118,3 +5118,498 @@ async fn legacy_wildcard_relay_url_in_membership_heals_on_restart() {
     .await
     .expect("legacy_wildcard_relay_url_in_membership_heals_on_restart timed out");
 }
+
+#[tokio::test]
+async fn builtin_server_ignores_stale_self_relay_and_rejects_self_relay_update() {
+    use maka_host_runtime::application::host::remote_access::{
+        BuiltinServerBindMode, BuiltinServerConfig, BuiltinServerInviteRequest,
+        BuiltinServerInviteRole, BuiltinServerState, PathSource, RelayAuthUpdate,
+        RemoteAccessUpdate, RemoteRelayUpdate,
+    };
+    use maka_remote_pairing::RelayEndpoint;
+    use maka_remote_transport::{
+        TlsTrust,
+        maka_server::{HeartbeatRequest, MakaServerClient},
+    };
+
+    timeout(Duration::from_secs(90), async {
+        let sandbox = Sandbox::new().await.unwrap();
+        let (host_child, ready, client) = start_host(&sandbox).await;
+        let socket = Path::new(ready["socketPath"].as_str().unwrap());
+        let epoch = client.epoch();
+
+        let api_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let relay_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_port = relay_listener.local_addr().unwrap().port();
+        drop(api_listener);
+        drop(relay_listener);
+
+        // Pre-seed a stale Public Relay entry pointing at the built-in server's own loopback relay port.
+        let stale_self_relay = format!("http://127.0.0.1:{relay_port}/");
+        Client::update_remote_access(
+            socket,
+            epoch,
+            RemoteAccessUpdate {
+                enabled: true,
+                relay_only: false,
+                relays: vec![RemoteRelayUpdate {
+                    endpoint: RelayEndpoint {
+                        url: stale_self_relay.clone(),
+                        quic_port: None,
+                        cert_sha256: None,
+                    },
+                    ca_der_path: None,
+                    auth: RelayAuthUpdate::Keep,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+        let started = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Network,
+                extra_hosts: vec!["vpn.maka.test".into()],
+                allow_insecure_http: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.state, BuiltinServerState::Running);
+
+        // Host must stay on ServerDefault rather than activating ManualPublic against its own relay.
+        let mut server_connected = false;
+        for _ in 0..80 {
+            let status = Client::remote_access_status(socket, epoch, None)
+                .await
+                .unwrap();
+            if status.paths.iter().any(|p| {
+                p.source == PathSource::ServerDefault
+                    && matches!(
+                        p.status,
+                        maka_host_runtime::application::host::remote_access::ConnectionStatus::Connected
+                    )
+            }) {
+                assert!(
+                    status
+                        .paths
+                        .iter()
+                        .all(|p| p.source != PathSource::ManualPublic),
+                    "stale self-relay must not activate ManualPublic"
+                );
+                server_connected = true;
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            server_connected,
+            "ServerDefault must reach Connected even when stale self-relay is present"
+        );
+
+        // A remote peer reaching the built-in server via Tailscale/LAN Host header must receive the
+        // projected Tailscale relay URL on /health, /heartbeat, and /directory (never 127.0.0.1).
+        let invite = Client::builtin_server_invite(
+            socket,
+            epoch,
+            BuiltinServerInviteRequest {
+                role: BuiltinServerInviteRole::Host,
+                label: Some("Windows".into()),
+                ttl_secs: 300,
+                max_uses: 1,
+                control: false,
+                expected_instance_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            maka_remote_client::ServerProfile::from_url(&invite.invite_uri)
+                .unwrap()
+                .is_none(),
+            "stale self-relay must not be published as a ServerProfile control relay"
+        );
+
+        let api_addr: std::net::SocketAddr = format!("127.0.0.1:{api_port}").parse().unwrap();
+        let expected_vpn_relay = format!("http://vpn.maka.test:{relay_port}/");
+        let remote_client = MakaServerClient::new_with_local_override(
+            &format!("http://vpn.maka.test:{api_port}/"),
+            TlsTrust::System,
+            true,
+            Some(api_addr),
+        )
+        .unwrap();
+        let health = remote_client.health().await.unwrap();
+        assert_eq!(
+            health
+                .relay_urls
+                .iter()
+                .map(|r| r.url.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected_vpn_relay.as_str()]
+        );
+
+        let win_id = DeviceIdentity::generate().unwrap();
+        let win_root: maka_remote_transport::maka_server::RegisteredRootId =
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                .parse()
+                .unwrap();
+        let win_joined = remote_client
+            .join_host(&invite.token, &win_id, win_root, "Windows".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            win_joined
+                .relay_urls
+                .iter()
+                .map(|r| r.url.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected_vpn_relay.as_str()]
+        );
+        let hb = remote_client
+            .heartbeat(
+                &win_joined.host_token,
+                &HeartbeatRequest {
+                    relay_urls: win_joined.relay_urls.clone(),
+                    capabilities: vec!["native-peer".into()],
+                    since_revision: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            hb.relay_urls
+                .iter()
+                .map(|r| r.url.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected_vpn_relay.as_str()]
+        );
+
+        // Directory must project the Mac Host's own loopback relay to the remote caller's channel.
+        let mut projected_ok = false;
+        for _ in 0..80 {
+            let dir = remote_client
+                .directory(&win_joined.host_token)
+                .await
+                .unwrap();
+            if dir.hosts.iter().any(|h| {
+                h.root_id.as_str() != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    && h.relay_urls.iter().any(|r| r.url == expected_vpn_relay)
+            }) {
+                assert!(
+                    dir.hosts
+                        .iter()
+                        .all(|h| h.relay_urls.iter().all(|r| !r.url.contains("127.0.0.1"))),
+                    "projected directory must not retain loopback relay URLs: {:?}",
+                    dir.hosts
+                );
+                projected_ok = true;
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            projected_ok,
+            "remote caller must see the Mac Host projected onto its reachable channel, never 127.0.0.1"
+        );
+
+        // Interactively saving the built-in server's own loopback or advertised relay into Public Relay must be rejected.
+        for bad_url in [stale_self_relay, expected_vpn_relay] {
+            let err = match Client::update_remote_access(
+                socket,
+                epoch,
+                RemoteAccessUpdate {
+                    enabled: true,
+                    relay_only: false,
+                    relays: vec![RemoteRelayUpdate {
+                        endpoint: RelayEndpoint {
+                            url: bad_url.clone(),
+                            quic_port: None,
+                            cert_sha256: None,
+                        },
+                        ca_der_path: None,
+                        auth: RelayAuthUpdate::Keep,
+                    }],
+                },
+            )
+            .await
+            {
+                Ok(_) => panic!("saving own built-in relay {bad_url} must fail"),
+                Err(error) => error,
+            };
+            assert!(
+                err.contains("built-in Maka Server's own relay"),
+                "unexpected error for {bad_url}: {err}"
+            );
+        }
+        assert_eq!(
+            Client::builtin_server_status(socket, epoch)
+                .await
+                .unwrap()
+                .state,
+            BuiltinServerState::Running
+        );
+
+        drop(client);
+        stop(host_child).await;
+    })
+    .await
+    .expect("builtin_server_ignores_stale_self_relay_and_rejects_self_relay_update timed out");
+}
+
+#[tokio::test]
+async fn loopback_control_relay_is_never_handed_to_non_loopback_callers() {
+    use maka_remote_pairing::RelayEndpoint;
+    use maka_remote_transport::{
+        Relay, TlsTrust,
+        maka_server::{
+            HeartbeatRequest, InviteRequest, InviteRole, MakaServer, MakaServerClient,
+            MakaServerConfig, MakaServerLimits, WebGatewayLimits,
+        },
+        server::RelayServer,
+    };
+
+    timeout(Duration::from_secs(60), async {
+        let dir = tempfile::TempDir::new().unwrap();
+        let control_relay =
+            RelayServer::bind(Some("127.0.0.1:0".parse().unwrap()), None, None, None, None)
+                .await
+                .unwrap();
+        let control_url = format!("http://{}/", control_relay.http_addr().unwrap());
+        let control_ep = RelayEndpoint {
+            url: control_url.clone(),
+            quic_port: None,
+            cert_sha256: None,
+        };
+        let control = Relay::new(&control_ep, None, None).unwrap();
+
+        let tls = maka_remote_transport::server::RelayTls::self_signed(vec![
+            "127.0.0.1".into(),
+            "localhost".into(),
+            "vpn.maka.test".into(),
+        ])
+        .unwrap();
+        let pin = tls.cert_sha256();
+        let (server, ready) = MakaServer::bind_with_control_relays(
+            MakaServerConfig {
+                state_dir: dir.path().join("server"),
+                relay_http: Some(([127, 0, 0, 1], 0).into()),
+                relay_https: Some(([127, 0, 0, 1], 0).into()),
+                quic: None,
+                api_http: Some(([127, 0, 0, 1], 0).into()),
+                api_https: Some(([127, 0, 0, 1], 0).into()),
+                advertise_host: Some("vpn.maka.test".into()),
+                extra_advertise_hosts: Vec::new(),
+                credentials: Some(tls),
+                publish_pin: true,
+                relay_auth_token: Some("co-located-secret".into()),
+                admin_token: None,
+                notify_webhook: None,
+                limits: MakaServerLimits::default(),
+                web_origins: Vec::new(),
+                web_limits: WebGatewayLimits::default(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                updates: maka_remote_transport::maka_server::ServerUpdates::Development,
+                web_ui: None,
+                allow_insecure_http: false,
+            },
+            &[control],
+        )
+        .await
+        .unwrap();
+
+        let api_http_addr = ready.api_http_addr.unwrap();
+        let api_https_addr = ready.api_https_addr.unwrap();
+        let relay_https_port = ready.relay_https_addr.unwrap().port();
+        let expected_remote_relay = format!("https://vpn.maka.test:{relay_https_port}/");
+
+        // Loopback caller still receives the local loopback control relay and NO co-located auth token.
+        let local_client =
+            MakaServerClient::new(&format!("http://{api_http_addr}/"), TlsTrust::System).unwrap();
+        let local_health = local_client.health().await.unwrap();
+        assert_eq!(
+            local_health
+                .relay_urls
+                .iter()
+                .map(|r| r.url.as_str())
+                .collect::<Vec<_>>(),
+            vec![control_url.as_str()]
+        );
+        let local_inv = server
+            .inviter()
+            .create_invite(InviteRequest {
+                role: InviteRole::Host,
+                label: Some("LocalHost".into()),
+                ttl_secs: 300,
+                max_uses: 1,
+                control: false,
+            })
+            .await
+            .unwrap();
+        let local_id = DeviceIdentity::generate().unwrap();
+        let local_root: maka_remote_transport::maka_server::RegisteredRootId =
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                .parse()
+                .unwrap();
+        let local_joined = local_client
+            .join_host(&local_inv.token, &local_id, local_root.clone(), "LocalHost".into())
+            .await
+            .unwrap();
+        assert_eq!(local_joined.directory.relay_auth_token, None);
+
+        // Non-loopback caller must never be told to dial 127.0.0.1; it falls back to the co-located
+        // HTTPS relay AND receives the co-located relay_auth_token on join, heartbeat, and directory.
+        let remote_client = MakaServerClient::new_with_local_override(
+            &format!("https://vpn.maka.test:{}/", api_https_addr.port()),
+            TlsTrust::LeafSha256(pin),
+            false,
+            Some(api_https_addr),
+        )
+        .unwrap();
+        let remote_health = remote_client.health().await.unwrap();
+        assert_eq!(
+            remote_health
+                .relay_urls
+                .iter()
+                .map(|r| r.url.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected_remote_relay.as_str()]
+        );
+
+        let inv = server
+            .inviter()
+            .create_invite(InviteRequest {
+                role: InviteRole::Host,
+                label: Some("Windows".into()),
+                ttl_secs: 300,
+                max_uses: 1,
+                control: false,
+            })
+            .await
+            .unwrap();
+        let win_id = DeviceIdentity::generate().unwrap();
+        let win_root: maka_remote_transport::maka_server::RegisteredRootId =
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                .parse()
+                .unwrap();
+        let joined = remote_client
+            .join_host(&inv.token, &win_id, win_root.clone(), "Windows".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            joined
+                .relay_urls
+                .iter()
+                .map(|r| r.url.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected_remote_relay.as_str()]
+        );
+        assert_eq!(
+            joined.directory.relay_auth_token.as_deref(),
+            Some("co-located-secret")
+        );
+        let check_remote_hosts = |dir: &maka_remote_transport::maka_server::ServerDirectorySnapshot| {
+            let hosts = &dir.hosts;
+            assert!(
+                hosts
+                    .iter()
+                    .all(|h| h.relay_urls.iter().all(|r| !r.url.contains("127.0.0.1"))),
+                "non-loopback directory must never contain 127.0.0.1 control relay: {hosts:?}"
+            );
+            let local_entry = hosts
+                .iter()
+                .find(|h| h.root_id.as_str() == local_root.as_str())
+                .expect("LocalHost in directory");
+            assert!(
+                local_entry.relay_urls.is_empty(),
+                "host registered only on standalone loopback control relay must not get a fabricated co-located relay: {:?}",
+                local_entry.relay_urls
+            );
+            let win_entry = hosts
+                .iter()
+                .find(|h| h.root_id.as_str() == win_root.as_str())
+                .expect("Windows host in directory");
+            assert_eq!(
+                win_entry
+                    .relay_urls
+                    .iter()
+                    .map(|r| r.url.as_str())
+                    .collect::<Vec<_>>(),
+                vec![expected_remote_relay.as_str()]
+            );
+        };
+        check_remote_hosts(&joined.directory);
+
+        let hb = remote_client
+            .heartbeat(
+                &joined.host_token,
+                &HeartbeatRequest {
+                    relay_urls: joined.relay_urls.clone(),
+                    capabilities: vec!["native-peer".into()],
+                    since_revision: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            hb.relay_urls
+                .iter()
+                .map(|r| r.url.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected_remote_relay.as_str()]
+        );
+        assert_eq!(hb.relay_auth_token.as_deref(), Some("co-located-secret"));
+
+        let snapshot = remote_client.directory(&joined.host_token).await.unwrap();
+        assert_eq!(
+            snapshot.relay_auth_token.as_deref(),
+            Some("co-located-secret")
+        );
+        check_remote_hosts(&snapshot);
+
+        // If LocalHost also advertises an external relay alongside the loopback control relay,
+        // non-loopback directory readers strip 127.0.0.1 while preserving the external relay.
+        let external_relay = RelayEndpoint {
+            url: "https://relay.example.com/".into(),
+            quic_port: None,
+            cert_sha256: None,
+        };
+        local_client
+            .heartbeat(
+                &local_joined.host_token,
+                &HeartbeatRequest {
+                    relay_urls: vec![control_ep.clone(), external_relay.clone()],
+                    capabilities: vec!["native-peer".into()],
+                    since_revision: None,
+                },
+            )
+            .await
+            .unwrap();
+        let dir_after = remote_client.directory(&joined.host_token).await.unwrap();
+        let local_after = dir_after
+            .hosts
+            .iter()
+            .find(|h| h.root_id.as_str() == local_root.as_str())
+            .expect("LocalHost in directory");
+        assert_eq!(
+            local_after
+                .relay_urls
+                .iter()
+                .map(|r| r.url.as_str())
+                .collect::<Vec<_>>(),
+            vec!["https://relay.example.com/"]
+        );
+
+        server.shutdown().await.unwrap();
+        control_relay.shutdown().await.unwrap();
+    })
+    .await
+    .expect("loopback_control_relay_is_never_handed_to_non_loopback_callers timed out");
+}
