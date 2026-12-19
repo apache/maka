@@ -241,6 +241,29 @@ test('does not misclassify single-column CSV whose header contains semicolon or 
   assert.deepEqual(parsedHeaderOnly.headers, ['a', 'b', 'c']);
 });
 
+test('detects delimiter when a quoted field extends past the 24-line sample', () => {
+  for (const linesInNote of [23, 24, 30]) {
+    const note = Array.from({ length: linesInNote }, () => 'line').join('\n');
+    const parsed = parseCsvText(`id;note;score\n1;"${note}";98\n2;ok;95\n`, {
+      fileName: 'scores.csv',
+    });
+    assert.equal(parsed.delimiter, ';', `delimiter for ${linesInNote}-line note`);
+    assert.deepEqual(parsed.headers, ['id', 'note', 'score']);
+    assert.equal(parsed.columnCount, 3);
+    assert.equal(parsed.rowCount, 2);
+    assert.equal(parsed.rows[0][2], '98');
+    assert.equal(parsed.rows[1][0], '2');
+  }
+
+  const tabNote = Array.from({ length: 24 }, () => 'line').join('\n');
+  const tabParsed = parseCsvText(`id\tnote\tscore\n1\t"${tabNote}"\t98\n2\tok\t95\n`, {
+    fileName: 'scores.csv',
+  });
+  assert.equal(tabParsed.delimiter, '\t');
+  assert.deepEqual(tabParsed.headers, ['id', 'note', 'score']);
+  assert.equal(tabParsed.rows[0][2], '98');
+});
+
 test('reuses sampled lines without double-materializing line 0 and caps oversized fields safely', () => {
   // Exact maxFieldChars boundary is not truncated; +1 is truncated with ellipsis and reports max_field_chars.
   const exact = parseCsvText('k,v\n1,0123456789\n', { maxFieldChars: 10 });

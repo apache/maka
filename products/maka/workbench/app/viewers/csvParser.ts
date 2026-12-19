@@ -217,10 +217,11 @@ function countSampleRecords(sampleChunks: readonly string[], delimiter: CsvDelim
     }
   }
 
-  // Drop an incomplete tail record cut off by DETECT_MAX_BYTES unless no record finished yet,
-  // otherwise a wide first data row would poison multi-row consistency scoring.
+  // Drop an incomplete tail record cut off by the sampling line or byte budget unless no record
+  // has finished yet; a tail still inside a quoted field continues past the sample and must not be
+  // counted as a short row, otherwise multi-row consistency scoring rejects the real delimiter.
   if (counts.length < DETECT_MAX_RECORDS && (!byteLimitHit || counts.length === 0)) {
-    if (state === 'unquoted' || state === 'quoted' || state === 'after_quote') {
+    if (state === 'unquoted' || state === 'after_quote') {
       fieldCount += 1;
       finishRecord();
     } else if (state === 'field_start' && (fieldCount > 0 || recordHasContent)) {
