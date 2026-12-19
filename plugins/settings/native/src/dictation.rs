@@ -17,18 +17,16 @@
  * under the License.
  */
 
-use crate::contract::{DictationConnection, DictationInput};
-use crate::preferences::{DictationChoice, DictationResolved};
+use crate::contract::{
+    DictationChoice, DictationConnection, DictationInput, DictationResolved, DictationStatus,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use maka_agent_facts::configuration::policy::{
-    DictationAudioDestination, DictationBackendKind, DictationExecutionSite, DictationPolicy,
-    DictationProtocol, DictationRecognitionMode, DictationTarget, MAX_DICTATION_LANGUAGE_CHARS,
-    MAX_DICTATION_MODEL_CHARS, MAX_DICTATION_PROMPT_CHARS, normalize_dictation_optional_value,
+    DictationAudioDestination, DictationPolicy, DictationProtocol, DictationTarget,
+    MAX_DICTATION_LANGUAGE_CHARS, MAX_DICTATION_MODEL_CHARS, MAX_DICTATION_PROMPT_CHARS,
+    normalize_dictation_optional_value,
 };
-use maka_agent_facts::configuration::{
-    ConnectionCatalogEntry, ConnectionCredentialKind, ConnectionVersionBasis, CredentialLocator,
-    CredentialVaultQueryResult,
-};
+use maka_agent_facts::configuration::{ConnectionCatalogEntry, ConnectionVersionBasis};
 use maka_config::ConfigurationStore;
 use maka_plugin_core::scope::Scope;
 use maka_providers::AudioTranscriptionProtocol;
@@ -674,43 +672,43 @@ fn choice_blocked_reason(
     }
 }
 
-fn connection_endpoint_metadata(row: &ConnectionCatalogEntry) -> (bool, Option<String>) {
+fn connection_endpoint_metadata(
+    row: &ConnectionCatalogEntry,
+) -> (Option<DictationAudioDestination>, Option<String>) {
     let Some(base_url) = row.configuration.get("baseUrl").and_then(Value::as_str) else {
-        return (false, None);
+        return (None, None);
     };
     let Ok(parsed) = parse_trusted_base_url(base_url) else {
-        return (false, None);
+        return (None, None);
     };
-    (is_loopback_url(&parsed), endpoint_host_display(base_url))
+    let destination = if is_loopback_url(&parsed) {
+        Some(DictationAudioDestination::HostLoopback)
+    } else if parsed.scheme() == "https" {
+        Some(DictationAudioDestination::RemoteEndpoint)
+    } else {
+        None
+    };
+    (destination, endpoint_host_display(base_url))
 }
 
-pub(crate) async fn choices_and_resolved(
-    store: &ConfigurationStore,
-    policy: &DictationPolicy,
-) -> Result<(Vec<DictationChoice>, Option<DictationResolved>), String> {
-    let catalog = store
-        .catalog()
+/// On-demand dictation status query backed by a single atomic SQLite read
+/// (policy + connection catalog + batched provider credential presence).
+pub async fn dictation_status(store: &ConfigurationStore) -> Result<DictationStatus, String> {
+    let snapshot = store
+        .dictation_catalog_snapshot()
         .await
         .map_err(|_| "settings_store_unavailable")?;
     let mut choices = Vec::new();
-    for row in &catalog.connections {
+    for row in &snapshot.connections {
         let Some(classified) = classify_connection(row) else {
             continue;
         };
-        let status = store
-            .credential_status(CredentialLocator::Connection {
-                connection_id: row.connection_id.clone(),
-                kind: ConnectionCredentialKind::Provider,
-            })
-            .await
-            .map_err(|_| "settings_store_unavailable")?;
-        let has_credential = matches!(
-            status,
-            CredentialVaultQueryResult::Status { status } if status.basis().is_some()
-        );
+        let has_credential = snapshot
+            .provider_credential_ids
+            .contains(&row.connection_id);
         let blocked_reason = choice_blocked_reason(
             classified.is_loopback,
-            policy.allow_loopback,
+            snapshot.policy.allow_loopback,
             classified.api_key_required,
             has_credential,
         );
@@ -724,11 +722,7 @@ pub(crate) async fn choices_and_resolved(
             supported_protocols: classified.supported_protocols,
             default_protocol: classified.default_protocol,
             default_model: classified.default_model,
-            backend_kind: DictationBackendKind::Connection,
-            execution_site: DictationExecutionSite::SettingsHost,
             audio_destination: classified.audio_destination,
-            recognition_mode: DictationRecognitionMode::Batch,
-            is_loopback: classified.is_loopback,
             endpoint_host: classified.endpoint_host,
             has_credential,
             api_key_required: classified.api_key_required,
@@ -737,8 +731,18 @@ pub(crate) async fn choices_and_resolved(
         });
     }
 
-    let resolved = resolve_policy_choice(policy, &catalog.connections, &choices);
-    Ok((choices, resolved))
+    let resolved = resolve_policy_choice(&snapshot.policy, &snapshot.connections, &choices);
+    Ok(DictationStatus {
+        revision: snapshot.policy_revision,
+        policy: snapshot.policy,
+        choices,
+        resolved,
+    })
+}
+
+pub(crate) async fn dictation_status_json(store: &ConfigurationStore) -> Result<Value, String> {
+    let status = dictation_status(store).await?;
+    crate::connections::encode(status)
 }
 
 fn choice_auto_runnable(choice: &DictationChoice) -> bool {
@@ -796,11 +800,7 @@ fn resolve_policy_choice(
                 basis: Some(choice.basis.clone()),
                 protocol: *protocol,
                 model: effective_model,
-                backend_kind: choice.backend_kind,
-                execution_site: choice.execution_site,
                 audio_destination: Some(choice.audio_destination),
-                recognition_mode: choice.recognition_mode,
-                is_loopback: choice.is_loopback,
                 endpoint_host: choice.endpoint_host.clone(),
                 ready: blocked_reason.is_none(),
                 blocked_reason,
@@ -813,7 +813,7 @@ fn resolve_policy_choice(
             .iter()
             .find(|item| item.connection_id == *connection_id)
         {
-            let (is_loopback, endpoint_host) = connection_endpoint_metadata(row);
+            let (audio_destination, endpoint_host) = connection_endpoint_metadata(row);
             let blocked_reason = if !row.enabled {
                 "connection_disabled"
             } else {
@@ -829,11 +829,7 @@ fn resolve_policy_choice(
                 }),
                 protocol: *protocol,
                 model: requested_model,
-                backend_kind: DictationBackendKind::Connection,
-                execution_site: DictationExecutionSite::SettingsHost,
-                audio_destination: None,
-                recognition_mode: DictationRecognitionMode::Batch,
-                is_loopback,
+                audio_destination,
                 endpoint_host,
                 ready: false,
                 blocked_reason: Some(blocked_reason.into()),
@@ -847,11 +843,7 @@ fn resolve_policy_choice(
             basis: None,
             protocol: *protocol,
             model: requested_model,
-            backend_kind: DictationBackendKind::Connection,
-            execution_site: DictationExecutionSite::SettingsHost,
             audio_destination: None,
-            recognition_mode: DictationRecognitionMode::Batch,
-            is_loopback: false,
             endpoint_host: None,
             ready: false,
             blocked_reason: Some("connection_missing".into()),
@@ -871,11 +863,7 @@ fn resolve_policy_choice(
             basis: Some(choice.basis.clone()),
             protocol: choice.default_protocol,
             model: choice.default_model.clone(),
-            backend_kind: choice.backend_kind,
-            execution_site: choice.execution_site,
             audio_destination: Some(choice.audio_destination),
-            recognition_mode: choice.recognition_mode,
-            is_loopback: choice.is_loopback,
             endpoint_host: choice.endpoint_host.clone(),
             ready: true,
             blocked_reason: None,
@@ -887,36 +875,28 @@ fn resolve_policy_choice(
 /// V1 compatibility endpoint: strictly preserves the official DeepSeek-only contract
 /// consumed by existing clients (including iOS DeepSeek consent UX).
 pub(crate) async fn dictation_connections(store: &ConfigurationStore) -> Result<Value, String> {
-    let catalog = store
-        .catalog()
+    let snapshot = store
+        .dictation_catalog_snapshot()
         .await
         .map_err(|_| "Could not read model connections")?;
-    let mut options = Vec::new();
-    for row in catalog
+    let options: Vec<DictationConnection> = snapshot
         .connections
         .into_iter()
-        .filter(|row| row.enabled && official_deepseek(row))
-    {
-        let status = store
-            .credential_status(CredentialLocator::Connection {
-                connection_id: row.connection_id.clone(),
-                kind: ConnectionCredentialKind::Provider,
-            })
-            .await
-            .map_err(|_| "Could not read credential status")?;
-        if matches!(
-            status,
-            CredentialVaultQueryResult::Status { status } if status.basis().is_some()
-        ) {
-            options.push(DictationConnection {
-                name: row.name,
-                basis: ConnectionVersionBasis {
-                    connection_id: row.connection_id,
-                    revision: row.revision,
-                },
-            });
-        }
-    }
+        .filter(|row| {
+            row.enabled
+                && official_deepseek(row)
+                && snapshot
+                    .provider_credential_ids
+                    .contains(&row.connection_id)
+        })
+        .map(|row| DictationConnection {
+            name: row.name,
+            basis: ConnectionVersionBasis {
+                connection_id: row.connection_id,
+                revision: row.revision,
+            },
+        })
+        .collect();
     crate::connections::encode(options)
 }
 
@@ -1034,6 +1014,11 @@ pub async fn transcribe_inner(
     };
 
     let encoded_audio = input.audio;
+    if encoded_audio.is_empty() || encoded_audio.len() > BatchAudio::max_base64_len(protocol) {
+        return Err(TranscriptionError::InvalidAudio(
+            "Invalid WAV recording".into(),
+        ));
+    }
     let audio =
         tokio::task::spawn_blocking(move || BatchAudio::from_base64_wav(&encoded_audio, protocol))
             .await
@@ -1074,7 +1059,9 @@ mod tests {
     use super::*;
     use maka_agent_facts::configuration::policy::{NetworkProxy, ProxyProtocol};
     use maka_agent_facts::configuration::{
-        CatalogMutationResult, ConnectionCredentialTarget, RemoveCatalogConnectionInput,
+        CatalogMutationResult, ConnectionCredentialKind, ConnectionCredentialTarget,
+        CredentialLocator, CredentialMutationResult, CredentialVaultQueryResult,
+        DeleteCredentialInput, RemoveCatalogConnectionInput,
     };
     use maka_agent_facts::oauth::{LoginStart, Target as OAuthTarget};
     use maka_agent_facts::provider::{AuthenticationInput, Credential as ProviderCredential};
@@ -1525,12 +1512,15 @@ mod tests {
 
         // New choices list contains ONLY explicit ASR providers (DeepSeek, OpenAI, custom openai-compatible).
         // Non-ASR providers (tencent-coding-plan, openrouter, ollama) are excluded.
-        let policy = store.runtime_policy().await.unwrap().policy.dictation;
-        let (choices, resolved) = choices_and_resolved(&store, &policy).await.unwrap();
-        let names: Vec<&str> = choices.iter().map(|c| c.provider_name.as_str()).collect();
+        let status = dictation_status(&store).await.unwrap();
+        let names: Vec<&str> = status
+            .choices
+            .iter()
+            .map(|c| c.provider_name.as_str())
+            .collect();
         assert_eq!(names, vec!["deepseek", "openai", "openai-compatible"]);
         // Multiple ready runnable choices with policy.target == None -> no silent auto-pick.
-        assert!(resolved.is_none());
+        assert!(status.resolved.is_none());
     }
 
     #[tokio::test]
@@ -1571,11 +1561,15 @@ mod tests {
             )
             .await
             .unwrap();
-        let policy = store.runtime_policy().await.unwrap().policy.dictation;
-        let (_, resolved) = choices_and_resolved(&store, &policy).await.unwrap();
-        let resolved = resolved.expect("explicit target must stay pinned");
+        let status = dictation_status(&store).await.unwrap();
+        assert_eq!(status.revision, 1);
+        let resolved = status.resolved.expect("explicit target must stay pinned");
         assert_eq!(resolved.connection_id, lb.connection_id);
         assert!(!resolved.ready);
+        assert_eq!(
+            resolved.audio_destination,
+            Some(DictationAudioDestination::HostLoopback)
+        );
         assert_eq!(
             resolved.blocked_reason.as_deref(),
             Some("loopback_not_authorized")
@@ -1598,9 +1592,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let policy = store.runtime_policy().await.unwrap().policy.dictation;
-        let (_, resolved) = choices_and_resolved(&store, &policy).await.unwrap();
-        let resolved = resolved.unwrap();
+        let resolved = dictation_status(&store).await.unwrap().resolved.unwrap();
         assert!(resolved.ready);
         assert_eq!(
             resolved.audio_destination,
@@ -1624,10 +1616,17 @@ mod tests {
         else {
             panic!("expected committed disable update");
         };
-        let (_, resolved) = choices_and_resolved(&store, &policy).await.unwrap();
-        let resolved = resolved.expect("disabled target must fail closed, not return None");
+        let resolved = dictation_status(&store)
+            .await
+            .unwrap()
+            .resolved
+            .expect("disabled target must fail closed, not return None");
         assert_eq!(resolved.connection_id, lb.connection_id);
         assert!(!resolved.ready);
+        assert_eq!(
+            resolved.audio_destination,
+            Some(DictationAudioDestination::HostLoopback)
+        );
         assert_eq!(
             resolved.blocked_reason.as_deref(),
             Some("connection_disabled")
@@ -1641,10 +1640,14 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(removed, CatalogMutationResult::Committed { .. }));
-        let (_, resolved) = choices_and_resolved(&store, &policy).await.unwrap();
-        let resolved = resolved.expect("deleted target must fail closed, not return None");
+        let resolved = dictation_status(&store)
+            .await
+            .unwrap()
+            .resolved
+            .expect("deleted target must fail closed, not return None");
         assert_eq!(resolved.connection_id, lb.connection_id);
         assert!(resolved.basis.is_none());
+        assert!(resolved.audio_destination.is_none());
         assert!(!resolved.ready);
         assert_eq!(
             resolved.blocked_reason.as_deref(),
@@ -1676,12 +1679,11 @@ mod tests {
             )
             .await
             .unwrap();
-        let policy = store.runtime_policy().await.unwrap().policy.dictation;
-        let (choices, resolved) = choices_and_resolved(&store, &policy).await.unwrap();
-        assert_eq!(choices.len(), 1);
-        assert!(choices[0].default_model.is_none());
+        let status = dictation_status(&store).await.unwrap();
+        assert_eq!(status.choices.len(), 1);
+        assert!(status.choices[0].default_model.is_none());
         assert!(
-            resolved.is_none(),
+            status.resolved.is_none(),
             "connection with no default model must not auto-resolve as ready"
         );
 
@@ -1702,9 +1704,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let policy = store.runtime_policy().await.unwrap().policy.dictation;
-        let (_, resolved) = choices_and_resolved(&store, &policy).await.unwrap();
-        let resolved = resolved.unwrap();
+        let resolved = dictation_status(&store).await.unwrap().resolved.unwrap();
         assert!(!resolved.ready);
         assert_eq!(resolved.blocked_reason.as_deref(), Some("missing_model"));
     }
@@ -1887,6 +1887,230 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_chunked_response_body_without_content_length_is_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(header.as_bytes()).await;
+            let chunk = vec![b'x'; 64 * 1024];
+            let chunk_header = format!("{:x}\r\n", chunk.len());
+            let chunks_needed = (MAX_TRANSCRIPTION_RESPONSE_BYTES / chunk.len()) + 2;
+            for _ in 0..chunks_needed {
+                if socket.write_all(chunk_header.as_bytes()).await.is_err() {
+                    break;
+                }
+                if socket.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                if socket.write_all(b"\r\n").await.is_err() {
+                    break;
+                }
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+        });
+
+        let (_temp, store) = test_store().await;
+        let lb = add_api_connection(
+            &store,
+            "Chunked Oversized Local",
+            "openai-compatible",
+            &format!("http://{addr}/v1"),
+            None,
+        )
+        .await;
+        store
+            .set_dictation(
+                0,
+                DictationPolicy {
+                    target: Some(DictationTarget::Connection {
+                        connection_id: lb.connection_id.clone(),
+                        protocol: DictationProtocol::OpenaiAudioTranscriptions,
+                        model: Some("whisper-1".into()),
+                    }),
+                    allow_loopback: true,
+                    language: None,
+                    prompt: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let err = transcribe_inner(
+            &store,
+            DictationInput {
+                connection: lb,
+                audio: sample_wav_b64(),
+                protocol: None,
+                model: None,
+                language: None,
+                prompt: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "dictation_invalid_response");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn transcribe_inner_rejects_empty_and_oversized_base64_before_blocking_decode() {
+        let (_temp, store) = test_store().await;
+        let lb = add_api_connection(
+            &store,
+            "Local Whisper",
+            "openai-compatible",
+            "http://127.0.0.1:8000/v1",
+            None,
+        )
+        .await;
+        store
+            .set_dictation(
+                0,
+                DictationPolicy {
+                    target: Some(DictationTarget::Connection {
+                        connection_id: lb.connection_id.clone(),
+                        protocol: DictationProtocol::OpenaiAudioTranscriptions,
+                        model: Some("whisper-1".into()),
+                    }),
+                    allow_loopback: true,
+                    language: None,
+                    prompt: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let empty_err = transcribe_inner(
+            &store,
+            DictationInput {
+                connection: lb.clone(),
+                audio: String::new(),
+                protocol: None,
+                model: None,
+                language: None,
+                prompt: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(empty_err.code(), "dictation_invalid_audio");
+
+        let oversized_err = transcribe_inner(
+            &store,
+            DictationInput {
+                connection: lb,
+                audio: "A".repeat(MAX_DICTATION_AUDIO_BASE64_CHARS + 4),
+                protocol: None,
+                model: None,
+                language: None,
+                prompt: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(oversized_err.code(), "dictation_invalid_audio");
+    }
+
+    #[tokio::test]
+    async fn dictation_status_reflects_deleted_credential_immediately_and_preferences_omits_dynamic_fields()
+     {
+        let (_temp, store) = test_store().await;
+        let oa = add_api_connection(
+            &store,
+            "OpenAI Cloud",
+            "openai",
+            "https://api.openai.com/v1",
+            Some("sk-oa-live"),
+        )
+        .await;
+        store
+            .set_dictation(
+                0,
+                DictationPolicy {
+                    target: Some(DictationTarget::Connection {
+                        connection_id: oa.connection_id.clone(),
+                        protocol: DictationProtocol::OpenaiAudioTranscriptions,
+                        model: None,
+                    }),
+                    allow_loopback: false,
+                    language: None,
+                    prompt: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let before = dictation_status(&store).await.unwrap();
+        assert_eq!(before.revision, 1);
+        assert!(before.resolved.as_ref().unwrap().ready);
+        assert!(before.choices[0].has_credential);
+
+        // Delete the provider API key -> on-demand dictationStatus immediately reflects fail-closed missing_credential.
+        let locator = CredentialLocator::Connection {
+            connection_id: oa.connection_id.clone(),
+            kind: ConnectionCredentialKind::Provider,
+        };
+        let CredentialVaultQueryResult::Status { status } =
+            store.credential_status(locator).await.unwrap()
+        else {
+            panic!("expected credential status");
+        };
+        let basis = status.basis().expect("configured credential basis");
+        let oa_row = store
+            .catalog()
+            .await
+            .unwrap()
+            .connections
+            .into_iter()
+            .find(|row| row.connection_id == oa.connection_id)
+            .unwrap();
+        let deleted = store
+            .delete_credential(DeleteCredentialInput {
+                expected: basis,
+                expected_connection: Some(ConnectionCredentialTarget {
+                    connection_id: oa_row.connection_id,
+                    revision: oa_row.revision,
+                    slug: oa_row.slug,
+                    provider: oa_row.provider,
+                    configuration: oa_row.configuration,
+                }),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            deleted,
+            CredentialMutationResult::Committed { .. }
+        ));
+
+        let after = dictation_status(&store).await.unwrap();
+        assert!(!after.choices[0].has_credential);
+        let resolved = after.resolved.expect("target stays pinned fail-closed");
+        assert!(!resolved.ready);
+        assert_eq!(
+            resolved.blocked_reason.as_deref(),
+            Some("missing_credential")
+        );
+
+        // assistantPreferences carries persisted dictation policy only (no stale dynamic dictationChoices/dictationResolved).
+        let prefs_value = crate::preferences::read(
+            &store,
+            &maka_providers::catalog::Snapshot::bundled().unwrap(),
+            maka_agent_facts::language::LanguagePreference::Auto,
+            maka_agent_facts::language::Language::EN,
+            json!({}),
+        )
+        .await
+        .unwrap();
+        assert!(prefs_value.get("dictation").is_some());
+        assert!(prefs_value.get("dictationChoices").is_none());
+        assert!(prefs_value.get("dictationResolved").is_none());
+    }
+
+    #[tokio::test]
     async fn oauth_connection_is_excluded_from_dictation_choices() {
         let (_temp, store) = test_store().await;
         let _oauth = add_api_connection(
@@ -1897,9 +2121,8 @@ mod tests {
             None,
         )
         .await;
-        let policy = store.runtime_policy().await.unwrap().policy.dictation;
-        let (choices, resolved) = choices_and_resolved(&store, &policy).await.unwrap();
-        assert!(choices.is_empty());
-        assert!(resolved.is_none());
+        let status = dictation_status(&store).await.unwrap();
+        assert!(status.choices.is_empty());
+        assert!(status.resolved.is_none());
     }
 }

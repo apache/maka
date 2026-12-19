@@ -102,6 +102,15 @@ pub(crate) async fn dictation_connections(store: &ConfigurationStore) -> Result<
     crate::dictation::dictation_connections(store).await
 }
 
+pub(crate) async fn dictation_status(
+    store: &ConfigurationStore,
+    input: Value,
+) -> Result<Value, String> {
+    let _: crate::preferences::Read =
+        serde_json::from_value(input).map_err(|_| "settings_input_invalid")?;
+    crate::dictation::dictation_status_json(store).await
+}
+
 pub(crate) async fn transcribe(
     store: &ConfigurationStore,
     input: DictationInput,

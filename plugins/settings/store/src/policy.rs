@@ -35,6 +35,14 @@ pub struct MemoryAuthority {
     _guard: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
+#[derive(Clone, Debug)]
+pub struct DictationCatalogSnapshot {
+    pub policy_revision: u64,
+    pub policy: maka_agent_facts::configuration::policy::DictationPolicy,
+    pub connections: Vec<maka_agent_facts::configuration::ConnectionCatalogEntry>,
+    pub provider_credential_ids: std::collections::BTreeSet<String>,
+}
+
 impl ConfigurationStore {
     fn policy_root(&self) -> Result<std::sync::Arc<maka_event_log::root::RootOwner>> {
         self.owner
@@ -319,6 +327,23 @@ impl ConfigurationStore {
         };
         self.update_policy(expected_revision, move |policy| policy.dictation = value)
             .await
+    }
+
+    /// Reads the dictation policy, connection catalog, and provider credential
+    /// presence atomically in a single deferred SQLite transaction.
+    pub async fn dictation_catalog_snapshot(&self) -> Result<DictationCatalogSnapshot> {
+        self.transaction(TransactionMode::Deferred, |tx| {
+            let runtime = read(tx)?;
+            let catalog = crate::catalog::read(tx)?;
+            let provider_credential_ids = crate::vault::provider_credential_connection_ids(tx)?;
+            Ok(DictationCatalogSnapshot {
+                policy_revision: runtime.revision,
+                policy: runtime.policy.dictation,
+                connections: catalog.connections,
+                provider_credential_ids,
+            })
+        })
+        .await
     }
 
     pub async fn set_shell(

@@ -145,31 +145,10 @@ pub enum DictationProtocol {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-#[schemars(rename = "DictationBackendKind")]
-pub enum DictationBackendKind {
-    Connection,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename = "DictationExecutionSite")]
-pub enum DictationExecutionSite {
-    SettingsHost,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
 #[schemars(rename = "DictationAudioDestination")]
 pub enum DictationAudioDestination {
     HostLoopback,
     RemoteEndpoint,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename = "DictationRecognitionMode")]
-pub enum DictationRecognitionMode {
-    Batch,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
