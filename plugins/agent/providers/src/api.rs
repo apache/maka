@@ -49,6 +49,21 @@ pub use output::fixed_thinking_tokens;
 
 pub const ID: &str = "maka.providers";
 
+/// Strips legacy saved custom headers that are now managed per-request or
+/// per-session by an API provider (currently Command Code's
+/// `CommandCode-Session-Id`), so the provider-generated value takes precedence
+/// without triggering a header-merge conflict.
+pub fn strip_managed_request_headers(
+    provider_id: &str,
+    headers: &mut std::collections::BTreeMap<String, String>,
+) {
+    if provider_id == "commandcode" {
+        headers.retain(|name, _| {
+            !name.eq_ignore_ascii_case(authentication::COMMANDCODE_SESSION_ID_HEADER)
+        });
+    }
+}
+
 /// Catalog metadata and configured execution choices remain distinct: `info`
 /// contains model facts; thinking policy includes the user's overrides.
 pub struct ModelMetadata {
@@ -373,10 +388,17 @@ impl Provider for ApiProvider {
         &self,
         connection: Connection,
         credential: Option<maka_agent_facts::provider::Credential>,
-        _: String,
+        session_id: String,
     ) -> BoxFuture<'_, Result<maka_agent_ports::model::Credentials, Error>> {
         Box::pin(async move {
             Configuration::read(&connection.configuration)?;
+            if self.id == "commandcode" {
+                return authentication::authorize_commandcode(
+                    self.facts.auth_kind,
+                    credential,
+                    &session_id,
+                );
+            }
             authentication::authorize(self.facts.auth_kind, credential)
         })
     }
@@ -414,5 +436,313 @@ impl Provider for ApiProvider {
         context: maka_agent_ports::provider::Context,
     ) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move { effects::verify(self, request, context).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_ports::model::{
+        Connect, Credentials, Error as ModelError, Socket, TextStream, Transport,
+    };
+    use maka_agent_ports::provider::{Context, Verification, authentication::Credential};
+    use maka_capabilities::http;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use tokio_util::sync::CancellationToken;
+
+    struct CaptureTransport {
+        requests: Mutex<Vec<http::Request>>,
+    }
+
+    struct EmptyBody;
+
+    impl http::Body for EmptyBody {
+        fn next(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, http::Error>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn cancel(&self) {}
+
+        fn close(&self) -> BoxFuture<'_, Result<(), http::Error>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl Transport for CaptureTransport {
+        fn identity(&self) -> u64 {
+            1
+        }
+
+        fn request(
+            &self,
+            request: http::Request,
+            _cancellation: CancellationToken,
+        ) -> BoxFuture<'_, Result<http::Response, ModelError>> {
+            let url = request.url.clone();
+            self.requests.lock().unwrap().push(request);
+            Box::pin(async move {
+                Ok(http::Response {
+                    head: http::Head {
+                        status: 200,
+                        url,
+                        headers: vec![],
+                    },
+                    body: Arc::new(EmptyBody),
+                })
+            })
+        }
+
+        fn connect(&self, _: Connect) -> BoxFuture<'_, Result<Arc<dyn Socket>, ModelError>> {
+            Box::pin(async { Err(ModelError::Adapter("unexpected WebSocket".into())) })
+        }
+
+        fn send_text(
+            &self,
+            _: Arc<dyn Socket>,
+            _: TextStream,
+        ) -> BoxFuture<'_, Result<(), ModelError>> {
+            Box::pin(async { Err(ModelError::Adapter("unexpected WebSocket".into())) })
+        }
+    }
+
+    fn definition(provider: &str) -> Definition {
+        let snapshot = Arc::new(crate::catalog::Snapshot::bundled().unwrap());
+        ApiProviders::definition(provider, snapshot).unwrap()
+    }
+
+    #[tokio::test]
+    async fn commandcode_authorize_emits_and_validates_session_id_header() {
+        let commandcode = definition("commandcode");
+        let connection = Connection {
+            id: "commandcode-conn".into(),
+            revision: 1,
+            configuration: commandcode
+                .configure(json!({"baseUrl": "https://api.commandcode.ai/provider/v1"}))
+                .unwrap(),
+        };
+        let credential = Some(Credential {
+            secret: "sk-cc-test".into(),
+            refresh_at: None,
+        });
+        let maka_session = format!("ma_{}_{}", "a".repeat(64), "b".repeat(32));
+
+        let credentials = commandcode
+            .authorize(connection.clone(), credential.clone(), maka_session.clone())
+            .await
+            .unwrap();
+        let Credentials::RequestHeaders(headers) = credentials else {
+            panic!("expected Command Code authorize to return RequestHeaders");
+        };
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Bearer sk-cc-test")
+        );
+        assert_eq!(
+            headers.get("commandcode-session-id").map(String::as_str),
+            Some(maka_session.as_str())
+        );
+
+        let max_session = "x".repeat(256);
+        let max_credentials = commandcode
+            .authorize(connection.clone(), credential.clone(), max_session.clone())
+            .await
+            .unwrap();
+        assert!(matches!(
+            max_credentials,
+            Credentials::RequestHeaders(ref headers)
+                if headers.get("commandcode-session-id").map(String::as_str)
+                    == Some(max_session.as_str())
+        ));
+
+        let missing_auth = commandcode
+            .authorize(connection.clone(), None, maka_session.clone())
+            .await;
+        assert!(matches!(missing_auth, Err(Error::AuthenticationRequired)));
+
+        let overlong = "x".repeat(257);
+        for invalid in [
+            "",
+            "   ",
+            " sess",
+            "sess ",
+            "a\nb",
+            "a\tb",
+            "会话",
+            overlong.as_str(),
+        ] {
+            let err = commandcode
+                .authorize(connection.clone(), credential.clone(), invalid.into())
+                .await;
+            assert!(
+                matches!(err, Err(Error::Invalid(_))),
+                "expected invalid session id error for {invalid:?}"
+            );
+        }
+
+        let openai = definition("openai");
+        let openai_conn = Connection {
+            id: "openai-conn".into(),
+            revision: 1,
+            configuration: openai
+                .configure(json!({"baseUrl": "https://api.openai.com/v1"}))
+                .unwrap(),
+        };
+        let openai_creds = openai
+            .authorize(openai_conn, credential, maka_session)
+            .await
+            .unwrap();
+        assert!(matches!(
+            openai_creds,
+            Credentials::ApiKey(ref key) if key == "sk-cc-test"
+        ));
+    }
+
+    #[tokio::test]
+    async fn commandcode_verify_attaches_session_id_and_replaces_legacy_custom_session_id_header() {
+        let commandcode = definition("commandcode");
+        let connection = Connection {
+            id: "commandcode-conn".into(),
+            revision: 1,
+            configuration: commandcode
+                .configure(json!({"baseUrl": "https://api.commandcode.ai/provider/v1"}))
+                .unwrap(),
+        };
+        let credential = Some(Credential {
+            secret: "sk-cc-test".into(),
+            refresh_at: None,
+        });
+        let transport = Arc::new(CaptureTransport {
+            requests: Mutex::new(vec![]),
+        });
+        let context = || Context {
+            transport: transport.clone(),
+            cancellation: CancellationToken::new(),
+            interaction: None,
+        };
+
+        for _ in 0..2 {
+            commandcode
+                .verify(
+                    Verification {
+                        connection: connection.clone(),
+                        credential: credential.clone(),
+                        request_headers: Default::default(),
+                        model: ModelInfo::new("openai/gpt-5"),
+                        overrides: None,
+                        request_body_overlay: None,
+                    },
+                    context(),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Legacy saved CommandCode-Session-Id headers (any casing) are stripped so
+        // the generated per-probe session id always wins, while unrelated custom
+        // headers stay intact.
+        for header_name in ["CommandCode-Session-Id", "commandcode-session-id"] {
+            commandcode
+                .verify(
+                    Verification {
+                        connection: connection.clone(),
+                        credential: credential.clone(),
+                        request_headers: BTreeMap::from([
+                            (header_name.into(), "legacy-static-id".into()),
+                            ("X-Custom".into(), "keep-me".into()),
+                        ]),
+                        model: ModelInfo::new("openai/gpt-5"),
+                        overrides: None,
+                        request_body_overlay: None,
+                    },
+                    context(),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Conflicting authentication headers are still rejected.
+        let auth_conflict = commandcode
+            .verify(
+                Verification {
+                    connection: connection.clone(),
+                    credential: credential.clone(),
+                    request_headers: BTreeMap::from([(
+                        "Authorization".into(),
+                        "Bearer sk-other".into(),
+                    )]),
+                    model: ModelInfo::new("openai/gpt-5"),
+                    overrides: None,
+                    request_body_overlay: None,
+                },
+                context(),
+            )
+            .await;
+        assert!(matches!(auth_conflict, Err(Error::Invalid(_))));
+
+        // Other providers do not receive a generated commandcode-session-id header
+        // and keep any custom headers untouched.
+        let openai = definition("openai");
+        let openai_conn = Connection {
+            id: "openai-conn".into(),
+            revision: 1,
+            configuration: openai
+                .configure(json!({"baseUrl": "https://api.openai.com/v1"}))
+                .unwrap(),
+        };
+        openai
+            .verify(
+                Verification {
+                    connection: openai_conn,
+                    credential,
+                    request_headers: BTreeMap::from([(
+                        "CommandCode-Session-Id".into(),
+                        "pass-through".into(),
+                    )]),
+                    model: ModelInfo::new("gpt-5.2"),
+                    overrides: None,
+                    request_body_overlay: None,
+                },
+                context(),
+            )
+            .await
+            .unwrap();
+
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+
+        fn header<'a>(req: &'a http::Request, name: &str) -> Option<&'a str> {
+            req.headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        }
+
+        let first_id = header(&requests[0], "commandcode-session-id")
+            .expect("verify request must include commandcode-session-id");
+        let second_id = header(&requests[1], "commandcode-session-id")
+            .expect("second verify request must include commandcode-session-id");
+        assert!(!first_id.is_empty() && first_id.len() <= 256);
+        assert!(first_id.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+        assert_ne!(first_id, second_id);
+
+        let legacy_first_id = header(&requests[2], "commandcode-session-id")
+            .expect("legacy verify request must include generated commandcode-session-id");
+        let legacy_second_id = header(&requests[3], "commandcode-session-id")
+            .expect("second legacy verify request must include generated commandcode-session-id");
+        assert_ne!(legacy_first_id, "legacy-static-id");
+        assert_ne!(legacy_second_id, "legacy-static-id");
+        assert_ne!(legacy_first_id, legacy_second_id);
+        assert!(legacy_first_id.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+        assert_eq!(header(&requests[2], "x-custom"), Some("keep-me"));
+        assert_eq!(
+            header(&requests[2], "authorization"),
+            Some("Bearer sk-cc-test")
+        );
+
+        assert_eq!(
+            header(&requests[4], "commandcode-session-id"),
+            Some("pass-through")
+        );
     }
 }
