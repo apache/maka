@@ -149,5 +149,11 @@
   "title.Your persistent Baka conversation, created on first use": "初回利用時に作成される常駐 Baka との会話",
   "pkg.maka.channel.dingtalk.description": "Stream モード経由で DingTalk ボットに接続し、メッセージ送受信と送信者ペアリングを行います。",
   "pkg.maka.channel.dingtalk.displayName": "DingTalk",
-  "title.DingTalk": "DingTalk"
+  "title.DingTalk": "DingTalk",
+  "pkg.maka.stage-browser.description": "マルチタブ閲覧、厳格な URL 検証、エージェントによるプレビュー表示に対応したオプションの軽量内蔵ブラウザ。",
+  "pkg.maka.stage-browser.displayName": "内蔵ブラウザ",
+  "title.Browser": "ブラウザ",
+  "title.Open Browser": "ブラウザを開く",
+  "title.Open the built-in Stage web browser": "Stage の内蔵 Web ブラウザを開く",
+  "title.Open in Browser": "ブラウザで開く"
 }
