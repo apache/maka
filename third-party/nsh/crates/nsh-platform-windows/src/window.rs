@@ -1722,12 +1722,24 @@ fn handle(
     if data.top_level || data.window.is_some() || hwnd == surface.hwnd() {
         match msg {
             // The host's root window moved, or a press on its frame.
-            WM_NSH_ROOT => crate::popup::window_moved(surface),
+            WM_NSH_ROOT => {
+                crate::popup::window_moved(surface);
+                crate::native::window_position_changed(surface, hwnd);
+            }
             WM_NSH_ROOT_PRESS => crate::popup::press_beyond(surface, hwnd),
             // It moved, was shown or hidden: they follow it, and their room
             // its display. (A new scale is taken once the message is
             // handled: `window_proc`.)
-            WM_WINDOWPOSCHANGED => crate::popup::window_moved(surface),
+            WM_WINDOWPOSCHANGED => {
+                crate::popup::window_moved(surface);
+                if lparam.0 != 0 {
+                    // SAFETY: `lparam` is the system's WINDOWPOS for `WM_WINDOWPOSCHANGED`.
+                    let pos = unsafe { &*(lparam.0 as *const WINDOWPOS) };
+                    if !pos.flags.contains(SWP_NOMOVE) {
+                        crate::native::window_position_changed(surface, hwnd);
+                    }
+                }
+            }
             // The user drags or sizes it: the room is told once it settles
             // (a press on its frame closed its overlays already).
             WM_ENTERSIZEMOVE => crate::popup::size_move(surface, true),
@@ -1918,6 +1930,7 @@ fn handle(
             crate::chrome::dpi_changed(surface, hwnd);
             crate::tray::refresh(hwnd);
             crate::window_icons::dpi_changed(hwnd);
+            crate::native::dpi_changed(surface, hwnd);
             crate::window_state::displays_changed(surface);
         }
         WM_MOUSEMOVE => {
