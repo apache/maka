@@ -74,6 +74,8 @@ pub(crate) struct Membership {
     /// Stable state key for config_sync adoption tracking (distinguishes different built-in state dirs).
     #[serde(skip)]
     pub(crate) config_sync_key: Option<String>,
+    #[serde(skip)]
+    pub(crate) builtin_control_relays: Vec<Relay>,
 }
 
 impl Membership {
@@ -509,6 +511,7 @@ impl Membership {
             ephemeral: false,
             local_override: None,
             config_sync_key: None,
+            builtin_control_relays: Vec::new(),
         }
     }
 }

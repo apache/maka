@@ -496,6 +496,57 @@ pub(super) fn validate_config(config: &mut BuiltinServerConfig) -> Result<(), St
     Ok(())
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+pub(super) fn is_own_relay_url(
+    config: &BuiltinServerConfig,
+    host_entries: &[(String, BuiltinServerAddressKind)],
+    url: &str,
+) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.port_or_known_default() != Some(config.relay_port) {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(|h| h.trim_matches(['[', ']'])) else {
+        return false;
+    };
+    if is_loopback_host(host) {
+        return true;
+    }
+    let matches_opt = |value: Option<&str>| {
+        value
+            .map(|item| item.trim().trim_matches(['[', ']']))
+            .is_some_and(|item| item.eq_ignore_ascii_case(host))
+    };
+    matches_opt(config.bind_ip.as_deref())
+        || matches_opt(config.advertise_host.as_deref())
+        || config.extra_hosts.iter().any(|item| {
+            item.trim()
+                .trim_matches(['[', ']'])
+                .eq_ignore_ascii_case(host)
+        })
+        || host_entries
+            .iter()
+            .any(|(entry, _)| entry.trim_matches(['[', ']']).eq_ignore_ascii_case(host))
+}
+
+pub(super) fn is_own_relay_with_addresses(
+    config: &BuiltinServerConfig,
+    addresses: &[BuiltinServerAddress],
+    url: &str,
+) -> bool {
+    let entries: Vec<(String, BuiltinServerAddressKind)> = addresses
+        .iter()
+        .map(|addr| (addr.host.clone(), addr.kind))
+        .collect();
+    is_own_relay_url(config, &entries, url)
+}
+
 pub(super) struct StartedBuiltin {
     pub(super) status: BuiltinServerStatus,
     pub(super) membership: Membership,
@@ -697,7 +748,22 @@ pub(super) async fn start(
         web_ui: config.web_enabled.then(embedded_web_assets),
         allow_insecure_http,
     };
-    let (server, ready) = MakaServer::bind_with_control_relays(options, relays).await?;
+    let control_relays: Vec<maka_remote_transport::Relay> = relays
+        .iter()
+        .filter(|relay| {
+            if is_own_relay_url(&config, &host_entries, relay.url()) {
+                log::warn!(
+                    "ignoring public relay {} because it points to the built-in Maka Server's own relay",
+                    relay.url()
+                );
+                false
+            } else {
+                true
+            }
+        })
+        .cloned()
+        .collect();
+    let (server, ready) = MakaServer::bind_with_control_relays(options, &control_relays).await?;
 
     // Connect the local Host over the server's loopback HTTP API listener (always bound on
     // 127.0.0.1:0 in HTTPS mode, or the local bind address in HTTP mode) so local sync survives
@@ -734,7 +800,7 @@ pub(super) async fn start(
         (ready.server_url.clone(), None, trust)
     };
 
-    let membership = match enroll_builtin_local(
+    let mut membership = match enroll_builtin_local(
         owner,
         identity,
         &server,
@@ -755,6 +821,7 @@ pub(super) async fn start(
             return Err(error);
         }
     };
+    membership.builtin_control_relays = control_relays;
 
     // Verify the local Host can reach the bound loopback API before committing configuration.
     let probe_result = match membership.client().await {

@@ -57,6 +57,7 @@ pub(super) struct Api {
 pub(super) enum ListenerScope {
     LoopbackOnly,
     External,
+    ControlRelay,
 }
 
 #[derive(Clone)]
@@ -144,12 +145,23 @@ impl Public {
         scope: ListenerScope,
         headers: Option<&HeaderMap>,
     ) -> Vec<RelayEndpoint> {
-        if !self.control_relay_urls.is_empty() {
-            return self.control_relay_urls.clone();
-        }
         let host = headers.and_then(parse_request_host);
         let is_loopback = scope == ListenerScope::LoopbackOnly
             || host.as_deref().is_some_and(is_loopback_host_str);
+        if !self.control_relay_urls.is_empty() {
+            if scope == ListenerScope::ControlRelay || is_loopback {
+                return self.control_relay_urls.clone();
+            }
+            let remote: Vec<_> = self
+                .control_relay_urls
+                .iter()
+                .filter(|route| !is_loopback_relay_url(route))
+                .cloned()
+                .collect();
+            if !remote.is_empty() {
+                return remote;
+            }
+        }
         if is_loopback {
             if let Some(local) = &self.local_relay_url {
                 return vec![local.clone()];
@@ -170,15 +182,17 @@ impl Public {
         routes: Vec<RelayEndpoint>,
         caller_relays: &[RelayEndpoint],
     ) -> Vec<RelayEndpoint> {
-        if !self.control_relay_urls.is_empty() {
-            return routes;
-        }
+        let caller_uses_control = !caller_relays.is_empty()
+            && caller_relays
+                .iter()
+                .all(|route| self.control_relay_urls.contains(route));
         let mut normalized = Vec::with_capacity(routes.len());
         for route in routes {
-            let is_own = self.local_relay_url.as_ref() == Some(&route)
-                || self.relay_urls.contains(&route)
-                || self.own_relay_routes.contains(&route)
-                || caller_relays.contains(&route);
+            let is_own = !self.control_relay_urls.contains(&route)
+                && (self.local_relay_url.as_ref() == Some(&route)
+                    || self.relay_urls.contains(&route)
+                    || self.own_relay_routes.contains(&route)
+                    || (!caller_uses_control && caller_relays.contains(&route)));
             if is_own {
                 for canonical in &self.relay_urls {
                     if !normalized.contains(canonical) {
@@ -197,7 +211,11 @@ impl Public {
         snapshot: &mut ServerDirectorySnapshot,
         caller_relays: &[RelayEndpoint],
     ) {
-        if !self.control_relay_urls.is_empty() || caller_relays.is_empty() {
+        if caller_relays.is_empty()
+            || caller_relays
+                .iter()
+                .all(|route| self.control_relay_urls.contains(route))
+        {
             return;
         }
         for host in &mut snapshot.hosts {
@@ -221,6 +239,16 @@ impl Public {
 fn is_loopback_host_str(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_loopback_relay_url(route: &RelayEndpoint) -> bool {
+    url::Url::parse(&route.url)
+        .ok()
+        .and_then(|url| {
+            url.host_str()
+                .map(|host| is_loopback_host_str(host.trim_matches(['[', ']'])))
+        })
+        .unwrap_or(false)
 }
 
 fn parse_request_host(headers: &HeaderMap) -> Option<String> {

@@ -600,7 +600,7 @@ impl MakaServer {
             }),
         });
         if let Some((peer, _)) = control {
-            let router = api::router((*api).clone(), true, api::ListenerScope::External);
+            let router = api::router((*api).clone(), true, api::ListenerScope::ControlRelay);
             tasks.spawn(serve_control(
                 peer,
                 router,

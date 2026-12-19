@@ -84,6 +84,10 @@ pub struct Relay {
 }
 
 impl Relay {
+    pub fn url(&self) -> &str {
+        &self.public.url
+    }
+
     pub fn has_auth_token(&self) -> bool {
         self.has_auth_token
     }
