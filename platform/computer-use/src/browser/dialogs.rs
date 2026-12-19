@@ -117,6 +117,7 @@ struct State {
     active: Option<ActiveDialog>,
     witnesses: Vec<Weak<CloseWitness>>,
     disconnected: bool,
+    main_document: Option<String>,
 }
 
 #[derive(Clone)]
@@ -138,6 +139,7 @@ impl Default for Dialogs {
                 active: None,
                 witnesses: Vec::new(),
                 disconnected: false,
+                main_document: None,
             })),
             changes,
         }
@@ -149,6 +151,14 @@ fn failed(message: impl Into<String>) -> ToolError {
 }
 
 impl Dialogs {
+    pub(super) fn observe_main_document(&self, token: String) {
+        self.state.lock().unwrap().main_document = Some(token);
+    }
+
+    pub(super) fn main_document(&self) -> Option<String> {
+        self.state.lock().unwrap().main_document.clone()
+    }
+
     pub async fn opened(&self) -> ActiveDialog {
         let mut changes = self.changes.subscribe();
         loop {
@@ -555,6 +565,23 @@ fn route_event(
         }
         return;
     }
+    if event.session_id.is_none()
+        && event.source_target_id.is_none()
+        && event.method == "Page.frameNavigated"
+        && event.params["frame"]["parentId"].is_null()
+    {
+        if let (Some(frame_id), Some(loader_id)) = (
+            event.params["frame"]["id"]
+                .as_str()
+                .filter(|s| !s.is_empty()),
+            event.params["frame"]["loaderId"]
+                .as_str()
+                .filter(|s| !s.is_empty()),
+        ) {
+            observed.observe_main_document(format!("{frame_id}:{loader_id}"));
+        }
+        return;
+    }
     let target = DialogTarget {
         session: event.session_id,
     };
@@ -710,6 +737,12 @@ impl super::Tab {
         let controller = self.dialogs.as_ref()?;
         controller.link.synchronize().await;
         controller.link.state.current()
+    }
+
+    pub(super) fn observed_main_document(&self) -> Option<String> {
+        self.dialogs
+            .as_ref()
+            .and_then(|controller| controller.link.state.main_document())
     }
 
     pub(super) async fn dialog_action(

@@ -158,6 +158,10 @@ function Fixture() {
     modelDetails,
     permissions: {
       id: 'p1',
+      host: () => ({
+        hostCapabilities: { desktop: false, browser: false },
+        hostCapabilityCeiling: null,
+      }),
       access: () => null,
       requestPermissions: () => null,
       pending: () => false,

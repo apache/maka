@@ -110,6 +110,47 @@ fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(error.to_string())
 }
 
+#[cfg(any(test, all(windows, feature = "native-desktop")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhysicalStop {
+    Activity,
+    Escape,
+}
+
+#[cfg(any(test, all(windows, feature = "native-desktop")))]
+#[derive(Default)]
+pub(crate) struct InterruptState {
+    reason: std::sync::Mutex<Option<PhysicalStop>>,
+}
+
+#[cfg(any(test, all(windows, feature = "native-desktop")))]
+impl InterruptState {
+    pub(crate) fn record(&self, stop: PhysicalStop) {
+        let mut slot = self.reason.lock().unwrap();
+        // Preserve Escape over Activity so an emergency stop is never downgraded.
+        if *slot != Some(PhysicalStop::Escape) {
+            *slot = Some(stop);
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<PhysicalStop> {
+        *self.reason.lock().unwrap()
+    }
+}
+
+#[cfg(any(test, all(windows, feature = "native-desktop")))]
+pub(crate) fn cancel_stop_reason(
+    physical: Option<PhysicalStop>,
+    cancelled: bool,
+) -> Option<&'static str> {
+    match physical {
+        Some(PhysicalStop::Escape) => Some("emergency"),
+        Some(PhysicalStop::Activity) => Some("user_input"),
+        None if cancelled => Some("cancelled"),
+        None => None,
+    }
+}
+
 use crate::{Driver, InvocationContext, preview::PreviewRegistry};
 use maka_agent_facts::language::Language;
 use maka_workspace_api::computer::{BrowserRequest, DesktopRequest};
@@ -167,6 +208,16 @@ impl Session {
             bridge: Default::default(),
             preview,
             epoch,
+        }
+    }
+    pub fn emergency_stopped(&self) -> bool {
+        #[cfg(feature = "native-desktop")]
+        {
+            self.desktop.lock().unwrap().emergency_stopped()
+        }
+        #[cfg(not(feature = "native-desktop"))]
+        {
+            false
         }
     }
     pub async fn browser(
@@ -246,6 +297,28 @@ impl Session {
         #[cfg(feature = "native-desktop")]
         self.browsers.close(&self.cursor).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod interrupt_tests {
+    use super::{InterruptState, PhysicalStop, cancel_stop_reason};
+
+    #[test]
+    fn physical_stop_distinguishes_escape_from_activity_and_preserves_escape() {
+        let state = InterruptState::default();
+        assert_eq!(cancel_stop_reason(state.get(), false), None);
+        assert_eq!(cancel_stop_reason(state.get(), true), Some("cancelled"));
+
+        state.record(PhysicalStop::Activity);
+        assert_eq!(cancel_stop_reason(state.get(), true), Some("user_input"));
+
+        state.record(PhysicalStop::Escape);
+        assert_eq!(cancel_stop_reason(state.get(), true), Some("emergency"));
+
+        // Subsequent mouse/key activity must not downgrade a recorded Escape emergency stop.
+        state.record(PhysicalStop::Activity);
+        assert_eq!(cancel_stop_reason(state.get(), true), Some("emergency"));
     }
 }
 

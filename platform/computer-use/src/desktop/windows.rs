@@ -456,13 +456,31 @@ impl Device {
         Ok(())
     }
 }
-struct Interrupt(CancellationToken);
+struct Interrupt {
+    cancel: CancellationToken,
+    state: Arc<super::super::InterruptState>,
+}
 impl InterruptionSink for Interrupt {
-    fn notify(&self, _: PhysicalInput) -> std::result::Result<(), String> {
-        self.0.cancel();
+    fn notify(&self, input: PhysicalInput) -> std::result::Result<(), String> {
+        self.state.record(match input {
+            PhysicalInput::Escape => super::super::PhysicalStop::Escape,
+            PhysicalInput::Activity => super::super::PhysicalStop::Activity,
+        });
+        self.cancel.cancel();
         Ok(())
     }
 }
-pub(super) fn listen(cancel: CancellationToken) -> Result<WindowsInterruptionMonitor> {
-    WindowsInterruptionMonitor::start(Arc::new(Interrupt(cancel))).map_err(anyhow::Error::msg)
+pub(super) fn listen(
+    cancel: CancellationToken,
+) -> Result<(
+    WindowsInterruptionMonitor,
+    Arc<super::super::InterruptState>,
+)> {
+    let state = Arc::new(super::super::InterruptState::default());
+    let monitor = WindowsInterruptionMonitor::start(Arc::new(Interrupt {
+        cancel,
+        state: Arc::clone(&state),
+    }))
+    .map_err(anyhow::Error::msg)?;
+    Ok((monitor, state))
 }

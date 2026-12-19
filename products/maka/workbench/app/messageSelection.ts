@@ -132,7 +132,8 @@ export function createMessageSelection(
     justCleared?.pageBounds;
 
   const captureForPress = () => {
-    const value = menuHold()?.text ?? live()?.text ?? floatingTarget()?.text ?? justCleared?.text ?? null;
+    const value =
+      menuHold()?.text ?? live()?.text ?? floatingTarget()?.text ?? justCleared?.text ?? null;
     dropJustCleared();
     return value;
   };
