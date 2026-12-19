@@ -71,7 +71,9 @@ pub(super) async fn verify(
     } else {
         super::authentication::authorize(provider.facts.auth_kind, request.credential)?
     };
-    let mut headers = headers(kind, credentials, request.request_headers)?;
+    let mut custom_headers = request.request_headers;
+    super::strip_managed_request_headers(provider.id, &mut custom_headers);
+    let mut headers = headers(kind, credentials, custom_headers)?;
     if let Some(encoding) = configuration.request_compression.header_value() {
         if let Some((_, existing)) = headers
             .iter()

@@ -49,6 +49,21 @@ pub use output::fixed_thinking_tokens;
 
 pub const ID: &str = "maka.providers";
 
+/// Strips legacy saved custom headers that are now managed per-request or
+/// per-session by an API provider (currently Command Code's
+/// `CommandCode-Session-Id`), so the provider-generated value takes precedence
+/// without triggering a header-merge conflict.
+pub fn strip_managed_request_headers(
+    provider_id: &str,
+    headers: &mut std::collections::BTreeMap<String, String>,
+) {
+    if provider_id == "commandcode" {
+        headers.retain(|name, _| {
+            !name.eq_ignore_ascii_case(authentication::COMMANDCODE_SESSION_ID_HEADER)
+        });
+    }
+}
+
 /// Catalog metadata and configured execution choices remain distinct: `info`
 /// contains model facts; thinking policy includes the user's overrides.
 pub struct ModelMetadata {
@@ -584,7 +599,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commandcode_verify_attaches_session_id_and_rejects_conflicting_custom_header() {
+    async fn commandcode_verify_attaches_session_id_and_replaces_legacy_custom_session_id_header() {
         let commandcode = definition("commandcode");
         let connection = Connection {
             id: "commandcode-conn".into(),
@@ -623,15 +638,38 @@ mod tests {
                 .unwrap();
         }
 
-        // Custom CommandCode-Session-Id conflicts with the provider-managed header just like runtime.
-        let conflict = commandcode
+        // Legacy saved CommandCode-Session-Id headers (any casing) are stripped so
+        // the generated per-probe session id always wins, while unrelated custom
+        // headers stay intact.
+        for header_name in ["CommandCode-Session-Id", "commandcode-session-id"] {
+            commandcode
+                .verify(
+                    Verification {
+                        connection: connection.clone(),
+                        credential: credential.clone(),
+                        request_headers: BTreeMap::from([
+                            (header_name.into(), "legacy-static-id".into()),
+                            ("X-Custom".into(), "keep-me".into()),
+                        ]),
+                        model: ModelInfo::new("openai/gpt-5"),
+                        overrides: None,
+                        request_body_overlay: None,
+                    },
+                    context(),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Conflicting authentication headers are still rejected.
+        let auth_conflict = commandcode
             .verify(
                 Verification {
                     connection: connection.clone(),
                     credential: credential.clone(),
                     request_headers: BTreeMap::from([(
-                        "CommandCode-Session-Id".into(),
-                        "custom-cc-session".into(),
+                        "Authorization".into(),
+                        "Bearer sk-other".into(),
                     )]),
                     model: ModelInfo::new("openai/gpt-5"),
                     overrides: None,
@@ -640,9 +678,10 @@ mod tests {
                 context(),
             )
             .await;
-        assert!(matches!(conflict, Err(Error::Invalid(_))));
+        assert!(matches!(auth_conflict, Err(Error::Invalid(_))));
 
-        // Other providers do not receive a commandcode-session-id header during verify.
+        // Other providers do not receive a generated commandcode-session-id header
+        // and keep any custom headers untouched.
         let openai = definition("openai");
         let openai_conn = Connection {
             id: "openai-conn".into(),
@@ -656,7 +695,10 @@ mod tests {
                 Verification {
                     connection: openai_conn,
                     credential,
-                    request_headers: Default::default(),
+                    request_headers: BTreeMap::from([(
+                        "CommandCode-Session-Id".into(),
+                        "pass-through".into(),
+                    )]),
                     model: ModelInfo::new("gpt-5.2"),
                     overrides: None,
                     request_body_overlay: None,
@@ -667,29 +709,40 @@ mod tests {
             .unwrap();
 
         let requests = transport.requests.lock().unwrap();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 5);
 
-        let first_id = requests[0]
-            .headers
-            .iter()
-            .find(|(k, _)| k == "commandcode-session-id")
-            .map(|(_, v)| v.as_str())
+        fn header<'a>(req: &'a http::Request, name: &str) -> Option<&'a str> {
+            req.headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        }
+
+        let first_id = header(&requests[0], "commandcode-session-id")
             .expect("verify request must include commandcode-session-id");
-        let second_id = requests[1]
-            .headers
-            .iter()
-            .find(|(k, _)| k == "commandcode-session-id")
-            .map(|(_, v)| v.as_str())
+        let second_id = header(&requests[1], "commandcode-session-id")
             .expect("second verify request must include commandcode-session-id");
         assert!(!first_id.is_empty() && first_id.len() <= 256);
         assert!(first_id.bytes().all(|b| (0x20..=0x7e).contains(&b)));
         assert_ne!(first_id, second_id);
 
-        assert!(
-            !requests[2]
-                .headers
-                .iter()
-                .any(|(k, _)| k == "commandcode-session-id")
+        let legacy_first_id = header(&requests[2], "commandcode-session-id")
+            .expect("legacy verify request must include generated commandcode-session-id");
+        let legacy_second_id = header(&requests[3], "commandcode-session-id")
+            .expect("second legacy verify request must include generated commandcode-session-id");
+        assert_ne!(legacy_first_id, "legacy-static-id");
+        assert_ne!(legacy_second_id, "legacy-static-id");
+        assert_ne!(legacy_first_id, legacy_second_id);
+        assert!(legacy_first_id.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+        assert_eq!(header(&requests[2], "x-custom"), Some("keep-me"));
+        assert_eq!(
+            header(&requests[2], "authorization"),
+            Some("Bearer sk-cc-test")
+        );
+
+        assert_eq!(
+            header(&requests[4], "commandcode-session-id"),
+            Some("pass-through")
         );
     }
 }
