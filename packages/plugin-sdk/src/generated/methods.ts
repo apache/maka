@@ -4327,6 +4327,15 @@ export type SettingsAssistantPreferencesOutput_ImageGenerationPolicy =
       connectionId: string;
       modelId: string;
     };
+export type SettingsAssistantPreferencesOutput_DictationTarget = {
+  kind: 'connection';
+  connectionId: string;
+  protocol: SettingsAssistantPreferencesOutput_DictationProtocol;
+  model?: string | null;
+};
+export type SettingsAssistantPreferencesOutput_DictationProtocol =
+  | 'deepseek_tools_asr'
+  | 'openai_audio_transcriptions';
 export type SettingsCatalogModelsInput_CatalogModelReference = Runtime.CatalogModelReference;
 export type SettingsChannelPairInput_SettingsChannelPairingDecision =
   | 'pending'
@@ -4387,6 +4396,18 @@ export type SettingsConnectionUsageLimitsOutput_UsagePeriod =
   | {
       kind: 'monthly';
     };
+export type SettingsDictationStatusOutput_DictationTarget = {
+  kind: 'connection';
+  connectionId: string;
+  protocol: SettingsDictationStatusOutput_DictationProtocol;
+  model?: string | null;
+};
+export type SettingsDictationStatusOutput_DictationProtocol =
+  | 'deepseek_tools_asr'
+  | 'openai_audio_transcriptions';
+export type SettingsDictationStatusOutput_DictationAudioDestination =
+  | 'host_loopback'
+  | 'remote_endpoint';
 export type SettingsResolveModelInput_ModelOverride = Runtime.ModelOverride;
 export type SettingsStorageCleanupInput_SettingsStorageCleanupAction =
   | {
@@ -4682,6 +4703,15 @@ export type SettingsWatchAssistantPreferencesOutput_ImageGenerationPolicy =
       connectionId: string;
       modelId: string;
     };
+export type SettingsWatchAssistantPreferencesOutput_DictationTarget = {
+  kind: 'connection';
+  connectionId: string;
+  protocol: SettingsWatchAssistantPreferencesOutput_DictationProtocol;
+  model?: string | null;
+};
+export type SettingsWatchAssistantPreferencesOutput_DictationProtocol =
+  | 'deepseek_tools_asr'
+  | 'openai_audio_transcriptions';
 export type ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentKind =
   | 'image'
   | 'audio'
@@ -7662,6 +7692,7 @@ export interface ServiceMethods {
         imageGenerationResolved: SettingsAssistantPreferencesOutput_SettingsImageGenerationChoice | null;
         storageLifecycle: SettingsAssistantPreferencesOutput_StorageLifecyclePolicy;
         remoteModelSharing: SettingsAssistantPreferencesOutput_RemoteModelSharingPolicy;
+        dictation: SettingsAssistantPreferencesOutput_DictationPolicy;
       };
     };
     catalogModels: {
@@ -8016,6 +8047,16 @@ export interface ServiceMethods {
       input: {};
       output: SettingsDictationConnectionsOutput_DictationConnection[];
     };
+    dictationStatus: {
+      mode: 'query';
+      input: {};
+      output: {
+        revision: number;
+        policy: SettingsDictationStatusOutput_DictationPolicy;
+        choices: SettingsDictationStatusOutput_SettingsDictationChoice[];
+        resolved: SettingsDictationStatusOutput_SettingsDictationResolved | null;
+      };
+    };
     models: {
       mode: 'query';
       input: Runtime.SettingsModelsRead;
@@ -8152,6 +8193,10 @@ export interface ServiceMethods {
       input: {
         connection: Runtime.ConnectionVersionBasis;
         audio: string;
+        protocol?: Runtime.DictationProtocol | null;
+        model?: string | null;
+        language?: string | null;
+        prompt?: string | null;
       };
       output: string;
     };
@@ -8229,6 +8274,7 @@ export interface ServiceMethods {
         imageGenerationResolved: SettingsWatchAssistantPreferencesOutput_SettingsImageGenerationChoice | null;
         storageLifecycle: SettingsWatchAssistantPreferencesOutput_StorageLifecyclePolicy;
         remoteModelSharing: SettingsWatchAssistantPreferencesOutput_RemoteModelSharingPolicy;
+        dictation: SettingsWatchAssistantPreferencesOutput_DictationPolicy;
       };
     };
   };
@@ -12119,6 +12165,12 @@ export interface SettingsAssistantPreferencesOutput_RemoteModelSharingPolicy {
   allowCoLocated: boolean;
   shareExternalAgents: boolean;
 }
+export interface SettingsAssistantPreferencesOutput_DictationPolicy {
+  target?: SettingsAssistantPreferencesOutput_DictationTarget | null;
+  allowLoopback?: boolean;
+  language?: string | null;
+  prompt?: string | null;
+}
 export interface SettingsCatalogModelsOutput_SettingsCatalogModel {
   reference: SettingsCatalogModelsOutput_CatalogModelReference;
   label: string;
@@ -12169,6 +12221,42 @@ export interface SettingsDictationConnectionsOutput_DictationConnection {
 export interface SettingsDictationConnectionsOutput_ConnectionVersionBasis {
   connectionId: string;
   revision: number;
+}
+export interface SettingsDictationStatusOutput_DictationPolicy {
+  target?: SettingsDictationStatusOutput_DictationTarget | null;
+  allowLoopback?: boolean;
+  language?: string | null;
+  prompt?: string | null;
+}
+export interface SettingsDictationStatusOutput_SettingsDictationChoice {
+  name: string;
+  providerName: string;
+  basis: SettingsDictationStatusOutput_ConnectionVersionBasis;
+  supportedProtocols: SettingsDictationStatusOutput_DictationProtocol[];
+  defaultProtocol: SettingsDictationStatusOutput_DictationProtocol;
+  defaultModel: string | null;
+  audioDestination: SettingsDictationStatusOutput_DictationAudioDestination;
+  endpointHost: string | null;
+  hasCredential: boolean;
+  apiKeyRequired: boolean;
+  ready: boolean;
+  blockedReason: string | null;
+}
+export interface SettingsDictationStatusOutput_ConnectionVersionBasis {
+  connectionId: string;
+  revision: number;
+}
+export interface SettingsDictationStatusOutput_SettingsDictationResolved {
+  connectionId: string;
+  name: string | null;
+  providerName: string | null;
+  basis: SettingsDictationStatusOutput_ConnectionVersionBasis | null;
+  protocol: SettingsDictationStatusOutput_DictationProtocol;
+  model: string | null;
+  audioDestination: SettingsDictationStatusOutput_DictationAudioDestination | null;
+  endpointHost: string | null;
+  ready: boolean;
+  blockedReason: string | null;
 }
 export interface SettingsStorageArchivedSessionsOutput_SettingsStorageArchivedSessionRef {
   sessionId: string;
@@ -12624,6 +12712,12 @@ export interface SettingsWatchAssistantPreferencesOutput_RemoteModelSharingPolic
   enabled: boolean;
   allowCoLocated: boolean;
   shareExternalAgents: boolean;
+}
+export interface SettingsWatchAssistantPreferencesOutput_DictationPolicy {
+  target?: SettingsWatchAssistantPreferencesOutput_DictationTarget | null;
+  allowLoopback?: boolean;
+  language?: string | null;
+  prompt?: string | null;
 }
 export interface ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentRef {
   mediaId: string;

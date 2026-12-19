@@ -1947,6 +1947,13 @@ export type ImageGenerationPolicy =
       connectionId: string;
       modelId: string;
     };
+export type DictationTarget = {
+  kind: 'connection';
+  connectionId: string;
+  protocol: DictationProtocol;
+  model?: string | null;
+};
+export type DictationProtocol = 'deepseek_tools_asr' | 'openai_audio_transcriptions';
 export type ProxyProtocol = 'http' | 'https' | 'socks5';
 export type CredentialLocator =
   | {
@@ -2043,6 +2050,10 @@ export type SettingsPreferencesMutation =
   | {
       kind: 'remote_model_sharing';
       value: RemoteModelSharingPolicy;
+    }
+  | {
+      kind: 'dictation';
+      value: DictationPolicy;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -7553,6 +7564,7 @@ export interface SettingsAssistantPreferences {
   imageGenerationResolved?: SettingsImageGenerationChoice | null;
   storageLifecycle: StorageLifecyclePolicy;
   remoteModelSharing: RemoteModelSharingPolicy;
+  dictation: DictationPolicy;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -7600,6 +7612,12 @@ export interface RemoteModelSharingPolicy {
   enabled?: boolean;
   allowCoLocated?: boolean;
   shareExternalAgents?: boolean;
+}
+export interface DictationPolicy {
+  target?: DictationTarget | null;
+  allowLoopback?: boolean;
+  language?: string | null;
+  prompt?: string | null;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;
