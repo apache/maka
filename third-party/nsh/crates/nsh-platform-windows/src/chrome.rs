@@ -1034,21 +1034,24 @@ fn apply_autohide_insets(rect: &mut RECT, monitor_rect: RECT, edges: AutoHideEdg
     }
 }
 
-fn autohide_edges_for_monitor(monitor_rect: RECT) -> AutoHideEdges {
+fn touching_monitor_edges(rect: RECT, monitor_rect: RECT) -> AutoHideEdges {
+    AutoHideEdges {
+        left: rect.left <= monitor_rect.left,
+        top: rect.top <= monitor_rect.top,
+        right: rect.right >= monitor_rect.right,
+        bottom: rect.bottom >= monitor_rect.bottom,
+    }
+}
+
+fn autohide_edges_for_monitor(monitor_rect: RECT, candidate_edges: AutoHideEdges) -> AutoHideEdges {
     use windows::Win32::UI::Shell::{
-        ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, ABM_GETSTATE, ABS_AUTOHIDE,
-        APPBARDATA, SHAppBarMessage,
+        ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, SHAppBarMessage,
     };
 
-    let mut state_data = APPBARDATA {
-        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: plain Shell query with initialized cbSize.
-    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut state_data) };
-    if (state & ABS_AUTOHIDE as usize) == 0 {
-        return AutoHideEdges::default();
-    }
+    // Query `ABM_GETAUTOHIDEBAREX` directly without gating on `ABM_GETSTATE &
+    // ABS_AUTOHIDE`, because third-party auto-hide appbars can be registered on
+    // a monitor edge even when the Windows taskbar itself is docked/visible.
+    // Limit queries to monitor edges that the proposed rect actually reaches.
     let has_bar = |edge: u32| -> bool {
         let mut data = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
@@ -1060,10 +1063,10 @@ fn autohide_edges_for_monitor(monitor_rect: RECT) -> AutoHideEdges {
         unsafe { SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut data) != 0 }
     };
     AutoHideEdges {
-        left: has_bar(ABE_LEFT),
-        top: has_bar(ABE_TOP),
-        right: has_bar(ABE_RIGHT),
-        bottom: has_bar(ABE_BOTTOM),
+        left: candidate_edges.left && has_bar(ABE_LEFT),
+        top: candidate_edges.top && has_bar(ABE_TOP),
+        right: candidate_edges.right && has_bar(ABE_RIGHT),
+        bottom: candidate_edges.bottom && has_bar(ABE_BOTTOM),
     }
 }
 
@@ -1085,10 +1088,11 @@ fn inset_autohide_taskbar(hwnd: HWND, rect: &mut RECT) {
     if !ok {
         return;
     }
+    let candidate_edges = touching_monitor_edges(*rect, monitor.rcMonitor);
     apply_autohide_insets(
         rect,
         monitor.rcMonitor,
-        autohide_edges_for_monitor(monitor.rcMonitor),
+        autohide_edges_for_monitor(monitor.rcMonitor, candidate_edges),
     );
 }
 
@@ -4726,5 +4730,28 @@ mod tests {
             },
         );
         assert_eq!(tiny, tiny_monitor);
+
+        // Candidate edge detection skips edges pulled away from the monitor
+        // bounds (e.g. a docked taskbar on the bottom edge) while keeping
+        // edges that touch the monitor bounds (e.g. for third-party appbars).
+        let docked_bottom = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        assert_eq!(
+            touching_monitor_edges(docked_bottom, monitor),
+            AutoHideEdges {
+                left: true,
+                top: true,
+                right: true,
+                bottom: false,
+            }
+        );
+        assert_eq!(
+            touching_monitor_edges(constrained_initial, monitor),
+            AutoHideEdges::default()
+        );
     }
 }
