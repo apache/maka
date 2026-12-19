@@ -1154,6 +1154,28 @@ export function createResources(
     opener?.();
   };
 
+  const closeActive = (target: { sessionId: string | null; instance: number }) => {
+    const targetScope = scopeForSession(target.sessionId);
+    if (
+      !admitsScope(targetScope) ||
+      !sameScope(scope(), targetScope) ||
+      target.instance !== instance()
+    )
+      return;
+    const current = active();
+    if (typeof current === 'number') {
+      const tab = tabs().find((candidate) => candidate.instance === current);
+      if (tab) {
+        void closeTab({ sessionId: tab.sessionId, instance: tab.instance });
+        return;
+      }
+    } else if (openSections().includes(current)) {
+      closeSection({ sessionId: target.sessionId, section: current });
+      return;
+    }
+    close(target);
+  };
+
   const openLaunchpad = (target: { sessionId: string | null }) => {
     const targetScope = scopeForSession(target.sessionId);
     if (admitsScope(targetScope)) {
@@ -1611,8 +1633,10 @@ export function createResources(
     select,
     reorderTab,
     reorderSection,
+    blocked: () => !alive || options.blocked(),
     closeTab,
     closeSection,
+    closeActive,
     hide,
     close,
     closePreview() {

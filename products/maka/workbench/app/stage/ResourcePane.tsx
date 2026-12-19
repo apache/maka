@@ -169,6 +169,21 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
   });
 
   effect(() => {
+    if (
+      platform.os === 'web' ||
+      !resources.shown() ||
+      resources.blocked() ||
+      hasOpenModalSurface(!props.docked) ||
+      resources.imageViewer() !== null ||
+      resources.overlays().length > 0
+    )
+      return;
+    // Keep default `overFocused: false` so a focused Terminal on Windows/Linux retains `Ctrl+W`
+    // via its own `for_focus` binding instead of closing the tab.
+    return keymap.bind('mod+w', () => resources.closeActive(closeTarget), { when: 'always' });
+  });
+
+  effect(() => {
     if (resources.focusRequest() && firstControl) {
       resources.focusHandled();
       if (props.docked) firstControl.focus();
