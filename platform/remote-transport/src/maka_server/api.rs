@@ -57,6 +57,7 @@ pub(super) struct Api {
 pub(super) enum ListenerScope {
     LoopbackOnly,
     External,
+    ControlRelay,
 }
 
 #[derive(Clone)]
@@ -92,6 +93,7 @@ pub(super) struct Public {
     pub(super) server_urls: Vec<String>,
     pub(super) cert_sha256: Option<String>,
     pub(super) relay_urls: Vec<RelayEndpoint>,
+    pub(super) control_relay_urls: Vec<RelayEndpoint>,
     pub(super) local_relay_url: Option<RelayEndpoint>,
     pub(super) co_located_relay: Option<CoLocatedRelay>,
     /// All known relay routes belonging to this server's own co-located relay (canonical,
@@ -107,6 +109,9 @@ impl Public {
         scope: ListenerScope,
         headers: Option<&HeaderMap>,
     ) -> Vec<RelayEndpoint> {
+        if scope == ListenerScope::ControlRelay {
+            return self.control_relay_urls.clone();
+        }
         let host = headers.and_then(parse_request_host);
         let is_loopback = scope == ListenerScope::LoopbackOnly
             || host.as_deref().is_some_and(is_loopback_host_str);
@@ -125,17 +130,26 @@ impl Public {
         self.relay_urls.clone()
     }
 
+    fn caller_relay_token(&self, scope: ListenerScope) -> Option<String> {
+        match scope {
+            ListenerScope::ControlRelay => None,
+            _ => self.relay_auth_token.clone(),
+        }
+    }
+
     pub(super) fn normalize_host_relay_urls(
         &self,
         routes: Vec<RelayEndpoint>,
         caller_relays: &[RelayEndpoint],
+        scope: ListenerScope,
     ) -> Vec<RelayEndpoint> {
+        let match_caller_as_own = scope != ListenerScope::ControlRelay;
         let mut normalized = Vec::with_capacity(routes.len());
         for route in routes {
             let is_own = self.local_relay_url.as_ref() == Some(&route)
                 || self.relay_urls.contains(&route)
                 || self.own_relay_routes.contains(&route)
-                || caller_relays.contains(&route);
+                || (match_caller_as_own && caller_relays.contains(&route));
             if is_own {
                 for canonical in &self.relay_urls {
                     if !normalized.contains(canonical) {
@@ -153,8 +167,9 @@ impl Public {
         &self,
         snapshot: &mut ServerDirectorySnapshot,
         caller_relays: &[RelayEndpoint],
+        scope: ListenerScope,
     ) {
-        if caller_relays.is_empty() {
+        if scope == ListenerScope::ControlRelay || caller_relays.is_empty() {
             return;
         }
         for host in &mut snapshot.hosts {
@@ -380,10 +395,11 @@ async fn device_join(
         .store
         .transaction(move |db, now| {
             directory::join_device(db, request, invite, member, now)?;
-            directory::snapshot(db, None, now, public.relay_auth_token.clone())
+            directory::snapshot(db, None, now, public.caller_relay_token(scope))
         })
         .await?;
-    api.public.project_directory(&mut directory, &caller_relays);
+    api.public
+        .project_directory(&mut directory, &caller_relays, scope);
     Ok(Json(DeviceJoined {
         device_token,
         directory,
@@ -403,9 +419,9 @@ async fn heartbeat(
             .map_err(|_| Error::Invalid("invalid Host relay route"))?;
     }
     let caller_relays = api.public.caller_relay_urls(scope, Some(&headers));
-    request.relay_urls = api
-        .public
-        .normalize_host_relay_urls(request.relay_urls, &caller_relays);
+    request.relay_urls =
+        api.public
+            .normalize_host_relay_urls(request.relay_urls, &caller_relays, scope);
     let public = api.public.clone();
     let mut heartbeat = api
         .store
@@ -416,7 +432,7 @@ async fn heartbeat(
                 request,
                 now,
                 caller_relays,
-                public.relay_auth_token.clone(),
+                public.caller_relay_token(scope),
             )
         })
         .await?;
@@ -436,10 +452,11 @@ async fn directory(
     let mut snapshot = api
         .store
         .transaction(move |db, now| {
-            directory::snapshot(db, Some(token), now, public.relay_auth_token.clone())
+            directory::snapshot(db, Some(token), now, public.caller_relay_token(scope))
         })
         .await?;
-    api.public.project_directory(&mut snapshot, &caller_relays);
+    api.public
+        .project_directory(&mut snapshot, &caller_relays, scope);
     Ok(Json(snapshot))
 }
 
@@ -638,16 +655,20 @@ impl Api {
                         invite,
                         member,
                         companion: companion_for_db,
-                        relays: &public.relay_urls,
+                        relays: if scope == ListenerScope::ControlRelay {
+                            &public.control_relay_urls
+                        } else {
+                            &public.relay_urls
+                        },
                         now,
                         mode,
                     },
                 )?;
-                directory::snapshot(db, None, now, public.relay_auth_token.clone())
+                directory::snapshot(db, None, now, public.caller_relay_token(scope))
             })
             .await?;
         self.public
-            .project_directory(&mut directory, &caller_relays);
+            .project_directory(&mut directory, &caller_relays, scope);
         let device = dev_token_out.map(|device_token| DeviceJoined {
             device_token,
             directory: directory.clone(),

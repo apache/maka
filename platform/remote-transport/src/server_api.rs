@@ -1,0 +1,162 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use crate::{PeerEndpoint, Relay, Result};
+use hyper::{Request, client::conn::http1, header::HOST};
+use hyper_util::rt::TokioIo;
+use iroh::endpoint::Connection;
+use maka_remote_pairing::{DeviceIdentity, DevicePublicKey, parse_peer_id};
+use reqwest::{Body, RequestBuilder, Response, Url};
+use std::time::Duration;
+use tokio::{
+    io::join,
+    sync::Mutex,
+    time::{Instant, timeout_at},
+};
+
+pub const SERVER_API_ALPN: &[u8] = b"maka-server-api/v1";
+
+pub struct ServerRelayTarget {
+    pub server_peer_id: String,
+    pub relays: Vec<Relay>,
+    pub relay_only: bool,
+}
+
+pub struct ServerApiRelayTransport {
+    endpoint: PeerEndpoint,
+    server: DevicePublicKey,
+    connection: Mutex<Option<Connection>>,
+}
+
+impl ServerApiRelayTransport {
+    pub async fn bind(target: ServerRelayTarget) -> Result<Self> {
+        let server = parse_peer_id(&target.server_peer_id)?;
+        let endpoint = PeerEndpoint::bind(
+            &DeviceIdentity::generate()?,
+            &target.relays,
+            target.relay_only,
+        )
+        .await?;
+        Ok(Self {
+            endpoint,
+            server,
+            connection: Mutex::new(None),
+        })
+    }
+
+    pub async fn close(&self) {
+        self.endpoint.close().await;
+    }
+
+    pub fn request_client(&self) -> Result<reqwest::Client> {
+        request_client()
+    }
+
+    pub fn origin(&self) -> Url {
+        Url::parse(&format!("maka://{}/", self.server)).expect("canonical peer ID")
+    }
+
+    async fn connection(&self, replace_stable_id: Option<usize>) -> Result<(Connection, bool)> {
+        let mut slot = self.connection.lock().await;
+        if let Some(conn) = &*slot
+            && conn.close_reason().is_none()
+            && replace_stable_id != Some(conn.stable_id())
+        {
+            return Ok((conn.clone(), true));
+        }
+        let conn = self
+            .endpoint
+            .connect_relay_alpn(&self.server, SERVER_API_ALPN)
+            .await?;
+        *slot = Some(conn.clone());
+        Ok((conn, false))
+    }
+
+    pub async fn send(
+        &self,
+        request: RequestBuilder,
+        default_timeout: Duration,
+    ) -> Result<Response> {
+        let request = request.build().map_err(reqwest::Error::without_url)?;
+        let deadline = Instant::now() + request.timeout().copied().unwrap_or(default_timeout);
+        let mut request: Request<Body> = request.try_into().map_err(reqwest::Error::without_url)?;
+        *request.uri_mut() = request
+            .uri()
+            .path_and_query()
+            .expect("API path")
+            .clone()
+            .into();
+        request
+            .headers_mut()
+            .entry(HOST)
+            .or_insert(self.server.to_string().parse()?);
+        timeout_at(deadline, async {
+            let (conn, cached) = self.connection(None).await?;
+            let (send, recv) = match conn.open_bi().await {
+                Ok(stream) => stream,
+                Err(_) if cached => {
+                    let (fresh, _) = self.connection(Some(conn.stable_id())).await?;
+                    fresh.open_bi().await?
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let (mut sender, driver) = http1::handshake(TokioIo::new(join(recv, send))).await?;
+            tokio::spawn(async move {
+                match timeout_at(deadline, driver.with_upgrades()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::debug!(%error, "Maka Server control stream closed"),
+                    Err(_) => tracing::debug!("Maka Server control stream timed out"),
+                }
+            });
+            let response = sender.send_request(request).await?;
+            Ok(response.map(Body::wrap).into())
+        })
+        .await?
+    }
+}
+
+fn request_client() -> Result<reqwest::Client> {
+    let tls = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .use_preconfigured_tls(tls)
+        .build()?)
+}
+
+impl Drop for ServerApiRelayTransport {
+    fn drop(&mut self) {
+        let endpoint = self.endpoint.endpoint.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                endpoint.close().await;
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn request_client_builds_without_global_crypto_provider() {
+        super::request_client().unwrap();
+    }
+}

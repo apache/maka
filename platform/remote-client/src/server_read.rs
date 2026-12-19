@@ -22,7 +22,9 @@ use crate::{
     ServerDirectorySnapshot, ServerHostEntry, ServerPeerId, link::Link,
 };
 use maka_remote_pairing::{DevicePublicKey, RelayEndpoint, parse_peer_id, valid_relay_bearer};
-use maka_remote_transport::{PeerEndpoint, Relay, RelayAuthRejected, TlsTrust};
+use maka_remote_transport::{
+    PeerEndpoint, Relay, RelayAuthRejected, ServerApiRelayTransport, ServerRelayTarget, TlsTrust,
+};
 use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -51,6 +53,8 @@ pub enum ServerReadError {
     InvalidSessionId,
     #[error("Maka Server returned {0}")]
     Status(StatusCode),
+    #[error("Maka Server relay request failed")]
+    Relay(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("Maka Server HTTP request failed")]
     Http(#[source] reqwest::Error),
     #[error("invalid Maka Server JSON")]
@@ -90,6 +94,7 @@ pub struct MirrorReadFilter<'a> {
 pub struct MakaServerReadClient {
     origin: Url,
     http: Client,
+    relay: Option<Arc<ServerApiRelayTransport>>,
 }
 
 impl MakaServerReadClient {
@@ -113,15 +118,41 @@ impl MakaServerReadClient {
             .tls_backend_preconfigured(tls)
             .build()
             .map_err(http_error)?;
-        Ok(Self { origin, http })
+        Ok(Self {
+            origin,
+            http,
+            relay: None,
+        })
+    }
+
+    pub async fn via_relay(target: ServerRelayTarget) -> Result<Self, ServerReadError> {
+        let relay = ServerApiRelayTransport::bind(target)
+            .await
+            .map_err(ServerReadError::Relay)?;
+        Ok(Self {
+            origin: relay.origin(),
+            http: relay.request_client().map_err(ServerReadError::Relay)?,
+            relay: Some(Arc::new(relay)),
+        })
+    }
+
+    pub async fn connect(
+        candidates: &[String],
+        pin: Option<&str>,
+        allow_insecure_http: bool,
+        relay: Option<ServerRelayTarget>,
+    ) -> Result<Self, ServerReadError> {
+        let (client, _) = probe_fastest_client(candidates, pin, allow_insecure_http, relay).await?;
+        Ok(client)
     }
 
     pub async fn directory(&self, token: &str) -> Result<ServerDirectorySnapshot, ServerReadError> {
-        Self::json(self.get(token, &["directory"], [])?).await
+        self.json(self.get(token, &["directory"], [])?).await
     }
 
     pub async fn mirror_projects(&self, token: &str) -> Result<Value, ServerReadError> {
-        Self::json(self.get(token, &["mirror", "projects"], [])?).await
+        self.json(self.get(token, &["mirror", "projects"], [])?)
+            .await
     }
 
     pub async fn mirror_sessions(
@@ -131,7 +162,7 @@ impl MakaServerReadClient {
     ) -> Result<Value, ServerReadError> {
         let cursor = filter.cursor.map(Value::to_string);
         let limit = filter.limit.map(|value| value.to_string());
-        Self::json(self.get(
+        self.json(self.get(
             token,
             &["mirror", "sessions"],
             [
@@ -159,7 +190,7 @@ impl MakaServerReadClient {
         }
         let cursor = cursor.map(Value::to_string);
         let limit = limit.map(|value| value.to_string());
-        Self::json(self.get(
+        self.json(self.get(
             token,
             &["mirror", "sessions", root.as_str(), session],
             [("cursor", cursor.as_deref()), ("limit", limit.as_deref())],
@@ -174,7 +205,7 @@ impl MakaServerReadClient {
         limit: Option<u32>,
     ) -> Result<Value, ServerReadError> {
         let limit = limit.map(|value| value.to_string());
-        Self::json(self.get(
+        self.json(self.get(
             token,
             &["mirror", "search"],
             [("q", Some(query)), ("limit", limit.as_deref())],
@@ -205,7 +236,7 @@ impl MakaServerReadClient {
         Ok(self.http.get(url).bearer_auth(token))
     }
 
-    async fn enroll(
+    pub async fn enroll(
         &self,
         identity: &DeviceIdentity,
         invite: &str,
@@ -224,18 +255,19 @@ impl MakaServerReadClient {
             .origin
             .join("/api/v1/devices/join")
             .expect("static API path");
-        let joined: Joined = Self::json(
-            self.http
-                .post(url)
-                .bearer_auth(invite)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(serde_json::to_vec(&serde_json::json!({
-                    "peerId": identity.public_key().to_string(),
-                    "displayName": display_name,
-                    "proof": proof,
-                }))?),
-        )
-        .await?;
+        let joined: Joined = self
+            .json(
+                self.http
+                    .post(url)
+                    .bearer_auth(invite)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(serde_json::to_vec(&serde_json::json!({
+                        "peerId": identity.public_key().to_string(),
+                        "displayName": display_name,
+                        "proof": proof,
+                    }))?),
+            )
+            .await?;
         Ok(joined.device_token)
     }
 
@@ -268,7 +300,7 @@ impl MakaServerReadClient {
         if purge_mirror {
             req = req.timeout(Duration::from_secs(60));
         }
-        Ok(Self::json::<Revoked>(req).await?.revoked)
+        Ok(self.json::<Revoked>(req).await?.revoked)
     }
 
     pub async fn revoke_device(&self, token: &str, peer_id: &str) -> Result<bool, ServerReadError> {
@@ -291,18 +323,25 @@ impl MakaServerReadClient {
             .body(serde_json::to_vec(&serde_json::json!({
                 "peerId": peer_id,
             }))?);
-        Ok(Self::json::<Revoked>(req).await?.revoked)
+        Ok(self.json::<Revoked>(req).await?.revoked)
     }
 
     async fn health(&self) -> Result<HealthInfo, ServerReadError> {
         let url = self.origin.join("/api/v1/health").expect("static API path");
-        Self::json::<HealthInfo>(self.http.get(url)).await
+        self.json::<HealthInfo>(self.http.get(url)).await
     }
 
     async fn json<T: DeserializeOwned + Send + 'static>(
+        &self,
         request: RequestBuilder,
     ) -> Result<T, ServerReadError> {
-        let response = request.send().await.map_err(http_error)?;
+        let response = match &self.relay {
+            Some(relay) => relay
+                .send(request, Duration::from_secs(15))
+                .await
+                .map_err(ServerReadError::Relay)?,
+            None => request.send().await.map_err(http_error)?,
+        };
         if !response.status().is_success() {
             return Err(ServerReadError::Status(response.status()));
         }
@@ -498,6 +537,7 @@ impl ServerConnection {
                 &raw_candidates,
                 input.cert_sha256.as_deref(),
                 input.allow_insecure_http,
+                None,
             )
             .await?;
             let merged = merge_raw_candidates(
@@ -549,20 +589,28 @@ impl ServerConnection {
         let token = client
             .enroll(identity, &input.invite_token, &input.device_name)
             .await?;
-        let candidate_urls = vec![client.origin.to_string()];
-        Ok(Self {
+        Ok(Self::ephemeral(client, token))
+    }
+
+    pub fn ephemeral(client: MakaServerReadClient, token: String) -> Self {
+        let candidate_urls = if client.relay.is_some() {
+            Vec::new()
+        } else {
+            vec![client.origin.to_string()]
+        };
+        Self {
             state: std::sync::Arc::new(std::sync::RwLock::new(ActiveServerState {
                 client,
                 candidate_urls,
-                cert_sha256: input.cert_sha256,
-                allow_insecure_http: input.allow_insecure_http,
+                cert_sha256: None,
+                allow_insecure_http: false,
                 persist_path: None,
             })),
             persist_guard: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
             enrollment_id: Uuid::new_v4(),
             token: token.into(),
             endpoints: Default::default(),
-        })
+        }
     }
 
     /// Persist a device token obtained atomically from companion Host+Device enrollment.
@@ -717,8 +765,13 @@ impl ServerConnection {
         if is_ephemeral || candidates.len() <= 1 {
             return false;
         }
-        let Ok((winner, health)) =
-            probe_fastest_client(&candidates, cert_sha256.as_deref(), allow_insecure_http).await
+        let Ok((winner, health)) = probe_fastest_client(
+            &candidates,
+            cert_sha256.as_deref(),
+            allow_insecure_http,
+            None,
+        )
+        .await
         else {
             return false;
         };
@@ -806,7 +859,7 @@ impl ServerConnection {
             .timeout(Duration::from_secs(90))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(serde_json::to_vec(&request)?);
-        MakaServerReadClient::json(request).await
+        client.json(request).await
     }
 
     pub async fn snapshot(&self) -> Result<ServerDirectorySnapshot, ServerReadError> {
@@ -1137,6 +1190,7 @@ async fn probe_fastest_client(
     candidates: &[String],
     pin: Option<&str>,
     allow_insecure_http: bool,
+    relay: Option<ServerRelayTarget>,
 ) -> Result<(MakaServerReadClient, HealthInfo), ServerReadError> {
     use futures_util::future::select_ok;
 
@@ -1158,6 +1212,16 @@ async fn probe_fastest_client(
                     clients.push(c);
                 }
             }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if let Some(target) = relay {
+        match MakaServerReadClient::via_relay(target).await {
+            Ok(client) => clients.push(client),
             Err(err) => {
                 if first_err.is_none() {
                     first_err = Some(err);
