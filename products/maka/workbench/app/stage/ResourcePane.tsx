@@ -71,6 +71,7 @@ import {
 } from '../ui';
 import { WorkspaceFiles } from '../WorkspaceFiles';
 import type { WorkspaceFileTarget } from '../workspaceFileState';
+import { isLaunchpadWorkspaceAllowed } from './launchpadCore';
 import type { Resources, StageSectionTab } from './resources';
 
 /** Bind Stage plugin shortcuts once for any host surface (Conversations or Rooms). */
@@ -772,6 +773,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
       <If when={resources.active() === 'launchpad'}>
         <StageLaunchpad
           sessionId={sessionId}
+          hideWorkspaceTools={resources.hideWorkspaceTools(sessionId)}
           reviewStore={resources.reviewStore}
           openTerminals={showTerminals('terminals')}
           openAgentTerminals={showTerminals('agent-terminals')}
@@ -856,7 +858,13 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               <View style={{ flex: 1, minHeight: 0 }}>
                 {rt.renderStage(current.contribution, {
                   sessionId: tabSessionId,
-                  workspaceDirectory: resources.directory,
+                  workspaceDirectory: () =>
+                    resources.hideWorkspaceTools(tabSessionId) ? undefined : resources.directory(),
+                  workspaceAvailable: () =>
+                    isLaunchpadWorkspaceAllowed(
+                      tabSessionId,
+                      resources.hideWorkspaceTools(tabSessionId),
+                    ),
                   tabKey: current.tabKey,
                   params: current.params,
                   active: () => resources.shown() && resources.active() === current.instance,

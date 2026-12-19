@@ -302,3 +302,10 @@ export function createWorkspaceMarkdownCache<T extends { readonly label: string 
 
   return { invalidate, getOrScan, applyIncrementalUpdate };
 }
+
+export function canAccessWorkspaceNotes(
+  sessionId: string | null,
+  workspaceAvailable?: boolean,
+): sessionId is string {
+  return sessionId !== null && (workspaceAvailable ?? true);
+}

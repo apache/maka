@@ -30,6 +30,7 @@ import {
 } from './ui/markdownCodec.ts';
 import {
   buildNoteSessionPrompt,
+  canAccessWorkspaceNotes,
   clearNoteFilters,
   countActiveNoteFilters,
   createWorkspaceMarkdownCache,
@@ -671,4 +672,15 @@ test('workspace Markdown cache supports O(1) incremental updates without racing 
     ['a-new.md', 'a.md', 'b.md'],
   );
   assert.equal(merged.length, 2);
+});
+
+test('canAccessWorkspaceNotes separates session ownership from workspace availability', () => {
+  // Baka session owns a Stage sessionId, but its hidden home workspace must never be scanned.
+  assert.equal(canAccessWorkspaceNotes('bot-session-1', false), false);
+  // Root Stage (no session) cannot access workspace files even if workspaceAvailable is true.
+  assert.equal(canAccessWorkspaceNotes(null, true), false);
+  assert.equal(canAccessWorkspaceNotes(null, undefined), false);
+  // Regular workspace sessions allow workspace Markdown access (explicit or default).
+  assert.equal(canAccessWorkspaceNotes('session-1', true), true);
+  assert.equal(canAccessWorkspaceNotes('session-1', undefined), true);
 });

@@ -105,6 +105,7 @@ import {
 } from './markdownCodec';
 import {
   buildNoteSessionPrompt,
+  canAccessWorkspaceNotes,
   normalizeNoteStatus,
   truncateCodePoints,
   WORKFLOW_STATUSES,
@@ -174,6 +175,8 @@ export function NotesStageView(props: {
 }) {
   const { stageProps, host, store } = props;
   const sessionId = stageProps.sessionId;
+  const workspaceAllowed = () =>
+    canAccessWorkspaceNotes(sessionId, stageProps.workspaceAvailable?.());
 
   const sessionState = signal<NotesSessionSnapshot>({
     doc: null,
@@ -472,7 +475,7 @@ export function NotesStageView(props: {
     },
     codeRef: {
       host,
-      sessionId,
+      sessionId: workspaceAllowed() ? sessionId : null,
       openCodeLink(target) {
         stageProps.stage.open(target);
       },
@@ -1136,7 +1139,12 @@ export function NotesStageView(props: {
     linksPopoverOpen.set(false);
     if (item.scope === 'personal' && item.personalId) {
       void openPersonalNote(item.personalId);
-    } else if (item.scope === 'workspace' && item.workspacePath && sessionId) {
+    } else if (
+      item.scope === 'workspace' &&
+      item.workspacePath &&
+      workspaceAllowed() &&
+      sessionId
+    ) {
       void loadWorkspaceFile({
         sessionId,
         path: item.workspacePath,
@@ -1976,14 +1984,16 @@ export function NotesStageView(props: {
       const remembered = tabKey ? store.vault().getTab(tabKey) : undefined;
       if (remembered && remembered.params === params) {
         store.vault().deleteTab(tabKey!);
-        if (remembered.target.kind === 'workspace') {
+        if (remembered.target.kind === 'workspace' && workspaceAllowed()) {
           void loadWorkspaceFile(remembered.target.target);
-        } else {
+        } else if (remembered.target.kind === 'personal') {
           void openPersonalNote(remembered.target.id);
+        } else {
+          void openPersonalNote();
         }
         return;
       }
-      if (params && 'kind' in params && params.kind === 'file') {
+      if (params && 'kind' in params && params.kind === 'file' && workspaceAllowed()) {
         void loadWorkspaceFile(params.fileTarget as WorkspaceMarkdownFileTarget);
       } else if (params && 'uri' in params && params.uri.startsWith('note://')) {
         const id = parseNoteUri(params.uri);
@@ -2021,9 +2031,13 @@ export function NotesStageView(props: {
 
   effect(() => {
     const sid = sessionId;
+    if (!canAccessWorkspaceNotes(sid, stageProps.workspaceAvailable?.())) {
+      workspaceDocs.set([]);
+      return;
+    }
     const needsList =
       switcherOpen() || linksPopoverOpen() || stageProps.fullscreen() || wikiQuery() !== null;
-    if (!sid || !needsList) return;
+    if (!needsList) return;
     void listWorkspaceMarkdownFiles(host, sid)
       .then((files) => {
         if (alive) workspaceDocs.set(files);
