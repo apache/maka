@@ -29,6 +29,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
 };
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 mod blocks;
@@ -1246,6 +1247,7 @@ pub(in crate::maka_server) fn search(
     hosts: Vec<MirrorHost>,
 ) -> DbResult<MirrorSearch> {
     let coverage = coverage(db, hosts)?;
+    let query: String = query.nfc().collect();
     // FTS5 `detail=none` rejects multi-token phrase queries, so split on unicode61
     // token boundaries before quoting each term.
     let literal = query
@@ -1257,7 +1259,7 @@ pub(in crate::maka_server) fn search(
     let mut hits = Vec::new();
     let max_hits = limit(requested_limit) as usize;
     if !literal.is_empty() {
-        let terms = blocks::query_terms(query);
+        let terms = blocks::query_terms(&query);
         let mut statement = db.prepare_cached(
             "SELECT rowid FROM mirror_messages_fts
              WHERE mirror_messages_fts MATCH ?1
@@ -1344,6 +1346,67 @@ pub(in crate::maka_server) fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_search_returns_the_same_hits_for_canonically_equivalent_queries() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("mirror/schema.sql")).unwrap();
+        let root_id = "a".repeat(64);
+        db.execute(
+            "INSERT INTO mirror_roots VALUES (?1, 'cursor', 1000, 1, 'revision')",
+            [&root_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO mirror_sessions (
+                id, root_id, session_id, title, kind, activity, archived,
+                pending_approvals_count, updated_at_ms
+             ) VALUES (1, ?1, 'session', 'Plan: cafetería', 0, 0, 0, 0, 1000)",
+            [&root_id],
+        )
+        .unwrap();
+        blocks::upsert_history_parts(
+            &db,
+            1,
+            vec![MirrorMessagePart {
+                message: MirrorMessage {
+                    message_id: "message".into(),
+                    sequence: 1,
+                    role: "user".into(),
+                    body_text: "Lunch in the cafetería.".into(),
+                    created_at_ms: Some(1000),
+                },
+                offset: 0,
+            }],
+            None,
+        )
+        .unwrap();
+
+        let snippets = |query| {
+            let hosts = vec![MirrorHost {
+                root_id: serde_json::from_value(serde_json::json!(root_id)).unwrap(),
+                display_name: "Mirrored host".into(),
+                online: false,
+            }];
+            let mut snippets: Vec<_> = search(&db, query, None, hosts)
+                .unwrap()
+                .hits
+                .into_iter()
+                .map(|hit| hit.snippet)
+                .collect();
+            snippets.sort();
+            snippets
+        };
+
+        let composed = snippets("cafetería");
+        assert_eq!(composed, ["Lunch in the [cafetería].", "Plan: [cafetería]"]);
+        assert!(snippets("unrelated").is_empty());
+        assert_eq!(
+            snippets("cafeteri\u{0301}a"),
+            composed,
+            "canonically equivalent queries must return the same title and message snippets"
+        );
+    }
 
     #[test]
     fn v1_mirror_migrates_in_place_to_v2_and_blocks_cross_message_false_hits() {
