@@ -42,6 +42,10 @@ fn start(font_scale: f32) -> nsh_testing::Headless {
 }
 
 fn start_on(os: Os, font_scale: f32) -> nsh_testing::Headless {
+    start_in(os, Idiom::Desktop, font_scale)
+}
+
+fn start_in(os: Os, idiom: Idiom, font_scale: f32) -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(SidebarHost));
@@ -67,7 +71,7 @@ fn start_on(os: Os, font_scale: f32) -> nsh_testing::Headless {
         viewport,
         environment: Environment {
             os,
-            idiom: Idiom::Desktop,
+            idiom,
             font_scale,
             ..Environment::default()
         },
@@ -795,6 +799,18 @@ fn ctrl_w_keeps_terminal_word_delete_on_linux_and_windows_and_closes_when_unfocu
 
         app.press_key("ctrl+w").unwrap();
         gone(&mut app, &button("Close workspace preview"));
+    }
+}
+
+#[test]
+fn ctrl_w_does_not_close_stage_tab_in_terminal_idiom() {
+    for os in [Os::Linux, Os::Windows] {
+        let mut app = start_in(os, Idiom::Terminal, 1.0);
+        app.press("id:commands").unwrap();
+        app.wait_for("text:cargo test").unwrap();
+        app.press_key("ctrl+w").unwrap();
+        app.wait_for("text:cargo test").unwrap();
+        app.wait_for(&button("Close Agent commands")).unwrap();
     }
 }
 
