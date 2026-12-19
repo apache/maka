@@ -22,6 +22,7 @@ import type { Host } from './host';
 import { invalidateUsageLimits } from './usageLimitsReading';
 import { message, UiError } from './text';
 import { sameValue } from '../../../../plugins/shared/value';
+import { isConnectionEligibleForDictationForm } from './dictationSettingsCore';
 import { providerVendorMode, requiresSubscriptionRiskAck } from './providerCatalog';
 import { providerLabel } from './settingsLabels';
 import type {
@@ -772,21 +773,26 @@ export function createModelSettings(
     }
     return value;
   };
-  const offersDictation = () => {
+  const dictationFormEligibility = () => {
     const form = editor();
     const provider = form?.provider.identity;
-    return (
-      !!enableDictation &&
-      !!form?.enabled &&
-      provider?.name === 'deepseek' &&
-      provider.packageId === 'maka.providers' &&
-      provider.entryId === provider.packageId &&
-      provider.scope === 'profile' &&
-      ['https://api.deepseek.com', 'https://api.deepseek.com/v1'].includes(
-        form.baseUrl.trim().replace(/\/+$/, ''),
-      ) &&
-      (!form.baseline || !!form.apiKey || !!form.useForDictation)
-    );
+    if (
+      !enableDictation ||
+      !form?.enabled ||
+      !provider ||
+      provider.packageId !== 'maka.providers' ||
+      provider.entryId !== provider.packageId ||
+      provider.scope !== 'profile'
+    ) {
+      return { eligible: false, apiKeyRequired: true, isLoopback: false };
+    }
+    return isConnectionEligibleForDictationForm(provider.name, form.baseUrl);
+  };
+  const offersDictation = () => {
+    const form = editor();
+    if (!form) return false;
+    const { eligible } = dictationFormEligibility();
+    return eligible && (!form.baseline || !!form.apiKey || !!form.useForDictation);
   };
   const connectionFieldsDirty = () => {
     const form = editor();
@@ -849,8 +855,9 @@ export function createModelSettings(
       if (!form) return;
       const apiKey = hasKey(form) ? form.apiKey : '';
       const useForDictation = offersDictation() && form.useForDictation;
-      if (useForDictation && !apiKey.trim() && !credential()?.configured)
-        throw new UiError('Enter a DeepSeek API key to enable dictation.');
+      const dictationNeedsKey = dictationFormEligibility().apiKeyRequired;
+      if (useForDictation && dictationNeedsKey && !apiKey.trim() && !credential()?.configured)
+        throw new UiError('Enter an API key to enable dictation.');
       if (!form.name.trim()) throw new UiError('Enter a connection name.');
       const body = overlay(form.overlay);
       const config = configuration(form);
@@ -954,13 +961,14 @@ export function createModelSettings(
         if (!(await adopt(basis(detail), form.instance, 'committed'))) return;
         notice.set(message('Connection and API key saved.'));
       } else if (alive && !result) notice.set(message('No connection changes.'));
-      if (useForDictation && enableDictation && detail && credential()?.configured) {
+      const hasRequiredDictationAuth = !dictationNeedsKey || Boolean(credential()?.configured);
+      if (useForDictation && enableDictation && detail && hasRequiredDictationAuth) {
         await enableDictation(detail.target.connectionId);
         if (!alive || editor()?.instance !== form.instance) return;
         editor.set({ ...editor()!, useForDictation: false });
         notice.set(message('Connection saved and dictation enabled.'));
       }
-      if (connectionSaved && detail && credential()?.configured) {
+      if (connectionSaved && detail && hasRequiredDictationAuth) {
         connectionSaved(detail.target.connectionId);
         return;
       }

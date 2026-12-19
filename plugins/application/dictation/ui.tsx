@@ -17,25 +17,15 @@
  * under the License.
  */
 
-import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
 import type { JSX } from 'nsh';
 import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
 import {
   quickToolView,
   type QuickToolInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
+import { DictationSettings } from '../../../products/maka/workbench/app/DictationSettings';
+import { supportsDictation } from '../../../products/maka/workbench/app/dictationPreferences';
 import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
-import { DictationMicrophoneSelect } from '../../../products/maka/workbench/app/DictationMicrophoneSelect';
-import {
-  dictationPreferences as preferences,
-  supportsDictation,
-} from '../../../products/maka/workbench/app/dictationPreferences';
-import {
-  SettingsBody,
-  SettingsProblem,
-  SettingsSection,
-  SettingsSwitch,
-} from '../../../products/maka/workbench/app/SettingsPage';
 
 function Tool({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) {
   input.attach({
@@ -58,35 +48,7 @@ function Tool({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) {
 }
 
 function Preferences() {
-  void preferences.initialize();
-  return (
-    <SettingsBody>
-      <SettingsSection note={tr('Dictation uses the model connection from General settings.')}>
-        <SettingsAnchor id="enable-dictation">
-          <SettingsSwitch
-            label={tr('Enable dictation')}
-            checked={preferences.enabled()}
-            disabled={preferences.busy()}
-            onPress={() => void preferences.save('enabled', String(!preferences.enabled()))}
-          />
-        </SettingsAnchor>
-        <SettingsAnchor id="listen-when-quick-tools-opens">
-          <SettingsSwitch
-            label={tr('Listen when Quick Tools opens')}
-            checked={preferences.listenOnOpen()}
-            disabled={!preferences.enabled() || preferences.busy()}
-            onPress={() =>
-              void preferences.save('listenOnOpen', String(!preferences.listenOnOpen()))
-            }
-          />
-        </SettingsAnchor>
-        <DictationMicrophoneSelect />
-      </SettingsSection>
-      <If when={!!preferences.error()}>
-        <SettingsProblem message={preferences.error()} />
-      </If>
-    </SettingsBody>
-  );
+  return <DictationSettings />;
 }
 
 export const activate: UiModule<JSX.Element>['activate'] = () => {

@@ -28,6 +28,32 @@ mod metadata;
 mod usage;
 pub use metadata::{model_metadata, model_request};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DictationProviderInfo {
+    pub openai_compatible_audio: bool,
+    pub api_key_required: bool,
+}
+
+/// Returns dictation capability hints derived from compiled API provider facts.
+pub fn dictation_provider_info(provider_name: &str) -> Option<DictationProviderInfo> {
+    let provider = facts::provider_facts(provider_name).ok()?;
+    if provider.retired || provider.auth_kind == facts::AuthKind::OauthToken {
+        return None;
+    }
+    let openai_compatible_audio = matches!(
+        provider.runtime_adapter.wire().ok(),
+        Some(
+            maka_agent_facts::configuration::ApiProtocol::OpenaiChatCompletions
+                | maka_agent_facts::configuration::ApiProtocol::OpenaiResponses
+        )
+    );
+    let api_key_required = provider.auth_kind == facts::AuthKind::ApiKey;
+    Some(DictationProviderInfo {
+        openai_compatible_audio,
+        api_key_required,
+    })
+}
+
 /// Compiled native provider policy. Persisted identities cannot name arbitrary
 /// code or change the provider scope accepted by a native application.
 pub fn definition(
