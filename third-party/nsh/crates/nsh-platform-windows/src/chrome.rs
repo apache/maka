@@ -417,10 +417,11 @@ pub(crate) fn title_bar_area(hwnd: HWND) -> Edges<Points> {
     match framed_attrs(hwnd) {
         Some(attrs) if attrs.hidden_title_bar() => Edges {
             top: Points(caption_height(hwnd)),
-            right: Points(
-                caption_band(hwnd).2
-                    + crate::shell::caption_buttons(&attrs).len() as f32 * BUTTON_WIDTH,
-            ),
+            // No buttons drawn (the app draws its own): nothing at the end.
+            right: Points(match crate::shell::caption_buttons(&attrs).len() {
+                0 => 0.0,
+                n => caption_band(hwnd).2 + n as f32 * BUTTON_WIDTH,
+            }),
             bottom: Points(0.0),
             left: Points(0.0),
         },
@@ -550,6 +551,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         }
         // The Win32 menu bar always shows.
         DesktopCommand::SetMenuBar(_) => {}
+        // The Dock menu is macOS's.
+        DesktopCommand::SetDockMenu(_) => {}
         // The edit menus read them as they open, the menu bars now.
         DesktopCommand::SetMenuLabels(labels) => {
             c.labels.replace((**labels).clone());
@@ -2222,6 +2225,9 @@ pub(crate) fn press_close_button(hwnd: HWND) -> Result<(), String> {
     if crate::window::is_full_screen(hwnd) || attrs.frameless() {
         return Err("the window has no close button (no frame, or full screen)".into());
     }
+    if attrs.hidden_title_bar() && crate::shell::caption_buttons(&attrs).is_empty() {
+        return Err("the window has no close button (the app draws its own)".into());
+    }
     let mut p = POINT::default();
     // SAFETY: queries with local out values on a live window.
     unsafe {
@@ -3289,6 +3295,8 @@ pub(crate) fn shortcut_key(vk: u16) -> Option<Key> {
     Some(match vk {
         0x30..=0x39 | 0x41..=0x5A => Key::Char((vk as u8 as char).to_ascii_lowercase()),
         _ if (VK_F1.0..=VK_F24.0).contains(&vk) => Key::F((vk - VK_F1.0 + 1) as u8),
+        // VK_SNAPSHOT.
+        0x2C => Key::PrintScreen,
         _ => match k {
             VK_RETURN => Key::Enter,
             VK_ESCAPE => Key::Escape,

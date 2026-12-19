@@ -1,7 +1,7 @@
 ---
 title: TUI
 description: "在终端里运行 TSX 和 Rust 编写的 NSH 应用：Cell 布局、键盘与鼠标输入、终端的颜色、组件和弹出层在字符网格上的样子、在应用代码中识别终端、测试，以及在 ratatui 应用中嵌入 AppView。"
-order: 16.5
+order: 100
 group: platforms
 ---
 
@@ -141,7 +141,8 @@ nsh run App.tsx --target tui --points-per-cell 10x20
 
 - **点击** 按下指针下方的视图；双击和三击在输入框和可选择文本中选中一个单词和一行，之后拖动按单词或行扩展选区。右键打开
   最近的监听了 `onContextMenu` 的视图的右键菜单。
-- **滚轮** 滚动指针下方的滚动视图，每格三行（横向六列；按住 Shift 时纵向滚轮变为横向），键盘焦点保持不变。
+- **滚轮** 滚动指针下方的视图，每格三行或横向六列，键盘焦点保持不变。按住 Shift 时纵向滚轮变为横向。
+  最近的已启用 `onWheel` 监听器会收到原始滚轮步数和修饰键。滚动视图内的子视图可以自行处理滚轮。滚动视图本身及其外层的监听器只接收通知。
 - **悬停** 逐个 Cell 跟随指针：指针下方的视图及其祖先获得 `hover:` 样式和 `onMouseEnter` / `onMouseMove` /
   `onMouseLeave`，悬停的控件显示在更浅的色带上，指针下方视图的工具提示和悬停卡片随之打开。指针离开终端或终端失去焦点时，
   悬停状态清除。
@@ -169,6 +170,8 @@ nsh run App.tsx --target tui --points-per-cell 10x20
 - 饱和的颜色（主按钮、错误、链接）是终端中该色相的强调色：红、黄、绿、青、蓝或品红；
 - 中性色是终端的前景色，对比度低的颜色（次要文字、占位符、分隔线）是它的淡化版本；
 - 画布、色块和语法高亮保留自己的颜色，按终端的色深显示。
+
+文字颜色和填充按不同规则换算，同一个颜色用作文字色和背景色，画出的 Cell 颜色并不相同；也没有办法让某段文字或某个填充跳过换算。用半格字符（`▐`、`▌`）接续一块填充时颜色对不上，应让填充占满整个 Cell。
 
 在 256 色及以上且背景色已知的终端里，填充是 **surface**：终端自己的背景色向前景色混合出的若干层次，所以卡片、侧边栏或选中的
 行会站在比周围稍亮或稍暗一层的色带上，而页面本身就是终端的背景色，透明度也一并保留。在 16 色终端里，同一个应用布局不变，用线条、粗体、
@@ -205,7 +208,12 @@ nsh run App.tsx --target tui --points-per-cell 10x20
 回到打开它的控件。`AlertDialog` 以同样的方式绘制，按钮排成一行 `Cancel  OK`（16 色时为 `< Cancel >  < OK >`）。
 
 **Toast** 显示在状态行，即屏幕的最后一行，一次一条：最新的 toast 的内容排成一行，新的 toast 会取代上一条。不会层叠，也没有动画；
-Escape 关闭状态行上的 toast，它自己的按钮和超时也会关闭它。工具提示共用这一行，没有 toast 时显示在那里。
+按 Escape、点击关闭按钮或等待超时都可以关闭 toast。工具提示显示在触发控件旁边。
+
+如果应用有底栏，给根视图加上 `class="flex-1 pb-[env(safe-area-inset-bottom)]"`（Rust 用
+`view().flex_1().pb_safe_area()`）。挂载 `ToastStack` 后，根视图的[安全区](../elements/safe-area.md)会在底部预留一行。
+让空的 `ToastStack` 保持挂载，底栏就不会随 toast 的出现和消失而移动。卸载最后一个 `ToastStack` 后，底部安全区恢复为零。
+不使用安全区的应用仍能占满整个视口。
 
 内容溢出的 **滚动视图** 在内侧边缘显示一个 Cell 宽的滚动条，`│` 加 `┃` 滑块；它填满一个窗格时，滚动条画在窗格的边线上。
 **画布** 用盲文点绘制，每个 Cell 横向两点、纵向四点，文字占整格；图表演示和绘图保持各自的形状。**图标按钮**（内容是图标的
@@ -274,7 +282,7 @@ fn sidebar_layout() -> AnyElement {
 在终端中 `platform.desktop` 为 `true`，而 `platform.idiom === "desktop"` 匹配窗口和桌面浏览器，所以用 idiom 判断指针和宽窗口的
 代码会让终端走自己的分支。应用为 `nsh/desktop` 自己绘制的窗口装饰（自定义标题栏）在终端里是应用的内容；对
 `platform.idiom === "terminal"` 省略它即可。环境报告减少动态效果：导航和布局过渡直接进入最终状态，应用自己的动画照写法运行。
-安全区和键盘高度为 0。
+键盘高度为 0。只有上面提到的状态行会占用安全区。终端只有一行时，安全区始终为 0。
 
 ## 测试
 
@@ -345,7 +353,8 @@ let due = view.next_frame_deadline();
 
 `load` 也接受 `Bundle`（`Bundle::read(path)`，即 `nsh build` 写出的 TSX 应用）。`AppView::set_wake_callback` 让引擎线程通知
 应用的循环有一帧要绘制；`set_focused` 给予或收回键盘焦点；`set_appearance` 设置浅色或深色模式；`register_component` 添加应用
-自己的原生组件，绘制在它们的 Cell 中。`AppOptions` 设置 Cell 尺寸（`cells`）、终端的颜色与色深（`capabilities`）、限制、
+自己的原生组件，绘制在它们的 Cell 中（应用的 Rust crate 用 `#[native_components(tui)]` 注册它们，见
+[从应用的 crate 注册](./native-components.md#从应用的-crate-注册)）。`AppOptions` 设置 Cell 尺寸（`cells`）、终端的颜色与色深（`capabilities`）、限制、
 存储、资源和剪贴板。启用 feature `run-app` 后，`run_app(&mut terminal, &mut view, poll)` 是一个现成的循环，适合像开发宿主那样
 把整个终端交给一个视图的应用。
 

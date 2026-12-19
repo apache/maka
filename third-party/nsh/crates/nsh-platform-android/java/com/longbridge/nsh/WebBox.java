@@ -103,6 +103,9 @@ final class WebBox extends WidgetBox {
     private void attach(WebView web) {
         if (captureLayers > 0) web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         web.getSettings().setDomStorageEnabled(true);
+        // Match WKWebView and desktop engines: media the page starts from a native message (WebRTC audio)
+        // must play without a tap inside the page.
+        web.getSettings().setMediaPlaybackRequiresUserGesture(false);
         web.addJavascriptInterface(new Bridge(), "nsh");
         web.setWebViewClient(new Client());
         web.setWebChromeClient(new Chrome());

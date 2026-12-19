@@ -369,7 +369,7 @@ text_view().markdown(doc).links(TextViewLinks::Open)
 
 ## 右键菜单
 
-在桌面平台上，右键点击链接会打开一个菜单，用来打开链接或复制它的 URL：**Open Link** 与点击链接的效果相同（`onLinkPress`，设为 `links="open"` 时还会打开它），**Copy Link** 把 URL 放到剪贴板。`contextMenu` 按顺序列出菜单项，也接受应用自己的项：应用的项在视图内每次右键点击时都会显示，无论是否在链接上；选择任意一项都会报告它的 `id`，在链接上打开时还会报告链接的 `url`（`onContextMenuSelect`）。内置项有 `openLink`、`copyLink`（在链接上显示）和 `copy`（平台对选区的复制）；`label` 可替换它们自带的文字。
+在桌面平台上，右键点击链接会打开一个菜单，用来打开链接或复制它的 URL：**Open Link** 与点击链接的效果相同（`onLinkPress`，设为 `links="open"` 时还会打开它），**Copy Link** 把 URL 放到剪贴板。`contextMenu` 按顺序列出菜单项，也接受应用自己的项：应用的项在视图内每次右键点击时都会显示，无论是否在链接上；选择任意一项都会报告它的 `id`，在链接上打开时还会报告链接的 `url`（`onContextMenuSelect`）。内置项有 `openLink`、`copyLink`（在链接上显示）和 `copy`（平台对选区的复制）；`label` 可替换它们自带的文字。`linkSchemes` 让菜单项只在链接的 URI scheme 属于所列之一时显示，`"path"` 匹配路径（包括 Windows 盘符路径）；带它的项只在匹配的链接上显示，不带时在任意链接上显示（内置的链接项）或始终显示（应用的项和 `copy`）。
 
 ```tsx tabs
 <TextView
@@ -497,6 +497,8 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 ```
 
 单独成段的图片（一段或一个表格单元格里只有图片）放在与正文同宽的框里：`w-full` 填满这个宽度，`max-w-full` 让更宽的图片收在其中，固定宽度的图片保持自己的宽度，靠行首排列。位于一行文字中的图片保持它要求的尺寸。
+
+如果 `renderImage` 只显示图片，读屏软件会把它读作按钮，用图片的替代文本作为名称。激活按钮会触发 `onImagePress`。如果你在图片里加入控件，读屏软件就能逐个访问这些控件。链接里的图片仍按链接处理。
 
 `Highlighted` 和 `MathView`（Rust 中是 `highlighted` 和 `math_view`）代表应用自己的组件（高亮器、公式渲染器，或应用 Rust crate 中的组件）。没有 `renderMath` 时，`TextView` 自己排版公式（`math` 和 `mathBlock` 部件）：支持 KaTeX 的 TeX 语法并使用 KaTeX 字体，颜色跟随文本，在各平台上效果一致；无法解析的 TeX 以等宽字体显示其源码。
 
@@ -874,7 +876,7 @@ impl Abbreviations {
 | `searchMatches` | `.search_matches(..)` | `TextViewRange[]` | `[]` | `TextView.plainText(document)` 中以 UTF-16 码元计的范围 `{ start, end }`，作为搜索匹配项绘制在字形后面（[查找文字](#查找文字)）。 |
 | `currentSearchMatch` | `.current_search_match(..)` | `number \| null` | `null` | `searchMatches` 中哪一项（从 0 开始）是当前匹配项，绘制得更醒目。 |
 | `links` | `.links(..)` | `"report" \| "open"` | `"report"` | 按下链接时的行为：报告它（`onLinkPress`），设为 `"open"` 时还会在应用之外打开指向其他网站或应用的链接（[链接](#链接)）。 |
-| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]`（`{ id, label? }`） | `[{ id: "openLink" }, { id: "copyLink" }]` | 桌面平台上右键点击打开的菜单项：内置的 `openLink`、`copyLink`（在链接上）和 `copy`，以及应用自己的项（[右键菜单](#右键菜单)）。 |
+| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]`（`{ id, label?, linkSchemes? }`） | `[{ id: "openLink" }, { id: "copyLink" }]` | 桌面平台上右键点击打开的菜单项：内置的 `openLink`、`copyLink`（在链接上）和 `copy`，以及应用自己的项（[右键菜单](#右键菜单)）。 |
 | `codeBlockScrollbar` | `.code_block_scrollbar(..)` | `boolean` | `true` | 代码块显示其水平滚动指示器。 |
 | `codeBlockLanguageLabel` | `.code_block_language_label(..)` | `boolean` | `true` | 在终端里，代码块在代码上方标出它的语言。应用在视图外自己画了写有语言的表头时关掉它；代码仍按语言高亮。 |
 | `tableScrollbar` | `.table_scrollbar(..)` | `boolean` | `true` | 表格显示其水平滚动指示器。 |

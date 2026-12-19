@@ -175,6 +175,14 @@ fn fill_headers(cx: Ctx, h: Raw, init: Raw) -> R<()> {
     if js::is_iterable(cx, init)? {
         let mut pairs = Vec::new();
         js::for_each(cx, init, |pair| {
+            // WebIDL: each element of a `sequence<sequence<ByteString>>` is
+            // an object; a string would otherwise split into its characters.
+            if !js::is_object(pair.raw()) {
+                return Err(js::type_error(
+                    cx,
+                    "Each header pair must be an iterable object",
+                ));
+            }
             let mut items = Vec::new();
             js::for_each(cx, pair.raw(), |x| {
                 items.push(byte_string(cx, x.raw())?);

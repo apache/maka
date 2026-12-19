@@ -79,7 +79,8 @@ use windows::{
                     D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_PIXEL_FORMAT,
                 },
                 D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_INTERPOLATION_MODE_LINEAR,
-                ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Image,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, ID2D1Bitmap1, ID2D1DeviceContext,
+                ID2D1Image,
             },
             Direct3D11::{
                 ID3D11Device1, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
@@ -348,7 +349,7 @@ impl ShaderState {
                         log::debug!(
                             "shader: cannot open a shared frame ({e}); reading frames back"
                         );
-                        UNSHARED.with(|u| u.borrow_mut().push((self.surface.clone(), id)));
+                        queue_unshared(&self.surface, id);
                         // The switch happens before the next frame: ask for it.
                         if let Some(surface) = self.surface.upgrade() {
                             surface.invalidate();
@@ -459,6 +460,17 @@ thread_local! {
     /// Shader views whose animated uniforms changed while they were not
     /// rendering ([`set_args`]).
     static PENDING: RefCell<Vec<NshView>> = RefCell::default();
+}
+
+fn queue_unshared(surface: &Weak<Surface>, id: NodeId) {
+    UNSHARED.with(|u| {
+        let mut u = u.borrow_mut();
+        if !u.iter().any(|(existing_surface, existing_id)| {
+            *existing_id == id && existing_surface.ptr_eq(surface)
+        }) {
+            u.push((surface.clone(), id));
+        }
+    });
 }
 
 pub(crate) fn clear_thread_cache() {
@@ -617,16 +629,28 @@ pub(crate) fn start_pending() {
     }
 }
 
+/// Display scale of the window `view` shows in.
+fn scale_of(surface: &Surface, view: &NshView) -> f32 {
+    crate::app_window::window_showing(surface, view).1
+}
+
 /// Its size changed: a frame of the new size is rendered, or retired
 /// synchronously when collapsed to zero area.
 pub(crate) fn resized(view: &NshView) {
+    let surface = {
+        let state = view.state();
+        let Some(shader) = state.shader.as_ref() else {
+            return;
+        };
+        shader.surface.upgrade()
+    };
+    let scale = surface.as_deref().map_or(1.0, |s| scale_of(s, view));
     let redraw = {
         let mut state = view.state_mut();
         let size = state.frame.size;
         let Some(shader) = state.shader.as_mut() else {
             return;
         };
-        let scale = shader.surface.upgrade().map_or(1.0, |s| s.scale());
         match shader.view.update_size(size, scale) {
             nsh_engine::shader::SizeChange::Collapsed => {
                 *shader.drawn.get_mut() = None;
@@ -635,15 +659,30 @@ pub(crate) fn resized(view: &NshView) {
                 shader.pictured = None;
                 true
             }
-            nsh_engine::shader::SizeChange::Resized | nsh_engine::shader::SizeChange::Unchanged => {
+            nsh_engine::shader::SizeChange::Resized => {
+                // Re-capture children on the next paint so effects and
+                // transitions match the new pixel size or DPI scale.
+                shader.pictured = None;
                 false
             }
+            nsh_engine::shader::SizeChange::Unchanged => false,
         }
     };
     if redraw {
         view.redraw();
     } else {
         tick(view);
+    }
+}
+
+/// The display scale of the window showing `root` changed: every shader in its
+/// subtree updates its pixel size and renders a fresh frame at the new scale
+/// even when its DIP frame stayed the same.
+pub(crate) fn scale_changed(root: &NshView) {
+    resized(root);
+    let children = root.with_children(|children| children.to_vec());
+    for child in children {
+        scale_changed(&child);
     }
 }
 
@@ -679,7 +718,7 @@ pub(crate) fn start_transition(surface: &Rc<Surface>, view: &NshView, duration: 
     let Some(view) = target(view) else {
         return;
     };
-    let scale = surface.scale();
+    let scale = scale_of(surface, &view);
     let mut collapsed_redraw = false;
     let Some((running, o, frame)) = ({
         let mut s = view.state_mut();
@@ -905,7 +944,7 @@ fn frame(surface: &Rc<Surface>, view: &NshView) -> crate::surface::Next {
         }
         return Next::Done;
     }
-    let scale = surface.scale();
+    let scale = scale_of(surface, view);
     let draw = {
         let mut state = view.state_mut();
         let id = state.id;
@@ -1049,8 +1088,55 @@ pub(crate) fn reveal() {
     }
 }
 
+/// The destination rect of a `px` bitmap in window DIPs, with its left and
+/// top on whole device pixels, when the view draws under a pure translation
+/// at the bitmap's own device-pixel size (`None` otherwise).
+fn snapped_bitmap_rect(
+    t: Matrix3x2,
+    frame: Size<Points>,
+    o: f32,
+    scale: f32,
+    px: (u32, u32),
+) -> Option<D2D_RECT_F> {
+    let pure_translation = (t.M11 - 1.0).abs() < 1e-4
+        && t.M12.abs() < 1e-4
+        && t.M21.abs() < 1e-4
+        && (t.M22 - 1.0).abs() < 1e-4;
+    if !pure_translation || scale <= 0.0 || pixels_of(frame, o, scale) != Some(px) {
+        return None;
+    }
+    let left = ((t.M31 - o) * scale).round() / scale;
+    let top = ((t.M32 - o) * scale).round() / scale;
+    Some(rect_f(left, top, px.0 as f32 / scale, px.1 as f32 / scale))
+}
+
 /// Draws `bitmap` over the box of `frame` and `o` points around it.
+///
+/// A bitmap of exactly the destination's device pixels, drawn under a pure
+/// translation, is placed on whole device pixels with
+/// `NEAREST_NEIGHBOR`, so captured glyphs and crisp edges are not resampled
+/// by the bilinear filter at fractional positions.
 pub(crate) fn draw_bitmap(cx: &DrawCx<'_>, bitmap: &ID2D1Bitmap1, frame: Size<Points>, o: f32) {
+    let t = cx.transform.to_3x2();
+    // SAFETY: a COM query on the live bitmap.
+    let px = unsafe { bitmap.GetPixelSize() };
+    if let Some(dst) = snapped_bitmap_rect(t, frame, o, cx.scale, (px.width, px.height)) {
+        // SAFETY: COM calls on the live context and bitmap; the transform
+        // is put back.
+        unsafe {
+            cx.dc.SetTransform(&Matrix3x2::identity());
+            cx.dc.DrawBitmap(
+                bitmap,
+                Some(&dst),
+                1.0,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+                None,
+            );
+            cx.dc.SetTransform(&t);
+        }
+        return;
+    }
     let (w, h) = (frame.width.0 + 2.0 * o, frame.height.0 + 2.0 * o);
     // SAFETY: a COM call on the live context with a bitmap of its device.
     unsafe {
@@ -2471,5 +2557,327 @@ mod tests {
             area.left <= origin.left - 0.5 && area.right >= origin.left + 100.0,
             "backdrop area must cover full untransformed read width: {area:?} vs origin {origin:?}"
         );
+    }
+
+    #[test]
+    fn app_window_shader_uses_its_own_windows_scale() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.without_shader_renderer();
+        let host_scale = surface.scale();
+        let target_scale = if (host_scale - 2.0).abs() > 0.1 {
+            2.0
+        } else {
+            1.5
+        };
+        let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+        crate::app_window::tests::set_test_scale(surface, 7, target_scale);
+        let win7 = crate::app_window::root_view(surface, 7).expect("app window 7");
+
+        let view = NshView::new(70, ViewKind::View);
+        view.state_mut().frame = crate::geom::rect(0.0, 0.0, 80.0, 40.0);
+        view.insert_before(&win7, None);
+        set(surface, &view, Some(layer(ShaderRole::Fill)));
+        resized(&view);
+
+        let change = view
+            .state_mut()
+            .shader
+            .as_mut()
+            .expect("shader state")
+            .view
+            .update_size(size(Points(80.0), Points(40.0)), target_scale);
+
+        // Moving window 7 to a monitor with a different DPI updates the shader
+        // even when its DIP frame is unchanged and invalidates cached children.
+        view.state_mut().shader.as_mut().unwrap().pictured = Some(42);
+        let next_scale = if (target_scale - 1.5).abs() > 0.1 {
+            1.5
+        } else {
+            1.25
+        };
+        crate::app_window::tests::set_test_scale(surface, 7, next_scale);
+        scale_changed(&win7);
+        let (pictured_after, change_after) = {
+            let mut state = view.state_mut();
+            let shader = state.shader.as_mut().expect("shader state");
+            (
+                shader.pictured,
+                shader
+                    .view
+                    .update_size(size(Points(80.0), Points(40.0)), next_scale),
+            )
+        };
+
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert_eq!(
+            change,
+            nsh_engine::shader::SizeChange::Unchanged,
+            "shader in app window 7 must size at its own window's scale ({target_scale}), not host scale ({host_scale})"
+        );
+        assert_eq!(
+            pictured_after, None,
+            "scale change must invalidate cached child readback"
+        );
+        assert_eq!(change_after, nsh_engine::shader::SizeChange::Unchanged);
+    }
+
+    #[test]
+    fn surface_resized_scale_change_updates_nested_shaders() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.without_shader_renderer();
+        let host_scale = surface.scale();
+        // Start from a known DIP size so changing scale preserves the exact DIP frame.
+        surface.resized(
+            (
+                (200.0 * host_scale).round() as u32,
+                (120.0 * host_scale).round() as u32,
+            ),
+            host_scale,
+        );
+
+        let view = NshView::new(72, ViewKind::View);
+        view.state_mut().frame = crate::geom::rect(0.0, 0.0, 80.0, 40.0);
+        view.insert_before(&surface.root, None);
+        set(surface, &view, Some(layer(ShaderRole::Fill)));
+        resized(&view);
+        view.state_mut().shader.as_mut().unwrap().pictured = Some(42);
+
+        let new_scale: f32 = if (host_scale - 2.0).abs() > 0.1 {
+            2.0
+        } else {
+            1.5
+        };
+        surface.resized(
+            (
+                (200.0 * new_scale).round() as u32,
+                (120.0 * new_scale).round() as u32,
+            ),
+            new_scale,
+        );
+
+        let (pictured_after, change_after) = {
+            let mut state = view.state_mut();
+            let shader = state.shader.as_mut().expect("shader state");
+            (
+                shader.pictured,
+                shader
+                    .view
+                    .update_size(size(Points(80.0), Points(40.0)), new_scale),
+            )
+        };
+
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert_eq!(
+            pictured_after, None,
+            "main-window scale change must invalidate cached child readback"
+        );
+        assert_eq!(
+            change_after,
+            nsh_engine::shader::SizeChange::Unchanged,
+            "Surface::resized scale change must resize nested shaders to {new_scale} even when DIP size is unchanged"
+        );
+    }
+
+    #[test]
+    fn app_window_shader_transition_and_frame_use_its_own_windows_scale() {
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        if !surface.wait_for_shader_renderer() {
+            // SAFETY: destroying the test app host window.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+            }
+            eprintln!("shader: no GPU, skipped");
+            return;
+        }
+        let host_scale = surface.scale();
+        let target_scale = if (host_scale - 2.0).abs() > 0.1 {
+            2.0
+        } else {
+            1.5
+        };
+        let hwnd7 = crate::app_window::tests::open_test_window(surface, 7, None);
+        // SAFETY: show our test window without stealing focus so `in_sight_on` is true.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd7,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+            );
+        }
+        crate::app_window::tests::set_test_scale(surface, 7, target_scale);
+        let win7 = crate::app_window::root_view(surface, 7).expect("app window 7");
+        win7.state_mut().frame = crate::geom::rect(0.0, 0.0, 200.0, 120.0);
+
+        let view = NshView::new(71, ViewKind::View);
+        view.state_mut().frame = crate::geom::rect(0.0, 0.0, 80.0, 40.0);
+        view.insert_before(&win7, None);
+        set(surface, &view, Some(layer(ShaderRole::Transition)));
+
+        start_transition(surface, &view, Duration::from_millis(250));
+        let expected_w = (80.0 * target_scale).round() as u32;
+        let expected_h = (40.0 * target_scale).round() as u32;
+        let captured = {
+            let state = view.state();
+            let shader = state.shader.as_ref().expect("shader state");
+            shader.start.as_ref().map(|(_, s)| (s.width, s.height))
+        };
+
+        // Stepping `frame()` must keep the shader sized at window 7's scale.
+        let _ = frame(surface, &view);
+        let frame_change = view
+            .state_mut()
+            .shader
+            .as_mut()
+            .expect("shader state")
+            .view
+            .update_size(size(Points(80.0), Points(40.0)), target_scale);
+
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert_eq!(
+            captured,
+            Some((expected_w, expected_h)),
+            "transition start capture must use window 7's scale ({target_scale}), not host scale ({host_scale})"
+        );
+        assert_eq!(
+            frame_change,
+            nsh_engine::shader::SizeChange::Unchanged,
+            "shader::frame must keep sizing at window 7's scale ({target_scale})"
+        );
+    }
+
+    #[test]
+    fn unshared_shader_in_app_window_switches_to_readback_on_window_frame() {
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd9 = crate::app_window::tests::open_test_window(surface, 9, None);
+        // SAFETY: show our test window without stealing focus.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd9,
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+            );
+        }
+        let id: NodeId = 90;
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                nsh_core::MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                },
+                nsh_core::MountItem::Insert {
+                    parent: 9,
+                    child: id,
+                    before: None,
+                },
+                nsh_core::MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(10.0, 10.0, 40.0, 30.0),
+                },
+            ] {
+                m.apply(surface, &item);
+            }
+        }
+        let view = surface.view(id).expect("mounted shader view");
+        set(surface, &view, Some(layer(ShaderRole::Transition)));
+        {
+            let mut s = view.state_mut();
+            let shader = s.shader.as_mut().expect("the view's shader state");
+            let shown = shader.view.frame().serial;
+            shader.start = Some((shown + 1, Pixels::default()));
+            assert!(!shader.starting());
+        }
+
+        UNSHARED.with(|u| u.borrow_mut().push((Rc::downgrade(surface), id)));
+        crate::app_window::tests::paint_test_window(surface, 9, (120, 80));
+
+        let switched = view
+            .state()
+            .shader
+            .as_ref()
+            .is_some_and(ShaderState::starting);
+        UNSHARED.with(|u| u.borrow_mut().clear());
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd());
+        }
+
+        assert!(
+            switched,
+            "window_frame must reveal an unshared shader view into read-back without a resize"
+        );
+    }
+
+    #[test]
+    fn snapped_bitmap_rect_aligns_translations_and_skips_scaled_bitmaps() {
+        let frame = size(Points(134.37), Points(18.0));
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let px = pixels_of(frame, 0.0, scale).expect("pixels");
+            let t = Matrix3x2::translation(41.5, 101.5);
+            let dst = snapped_bitmap_rect(t, frame, 0.0, scale, px).expect("snapped");
+            for edge in [dst.left * scale, dst.top * scale] {
+                assert!(
+                    (edge - edge.round()).abs() < 1e-4,
+                    "left and top land on whole device pixels at scale {scale}: {dst:?}"
+                );
+            }
+            assert!(
+                ((dst.right - dst.left) * scale - px.0 as f32).abs() < 1e-4,
+                "width matches the bitmap's pixel width at scale {scale}: {dst:?}"
+            );
+            assert!(
+                ((dst.bottom - dst.top) * scale - px.1 as f32).abs() < 1e-4,
+                "height matches the bitmap's pixel height at scale {scale}: {dst:?}"
+            );
+        }
+        // A bitmap of other pixel dimensions and a transformed view stay on
+        // the linear path.
+        let t = Matrix3x2::translation(10.0, 20.0);
+        assert!(snapped_bitmap_rect(t, frame, 0.0, 1.5, (100, 13)).is_none());
+        let scaled = Matrix3x2 {
+            M11: 1.2,
+            M12: 0.0,
+            M21: 0.0,
+            M22: 1.2,
+            M31: 10.0,
+            M32: 20.0,
+        };
+        let px = pixels_of(frame, 0.0, 1.5).expect("pixels");
+        assert!(snapped_bitmap_rect(scaled, frame, 0.0, 1.5, px).is_none());
+        // A fractional translation is snapped, not moved to the next pixel.
+        let fractional = Matrix3x2::translation(10.3, 20.6);
+        let dst = snapped_bitmap_rect(
+            fractional,
+            frame,
+            0.0,
+            2.0,
+            pixels_of(frame, 0.0, 2.0).unwrap(),
+        )
+        .expect("snapped");
+        assert!((dst.left * 2.0 - 21.0).abs() < 1e-3, "{dst:?}");
+        assert!((dst.top * 2.0 - 41.0).abs() < 1e-3, "{dst:?}");
     }
 }

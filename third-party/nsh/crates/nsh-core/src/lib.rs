@@ -23,6 +23,8 @@ mod core;
 mod css;
 mod css_named;
 pub mod desktop;
+pub mod detach_batch;
+pub mod drag;
 mod effects;
 pub mod element;
 pub mod fake;
@@ -44,6 +46,7 @@ pub mod keymap;
 pub mod list_diff;
 pub mod log_file;
 pub mod main_thread;
+pub mod media_session;
 pub mod mobile;
 mod mount;
 pub mod navigation;
@@ -53,6 +56,9 @@ mod ops;
 pub mod overlay;
 pub mod picker;
 pub mod platform;
+#[doc(hidden)]
+#[cfg(any(target_os = "android", all(test, unix)))]
+pub mod pooled_tls;
 pub mod prelude;
 mod props;
 pub mod reactive;
@@ -65,6 +71,7 @@ pub mod scroll;
 pub mod selection;
 pub mod shader;
 pub mod shape;
+pub mod share_text;
 pub mod single_instance;
 pub mod storage;
 mod style;
@@ -97,6 +104,51 @@ macro_rules! __require_svg {
         );
     };
 }
+
+/// Declares thread-local statics as std's `thread_local!` does; on Android
+/// they share one OS key (`pooled_tls`). NSH's crates that an Android app
+/// links declare every thread-local with it.
+#[doc(hidden)]
+#[macro_export]
+#[cfg(target_os = "android")]
+macro_rules! pooled_thread_local {
+    ($($tt:tt)*) => {
+        $crate::__pooled_statics!($($tt)*);
+    };
+}
+#[doc(hidden)]
+#[macro_export]
+#[cfg(not(target_os = "android"))]
+macro_rules! pooled_thread_local {
+    ($($tt:tt)*) => {
+        ::std::thread_local!($($tt)*);
+    };
+}
+/// `pooled_thread_local!` on Android, here on every target so that the
+/// host's tests expand it too.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pooled_statics {
+    () => {};
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const $init:block; $($rest:tt)*) => {
+        $(#[$attr])* $vis static $name: $crate::pooled_tls::LocalKey<$t> =
+            $crate::pooled_tls::LocalKey::new(|| $init);
+        $crate::__pooled_statics!($($rest)*);
+    };
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const $init:block) => {
+        $(#[$attr])* $vis static $name: $crate::pooled_tls::LocalKey<$t> =
+            $crate::pooled_tls::LocalKey::new(|| $init);
+    };
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; $($rest:tt)*) => {
+        $(#[$attr])* $vis static $name: $crate::pooled_tls::LocalKey<$t> =
+            $crate::pooled_tls::LocalKey::new(|| $init);
+        $crate::__pooled_statics!($($rest)*);
+    };
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr) => {
+        $(#[$attr])* $vis static $name: $crate::pooled_tls::LocalKey<$t> =
+            $crate::pooled_tls::LocalKey::new(|| $init);
+    };
+}
 pub mod tailwind;
 mod text;
 pub mod text_edit;
@@ -115,11 +167,12 @@ pub mod webview;
 // The derive macros name `::nsh_core`, also in this crate's own tests.
 extern crate self as nsh_core;
 
+#[doc(hidden)]
+pub use drag::{CanDrop, DragEvent, DragValue};
 /// The image header reader's slot (`imagesize`), which a web runtime fills
 /// from a gate of its own.
 #[doc(hidden)]
 pub use image::header as image_header;
-#[doc(hidden)]
 pub use ops::{Template, TemplateProp};
 /// The values registered native components take and emit (props, events,
 /// command arguments): JSON.
@@ -141,33 +194,34 @@ pub use crate::{
     effects::{
         BackdropMaterial, BlendMode, BoxShadow, ClipInset, ColorStop, Cursor, Effects, Filter,
         Glass, GlassEffect, Gradient, GradientKind, GradientSize, KeyframeAnimation, Keyframes,
-        MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState, Outline,
-        Transition, TransitionProps, WindowsBackdrop, WindowsBackdropMaterial, blur_radius,
-        compose_color_matrices,
+        MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState,
+        MacOsViewProps, Outline, Transition, TransitionProps, WindowsBackdrop,
+        WindowsBackdropMaterial, WindowsViewProps, blur_radius, compose_color_matrices,
     },
     geometry::{Bounds, Corners, Edges, Point, Points, Size},
     image::ImageData,
+    input::FocusDirection,
     keyboard::{KeyCapture, KeyEvent},
     mount::{
-        AudioSession, ImageOptions, InputConfig, ModalConfig, MountBatch, MountItem,
+        AudioSession, HeroLink, ImageOptions, InputConfig, ModalConfig, MountBatch, MountItem,
         NO_NATIVE_HEADER, NativeProps, NavShader, ScreenConfig, ScrollBehavior, StickyCell,
         VideoProps, ViewKind, WebProps,
     },
     ops::{
-        AlertDialogRequest, AutoCapitalize, AutoFill, BackPhase, BackProgressEvent, CellSlot,
-        CoalescedSample, Command, ContextMenuEvent, DialogButton, DialogButtonStyle, DialogInput,
-        EditAction, EventKind, EventMask, EventPayload, FileContents, FpsMode, Haptic,
-        HapticImpact, HapticNotification, HeaderItem, HeaderItemContent, HeaderSlot,
-        HeaderSystemItem, HeaderTitleAlign, IMAGE_SCALES, ImageProp, ImageScales, ImageSource,
-        KeyboardAppearance, KeyboardDismissMode, KeyboardTaps, KeyboardType, ListAlignment,
-        ListContentStyle, ListViewport, ModalAnimation, ModalPresentation, ModalProp, MouseButton,
-        MouseEvent, NativeProp, NodeId, Op, OverlayProp, PasteBehavior, PasteEvent, PastedFile,
-        PayloadValue, PinchEvent, PinchPhase, PointerType, PressEvent, Prop, ROOT_ID, ResizeMode,
-        ReturnKeyType, RevealOptions, ScreenAnimation, ScreenProp, ScrollAlignment, ScrollProp,
-        ScrollbarSetting, SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting,
-        StatusBarStyle, SubmitBehavior, Tag, TextDrop, TouchEvent, TouchPhase, TouchPoint,
-        TransitionFallback, Viewability, WebElement, WebInput, WebKey, WebLoad, WebSource,
-        WheelDelta, WheelEvent, dialog_default_button,
+        AlertDialogRequest, AutoCapitalize, AutoFill, AuxClickButton, AuxClickEvent, BackPhase,
+        BackProgressEvent, CellSlot, CoalescedSample, Command, ContextMenuEvent, DialogButton,
+        DialogButtonStyle, DialogInput, EditAction, EventKind, EventMask, EventPayload, FadingEdge,
+        FileContents, FpsMode, Haptic, HapticImpact, HapticNotification, HeaderItem,
+        HeaderItemContent, HeaderSlot, HeaderSystemItem, HeaderTitleAlign, IMAGE_SCALES, ImageProp,
+        ImageScales, ImageSource, KeyboardAppearance, KeyboardDismissMode, KeyboardTaps,
+        KeyboardType, ListAlignment, ListContentStyle, ListViewport, ModalAnimation,
+        ModalPresentation, ModalProp, MouseButton, MouseEvent, NativeProp, NodeId, Op, OverlayProp,
+        PasteBehavior, PasteEvent, PastedFile, PayloadValue, PinchEvent, PinchPhase, PointerType,
+        PressEvent, Prop, ROOT_ID, ResizeMode, ReturnKeyType, RevealOptions, ScreenAnimation,
+        ScreenProp, ScrollAlignment, ScrollProp, ScrollbarSetting, SharedResize, SheetDetent,
+        SnapAlignment, StatusBarConfig, StatusBarSetting, StatusBarStyle, SubmitBehavior, Tag,
+        TextDrop, TouchEvent, TouchPhase, TouchPoint, TransitionFallback, Viewability, WebElement,
+        WebInput, WebKey, WebLoad, WebSource, WheelDelta, WheelEvent, dialog_default_button,
     },
     props::{
         Accessibility, AccessibilityActionDef, AccessibilityCurrent, AccessibilityProp,
@@ -177,12 +231,13 @@ pub use crate::{
         ViewProps,
     },
     style::{
-        BorderStyle, Borders, Color, CornerRadii, DecorationStyle, EllipsizeMode, EnvVar,
-        FamilyName, FontFamily, FontFeatureSettings, FontSmoothing, FontVariant, GridTemplateValue,
-        ImageRendering, LineHeight, ObjectPosition, PaintStyle, PositionAxis, PropertyValue, Style,
-        StyleDecl, StyleError, StyleKey, StylePatch, StyleValue, SvgPaint, TextAlign,
-        TextDecoration, TextShadow, TextStyle, TextTransform, TransformOrigin, TransformProperty,
-        VerticalAlign, ViewStyle, css_font_families, font_families, for_each_font_family,
+        BorderStyle, Borders, Color, CornerRadii, DecorationDashes, DecorationStyle, EllipsizeMode,
+        EnvVar, FamilyName, FontFamily, FontFeatureSettings, FontSmoothing, FontVariant,
+        GridTemplateValue, ImageRendering, LineHeight, ObjectPosition, PaintStyle, PositionAxis,
+        PropertyValue, SkipInk, Style, StyleDecl, StyleError, StyleKey, StylePatch, StyleValue,
+        SvgPaint, TextAlign, TextDecoration, TextShadow, TextStyle, TextTransform, TransformOrigin,
+        TransformProperty, VerticalAlign, ViewStyle, css_font_families, decoration_strokes,
+        font_families, for_each_font_family,
     },
     text::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,

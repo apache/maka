@@ -12,7 +12,9 @@
 //! `source-over` in effect or set in it, a `clearRect`) is recorded whole
 //! with its head. Command lists are vector: redrawing the window is cheap and
 //! stays sharp at any scale, and effects (shadows, composite operations)
-//! are rendered at the resolution they are played back at.
+//! are rendered at the resolution they are played back at. Partial frames
+//! that keep crossing a dense static background can reuse its pixels at
+//! exactly the same resolution and pixel alignment ([`raster`]).
 //!
 //! Direct2D has no current path and no clip state, so the replay keeps
 //! canvas' model itself: the current path is kept in the view's
@@ -45,6 +47,7 @@
 //! device).
 
 mod offscreen;
+mod raster;
 
 use std::{cell::RefCell, f64::consts::TAU, rc::Rc, sync::Arc};
 
@@ -146,6 +149,10 @@ pub(crate) struct CanvasState {
     /// The images the drawing names, by URI: `None` while loading (or
     /// when they failed to load).
     images: FxHashMap<Arc<str>, Option<CanvasBitmap>>,
+    /// The display scale vector canvas images were last requested at.
+    image_scale: f32,
+    /// Bumped when display scale changes so stale vector loads are ignored.
+    image_epoch: u64,
     /// What was recorded (made while drawing, which only sees the state).
     cache: RefCell<Cache>,
     /// Where the operations reading changed slots paint ([`DamageScan`]):
@@ -183,6 +190,8 @@ struct Cache {
     text_params_generation: u64,
     /// DirectWrite layouts of `fillText` / `strokeText`.
     text: TextCache,
+    /// A dense background's promotion history and bitmap, tied to this list.
+    raster: Option<Box<raster::Raster>>,
 }
 
 impl CanvasState {
@@ -191,6 +200,7 @@ impl CanvasState {
         let cache = self.cache.get_mut();
         cache.list = None;
         cache.head = None;
+        cache.raster = None;
     }
 
     /// An animated value changed: records the tail again on the next draw.
@@ -239,19 +249,35 @@ pub(crate) fn create(view: &NshView) {
 
 /// A new drawing: loads the images it names that are new.
 pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) {
+    // An SVG is rasterized for the window it shows in.
+    let scale = crate::app_window::window_showing(surface, view).1;
     let mut load = Vec::new();
-    {
+    let epoch = {
         let mut state = view.state_mut();
         let Some(c) = state.canvas.as_mut() else {
             return;
         };
+        let rescaled = c.image_scale > 0.0 && (c.image_scale - scale).abs() > f32::EPSILON;
+        if rescaled {
+            c.image_epoch = c.image_epoch.wrapping_add(1);
+        }
+        c.image_scale = scale;
         // Images no longer drawn are let go.
         c.images
             .retain(|uri, _| drawing.images().any(|i| &i.uri == uri));
         for image in drawing.images() {
-            if !c.images.contains_key(&image.uri) {
-                c.images.insert(image.uri.clone(), None);
-                load.push(image.uri.clone());
+            match c.images.get(&image.uri) {
+                None => {
+                    c.images.insert(image.uri.clone(), None);
+                    load.push(image.uri.clone());
+                }
+                Some(None) if rescaled => {
+                    load.push(image.uri.clone());
+                }
+                Some(Some(bitmap)) if rescaled && bitmap.vector => {
+                    load.push(image.uri.clone());
+                }
+                _ => {}
             }
         }
         c.cache.get_mut().text.trim();
@@ -261,10 +287,47 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
         c.seen = None;
         c.serial = c.serial.wrapping_add(1);
         c.stale();
-    }
-    let id = view.id();
-    // An SVG is rasterized for the screen it shows on.
-    let scale = surface.scale();
+        c.image_epoch
+    };
+    load_images(surface, view.id(), scale, epoch, load);
+    view.changed();
+}
+
+/// The window showing `view` changed display DPI: re-rasterizes vector (SVG)
+/// canvas images at `scale` while keeping the previous bitmaps until ready.
+pub(crate) fn scale_changed(surface: &Rc<Surface>, view: &NshView, scale: f32) {
+    let (epoch, load) = {
+        let mut state = view.state_mut();
+        let Some(c) = state.canvas.as_mut() else {
+            return;
+        };
+        if c.images.is_empty() || (c.image_scale - scale).abs() <= f32::EPSILON {
+            c.image_scale = scale;
+            return;
+        }
+        c.image_scale = scale;
+        c.image_epoch = c.image_epoch.wrapping_add(1);
+        let load: Vec<Arc<str>> = c
+            .images
+            .iter()
+            .filter_map(|(uri, bitmap)| match bitmap {
+                None => Some(uri.clone()),
+                Some(b) if b.vector => Some(uri.clone()),
+                Some(_) => None,
+            })
+            .collect();
+        (c.image_epoch, load)
+    };
+    load_images(surface, view.id(), scale, epoch, load);
+}
+
+fn load_images(
+    surface: &Rc<Surface>,
+    id: nsh_core::NodeId,
+    scale: f32,
+    epoch: u64,
+    load: Vec<Arc<str>>,
+) {
     for uri in load {
         let weak = Rc::downgrade(surface);
         let key = uri.clone();
@@ -284,6 +347,9 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
                 let Some(c) = state.canvas.as_mut() else {
                     return;
                 };
+                if c.image_epoch != epoch {
+                    return;
+                }
                 let Some(slot) = c.images.get_mut(&key) else {
                     return;
                 };
@@ -293,7 +359,6 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
             view.changed();
         });
     }
-    view.changed();
 }
 
 /// Animated value slots changed (`(slot, value)`, every bound slot on each
@@ -933,6 +998,7 @@ fn draw_canvas(cx: &mut DrawCx<'_>, state: &ViewState) {
         cache.list = None;
     }
     if cache.list.is_none() {
+        cache.raster = None;
         let recorded = record_with_params(
             cx.gfx,
             &drawing.ops,
@@ -946,6 +1012,12 @@ fn draw_canvas(cx: &mut DrawCx<'_>, state: &ViewState) {
             .map_err(|e| log::warn!("canvas: not recorded: {e}"))
             .ok();
         cache.list = Some(list);
+    }
+    if cache.split == 0
+        && let Some(Some(list)) = &cache.list
+        && raster::draw(cx, drawing, list, (w, h), &mut cache.raster)
+    {
+        return;
     }
     for list in [&cache.head, &cache.list].into_iter().flatten().flatten() {
         // SAFETY: a COM call between BeginDraw and EndDraw; the list is
@@ -3078,6 +3150,13 @@ fn make_layout(
         }
         format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         let layout = factory.CreateTextLayout(&wide, &format, f32::MAX / 4.0, f32::MAX / 4.0)?;
+        crate::text::apply_variation_selectors_for_family(
+            &layout,
+            &wide,
+            font.family.as_deref(),
+            font.weight,
+            font.italic,
+        );
         // `fontVariantNumeric` (tabular figures in charts...).
         if font.variant.0 != 0 {
             let typography = factory.CreateTypography()?;
@@ -4530,5 +4609,101 @@ mod tests {
         );
         assert!(destructive(Composite::Copy) && destructive(Composite::SourceIn));
         assert!(!destructive(Composite::DestinationOut) && !destructive(Composite::Multiply));
+    }
+
+    #[test]
+    fn canvas_svg_bitmap_re_rasterizes_on_dpi_scale_change() {
+        use std::time::{Duration, Instant};
+
+        use nsh_core::{MountItem, ViewKind, canvas::CanvasImage};
+
+        std::thread::spawn(|| {
+            let surface = Surface::new(Default::default());
+            surface.resized((800, 600), 1.0);
+            {
+                let mut m = surface.mounter.borrow_mut();
+                m.apply(
+                    &surface,
+                    &MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Canvas,
+                    },
+                );
+                m.apply(
+                    &surface,
+                    &MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                );
+            }
+            let view = surface.view(2).unwrap();
+            let uri: Arc<str> = Arc::from(
+                "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2224%22%20height%3D%2224%22%3E%3Crect%20width%3D%2224%22%20height%3D%2224%22%20fill%3D%22%23000%22%2F%3E%3C%2Fsvg%3E",
+            );
+            let drawing = Arc::new(Drawing {
+                ops: vec![CanvasOp::DrawImage {
+                    image: CanvasImage { uri: uri.clone() },
+                    source: None,
+                    dest: [Num::Const(0.0), Num::Const(0.0), Num::Const(24.0), Num::Const(24.0)],
+                }],
+                ..Default::default()
+            });
+            set(&surface, &view, drawing);
+
+            let wait_for_size = |expected: (u32, u32)| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if view
+                        .state()
+                        .canvas
+                        .as_ref()
+                        .and_then(|c| c.images.get(&uri))
+                        .and_then(|b| b.as_ref())
+                        .is_some_and(|b| b.frame.size() == expected)
+                    {
+                        return;
+                    }
+                    let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+                    // SAFETY: dispatching messages on this isolated test thread.
+                    unsafe {
+                        while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                            &mut msg,
+                            None,
+                            0,
+                            0,
+                            windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                        )
+                        .as_bool()
+                        {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
+                            windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let actual = view
+                    .state()
+                    .canvas
+                    .as_ref()
+                    .and_then(|c| c.images.get(&uri))
+                    .and_then(|b| b.as_ref())
+                    .map(|b| b.frame.size());
+                panic!("timed out waiting for canvas SVG size {expected:?}, got {actual:?}");
+            };
+
+            let bucket = |scale: f32| {
+                let side = nsh_core::image::bucket(8192, (24.0_f32 * scale).ceil() as u32);
+                (side, side)
+            };
+            wait_for_size(bucket(1.0));
+            surface.resized((1600, 1200), 2.0);
+            wait_for_size(bucket(2.0));
+            surface.resized((1200, 900), 1.5);
+            wait_for_size(bucket(1.5));
+        })
+        .join()
+        .expect("canvas svg dpi rescale thread panicked");
     }
 }

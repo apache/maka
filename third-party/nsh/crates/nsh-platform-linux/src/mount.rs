@@ -20,6 +20,14 @@ pub(crate) struct Mounter {
     /// Animates the frame changes, insertions and removals of the rest of
     /// the batch.
     pub(crate) layout_animation: Option<LayoutAnimation>,
+    /// How the content of a view follows its next frame
+    /// (`MountItem::FrameContent`): the view, the mode and the size its
+    /// children are laid out at.
+    frame_content: Option<(
+        NodeId,
+        nsh_core::SharedResize,
+        nsh_core::Size<nsh_core::Points>,
+    )>,
     /// The surface lays out right to left.
     pub(crate) rtl: bool,
     /// The inputs whose value from JS this batch dropped as stale: a
@@ -39,6 +47,7 @@ impl Mounter {
             views,
             root,
             layout_animation: None,
+            frame_content: None,
             rtl: false,
             stale_values: Vec::new(),
             dirty_sticky: FxHashSet::default(),
@@ -61,6 +70,7 @@ impl Mounter {
         root.state_mut().shader = None;
         self.views.insert(ROOT_ID, root);
         self.layout_animation = None;
+        self.frame_content = None;
         self.dirty_sticky.clear();
     }
 
@@ -74,6 +84,7 @@ impl Mounter {
             }
         }
         self.layout_animation = None;
+        self.frame_content = None;
         self.stale_values.clear();
         crate::access::end_batch(surface, &self.views);
         crate::navigation::end_batch(surface);
@@ -152,6 +163,7 @@ impl Mounter {
                     // `parent` in place without unparenting or tearing down
                     // its CSS / AT-SPI / mapped state.
                     child.insert_before(parent, before);
+                    crate::view::bump_reading_order_epoch();
                     if same_parent {
                         parent.queue_draw();
                     } else {
@@ -209,7 +221,12 @@ impl Mounter {
                     }
                 }
             }
+            MountItem::FrameContent { id, resize, size } => {
+                self.frame_content = Some((*id, *resize, *size));
+            }
             MountItem::Frame { id, frame } => {
+                // What `FrameContent` said holds for this frame alone.
+                let content = self.frame_content.take_if(|(v, ..)| v == id);
                 let Some(view) = self.get(*id) else { return };
                 // A window's size is the window's (it reports it with
                 // `set_root_size`).
@@ -245,6 +262,9 @@ impl Mounter {
                     old,
                     self.layout_animation.as_ref(),
                 );
+                if let Some((_, resize, size)) = content {
+                    crate::transition::follow_content(view, resize, size);
+                }
                 match view.kind() {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),
                     ViewKind::Scroll => {
@@ -526,6 +546,11 @@ impl Mounter {
                 Some(view) => crate::key_focus::focus(view),
                 None => {}
             },
+            Command::FocusInPlace => match view {
+                Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
+                Some(view) => crate::scroll::in_place(|| crate::key_focus::focus(view)),
+                None => {}
+            },
             // A view that is not an input lets go of its own focus only: an
             // input editing elsewhere keeps it. The root (`dismiss_keyboard`)
             // ends any editing.
@@ -593,7 +618,7 @@ impl Mounter {
             Command::CloseEditMenu => crate::input::close_edit_menu(),
             Command::ImageInfo { .. } => crate::image::command(surface, id, command),
             Command::SetJsResponder { .. } | Command::ClearJsResponder => {
-                crate::input::command(surface, id, command);
+                crate::input::command(surface, view, command);
             }
             Command::Reload
             | Command::GoBack

@@ -296,6 +296,11 @@ impl WebHost {
             session(&surface.native.app_id.borrow())?
         };
         let web = WebView::new(&session, &content)?;
+        // WebKitGTK's inspector reaches the page in development hosts only,
+        // never in packaged apps.
+        if let Some(settings) = web.settings() {
+            settings.set_enable_developer_extras(cfg!(feature = "dev"));
+        }
         let schemes = super::web_scheme::serve(&web, &p.url_schemes);
         let _ = shared
             .evaluations

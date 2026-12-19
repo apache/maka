@@ -3072,26 +3072,59 @@ native!(
     }
 );
 
+/// Sets `it`'s ongoing promise to `promise` and clears it once `promise`
+/// settles, unless a later `next()` / `return()` has already replaced it
+/// (WebIDL's `afterOngoingPromise` semantics).
+fn async_iter_set_ongoing(cx: Ctx, it: Raw, promise: &V) -> R<()> {
+    let clear = js::closure(cx, vec![V::dup(cx, it), promise.clone_ref()], |cx, c, _| {
+        let old = {
+            let mut i = async_iter(cx, c[0].raw())?;
+            js::same(i.ongoing.raw(), c[1].raw()).then(|| i.ongoing.take_out())
+        };
+        drop(old);
+        Ok(V::undefined())
+    })?;
+    let settled = js::then(cx, promise.raw(), clear.raw(), clear.raw())?;
+    js::mark_handled(cx, settled.raw());
+    let old = {
+        let mut i = async_iter(cx, it)?;
+        std::mem::replace(&mut i.ongoing, promise.clone_ref())
+    };
+    drop(old);
+    Ok(())
+}
+
 /// The next steps of `next()`: `{ value, done }`'s promise.
-fn async_iter_next_steps(cx: Ctx, it: Raw) -> R<V> {
+///
+/// When `track_ongoing` is true, `d.promise` is installed as `it.ongoing`
+/// before `default_reader_read` so a re-entrant `next()` / `return()` inside
+/// a synchronous `pull()` chains behind it instead of being clobbered.
+fn async_iter_next_steps(cx: Ctx, it: Raw, track_ongoing: bool) -> R<V> {
     let (finished, reader) = {
         let i = async_iter(cx, it)?;
         (i.finished, i.reader.clone_ref())
     };
     if finished {
         let r = js::iter_result(cx, V::undefined(), true)?;
-        return js::resolved(cx, r.raw());
+        let p = js::resolved(cx, r.raw())?;
+        if track_ongoing {
+            async_iter_set_ongoing(cx, it, &p)?;
+        }
+        return Ok(p);
     }
     if common(cx, reader.raw())?.stream.is_undefined() {
         let e = js::type_error_value(cx, "the iterator's reader was released");
-        return js::rejected(cx, e.raw());
+        let p = js::rejected(cx, e.raw())?;
+        if track_ongoing {
+            async_iter_set_ongoing(cx, it, &p)?;
+        }
+        return Ok(p);
     }
     let d = Deferred::new(cx)?;
     let request = ReadRequest::steps(
         cx,
         vec![V::dup(cx, it), d.resolve.clone_ref(), d.reject.clone_ref()],
         |cx, c, chunk| {
-            async_iter(cx, c[0].raw())?.ongoing = V::undefined();
             let r = js::iter_result(cx, V::dup(cx, chunk), false)?;
             js::call(cx, c[1].raw(), js::UNDEFINED, &[r.raw()])?;
             Ok(())
@@ -3099,7 +3132,6 @@ fn async_iter_next_steps(cx: Ctx, it: Raw) -> R<V> {
         |cx, c, _| {
             let reader = {
                 let mut i = async_iter(cx, c[0].raw())?;
-                i.ongoing = V::undefined();
                 i.finished = true;
                 i.reader.clone_ref()
             };
@@ -3111,7 +3143,6 @@ fn async_iter_next_steps(cx: Ctx, it: Raw) -> R<V> {
         |cx, c, e| {
             let reader = {
                 let mut i = async_iter(cx, c[0].raw())?;
-                i.ongoing = V::undefined();
                 i.finished = true;
                 i.reader.clone_ref()
             };
@@ -3120,7 +3151,19 @@ fn async_iter_next_steps(cx: Ctx, it: Raw) -> R<V> {
             Ok(())
         },
     )?;
-    default_reader_read(cx, reader.raw(), request)?;
+    if track_ongoing {
+        async_iter_set_ongoing(cx, it, &d.promise)?;
+    }
+    if let Err(e) = default_reader_read(cx, reader.raw(), request) {
+        if track_ongoing {
+            let old = {
+                let mut i = async_iter(cx, it)?;
+                js::same(i.ongoing.raw(), d.promise.raw()).then(|| i.ongoing.take_out())
+            };
+            drop(old);
+        }
+        return Err(e);
+    }
     Ok(d.promise)
 }
 
@@ -3156,14 +3199,16 @@ native!(
     fn async_iter_next(cx, this, args) {
         js::promise_of(cx, || {
             let ongoing = async_iter(cx, this)?.ongoing.clone_ref();
-            let next = if ongoing.is_undefined() {
-                async_iter_next_steps(cx, this)?
+            if ongoing.is_undefined() {
+                async_iter_next_steps(cx, this, true)
             } else {
-                let steps = js::closure(cx, vec![V::dup(cx, this)], |cx, c, _| async_iter_next_steps(cx, c[0].raw()))?;
-                js::then(cx, ongoing.raw(), steps.raw(), steps.raw())?
-            };
-            async_iter(cx, this)?.ongoing = next.clone_ref();
-            Ok(next)
+                let steps = js::closure(cx, vec![V::dup(cx, this)], |cx, c, _| {
+                    async_iter_next_steps(cx, c[0].raw(), false)
+                })?;
+                let next = js::then(cx, ongoing.raw(), steps.raw(), steps.raw())?;
+                async_iter_set_ongoing(cx, this, &next)?;
+                Ok(next)
+            }
         })
     }
 );
@@ -3176,12 +3221,13 @@ native!(
             let result = if ongoing.is_undefined() {
                 async_iter_return_steps(cx, this, value)?
             } else {
-                let steps = js::closure(cx, vec![V::dup(cx, this), V::dup(cx, value)], |cx, c, _| {
-                    async_iter_return_steps(cx, c[0].raw(), c[1].raw())
-                })?;
+                let steps =
+                    js::closure(cx, vec![V::dup(cx, this), V::dup(cx, value)], |cx, c, _| {
+                        async_iter_return_steps(cx, c[0].raw(), c[1].raw())
+                    })?;
                 js::then(cx, ongoing.raw(), steps.raw(), steps.raw())?
             };
-            async_iter(cx, this)?.ongoing = result.clone_ref();
+            async_iter_set_ongoing(cx, this, &result)?;
             Ok(result)
         })
     }

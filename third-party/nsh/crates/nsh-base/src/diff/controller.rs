@@ -8,13 +8,14 @@ use std::{
     rc::Rc,
 };
 
-use nsh_core::prelude::*;
+use nsh_core::{element::Style, prelude::*};
 use ropey::Rope;
 use rustc_hash::FxHashMap;
 
 use super::{
-    DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffHunk, DiffInline, DiffLayout,
-    DiffLineRange, DiffSide, DiffStats, DiffViewEvent, DiffViewProps,
+    DiffAnnotation, DiffChange, DiffDecoration, DiffExpand, DiffFile, DiffHunk, DiffInline,
+    DiffLayout, DiffLineRange, DiffRevealOptions, DiffSide, DiffStats, DiffViewEvent,
+    DiffViewProps, DiffVisibleLines, DiffVisibleRange,
     files::{self, Files, Joined, Segment},
     geometry::{self, Geometry},
     layout::{self, Expansions, Layout, Options, Row},
@@ -30,6 +31,7 @@ use crate::{
         state::Font,
     },
     syntax::Token,
+    text_view::merge_styles,
 };
 
 /// Columns a tab takes.
@@ -39,7 +41,9 @@ const TAB: usize = 4;
 /// numbered.
 pub(crate) struct Side {
     pub(crate) text: String,
-    rope: Rope,
+    /// The text as a rope, made the first time a line of it is highlighted
+    /// (a patch's sides are highlighted by their segments, so they never make one).
+    rope: std::cell::OnceCell<Rope>,
     /// The start of every line.
     starts: Vec<usize>,
     pub(crate) highlighter: Option<Highlighter>,
@@ -51,18 +55,22 @@ pub(crate) struct Side {
     /// A patch's files' lines, each highlighted on its own (`files.rs`);
     /// empty: `highlighter` highlights the whole text.
     pub(crate) segments: Vec<Segment>,
+    /// The app's decorations on this side, a piece per line
+    /// ([`resolve_decorations`]), by line.
+    decorations: Vec<Piece>,
 }
 
 impl Side {
     fn new(text: String, numbers: Vec<(usize, usize)>) -> Side {
         let mut side = Side {
-            rope: Rope::new(),
+            rope: std::cell::OnceCell::new(),
             text: String::new(),
             starts: Vec::new(),
             highlighter: None,
             columns: 0,
             numbers,
             segments: Vec::new(),
+            decorations: Vec::new(),
         };
         side.replace_text(&text);
         side
@@ -73,9 +81,14 @@ impl Side {
             return;
         }
         if let Some(highlighter) = &mut self.highlighter {
-            super::highlight::edit(highlighter, &mut self.rope, &self.text, text);
+            if self.rope.get().is_none() {
+                let _ = self.rope.set(Rope::from_str(&self.text));
+            }
+            if let Some(rope) = self.rope.get_mut() {
+                super::highlight::edit(highlighter, rope, &self.text, text);
+            }
         } else {
-            self.rope = Rope::from_str(text);
+            self.rope = std::cell::OnceCell::new();
         }
         self.text.clear();
         self.text.push_str(text);
@@ -115,6 +128,14 @@ impl Side {
         last
     }
 
+    /// The pieces of the app's decorations on `line`, outer ones first.
+    fn decorations(&self, line: usize) -> &[Piece] {
+        let line = line as u32;
+        let from = self.decorations.partition_point(|p| p.line < line);
+        let to = from + self.decorations[from..].partition_point(|p| p.line == line);
+        &self.decorations[from..to]
+    }
+
     /// The tokens of `line` (ranges within it), empty while it is not
     /// highlighted.
     fn tokens(&self, line: usize) -> Vec<(Range<usize>, Token)> {
@@ -152,6 +173,59 @@ pub(crate) struct RowCell {
     pub(crate) kind: Tint,
     /// Its text in spans.
     pub(crate) spans: Vec<Span>,
+    /// The app's decorations' look of the row (`lineClass`, `lineStyle`).
+    pub(crate) line: Look,
+}
+
+/// Classes and an inline style the app's decorations give a span or a
+/// row, those of inner decorations after those of outer ones.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Look {
+    pub(crate) class: Option<SharedString>,
+    pub(crate) style: Option<Style>,
+}
+
+impl Look {
+    /// The classes and styles of `items` in order, the later winning.
+    fn of<'a>(
+        items: impl Iterator<Item = (Option<&'a SharedString>, Option<&'a Style>)> + Clone,
+    ) -> Look {
+        let mut classes = items.clone().filter_map(|(class, _)| class);
+        let class = match (classes.next(), classes.next()) {
+            (None, _) => None,
+            (Some(one), None) => Some(one.clone()),
+            (Some(first), Some(second)) => {
+                let mut joined = format!("{first} {second}");
+                for class in classes {
+                    joined.push(' ');
+                    joined.push_str(class);
+                }
+                Some(joined.into())
+            }
+        };
+        let styles = items.filter_map(|(_, style)| style);
+        let style = styles
+            .clone()
+            .next()
+            .is_some()
+            .then(|| merge_styles(styles));
+        Look { class, style }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.class.is_none() && self.style.is_none()
+    }
+}
+
+/// A decoration of the app on one line of a side: bytes `start..end` of
+/// the line (empty: the line's look only), and the decoration's index in
+/// `decorations`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Piece {
+    line: u32,
+    start: u32,
+    end: u32,
+    item: u32,
 }
 
 /// How a cell is tinted.
@@ -173,13 +247,14 @@ fn tints(kind: layout::Kind) -> (Tint, Tint) {
     }
 }
 
-/// A run of a line's text with one token and whether it changed within
-/// the line.
-#[derive(Debug, Clone, PartialEq)]
+/// A run of a line's text with one token, whether it changed within the
+/// line, and the look the app's decorations give it.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Span {
     pub(crate) text: String,
     pub(crate) token: Option<Token>,
     pub(crate) changed: bool,
+    pub(crate) look: Look,
 }
 
 /// The changed ranges within a paired old line and new line.
@@ -268,6 +343,10 @@ pub(crate) struct State {
     /// Each change's last row takes a row below it for the app's hunk
     /// actions (a terminal's: placed over the rows, they would cover code).
     pub(crate) action_rows: bool,
+    /// The app's decorations (`decorations`), as it gave them.
+    decoration_items: Vec<DiffDecoration>,
+    /// The built-in highlighting's tokens color the text (`highlighting`).
+    pub(crate) highlighting: bool,
 }
 
 impl State {
@@ -298,6 +377,8 @@ impl State {
             files: Files::default(),
             ignore_whitespace: false,
             action_rows: false,
+            decoration_items: Vec::new(),
+            highlighting: true,
         }
     }
 
@@ -326,6 +407,7 @@ impl State {
         self.inline.clear();
         self.pairs.clear();
         self.files.set(Vec::new());
+        self.resolve_decorations();
         true
     }
 
@@ -346,6 +428,9 @@ impl State {
             (&mut self.new, new, numbers.1, segments.1),
         ] {
             side.highlighter = None;
+            // The segments highlight the side now. A rope kept from the texts
+            // would stay unused: `replace_text` keeps it when the text is the same.
+            side.rope = std::cell::OnceCell::new();
             files::retain_highlighters(&mut side.segments, &mut segments);
             side.replace_text(&text);
             side.numbers = numbers;
@@ -357,6 +442,33 @@ impl State {
         self.inline.clear();
         self.pairs.clear();
         self.files.set(sections);
+        self.resolve_decorations();
+    }
+
+    /// Sets the app's decorations: whether any changed.
+    fn set_decorations(&mut self, items: Vec<DiffDecoration>) -> bool {
+        if self.decoration_items == items {
+            return false;
+        }
+        self.decoration_items = items;
+        self.resolve_decorations();
+        true
+    }
+
+    /// Finds the app's decorations in the texts again (new texts, new
+    /// decorations).
+    fn resolve_decorations(&mut self) {
+        let items = &self.decoration_items;
+        for (which, side) in [
+            (DiffSide::Old, &mut self.old),
+            (DiffSide::New, &mut self.new),
+        ] {
+            side.decorations = if items.is_empty() {
+                Vec::new()
+            } else {
+                resolve_decorations(items, which, side, &self.files)
+            };
+        }
     }
 
     fn set_syntax(&mut self, syntax: Syntax) -> bool {
@@ -411,7 +523,8 @@ impl State {
         self.rows = if self.files.any() {
             let headers =
                 self.files.count() > 1 || props.render_file_header.get_untracked().is_some();
-            self.files.rows(options.layout, headers)
+            self.files
+                .rows(&self.old.text, &self.new.text, options.layout, headers)
         } else {
             layout::rows(
                 &self.model,
@@ -583,6 +696,111 @@ impl State {
         Some(self.geometry.top(row) + self.geometry.text_height(row) + offset)
     }
 
+    /// The lines each side shows in rows `rows`, as runs of consecutive
+    /// lines (a patch's counted in their files).
+    pub(crate) fn visible_lines(&self, rows: Range<usize>) -> DiffVisibleRange {
+        let mut out = DiffVisibleRange::default();
+        let end = rows.end.min(self.rows.len());
+        for row in &self.rows[rows.start.min(end)..end] {
+            for (which, side, runs) in [
+                (DiffSide::Old, &self.old, &mut out.old),
+                (DiffSide::New, &self.new, &mut out.new),
+            ] {
+                let Some(at) = line_at(row, which) else {
+                    continue;
+                };
+                let (path, line) = match self.files.file_of(which, at) {
+                    Some(file) => (
+                        self.files.path(file),
+                        side.number(at).saturating_sub(1) as u32,
+                    ),
+                    None => (None, at as u32),
+                };
+                match runs.last_mut() {
+                    Some(run) if run.path.as_deref() == path && run.end + 1 == line => {
+                        run.end = line;
+                    }
+                    _ => runs.push(DiffVisibleLines {
+                        path: path.map(|p| SharedString::from(p.to_string())),
+                        start: line,
+                        end: line,
+                    }),
+                }
+            }
+        }
+        out
+    }
+
+    /// The line of `which`'s text that the app's line `line` of that side
+    /// is (`revealLine`'s, a decoration's): with a patch, line `line` of
+    /// the file at `path`, `None` without a path or where the patch does
+    /// not show that line; with two texts the line itself (`path` is not
+    /// read). `None` past the side's last line.
+    pub(crate) fn text_line(
+        &self,
+        which: DiffSide,
+        path: Option<&str>,
+        line: usize,
+    ) -> Option<usize> {
+        let side = match which {
+            DiffSide::Old => &self.old,
+            DiffSide::New => &self.new,
+        };
+        if !self.files.any() {
+            return (line < side.lines()).then_some(line);
+        }
+        let path = path?;
+        let (_, lines) = self
+            .files
+            .lines(which, side.lines())
+            .find(|(p, _)| *p == path)?;
+        file_runs(side, lines).find_map(|(at, first, count)| {
+            (first..first + count)
+                .contains(&line)
+                .then(|| at + (line - first))
+        })
+    }
+
+    /// Expands the unchanged lines collapsed around line `line` of
+    /// `which`'s text from the separator's nearer end (the first gap's
+    /// from below, the last's from above, as their separators expand),
+    /// until the line shows with `context` lines past it toward the
+    /// separator. Lays nothing out: the caller does.
+    pub(crate) fn expand_to(&mut self, which: DiffSide, line: usize, context: usize) {
+        let lines = |h: &model::Hunk| match which {
+            DiffSide::Old => h.old.clone(),
+            DiffSide::New => h.new.clone(),
+        };
+        let hunks = &self.model.hunks;
+        let gap = hunks.partition_point(|h| lines(h).end <= line);
+        if hunks.get(gap).is_some_and(|h| lines(h).start <= line) {
+            // A change's lines always show.
+            return;
+        }
+        let from = gap.checked_sub(1).map_or(0, |g| lines(&hunks[g]).end);
+        let to = hunks.get(gap).map_or(
+            match which {
+                DiffSide::Old => self.model.old_lines,
+                DiffSide::New => self.model.new_lines,
+            },
+            |h| lines(h).start,
+        );
+        let (first, last) = (gap == 0, gap == hunks.len());
+        // Lines of the gap above the line and below it.
+        let above = line.saturating_sub(from);
+        let below = to.saturating_sub(line + 1);
+        let up = !last && (first || below < above);
+        // What each end shows without expanding: its context lines.
+        let shown = |edge_of_file: bool| if edge_of_file { 0 } else { context };
+        if up {
+            let want = (below + 1 + context).saturating_sub(shown(last));
+            self.expansions.show(gap, true, want);
+        } else {
+            let want = (above + 1 + context).saturating_sub(shown(first));
+            self.expansions.show(gap, false, want);
+        }
+    }
+
     /// The row showing line `line` of `side`, `None` while none does (it
     /// is collapsed).
     pub(crate) fn row_of(&self, side: DiffSide, line: usize) -> Option<usize> {
@@ -640,9 +858,10 @@ impl State {
         } else {
             DiffSide::New
         });
+        let (items, highlighting) = (&self.decoration_items, self.highlighting);
         Some(match side {
-            DiffSide::Old => cell(&self.old, old, old_tint, &changed.0),
-            DiffSide::New => cell(&self.new, new, new_tint, &changed.1),
+            DiffSide::Old => cell(&self.old, old, old_tint, &changed.0, items, highlighting),
+            DiffSide::New => cell(&self.new, new, new_tint, &changed.1, items, highlighting),
         })
     }
 
@@ -746,6 +965,7 @@ fn drawn_font(family: SharedString, size: Points, line_height: Points) -> Font {
     Font {
         family,
         size: size * scale,
+        weight: FontWeight::NORMAL,
         line_height: crate::terminal::row_height(line_height * scale),
     }
 }
@@ -777,38 +997,248 @@ fn number_column(column: Points, last: usize) -> Points {
     (column * digits as f32 + px(0.5)).ceil()
 }
 
-/// The cell of `line` of `side`.
-fn cell(side: &Side, line: Option<usize>, tint: Tint, changed: &[Range<usize>]) -> RowCell {
+/// The cell of `line` of `side`: its tokens (with `highlighting`), its
+/// `changed` ranges and the app's decorations `items` on it.
+fn cell(
+    side: &Side,
+    line: Option<usize>,
+    tint: Tint,
+    changed: &[Range<usize>],
+    items: &[DiffDecoration],
+    highlighting: bool,
+) -> RowCell {
     let Some(line) = line else {
         return RowCell {
             kind: Tint::Filler,
             spans: Vec::new(),
+            line: Look::default(),
         };
     };
     let text = side.line(line);
+    let tokens = match highlighting {
+        true => side.tokens(line),
+        false => Vec::new(),
+    };
+    let decorations = side.decorations(line);
+    let look = Look::of(decorations.iter().map(|p| {
+        let d = &items[p.item as usize];
+        (d.line_class.as_ref(), d.line_style.as_ref())
+    }));
     RowCell {
         kind: tint,
-        spans: spans(text, &side.tokens(line), changed),
+        spans: decorated_spans(text, &tokens, changed, decorations, items),
+        line: look,
+    }
+}
+
+/// The pieces of the decorations of `items` on side `which` of `side`: a
+/// piece per line each covers, by line, and on a line the outer ones first
+/// (starting first, then longer, then given first). With a patch
+/// (`files`), a decoration counts in its file's lines (`path`), and only
+/// the lines its hunks show have pieces.
+fn resolve_decorations(
+    items: &[DiffDecoration],
+    which: DiffSide,
+    side: &Side,
+    files: &Files,
+) -> Vec<Piece> {
+    // Where the lines of each file show, as runs of `(first line in the
+    // text, its line in the file from 0, lines)`: a hunk's lines each.
+    let mut runs: FxHashMap<&str, Vec<(usize, usize, usize)>> = FxHashMap::default();
+    for (path, lines) in files.lines(which, side.lines()) {
+        runs.entry(path).or_default().extend(file_runs(side, lines));
+    }
+    let whole = [(0, 0, side.lines())];
+    let bounds = |d: &DiffDecoration| {
+        let (a, b) = (d.range.start, d.range.end);
+        (a.min(b), a.max(b))
+    };
+    let mut columns = Columns::default();
+    let mut out = Vec::new();
+    for (item, d) in items.iter().enumerate() {
+        if d.side != which {
+            continue;
+        }
+        let styles_text = d.class.is_some() || d.style.is_some() || d.token.is_some();
+        let styles_line = d.line_class.is_some() || d.line_style.is_some();
+        if !styles_text && !styles_line {
+            continue;
+        }
+        let shown: &[(usize, usize, usize)] = match files.any() {
+            true => match d.path.as_deref().and_then(|path| runs.get(path)) {
+                Some(runs) => runs,
+                None => continue,
+            },
+            false => &whole,
+        };
+        let (start, end) = bounds(d);
+        let first = start.line as usize;
+        // A range ending at a line's start covers the lines before it.
+        let last = match end.column == 0 && end.line > start.line {
+            true => end.line as usize - 1,
+            false => end.line as usize,
+        };
+        for &(at, file_first, count) in shown {
+            if count == 0 {
+                continue;
+            }
+            let (low, high) = (first.max(file_first), last.min(file_first + count - 1));
+            for file_line in low..=high {
+                let line = at + (file_line - file_first);
+                let from = match file_line == first {
+                    true => columns.byte(side, line, start.column),
+                    false => 0,
+                };
+                let to = match file_line == end.line as usize {
+                    true => columns.byte(side, line, end.column),
+                    false => side.line(line).len(),
+                };
+                if from >= to && !styles_line {
+                    continue;
+                }
+                out.push(Piece {
+                    line: line as u32,
+                    start: from as u32,
+                    end: to.max(from) as u32,
+                    item: item as u32,
+                });
+            }
+        }
+    }
+    // Clipping to a line can make nested ranges look identical. Keep the
+    // sweep in byte order, breaking ties by the original text positions.
+    let priority = |p: &Piece| {
+        let (start, end) = bounds(&items[p.item as usize]);
+        (start, std::cmp::Reverse(end), p.item)
+    };
+    out.sort_unstable_by(|a, b| {
+        (a.line, a.start)
+            .cmp(&(b.line, b.start))
+            .then_with(|| priority(a).cmp(&priority(b)))
+    });
+    out
+}
+
+/// Where the lines of a patch's file show in `side`'s text, given its
+/// `lines` there: runs of `(first line in the text, its line in the file
+/// from 0, lines)`, a hunk's lines each.
+fn file_runs(side: &Side, lines: Range<usize>) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+    let numbers = &side.numbers;
+    let from = numbers.partition_point(|(first, _)| *first < lines.start);
+    let to = numbers.partition_point(|(first, _)| *first < lines.end);
+    (from..to).filter_map(move |k| {
+        let (first, number) = numbers[k];
+        let next = numbers
+            .get(k + 1)
+            .map_or(lines.end, |(f, _)| (*f).min(lines.end));
+        (next > first).then(|| (first, number.saturating_sub(1), next - first))
+    })
+}
+
+/// The bytes of UTF-16 columns of a side's lines, for the line asked last
+/// (a highlighter's decorations come line by line, several to a line).
+#[derive(Default)]
+struct Columns {
+    line: Option<usize>,
+    ascii: bool,
+    /// The byte of each UTF-16 unit of a line that is not ASCII.
+    units: Vec<u32>,
+}
+
+impl Columns {
+    /// The byte of UTF-16 column `column` of line `line` of `side`: the
+    /// line's end past it, a character's start inside its surrogate pair.
+    fn byte(&mut self, side: &Side, line: usize, column: u32) -> usize {
+        let text = side.line(line);
+        if self.line != Some(line) {
+            self.line = Some(line);
+            self.ascii = text.is_ascii();
+            self.units.clear();
+            if !self.ascii {
+                for (at, c) in text.char_indices() {
+                    self.units
+                        .extend(std::iter::repeat_n(at as u32, c.len_utf16()));
+                }
+            }
+        }
+        match self.ascii {
+            true => (column as usize).min(text.len()),
+            false => self
+                .units
+                .get(column as usize)
+                .map_or(text.len(), |at| *at as usize),
+        }
     }
 }
 
 /// `text` cut where its tokens or its changed ranges begin or end, tabs
 /// expanded.
+#[cfg(test)]
 pub(crate) fn spans(
     text: &str,
     tokens: &[(Range<usize>, Token)],
     changed: &[Range<usize>],
 ) -> Vec<Span> {
-    // Both sources give sorted, non-overlapping ranges. Merge their
-    // boundaries, advancing each range only when it runs out.
-    let mut token_cuts = tokens.iter().flat_map(|(r, _)| [r.start, r.end]).peekable();
-    let mut change_cuts = changed.iter().flat_map(|r| [r.start, r.end]).peekable();
-    let cuts = std::iter::from_fn(|| match (token_cuts.peek(), change_cuts.peek()) {
-        (Some(a), Some(b)) if a <= b => token_cuts.next(),
-        (_, Some(_)) => change_cuts.next(),
-        _ => token_cuts.next(),
-    });
+    decorated_spans(text, tokens, changed, &[], &[])
+}
+
+/// `text` cut where its tokens, its changed ranges or the app's
+/// decorations on it (`decorations`, pieces of `items`) begin or end, tabs
+/// expanded. A decoration's `token` takes the place of the tokens under
+/// it; the innermost decoration's wins.
+pub(crate) fn decorated_spans(
+    text: &str,
+    tokens: &[(Range<usize>, Token)],
+    changed: &[Range<usize>],
+    decorations: &[Piece],
+    items: &[DiffDecoration],
+) -> Vec<Span> {
+    if decorations.is_empty() {
+        // Both sources give sorted, non-overlapping ranges. Merge their
+        // boundaries, advancing each range only when it runs out.
+        let mut token_cuts = tokens.iter().flat_map(|(r, _)| [r.start, r.end]).peekable();
+        let mut change_cuts = changed.iter().flat_map(|r| [r.start, r.end]).peekable();
+        let cuts = std::iter::from_fn(|| match (token_cuts.peek(), change_cuts.peek()) {
+            (Some(a), Some(b)) if a <= b => token_cuts.next(),
+            (_, Some(_)) => change_cuts.next(),
+            _ => token_cuts.next(),
+        });
+        return cut(text, tokens, changed, cuts, &[], items);
+    }
+    // Decorations nest and overlap: their boundaries are sorted with the
+    // others'.
+    let mut cuts: Vec<usize> = tokens
+        .iter()
+        .flat_map(|(r, _)| [r.start, r.end])
+        .chain(changed.iter().flat_map(|r| [r.start, r.end]))
+        .chain(
+            decorations
+                .iter()
+                .flat_map(|p| [p.start as usize, p.end as usize]),
+        )
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    cut(text, tokens, changed, cuts.into_iter(), decorations, items)
+}
+
+/// `text` cut at `cuts` (ascending), its spans' tokens, changes and
+/// decorations' looks found as [`decorated_spans`] says.
+fn cut(
+    text: &str,
+    tokens: &[(Range<usize>, Token)],
+    changed: &[Range<usize>],
+    cuts: impl Iterator<Item = usize>,
+    decorations: &[Piece],
+    items: &[DiffDecoration],
+) -> Vec<Span> {
     let (mut tokens, mut changed) = (tokens, changed);
+    // The decorations over the run: those begun by its start and not yet
+    // ended, in `decorations`' order (by start, outer ones first). Every
+    // decoration's ends are cuts, so one begun and not ended covers the
+    // whole run. Pieces join as runs reach their starts, so a run costs
+    // the decorations over it, not all of the line's.
+    let (mut ahead, mut open): (&[Piece], Vec<&Piece>) = (decorations, Vec::new());
     let mut out: Vec<Span> = Vec::new();
     let (mut start, mut column) = (0, 0);
     for end in cuts.chain([text.len()]) {
@@ -828,6 +1258,24 @@ pub(crate) fn spans(
         let is_changed = changed
             .first()
             .is_some_and(|r| r.start <= start && end <= r.end);
+        while let Some((p, rest)) = ahead.split_first()
+            && p.start as usize <= start
+        {
+            open.push(p);
+            ahead = rest;
+        }
+        open.retain(|p| end <= p.end as usize);
+        let over = open.iter().map(|p| &items[p.item as usize]);
+        let token = over
+            .clone()
+            .filter_map(|d| d.token)
+            .next_back()
+            .map(|t| t.syntax())
+            .or(token);
+        let look = match decorations.is_empty() {
+            true => Look::default(),
+            false => Look::of(over.map(|d| (d.class.as_ref(), d.style.as_ref()))),
+        };
         let mut piece = String::with_capacity(end - start);
         for c in text[start..end].chars() {
             if c == '\t' {
@@ -840,13 +1288,16 @@ pub(crate) fn spans(
             }
         }
         match out.last_mut() {
-            Some(last) if last.token == token && last.changed == is_changed => {
+            Some(last)
+                if last.token == token && last.changed == is_changed && last.look == look =>
+            {
                 last.text.push_str(&piece)
             }
             _ => out.push(Span {
                 text: piece,
                 token,
                 changed: is_changed,
+                look,
             }),
         }
         start = end;
@@ -989,6 +1440,8 @@ pub(crate) struct Dv {
 enum Jump {
     File(String),
     Hunk(usize),
+    /// A line of a side's text (`revealLine`), and where it goes.
+    Line(DiffSide, usize, ScrollAlignment),
 }
 
 impl Dv {
@@ -1027,9 +1480,13 @@ impl Dv {
             rows_window: Default::default(),
             pending_jump: Rc::default(),
         };
+        // Before the texts: with the built-in highlighting off they are
+        // never parsed.
+        dv.st.borrow_mut().highlighting = props.highlighting.get_untracked();
         dv.follow_props();
         dv.report_scroll();
         dv.report_hunk_bounds();
+        dv.report_visible_range();
         dv
     }
 
@@ -1084,12 +1541,16 @@ impl Dv {
             dv.bump();
         });
         let dv = self.clone();
+        // The first run always lays the rows out, so the layout effect below
+        // can skip its own first run.
+        let first = std::cell::Cell::new(true);
         effect(move || {
             let old = dv.props.old_value.get();
             let new = dv.props.new_value.get();
             let patch_text = dv.props.patch.get();
             let language = dv.props.language.get();
             let ignore_whitespace = dv.props.ignore_whitespace.get();
+            let first_run = first.replace(false);
             let (model_changed, syntax_changed) = {
                 let mut st = dv.st.borrow_mut();
                 let (model_changed, syntax_changed) = match (old, new, patch_text) {
@@ -1116,13 +1577,15 @@ impl Dv {
                         (model_changed, syntax_changed)
                     }
                 };
-                if model_changed {
+                if model_changed || first_run {
                     st.relayout(&dv.props);
                 }
                 (model_changed, syntax_changed)
             };
-            if model_changed {
+            if model_changed || first_run {
                 dv.bump();
+            }
+            if model_changed {
                 untracked(|| dv.texts_changed());
             } else if syntax_changed {
                 dv.hl_rev.update(|r| *r += 1);
@@ -1135,14 +1598,41 @@ impl Dv {
             }
         });
         let dv = self.clone();
+        // The patch effect above laid the rows out with these props on its
+        // first run.
+        let first = std::cell::Cell::new(true);
         effect(move || {
             dv.props.layout.get();
             dv.props.context_lines.get();
             dv.props.expand_all.get();
             dv.props.soft_wrap.get();
             dv.props.render_file_header.get();
+            if first.replace(false) {
+                return;
+            }
             dv.st.borrow_mut().relayout(&dv.props);
             dv.bump();
+        });
+        let dv = self.clone();
+        effect(move || {
+            let decorations = dv.props.decorations.get();
+            if dv.st.borrow_mut().set_decorations(decorations) {
+                dv.hl_rev.update(|r| *r += 1);
+            }
+        });
+        let dv = self.clone();
+        effect(move || {
+            let highlighting = dv.props.highlighting.get();
+            let changed = {
+                let mut st = dv.st.borrow_mut();
+                let changed = st.highlighting != highlighting;
+                st.highlighting = highlighting;
+                changed
+            };
+            if changed {
+                dv.hl_rev.update(|r| *r += 1);
+                untracked(|| dv.load_syntaxes());
+            }
         });
         let dv = self.clone();
         effect(move || {
@@ -1339,6 +1829,50 @@ impl Dv {
         self.bump();
     }
 
+    pub(crate) fn reveal_line(&self, side: DiffSide, line: usize, options: DiffRevealOptions) {
+        let path = options.path.as_deref();
+        let (at, patch) = {
+            let st = self.st.borrow();
+            (st.text_line(side, path, line), st.files.any())
+        };
+        let Some(at) = at else {
+            let side = match side {
+                DiffSide::Old => "old",
+                DiffSide::New => "new",
+            };
+            match (patch, path) {
+                (true, None) => log::warn!("DiffView.revealLine: a patch's line needs a `path`"),
+                (true, Some(path)) => log::warn!(
+                    "DiffView.revealLine: line {line} of the {side} side of `{path}` is not in the diff"
+                ),
+                (false, _) => {
+                    log::warn!("DiffView.revealLine: line {line} of the {side} side out of range")
+                }
+            }
+            return;
+        };
+        if self.st.borrow().row_of(side, at).is_none() {
+            match path.filter(|_| patch) {
+                // A patch shows all of its files' lines but a collapsed file's.
+                Some(path) => self.set_file_collapsed(path, Some(false)),
+                None => {
+                    {
+                        let mut st = self.st.borrow_mut();
+                        let context = self.props.context_lines.get_untracked() as usize;
+                        st.expand_to(side, at, context);
+                        st.relayout(&self.props);
+                    }
+                    self.bump();
+                    self.schedule_highlight();
+                }
+            }
+        }
+        if self.wait_for_layout(Jump::Line(side, at, options.vertical)) {
+            return;
+        }
+        self.scroll_to_line(side, at, options.vertical, options.animated);
+    }
+
     // Files.
 
     pub(crate) fn files(&self) -> Vec<DiffFile> {
@@ -1443,6 +1977,7 @@ impl Dv {
                 Jump::Hunk(index) if index < dv.st.borrow().model.hunks.len() => {
                     dv.scroll_to_hunk(index, false)
                 }
+                Jump::Line(side, line, vertical) => dv.scroll_to_line(side, line, vertical, false),
                 _ => {}
             }
         });
@@ -1451,9 +1986,12 @@ impl Dv {
     // Highlighting.
 
     fn load_syntaxes(&self) {
-        if !self.st.borrow().highlighted() {
+        let st = self.st.borrow();
+        // Off, the texts are not parsed: the app's decorations color them.
+        if !st.highlighting || !st.highlighted() {
             return;
         }
+        drop(st);
         if self.st.borrow().ready() {
             self.st.borrow_mut().make_highlighters();
             self.schedule_highlight();
@@ -1471,12 +2009,15 @@ impl Dv {
     /// them), off the engine thread; lines in view far past the parse are
     /// guessed first.
     pub(crate) fn schedule_highlight(&self) {
-        if self.highlighting.replace(true) {
+        if !self.st.borrow().highlighting || self.highlighting.replace(true) {
             return;
         }
         let dv = self.clone();
         self.spawn(async move {
             loop {
+                if !dv.st.borrow().highlighting {
+                    break;
+                }
                 let work = {
                     let rows = untracked(|| dv.visible_rows());
                     let mut st = dv.st.borrow_mut();
@@ -1539,10 +2080,11 @@ impl Dv {
                         let start = first.saturating_sub(GUESS_CONTEXT);
                         let start_offset = side.starts.get(start).copied().unwrap_or(0);
                         if let Some(h) = &mut side.highlighter {
+                            let rope = side.rope.get_or_init(|| Rope::from_str(&side.text));
                             let guess = (first > h.frontier().saturating_add(GUESS_DISTANCE))
-                                .then(|| h.guess(&side.rope, start, start_offset, last))
+                                .then(|| h.guess(rope, start, start_offset, last))
                                 .flatten();
-                            let job = h.job(&side.rope, last + LOOKAHEAD, SLICE);
+                            let job = h.job(rope, last + LOOKAHEAD, SLICE);
                             if guess.is_some() || job.is_some() {
                                 work.push((index, None, guess, job));
                             }
@@ -1603,6 +2145,7 @@ mod tests {
             Font {
                 family: "monospace".into(),
                 size: px(12.0),
+                weight: FontWeight::NORMAL,
                 line_height: px(18.0),
             },
             px(8.0),
@@ -1615,7 +2158,11 @@ mod tests {
         let highlighter = side.highlighter.as_mut().unwrap();
         assert!(
             highlighter
-                .highlight(&side.rope, lines, std::time::Duration::MAX)
+                .highlight(
+                    side.rope.get_or_init(|| Rope::from_str(&side.text)),
+                    lines,
+                    std::time::Duration::MAX,
+                )
                 .1
         );
     }
@@ -1666,7 +2213,13 @@ mod tests {
         assert!(!kept.is_empty());
         assert!(state.set_texts(before, after, false));
         assert_eq!(state.new.tokens(1), kept);
-        assert_eq!(state.new.rope, after);
+        assert_eq!(
+            state
+                .new
+                .rope
+                .get_or_init(|| Rope::from_str(&state.new.text)),
+            after
+        );
         assert!(!state.set_texts(before, after, false));
         parse(&mut state.new);
         let fresh = rust_diff(before, after);
@@ -1688,7 +2241,14 @@ mod tests {
         let kept = state.new.tokens(1);
         let worker = state.new.highlighter.as_mut().unwrap();
         let job = worker
-            .job(&state.new.rope, 10, std::time::Duration::MAX)
+            .job(
+                state
+                    .new
+                    .rope
+                    .get_or_init(|| Rope::from_str(&state.new.text)),
+                10,
+                std::time::Duration::MAX,
+            )
             .unwrap();
         assert!(state.set_texts(before, after, false));
         assert_eq!(state.new.tokens(0), kept);
@@ -1715,6 +2275,24 @@ mod tests {
         assert!(state.set_syntax(Syntax::Plain));
         state.make_highlighters();
         assert!(state.new.tokens(0).is_empty());
+    }
+
+    #[cfg(feature = "highlight")]
+    #[test]
+    fn a_patch_drops_the_rope_of_a_side_it_highlights_by_segments() {
+        // The patch's sides have the texts' lines, so `replace_text` finds
+        // the same text and keeps the rope it made for the texts.
+        let mut state = rust_diff("old\n", "new\n");
+        assert!(state.old.rope.get().is_some());
+        assert!(state.new.rope.get().is_some());
+        let joined = files::join(
+            "--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-old\n+new\n",
+            Some("rs"),
+            false,
+        );
+        state.set_patch(joined, false);
+        assert!(state.old.rope.get().is_none());
+        assert!(state.new.rope.get().is_none());
     }
 
     #[test]
@@ -1856,6 +2434,7 @@ mod tests {
             font: Font {
                 family: "monospace".into(),
                 size: px(12.0),
+                weight: FontWeight::NORMAL,
                 line_height: px(18.0),
             },
             column: px(8.0),
@@ -1876,6 +2455,8 @@ mod tests {
             files: Files::default(),
             ignore_whitespace: false,
             action_rows: false,
+            decoration_items: Vec::new(),
+            highlighting: true,
         };
 
         let mut cold_times = Vec::new();
@@ -1981,6 +2562,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(14.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         for &(split, action_rows) in &[(true, false), (false, false), (true, true), (false, true)] {
@@ -2068,6 +2650,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(14.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
 
@@ -2139,6 +2722,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(14.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let mut st = State::new(font, px(8.0));
@@ -2169,6 +2753,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(14.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let mut st = State::new(font, px(8.0));

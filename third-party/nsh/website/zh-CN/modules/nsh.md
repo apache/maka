@@ -6,10 +6,10 @@ order: 2
 
 # nsh
 
-`nsh` 是核心模块：响应式 API（signal、computed、effect、context）、`mount`、`token`、`setTheme`、宿主元素 `View`、`Text`、`Scroll` 和 `Overlay`，[可选择的视图](#selectable-views)、[安全区域与键盘](#safe-area-and-keyboard)，[动画](#animation)、[设备与环境](#device)、[`PanResponder`](#panresponder)、[剪贴板](#clipboard)、[照片选择器](#picker)、[声音](#sound)、[存储](#storage)、[宿主通道](#host)、[键盘快捷键](#keymap)、[原生组件与模块](#nativecomponent-and-nativemodule)、[GPU 视图](#gpuview)、[无障碍](#accessibility)，以及元素、样式和事件的 TypeScript 类型。响应式图本身以 Rust 原生运行；读取一个 signal 是一次对运行时的调用，只需几纳秒，只有你自己写的闭包会在 JavaScript 解释器中执行。
+`nsh` 是核心模块：响应式 API（signal、computed、effect、context）、`mount`、`token`、`setTheme`、宿主元素 `View`、`Text`、`Scroll` 和 `Overlay`，[可选择的视图](#selectable-views)、[安全区域与键盘](#safe-area-and-keyboard)，[动画](#animation)、[设备与环境](#device)、[`PanResponder`](#panresponder)、[剪贴板](#clipboard)、[照片选择器](#picker)、[声音](#sound)、[媒体会话](#mediasession)、[存储](#storage)、[宿主通道](#host)、[键盘快捷键](#keymap)、[原生组件与模块](#nativecomponent-and-nativemodule)、[GPU 视图](#gpuview)、[无障碍](#accessibility)，以及元素、样式和事件的 TypeScript 类型。响应式图本身以 Rust 原生运行；读取一个 signal 是一次对运行时的调用，只需几纳秒，只有你自己写的闭包会在 JavaScript 解释器中执行。
 
 ```ts
-import { batch, cleanup, computed, context, effect, ErrorBoundary, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
+import { batch, cleanup, computed, context, effect, ErrorBoundary, linkedSignal, Loading, mount, Overlay, Scroll, signal, split, Text, token, untracked, View } from "nsh";
 import { Input } from "nsh/base";
 ```
 
@@ -79,6 +79,24 @@ full(); // "Ada Lovelace"
 ```
 
 派生计算开销较大或在多处读取时使用 `computed`。对于简单的表达式，普通函数（`const full = () => first() + " " + last()`）同样是响应式的。
+
+```ts
+function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>;
+```
+
+传入 `async` 函数时得到的是一个 [resource](../docs/reactivity.md#resource)：它在第一个 `await` 之前读取的内容就是 source，新的运行会中止上一次（`info.signal`），结果有 `loading`、`error`、`state`、`refetch` 和 `mutate`。只识别 `async` 函数；返回 promise 的普通函数仍是普通 memo。写明值的类型时，`info` 的类型也要写：`computed<User>(async (info: ResourceInfo) => …)`。Rust：`async_computed(f) -> Resource<T, E>`（[异步 computed](../docs/reactivity.md#异步-computed)）。
+
+## linkedSignal
+
+```ts
+function linkedSignal<T>(fn: () => T, options?: SignalOptions<T>): Signal<T>;
+```
+
+值为 `fn()` 的 signal，`fn` 读取的内容变化时重新计算，也可以写入。写入的值一直保留到 `fn` 的来源变化，之后由 `fn` 的值取代。用它代替写入 signal 的 effect，例如选项变化时重置的选中项。Rust：`linked_signal(f) -> LinkedSignal<T>`（[linkedSignal](../docs/reactivity.md#linkedsignal)）。
+
+```ts
+const selected = linkedSignal(() => options()[0]);
+```
 
 ## effect
 
@@ -266,6 +284,23 @@ function Feed() {
 }
 ```
 
+## Loading
+
+```ts
+function Loading(props: {
+  fallback?: JSX.Element | (() => JSX.Element);
+  children?: JSX.Element;
+}): JSX.Element;
+```
+
+其子元素下创建的 resource 第一次加载进行中时渲染 `fallback`，之后渲染子元素。子元素会立即构建（隐藏），让加载开始；显示之后，resource 再次加载也不会隐藏它们。有初始值的 resource 不计入，没有加载的边界立即显示，resource 只计入其上方最近的 `<Loading>`。Rust：`loading(view, fallback)`（[加载边界](../docs/reactivity.md#加载边界)）。
+
+```tsx
+<Loading fallback={<Text>Loading…</Text>}>
+  <Posts />
+</Loading>
+```
+
 ## token
 
 ```ts
@@ -295,6 +330,15 @@ interface Theme {
     light?: Record<string, string | number>;
     dark?: Record<string, string | number>;
   };
+}
+
+// Each section may also hold `syntax`, the colors of code (see Theme tokens):
+// { comment?: SyntaxStyle; keyword?: SyntaxStyle; string?: SyntaxStyle; number?: SyntaxStyle;
+//   title?: SyntaxStyle; attribute?: SyntaxStyle; type?: SyntaxStyle; operator?: SyntaxStyle }
+interface SyntaxStyle {
+  color?: string;
+  font_style?: "italic" | "normal";
+  font_weight?: number;
 }
 ```
 
@@ -1096,17 +1140,19 @@ interface LocaleSettings {
   readonly languages: readonly string[];
   readonly timeZone: string;
   readonly hourCycle: "h11" | "h12" | "h23" | "h24";
+  readonly shortDatePattern: string;
   readonly firstDayOfWeek: 1 | 2 | 3 | 4 | 5 | 6 | 7;
   readonly measurementSystem: "metric" | "us" | "uk";
   readonly temperatureUnit: "celsius" | "fahrenheit";
 }
 ```
 
-用户在区域设置之外的语言与地区设置：系统和语言、地区放在一起保存、一起改动的设置。响应式：其中任何一项变化时它都会变化；只想跟随其中一项时，在 `computed` 中读取它。Rust：`locale_settings() -> LocaleSettings`，字段相同，用蛇形命名（`languages`、`time_zone`、`hour_cycle`、`first_day_of_week`、`measurement_system`、`temperature_unit`）。名称和取值都是 `Intl` 的，可以直接传入它的选项（[设备与环境](../docs/device-and-environment.md#语言与地区设置)）：
+用户在区域设置之外的语言与地区设置：系统和语言、地区放在一起保存、一起改动的设置。响应式：其中任何一项变化时它都会变化；只想跟随其中一项时，在 `computed` 中读取它。Rust：`locale_settings() -> LocaleSettings`，字段相同，用蛇形命名（`languages`、`time_zone`、`hour_cycle`、`short_date_pattern`、`first_day_of_week`、`measurement_system`、`temperature_unit`）。名称和取值都是 `Intl` 的，可以直接传入它的选项（[设备与环境](../docs/device-and-environment.md#语言与地区设置)）：
 
 - `languages`：偏好语言，BCP 47 标签，按偏好从高到低排列（`["de-DE", "en-US"]`）：系统的列表；嵌入它的应用设置了自己的语言时，那个语言排在最前。从不为空。用其中第一个有翻译的语言显示应用的文字，其余是它的后备。`locale()` 是区域格式，可以不同（英文文字、德国日期）。Rust：`Languages`（`iter()`、`first()`、`as_slice()`，每项是一个 `Locale`）。
 - `timeZone`：设备的时区，即系统给它的名称：IANA 名称（`"Europe/Berlin"`、`"America/New_York"`）、`"UTC"`，或系统使用偏移量时区时的名称（Android 上的 `"GMT+01:00"`）。随系统设置变化，例如用户出行时。`Date` 的本地时间跟随系统时区，`Intl` 给出的名称与它相同（`Intl.DateTimeFormat().resolvedOptions().timeZone`）；读取这个名称来显示它、和日期一起保存，或交给时区库。Rust：`TimeZone`（`as_str()` 即名称）。
 - `hourCycle`：12 小时制或 24 小时制，用 `Intl` 对小时周期的命名：`"h12"`（`12:30 PM`）、`"h23"`（`00:30`），以及较少见的 `"h11"`（`0:30 PM`）和 `"h24"`（`24:30`）。是系统的设置，否则是所在地区的。`Intl` 按区域设置自己的小时周期书写时间：把它作为 `hourCycle` 选项传入，就能按用户的习惯书写。`TimeField` 和 `DatePicker` 的 `hourCycle` 在 `"h11"` 和 `"h12"` 时用 `"h12"`，其余用 `"h23"`。Rust：`HourCycle`（`twelve_hour()` 表示有上午和下午）。
+- `shortDatePattern`：用户书写短日期的方式，ICU / CLDR 日期模式（Unicode TR 35 的字段字母：`"M/d/yy"`、`"dd.MM.y"`、`"y-MM-dd"`；单引号中的文字原样输出）。在 macOS、iOS、Windows 和 Android 上是系统的短日期格式（含用户的修改）；其他平台是所在地区的（常见语言用 CLDR 的，否则是 `"y-MM-dd"`）。`Intl` 的 `dateStyle: "short"` 按区域设置自己的格式书写：要按用户设置的顺序和形式书写日期，读取这一项。Rust：`DatePattern`（`as_str()` 即模式）。
 - `firstDayOfWeek`：每周从哪一天开始，按 ISO 8601（以及 `Intl.Locale` 的 `firstDay`）给星期编号：1 是星期一，7 是星期日。即日历的第一列。是系统的设置，否则是所在地区的（美国是 7，德国是 1，埃及是 6）。`Calendar` 和 `DatePicker` 的 `firstDayOfWeek` 从 0（星期日）开始计数：传入 `firstDayOfWeek % 7`。Rust：`Weekday`（`number()`）。
 - `measurementSystem`：度量长度、重量和容积所用的单位：`"metric"`（公制）、`"us"`（英尺、英里、磅、加仑）或 `"uk"`（公制，但距离用英里、容量用品脱）。是系统的设置，否则是所在地区的。Rust：`MeasurementSystem`。
 - `temperatureUnit`：温度单位：`"celsius"`（摄氏度）或 `"fahrenheit"`（华氏度）。是系统的设置，否则是所在地区的（美国及少数几个地区是华氏度）。Rust：`TemperatureUnit`。
@@ -1571,7 +1617,7 @@ type PanHandler<R = void> = (e: GestureResponderEvent, gestureState: PanResponde
 | `onPanResponderRelease` | `.on_responder_release(…)` | | 最后一根手指抬起：手势结束。 |
 | `onPanResponderTerminate` | `.on_responder_terminate(…)` | | 另一个视图（或原生手势，比如滚动视图）接管了触摸。 |
 | `onPanResponderTerminationRequest` | `.keep_touches(true)` 保留触摸 | `boolean` | 另一个视图想要接管触摸：返回 `false` 以保留（默认 `true`）。 |
-| `onShouldBlockNativeResponder` | `TouchClaim::block_native(…)` | `boolean` | 响应期间是否阻止原生滚动视图接管触摸（默认 `true`）。 |
+| `onShouldBlockNativeResponder` | `TouchClaim::block_native(…)` | `boolean` | 响应期间是否阻止原生滚动视图和外层的拖动手势接管触摸（默认 `true`）。 |
 
 ### PanResponderGestureState
 
@@ -1603,7 +1649,7 @@ Rust：`PanGesture`，位置为 `Point<Points>`。
 
 ### 在滚动视图中
 
-当 pan responder 作为响应者时，外层的原生滚动视图不会滚动（`onShouldBlockNativeResponder` 默认为 `true`）。如果要让横向滑动与纵向滚动共存，只在横向移动时成为响应者：
+当 pan responder 作为响应者时，外层的原生滚动视图不会滚动、外层的拖动手势（如底部弹层的下拉关闭）也不会开始（`onShouldBlockNativeResponder` 默认为 `true`）。如果要让横向滑动与纵向滚动共存，只在横向移动时成为响应者：
 
 ```tsx tabs
 const swipe = PanResponder.create({
@@ -2157,6 +2203,8 @@ for (const { file, name } of picked) {
 给了也不超过它）：更大的文件不读入，只带回名称、类型和大小（`file` 为 null，`status` 为 `"tooLarge"`），应用可以据此提示
 用户。过滤器只决定选择器提供什么，并不保证结果：请检查拿到的文件。
 
+如果需要在桌面端弹出原生打开/保存文件与文件夹对话框并拿到本地绝对路径（配合 `fs/promises` 使用），请见 `nsh/desktop` 中的 [`FileDialog`](./nsh-desktop.md#filedialog)。
+
 ### 嵌入 NSH 的应用
 
 嵌入 NSH、并且有自己选择器（比如带有应用自己的相册）的应用可以自己回答选取：在 Rust 中，把 `PickerBackend`
@@ -2166,7 +2214,7 @@ for (const { file, name } of picked) {
 
 ### 测试
 
-`nsh test` 在无界面运行时回答选取：`app.onPick(handler)` 返回用户选中的文件（`{ name, type, data }`），没有 handler 时
+`nsh test` 在无界面运行和每个 `--target` 上都会直接回答选取，不会弹出系统选取框：`app.onPick(handler)` 返回用户选中的文件（`{ name, type, data }`），没有 handler 时
 选取会被取消。见[测试](../docs/testing-and-trace.md)。
 
 > [!NOTE]
@@ -2240,6 +2288,63 @@ async function signOut() {
 ### Notifications.permission
 
 `permission()` 只查询不询问，`requestPermission()` 首次会显示系统提示。两者的结果都是 `"default"`（尚未询问）、`"granted"`、`"denied"`（只能在系统设置里更改，`nsh/mobile` 的 [`AppSettings.open`](./nsh-mobile.md#appsettings) 可以把用户带过去）或 `"unavailable"`。在 Apple 平台上，`requestPermission()` 询问之后按系统设置里的权限返回：用户关掉了通知的应用得到 `"denied"`。
+
+## MediaSession
+
+`MediaSession` 向系统发布当前播放的曲目信息，并接收来自锁屏、控制中心、通知栏以及有线或蓝牙耳机媒体键的控制动作，接口形状与 W3C 的 `navigator.mediaSession` 一致：
+
+```tsx
+import { AudioPlayer, MediaSession } from "nsh";
+
+const player = new AudioPlayer("https://cdn.example.com/episode-12.mp3");
+
+MediaSession.metadata = {
+  title: "Episode 12: Layout Engines",
+  artist: "Native Shell",
+  album: "Field Notes",
+};
+MediaSession.playbackState = "playing";
+
+MediaSession.setActionHandler("play", () => {
+  void player.play();
+  MediaSession.playbackState = "playing";
+});
+MediaSession.setActionHandler("pause", () => {
+  player.pause();
+  MediaSession.playbackState = "paused";
+});
+MediaSession.setActionHandler("stop", () => {
+  player.pause();
+  void player.seek(0);
+  MediaSession.playbackState = "none";
+  MediaSession.metadata = null;
+});
+```
+
+Rust 代码使用 `nsh_core::prelude` 的 `media_metadata`、`set_media_metadata`、`media_playback_state`、`set_media_playback_state`、`set_media_action_handler` 和 `clear_media_action_handler`（类型为 `MediaMetadata`、`MediaSessionPlaybackState` 和 `MediaSessionAction`）。
+
+在 `nsh.json` 中声明了 `"capabilities"` 的应用需要授予 `"mediaSession": true`（见[沙箱与能力](../docs/sandbox-and-capabilities.md#mediasession)）。嵌入视图（`AppView`、`NshAppView`、`NshView`、嵌入模式的 `createPlayer`）不会占用宿主应用的媒体会话，仅独立应用与顶层网页会向系统发布。在 Web 上，未导入 `MediaSession` 的应用发布时会将对应绑定与编码器从主 Wasm 模块中拆分出去。
+
+| 平台 | 集成方式 |
+| --- | --- |
+| macOS、iOS | `MPNowPlayingInfoCenter` 与 `MPRemoteCommandCenter`（首次使用时按需加载 `MediaPlayer.framework`）；iOS 激活期间会将环境模式的 `AVAudioSession` 切换为 `.playback` |
+| Android | `android.media.session.MediaSession` 与静音的 `Notification.MediaStyle` 媒体通知（不启动前台服务） |
+| Windows | 绑定到应用顶层窗口的 `SystemMediaTransportControls`（`ISystemMediaTransportControlsInterop`） |
+| Linux | 会话 D-Bus 上的 MPRIS v2.2（`org.mpris.MediaPlayer2` 与 `org.mpris.MediaPlayer2.Player`） |
+| Web | `navigator.mediaSession` |
+| 终端、GPUI | 无操作（进程内仍可正常读写 `metadata` 和 `playbackState`） |
+
+### MediaSession.metadata
+
+`MediaSession.metadata` 保存 `{ title: string; artist?: string; album?: string }` 或 `null`。赋值为 `null` 会清空已发布的曲目元数据。
+
+### MediaSession.playbackState
+
+`MediaSession.playbackState` 为 `"playing"`、`"paused"` 或 `"none"`（初始为 `"none"`）。与音频或视频播放器同步更新它，以便系统媒体控件显示对应的播放或暂停按钮并准确派发播放/暂停切换键。
+
+### MediaSession.setActionHandler
+
+`MediaSession.setActionHandler(action, handler)` 为 `"play"`、`"pause"` 或 `"stop"` 注册或清除（传 `null`）处理函数。对同一动作再次调用会替换之前的处理函数。清除所有处理函数并将 `metadata` 设为 `null`、`playbackState` 设为 `"none"` 后会释放系统媒体会话。
 
 ## UrlScheme
 
@@ -2334,7 +2439,7 @@ Activity，核心会丢弃应用没有声明的链接。和 scheme 一样，任�
 | 平台 | 应用如何声明链接 |
 | --- | --- |
 | iOS | `nsh package` 签名应用时使用的 `com.apple.developer.associated-domains` entitlement 中的 `applinks:<主机>`，排在 `ios.entitlements` 列出的条目之后；真机构建的描述文件必须授予 Associated Domains。包括启动应用的链接和运行中到达的链接 |
-| macOS | 同一个 entitlement，但 macOS 只在描述文件下承认它：`nsh package` 以 ad hoc 方式签名的应用不包含它，请在 `macos.entitlements` 中列出，并用授予它的描述文件签名应用。之后应用就会接收这些链接 |
+| macOS | 同一个 entitlement，但 macOS 只在描述文件下承认它：未签名或 ad hoc 签名的应用（`nsh package` 不带 `--sign`，或 `--sign -`）不包含它，请在 `macos.entitlements` 中列出，并用授予它的描述文件签名应用。之后应用就会接收这些链接 |
 | Android | 每个链接一个带 `android:autoVerify="true"` 的 `ACTION_VIEW` intent filter，主机作为 `https` 主机，每个路径作为 `android:path`（以 `*` 结尾的作为 `android:pathPrefix`），Android 在安装应用时验证；Activity 以 `singleTask` 运行，链接会交给正在运行的应用 |
 | Web | 页面本身就是链接：`nsh package` 略过 `links` 并给出警告 |
 | Windows、Linux | 没有应用链接：由浏览器打开，`nsh package` 略过 `links` 并给出警告 |
@@ -3668,7 +3773,7 @@ fn Saved() -> impl IntoElement {
 | `ViewProps`、`TextProps`、`ImageProps`、`ScrollProps`、`CommonProps`、`TouchProps` | 宿主元素的属性 |
 | `ViewStyle`、`TextStyle`、`InputStyle`、`ImageStyle`、`LayoutStyle`、`StyleProp<T>` | 样式对象；见[样式参考](./style-reference.md) |
 | `ColorValue`、`DimensionValue`、`LengthValue`、`TransformStep` | 样式中的值 |
-| `GestureResponderEvent`、`MouseEvent`、`MouseButton`、`ContextMenuEvent`、`PressEvent`、`ScrollEvent`、`PanEvent`、`TouchPoint` | 事件数据 |
+| `GestureResponderEvent`、`MouseEvent`、`MouseButton`、`AuxClickEvent`、`ContextMenuEvent`、`PressEvent`、`ScrollEvent`、`PanEvent`、`TouchPoint` | 事件数据 |
 | `Point`、`Size`、`Bounds`、`Edges`、`Modifiers` | 事件数据和属性所用的形状，字段与 GPUI 相同（`nsh_core::geometry`） |
 | `PixelSize` | 图片或视频自身的像素尺寸（`onLoad`、`Image.getSize`、剪贴板和照片选择器的图片）；`Size` 的单位是点 |
 | `ImageAsset` | 导入图片文件得到的对象（`{ url, size: Size, scales? }`；`scales` 列出它的[像素密度变体](../docs/images-and-assets.md#像素密度)） |

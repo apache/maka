@@ -319,6 +319,10 @@ pub(crate) struct Surface {
     /// The app's appearance (`nsh.json`, `setColorScheme`): the color
     /// scheme is the system's resolved with it ([`crate::system`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
+    /// The embedding app's light or dark mode
+    /// ([`crate::AppView::set_appearance`]), which stands in for the
+    /// system's (`None`: the system's).
+    pub(crate) host_dark: Cell<Option<bool>>,
     /// The directory `import()` chunks load from ([`crate::AppOptions::chunks`]).
     pub(crate) chunks: RefCell<Option<PathBuf>>,
     /// The embedding app's locale and text size, standing in for the
@@ -364,6 +368,11 @@ pub(crate) struct Surface {
     /// attached session's steps ([`Surface::testing`]).
     #[cfg(feature = "dev")]
     testing: Cell<bool>,
+    /// How far the animation clock is from `CACurrentMediaTime`: what the
+    /// test's holds of the app's clock left on it, in seconds
+    /// ([`Surface::clock`]).
+    #[cfg(feature = "dev")]
+    held_by: Cell<f64>,
     /// The display link, once something wanted frames, and the root it
     /// was made from (it is made again from another window's:
     /// [`Surface::follow_windows`]).
@@ -394,7 +403,7 @@ pub(crate) struct Surface {
     /// How the view's performance monitor shows (`setFpsMode`): set by its
     /// [`crate::AppView`].
     pub(crate) perf_mode: RefCell<Option<PerfMode>>,
-    /// When the last frame ran (`CACurrentMediaTime`).
+    /// When the last frame ran, on the animation clock ([`Surface::clock`]).
     last_tick: Cell<f64>,
     /// The frame running now is a display frame, not a deadline's step
     /// without one ([`Surface::display_frame`]).
@@ -428,6 +437,11 @@ pub(crate) struct Surface {
     /// Frame callbacks this tick that move no input relative to its
     /// window's geometry ([`Surface::leaves_inputs`]).
     calls_leaving_inputs: Cell<usize>,
+    /// Test hooks: how many times animations were written and inputs synced.
+    #[cfg(test)]
+    pub(crate) animation_writes: Cell<usize>,
+    #[cfg(test)]
+    pub(crate) input_syncs: Cell<usize>,
     /// Views resized since the last pass ([`Surface::draw_when_shown`]).
     resized: RefCell<Vec<NshView>>,
     /// The background set under the root ([`crate::system`]).
@@ -451,6 +465,8 @@ pub(crate) struct Surface {
     pub(crate) image_assets: RefCell<crate::image::AssetSource>,
     /// The engine's sounds and players ([`crate::audio`]).
     pub(crate) audio: crate::audio::Speaker,
+    /// Now Playing info and remote commands ([`crate::media_session`]).
+    pub(crate) media_session: crate::media_session::Session,
     /// The disk cache of downloaded images ([`crate::image::set_disk_cache`]).
     pub(crate) image_cache: RefCell<Option<nsh_core::image::DiskCache>>,
     /// The roots the app's `<Image>` files are read under
@@ -549,6 +565,7 @@ impl Surface {
             pending: RefCell::new(Arc::new(AtomicBool::new(false))),
             environment: Cell::new(environment),
             appearance: Cell::default(),
+            host_dark: Cell::new(None),
             chunks: RefCell::new(None),
             host_environment: Cell::default(),
             host_tokens: RefCell::new(None),
@@ -564,6 +581,8 @@ impl Surface {
             test_model: RefCell::default(),
             #[cfg(feature = "dev")]
             testing: Cell::new(false),
+            #[cfg(feature = "dev")]
+            held_by: Cell::new(0.0),
             link: RefCell::new(None),
             link_rate: Cell::new(None),
             link_screen_max: Cell::new(0.0),
@@ -584,6 +603,10 @@ impl Surface {
             inputs_lifted: Cell::new(true),
             values_written: Cell::new(false),
             calls_leaving_inputs: Cell::new(0),
+            #[cfg(test)]
+            animation_writes: Cell::new(0),
+            #[cfg(test)]
+            input_syncs: Cell::new(0),
             resized: RefCell::default(),
             background: Cell::new(None),
             standalone: Cell::new(false),
@@ -594,6 +617,7 @@ impl Surface {
             asset_base: RefCell::new(None),
             image_assets: RefCell::default(),
             audio: Default::default(),
+            media_session: Default::default(),
             image_cache: RefCell::new(None),
             media_files: RefCell::default(),
             native: Default::default(),
@@ -709,6 +733,15 @@ impl Surface {
         };
         // Remote images download with NSURLSession.
         crate::image::install_transport();
+        // A standalone app's engine panic has to end the process on the main
+        // thread. Quit and Dock reopen both used to run on `nsh-engine`, so a
+        // dead thread left a Dock icon that could not open a window. An
+        // embedded view does not install the hook, so the host process stays.
+        if self.standalone.get() {
+            config.__on_engine_panic(|| {
+                crate::app::engine_thread_lost();
+            });
+        }
         match Engine::start_with(config, CoreTextEngine::default, sink, setup) {
             Ok(engine) => {
                 // The app's downloaded images go through its disk cache.
@@ -757,6 +790,7 @@ impl Surface {
         self.mounter.borrow_mut().clear();
         self.native.clear();
         crate::system::clear(self);
+        self.media_session.clear();
         crate::panels::close(self);
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();
@@ -765,6 +799,7 @@ impl Surface {
         crate::keymap::clear(self);
         crate::keyboard::reset(self);
         crate::tray::release(self.key);
+        crate::dock::release(self.key);
         crate::global_shortcut::release(self.key);
         // The menu bar's ids are the stopped engine's.
         self.chrome.remove_menu(self.mtm);
@@ -879,6 +914,15 @@ impl Surface {
         if let Some(control) = &*self.control.borrow() {
             f(control);
         }
+    }
+
+    /// The engine thread is still reading input. False when it panicked or
+    /// has already returned: do not deliver quit or reopen onto it.
+    pub(crate) fn engine_running(&self) -> bool {
+        self.engine
+            .borrow()
+            .as_ref()
+            .is_some_and(|engine| engine.__reading_input())
     }
 
     /// A handle to the engine's events that stays usable after this surface
@@ -1231,7 +1275,7 @@ impl Surface {
         // transition retargeted, a scroll view told to scroll) without
         // adding one: their deadlines are of before it, so each runs again
         // by now, without frames too, and tells its new one.
-        let now = objc2_quartz_core::CACurrentMediaTime();
+        let now = self.now();
         let was_suppressed = self.anim.borrow().animating() && !self.anim_wants_frames();
         let has_anim_ops = batch
             .items
@@ -1279,8 +1323,10 @@ impl Surface {
     /// Writes the animated values to the views and reports finished
     /// animations.
     pub(crate) fn write_animations(&self) {
+        #[cfg(test)]
+        self.animation_writes.set(self.animation_writes.get() + 1);
         self.values_written.set(true);
-        let (finished, mut moved) = {
+        let (finished, mut moved, repick) = {
             let mut anim = self.anim.borrow_mut();
             anim.write(&self.mounter.borrow());
             let mut moved = Vec::new();
@@ -1288,7 +1334,9 @@ impl Surface {
                 |id| crate::native::has_component(self, id) || crate::gpu_view::has(self, id),
                 |id, name, value| moved.push((id, std::sync::Arc::<str>::from(name), value)),
             );
-            (std::mem::take(&mut anim.finished), moved)
+            let finished = std::mem::take(&mut anim.finished);
+            let repick = !finished.is_empty() && anim.take_moved();
+            (finished, moved, repick)
         };
         // Shaders whose animated uniforms moved render from the next frame.
         crate::shader::wake(self);
@@ -1297,6 +1345,9 @@ impl Surface {
         // No surface state borrowed while the app's components run.
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
+        if repick {
+            crate::input::content_moved(self, None);
+        }
         if !finished.is_empty() {
             self.control(|c| c.animations_finished(finished));
         }
@@ -1308,7 +1359,7 @@ impl Surface {
         self: &Rc<Self>,
         f: impl FnMut(&Rc<Surface>, f64) -> Next + 'static,
     ) {
-        let now = objc2_quartz_core::CACurrentMediaTime();
+        let now = self.now();
         self.frame_callbacks
             .borrow_mut()
             .push((Box::new(f), Some(now)));
@@ -1713,7 +1764,7 @@ impl Surface {
     /// request), so a hidden window with an endless animation does no
     /// work.
     fn keep_deadline(self: &Rc<Self>) {
-        let now = objc2_quartz_core::CACurrentMediaTime();
+        let now = self.now();
         // A test's app runs as on screen whatever covers its window (the
         // test windows do not come to the front): what wants a frame gets
         // one a frame later when the link gives none, drawing too (a JS
@@ -1745,12 +1796,68 @@ impl Surface {
             }
             surface.keeper.set(None);
             if keeper_runs_frame(at, scheduled, surface.last_tick.get()) {
-                let now = objc2_quartz_core::CACurrentMediaTime();
-                let period = now - surface.last_tick.get();
-                surface.frame(now, period, false);
+                let real = objc2_quartz_core::CACurrentMediaTime();
+                let period = surface.clock(real) - surface.last_tick.get();
+                surface.frame(real, period, false);
             }
             surface.keep_deadline();
         });
+    }
+
+    /// The animation clock now, in seconds: `CACurrentMediaTime` unless a
+    /// test held the app's clock ([`Surface::clock`]).
+    pub(crate) fn now(&self) -> f64 {
+        self.clock(objc2_quartz_core::CACurrentMediaTime())
+    }
+
+    /// The animation clock at `real` on `CACurrentMediaTime`'s clock
+    /// (seconds): what the animations the surface steps itself go by (the
+    /// animation graph, transitions, navigation, scroll glides, frame
+    /// callbacks), and the input times they compare with. While a test
+    /// holds the app's clock (`nsh test`'s `clock.pause()`,
+    /// [`Surface::held_clock`]), it is the engine's clock from where it was
+    /// held: the animations stand still until the test moves the clock, and
+    /// go on from where they stood once it lets go, the real time that
+    /// passed meanwhile not counting ([`Surface::held_by`]). What Core
+    /// Animation times itself (image fades, animated images) keeps real
+    /// time.
+    pub(crate) fn clock(&self, real: f64) -> f64 {
+        #[cfg(not(feature = "dev"))]
+        {
+            real
+        }
+        #[cfg(feature = "dev")]
+        {
+            let model = self.test_model.borrow();
+            if let Some(model) = model.as_ref() {
+                if let Some(held) = self.held_clock(model) {
+                    return held;
+                }
+                if let Some(released) = model.take_release() {
+                    // The holds ended where the engine's clock got to: what
+                    // it moved through them counts, the real time does not.
+                    self.held_by.set(self.held_by.get() + released.by());
+                }
+            }
+            real + self.held_by.get()
+        }
+    }
+
+    /// The animation clock while a test holds the app's manual clock
+    /// (`model`): where this one stood when the hold began, plus what the
+    /// engine's clock did since, which is only what the test moved it
+    /// (`clock.runFor`). Where this one stood includes what the holds before
+    /// it left, which no frame has taken yet. `None` when no test holds it.
+    /// When the hold began is read on `CACurrentMediaTime`, not on a
+    /// display link's timestamps, which lie a frame before or after it: the
+    /// held time would differ from one caller to the next.
+    #[cfg(feature = "dev")]
+    fn held_clock(&self, model: &nsh_testing::agent::Model) -> Option<f64> {
+        let held = model.hold()?;
+        let began = objc2_quartz_core::CACurrentMediaTime() - held.at.elapsed().as_secs_f64();
+        let then = began + self.held_by.get() + model.release_by();
+        let now = model.clock()?.now();
+        Some(then + now.saturating_duration_since(held.clock).as_secs_f64())
     }
 
     /// Whether `nsh test --target` drives the app ([`Surface::set_test_model`]).
@@ -1788,9 +1895,11 @@ impl Surface {
         }
     }
 
-    /// One display frame at `now`, `period` seconds after the previous one
-    /// (the display link's, `drawn`, or one a deadline ran without a frame).
-    pub(crate) fn frame(self: &Rc<Self>, now: f64, period: f64, drawn: bool) {
+    /// One display frame at `real` (`CACurrentMediaTime`'s clock), `period`
+    /// seconds after the previous one (the display link's, `drawn`, or one
+    /// a deadline ran without a frame). It runs at that time on the
+    /// animation clock ([`Surface::clock`]).
+    pub(crate) fn frame(self: &Rc<Self>, real: f64, period: f64, drawn: bool) {
         // A frame in a nested run loop while a batch is applied (#3175):
         // skipped, the batch is not whole yet. The next one runs after it
         // (the display link fires again; `last_tick` is left as it was, so
@@ -1801,7 +1910,8 @@ impl Surface {
         self.capture_revision
             .set(self.capture_revision.get().wrapping_add(1));
         let clock = objc2_quartz_core::CACurrentMediaTime();
-        self.last_tick.set(clock);
+        self.last_tick.set(self.clock(clock));
+        let now = self.clock(real);
         let Some(monitor) = self.perf.borrow().clone() else {
             return quiet(|| self.tick(now, drawn));
         };
@@ -1813,7 +1923,7 @@ impl Surface {
         monitor.record_work(cost, dirty);
         crate::fps::ticked(cost);
         monitor.vsync(
-            vsync_at(start, clock, now, drawn, ticked),
+            vsync_at(start, clock, real, drawn, ticked),
             Duration::from_secs_f64(period.max(0.0)),
         );
     }
@@ -1823,17 +1933,21 @@ impl Surface {
     fn tick(self: &Rc<Self>, now: f64, drawn: bool) {
         self.drawn.set(drawn);
         let applied = self.apply_queued(FRAME_BATCHES);
-        let ticked = if self.anim.borrow().animating() {
+        let changed = if self.anim.borrow().animating() {
+            let mut anim = self.anim.borrow_mut();
             if drawn {
-                self.anim.borrow_mut().tick_frame(now);
+                anim.tick_frame(now)
             } else {
-                self.anim.borrow_mut().tick(now);
+                anim.tick(now)
             }
-            true
         } else {
             false
         };
-        if applied || ticked {
+        let finished = !self.anim.borrow().finished.is_empty();
+        // An animating graph can hold every value on a frame (a delay, a
+        // stepped easing, a sequence between steps): only a changed value
+        // needs writing, while a finished animation still reports its end.
+        if applied || changed || finished {
             self.write_animations();
         }
         let callbacks = std::mem::take(&mut *self.frame_callbacks.borrow_mut());
@@ -1871,12 +1985,13 @@ impl Surface {
         // A pad hosted above its input's transforms takes the place those
         // transforms show, so it follows them this frame. Only what can
         // move, show or hide an input, or put a transform above it, asks
-        // for a walk: a batch, an animation or frame callback (transitions,
-        // navigation), values a gesture wrote, a move, or a pad lifted
-        // already. A still frame skips it, and so does a frame that only
-        // scrolled ([`Self::leaves_inputs`]) (T-H0195).
+        // for a walk: a batch, an animation whose values changed, a frame
+        // callback (transitions, navigation), values a gesture wrote, a
+        // move, or a pad lifted already. A still frame skips it, and so
+        // does an animating frame whose values held, as does a frame that
+        // only scrolled ([`Self::leaves_inputs`]) (T-H0195).
         let written = self.values_written.replace(false);
-        if applied || ticked || called || moved || written || self.inputs_lifted.get() {
+        if applied || changed || called || moved || written || self.inputs_lifted.get() {
             crate::text_input::sync(self);
         }
     }
@@ -1963,12 +2078,14 @@ impl Drop for Surface {
         }
         crate::text_input::disposed(key);
         crate::tray::release(key);
+        crate::dock::release(key);
         crate::global_shortcut::release(key);
         // A surface dropped without stopping takes its alerts and panels
         // with it: a sheet left on an embedding app's window, or an alert
         // shown on its own (an app-modal loop), would wait for an answer no
         // one hears.
         crate::system::clear(self);
+        self.media_session.clear();
         crate::panels::close(self);
         let _ = SURFACES.try_with(|s| s.borrow_mut().remove(&key));
     }
@@ -2086,7 +2203,7 @@ mod tests {
     use nsh_core::{
         Bounds, LayoutAnimation, LayoutCurve, LayoutTransition, MountBatch, MountItem, Point,
         ViewKind, ViewStyle,
-        animation::{AnimationOp, AnimationProp, Composite, Driver, Easing},
+        animation::{AnimationOp, AnimationProp, Composite, Driver, Easing, StepPosition},
         geometry::Points,
     };
     use nsh_engine::{Environment, perf::PerfMonitor};
@@ -2149,6 +2266,48 @@ mod tests {
             delay_ms: 0.0,
             frame_rate: None,
         }
+    }
+
+    fn mount_animation(
+        surface: &Rc<Surface>,
+        prop: AnimationProp,
+        value: f32,
+        driver: Driver,
+        animation: u32,
+    ) {
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 10,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 10,
+                    before: None,
+                },
+                MountItem::Animation(AnimationOp::CreateValue { node: 1, value }),
+                MountItem::AnimationBindings {
+                    id: 10,
+                    bindings: vec![(prop, 1)],
+                },
+                MountItem::Animation(AnimationOp::Start {
+                    node: 1,
+                    animation,
+                    driver,
+                }),
+            ],
+        });
+    }
+
+    fn mounted_view(surface: &Rc<Surface>) -> crate::view::NshView {
+        surface
+            .mounter
+            .borrow()
+            .views
+            .get(&10)
+            .cloned()
+            .expect("mounted view")
     }
 
     #[test]
@@ -2355,6 +2514,104 @@ mod tests {
             surface.frame(start + f64::from(frame) / 60.0, 1.0 / 60.0, true);
         }
         assert!(!view.has_parent(), "the finished delete did not unparent");
+    }
+
+    #[test]
+    fn a_held_animation_frame_skips_writes_and_input_sync() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        let stepped = Driver::Timing {
+            to: 1.0,
+            duration_ms: 1_000.0,
+            easing: Easing::Steps(2, StepPosition::JumpEnd),
+            delay_ms: 0.0,
+            frame_rate: None,
+        };
+        mount_animation(&surface, AnimationProp::Opacity, 0.0, stepped, 1);
+        let view = mounted_view(&surface);
+        let mut changed_at = None;
+        for frame in 0..=60 {
+            surface.frame(f64::from(frame) / 60.0, 1.0 / 60.0, true);
+            if view.state().anim().opacity == Some(0.5) {
+                changed_at = Some(frame);
+                break;
+            }
+        }
+        let changed_at = changed_at.expect("animation reached its second step");
+        assert!(surface.anim.borrow().animating());
+        let writes = surface.animation_writes.get();
+        let syncs = surface.input_syncs.get();
+        assert!(writes > 0, "changed frame did not write animations");
+        assert!(syncs > 0, "changed frame did not sync inputs");
+
+        // The next display frame stays in the same step: the graph still
+        // animates, but no value changed.
+        surface.frame(f64::from(changed_at + 1) / 60.0, 1.0 / 60.0, true);
+        assert!(surface.anim.borrow().animating());
+        assert_eq!(surface.animation_writes.get(), writes);
+        assert_eq!(surface.input_syncs.get(), syncs);
+        assert_eq!(view.state().anim().opacity, Some(0.5));
+    }
+
+    #[test]
+    fn a_finished_animation_with_an_unchanged_value_still_reports_it() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        mount_animation(
+            &surface,
+            AnimationProp::Opacity,
+            1.0,
+            Driver::Timing {
+                to: 1.0,
+                duration_ms: 90.0,
+                easing: Easing::Linear,
+                delay_ms: 0.0,
+                frame_rate: None,
+            },
+            1,
+        );
+        let view = mounted_view(&surface);
+        for frame in 0..=5 {
+            surface.frame(f64::from(frame) / 60.0, 1.0 / 60.0, true);
+        }
+        assert!(surface.anim.borrow().animating());
+        assert!(surface.anim.borrow().finished.is_empty());
+        let writes = surface.animation_writes.get();
+        // The value was 1.0 from the start and stays 1.0: this frame only
+        // ends the animation, whose end must still be written and reported.
+        surface.frame(0.1, 1.0 / 60.0, true);
+        assert!(!surface.anim.borrow().animating());
+        assert!(
+            surface.anim.borrow().finished.is_empty(),
+            "finished animation was not reported"
+        );
+        assert_eq!(surface.animation_writes.get(), writes + 1);
+        assert_eq!(view.state().anim().opacity, Some(1.0));
+    }
+
+    #[test]
+    fn an_animation_that_changes_a_transform_still_writes_and_syncs() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        mount_animation(
+            &surface,
+            AnimationProp::Transform(0),
+            0.0,
+            timing(1_000.0),
+            1,
+        );
+        let view = mounted_view(&surface);
+        let writes = surface.animation_writes.get();
+        let syncs = surface.input_syncs.get();
+        surface.frame(0.0, 1.0 / 60.0, true);
+        surface.frame(1.0 / 60.0, 1.0 / 60.0, true);
+        let moved = view.state().anim().transform[0];
+        assert!(
+            moved.is_some_and(|v| v > 0.0),
+            "animation did not move its transform: {moved:?}"
+        );
+        assert!(surface.animation_writes.get() > writes);
+        assert!(surface.input_syncs.get() > syncs);
     }
 
     #[test]

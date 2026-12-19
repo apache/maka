@@ -279,7 +279,8 @@ pub fn PlotAxis(props: PlotAxisProps, _cx: Scope<NoEvent>) -> impl IntoElement {
             return;
         }
         let AxisMap::Linear(linear) = map() else {
-            return shares.set(Vec::new());
+            untracked(|| shares.set(Vec::new()));
+            return;
         };
         let [a, b] = linear.range();
         let (top, span) = (a.min(b), (a - b).abs());
@@ -305,7 +306,7 @@ pub fn PlotAxis(props: PlotAxisProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                     .any(|(a, b)| a.0 != b.0 || (a.1 - b.1).abs() > SHARE_EPSILON)
         };
         if shares.with_untracked(moved) {
-            shares.set(now);
+            untracked(|| shares.set(now));
         }
     });
     plot.add_inset(computed(move || {
@@ -555,24 +556,27 @@ fn label_texts(
         let values = ticks.values.clone();
         match format.get() {
             // A band's category, or d3's default text.
-            None => out.set(categories.with(|c| {
-                let category = |v: f64| {
-                    let c = c.as_ref()?;
-                    (v.fract() == 0.0 && v >= 0.0)
-                        .then(|| c.get(v as usize).cloned())
-                        .flatten()
-                };
-                paired(
-                    &values,
-                    values
-                        .iter()
-                        .map(|&v| category(v).unwrap_or_else(|| default_text(v, ticks.precision))),
-                )
-            })),
-            Some(TickFormat::Rust(f)) => out.set(paired(
-                &values,
-                values.iter().enumerate().map(|(i, &v)| f(v, i)),
-            )),
+            None => {
+                let labels = categories.with(|c| {
+                    let category = |v: f64| {
+                        let c = c.as_ref()?;
+                        (v.fract() == 0.0 && v >= 0.0)
+                            .then(|| c.get(v as usize).cloned())
+                            .flatten()
+                    };
+                    paired(
+                        &values,
+                        values.iter().map(|&v| {
+                            category(v).unwrap_or_else(|| default_text(v, ticks.precision))
+                        }),
+                    )
+                });
+                untracked(|| out.set(labels));
+            }
+            Some(TickFormat::Rust(f)) => {
+                let labels = paired(&values, values.iter().enumerate().map(|(i, &v)| f(v, i)));
+                untracked(|| out.set(labels));
+            }
             Some(TickFormat::Js(f)) => {
                 let answers: Vec<_> = values
                     .iter()

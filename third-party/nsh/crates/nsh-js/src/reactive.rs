@@ -38,7 +38,22 @@ const UNDEFINED: JsValue = qjs::JS_UNDEFINED;
 /// The graph's host: QuickJS values, functions as computations, equality
 /// functions and cleanups, reached through the context's state.
 #[derive(Clone, Copy)]
-pub(crate) struct Js(pub(crate) *mut JsContext);
+pub(crate) struct Js {
+    cx: *mut JsContext,
+    state: *mut crate::state::State,
+}
+
+impl Js {
+    /// Resolve the context's state once per graph operation. The state stays
+    /// in its box until uninstall, even across reentrant calls into JS.
+    #[inline]
+    pub(crate) fn new(cx: *mut JsContext) -> Self {
+        Self {
+            cx,
+            state: crate::state::state(cx),
+        }
+    }
+}
 
 /// The graph JS runs on.
 pub(crate) type Graph = r::Graph<Js>;
@@ -52,13 +67,29 @@ pub(crate) struct JsData {
     /// The context key of error boundaries (`ErrorBoundary`): its value is
     /// the boundary's signal of the error it shows (owned).
     boundary_key: JsValue,
+    /// The context key of loading boundaries (`Loading`): its value is the
+    /// boundary's signal counting the first loads it waits for (owned).
+    loading_key: JsValue,
     /// Exceptions error boundaries caught, with the boundary's signal
     /// (owned): delivered once no computation runs ([`finish`]), as a
     /// boundary shows its fallback by running again.
     caught: Vec<(JsValue, JsValue)>,
     /// How many computations run now (nested).
     running: u32,
+    /// The trampoline listeners run through and its native end (owned),
+    /// made on the first event ([`call_listener`]).
+    listener_call: Option<(JsValue, JsValue)>,
+    /// The batches of the listeners running now, innermost last.
+    listener_batches: Vec<(bool, bool)>,
+    /// Maps a script location to the app's sources (`bundle.js:3:5` →
+    /// `App.tsx:12:5`), for the write sites of debug warnings.
+    #[cfg(debug_assertions)]
+    pub(crate) source_mapper: Option<SourceMapper>,
 }
+
+#[cfg(debug_assertions)]
+/// Maps a script location to the app's sources.
+pub(crate) type SourceMapper = std::rc::Rc<dyn Fn(&str) -> String>;
 
 /// A context value set by a provider.
 pub(crate) struct JsFrame {
@@ -91,7 +122,7 @@ unsafe impl r::Host for Js {
     #[inline]
     unsafe fn graph<'a>(self) -> &'a mut Graph {
         // SAFETY: as the caller promises; a projection of the state's field.
-        unsafe { &mut (*crate::state::state(self.0)).graph }
+        unsafe { &mut (*self.state).graph }
     }
 
     #[inline]
@@ -102,13 +133,13 @@ unsafe impl r::Host for Js {
     #[inline]
     fn dup(self, v: &JsValue) -> JsValue {
         // SAFETY: a live value.
-        unsafe { qjs::JS_DupValue(self.0, *v) }
+        unsafe { qjs::JS_DupValue(self.cx, *v) }
     }
 
     #[inline]
     fn free(self, v: JsValue) {
         // SAFETY: an owned value.
-        unsafe { qjs::JS_FreeValue(self.0, v) }
+        unsafe { qjs::JS_FreeValue(self.cx, v) }
     }
 
     #[inline]
@@ -130,18 +161,18 @@ unsafe impl r::Host for Js {
     }
 
     fn call(self, f: &JsValue, prev: JsValue) -> Option<JsValue> {
-        let cx = self.0;
+        let cx = self.cx;
         // Capture the calling computation's identity before `JS_Call` so an
         // exception still routes to its live error boundary even if a
         // re-entrant rerun downgraded the current owner to `DISPOSED`.
         let owner = owner_handle(cx);
         let mut args = [prev];
         // SAFETY: short borrows of the graph around the call.
-        unsafe { graph(cx) }.data.running += 1;
+        unsafe { self.graph() }.data.running += 1;
         // SAFETY: `f` and `args` are live values; the call may re-enter the
         // graph, which holds no reference here.
         let r = unsafe { qjs::JS_Call(cx, *f, UNDEFINED, 1, args.as_mut_ptr()) };
-        unsafe { graph(cx) }.data.running -= 1;
+        unsafe { self.graph() }.data.running -= 1;
         self.free(args[0]);
         // SAFETY: inline tag check.
         if unsafe { qjs::JS_IsException(r) } {
@@ -159,18 +190,18 @@ unsafe impl r::Host for Js {
     #[inline]
     fn same(self, a: &JsValue, b: &JsValue) -> bool {
         // SAFETY: live values; strict equality runs no JS.
-        unsafe { qjs::JS_IsStrictEqual(self.0, *a, *b) }
+        unsafe { qjs::JS_IsStrictEqual(self.cx, *a, *b) }
     }
 
     #[inline]
     fn truthy(self, v: &JsValue) -> bool {
         // SAFETY: a live value; truthiness runs no JS.
-        unsafe { qjs::JS_ToBool(self.0, *v) == 1 }
+        unsafe { qjs::JS_ToBool(self.cx, *v) == 1 }
     }
 
     fn custom_changed(self, e: &JsValue, prev: JsValue, next: &JsValue) -> bool {
         let mut args = [prev, self.dup(next)];
-        let r = call(self.0, *e, &mut args);
+        let r = call(self.cx, *e, &mut args);
         self.free(args[0]);
         self.free(args[1]);
         match r {
@@ -185,7 +216,7 @@ unsafe impl r::Host for Js {
     }
 
     fn run_cleanup(self, f: JsValue) {
-        if let Ok(r) = call(self.0, f, &mut []) {
+        if let Ok(r) = call(self.cx, f, &mut []) {
             self.free(r);
         }
         self.free(f);
@@ -199,18 +230,53 @@ unsafe impl r::Host for Js {
         let message = c"potential infinite loop: an effect keeps changing what it reads";
         // SAFETY: a new error object; a short borrow of the graph.
         unsafe {
-            let error = qjs::JS_NewError(self.0);
+            let error = qjs::JS_NewError(self.cx);
             let bytes = message.to_bytes();
-            let text = qjs::JS_NewStringLen(self.0, bytes.as_ptr().cast(), bytes.len() as _);
-            qjs::JS_SetPropertyStr(self.0, error, c"message".as_ptr(), text);
-            let g = graph(self.0);
+            let text = qjs::JS_NewStringLen(self.cx, bytes.as_ptr().cast(), bytes.len() as _);
+            qjs::JS_SetPropertyStr(self.cx, error, c"message".as_ptr(), text);
+            let g = self.graph();
             if g.data.error.is_none() {
                 g.data.error = Some(error);
             } else {
-                qjs::JS_FreeValue(self.0, error);
+                qjs::JS_FreeValue(self.cx, error);
             }
         }
     }
+
+    #[cfg(debug_assertions)]
+    fn write_site(self) -> Option<String> {
+        // SAFETY: a new error object, read and freed here.
+        let stack = unsafe {
+            let error = qjs::JS_NewError(self.cx);
+            let stack = qjs::JS_GetPropertyStr(self.cx, error, c"stack".as_ptr());
+            qjs::JS_FreeValue(self.cx, error);
+            let text = crate::web::js::opt_string(self.cx, stack).ok().flatten();
+            qjs::JS_FreeValue(self.cx, stack);
+            text
+        }?;
+        let site = first_frame(&stack)?;
+        // SAFETY: a short borrow of the graph; the mapper runs no JS.
+        let mapper = unsafe { self.graph() }.data.source_mapper.clone();
+        Some(match mapper {
+            Some(map) => map(&site),
+            None => site,
+        })
+    }
+}
+
+#[cfg(debug_assertions)]
+/// The first frame of a JS `stack` (`at f (App.tsx:3:5)` → `f (App.tsx:3:5)`).
+fn first_frame(stack: &str) -> Option<String> {
+    stack
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.contains("<native>")
+                && !line.ends_with("(native)")
+                && !line.contains("(<nsh:")
+        })
+        .map(|line| line.strip_prefix("at ").unwrap_or(line).to_owned())
 }
 
 /// The class ids of the graph's JS objects.
@@ -231,7 +297,7 @@ struct Classes {
 #[inline]
 pub(crate) unsafe fn graph<'a>(cx: *mut JsContext) -> &'a mut Graph {
     // SAFETY: as the caller promises.
-    unsafe { r::Host::graph(Js(cx)) }
+    unsafe { r::Host::graph(Js::new(cx)) }
 }
 
 /// The graph of runtime `rt` (finalizers, GC marks), unless it is being
@@ -387,6 +453,11 @@ pub(crate) fn boundary_key(cx: *mut JsContext) -> JsValue {
     unsafe { graph(cx) }.data.boundary_key
 }
 
+/// The context key of `Loading` boundaries (borrowed).
+pub(crate) fn loading_key(cx: *mut JsContext) -> JsValue {
+    unsafe { graph(cx) }.data.loading_key
+}
+
 /// Shows what error boundaries caught: each boundary's signal is set to
 /// `[error]`, which runs it again (its fallback may fail in turn, for the
 /// boundary above).
@@ -451,7 +522,7 @@ unsafe extern "C" fn signal_call(
         unsafe { node_of(cx, func, classes.signal).or_else(|| node_of(cx, func, classes.memo)) };
     match id {
         Some(id) => {
-            let value = r::read(Js(cx), id);
+            let value = r::read(Js::new(cx), id);
             finish(cx, value)
         }
         None => UNDEFINED,
@@ -490,7 +561,7 @@ unsafe extern "C" fn setter_call(
         value = r;
     }
     let returned = unsafe { qjs::JS_DupValue(cx, value) };
-    r::write(Js(cx), id, value);
+    r::write(Js::new(cx), id, value);
     finish(cx, returned)
 }
 
@@ -536,7 +607,7 @@ unsafe extern "C" fn finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     let cx = g.data.cx;
     // Freed now, as QuickJS's cycle collection expects of finalizers.
     if let Some(held) = g.drop_handle(id) {
-        held.free(Js(cx));
+        held.free(Js::new(cx));
     }
 }
 
@@ -646,7 +717,7 @@ unsafe extern "C" fn create_memo(
         )
     };
     let equals = equals_option(cx, arg(argc, argv, 2));
-    let id = r::memo(Js(cx), func, value, equals, true);
+    let id = r::memo(Js::new(cx), func, value, equals, true);
     let class = unsafe { graph(cx) }.data.classes.memo;
     let obj = object(cx, class, id);
     finish(cx, obj)
@@ -659,7 +730,7 @@ fn create_effect(cx: *mut JsContext, argc: c_int, argv: *mut JsValue, kind: Kind
             qjs::JS_DupValue(cx, arg(argc, argv, 1)),
         )
     };
-    r::effect(Js(cx), kind, func, value);
+    r::effect(Js::new(cx), kind, func, value);
     finish(cx, UNDEFINED)
 }
 
@@ -719,7 +790,7 @@ unsafe extern "C" fn dispose_root(
     let handle = unsafe { *data };
     if let Some(id) = owner_of(cx, handle).filter(|&id| id != UNOWNED) {
         // Untracked: disposing reads nothing.
-        r::dispose_owner(Js(cx), id);
+        r::dispose_owner(Js::new(cx), id);
     }
     finish(cx, UNDEFINED)
 }
@@ -757,7 +828,7 @@ unsafe extern "C" fn create_root(
     };
     let mut args = args;
     let func = unsafe { qjs::JS_DupValue(cx, func) };
-    let result = r::with_owner(Js(cx), root, || call(cx, func, &mut args));
+    let result = r::with_owner(Js::new(cx), root, || call(cx, func, &mut args));
     unsafe {
         qjs::JS_FreeValue(cx, func);
         for a in args {
@@ -781,7 +852,7 @@ pub(crate) unsafe extern "C" fn untrack(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    r::untracked(Js(cx), || unsafe {
+    r::untracked(Js::new(cx), || unsafe {
         qjs::JS_Call(cx, arg(argc, argv, 0), UNDEFINED, 0, ptr::null_mut())
     })
 }
@@ -794,7 +865,7 @@ pub(crate) unsafe extern "C" fn batch(
     argv: *mut JsValue,
 ) -> JsValue {
     let func = unsafe { qjs::JS_DupValue(cx, arg(argc, argv, 0)) };
-    let r = r::batch(Js(cx), || call(cx, func, &mut []));
+    let r = r::batch(Js::new(cx), || call(cx, func, &mut []));
     unsafe { qjs::JS_FreeValue(cx, func) };
     finish(cx, r.unwrap_or(UNDEFINED))
 }
@@ -840,7 +911,7 @@ unsafe extern "C" fn run_with_owner(
 ) -> JsValue {
     let owner = owner_of(cx, arg(argc, argv, 0)).unwrap_or(UNOWNED);
     let func = unsafe { qjs::JS_DupValue(cx, arg(argc, argv, 1)) };
-    let r = r::with_owner(Js(cx), owner, || call(cx, func, &mut []));
+    let r = r::with_owner(Js::new(cx), owner, || call(cx, func, &mut []));
     unsafe { qjs::JS_FreeValue(cx, func) };
     finish(cx, r.unwrap_or(UNDEFINED))
 }
@@ -962,8 +1033,13 @@ pub(crate) fn new_graph(raw: *mut JsContext) -> Graph {
             classes,
             error: None,
             boundary_key: qjs::JS_NewObject(raw),
+            loading_key: qjs::JS_NewObject(raw),
             caught: Vec::new(),
             running: 0,
+            listener_call: None,
+            listener_batches: Vec::new(),
+            #[cfg(debug_assertions)]
+            source_mapper: None,
         })
     }
 }
@@ -971,10 +1047,19 @@ pub(crate) fn new_graph(raw: *mut JsContext) -> Graph {
 /// Frees every JS value the graph holds (the state is unregistered:
 /// finalizers that run meanwhile leave the graph alone).
 pub(crate) fn free_all(graph: &mut Graph, raw: *mut JsContext) {
-    graph.free_all(Js(raw));
+    // The context's state is already null. Teardown only releases values
+    // through the context and never calls Host::graph.
+    graph.free_all(Js::new(raw));
     if let Some(e) = graph.data.error.take() {
         // SAFETY: the graph's own value; no JS runs from here on.
         unsafe { qjs::JS_FreeValue(raw, e) };
+    }
+    if let Some((call, end)) = graph.data.listener_call.take() {
+        // SAFETY: the graph's own values.
+        unsafe {
+            qjs::JS_FreeValue(raw, call);
+            qjs::JS_FreeValue(raw, end);
+        }
     }
     for (boundary, error) in std::mem::take(&mut graph.data.caught) {
         // SAFETY: the graph's own values.
@@ -983,9 +1068,13 @@ pub(crate) fn free_all(graph: &mut Graph, raw: *mut JsContext) {
             qjs::JS_FreeValue(raw, error);
         }
     }
-    let key = std::mem::replace(&mut graph.data.boundary_key, UNDEFINED);
-    // SAFETY: the graph's own value.
-    unsafe { qjs::JS_FreeValue(raw, key) };
+    for key in [
+        std::mem::replace(&mut graph.data.boundary_key, UNDEFINED),
+        std::mem::replace(&mut graph.data.loading_key, UNDEFINED),
+    ] {
+        // SAFETY: the graph's own value.
+        unsafe { qjs::JS_FreeValue(raw, key) };
+    }
 }
 
 /// A native function named `name`.
@@ -1089,7 +1178,7 @@ pub(crate) fn write_live(
         return Ok(false);
     }
     let value = unsafe { qjs::JS_DupValue(cx, value) };
-    r::write(Js(cx), id, value);
+    r::write(Js::new(cx), id, value);
     let r = finish(cx, UNDEFINED);
     if unsafe { qjs::JS_IsException(r) } {
         Err(())
@@ -1235,7 +1324,7 @@ unsafe extern "C" fn signal_update(
 /// Sets signal `id` to `value` (borrowed).
 fn write_value(cx: *mut JsContext, id: u32, value: JsValue) -> JsValue {
     let value = unsafe { qjs::JS_DupValue(cx, value) };
-    r::write(Js(cx), id, value);
+    r::write(Js::new(cx), id, value);
     finish(cx, UNDEFINED)
 }
 
@@ -1249,17 +1338,22 @@ fn update_value(cx: *mut JsContext, id: u32, f: JsValue) -> JsValue {
     if unsafe { qjs::JS_IsException(next) } {
         return next;
     }
-    r::write(Js(cx), id, next);
+    r::write(Js::new(cx), id, next);
     finish(cx, UNDEFINED)
 }
 
-/// `computed(fn, options)`: a memo object, read by calling it.
+/// `computed(fn, options)`: a memo object, read by calling it. An `async`
+/// `fn` makes a resource instead (`crate::resource::async_computed`): its
+/// value loads, the latest run counting.
 pub(crate) unsafe extern "C" fn computed(
     cx: *mut JsContext,
     _this: JsValue,
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
+    if crate::resource::is_async_function(cx, arg(argc, argv, 0)) {
+        return crate::resource::async_computed(cx, arg(argc, argv, 0), arg(argc, argv, 1));
+    }
     let mut args = [arg(argc, argv, 0), UNDEFINED, arg(argc, argv, 1)];
     // SAFETY: borrowed arguments, as `createMemo` takes them.
     unsafe { create_memo(cx, UNDEFINED, 3, args.as_mut_ptr()) }
@@ -1341,10 +1435,103 @@ unsafe extern "C" fn effect_run(
 
 // --- For the renderer -------------------------------------------------------
 
+/// `linkedSignal(fn)`, made when `nsh` is imported: a signal whose value is
+/// `fn()`, computed again when what `fn` reads changes, that can also be
+/// set here; a value set holds until the source changes again (a new run
+/// of `fn`, even one giving an equal value). Built on `signal` and
+/// `computed`, so it reads and writes as they do (writes visible on return).
+///
+/// The script behind it is compiled on the first call, not at import:
+/// most imports of `nsh` never call `linkedSignal`, and compiling it took
+/// about 40 µs of every first frame.
+pub(crate) fn linked_signal_export(cx: *mut JsContext) -> JsValue {
+    // SAFETY: one data value (an object caching the compiled function).
+    unsafe {
+        let cache = qjs::JS_NewObject(cx);
+        if qjs::JS_IsException(cache) {
+            return cache;
+        }
+        let mut data = [cache];
+        let f = qjs::JS_NewCFunctionData(cx, Some(linked_signal_call), 2, 0, 1, data.as_mut_ptr());
+        qjs::JS_FreeValue(cx, cache);
+        f
+    }
+}
+
+unsafe extern "C" fn linked_signal_call(
+    cx: *mut JsContext,
+    this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: `data` holds the cache object; values made are freed.
+    unsafe {
+        let mut f = qjs::JS_GetPropertyStr(cx, *data, c"f".as_ptr());
+        if qjs::JS_IsException(f) {
+            return f;
+        }
+        if !qjs::JS_IsFunction(cx, f) {
+            qjs::JS_FreeValue(cx, f);
+            f = compile_linked_signal(cx);
+            if qjs::JS_IsException(f) {
+                return f;
+            }
+            qjs::JS_SetPropertyStr(cx, *data, c"f".as_ptr(), qjs::JS_DupValue(cx, f));
+        }
+        let r = qjs::JS_Call(cx, f, this, argc, argv);
+        qjs::JS_FreeValue(cx, f);
+        r
+    }
+}
+
+fn compile_linked_signal(cx: *mut JsContext) -> JsValue {
+    const SOURCE: &str = "(signal, computed, untracked) => function linkedSignal(fn, options) {\n\
+        if (typeof fn !== 'function') throw new TypeError('linkedSignal: fn is not a function');\n\
+        let runs = 0;\n\
+        const source = computed(() => ({ value: fn(), run: ++runs }));\n\
+        const local = signal(undefined, { equals: false });\n\
+        const value = computed(() => { const s = source(); const l = local(); return l !== undefined && l.run === s.run ? l.value : s.value; }, options);\n\
+        const read = () => value();\n\
+        const set = (next) => { local.set({ value: next, run: untracked(source).run }); };\n\
+        Object.defineProperties(read, {\n\
+          set: { value: set },\n\
+          update: { value: (f) => set(f(untracked(value))) },\n\
+        });\n\
+        return read;\n\
+      }\0";
+    // SAFETY: a NUL-terminated script evaluated in the context; what is
+    // made is freed or returned.
+    unsafe {
+        let make = qjs::JS_Eval(
+            cx,
+            SOURCE.as_ptr().cast(),
+            (SOURCE.len() - 1) as _,
+            c"<nsh:linkedSignal>".as_ptr(),
+            qjs::JS_EVAL_TYPE_GLOBAL as c_int,
+        );
+        if qjs::JS_IsException(make) {
+            return make;
+        }
+        let mut args = [
+            new_function(cx, c"signal", signal, 2),
+            new_function(cx, c"computed", computed, 2),
+            new_function(cx, c"untracked", untrack, 1),
+        ];
+        let f = qjs::JS_Call(cx, make, UNDEFINED, 3, args.as_mut_ptr());
+        for v in args {
+            qjs::JS_FreeValue(cx, v);
+        }
+        qjs::JS_FreeValue(cx, make);
+        f
+    }
+}
+
 /// Makes a render effect running `func` (owned) under the current owner,
 /// runs it, and returns the value of that first run (owned).
 pub(crate) fn render_effect(cx: *mut JsContext, func: JsValue) -> JsValue {
-    let id = r::effect(Js(cx), Kind::Effect, func, UNDEFINED);
+    let id = r::effect(Js::new(cx), Kind::Effect, func, UNDEFINED);
     // SAFETY: a dup of the node's value (a disposed node holds undefined).
     unsafe { qjs::JS_DupValue(cx, *graph(cx).value(id)) }
 }
@@ -1353,7 +1540,7 @@ pub(crate) fn render_effect(cx: *mut JsContext, func: JsValue) -> JsValue {
 /// current owner, after the render; `func` gets the value its last run
 /// returned (`undefined` at first).
 pub(crate) fn user_effect(cx: *mut JsContext, func: JsValue) {
-    r::effect(Js(cx), Kind::UserEffect, func, UNDEFINED);
+    r::effect(Js::new(cx), Kind::UserEffect, func, UNDEFINED);
 }
 
 /// A new signal object holding `value` (borrowed).
@@ -1380,7 +1567,7 @@ pub(crate) fn add_cleanup(cx: *mut JsContext, f: JsValue) {
 /// one).
 pub(crate) fn set_signal(cx: *mut JsContext, obj: JsValue, value: JsValue) {
     match this_signal(cx, obj) {
-        Ok(id) => r::write(Js(cx), id, value),
+        Ok(id) => r::write(Js::new(cx), id, value),
         Err(e) => unsafe {
             // Not reachable for the renderer's own signals; drop the error.
             qjs::JS_FreeValue(cx, e);
@@ -1421,31 +1608,40 @@ pub(crate) fn memo(cx: *mut JsContext, func: JsValue, equals_truthy: bool) -> Js
     } else {
         Equals::Default
     };
-    let id = r::memo(Js(cx), func, UNDEFINED, equals, true);
+    let id = r::memo(Js::new(cx), func, UNDEFINED, equals, true);
     let class = unsafe { graph(cx) }.data.classes.memo;
     object(cx, class, id)
 }
 
 /// Runs `f` as one batch: its writes apply together at the end.
 pub(crate) fn batch_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R {
-    r::batch(Js(cx), f)
+    r::batch(Js::new(cx), f)
+}
+
+/// Ends a listener's batch as `batch(fn)` does: shows what error
+/// boundaries caught while its effects ran, and throws the error a run
+/// kept. `true` when an exception is pending.
+pub(crate) fn finish_listener(cx: *mut JsContext) -> bool {
+    let v = finish(cx, UNDEFINED);
+    // SAFETY: an inline check; `undefined` or the exception marker.
+    unsafe { qjs::JS_IsException(v) }
 }
 
 /// Runs `f` with no listener (untracked).
 pub(crate) fn untracked_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R {
-    r::untracked(Js(cx), f)
+    r::untracked(Js::new(cx), f)
 }
 
 /// Runs `f` in a new root owner, under the current one (context passes
 /// through it); returns the root and `f`'s result. The root is disposed
 /// with [`dispose_owner`].
 pub(crate) fn with_root<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> (u32, R) {
-    r::with_root(Js(cx), f)
+    r::with_root(Js::new(cx), f)
 }
 
 /// Runs `f` under an existing owner, without making an independent root.
 pub(crate) fn with_owner<R>(cx: *mut JsContext, owner: u32, f: impl FnOnce() -> R) -> R {
-    r::with_owner(Js(cx), owner, f)
+    r::with_owner(Js::new(cx), owner, f)
 }
 
 /// Whether something owns what runs now (a component, an effect, a
@@ -1466,12 +1662,12 @@ pub(crate) fn with_root_under<R>(
     owner: u32,
     f: impl FnOnce() -> R,
 ) -> (u32, R) {
-    r::with_root_under(Js(cx), owner, f)
+    r::with_root_under(Js::new(cx), owner, f)
 }
 
 /// Disposes owner `id` (a root from [`with_root`]), untracked.
 pub(crate) fn dispose_owner(cx: *mut JsContext, id: u32) {
-    r::dispose_owner(Js(cx), id);
+    r::dispose_owner(Js::new(cx), id);
 }
 
 /// Sets `key` to `value` (both borrowed) in the current owner's context.
@@ -1485,6 +1681,123 @@ pub(crate) fn provide(cx: *mut JsContext, key: JsValue, value: JsValue) {
 /// through the graph end with this).
 pub(crate) fn finish_value(cx: *mut JsContext, value: JsValue) -> JsValue {
     finish(cx, value)
+}
+
+unsafe extern "C" fn end_listener_batch(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+) -> JsValue {
+    // SAFETY: a short borrow of the graph.
+    if let Some(batch) = unsafe { graph(cx) }.data.listener_batches.pop() {
+        r::end_handler_batch(Js::new(cx), batch);
+    }
+    UNDEFINED
+}
+
+/// The trampoline `(end) => end()` and its native `end`, made once per
+/// context; `None` when they could not be made.
+fn listener_call(cx: *mut JsContext) -> Option<(JsValue, JsValue)> {
+    // SAFETY: a short borrow of the graph.
+    if let Some(v) = unsafe { graph(cx) }.data.listener_call {
+        return Some(v);
+    }
+    let src = c"(function (end) { end() })";
+    // SAFETY: a valid context and NUL-terminated source.
+    let call = unsafe {
+        qjs::JS_Eval(
+            cx,
+            src.as_ptr(),
+            src.to_bytes().len() as _,
+            c"<listener>".as_ptr(),
+            0,
+        )
+    };
+    // SAFETY: as above.
+    if unsafe { qjs::JS_IsException(call) } {
+        unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
+        return None;
+    }
+    // SAFETY: a valid context and a static C function.
+    let end = unsafe {
+        qjs::JS_NewCFunction2(
+            cx,
+            Some(end_listener_batch),
+            c"end".as_ptr(),
+            0,
+            qjs::JSCFunctionEnum_JS_CFUNC_generic,
+            0,
+        )
+    };
+    // SAFETY: as above; `call` is ours to free on failure.
+    if unsafe { qjs::JS_IsException(end) } {
+        unsafe {
+            qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
+            qjs::JS_FreeValue(cx, call);
+        }
+        return None;
+    }
+    // SAFETY: a short borrow of the graph; it owns both values from here.
+    unsafe { graph(cx) }.data.listener_call = Some((call, end));
+    Some((call, end))
+}
+
+/// Queued runs from which a listener's batch ends through the trampoline.
+const TRAMPOLINE_MIN: usize = 4;
+
+/// Calls listener `f` with `payload` (both borrowed) in one handler batch,
+/// as [`r::handler_batch`] does, but ends the batch inside a JS frame (a
+/// small trampoline) when it queued work. QuickJS calls made with no JS
+/// frame on the stack cost about 25 ns more each, so a press fanning out
+/// to hundreds of effects ran them slower than when the listener's write
+/// ran them nested (T-15451). `true` when the listener threw (exception
+/// pending).
+pub(crate) fn call_listener(cx: *mut JsContext, f: JsValue, payload: JsValue) -> bool {
+    let batch = r::begin_handler_batch(Js::new(cx));
+    let mut args = [payload];
+    // SAFETY: borrowed live values.
+    let called = unsafe { qjs::JS_Call(cx, f, UNDEFINED, 1, args.as_mut_ptr()) };
+    // SAFETY: `called` is owned here; an exception value needs no free.
+    let threw = unsafe { qjs::JS_IsException(called) };
+    if !threw {
+        unsafe { qjs::JS_FreeValue(cx, called) };
+    }
+    let Some(batch) = batch else { return threw };
+    // The trampoline costs about one call; it pays off from a few queued
+    // runs on (each saves ~25 ns), so a lone effect ends from here.
+    let trampoline = if r::queued(Js::new(cx)) >= TRAMPOLINE_MIN {
+        listener_call(cx)
+    } else {
+        None
+    };
+    let Some((call, end)) = trampoline else {
+        r::end_handler_batch(Js::new(cx), batch);
+        return threw;
+    };
+    // Effects must not see the listener's pending exception.
+    // SAFETY: takes the pending exception, owned until rethrown.
+    let exception = threw.then(|| unsafe { qjs::JS_GetException(cx) });
+    let depth = unsafe { graph(cx) }.data.listener_batches.len();
+    unsafe { graph(cx) }.data.listener_batches.push(batch);
+    let mut args = [end];
+    // SAFETY: the graph's own live values.
+    let r = unsafe { qjs::JS_Call(cx, call, UNDEFINED, 1, args.as_mut_ptr()) };
+    if unsafe { qjs::JS_IsException(r) } {
+        // The trampoline failed (e.g. stack overflow): end the batch here.
+        unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
+    } else {
+        unsafe { qjs::JS_FreeValue(cx, r) };
+    }
+    if unsafe { graph(cx) }.data.listener_batches.len() > depth {
+        let batch = unsafe { graph(cx) }.data.listener_batches.pop().unwrap();
+        r::end_handler_batch(Js::new(cx), batch);
+    }
+    if let Some(e) = exception {
+        // SAFETY: rethrows the owned exception.
+        unsafe { qjs::JS_Throw(cx, e) };
+    }
+    threw
 }
 
 #[cfg(test)]
@@ -2131,5 +2444,118 @@ mod tests {
             "#),
             "[0,1,2]"
         );
+    }
+
+    #[test]
+    fn host_collect_garbage_compaction_keeps_event_dispatch_safe() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nsh_core::{EventKind, EventPayload, Op};
+
+        let mut host = crate::Host::new().unwrap();
+        host.with_raw(|raw| {
+            // SAFETY: the host owns the live context for this closure.
+            let cx = unsafe { rquickjs::Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+            super::install_globals(&cx);
+        });
+        let errors = Rc::new(RefCell::new(Vec::<String>::new()));
+        let err_log = errors.clone();
+        host.set_error_handler(Box::new(move |err| {
+            err_log.borrow_mut().push(err.message.clone());
+        }));
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            globalThis.disposeBranch = globalThis.__nsh_reactive.createRoot((dispose) => {
+                const btn = element("view");
+                prop(btn, "onPress", () => { throw new Error("late click"); });
+                globalThis.staleBtn = btn;
+                return dispose;
+            });
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let btn_id = ops
+            .iter()
+            .rev()
+            .find_map(|op| match *op {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            })
+            .expect("branch element created");
+
+        let btn_owner = host.with_raw(|raw| crate::dom::owner_of_node(raw, btn_id));
+        assert_ne!(btn_owner, super::NONE_OWNER);
+
+        // Unmount the root and compact its tail slot via idle GC.
+        host.eval_source("globalThis.disposeBranch();").unwrap();
+        host.collect_garbage();
+
+        host.with_raw(|raw| {
+            // SAFETY: short borrow between JS calls.
+            let total_slots = unsafe { super::graph(raw) }.slots().1;
+            assert!(total_slots <= btn_owner as usize);
+            assert_eq!(crate::dom::owner_of_node(raw, btn_id), super::NONE_OWNER);
+            let (child_root, has_live) =
+                super::with_root_under(raw, btn_owner, || super::has_owner(raw));
+            assert!(has_live);
+            super::dispose_owner(raw, child_root);
+            super::dispose_owner(raw, btn_owner);
+        });
+
+        // A throwing listener on the still-referenced node walks
+        // `catch_listener_failure -> boundary_of -> is_live_owner` with the compacted owner.
+        host.dispatch_event(btn_id, EventKind::Press, &EventPayload::None);
+        let caught = errors.borrow();
+        assert_eq!(caught.len(), 1, "uncaught listener error: {caught:?}");
+        assert!(caught[0].contains("late click"), "{:?}", caught[0]);
+
+        // Double dispose from JS across `collect_garbage()` must also be safe.
+        host.collect_garbage();
+        host.eval_source("globalThis.disposeBranch();").unwrap();
+    }
+
+    #[test]
+    fn owner_handle_queries_with_root_under_and_double_dispose_survive_compaction() {
+        let rt = Runtime::new().unwrap();
+        let cx = Context::full(&rt).unwrap();
+        cx.with(|cx| {
+            crate::state::install(&cx, std::rc::Rc::default(), &[], Default::default());
+            super::install_globals(&cx);
+            let raw = cx.as_raw().as_ptr();
+
+            let (tail_root, handle) = super::with_root(raw, || {
+                let sig = super::new_signal(raw, super::UNDEFINED);
+                super::provide(raw, super::boundary_key(raw), sig);
+                // SAFETY: `raw` is live and `sig` is an owned JSValue from `new_signal`.
+                unsafe { rquickjs::qjs::JS_FreeValue(raw, sig) };
+                super::owner_handle(raw)
+            });
+            assert_eq!(super::live_owner(raw, handle), tail_root);
+            let b = super::boundary_of(raw, handle).expect("live boundary");
+            // SAFETY: owned value returned by `boundary_of`.
+            unsafe { rquickjs::qjs::JS_FreeValue(raw, b) };
+
+            super::dispose_owner(raw, tail_root);
+            let total_slots = {
+                // SAFETY: short borrow between JS calls.
+                let g = unsafe { super::graph(raw) };
+                g.compact();
+                g.slots().1
+            };
+            assert!(total_slots <= tail_root as usize);
+            assert_eq!(super::live_owner(raw, handle), super::NONE_OWNER);
+            assert!(super::boundary_of(raw, handle).is_none());
+
+            let (child_root, has_live) =
+                super::with_root_under(raw, tail_root, || super::has_owner(raw));
+            assert!(has_live);
+            super::dispose_owner(raw, child_root);
+            super::dispose_owner(raw, tail_root);
+
+            crate::state::uninstall(&cx);
+        });
     }
 }

@@ -21,7 +21,7 @@
     "@lezer/highlight": "1",
     "@pagefind/default-ui": "^1.5.2",
     "@tailwindcss/vite": "^4.1.15",
-    "astro": "7.3.1",
+    "astro": "7.5.2",
     "astro-pagefind": "^1.8.6",
     "codemirror": "6",
     "pagefind": "^1.5.2",

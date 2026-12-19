@@ -27,8 +27,8 @@ function environment(invoke = () => undefined) {
 
 /** The locale settings the engine sends, `changes` over Vienna's. */
 const settings = (changes = {}) => ({
-  languages: ["de-AT", "en-US"], timeZone: "Europe/Vienna", hourCycle: "h23", firstDayOfWeek: 1,
-  measurementSystem: "metric", temperatureUnit: "celsius", ...changes,
+  languages: ["de-AT", "en-US"], timeZone: "Europe/Vienna", hourCycle: "h23", shortDatePattern: "dd.MM.yy",
+  firstDayOfWeek: 1, measurementSystem: "metric", temperatureUnit: "celsius", ...changes,
 });
 
 /** What the engine sends (`set_environment` in `src/browser/engine.rs`). */
@@ -212,8 +212,8 @@ test("the locale settings are the engine's", () => {
   // Before the engine reports, the native environment's defaults: en-US's
   // in UTC.
   assert.deepEqual(env.api.localeSettings(), {
-    languages: ["en-US"], timeZone: "UTC", hourCycle: "h12", firstDayOfWeek: 7,
-    measurementSystem: "us", temperatureUnit: "fahrenheit",
+    languages: ["en-US"], timeZone: "UTC", hourCycle: "h12", shortDatePattern: "M/d/yy",
+    firstDayOfWeek: 7, measurementSystem: "us", temperatureUnit: "fahrenheit",
   });
   env.update(engine());
   assert.deepEqual(env.api.localeSettings(), settings());

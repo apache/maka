@@ -27,6 +27,9 @@ final class Ripple extends RippleDrawable {
 
     private boolean pressed;
     private long changedAt = -SETTLE_MS;
+    /** Ripples pressed now, and when one last changed ({@link #anyAnimating}). */
+    private static int pressedCount;
+    private static long lastChangedAt = -SETTLE_MS;
 
     Ripple(ColorStateList color, Drawable content, Drawable mask) {
         super(color, content, mask);
@@ -41,6 +44,8 @@ final class Ripple extends RippleDrawable {
         if (now != pressed) {
             pressed = now;
             changedAt = SystemClock.uptimeMillis();
+            pressedCount = Math.max(0, pressedCount + (now ? 1 : -1));
+            lastChangedAt = changedAt;
         }
         return super.onStateChange(state);
     }
@@ -50,6 +55,14 @@ final class Ripple extends RippleDrawable {
         // Backdrop needs API 31; checking first keeps older systems from loading it.
         if (Build.VERSION.SDK_INT >= 31 && Backdrop.recording && !canvas.isHardwareAccelerated()) return;
         super.draw(canvas);
+    }
+
+    /**
+     * Whether any ripple is pressed or still animating ({@link BackdropWatch}). A ripple dropped while pressed
+     * counts until the process ends: at worst a backdrop is pictured on every frame, as it was before.
+     */
+    static boolean anyAnimating() {
+        return pressedCount > 0 || SystemClock.uptimeMillis() - lastChangedAt < SETTLE_MS;
     }
 
     /** Whether a ripple of `view` (its foreground, or a layer of its background) is pressed or still animating. */

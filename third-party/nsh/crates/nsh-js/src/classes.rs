@@ -1301,6 +1301,7 @@ impl JsHost for CallHost<'_> {
         .with_filesystem(shared.system_filesystem.borrow().clone())
         .with_updater(shared.system_updater.borrow().clone())
         .with_app_url(shared.system_app_url.borrow().clone())
+        .with_media_session(shared.system_media_session.borrow().clone())
         // What `fetch`'s relative URLs resolve against, media's `//` too.
         .with_base_url(
             crate::web::web(self.cx)
@@ -1563,7 +1564,7 @@ impl CallbackHandle for JsCallback {
 }
 
 /// A callback holding JS function `v`.
-fn new_callback(cx: Ctx, v: Raw) -> Rc<dyn CallbackHandle> {
+pub(crate) fn new_callback(cx: Ctx, v: Raw) -> Rc<dyn CallbackHandle> {
     let c = classes(cx);
     let functions = c.functions.clone();
     functions.cx.set(cx);
@@ -2130,6 +2131,24 @@ pub(crate) mod tests {
         static LISTENER: std::cell::RefCell<Option<Callback<String>>> = const { std::cell::RefCell::new(None) };
     }
 
+    /// A tagged union crossing the QuickJS boundary.
+    #[derive(Debug, PartialEq, JsObject)]
+    #[prop(tag = "kind", exact)]
+    pub(crate) enum TaggedChange {
+        #[prop(alias = "edit")]
+        Update {
+            id: u32,
+            #[prop(skip_none)]
+            note: Option<String>,
+            #[prop(default = 1)]
+            version: u32,
+        },
+        Bytes {
+            data: Vec<u8>,
+        },
+        Reset,
+    }
+
     /// Functions JS calls.
     #[module]
     pub(crate) struct Tools;
@@ -2184,6 +2203,28 @@ pub(crate) mod tests {
         /// Posts a value whose conversion panics to `f`.
         pub(crate) fn post_brittle(f: Callback<Brittle>) {
             f.post(Brittle);
+        }
+
+        /// Counts list entries per key across the JS boundary (`HashMap` in, `BTreeMap` out).
+        pub(crate) fn count_values(
+            input: std::collections::HashMap<String, Vec<String>>,
+        ) -> std::collections::BTreeMap<String, u32> {
+            input
+                .into_iter()
+                .map(|(k, v)| (k, v.len() as u32))
+                .collect()
+        }
+
+        /// Round-trips a map of binary buffers (`Record<string, Uint8Array>`).
+        pub(crate) fn echo_bytes(
+            input: std::collections::BTreeMap<String, Vec<u8>>,
+        ) -> std::collections::BTreeMap<String, Vec<u8>> {
+            input
+        }
+
+        /// Echoes a tagged enum across the JS boundary.
+        pub(crate) fn echo_change(change: TaggedChange) -> TaggedChange {
+            change
         }
     }
 
@@ -3208,6 +3249,45 @@ pub(crate) mod tests {
         LISTENER.with(|l| l.borrow_mut().take());
     }
 
+    /// Generic `HashMap<String, V>` and `BTreeMap<String, V>` round-trip
+    /// through QuickJS end to end, including `Uint8Array` values, `__proto__`
+    /// own-property safety, and key-scoped errors (including `undefined`).
+    #[test]
+    fn generic_maps_cross_quickjs_boundary() {
+        let host = host();
+        let shown = run(
+            &host,
+            r#"
+            const msg = (f) => { try { f(); return "no throw"; } catch (e) { return `${e.name}: ${e.message}`; } };
+            const counts = Tools.countValues({ b: [], a: ["x", "y"] });
+            show(Object.keys(counts).join(","));
+            show(`${counts.a},${counts.b}`);
+            const bytes = Tools.echoBytes({ bin: new Uint8Array([1, 2, 255]) });
+            show(`${bytes.bin instanceof Uint8Array} ${Array.from(bytes.bin).join(",")}`);
+            const protoInput = Object.defineProperty({}, "__proto__", {
+                value: ["ok"],
+                enumerable: true,
+            });
+            const protoOut = Tools.countValues(protoInput);
+            show(`${Object.getPrototypeOf(protoOut) === Object.prototype} ${Object.hasOwn(protoOut, "__proto__")} ${protoOut["__proto__"]}`);
+            show(msg(() => Tools.countValues({ bad: undefined })));
+            show(msg(() => Tools.countValues(42)));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            shown,
+            [
+                "a,b",
+                "2,0",
+                "true 1,2,255",
+                "true true 1",
+                "TypeError: Tools.countValues: `input`: `bad`: expected an array, got undefined",
+                "TypeError: Tools.countValues: `input`: expected an object, got 42",
+            ]
+        );
+    }
+
     /// An op returning `()` is a plain call: `undefined`, a wrong argument
     /// throws in the call, and its op asks for no reply (call 0). One
     /// returning a value is a promise, which a wrong argument rejects.
@@ -3452,6 +3532,66 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(shown, ["8 true true"]);
+    }
+
+    /// Tagged `#[derive(JsObject)]` enums round-trip across QuickJS (including
+    /// `Uint8Array` payloads, aliases, defaults, `skip_none`, null/undefined,
+    /// prototype-chain own-key checks, and `exact` / tag errors).
+    #[test]
+    fn tagged_enums_cross_quickjs_boundary() {
+        let host = host();
+        let shown = run(
+            &host,
+            r#"
+            const u = Tools.echoChange({ kind: "edit", id: 7 });
+            show(`${u.kind}:${u.id}:${"note" in u}:${u.version}`);
+
+            const uNote = Tools.echoChange({ kind: "update", id: 8, note: "hello" });
+            const uNull = Tools.echoChange({ kind: "update", id: 8, note: null });
+            const uUndef = Tools.echoChange({ kind: "update", id: 8, note: undefined });
+            show(`${uNote.note}:${"note" in uNull}:${"note" in uUndef}`);
+
+            const b = Tools.echoChange({ kind: "bytes", data: new Uint8Array([1, 2, 3]) });
+            show(`${b.kind}:${b.data instanceof Uint8Array}:${Array.from(b.data).join(",")}`);
+
+            const r = Tools.echoChange({ kind: "reset" });
+            show(`${r.kind}:${Object.keys(r).join(",")}`);
+
+            // `exact` inspects own enumerable keys, so inherited properties are ignored
+            // while `field()` reads through the prototype chain.
+            const proto = Tools.echoChange({ __proto__: { extra: 1 }, kind: "reset" });
+            const inheritedTag = Tools.echoChange(Object.create({ kind: "reset" }));
+            show(`${proto.kind}:${inheritedTag.kind}`);
+
+            const catchMsg = (fn) => { try { fn(); return "ok"; } catch (e) { return String(e); } };
+            show(catchMsg(() => Tools.echoChange(null)));
+            show(catchMsg(() => Tools.echoChange(undefined)));
+            show(catchMsg(() => Tools.echoChange([])));
+            show(catchMsg(() => Tools.echoChange(new Date(0))));
+            show(catchMsg(() => Tools.echoChange({ id: 1 })));
+            show(catchMsg(() => Tools.echoChange({ kind: null })));
+            show(catchMsg(() => Tools.echoChange({ kind: 123 })));
+            show(catchMsg(() => Tools.echoChange({ kind: "bogus" })));
+            show(catchMsg(() => Tools.echoChange({ kind: "update", id: undefined })));
+            show(catchMsg(() => Tools.echoChange({ kind: "reset", extra: 1 })));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(shown[0], "update:7:false:1");
+        assert_eq!(shown[1], "hello:false:false");
+        assert_eq!(shown[2], "bytes:true:1,2,3");
+        assert_eq!(shown[3], "reset:kind");
+        assert_eq!(shown[4], "reset:reset");
+        assert!(shown[5].contains("an object"), "{}", shown[5]);
+        assert!(shown[6].contains("an object"), "{}", shown[6]);
+        assert!(shown[7].contains("an object"), "{}", shown[7]);
+        assert!(shown[8].contains("`kind` is missing"), "{}", shown[8]);
+        assert!(shown[9].contains("`kind` is missing"), "{}", shown[9]);
+        assert!(shown[10].contains("`kind` is missing"), "{}", shown[10]);
+        assert!(shown[11].contains("`kind`:"), "{}", shown[11]);
+        assert!(shown[12].contains("`kind`:"), "{}", shown[12]);
+        assert!(shown[13].contains("`id` is missing"), "{}", shown[13]);
+        assert!(shown[14].contains("unknown field `extra`"), "{}", shown[14]);
     }
 }
 

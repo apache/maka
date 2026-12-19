@@ -74,7 +74,7 @@ pub(crate) struct ExtensionsConfig {
 }
 
 /// The app's version, as packages have it.
-fn version(config: &AppConfig) -> &str {
+pub(crate) fn version(config: &AppConfig) -> &str {
     config.version.as_deref().unwrap_or("1.0.0")
 }
 
@@ -245,7 +245,12 @@ fn archive_name(name: &str, version: &str, extension: &str) -> String {
 
 /// [`archive_name`] for `platform` (`macos-x86_64`): a macOS package built
 /// for another processor (`nsh package --arch`).
-fn platform_archive_name(name: &str, version: &str, platform: &str, extension: &str) -> String {
+pub(crate) fn platform_archive_name(
+    name: &str,
+    version: &str,
+    platform: &str,
+    extension: &str,
+) -> String {
     let name: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
@@ -696,6 +701,11 @@ fn package_asset(
     asset.sha256 = nsh_updater::sha256(&bytes);
     asset.size = Some(bytes.len() as u64);
     asset.min_runtime = header.min_runtime().to_owned();
+    // Its other requirements of a host, so a client (and any service that
+    // distributes it) offers it only to hosts that run it.
+    let requirements = header.requirements();
+    asset.requires = requirements.requires;
+    asset.parts = requirements.parts;
     Ok(asset)
 }
 
@@ -752,23 +762,36 @@ mod tests {
 
     /// A package of `id` signed by a release key `root` certifies, in `dir`.
     fn signed_package(dir: &Path, root: &nsh_package::SecretKey, id: &str) -> PathBuf {
+        needy_package(dir, root, id, nsh_package::Requirements::new("0.1.0"))
+    }
+
+    /// [`signed_package`] needing `needs` of its host.
+    fn needy_package(
+        dir: &Path,
+        root: &nsh_package::SecretKey,
+        id: &str,
+        needs: nsh_package::Requirements,
+    ) -> PathBuf {
         let release = nsh_package::SecretKey::generate().unwrap();
         let cert = nsh_package::certify(root, &release.public(), &["*".into()], 0, u64::MAX);
-        let contents = nsh_package::Contents {
-            app: nsh_package::App {
+        let mut contents = nsh_package::Contents::new(
+            nsh_package::App {
                 id: id.into(),
                 name: "App".into(),
                 version: "1.2.1".into(),
                 build: 7,
             },
-            capabilities: None,
-            source: "1".into(),
-            bytecode: None,
-            source_map: None,
-            assets: Vec::new(),
-            min_runtime: Some("0.1.0".into()),
-            extension: None,
-        };
+            "1",
+        );
+        if let Some(min_runtime) = needs.min_runtime {
+            contents = contents.min_runtime(min_runtime);
+        }
+        for (name, requirement) in needs.requires {
+            contents = contents.require(name, requirement);
+        }
+        for part in needs.parts {
+            contents = contents.part(part);
+        }
         let bytes = nsh_package::build(&contents, &release, &cert).unwrap();
         let path = dir.join(format!("{id}-7.nshpkg"));
         fs::write(&path, bytes).unwrap();
@@ -936,24 +959,20 @@ mod tests {
         let root = nsh_package::SecretKey::generate().unwrap();
         let release = nsh_package::SecretKey::generate().unwrap();
         let cert = nsh_package::certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
-        let contents = nsh_package::Contents {
-            app: nsh_package::App {
+        let contents = nsh_package::Contents::new(
+            nsh_package::App {
                 id: "com.example.app.tools".into(),
                 name: "Tools".into(),
                 version: "1.0.0".into(),
                 build: 2,
             },
-            capabilities: None,
-            source: "export default () => {}".into(),
-            bytecode: None,
-            source_map: None,
-            assets: Vec::new(),
-            min_runtime: Some("0.1.0".into()),
-            extension: Some(nsh_package::Extension::new(
-                "com.example.app",
-                nsh_package::ApiVersion::new(1, 2),
-            )),
-        };
+            "export default () => {}",
+        )
+        .min_runtime("0.1.0")
+        .extension(nsh_package::Extension::new(
+            "com.example.app",
+            nsh_package::ApiVersion::new(1, 2),
+        ));
         let path = dir.join("tools-2.nshpkg");
         fs::write(
             &path,
@@ -988,24 +1007,19 @@ mod tests {
         let release = nsh_package::SecretKey::generate().unwrap();
         let cert = nsh_package::certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
         let write = |name: &str, host: &str, api: (u32, u32)| {
-            let contents = nsh_package::Contents {
-                app: nsh_package::App {
+            let contents = nsh_package::Contents::new(
+                nsh_package::App {
                     id: "com.example.app.tools".into(),
                     name: "Tools".into(),
                     version: "1.0.0".into(),
                     build: 1,
                 },
-                capabilities: None,
-                source: "export default () => {}".into(),
-                bytecode: None,
-                source_map: None,
-                assets: Vec::new(),
-                min_runtime: None,
-                extension: Some(nsh_package::Extension::new(
-                    host,
-                    nsh_package::ApiVersion::new(api.0, api.1),
-                )),
-            };
+                "export default () => {}",
+            )
+            .extension(nsh_package::Extension::new(
+                host,
+                nsh_package::ApiVersion::new(api.0, api.1),
+            ));
             let path = dir.join(SHIPPED_EXTENSIONS).join(name);
             fs::write(
                 &path,
@@ -1091,6 +1105,9 @@ mod tests {
         manifest.package = Some(asset);
         let json = serde_json::to_value(&manifest).unwrap();
         assert_eq!(json["package"]["minRuntime"], "0.1.0");
+        // A package that needs no nshm and no parts says nothing of them.
+        assert!(json["package"].get("requires").is_none(), "{json}");
+        assert!(json["package"].get("parts").is_none(), "{json}");
         assert_eq!(json["platforms"], serde_json::json!({}));
 
         // Another app's, signed under another root, tampered with.
@@ -1104,6 +1121,46 @@ mod tests {
         bytes[at] ^= 1;
         fs::write(&path, bytes).unwrap();
         assert!(package_asset(&path, &runtime, None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The manifest's entry states what the package needs of its host, as
+    /// its header does.
+    #[test]
+    fn manifests_carry_what_a_package_needs() {
+        let dir = std::env::temp_dir().join(format!("nsh-updater-needs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = nsh_package::SecretKey::generate().unwrap();
+        let mut runtime = Config::default();
+        runtime.id = "com.example.app".into();
+        runtime.version = "1.2.0".into();
+        runtime.github = Some("owner/repo".into());
+        let mut packages = Packages::default();
+        packages.roots = vec![root.public().to_base64()];
+        runtime.packages = Some(packages);
+        let needs = nsh_package::Requirements::new("0.2.0")
+            .require("acme-ui", nsh_package::NshmRequirement::new("0.3.0"))
+            .require(
+                "acme-charts",
+                nsh_package::NshmRequirement::new("1.1.0").optional(true),
+            )
+            .part("plot");
+        let path = needy_package(&dir, &root, "com.example.app", needs.clone());
+
+        let asset = package_asset(&path, &runtime, None).unwrap();
+        assert_eq!(asset.requirements(), needs);
+        let mut manifest = Manifest::default();
+        manifest.package = Some(asset);
+        let json = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(
+            json["package"]["requires"],
+            serde_json::json!({
+                "acme-charts": { "version": "1.1.0", "optional": true },
+                "acme-ui": { "version": "0.3.0" },
+            })
+        );
+        assert_eq!(json["package"]["parts"], serde_json::json!(["plot"]));
+        assert_eq!(json["package"]["minRuntime"], "0.2.0");
         let _ = fs::remove_dir_all(&dir);
     }
 

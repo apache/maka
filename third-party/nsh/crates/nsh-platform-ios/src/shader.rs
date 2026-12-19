@@ -298,6 +298,57 @@ impl Shaders {
         }
     }
 
+    /// The app went to the background: lets go of the bitmaps pictures are
+    /// drawn into (a shared backdrop's, and each view's children and
+    /// backdrop canvases), kept only so the next picture at the same size
+    /// does not allocate. The shaders were given their pixels already, and
+    /// the next picture makes its canvas again. The device and the views'
+    /// frames stay, so nothing shows differently or compiles again on
+    /// return.
+    pub(crate) fn trim(&mut self) {
+        self.shared_canvas = None;
+        for state in self.views.values_mut() {
+            state.canvas = None;
+            state.backdrop_canvas = None;
+        }
+    }
+
+    /// Gives it a shared canvas and a view `id` in `host` holding a
+    /// children and a backdrop canvas, as pictures leave them.
+    #[cfg(test)]
+    pub(crate) fn hold_canvases_for_tests(&mut self, id: NodeId, host: &UIView) {
+        let size = (8, 4, 2.0);
+        let mut state = ShaderState {
+            host: host.retain(),
+            layer: frames_layer(host, SHADER_Z),
+            mask: None,
+            view: surface_view(),
+            role: ShaderRole::Fill,
+            children: None,
+            scale: size.2,
+            stale: false,
+            backdrop_stale: false,
+            masked: false,
+            canvas: None,
+            backdrop_canvas: None,
+        };
+        assert!(Canvas::of(&mut state.canvas, size).is_some());
+        assert!(Canvas::of(&mut state.backdrop_canvas, size).is_some());
+        assert!(Canvas::shared(&mut self.shared_canvas, size).is_some());
+        self.views.insert(id, state);
+    }
+
+    /// How many canvases it holds: the shared one and its views'.
+    #[cfg(test)]
+    pub(crate) fn canvases_for_tests(&self) -> usize {
+        usize::from(self.shared_canvas.is_some())
+            + self
+                .views
+                .values()
+                .map(|s| usize::from(s.canvas.is_some()) + usize::from(s.backdrop_canvas.is_some()))
+                .sum::<usize>()
+    }
+
     /// Whether `id` is a shader view.
     pub(crate) fn has(&self, id: NodeId) -> bool {
         self.views.contains_key(&id)

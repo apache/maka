@@ -17,7 +17,7 @@ use nsh_core::{
 use super::{
     DiffAnnotation, DiffExpand, DiffIndicators, DiffLayout, DiffSeparator, DiffSide, DiffViewPart,
     DiffViewProps,
-    controller::{Dv, RowCell, Span, Tint},
+    controller::{Dv, Look, RowCell, Span, Tint},
     geometry,
     layout::Row,
     review::HoverPart,
@@ -604,6 +604,7 @@ fn line_row(
         .child(dynamic(move || {
             let cell = cell.get()?;
             let tint = cell.kind;
+            let line_look = cell.line;
             let mut list = vec![DiffViewPart::Line];
             match tint {
                 Tint::Added => list.push(DiffViewPart::LineAdded),
@@ -637,6 +638,17 @@ fn line_row(
                     DiffSide::New
                 });
                 el = el.on_press(move || dv.number_press(row, side));
+            }
+            // The app's decorations' look of the row, over its tint and
+            // under its text.
+            if !line_look.is_empty() {
+                el = el.child(look(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .pointer_events(PointerEvents::None),
+                    line_look,
+                ));
             }
             for (index, spans) in lines.into_iter().enumerate() {
                 let spans = spans
@@ -689,9 +701,45 @@ fn span_view(props: DiffViewProps, span: Span, tint: Tint) -> AnyElement {
             Tint::Deleted => (DELETED, DiffViewPart::WordDeleted),
             _ => (ADDED, DiffViewPart::WordAdded),
         };
-        el = part(el.bg(color.opacity(0.3)), props, which);
+        el = el.bg(color.opacity(0.3));
+        if span.look.is_empty() {
+            el = part(el, props, which);
+        } else {
+            // The word's part, then the app's decorations over it.
+            let Look { class, style } = span.look;
+            el = el
+                .app_class(move || {
+                    props.classes.with(|c| {
+                        let joined: Vec<&str> = c
+                            .get(which)
+                            .map(|s| s.as_str())
+                            .into_iter()
+                            .chain(class.as_deref())
+                            .collect();
+                        (!joined.is_empty()).then(|| SharedString::from(joined.join(" ")))
+                    })
+                })
+                .inline_style(move || {
+                    props
+                        .styles
+                        .with(|s| merge_styles(s.get(which).into_iter().chain(style.as_ref())))
+                });
+        }
+    } else {
+        el = look(el, span.look);
     }
     el.into_element()
+}
+
+/// `el` with the classes and style the app's decorations give it.
+fn look<E: Element>(mut el: E, look: Look) -> E {
+    if let Some(class) = look.class {
+        el = el.app_class(Some(class));
+    }
+    if let Some(style) = look.style {
+        el = el.inline_style(style);
+    }
+    el
 }
 
 /// The separators in view, across the view.

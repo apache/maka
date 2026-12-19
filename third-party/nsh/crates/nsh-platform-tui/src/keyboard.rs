@@ -56,6 +56,8 @@ fn order(tree: &Mounter, id: NodeId) -> (usize, usize) {
 #[derive(Default)]
 pub(crate) struct Keyboard {
     pub(crate) focused: Option<NodeId>,
+    /// Reused when projecting focus-within onto mounted views.
+    focus_path: Vec<NodeId>,
     /// The text of the last search match outside any control; traversal continues from it.
     pub(crate) search_point: Option<NodeId>,
     /// The control the focus last left for none (Escape out of a field):
@@ -480,29 +482,27 @@ impl Keyboard {
         }
     }
 
-    fn sync_states(&self, tree: &mut Mounter, control: &EngineControl) {
-        for index in 0..tree.views.len() {
+    fn sync_states(&mut self, tree: &mut Mounter, control: &EngineControl) {
+        // Walk the focused node's ancestors once, including the view
+        // that hosts a focused text link, before mutating the views.
+        self.focus_path.clear();
+        self.focus_path
+            .extend(std::iter::successors(self.focused, |&id| parent(tree, id)));
+        for (index, view) in tree.views.iter_mut() {
             let id = index as NodeId;
-            let Some(view) = tree.get(id) else {
-                continue;
-            };
             // FOCUSED is reported whatever the view tracks (`next_states`):
             // the painter draws every focused control, styled or not.
             let mut states = view.states;
             for (bit, on) in [
                 (FOCUSED, self.focused == Some(id)),
-                (
-                    FOCUS_WITHIN,
-                    self.focused
-                        .is_some_and(|focused| contains(tree, id, focused)),
-                ),
+                (FOCUS_WITHIN, self.focus_path.contains(&id)),
             ] {
                 if let Some(next) = next_states(view.tracked, states, bit, on) {
                     states = next;
                 }
             }
             if states != view.states {
-                tree.get_mut(id).unwrap().states = states;
+                view.states = states;
                 control.set_states(id, states);
             }
         }
@@ -766,13 +766,9 @@ impl Keyboard {
     pub(crate) fn wheel(
         &mut self,
         mouse: crate::MouseInput,
-        area: ratatui_core::layout::Rect,
-        cells: crate::CellSize,
-        hits: &[crate::render::Hit],
-        tree: &mut Mounter,
-        geometry: &[Geometry],
-        control: &EngineControl,
+        cx: &mut crate::input::PointerContext<'_>,
     ) -> Handled {
+        let (area, cells, tree) = (cx.area, cx.cells, &*cx.tree);
         let crate::MouseKind::Wheel { x, y } = mouse.kind else {
             return Handled::Ignored;
         };
@@ -786,7 +782,8 @@ impl Keyboard {
         } else {
             Handled::Yes
         };
-        let Some(hit) = hits
+        let Some(hit) = cx
+            .hits
             .iter()
             .rev()
             .find(|hit| hit.area.contains(position) && contains(tree, scope, hit.node))
@@ -794,6 +791,43 @@ impl Keyboard {
             return unused;
         };
         let (mut x, mut y) = (f32::from(x), f32::from(y));
+        let mut next = Some(hit.node);
+        let path = std::iter::from_fn(move || {
+            let id = next?;
+            let view = tree.get(id)?;
+            next = if id == scope { None } else { view.parent };
+            Some((id, view))
+        });
+        // Keep the original notches and modifiers for the listener. Shift
+        // and the terminal's scroll step only apply to native scrolling.
+        if let Some(((id, view), takes)) = nsh_core::input::wheel_listener(
+            path.clone(),
+            |(_, v)| v.events.contains(EventKind::Wheel) && !v.props.accessibility.state.disabled,
+            |(_, v)| v.scroll.is_some(),
+        ) && let Some(g) = cx.geometry.get(view.geometry_index)
+            && g.id == id
+        {
+            let page = crate::input::page_point(mouse, area, cells);
+            cx.control.dispatch_event(
+                id,
+                EventKind::Wheel,
+                EventPayload::Wheel(nsh_core::WheelEvent::new(
+                    page - g.frame.origin,
+                    page,
+                    nsh_core::WheelDelta::Lines(Point::new(x, y)),
+                    mouse.modifiers,
+                )),
+            );
+            if takes
+                && nsh_core::input::wheel_along(
+                    view.props.pan_activation,
+                    x.abs() > y.abs(),
+                    mouse.modifiers.ctrl,
+                )
+            {
+                return Handled::Yes;
+            }
+        }
         if mouse.modifiers.shift {
             x += y;
             y = 0.0;
@@ -802,47 +836,23 @@ impl Keyboard {
             cells.width() * x * crate::input::WHEEL_COLUMNS,
             cells.height() * y * crate::input::WHEEL_ROWS,
         );
-        let mut views = Vec::new();
-        let mut id = hit.node;
-        while let Some(view) = tree.get(id) {
-            if view.scroll.is_some() {
-                views.push(id);
-            }
-            if id == scope {
-                break;
-            }
-            let Some(parent) = view.parent else {
-                break;
-            };
-            id = parent;
-        }
-        let target = nsh_core::input::scroll_target(
-            views,
+        let scrolls = path
+            .filter_map(|(id, v)| Some((id, v.scroll.as_deref()?, v.frame.size)))
+            .collect();
+        let Some((id, scroll, _)) = nsh_core::input::scroll_target(
+            scrolls,
             delta.x,
             delta.y,
-            |id| {
+            |(_, scroll, _)| Some(scroll.horizontal),
+            |(_, scroll, size)| scroll.can_scroll(*size, delta),
+            |(id, scroll, _)| {
                 tree.get(*id)
-                    .and_then(|v| v.scroll.as_ref())
-                    .map(|s| s.horizontal)
+                    .is_some_and(|v| v.events.contains(EventKind::ScrollIntent))
+                    && scroll.behavior.enabled
             },
-            |id| {
-                tree.get(*id).is_some_and(|v| {
-                    v.scroll
-                        .as_ref()
-                        .is_some_and(|s| s.can_scroll(v.frame.size, delta))
-                })
-            },
-            |id| {
-                tree.get(*id).is_some_and(|v| {
-                    v.events.contains(EventKind::ScrollIntent)
-                        && v.scroll.as_ref().is_some_and(|s| s.behavior.enabled)
-                })
-            },
-        );
-        let Some(id) = target else {
+        ) else {
             return unused;
         };
-        let scroll = tree.get(id).unwrap().scroll.as_ref().unwrap();
         let to = if scroll.horizontal {
             let direction = if scroll.mirrored && x != 0.0 {
                 -1.0
@@ -858,9 +868,8 @@ impl Keyboard {
         };
         // The wheel scrolls the pane under the pointer and leaves the
         // keyboard focus where it is, in sight or not.
-        let _ = geometry;
-        scroll_intent(tree, id, "scroll", control);
-        move_scroll(tree, id, to);
+        scroll_intent(cx.tree, id, "scroll", cx.control);
+        move_scroll(cx.tree, id, to);
         Handled::Yes
     }
 

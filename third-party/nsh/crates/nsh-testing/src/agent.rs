@@ -22,7 +22,11 @@
 //! steps find the views the app shows however long it ran.
 
 use std::{
+    collections::VecDeque,
+    future::Future,
+    pin::Pin,
     sync::{Arc, Condvar, Mutex, MutexGuard},
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
@@ -34,8 +38,8 @@ use nsh_core::{
     geometry::{Bounds, Point, Points, Size, point, px},
 };
 use nsh_dev::protocol::{
-    AccessibilityNode, PickTarget, SceneQuery, SpanStyle, StepOutcome, TestStep, ViewLayout,
-    ViewStyle,
+    AccessibilityNode, LayoutNode, PickTarget, SceneQuery, SpanStyle, StepOutcome,
+    TestClipboardItem, TestStep, ViewLayout, ViewStyle,
 };
 
 mod forward;
@@ -133,25 +137,25 @@ pub struct Model {
     /// A test holds the app's manual clock ([`Model::move_clock`] with
     /// [`ClockChange::Pause`]): its platform's animations are timed by it
     /// meanwhile ([`Model::clock_held`]).
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     clock_held: std::sync::atomic::AtomicBool,
     /// The hold now on, if any: when it began and where the engine's clock
     /// stood then ([`Model::hold`]).
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     hold: Mutex<Option<Hold>>,
     /// How the holds of the app's manual clock that ended since a platform
     /// last took one ended ([`Release`]), summed: what a platform that times
     /// its animations by the held clock takes to let them go on from where
     /// they stood, in place of jumping by the holds' real time
     /// ([`Model::take_release`]).
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     released: Mutex<Option<Release>>,
 }
 
 /// The beginning of a hold of the app's manual clock ([`Model::hold`]): for
 /// a platform that times its animations by the engine's clock while it is
 /// held.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hold {
     /// When the engine took the hold.
@@ -163,7 +167,7 @@ pub struct Hold {
 /// How holds of the app's manual clock ended ([`Model::take_release`]): for
 /// a platform that times its animations by the engine's clock while it is
 /// held.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy)]
 pub struct Release {
     /// How far the engine's clock moved through them: what the test moved
@@ -173,13 +177,124 @@ pub struct Release {
     pub held: std::time::Duration,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 impl Release {
     /// What they leave on a clock that goes on from where the animations
     /// stood: in seconds, how far the engine's clock moved through the
     /// holds less how long they lasted.
     pub fn by(&self) -> f64 {
         self.moved.as_secs_f64() - self.held.as_secs_f64()
+    }
+}
+
+/// One unanswered pick's completion slot, shared between [`TestPicker`] and
+/// the engine task awaiting [`PendingPickFuture`].
+#[derive(Default)]
+struct PickSlot {
+    answer: Option<Vec<nsh_core::picker::PickedFile>>,
+    waker: Option<Waker>,
+}
+
+/// Future returned by [`TestPicker`] to the engine: resolves once the test
+/// answers (or cancels) the pick without blocking the engine or UI thread.
+struct PendingPickFuture {
+    slot: Arc<Mutex<PickSlot>>,
+}
+
+impl Future for PendingPickFuture {
+    type Output = Vec<nsh_core::picker::PickedFile>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(files) = slot.answer.take() {
+            Poll::Ready(files)
+        } else {
+            slot.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+#[derive(Default)]
+struct TestPickerState {
+    picks: Vec<nsh_core::picker::Pick>,
+    pending: VecDeque<(nsh_core::picker::Pick, Arc<Mutex<PickSlot>>)>,
+}
+
+/// Picker backend installed on test sessions (`EngineConfig::picker`):
+/// records every `Picker.pickImages` / `Picker.pickFiles` request and holds
+/// each one pending until the test answers it (`app.onPick`), so a real OS
+/// picker never opens.
+#[derive(Default)]
+struct TestPicker {
+    state: Mutex<TestPickerState>,
+}
+
+impl TestPicker {
+    fn enqueue(&self, pick: nsh_core::picker::Pick) -> nsh_core::picker::PickFuture {
+        let slot = Arc::new(Mutex::new(PickSlot::default()));
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.picks.push(pick.clone());
+        state.pending.push_back((pick, slot.clone()));
+        Box::pin(PendingPickFuture { slot })
+    }
+
+    fn picks(&self) -> Vec<nsh_core::picker::Pick> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .picks
+            .clone()
+    }
+
+    fn pending(&self) -> Option<nsh_core::picker::Pick> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .front()
+            .map(|(pick, _)| pick.clone())
+    }
+
+    fn answer(&self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
+        let slot = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .pending
+                .pop_front()
+                .map(|(_, slot)| slot)
+                .ok_or_else(|| String::from("no pick to answer"))?
+        };
+        let waker = {
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot.answer = Some(files);
+            slot.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Ok(())
+    }
+
+    fn clear_pending(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .clear();
+    }
+}
+
+impl nsh_core::picker::PickerBackend for TestPicker {
+    fn pick_images(&self, request: nsh_core::picker::PickRequest) -> nsh_core::picker::PickFuture {
+        self.enqueue(nsh_core::picker::Pick::Images(request))
+    }
+
+    fn pick_files(
+        &self,
+        request: nsh_core::picker::FilePickRequest,
+    ) -> nsh_core::picker::PickFuture {
+        self.enqueue(nsh_core::picker::Pick::Files(request))
     }
 }
 
@@ -190,6 +305,9 @@ struct Setup {
     pins: nsh_engine::EnvironmentPins,
     /// The clipboard the app's calls are served from: the test's own.
     clipboard: Arc<nsh_core::clipboard::MemoryClipboard>,
+    /// The picker backend the app's `Picker.pickImages` / `Picker.pickFiles`
+    /// calls are served from: recorded and answered by the test.
+    picker: Arc<TestPicker>,
     forwarder: Arc<forward::Forwarder>,
     /// Where each batch's items go when the test traces the app.
     trace: Option<SendOutgoing>,
@@ -208,6 +326,10 @@ struct Setup {
     /// Whether the app's sockets and WebSockets reach the network
     /// (`network: "live"`); otherwise the engine refuses them.
     live_network: bool,
+    /// The content size in points the test gave `open()` when both `width`
+    /// and `height` were set: the app's first `Normal` window opens at this
+    /// size instead of its `defaultSize`.
+    viewport: Option<Size<Points>>,
 }
 
 #[derive(Default)]
@@ -217,6 +339,9 @@ struct State {
     batches: u64,
     /// When the last one was.
     last: Option<Instant>,
+    /// `batches` when the running app's engine was set up: those before
+    /// are an app it replaced (a build loaded since).
+    started_at: u64,
     /// What the app threw since the last step looked: the latest
     /// [`KEPT_ERRORS`], as a development session's app may run long
     /// without a step looking.
@@ -307,6 +432,7 @@ impl Model {
             .and_then(nsh_core::platform::TemperatureUnit::parse);
         pins.reduce_motion = environment.reduced_motion;
         pins.font_scale = environment.font_scale.map(|s| s as f32);
+        pins.ui_scale = environment.ui_scale.map(|s| s as f32);
         pins.safe_area =
             environment
                 .safe_area
@@ -322,6 +448,7 @@ impl Model {
             clipboard: Arc::new(nsh_core::clipboard::MemoryClipboard::new(
                 environment.clipboard,
             )),
+            picker: Arc::default(),
             trace: trace.then(|| send.clone()),
             forwarder: forward::Forwarder::new(send),
             clock: environment
@@ -333,6 +460,10 @@ impl Model {
             host: None,
             opened_urls: Arc::default(),
             live_network: environment.live_network == Some(true),
+            viewport: environment
+                .viewport
+                .filter(|[w, h]| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
+                .map(|[w, h]| Size::new(Points(w), Points(h))),
         });
     }
 
@@ -343,7 +474,8 @@ impl Model {
     /// unless the test lets it reach the network (`network: "live"`), a
     /// traced app's engine logs each commit's timings, the environment
     /// keeps what the test fixed, the app's clipboard calls are served from
-    /// the test's clipboard, and it runs on the test's manual clock when
+    /// the test's clipboard, its `Picker.pickImages` and `Picker.pickFiles`
+    /// calls go to the test's picker instead of opening a system dialog, and it runs on the test's manual clock when
     /// there is one (which also moves with the display's frames). The test plays the embedding app on the view's
     /// channel (`config.host`): its launch parameters, and a URL handler
     /// that records the URLs the app opens instead of opening them. The
@@ -360,9 +492,11 @@ impl Model {
             if state.batches > 0 {
                 state.screen = state.screen.restarted();
             }
+            state.started_at = state.batches;
         }
         let mut setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
         let Some(setup) = &mut *setup else { return };
+        setup.picker.clear_pending();
         config.network = Some(Arc::new(forward::ForwardNetwork {
             forwarder: setup.forwarder.clone(),
             platform: config.network.take(),
@@ -375,8 +509,12 @@ impl Model {
         config.pinned = setup.pins;
         config.clipboard =
             Some(setup.clipboard.clone() as Arc<dyn nsh_core::clipboard::ClipboardBackend>);
+        config.picker = Some(setup.picker.clone() as Arc<dyn nsh_core::picker::PickerBackend>);
         if let Some(clock) = &setup.clock {
             config.clock = clock.clone();
+        }
+        if let Some(viewport) = setup.viewport {
+            config.__set_first_window_size(viewport);
         }
         // The test plays the embedding app: its launch parameters, and the
         // URLs the app opens recorded rather than opened.
@@ -518,17 +656,17 @@ impl Model {
         clock: &nsh_core::time::Clock,
         held: bool,
     ) -> Result<(), String> {
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             let _ = (engine, clock, held);
             Err(crate::failure::unsupported_here(
                 if held { "clock.pause" } else { "clock.resume" },
-                "with `--target` it runs on Windows only for now; run the test without `--target`",
+                "with `--target` it runs on Windows, Linux and macOS only for now; run the test without `--target`",
             ))
         }
-        // (Windows times its animations by the engine's clock while a test
-        // holds it.)
-        #[cfg(target_os = "windows")]
+        // (Windows, Linux and macOS time their animations by the engine's clock
+        // while a test holds it.)
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let clock = clock.clone();
@@ -555,7 +693,7 @@ impl Model {
 
     /// Notes what the engine took: a hold now on, or one let go
     /// ([`Model::hold`], [`Model::take_release`]).
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn noted(&self, held: bool, taken: Hold) {
         let mut hold = self.hold.lock().unwrap_or_else(|e| e.into_inner());
         if held {
@@ -602,16 +740,16 @@ impl Model {
     /// when it began, and where the engine's clock stood then. A platform
     /// that times its animations by the engine's clock while it is held goes
     /// by where they stood then.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub fn hold(&self) -> Option<Hold> {
         *self.hold.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// How the holds of the app's manual clock that ended since a platform
     /// last took one ended ([`Model::clock_held`]): given once, to what goes
-    /// on from where the engine's clock stood then (the Windows surface, for
+    /// on from where the engine's clock stood then (the Windows, Linux and macOS surfaces, for
     /// the animations it times by the held clock).
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub fn take_release(&self) -> Option<Release> {
         self.released
             .lock()
@@ -623,7 +761,7 @@ impl Model {
     /// the animations stood ([`Release::by`]), while no platform has taken
     /// them yet ([`Model::take_release`]): for one that is held again
     /// already, whose clock is not read without a hold on in between.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub fn release_by(&self) -> f64 {
         self.released
             .lock()
@@ -636,14 +774,14 @@ impl Model {
     /// platform that times its animations by the engine's clock does so
     /// meanwhile ([`Model::clock`]), and what waits for an animation to end
     /// does not, as the clock stands until the test moves it.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub fn clock_held(&self) -> bool {
         self.clock_held.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The app's manual clock ([`Model::clock_held`]), once the test set the
     /// app up.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub fn clock(&self) -> Option<nsh_core::time::Clock> {
         self.setup
             .lock()
@@ -657,6 +795,51 @@ impl Model {
         use nsh_core::clipboard::ClipboardBackend as _;
         let setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
         setup.as_ref().and_then(|s| s.clipboard.text())
+    }
+
+    /// The item on the test's clipboard, every format it keeps (after
+    /// [`Model::set_up`]).
+    pub fn clipboard_item(&self) -> Option<nsh_core::element::ClipboardItem> {
+        use nsh_core::clipboard::ClipboardBackend as _;
+        let setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
+        setup.as_ref().and_then(|s| s.clipboard.item())
+    }
+
+    /// The picks the app asked for, in order (`app.picks`, after [`Model::set_up`]).
+    pub fn picks(&self) -> Vec<nsh_core::picker::Pick> {
+        let picker = self
+            .setup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.picker.clone());
+        picker.map_or_else(Vec::new, |p| p.picks())
+    }
+
+    /// The oldest pick (`Picker.pickImages`, `Picker.pickFiles`) not answered yet.
+    pub fn pending_pick(&self) -> Option<nsh_core::picker::Pick> {
+        let picker = self
+            .setup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.picker.clone());
+        picker.and_then(|p| p.pending())
+    }
+
+    /// Answers the oldest pending pick with `files` (empty to cancel), waking
+    /// the engine task waiting for it.
+    pub fn answer_pick(&self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
+        let picker = self
+            .setup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.picker.clone());
+        match picker {
+            Some(picker) => picker.answer(files),
+            None => Err("no pick to answer".into()),
+        }
     }
 
     /// The test's answer to the app's request `id` (one event of it).
@@ -689,6 +872,10 @@ pub struct Activity {
     pub batches: u64,
     /// How long ago the last one was (`None`: none yet).
     pub since_last: Option<Duration>,
+    /// The batches applied before the running app's engine was set up:
+    /// those of an app it replaced. A scene asked through the host
+    /// ([`RemoteScene`]: the web) does not know them and gives 0.
+    pub batches_before_app: u64,
 }
 
 /// Waits until `engine` ran what was sent to it before this call (an
@@ -766,6 +953,8 @@ pub trait Scene: Send + Sync {
     /// Where layout placed the view `selector` names, `None` when none
     /// matches.
     fn layout(&self, selector: &str) -> Result<Option<ViewLayout>, String>;
+    /// The views on screen in tree order as layout placed them.
+    fn layout_nodes(&self) -> Result<Vec<LayoutNode>, String>;
     /// The accessibility tree from the view `selector` names (the root
     /// without one), `None` when none matches.
     fn accessibility(&self, selector: Option<&str>) -> Result<Option<AccessibilityNode>, String>;
@@ -777,12 +966,32 @@ pub trait Scene: Send + Sync {
     fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String>;
     /// The oldest dialog was answered.
     fn answered(&self) -> Result<(), String>;
+    /// The picks the app asked for, in order (`Picker.pickImages`, `Picker.pickFiles`).
+    fn picks(&self) -> Result<Vec<nsh_core::picker::Pick>, String> {
+        Ok(Vec::new())
+    }
+    /// The oldest pick not answered yet.
+    fn pending_pick(&self) -> Result<Option<nsh_core::picker::Pick>, String> {
+        Ok(None)
+    }
+    /// Answers the oldest pick not answered yet with `files` (empty to cancel).
+    fn answer_pick(&self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
+        drop(files);
+        Err("no pick to answer".into())
+    }
     /// The context menu the app shows (`Menu.popup`), if one is open.
     fn menu(&self) -> Result<Option<Vec<nsh_core::desktop::MenuItem>>, String>;
     /// The open context menu was chosen from or closed.
     fn menu_closed(&self) -> Result<(), String>;
     /// The text on the test's clipboard.
     fn clipboard(&self) -> Result<Option<String>, String>;
+    /// The item on the test's clipboard, every format it keeps; a scene that
+    /// keeps text only holds an item of its text.
+    fn clipboard_item(&self) -> Result<Option<TestClipboardItem>, String> {
+        Ok(self
+            .clipboard()?
+            .map(|text| TestClipboardItem::new(text, None)))
+    }
     /// The app's storage's entries.
     fn storage(&self) -> Result<std::collections::BTreeMap<String, String>, String>;
     /// The window's content is `size` ([`Native::viewport`]): what lies
@@ -909,6 +1118,7 @@ impl Scene for Model {
         Ok(Activity {
             batches: state.batches,
             since_last: state.last.map(|t| t.elapsed()),
+            batches_before_app: state.started_at,
         })
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1018,6 +1228,15 @@ impl Scene for Model {
             .layout(selector)?
             .map(crate::screen::protocol_layout))
     }
+    fn layout_nodes(&self) -> Result<Vec<LayoutNode>, String> {
+        Ok(self
+            .lock()
+            .screen
+            .layout_nodes()
+            .into_iter()
+            .map(crate::screen::protocol_layout_node)
+            .collect())
+    }
     fn accessibility(&self, selector: Option<&str>) -> Result<Option<AccessibilityNode>, String> {
         Ok(self
             .lock()
@@ -1038,6 +1257,15 @@ impl Scene for Model {
         self.lock().screen.answered();
         Ok(())
     }
+    fn picks(&self) -> Result<Vec<nsh_core::picker::Pick>, String> {
+        Ok(Model::picks(self))
+    }
+    fn pending_pick(&self) -> Result<Option<nsh_core::picker::Pick>, String> {
+        Ok(Model::pending_pick(self))
+    }
+    fn answer_pick(&self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
+        Model::answer_pick(self, files)
+    }
     fn menu(&self) -> Result<Option<Vec<nsh_core::desktop::MenuItem>>, String> {
         Ok(self.lock().screen.menu().map(<[_]>::to_vec))
     }
@@ -1047,6 +1275,9 @@ impl Scene for Model {
     }
     fn clipboard(&self) -> Result<Option<String>, String> {
         Ok(self.clipboard_text())
+    }
+    fn clipboard_item(&self) -> Result<Option<TestClipboardItem>, String> {
+        Ok(Model::clipboard_item(self).map(|item| TestClipboardItem::new(item.text, item.html)))
     }
     fn storage(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
         Ok(self.storage_entries())
@@ -1069,7 +1300,7 @@ impl Scene for Model {
         let setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
         setup.as_ref().is_some_and(|s| s.clock.is_some())
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn clock_held(&self) -> bool {
         Model::clock_held(self)
     }
@@ -1211,11 +1442,35 @@ pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value
             model.view_style(selector).and_then(|s| json(to_value(s)))
         }
         TestStep::Layout { selector } => model.layout(selector).and_then(|l| json(to_value(l))),
+        TestStep::LayoutTree => model.layout_nodes().and_then(|n| json(to_value(n))),
         TestStep::Accessibility { selector } => model
             .accessibility(selector.as_deref())
             .and_then(|a| json(to_value(a))),
         TestStep::Dialogs => model.dialogs().and_then(|d| json(to_value(d))),
         TestStep::PendingDialog => model.pending_dialog().and_then(|d| json(to_value(d))),
+        TestStep::Picks => {
+            let picks: Vec<nsh_dev::protocol::TestPick> = model
+                .picks()
+                .iter()
+                .map(crate::pick_protocol::to_wire_pick)
+                .collect();
+            json(to_value(picks))
+        }
+        TestStep::PendingPick => {
+            let pending = model
+                .pending_pick()
+                .as_ref()
+                .map(crate::pick_protocol::to_wire_pick);
+            json(to_value(pending))
+        }
+        TestStep::AnswerPick { files } => {
+            let files = files
+                .iter()
+                .cloned()
+                .map(crate::pick_protocol::from_wire_picked_file)
+                .collect();
+            model.answer_pick(files).map(|()| Value::Null)
+        }
         TestStep::Scene { query } => match query {
             SceneQuery::Activity => model.activity().map(|a| {
                 serde_json::json!({
@@ -1239,6 +1494,9 @@ pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value
             SceneQuery::Menu => model.menu().and_then(|m| json(to_value(m.map(menu_value)))),
             SceneQuery::MenuClosed => model.menu_closed().map(|()| Value::Null),
             SceneQuery::Clipboard => Ok(Value::from(model.clipboard_text())),
+            SceneQuery::ClipboardItem => {
+                Scene::clipboard_item(model).and_then(|item| json(to_value(item)))
+            }
             SceneQuery::Storage => json(to_value(model.storage_entries())),
             SceneQuery::SetViewport { width, height } => model
                 .set_viewport(Size::new(Points(*width), Points(*height)))
@@ -1333,6 +1591,7 @@ impl Scene for RemoteScene {
                 Duration::try_from_secs_f64(ms.max(0.0) / 1000.0)
                     .unwrap_or(crate::duration::LONGEST_WAIT)
             }),
+            batches_before_app: 0,
         })
     }
     fn take_errors(&self) -> Result<Vec<String>, String> {
@@ -1390,6 +1649,9 @@ impl Scene for RemoteScene {
             selector: selector.into(),
         })
     }
+    fn layout_nodes(&self) -> Result<Vec<LayoutNode>, String> {
+        self.get(TestStep::LayoutTree)
+    }
     fn accessibility(&self, selector: Option<&str>) -> Result<Option<AccessibilityNode>, String> {
         self.get(TestStep::Accessibility {
             selector: selector.map(Into::into),
@@ -1410,6 +1672,25 @@ impl Scene for RemoteScene {
         self.query::<serde_json::Value>(SceneQuery::Answered)
             .map(drop)
     }
+    fn picks(&self) -> Result<Vec<nsh_core::picker::Pick>, String> {
+        let picks: Vec<nsh_dev::protocol::TestPick> = self.get(TestStep::Picks)?;
+        Ok(picks
+            .into_iter()
+            .map(crate::pick_protocol::from_wire_pick)
+            .collect())
+    }
+    fn pending_pick(&self) -> Result<Option<nsh_core::picker::Pick>, String> {
+        let pending: Option<nsh_dev::protocol::TestPick> = self.get(TestStep::PendingPick)?;
+        Ok(pending.map(crate::pick_protocol::from_wire_pick))
+    }
+    fn answer_pick(&self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
+        let files = files
+            .iter()
+            .map(crate::pick_protocol::to_wire_picked_file)
+            .collect();
+        self.get::<serde_json::Value>(TestStep::AnswerPick { files })
+            .map(drop)
+    }
     fn menu(&self) -> Result<Option<Vec<nsh_core::desktop::MenuItem>>, String> {
         let menu: Option<Vec<MenuValue>> = self.query(SceneQuery::Menu)?;
         Ok(menu.map(|items| items.into_iter().map(MenuValue::into_item).collect()))
@@ -1420,6 +1701,9 @@ impl Scene for RemoteScene {
     }
     fn clipboard(&self) -> Result<Option<String>, String> {
         self.query(SceneQuery::Clipboard)
+    }
+    fn clipboard_item(&self) -> Result<Option<TestClipboardItem>, String> {
+        self.query(SceneQuery::ClipboardItem)
     }
     fn storage(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
         self.query(SceneQuery::Storage)
@@ -1515,12 +1799,12 @@ pub trait Native: Send + Sync {
     /// call: the one whose root node is `window` ([`nsh_core::ROOT_ID`]:
     /// the main window). The points [`Native::press`],
     /// [`Native::long_press`], [`Native::scroll`], [`Native::drag`],
-    /// [`Native::hover`], [`Native::right_click`],
-    /// [`Native::drag_and_hold`], [`Native::drop_files`] and
-    /// [`Native::drop_at`] get are in that window's content, and their input
-    /// goes to that window (which a press activates, as a click does). The
-    /// agent names it before each step on a view. A platform without
-    /// windows of the app's own acts in the main window only.
+    /// [`Native::hover`], [`Native::wheel`], [`Native::right_click`],
+    /// [`Native::press_button`], [`Native::drag_and_hold`],
+    /// [`Native::drop_files`] and [`Native::drop_at`] get are in that window's
+    /// content, and their input goes to that window (which a press activates,
+    /// as a click does). The agent names it before each step on a view. A
+    /// platform without windows of the app's own acts in the main window only.
     fn target_window(&self, window: NodeId) -> Result<(), String> {
         if window == nsh_core::ROOT_ID {
             Ok(())
@@ -1607,11 +1891,32 @@ pub trait Native: Send + Sync {
         let _ = at;
         Err("this platform has no mouse".into())
     }
+    /// Turns a mouse wheel at `at` by `delta` points (positive: content moves
+    /// up / left, as DOM's `deltaY`/`deltaX`), carrying any held modifier
+    /// keys ([`Native::hold_keys`]). Only asked when the platform has a mouse
+    /// ([`Native::mouse`]).
+    fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
+        let _ = (at, delta);
+        Err(crate::failure::unsupported_here(
+            "wheel",
+            "it runs headless and on Windows for now",
+        ))
+    }
     /// The mouse's secondary button pressed and released at `at` (a
     /// context menu). Only asked when the platform has a mouse.
     fn right_click(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
         Err("this platform has no mouse".into())
+    }
+    /// Presses and releases a non-primary mouse `button` (middle, back or
+    /// forward) at `at`. Only asked when the platform has a mouse
+    /// ([`Native::mouse`]).
+    fn press_button(&self, at: Point<Points>, button: nsh_core::MouseButton) -> Result<(), String> {
+        let _ = (at, button);
+        Err(crate::failure::unsupported_here(
+            "press with a `button`",
+            "it runs headless and on Windows for now",
+        ))
     }
     /// The input that has the keyboard focus, where the platform can tell:
     /// typing or a paste into it needs no press (one would move its caret).
@@ -2150,6 +2455,26 @@ impl Agent {
             TestStep::PressAt { selector, x, y } => {
                 done(self.press(&selector, Some(point(px(x), px(y)))))
             }
+            TestStep::PressButton {
+                selector,
+                button,
+                x,
+                y,
+            } => {
+                let position = match (x, y) {
+                    (Some(x), Some(y)) => Some(point(px(x), px(y))),
+                    (None, None) => None,
+                    _ => {
+                        return done(Err("`press_button` requires both `x` and `y`".into()));
+                    }
+                };
+                let button = match button {
+                    nsh_dev::protocol::TestMouseButton::Middle => nsh_core::MouseButton::Middle,
+                    nsh_dev::protocol::TestMouseButton::Back => nsh_core::MouseButton::Back,
+                    nsh_dev::protocol::TestMouseButton::Forward => nsh_core::MouseButton::Forward,
+                };
+                done(self.press_button(&selector, position, button))
+            }
             TestStep::LongPress { selector } => done(self.long_press(&selector)),
             TestStep::Type { selector, text } => done(self.type_text(&selector, &text)),
             TestStep::Submit { selector } => done(self.submit(&selector)),
@@ -2162,6 +2487,7 @@ impl Agent {
                 hold_ms,
             } => done(self.drag(&selector, x, y, DragOptions::from_ms(hold_ms)?)),
             TestStep::Hover { selector } => done(self.hover(&selector)),
+            TestStep::Wheel { selector, x, y } => done(self.wheel(&selector, point(px(x), px(y)))),
             TestStep::RightClick { selector } => done(self.right_click(&selector)),
             TestStep::Paste {
                 selector,
@@ -2187,6 +2513,9 @@ impl Agent {
             TestStep::ChooseMenuItem { label } => done(self.choose_menu_item(&label)),
             TestStep::CloseMenu => done(self.close_menu()),
             TestStep::Clipboard => self.scene.clipboard().map(Value::from),
+            TestStep::ClipboardItem => {
+                serde_json::to_value(self.scene.clipboard_item()?).map_err(|e| e.to_string())
+            }
             TestStep::HostSend { name, data } => done(
                 self.scene
                     .send_host_event(&name, data)
@@ -2272,6 +2601,9 @@ impl Agent {
             TestStep::Layout { selector } => {
                 serde_json::to_value(self.layout(&selector)?).map_err(|e| e.to_string())
             }
+            TestStep::LayoutTree => {
+                serde_json::to_value(self.layout_nodes()?).map_err(|e| e.to_string())
+            }
             TestStep::Accessibility { selector } => {
                 serde_json::to_value(self.scene.accessibility(selector.as_deref())?)
                     .map_err(|e| e.to_string())
@@ -2292,6 +2624,30 @@ impl Agent {
                 serde_json::to_value(self.scene.pending_dialog()?).map_err(|e| e.to_string())
             }
             TestStep::AnswerDialog { button } => done(self.answer_dialog(button.as_deref())),
+            TestStep::Picks => {
+                let picks: Vec<nsh_dev::protocol::TestPick> = self
+                    .scene
+                    .picks()?
+                    .iter()
+                    .map(crate::pick_protocol::to_wire_pick)
+                    .collect();
+                serde_json::to_value(picks).map_err(|e| e.to_string())
+            }
+            TestStep::PendingPick => {
+                let pending = self
+                    .scene
+                    .pending_pick()?
+                    .as_ref()
+                    .map(crate::pick_protocol::to_wire_pick);
+                serde_json::to_value(pending).map_err(|e| e.to_string())
+            }
+            TestStep::AnswerPick { files } => {
+                let files = files
+                    .into_iter()
+                    .map(crate::pick_protocol::from_wire_picked_file)
+                    .collect();
+                done(self.answer_pick(files))
+            }
             TestStep::Screenshot => {
                 use base64::Engine as _;
                 // What shows once the app is quiet and its finite
@@ -2352,6 +2708,10 @@ impl Agent {
                 ))
             }
             TestStep::Scene { query } => self.scene_query(query),
+            // A step a newer nsh-dev added: this host does not know it yet.
+            step => Err(format!(
+                "this host does not support the step {step:?}; update nsh"
+            )),
         }
     }
 
@@ -2414,6 +2774,9 @@ impl Agent {
             SceneQuery::Menu => scene.menu().and_then(|m| json(to_value(m.map(menu_value)))),
             SceneQuery::MenuClosed => scene.menu_closed().map(|()| Value::Null),
             SceneQuery::Clipboard => scene.clipboard().map(Value::from),
+            SceneQuery::ClipboardItem => {
+                scene.clipboard_item().and_then(|item| json(to_value(item)))
+            }
             SceneQuery::Storage => scene.storage().and_then(|e| json(to_value(e))),
             SceneQuery::SetViewport { width, height } => scene
                 .set_viewport(Size::new(Points(width), Points(height)))
@@ -2454,11 +2817,14 @@ impl Agent {
         }
     }
 
-    /// Waits for the first render, `timeout` at most, then until the app
-    /// is quiet.
+    /// Waits for the first render of the app the last build loaded (not
+    /// the one it replaced), `timeout` at most, then until the app is quiet.
     fn ready(&self, timeout: Duration) -> Result<(), String> {
-        self.scene.wait_for_batch(0, timeout);
-        let rendered = self.scene.activity()?.batches > 0;
+        // The app the last build loaded: not the one it replaced, whose
+        // batches came before.
+        let before = self.scene.activity()?.batches_before_app;
+        self.scene.wait_for_batch(before, timeout);
+        let rendered = self.scene.activity()?.batches > before;
         self.check()?;
         if !rendered {
             return Err(crate::failure::rendered_nothing(timeout));
@@ -2531,6 +2897,41 @@ impl Agent {
                 .is_some_and(|b| b.intersect(&bounds) != bounds)
         });
         Ok(Some(layout))
+    }
+
+    /// Every view on screen as layout placed it ([`Scene::layout_nodes`]),
+    /// with views inside scroll views placed where the platform shows them
+    /// (as [`Agent::layout`] places one view: native scrolling moves them
+    /// without the scene knowing).
+    fn layout_nodes(&self) -> Result<Vec<LayoutNode>, String> {
+        let mut nodes = self.scene.layout_nodes()?;
+        // Present for every scroll view and its descendants (up to a modal,
+        // which shows over the window): the (dx, dy) shift applied to that
+        // view relative to its scene bounds, inherited by descendants that
+        // have no native view of their own.
+        let mut shifts: std::collections::HashMap<NodeId, (f32, f32)> =
+            std::collections::HashMap::new();
+        for node in &mut nodes {
+            let parent_shift = (node.kind != "modal")
+                .then(|| shifts.get(&node.parent).copied())
+                .flatten();
+            if let Some((dx, dy)) = parent_shift {
+                let shift = if let Some(bounds) = self.native.layout_bounds(node.id) {
+                    let shift = (bounds.origin.x.0 - node.x, bounds.origin.y.0 - node.y);
+                    node.x = bounds.origin.x.0;
+                    node.y = bounds.origin.y.0;
+                    shift
+                } else {
+                    node.x += dx;
+                    node.y += dy;
+                    (dx, dy)
+                };
+                shifts.insert(node.id, shift);
+            } else if node.scroll {
+                shifts.insert(node.id, (0.0, 0.0));
+            }
+        }
+        Ok(nodes)
     }
 
     /// [`Agent::find`] for a press at `position` in the view `selector`
@@ -3116,6 +3517,24 @@ impl Agent {
         self.settled()
     }
 
+    fn press_button(
+        &self,
+        selector: &str,
+        position: Option<Point<Points>>,
+        button: nsh_core::MouseButton,
+    ) -> Result<(), String> {
+        if !self.native.mouse() {
+            return Err(format!(
+                "this platform has no mouse to press its {} button: run the test headless \
+                 as a desktop (`platform`), or on Windows",
+                button.name()
+            ));
+        }
+        let (_, at) = self.find_at(selector, "view", PickTarget::View, position)?;
+        self.native.press_button(at, button)?;
+        self.settled()
+    }
+
     fn choose_menu_item(&self, label: &str) -> Result<(), String> {
         let Some(items) = self.scene.menu()? else {
             // A menu the system draws for one of the app's views: the
@@ -3155,6 +3574,19 @@ impl Agent {
         }
         let (_, at) = self.find(selector, "view", PickTarget::View)?;
         self.native.hover(at)?;
+        self.settled()
+    }
+
+    fn wheel(&self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+        if !self.native.mouse() {
+            return Err(
+                "this platform has no mouse to turn a wheel with: run the test headless as a \
+                 desktop (`platform`), or on Windows"
+                    .into(),
+            );
+        }
+        let (_, at) = self.find(selector, "view", PickTarget::View)?;
+        self.native.wheel(at, delta)?;
         self.settled()
     }
 
@@ -3203,6 +3635,11 @@ impl Agent {
         }
         self.native.answer_dialog(button)?;
         self.scene.answered()?;
+        self.settled()
+    }
+
+    fn answer_pick(&self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
+        self.scene.answer_pick(files)?;
         self.settled()
     }
 
@@ -3408,7 +3845,7 @@ mod tests {
     /// A pause while the clock is held already changes nothing: the hold
     /// stands from when and where it began, so the real time between the two
     /// pauses reaches no animation.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_pause_while_the_clock_is_held_already_changes_nothing() {
         let model = Model::default();
@@ -3456,7 +3893,7 @@ mod tests {
     /// A hold that begins before a platform's frame took how the one before
     /// it ended keeps that end: the real time of the first hold never reaches
     /// the animations, as a jump.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_hold_begun_before_the_last_one_s_end_is_taken_keeps_it() {
         let model = Model::default();
@@ -4069,6 +4506,194 @@ mod tests {
     }
 
     #[test]
+    fn layout_tree_places_natively_scrolled_views_and_leaves_modals_unshifted() {
+        use nsh_core::{MountItem, ViewKind, ViewProps};
+        let build = |target: f32| {
+            let model = page_model();
+            let clip_style = nsh_core::ViewStyle {
+                overflow_hidden: true,
+                ..nsh_core::ViewStyle::default()
+            };
+            let props = |name: &str| {
+                Box::new(ViewProps {
+                    test_id: Some(name.into()),
+                    ..ViewProps::default()
+                })
+            };
+            model.apply(&MountBatch {
+                items: vec![
+                    MountItem::ViewProps {
+                        id: 2,
+                        props: props("list"),
+                    },
+                    MountItem::ViewProps {
+                        id: 4,
+                        props: props("row"),
+                    },
+                    MountItem::Frame {
+                        id: 4,
+                        frame: Bounds::new(point(px(0.0), px(target)), size(px(320.0), px(40.0))),
+                    },
+                    // Drawn text inside the scrolled row with no native view of
+                    // its own (`Page::layout_bounds(5)` is `None`).
+                    MountItem::Create {
+                        id: 5,
+                        kind: ViewKind::Text,
+                    },
+                    MountItem::Insert {
+                        parent: 4,
+                        child: 5,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 5,
+                        frame: Bounds::new(point(px(20.0), px(8.0)), size(px(100.0), px(20.0))),
+                    },
+                    MountItem::ViewProps {
+                        id: 5,
+                        props: props("cell"),
+                    },
+                    // A modal mounted inside the scroll view shows over the
+                    // window and is not shifted by its scroll offset.
+                    MountItem::Create {
+                        id: 6,
+                        kind: ViewKind::Modal,
+                    },
+                    MountItem::Insert {
+                        parent: 2,
+                        child: 6,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 6,
+                        frame: Bounds::new(point(px(10.0), px(50.0)), size(px(300.0), px(200.0))),
+                    },
+                    MountItem::ViewProps {
+                        id: 6,
+                        props: props("sheet"),
+                    },
+                    MountItem::Create {
+                        id: 7,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: 6,
+                        child: 7,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 7,
+                        frame: Bounds::new(point(px(16.0), px(24.0)), size(px(268.0), px(80.0))),
+                    },
+                    MountItem::ViewProps {
+                        id: 7,
+                        props: props("sheet-body"),
+                    },
+                    // A sibling outside the scroll view with `overflow: hidden`.
+                    MountItem::Create {
+                        id: 8,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: 1,
+                        child: 8,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 8,
+                        frame: Bounds::new(point(px(0.0), px(0.0)), size(px(320.0), px(48.0))),
+                    },
+                    MountItem::ViewProps {
+                        id: 8,
+                        props: props("header"),
+                    },
+                    MountItem::ViewStyle {
+                        id: 8,
+                        style: Box::new(clip_style),
+                    },
+                ],
+            });
+            model
+        };
+
+        for target in [600.0, 100.0] {
+            let model = build(target);
+            let remote_model = model.clone();
+            let remote = Arc::new(RemoteScene::new(move |step| {
+                answer(&remote_model, &step).unwrap()
+            }));
+            for scene in [model as Arc<dyn Scene>, remote as Arc<dyn Scene>] {
+                let page = Page {
+                    offset: Mutex::new(200.0),
+                    target,
+                    translation_y: 500.0,
+                    ..Page::default()
+                };
+                let agent = Agent::new(scene, Box::new(page));
+                let StepOutcome::Done { value } = agent.take(TestStep::LayoutTree) else {
+                    panic!("expected LayoutTree to succeed");
+                };
+                let nodes: Vec<LayoutNode> = serde_json::from_value(value).unwrap();
+                let by_id = |name: &str| {
+                    nodes
+                        .iter()
+                        .find(|n| n.test_id.as_deref() == Some(name))
+                        .unwrap_or_else(|| panic!("missing node {name:?}: {nodes:?}"))
+                };
+
+                let list = by_id("list");
+                assert_eq!(list.kind, "scroll");
+                assert!(list.scroll);
+                assert_eq!(
+                    (list.x, list.y, list.width, list.height),
+                    (0.0, 0.0, 320.0, Page::LENGTH)
+                );
+
+                // `row` uses `layout_bounds` (scroll offset applied, `translation_y` excluded).
+                let row = by_id("row");
+                assert_eq!(
+                    (row.x, row.y, row.width, row.height),
+                    (0.0, target - 200.0, 320.0, 40.0)
+                );
+
+                // `cell` has no native view of its own, so it inherits `row`'s -200 shift.
+                let cell = by_id("cell");
+                assert_eq!(cell.kind, "text");
+                assert_eq!(
+                    (cell.x, cell.y, cell.width, cell.height),
+                    (20.0, target - 200.0 + 8.0, 100.0, 20.0)
+                );
+
+                // `sheet` and its child are unshifted by the scroll view around the modal.
+                let sheet = by_id("sheet");
+                assert_eq!(sheet.kind, "modal");
+                assert_eq!(
+                    (sheet.x, sheet.y, sheet.width, sheet.height),
+                    (10.0, 50.0, 300.0, 200.0)
+                );
+                let sheet_body = by_id("sheet-body");
+                assert_eq!(
+                    (
+                        sheet_body.x,
+                        sheet_body.y,
+                        sheet_body.width,
+                        sheet_body.height
+                    ),
+                    (26.0, 74.0, 268.0, 80.0)
+                );
+
+                let header = by_id("header");
+                assert!(header.clips);
+                assert!(!header.scroll);
+                assert_eq!(
+                    (header.x, header.y, header.width, header.height),
+                    (0.0, 0.0, 320.0, 48.0)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_view_left_under_a_header_fails_the_step_instead_of_pressing_the_header() {
         let ok = StepOutcome::Done {
             value: serde_json::Value::Null,
@@ -4357,6 +4982,42 @@ mod tests {
                 )
             })
         }
+    }
+
+    #[test]
+    fn ready_waits_for_the_app_a_new_build_loads() {
+        let model = Arc::new(Model::default());
+        let start = |model: &Arc<Model>| {
+            let mut config = EngineConfig::new(crate::windowed_root::<Tally>());
+            model.set_up_engine(&mut config);
+            let (engine, batches) = crate::start(config).unwrap();
+            let feeding = model.clone();
+            std::thread::spawn(move || {
+                while let Ok(batch) = batches.recv() {
+                    feeding.apply(&batch);
+                }
+            });
+            engine
+        };
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(SystemDrawn(Arc::new(Mutex::new(Vec::new())))),
+        );
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+        let first = start(&model);
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        drop(first);
+        // A build loaded: its engine is set up, and has drawn nothing yet.
+        let mut config = EngineConfig::new(crate::windowed_root::<Tally>());
+        model.set_up_engine(&mut config);
+        assert!(matches!(
+            agent.take(TestStep::Ready { timeout_ms: 200 }),
+            StepOutcome::Failed { .. }
+        ));
+        let _second = start(&model);
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
     }
 
     #[test]
@@ -4840,6 +5501,9 @@ mod tests {
         fn layout(&self, selector: &str) -> Result<Option<ViewLayout>, String> {
             self.inner.layout(selector)
         }
+        fn layout_nodes(&self) -> Result<Vec<LayoutNode>, String> {
+            self.inner.layout_nodes()
+        }
         fn accessibility(
             &self,
             selector: Option<&str>,
@@ -4858,6 +5522,15 @@ mod tests {
         fn answered(&self) -> Result<(), String> {
             self.inner.answered()
         }
+        fn picks(&self) -> Result<Vec<nsh_core::picker::Pick>, String> {
+            Scene::picks(&*self.inner)
+        }
+        fn pending_pick(&self) -> Result<Option<nsh_core::picker::Pick>, String> {
+            Scene::pending_pick(&*self.inner)
+        }
+        fn answer_pick(&self, files: Vec<nsh_core::picker::PickedFile>) -> Result<(), String> {
+            Scene::answer_pick(&*self.inner, files)
+        }
         fn menu(&self) -> Result<Option<Vec<nsh_core::desktop::MenuItem>>, String> {
             self.inner.menu()
         }
@@ -4866,6 +5539,9 @@ mod tests {
         }
         fn clipboard(&self) -> Result<Option<String>, String> {
             self.inner.clipboard()
+        }
+        fn clipboard_item(&self) -> Result<Option<TestClipboardItem>, String> {
+            Scene::clipboard_item(&*self.inner)
         }
         fn storage(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
             self.inner.storage()
@@ -5030,6 +5706,7 @@ mod tests {
         let quiet = Activity {
             batches: 5,
             since_last: Some(QUIET),
+            batches_before_app: 0,
         };
         assert!(is_still(Some(5), quiet, false));
 
@@ -5042,6 +5719,7 @@ mod tests {
             Activity {
                 batches: 6,
                 since_last: Some(QUIET),
+                batches_before_app: 0,
             },
             false,
         ));
@@ -5052,6 +5730,7 @@ mod tests {
             Activity {
                 batches: 5,
                 since_last: Some(QUIET.saturating_sub(Duration::from_millis(1))),
+                batches_before_app: 0,
             },
             false,
         ));
@@ -5060,6 +5739,7 @@ mod tests {
             Activity {
                 batches: 5,
                 since_last: None,
+                batches_before_app: 0,
             },
             false,
         ));
@@ -5556,6 +6236,1022 @@ mod tests {
         );
         setting.join().unwrap();
         drop(engine);
+    }
+
+    #[test]
+    fn press_button_routes_to_native_and_preserves_unsupported_and_no_mouse_errors() {
+        use nsh_core::MouseButton;
+        use nsh_dev::protocol::TestMouseButton;
+
+        type RecordedPresses = Arc<Mutex<Vec<(Point<Points>, MouseButton)>>>;
+
+        struct DesktopStub {
+            fake: Fake,
+            recorded: Option<RecordedPresses>,
+        }
+
+        impl Native for DesktopStub {
+            fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+                Some(Bounds::new(
+                    point(Points(id as f32 * 100.0), Points(10.0)),
+                    Size::new(Points(80.0), Points(40.0)),
+                ))
+            }
+            fn viewport(&self) -> Size<Points> {
+                self.fake.viewport()
+            }
+            fn mouse(&self) -> bool {
+                true
+            }
+            fn press(&self, at: Point<Points>) {
+                self.fake.press(at);
+            }
+            fn press_button(&self, at: Point<Points>, button: MouseButton) -> Result<(), String> {
+                match &self.recorded {
+                    Some(log) => {
+                        log.lock().unwrap().push((at, button));
+                        Ok(())
+                    }
+                    None => self.fake.press_button(at, button),
+                }
+            }
+            fn long_press(&self, at: Point<Points>, hold: Duration) {
+                self.fake.long_press(at, hold);
+            }
+            fn scroll(&self, at: Point<Points>, delta: Point<Points>) {
+                self.fake.scroll(at, delta);
+            }
+            fn drag(
+                &self,
+                from: Point<Points>,
+                to: Point<Points>,
+                options: DragOptions,
+            ) -> Result<(), String> {
+                self.fake.drag(from, to, options)
+            }
+            fn type_text(&self, text: &str) {
+                self.fake.type_text(text);
+            }
+            fn key(&self, key: Key) {
+                self.fake.key(key);
+            }
+            fn input_text(&self, id: NodeId) -> Option<String> {
+                self.fake.input_text(id)
+            }
+            fn back(&self) -> Result<(), String> {
+                self.fake.back()
+            }
+            fn answer_dialog(&self, label: Option<&str>) -> Result<(), String> {
+                self.fake.answer_dialog(label)
+            }
+            fn animating(&self) -> bool {
+                false
+            }
+            fn screenshot(&self) -> Result<Vec<u8>, String> {
+                Ok(Vec::new())
+            }
+            fn resize(&self, w: Points, h: Points) -> Result<(), String> {
+                self.fake.resize(w, h)
+            }
+            fn set_dark(&self, dark: bool) -> Result<(), String> {
+                self.fake.set_dark(dark)
+            }
+            fn quit(&self) {}
+        }
+
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+
+        // 1. Phone (`mouse() == false`) rejects with "no mouse".
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(Fake(engine.control(), Arc::default(), Some(model.clone()))),
+        );
+        let apply = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                apply.apply(&batch);
+            }
+        });
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        match agent.take(TestStep::PressButton {
+            selector: "Add".into(),
+            button: TestMouseButton::Middle,
+            x: None,
+            y: None,
+        }) {
+            StepOutcome::Failed { message } => {
+                assert!(message.contains("no mouse"), "unexpected error: {message}");
+            }
+            other => panic!("expected phone failure, got {other:?}"),
+        }
+        drop(engine);
+
+        // 2. Desktop without `Native::press_button` rejects with the `unsupported_here` error.
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(DesktopStub {
+                fake: Fake(engine.control(), Arc::default(), Some(model.clone())),
+                recorded: None,
+            }),
+        );
+        let apply = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                apply.apply(&batch);
+            }
+        });
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        assert_eq!(
+            agent.take(TestStep::PressButton {
+                selector: "Add".into(),
+                button: TestMouseButton::Back,
+                x: None,
+                y: None,
+            }),
+            StepOutcome::Failed {
+                message: crate::failure::unsupported_here(
+                    "press with a `button`",
+                    "it runs headless and on Windows for now",
+                ),
+            }
+        );
+        drop(engine);
+
+        // 3. Desktop supporting `Native::press_button` forwards center, offset, and rejects partial coords.
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(DesktopStub {
+                fake: Fake(engine.control(), Arc::default(), Some(model.clone())),
+                recorded: Some(recorded.clone()),
+            }),
+        );
+        let apply = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                apply.apply(&batch);
+            }
+        });
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        let (add_id, _) = agent.find("Add", "view", PickTarget::View).unwrap();
+        assert_eq!(
+            agent.take(TestStep::PressButton {
+                selector: "Add".into(),
+                button: TestMouseButton::Middle,
+                x: None,
+                y: None,
+            }),
+            ok
+        );
+        assert_eq!(
+            agent.take(TestStep::PressButton {
+                selector: "Add".into(),
+                button: TestMouseButton::Forward,
+                x: Some(4.0),
+                y: Some(6.0),
+            }),
+            ok
+        );
+        assert!(matches!(
+            agent.take(TestStep::PressButton {
+                selector: "Add".into(),
+                button: TestMouseButton::Back,
+                x: Some(4.0),
+                y: None,
+            }),
+            StepOutcome::Failed { .. }
+        ));
+        let log = recorded.lock().unwrap();
+        assert_eq!(
+            *log,
+            vec![
+                (
+                    point(Points(add_id as f32 * 100.0 + 40.0), Points(30.0)),
+                    MouseButton::Middle
+                ),
+                (
+                    point(Points(add_id as f32 * 100.0 + 4.0), Points(16.0)),
+                    MouseButton::Forward
+                ),
+            ]
+        );
+        drop(engine);
+    }
+
+    /// A button that copies text with its HTML, and one that copies text only.
+    #[component]
+    fn ClipboardCopier() -> impl IntoElement {
+        view()
+            .child(
+                view()
+                    .on_press(|| {
+                        let mut item = ClipboardItem::default();
+                        item.text = "a b".into();
+                        item.html = Some("<p>a <b>b</b></p>".into());
+                        drop(set_clipboard_item(item));
+                    })
+                    .child(text("Rich")),
+            )
+            .child(
+                view()
+                    .on_press(|| drop(set_clipboard_text("plain")))
+                    .child(text("Plain")),
+            )
+    }
+
+    #[test]
+    fn clipboard_item_reports_none_plain_text_and_html_in_local_and_remote_scenes() {
+        let model = Arc::new(Model::default());
+        let remote_model = model.clone();
+        let remote = Arc::new(RemoteScene::new(move |step| {
+            answer(&remote_model, &step).unwrap()
+        }));
+
+        // Before `Model::set_up`, the clipboard is empty.
+        assert_eq!(model.clipboard_item(), None);
+        assert_eq!(Scene::clipboard_item(&*model), Ok(None));
+        assert_eq!(remote.clipboard_item(), Ok(None));
+
+        // After `Model::set_up` with no initial clipboard, it stays empty.
+        model.set_up(
+            Vec::new(),
+            false,
+            nsh_dev::protocol::TestEnvironment::default(),
+            Arc::new(|_| {}),
+        );
+
+        let mut config = EngineConfig::new(crate::windowed_root::<ClipboardCopier>());
+        model.set_up_engine(&mut config);
+        let (engine, batches) = crate::start(config).unwrap();
+        model.engine_started(engine.control());
+        let feeding = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                feeding.apply(&batch);
+            }
+        });
+
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+        let local_agent = Agent::new(
+            model.clone(),
+            Box::new(Fake(engine.control(), Arc::default(), Some(model.clone()))),
+        );
+        let remote_agent = Agent::new(
+            remote.clone(),
+            Box::new(Fake(engine.control(), Arc::default(), Some(model.clone()))),
+        );
+        assert_eq!(local_agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+
+        assert_eq!(model.clipboard_item(), None);
+        for agent in [&local_agent, &remote_agent] {
+            assert_eq!(agent.take(TestStep::ClipboardItem), ok);
+            assert_eq!(
+                agent.take(TestStep::Scene {
+                    query: SceneQuery::ClipboardItem,
+                }),
+                ok
+            );
+        }
+
+        // Writing text + HTML keeps both formats on the test's MemoryClipboard.
+        assert_eq!(
+            local_agent.take(TestStep::Press {
+                selector: "Rich".into(),
+            }),
+            ok
+        );
+        let mut expected_rich = ClipboardItem::default();
+        expected_rich.text = "a b".into();
+        expected_rich.html = Some("<p>a <b>b</b></p>".into());
+        assert_eq!(model.clipboard_item(), Some(expected_rich));
+        for agent in [&local_agent, &remote_agent] {
+            assert_eq!(
+                agent.take(TestStep::Clipboard),
+                StepOutcome::Done {
+                    value: serde_json::json!("a b"),
+                }
+            );
+            assert_eq!(
+                agent.take(TestStep::ClipboardItem),
+                StepOutcome::Done {
+                    value: serde_json::json!({
+                        "text": "a b",
+                        "html": "<p>a <b>b</b></p>",
+                    }),
+                }
+            );
+            assert_eq!(
+                agent.take(TestStep::Scene {
+                    query: SceneQuery::ClipboardItem,
+                }),
+                StepOutcome::Done {
+                    value: serde_json::json!({
+                        "text": "a b",
+                        "html": "<p>a <b>b</b></p>",
+                    }),
+                }
+            );
+        }
+
+        // Writing plain text replaces the previous rich item and clears HTML.
+        assert_eq!(
+            local_agent.take(TestStep::Press {
+                selector: "Plain".into(),
+            }),
+            ok
+        );
+        let mut expected_plain = ClipboardItem::default();
+        expected_plain.text = "plain".into();
+        assert_eq!(model.clipboard_item(), Some(expected_plain));
+        for agent in [&local_agent, &remote_agent] {
+            assert_eq!(
+                agent.take(TestStep::Clipboard),
+                StepOutcome::Done {
+                    value: serde_json::json!("plain"),
+                }
+            );
+            assert_eq!(
+                agent.take(TestStep::ClipboardItem),
+                StepOutcome::Done {
+                    value: serde_json::json!({ "text": "plain" }),
+                }
+            );
+        }
+
+        // Seeded via `TestEnvironment::clipboard`, the item holds that text alone.
+        let mut seeded_env = nsh_dev::protocol::TestEnvironment::default();
+        seeded_env.clipboard = Some("seed".into());
+        model.set_up(Vec::new(), false, seeded_env, Arc::new(|_| {}));
+        let mut expected_seed = ClipboardItem::default();
+        expected_seed.text = "seed".into();
+        assert_eq!(model.clipboard_item(), Some(expected_seed));
+        for agent in [&local_agent, &remote_agent] {
+            assert_eq!(
+                agent.take(TestStep::ClipboardItem),
+                StepOutcome::Done {
+                    value: serde_json::json!({ "text": "seed" }),
+                }
+            );
+        }
+
+        drop(engine);
+    }
+
+    #[test]
+    fn wheel_routes_to_native_and_preserves_unsupported_and_no_mouse_errors() {
+        type RecordedWheels = Arc<Mutex<Vec<(Point<Points>, Point<Points>)>>>;
+
+        struct DesktopStub {
+            fake: Fake,
+            recorded: Option<RecordedWheels>,
+        }
+
+        impl Native for DesktopStub {
+            fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+                Some(Bounds::new(
+                    point(Points(id as f32 * 100.0), Points(10.0)),
+                    Size::new(Points(80.0), Points(40.0)),
+                ))
+            }
+            fn viewport(&self) -> Size<Points> {
+                self.fake.viewport()
+            }
+            fn mouse(&self) -> bool {
+                true
+            }
+            fn press(&self, at: Point<Points>) {
+                self.fake.press(at);
+            }
+            fn wheel(&self, at: Point<Points>, delta: Point<Points>) -> Result<(), String> {
+                match &self.recorded {
+                    Some(log) => {
+                        log.lock().unwrap().push((at, delta));
+                        Ok(())
+                    }
+                    None => self.fake.wheel(at, delta),
+                }
+            }
+            fn long_press(&self, at: Point<Points>, hold: Duration) {
+                self.fake.long_press(at, hold);
+            }
+            fn scroll(&self, at: Point<Points>, delta: Point<Points>) {
+                self.fake.scroll(at, delta);
+            }
+            fn drag(
+                &self,
+                from: Point<Points>,
+                to: Point<Points>,
+                options: DragOptions,
+            ) -> Result<(), String> {
+                self.fake.drag(from, to, options)
+            }
+            fn type_text(&self, text: &str) {
+                self.fake.type_text(text);
+            }
+            fn key(&self, key: Key) {
+                self.fake.key(key);
+            }
+            fn input_text(&self, id: NodeId) -> Option<String> {
+                self.fake.input_text(id)
+            }
+            fn back(&self) -> Result<(), String> {
+                self.fake.back()
+            }
+            fn answer_dialog(&self, label: Option<&str>) -> Result<(), String> {
+                self.fake.answer_dialog(label)
+            }
+            fn animating(&self) -> bool {
+                false
+            }
+            fn screenshot(&self) -> Result<Vec<u8>, String> {
+                Ok(Vec::new())
+            }
+            fn resize(&self, w: Points, h: Points) -> Result<(), String> {
+                self.fake.resize(w, h)
+            }
+            fn set_dark(&self, dark: bool) -> Result<(), String> {
+                self.fake.set_dark(dark)
+            }
+            fn quit(&self) {}
+        }
+
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+
+        // 1. Phone (`mouse() == false`) rejects with "no mouse".
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(Fake(engine.control(), Arc::default(), Some(model.clone()))),
+        );
+        let apply = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                apply.apply(&batch);
+            }
+        });
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        match agent.take(TestStep::Wheel {
+            selector: "Add".into(),
+            x: 0.0,
+            y: 120.0,
+        }) {
+            StepOutcome::Failed { message } => {
+                assert!(message.contains("no mouse"), "unexpected error: {message}");
+            }
+            other => panic!("expected phone failure, got {other:?}"),
+        }
+        drop(engine);
+
+        // 2. Desktop without `Native::wheel` rejects with the `unsupported_here` error.
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(DesktopStub {
+                fake: Fake(engine.control(), Arc::default(), Some(model.clone())),
+                recorded: None,
+            }),
+        );
+        let apply = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                apply.apply(&batch);
+            }
+        });
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        assert_eq!(
+            agent.take(TestStep::Wheel {
+                selector: "Add".into(),
+                x: 0.0,
+                y: 120.0,
+            }),
+            StepOutcome::Failed {
+                message: crate::failure::unsupported_here(
+                    "wheel",
+                    "it runs headless and on Windows for now",
+                ),
+            }
+        );
+        drop(engine);
+
+        // 3. Desktop supporting `Native::wheel` forwards view center and signed deltas.
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(DesktopStub {
+                fake: Fake(engine.control(), Arc::default(), Some(model.clone())),
+                recorded: Some(recorded.clone()),
+            }),
+        );
+        let apply = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                apply.apply(&batch);
+            }
+        });
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        let (add_id, _) = agent.find("Add", "view", PickTarget::View).unwrap();
+        assert_eq!(
+            agent.take(TestStep::Wheel {
+                selector: "Add".into(),
+                x: 0.0,
+                y: 120.0,
+            }),
+            ok
+        );
+        assert_eq!(
+            agent.take(TestStep::Wheel {
+                selector: "Add".into(),
+                x: -12.5,
+                y: -48.25,
+            }),
+            ok
+        );
+        let log = recorded.lock().unwrap();
+        assert_eq!(
+            *log,
+            vec![
+                (
+                    point(Points(add_id as f32 * 100.0 + 40.0), Points(30.0)),
+                    point(Points(0.0), Points(120.0))
+                ),
+                (
+                    point(Points(add_id as f32 * 100.0 + 40.0), Points(30.0)),
+                    point(Points(-12.5), Points(-48.25))
+                ),
+            ]
+        );
+        drop(engine);
+    }
+
+    #[test]
+    fn test_setup_viewport_overrides_first_normal_window_default_size() {
+        use nsh_core::{
+            Command, MountItem,
+            desktop::{DesktopCommand, WindowKind},
+            element::{Root, desktop::window},
+            platform::{Idiom, Os},
+        };
+        use nsh_dev::protocol::TestEnvironment;
+
+        #[component]
+        fn DesktopWindows() -> impl IntoElement {
+            view()
+                .child(
+                    window()
+                        .id("splash")
+                        .kind(WindowKind::Popup)
+                        .default_size(Size::new(Points(400.0), Points(300.0)))
+                        .content(view),
+                )
+                .child(
+                    window()
+                        .id("main")
+                        .default_size(Size::new(Points(1280.0), Points(820.0)))
+                        .content(view),
+                )
+                .child(
+                    window()
+                        .id("aside")
+                        .default_size(Size::new(Points(420.0), Points(280.0)))
+                        .content(view),
+                )
+        }
+
+        let opened_sizes = |viewport: Option<[f32; 2]>| {
+            let model = Model::default();
+            let mut environment = TestEnvironment::default();
+            environment.viewport = viewport;
+            model.set_up(Vec::new(), false, environment, Arc::new(|_| {}));
+
+            let mut config = EngineConfig::new(Root::of::<DesktopWindows>());
+            config.environment.os = Os::Windows;
+            config.environment.idiom = Idiom::Desktop;
+            model.set_up_engine(&mut config);
+
+            let (engine, batches) = crate::start(config).unwrap();
+            let batch = batches.recv_timeout(Duration::from_secs(5)).unwrap();
+            let sizes: Vec<(String, Option<Size<Points>>)> = batch
+                .items
+                .into_iter()
+                .filter_map(|item| match item {
+                    MountItem::Command {
+                        command: Command::Desktop(desktop),
+                        ..
+                    } => match *desktop {
+                        DesktopCommand::OpenWindow(open) => {
+                            Some((open.options.id, open.options.default_size))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            drop(engine);
+            sizes
+        };
+
+        assert_eq!(
+            opened_sizes(Some([900.0, 600.0])),
+            vec![
+                (
+                    "splash".into(),
+                    Some(Size::new(Points(400.0), Points(300.0)))
+                ),
+                ("main".into(), Some(Size::new(Points(900.0), Points(600.0)))),
+                (
+                    "aside".into(),
+                    Some(Size::new(Points(420.0), Points(280.0)))
+                ),
+            ]
+        );
+        assert_eq!(
+            opened_sizes(None),
+            vec![
+                (
+                    "splash".into(),
+                    Some(Size::new(Points(400.0), Points(300.0)))
+                ),
+                (
+                    "main".into(),
+                    Some(Size::new(Points(1280.0), Points(820.0)))
+                ),
+                (
+                    "aside".into(),
+                    Some(Size::new(Points(420.0), Points(280.0)))
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_picker_answers_image_and_file_picks_through_agent() {
+        use nsh_core::{
+            Command, MountItem,
+            file_dialog::FileFilter,
+            geometry::{DevicePixels, Percentage},
+            picker::{FilePickRequest, PickFormat, PickRequest, PickedStatus},
+        };
+        use nsh_dev::protocol::{TestPick, TestPickFilter, TestPickFormat, TestPickedFile};
+
+        #[component]
+        fn PickerApp() -> impl IntoElement {
+            let shown = signal(String::from("none"));
+            view()
+                .child(text(move || shown.get()))
+                .child(
+                    view()
+                        .on_press(move || {
+                            let mut request = PickRequest::new(true, 2);
+                            request.max_dimension = Some(DevicePixels(512));
+                            request.quality = Some(Percentage(0.8));
+                            request.format = PickFormat::Current;
+                            let files = pick_images(request);
+                            spawn(async move {
+                                let files = files.await;
+                                let summary: Vec<String> = files
+                                    .iter()
+                                    .map(|f| {
+                                        format!(
+                                            "{} {} {}x{} {}",
+                                            f.name,
+                                            f.mime,
+                                            f.size.width.0,
+                                            f.size.height.0,
+                                            f.data.len()
+                                        )
+                                    })
+                                    .collect();
+                                shown.set(format!("images:{}:{}", files.len(), summary.join(", ")));
+                            });
+                        })
+                        .child(text("Pick images")),
+                )
+                .child(
+                    view()
+                        .on_press(move || {
+                            let request = FilePickRequest::new(true, 3)
+                                .filter(FileFilter::new("Notes", ["md", "txt"]))
+                                .max_size(8);
+                            let files = pick_files(request);
+                            spawn(async move {
+                                let files = files.await;
+                                let summary: Vec<String> = files
+                                    .iter()
+                                    .map(|f| {
+                                        let status = match f.status {
+                                            PickedStatus::Read => "read",
+                                            PickedStatus::TooLarge => "too_large",
+                                            _ => "other",
+                                        };
+                                        format!("{} {} {} {}", f.name, f.mime, status, f.len)
+                                    })
+                                    .collect();
+                                shown.set(format!("files:{}:{}", files.len(), summary.join(", ")));
+                            });
+                        })
+                        .child(text("Pick files")),
+                )
+        }
+
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+        let model = Arc::new(Model::default());
+        model.set_up(
+            Vec::new(),
+            false,
+            nsh_dev::protocol::TestEnvironment::default(),
+            Arc::new(|_| {}),
+        );
+        let mut config = EngineConfig::new(crate::windowed_root::<PickerApp>());
+        model.set_up_engine(&mut config);
+        let (engine, batches) = crate::start(config).unwrap();
+        model.engine_started(engine.control());
+
+        let saw_platform_pick = Arc::new(AtomicBool::new(false));
+        let apply = model.clone();
+        let saw = saw_platform_pick.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                if batch.items.iter().any(|item| {
+                    matches!(
+                        item,
+                        MountItem::Command {
+                            command: Command::PickImages { .. } | Command::PickFiles { .. },
+                            ..
+                        }
+                    )
+                }) {
+                    saw.store(true, Ordering::SeqCst);
+                }
+                apply.apply(&batch);
+            }
+        });
+
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(Fake(engine.control(), Arc::default(), Some(model.clone()))),
+        );
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+
+        // Answering before any pick is requested fails cleanly.
+        assert_eq!(
+            agent.take(TestStep::AnswerPick { files: Vec::new() }),
+            StepOutcome::Failed {
+                message: "no pick to answer".into(),
+            }
+        );
+
+        // 1. Pick images: request is recorded and held pending without reaching the platform.
+        assert_eq!(
+            agent.take(TestStep::Press {
+                selector: "Pick images".into(),
+            }),
+            ok
+        );
+        let expected_images = TestPick::Images {
+            limit: 2,
+            max_dimension: Some(512),
+            quality: Some(0.8),
+            format: TestPickFormat::Current,
+        };
+        assert_eq!(
+            agent.take(TestStep::PendingPick),
+            StepOutcome::Done {
+                value: serde_json::to_value(&expected_images).unwrap(),
+            }
+        );
+
+        // A 3x2 PNG header.
+        let png = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0,
+            0, 0, 3, 0, 0, 0, 2, 8, 6, 0, 0, 0,
+        ];
+        assert_eq!(
+            agent.take(TestStep::AnswerPick {
+                files: vec![TestPickedFile::new("photo.png", "image/png", png.clone())],
+            }),
+            ok
+        );
+        assert_eq!(agent.take(TestStep::PendingPick), ok);
+        let StepOutcome::Done { value } = agent.take(TestStep::Texts) else {
+            panic!("texts failed");
+        };
+        let texts: Vec<String> = serde_json::from_value(value).unwrap();
+        assert!(
+            texts.contains(&format!("images:1:photo.png image/png 3x2 {}", png.len())),
+            "unexpected texts: {texts:?}"
+        );
+
+        // 2. Pick files: normal file + oversized file (enforced by core `finish_files`).
+        assert_eq!(
+            agent.take(TestStep::Press {
+                selector: "Pick files".into(),
+            }),
+            ok
+        );
+        let expected_files = TestPick::Files {
+            limit: 3,
+            filters: vec![TestPickFilter::new("Notes", ["md", "txt"])],
+            max_size: Some(8),
+        };
+        assert_eq!(
+            agent.take(TestStep::PendingPick),
+            StepOutcome::Done {
+                value: serde_json::to_value(&expected_files).unwrap(),
+            }
+        );
+        assert_eq!(
+            agent.take(TestStep::AnswerPick {
+                files: vec![
+                    TestPickedFile::new("note.txt", "", b"hello".to_vec()),
+                    TestPickedFile::new("big.md", "", vec![b'x'; 12]),
+                ],
+            }),
+            ok
+        );
+        let StepOutcome::Done { value } = agent.take(TestStep::Texts) else {
+            panic!("texts failed");
+        };
+        let texts: Vec<String> = serde_json::from_value(value).unwrap();
+        assert!(
+            texts.contains(&String::from(
+                "files:2:note.txt text/plain read 5, big.md text/markdown too_large 12"
+            )),
+            "unexpected texts: {texts:?}"
+        );
+
+        // 3. Cancel pick by answering with an empty list.
+        assert_eq!(
+            agent.take(TestStep::Press {
+                selector: "Pick images".into(),
+            }),
+            ok
+        );
+        assert_eq!(agent.take(TestStep::AnswerPick { files: Vec::new() }), ok);
+        let StepOutcome::Done { value } = agent.take(TestStep::Texts) else {
+            panic!("texts failed");
+        };
+        let texts: Vec<String> = serde_json::from_value(value).unwrap();
+        assert!(
+            texts.contains(&String::from("images:0:")),
+            "unexpected texts: {texts:?}"
+        );
+
+        // All three picks were recorded in order and no OS pick command was emitted.
+        assert_eq!(
+            agent.take(TestStep::Picks),
+            StepOutcome::Done {
+                value: serde_json::to_value(vec![
+                    expected_images.clone(),
+                    expected_files,
+                    expected_images,
+                ])
+                .unwrap(),
+            }
+        );
+        assert!(
+            !saw_platform_pick.load(Ordering::SeqCst),
+            "no native picker command should reach the platform during tests"
+        );
+        drop(engine);
+    }
+
+    #[test]
+    fn picker_remote_scene_queue_and_reload_behavior() {
+        use std::task::{Context, Poll, Wake, Waker};
+
+        use nsh_core::{
+            ImageData,
+            file_dialog::FileFilter,
+            geometry::DevicePixels,
+            picker::{FilePickRequest, Pick, PickRequest, PickedFile, PickedStatus},
+        };
+
+        struct FlagWake(AtomicBool);
+        impl Wake for FlagWake {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Before `set_up` (attached session), `set_up_engine` leaves `config.picker` untouched.
+        let model = Arc::new(Model::default());
+        let mut config = EngineConfig::new(crate::windowed_root::<Tally>());
+        model.set_up_engine(&mut config);
+        assert!(config.picker.is_none());
+        assert!(model.picks().is_empty());
+        assert!(model.pending_pick().is_none());
+        assert_eq!(
+            model.answer_pick(Vec::new()),
+            Err("no pick to answer".into())
+        );
+
+        // After `set_up`, `set_up_engine` installs `TestPicker`.
+        model.set_up(
+            Vec::new(),
+            false,
+            nsh_dev::protocol::TestEnvironment::default(),
+            Arc::new(|_| {}),
+        );
+        model.set_up_engine(&mut config);
+        let picker = config.picker.clone().expect("test picker installed");
+
+        // Queue two picks in FIFO order.
+        let first_req = PickRequest::new(true, 4);
+        let second_req = FilePickRequest::new(false, 1)
+            .filter(FileFilter::new("PDF", ["pdf"]))
+            .max_size(1024);
+        let mut first_fut = picker.pick_images(first_req);
+        let _second_fut = picker.pick_files(second_req.clone());
+
+        let woke = Arc::new(FlagWake(AtomicBool::new(false)));
+        let waker = Waker::from(woke.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(first_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Drive `RemoteScene` directly over `answer(&model, &step)` (the web host path).
+        let answering = model.clone();
+        let remote = RemoteScene::new(move |step| {
+            answer(&answering, &step).expect("model answers pick steps")
+        });
+        assert_eq!(
+            remote.picks().unwrap(),
+            vec![Pick::Images(first_req), Pick::Files(second_req.clone())]
+        );
+        assert_eq!(
+            remote.pending_pick().unwrap(),
+            Some(Pick::Images(first_req))
+        );
+
+        // Answer the first pick; verify waker fired and metadata survived the wire round-trip.
+        let mut reply = PickedFile::default();
+        reply.name = "shot.png".into();
+        reply.mime = "image/png".into();
+        reply.data = ImageData::new(vec![1, 2, 3, 4]);
+        reply.size = Size::new(DevicePixels(16), DevicePixels(9));
+        reply.last_modified =
+            Some(std::time::UNIX_EPOCH + Duration::from_millis(1_700_000_000_500));
+        reply.len = 4;
+        reply.status = PickedStatus::Read;
+        remote.answer_pick(vec![reply]).unwrap();
+        assert!(
+            woke.0.load(Ordering::SeqCst),
+            "answering wakes the pick task"
+        );
+
+        let Poll::Ready(resolved) = first_fut.as_mut().poll(&mut cx) else {
+            panic!("first pick future should now be ready");
+        };
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].name, "shot.png");
+        assert_eq!(resolved[0].mime, "image/png");
+        assert_eq!(resolved[0].data.bytes(), &[1, 2, 3, 4]);
+        assert_eq!(
+            resolved[0].size,
+            Size::new(DevicePixels(16), DevicePixels(9))
+        );
+        assert_eq!(
+            resolved[0].last_modified,
+            Some(std::time::UNIX_EPOCH + Duration::from_millis(1_700_000_000_500))
+        );
+        assert_eq!(resolved[0].len, 4);
+        assert_eq!(resolved[0].status, PickedStatus::Read);
+
+        // Second pick is now at the front of the queue.
+        assert_eq!(
+            remote.pending_pick().unwrap(),
+            Some(Pick::Files(second_req))
+        );
+
+        // Reloading the engine clears stale unanswered picks while preserving recorded history.
+        let mut reloaded = EngineConfig::new(crate::windowed_root::<Tally>());
+        model.set_up_engine(&mut reloaded);
+        assert!(reloaded.picker.is_some());
+        assert_eq!(remote.pending_pick().unwrap(), None);
+        assert_eq!(remote.picks().unwrap().len(), 2);
     }
 }
 

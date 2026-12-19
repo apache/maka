@@ -138,9 +138,11 @@ impl Runs {
     /// replaces it when it ends.
     pub fn mutate(&mut self) -> ResourceState {
         self.has_value = true;
-        if !self.running {
-            self.state = ResourceState::Ready;
-        }
+        self.state = if self.running {
+            ResourceState::Refreshing
+        } else {
+            ResourceState::Ready
+        };
         self.state
     }
 
@@ -211,5 +213,16 @@ mod tests {
         assert_eq!(runs.resolve(run), Some(Ready));
         assert_eq!(Run::from_bits(run.to_bits()), run);
         assert_eq!(Errored.name(), "errored");
+    }
+
+    #[test]
+    fn a_value_set_during_a_first_load_makes_it_a_refresh() {
+        let mut runs = Runs::default();
+        let (run, state) = runs.start();
+        assert_eq!(state, Pending);
+        // A value and a load running is `Refreshing`, not `Pending`.
+        assert_eq!(runs.mutate(), Refreshing);
+        assert_eq!(runs.state(), Refreshing);
+        assert_eq!(runs.resolve(run), Some(Ready));
     }
 }

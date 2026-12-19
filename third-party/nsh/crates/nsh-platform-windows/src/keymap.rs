@@ -19,13 +19,13 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nsh_core::{
-    EventKind, EventPayload, PayloadValue, ROOT_ID,
+    EventKind, EventPayload, NodeId, PayloadValue, ROOT_ID,
     keymap::{Key, KeyFocus, KeyMatch, Keymap, Keystroke, Modifiers},
     platform::Os,
 };
-use windows::Win32::UI::{
-    Input::KeyboardAndMouse::GetFocus,
-    WindowsAndMessaging::{MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, WM_CHAR, WM_SYSCHAR},
+use windows::Win32::{
+    Foundation::HWND,
+    UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, WM_CHAR, WM_SYSCHAR},
 };
 
 use crate::{input::KeyEvent, surface::Surface};
@@ -78,7 +78,7 @@ pub(crate) fn for_focus_copy(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         );
     }
     if found.consumed() && event.translated {
-        drop_char(surface);
+        drop_char(surface, surface.input_root().id());
     }
     found.consumed()
 }
@@ -97,6 +97,10 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     }
     // Only the bindings of the window the key is in (and JS's) take it.
     let window = surface.input_root().id();
+    // Flush RichEdit notifications still waiting on `NOTES_LATER` (such as a
+    // TSF/IME commit outside a window message) so `ChangeText` / `Composition`
+    // / `Selection` reach the engine ahead of `KeyCommand`.
+    crate::text_input::flush_focused_in(surface, window);
     if crate::text_input::composing_focused_in(surface, window) {
         return false;
     }
@@ -108,6 +112,30 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     let found = keystroke.map_or(KeyMatch::None, |keystroke| {
         table.find_at(window, keystroke, editing, control, event.repeat)
     });
+    // Copy and Select All act on the text selected around a focused field
+    // (an Editor's sink) rather than by the focus' bindings of their keys:
+    // the user selected it after the field's own text (nsh#6663). A key the
+    // field edits or selects by (typing, Shift+Left, the editor's own
+    // bindings) makes the field's text the newer: the selection around it
+    // goes.
+    if keystroke.is_some() && crate::text_input::copies_around(surface, window) {
+        if matches!(found, KeyMatch::Fire(_)) && is_text_command(event) {
+            let done =
+                crate::text::key(surface, event) || crate::selectable_view::key(surface, event);
+            if done && event.translated {
+                drop_char(surface, window);
+            }
+            return done;
+        }
+        let edits = match found.fired() {
+            Some(id) => table.bindings().iter().any(|b| b.id == id && b.for_focus),
+            None => !crate::keyboard::holds_shortcut(event),
+        };
+        if edits && !is_text_command(event) {
+            crate::text::clear_selected();
+            crate::selectable_view::clear();
+        }
+    }
     if let Some(id) = found.fired() {
         surface.event(
             ROOT_ID,
@@ -127,9 +155,20 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         // was never translated (a captured private message, input
         // synthesized in the backend) queued none, and anything found
         // would be someone else's.
-        drop_char(surface);
+        drop_char(surface, window);
     }
     found.consumed()
+}
+
+/// Whether `event` is Copy's or Select All's key (Ctrl+C, Ctrl+Insert,
+/// Ctrl+A), which selected text answers ([`crate::text::key`],
+/// [`crate::selectable_view::key`]).
+fn is_text_command(event: &KeyEvent) -> bool {
+    const VK_A: u16 = 0x41;
+    const VK_C: u16 = 0x43;
+    const VK_INSERT: u16 = 0x2D;
+    let m = event.modifiers;
+    m.ctrl && !m.shift && !m.alt && !m.meta && matches!(event.vk, VK_A | VK_C | VK_INSERT)
 }
 
 /// What the bindings of typed characters do with a key no binding took:
@@ -143,24 +182,19 @@ fn typed(
     surface: &Surface,
     table: &Keymap,
     event: &KeyEvent,
-    window: nsh_core::NodeId,
+    window: NodeId,
     editing: bool,
 ) -> KeyMatch {
     if !event.translated || event.sys || event.vk == VK_PROCESSKEY {
         return KeyMatch::None;
     }
+    let Some(hwnd) = keyboard_window(surface, window) else {
+        return KeyMatch::None;
+    };
     let mut msg = MSG::default();
     // SAFETY: a look at this thread's queue (no removal), with a local out
     // value.
-    let queued = unsafe {
-        PeekMessageW(
-            &mut msg,
-            Some(keyboard_window(surface)),
-            WM_CHAR,
-            WM_CHAR,
-            PM_NOREMOVE,
-        )
-    };
+    let queued = unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_NOREMOVE) };
     let Some(text) = queued
         .as_bool()
         .then(|| typed_text(msg.wParam.0 as u16))
@@ -212,11 +246,11 @@ fn typed_modifiers(m: crate::input::Modifiers) -> Modifiers {
     }
 }
 
-/// Removes the characters `TranslateMessage` queued for the consumed key:
-/// in the window that has the keyboard (the main one or a window of the
-/// app's own; every window's keys go through the app's keymap).
-pub(crate) fn drop_char(surface: &Surface) {
-    let hwnd = keyboard_window(surface);
+/// Removes the characters `TranslateMessage` queued for the consumed key.
+pub(crate) fn drop_char(surface: &Surface, window: NodeId) {
+    let Some(hwnd) = keyboard_window(surface, window) else {
+        return;
+    };
     let mut msg = MSG::default();
     for kind in [WM_CHAR, WM_SYSCHAR] {
         // SAFETY: a plain call with a local out value, for a window of
@@ -227,16 +261,15 @@ pub(crate) fn drop_char(surface: &Surface) {
     }
 }
 
-/// The window whose queue `TranslateMessage` queued the character in: the
-/// window that has the keyboard, else the surface's.
-fn keyboard_window(surface: &Surface) -> windows::Win32::Foundation::HWND {
-    // SAFETY: a plain query of this thread's focus.
-    let focus = unsafe { GetFocus() };
-    if focus.is_invalid() {
+/// `TranslateMessage` posts to the key's window. Focus can already be
+/// elsewhere by dispatch. A null HWND would search the whole thread.
+fn keyboard_window(surface: &Surface, window: NodeId) -> Option<HWND> {
+    let hwnd = if window == ROOT_ID {
         surface.hwnd()
     } else {
-        focus
-    }
+        crate::app_window::hwnd_of(surface, window)?
+    };
+    (!hwnd.is_invalid()).then_some(hwnd)
 }
 
 /// The keystroke of a key down.
@@ -372,7 +405,7 @@ mod tests {
 
         // AltGr+0 (e.g. `}` on DE/Nordic or `@` on FR) must neither fire `ctrl+alt+0`
         // nor drop its queued `WM_CHAR`.
-        let hwnd = super::keyboard_window(surface);
+        let hwnd = super::keyboard_window(surface, ROOT_ID).expect("host hwnd");
         // SAFETY: posts a test WM_CHAR to this thread's own window.
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_CHAR, WPARAM('}' as usize), LPARAM(0));

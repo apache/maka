@@ -279,6 +279,28 @@ define_class!(
             self.with_mounter(|m| m.frame());
         }
 
+        /// A scroll view's pan changed state, after UIKit moved the view for
+        /// it: the scroll view around may take the drag on
+        /// ([`crate::scroll_handoff`]).
+        #[unsafe(method(scrollPanned:))]
+        fn scroll_panned(&self, pan: &UIPanGestureRecognizer) {
+            let Some(view) = pan.view() else { return };
+            let id = view.tag() as NodeId;
+            let step = match self.ivars().mounter.get(self.mtm()).try_borrow_mut() {
+                Ok(mut m) => m.as_mut().and_then(|m| m.scroll_panned(id, pan)),
+                Err(_) => None,
+            };
+            let Some(step) = step else { return };
+            // Outside the mounter: each move reports through
+            // `scrollViewDidScroll:`.
+            for (scroll, to, animated) in &step.offsets {
+                scroll.setContentOffset_animated(*to, *animated);
+            }
+            for (scroll, kind) in &step.events {
+                self.scroll_event(scroll, *kind);
+            }
+        }
+
         #[unsafe(method(handlePan:))]
         fn handle_pan(&self, recognizer: &UIPanGestureRecognizer) {
             let Some(view) = recognizer.view() else { return };
@@ -616,12 +638,22 @@ define_class!(
             self.scroll_event(scroll, EventKind::ScrollEnd);
         }
 
+        /// A handed-on drag's glide ended ([`crate::scroll_handoff`]); other
+        /// animated scrolls report no end.
+        #[unsafe(method(scrollViewDidEndScrollingAnimation:))]
+        fn scroll_view_did_end_scrolling_animation(&self, scroll: &UIScrollView) {
+            if self.takes_handoff_glide(scroll) {
+                self.scroll_event(scroll, EventKind::MomentumEnd);
+                self.scroll_event(scroll, EventKind::ScrollEnd);
+            }
+        }
+
         #[unsafe(method(scrollViewWillBeginDragging:))]
         fn scroll_view_will_begin_dragging(&self, scroll: &UIScrollView) {
             // The scroll view takes the touches from JS responders.
             self.with_mounter(|m| m.cancel_touches());
             // Caught while gliding: the glide ended.
-            if scroll.isDecelerating() {
+            if scroll.isDecelerating() || self.takes_handoff_glide(scroll) {
                 self.scroll_event(scroll, EventKind::MomentumEnd);
             }
             self.scroll_event(scroll, EventKind::ScrollDragStart);
@@ -641,6 +673,11 @@ define_class!(
             let snapped = match self.ivars().mounter.get(self.mtm()).try_borrow() {
                 // UIKit's velocity is in points per millisecond.
                 Ok(m) => m.as_ref().and_then(|m| {
+                    // Held at its edge while the scroll view around takes the
+                    // drag on: no glide.
+                    if let Some(held) = m.handoff_holds(id) {
+                        return Some(held);
+                    }
                     let clamped = m.pan_scroll_offset(scroll, proposed);
                     if clamped != proposed { Some(clamped) } else { m.snap_target(id, velocity, proposed) }
                 }),
@@ -851,7 +888,8 @@ impl EventTarget {
         if !focused {
             self.ivars().keyboard.clear();
         }
-        self.with_mounter(move |m| m.view_focused(id, focused));
+        let direction = crate::component::direction();
+        self.with_mounter(move |m| m.view_focused(id, focused, direction));
         let kind = if focused {
             EventKind::Focus
         } else {
@@ -1158,6 +1196,16 @@ impl EventTarget {
     pub(crate) fn glide_stopped(&self, scroll: &UIScrollView) {
         self.scroll_event(scroll, EventKind::MomentumEnd);
         self.scroll_event(scroll, EventKind::ScrollEnd);
+    }
+
+    /// Whether `scroll` was gliding to the end of a handed-on drag; its
+    /// glide is over.
+    fn takes_handoff_glide(&self, scroll: &UIScrollView) -> bool {
+        let id = scroll.tag() as NodeId;
+        match self.ivars().mounter.get(self.mtm()).try_borrow_mut() {
+            Ok(mut m) => m.as_mut().is_some_and(|m| m.take_handoff_glide(id)),
+            Err(_) => false,
+        }
     }
 
     fn scroll_event(&self, scroll: &UIScrollView, event: EventKind) {

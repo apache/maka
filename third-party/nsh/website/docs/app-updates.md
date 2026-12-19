@@ -1,7 +1,7 @@
 ---
 title: App Updates
 description: "Let a packaged app update itself: from GitHub Releases or your own host, with signed manifests and verified downloads."
-order: 20.5
+order: 40
 group: delivery
 ---
 
@@ -108,7 +108,7 @@ opens the new version. The
 
 ```sh
 nsh package --target linux   # My-App-1.3.0-linux-x86_64.tar.gz
-nsh package --target macos   # My-App-1.3.0-macos-aarch64.tar.gz
+nsh package --target macos --sign "Developer ID Application: …"  # My-App-1.3.0-macos-aarch64.tar.gz
 nsh package --target windows # My-App-1.3.0-windows-x86_64.zip
 
 nsh update-manifest *.tar.gz *.zip \
@@ -180,11 +180,13 @@ device.
   what binds an update to the app. Apps sharing a signing key install whatever their `"updater"` source serves.
 - That this run is the package itself: an NSH module running inside another app cannot replace it.
 - An OTA package: its signature against `packages.roots`, the app id, a build newer than the running one
-  and than any the app ran before, the runtime it needs, its size and SHA-256.
+  and than any the app ran before, the runtime and the native code it needs (nshm and runtime parts, from the
+  manifest's entry before downloading and from the package after), its size and SHA-256.
 
-On macOS, `nsh package` signs ad hoc, which is fine to test, but Gatekeeper may stop it on other Macs. To distribute, sign
-the `.app` with your Developer ID, notarize it, and archive it again under the same name (`tar -czf <archive> <Name>.app`)
-before `nsh update-manifest`.
+On macOS, `nsh package` makes the update archive only of an app it signs (`--sign`): an unsigned app has none
+([Unsigned packages](./packaging.md#unsigned-packages)). `--sign -` signs ad hoc, which is fine to test, but Gatekeeper
+may stop it on other Macs. To distribute, sign the `.app` with your Developer ID, notarize it, and archive it again
+under the same name (`tar -czf <archive> <Name>.app`) before `nsh update-manifest`.
 
 ## Rust apps
 

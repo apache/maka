@@ -276,14 +276,27 @@ pub(crate) fn appearance_changed(surface: &Rc<Surface>) {
             .any(|w| w.as_ptr() == Rc::as_ptr(surface))
     });
     if watched {
-        if surface.appearance.get() == nsh_core::platform::Appearance::System {
+        if appearance(surface) == nsh_core::platform::Appearance::System {
             crate::popup::set_appearance(surface, None);
         }
         update(surface);
     }
 }
 
-/// The color scheme: the app's appearance, else the root view's.
+/// The appearance AppKit is given for the surface: the app's own
+/// (`nsh.json`, `setColorScheme`), else the embedding app's
+/// ([`crate::AppView::set_appearance`]), else `System`: the host window's.
+pub(crate) fn appearance(surface: &Surface) -> nsh_core::platform::Appearance {
+    use nsh_core::platform::Appearance;
+    match (surface.appearance.get(), surface.host_dark.get()) {
+        (Appearance::System, Some(true)) => Appearance::Dark,
+        (Appearance::System, Some(false)) => Appearance::Light,
+        (appearance, _) => appearance,
+    }
+}
+
+/// The color scheme: the app's appearance, else the embedding app's, else
+/// the root view's.
 pub(crate) fn color_scheme(surface: &Surface) -> ColorScheme {
     let system = if surface
         .root
@@ -297,7 +310,7 @@ pub(crate) fn color_scheme(surface: &Surface) -> ColorScheme {
     } else {
         ColorScheme::Light
     };
-    surface.appearance.get().resolve(system)
+    appearance(surface).resolve(system)
 }
 
 /// Starts following the system's settings.
@@ -419,7 +432,8 @@ fn install(mtm: MainThreadMarker) {
     let screens = RcBlock::new(|_: NonNull<NSNotification>| screens_changed());
     // Another app came in front (or this one hid): the keys held are no
     // longer held, and their releases may never come. No release is made
-    // up for them.
+    // up for them. Retained pointer ownership and hover also end so later
+    // commits do not repick stale coordinates while another app is in front.
     let resigned = RcBlock::new(|_: NonNull<NSNotification>| {
         let far = nsh_core::geometry::point(
             nsh_core::geometry::Points(-1.0e6),
@@ -428,6 +442,7 @@ fn install(mtm: MainThreadMarker) {
         for surface in surfaces() {
             surface.control(|c| c.press_beyond_root(far));
             crate::keyboard::deactivated(&surface);
+            crate::input::app_deactivated(&surface);
         }
     });
     // SAFETY: as above.
@@ -540,11 +555,14 @@ fn trim_background(background: bool) {
 }
 
 /// Releases caches kept only to draw faster when the app is hidden or fully
-/// occluded: unleased decoded images (L4), idle text-raster surfaces and
-/// cached canvas shadows.
+/// occluded: unleased decoded images (L4), idle text-raster surfaces,
+/// cached canvas shadows and the bitmaps shader pictures are drawn into.
 fn trim_background_caches() {
     crate::text::trim_raster_pool();
     nsh_platform_apple::canvas_shadow::trim();
+    for surface in surfaces() {
+        crate::shader::trim(&surface.shaders);
+    }
     // Last, so the memory it hands back (`Budget::clear`) includes what the
     // trims above freed (as on iOS, #5117).
     nsh_core::image::budget().clear();
@@ -593,6 +611,13 @@ fn screens_changed() {
 /// ([`crate::AppView::set_locale`]): the system's settings are read again,
 /// with the host's over them.
 pub(crate) fn host_environment_changed(surface: &Surface) {
+    update(surface);
+}
+
+/// The embedding app set its appearance ([`crate::AppView::set_appearance`]):
+/// AppKit's views and the environment follow, unless the app set its own.
+pub(crate) fn host_appearance_changed(surface: &Surface) {
+    apply_appearance(surface);
     update(surface);
 }
 
@@ -793,7 +818,7 @@ fn follow_background(surface: &Surface) {
         surface.background.set(None);
         return;
     };
-    if surface.main_window.transparent() {
+    if surface.main_window.shows_through() {
         return;
     }
     crate::surface::quiet(|| layer.setBackgroundColor(Some(&crate::text::cg_color(color))));
@@ -836,8 +861,8 @@ fn preferred_languages(locale: Locale) -> Languages {
 
 /// The user's locale settings (`localeSettings()`): the preferred languages
 /// (`locale` alone when the list names none), the time zone, and System
-/// Settings' time format, first day of the week, measurement system and
-/// temperature unit, over the region's.
+/// Settings' time format, short date format, first day of the week,
+/// measurement system and temperature unit, over the region's.
 fn locale_settings(user_locale: Locale) -> LocaleSettings {
     let locale = NSLocale::currentLocale();
     let mut preferences = LocaleSettings::parse(&locale.localeIdentifier().to_string());
@@ -855,6 +880,9 @@ fn locale_settings(user_locale: Locale) -> LocaleSettings {
         && !preferences.hour_cycle.twelve_hour()
     {
         preferences.hour_cycle = HourCycle::H12;
+    }
+    if let Some(pattern) = nsh_platform_apple::locale::short_date_pattern(&locale) {
+        preferences.short_date_pattern = pattern;
     }
     // From 1 for Sunday to 7 for Saturday.
     let first = match NSCalendar::currentCalendar().firstWeekday() {
@@ -995,6 +1023,9 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         }),
         Command::Notification(command) => {
             surface.control(|c| crate::notifications::command(c, command))
+        }
+        Command::MediaSession(command) => {
+            surface.control(|c| crate::media_session::command(&surface.media_session, c, command))
         }
         Command::FileRequest { id, request } => {
             crate::file_requests::request(surface, *id, request)
@@ -1139,7 +1170,7 @@ pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platfo
 /// app's alone. `System` clears them all: they follow the host window's or
 /// the system's again.
 pub(crate) fn apply_appearance(surface: &Surface) {
-    let appearance = ns_appearance(surface.appearance.get());
+    let appearance = ns_appearance(appearance(surface));
     surface.root.ns().setAppearance(appearance.as_deref());
     crate::window::set_appearance(surface, appearance.as_deref());
     crate::popup::set_appearance(surface, appearance.as_deref());

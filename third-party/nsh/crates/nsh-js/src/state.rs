@@ -46,7 +46,7 @@ pub(crate) struct State {
     pub(crate) modules: ModuleTable,
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The state of each runtime (one context per runtime), for finalizers.
     static STATES: RefCell<FxHashMap<usize, usize>> = RefCell::default();
 }

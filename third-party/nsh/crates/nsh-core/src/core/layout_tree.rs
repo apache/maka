@@ -609,6 +609,12 @@ impl<C> LayoutTree<C> {
         }
     }
 
+    /// How many layout nodes there are.
+    #[cfg(test)]
+    pub(crate) fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
     #[cfg(test)]
     pub(crate) fn assert_aligned_invariants(&self) {
         let expected_count = self
@@ -1266,6 +1272,113 @@ impl<C> LayoutTree<C> {
         } else {
             output.size.width
         })
+    }
+
+    /// A detached copy of the subtree under `node`, to lay out at another
+    /// size ([`Self::layout_copy`]) without touching the original's layouts
+    /// or caches: the same styles (shared), holders laid out through as
+    /// they are, and leaves measured with `copy` of their contexts. A node
+    /// `leaf` gives a context for is copied as a leaf measured with it,
+    /// without what is under it. Returns each original with its copy,
+    /// `node` first, parents before their children. The copies have no
+    /// tags: no walk of the core's reaches them, and they are freed with
+    /// [`Self::remove_copy`].
+    pub(crate) fn copy_subtree(
+        &mut self,
+        node: NodeId,
+        mut copy: impl FnMut(&C) -> C,
+        mut leaf: impl FnMut(NodeId) -> Option<C>,
+    ) -> Vec<(NodeId, NodeId)> {
+        let mut pairs: Vec<(NodeId, NodeId)> = Vec::new();
+        // (original, the copy of its parent)
+        let mut pending = vec![(node, None::<NodeId>)];
+        while let Some((original, parent)) = pending.pop() {
+            let n = &self.nodes[key(original)];
+            let as_leaf = leaf(original);
+            let is_leaf = as_leaf.is_some();
+            let context = as_leaf.or_else(|| n.context.as_deref().map(&mut copy));
+            let mut c = LayoutNode::new(n.style.clone(), context);
+            c.role = n.role;
+            c.holder = n.holder;
+            c.unstyled = n.unstyled;
+            c.boxed = n.boxed;
+            c.aligned = n.aligned;
+            // What its parent gave the root: its copy is laid out with it
+            // ([`Self::layout_copy`]).
+            if parent.is_none() {
+                c.last = n.last.clone();
+            }
+            // Nothing above the copies reads what they answer.
+            c.measured = None;
+            if has_baseline(&c.style) {
+                self.baseline_nodes += 1;
+            }
+            let children = n.children.len();
+            let id = NodeId::from(self.nodes.insert(c));
+            if let Some(parent) = parent {
+                self.nodes[key(id)].parent = Link::to(parent);
+                self.nodes[key(parent)].children.push(id);
+            }
+            pairs.push((original, id));
+            if is_leaf {
+                continue;
+            }
+            let n = &self.nodes[key(original)];
+            // A child still waiting to be compacted away is not one.
+            let link = Link::to(original);
+            let start = pending.len();
+            pending.extend(
+                n.children
+                    .iter()
+                    .filter(|&&child| self.nodes.get(key(child)).is_some_and(|c| c.parent == link))
+                    .map(|&child| (child, Some(id))),
+            );
+            debug_assert!(pending.len() - start <= children);
+            // Popped in their order.
+            pending[start..].reverse();
+        }
+        pairs
+    }
+
+    /// Lays out the copy `node` ([`Self::copy_subtree`]) at `size` (its
+    /// border box), with what its original's parent gave it otherwise: its
+    /// subtree's layouts are read with [`Self::unrounded_layout`].
+    pub(crate) fn layout_copy<M>(&mut self, node: NodeId, size: Size<f32>, measure: M)
+    where
+        M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
+    {
+        let parent_size = self.nodes[key(node)]
+            .last
+            .as_ref()
+            .map_or(Size::NONE, |(input, _)| input.parent_size);
+        let input = LayoutInput {
+            run_mode: RunMode::PerformLayout,
+            sizing_mode: SizingMode::InherentSize,
+            axis: RequestedAxis::Both,
+            known_dimensions: size.map(Some),
+            known_dimensions_are_definite: Size {
+                width: true,
+                height: true,
+            },
+            parent_size,
+            available_space: size.map(AvailableSpace::Definite),
+            vertical_margins_are_collapsible: taffy::Line::FALSE,
+        };
+        let mut view = View {
+            tree: self,
+            measure,
+            framed: false,
+        };
+        view.compute_child_layout(node, input, None);
+    }
+
+    /// Frees the copies of [`Self::copy_subtree`].
+    pub(crate) fn remove_copy(&mut self, pairs: &[(NodeId, NodeId)]) {
+        // Parents first: a child's parent is gone, so removing it marks
+        // nothing dirty.
+        for &(_, copy) in pairs {
+            self.remove(copy);
+        }
     }
 
     /// Lays out the tree under `root` within `available`, measuring leaves

@@ -1,9 +1,13 @@
 // The JSX facade delegates node ownership, value reconciliation, prop
 // decoding and layout operations to Rust.
 const PLATFORM_PROPS = new Set(["ios", "android", "macos", "windows", "desktop", "web"]);
+// The element props a function may give (a development bundle's component
+// is its hot proxy's memo): followed as bound props.
+const FOLLOWED = new Set(["tooltip", "dragPreview"]);
 
 export function createDom(invoke, values, reactive, live, wake) {
   const handlers = new WeakMap(), owners = new WeakMap(), heldProps = new WeakMap(), platformKeys = new WeakMap();
+  const ownedNodes = new Map();
   let touches, measure, hot, platform, base;
   const prototype = Object.create(null);
   for (const name of ["focus", "blur", "clearSelection", "selectAll", "scrollTo", "zoomTo", "scrollToIndex", "scrollToEnd", "reveal", "reload", "goBack", "goForward", "stopLoading", "injectJavaScript", "postMessage", "insertText", "commitComposition", "sendInput", "load", "seek", "captureFrame"]) {
@@ -28,16 +32,47 @@ export function createDom(invoke, values, reactive, live, wake) {
   prototype.measure = function () { return measure(this); };
   prototype.measureScrollPosition = function () { return measure(this, "scrollPosition"); };
   const finalizers = new FinalizationRegistry(id => {
-    if (live()) { invoke(307, [id]); values.nodes.delete(id); wake(); }
+    if (live() && !values.closed) { invoke(307, [id]); values.nodes.delete(id); wake(); }
   });
+  values.releaseNode = id => {
+    const target = values.nodes.get(id)?.deref();
+    values.nodes.delete(id);
+    if (target) {
+      finalizers.unregister(target);
+      handlers.delete(target);
+      heldProps.delete(target);
+      owners.delete(target);
+      platformKeys.delete(target);
+    }
+  };
   const node = (id, text = false) => {
     const existing = values.nodes.get(id)?.deref();
     if (existing) return existing;
     const value = Object.create(prototype);
     values.nodeIds.set(value, id);
-    owners.set(value, reactive.getOwner());
+    const owner = reactive.getOwner();
+    owners.set(value, owner);
     values.nodes.set(id, new WeakRef(value));
-    if (id !== 1) finalizers.register(value, id);
+    if (id !== 1) {
+      finalizers.register(value, id, value);
+      if (owner && typeof reactive.cleanup === "function") {
+        // Nodes created under a reactive owner (including a re-running
+        // renderEffect/memo) are marked disposed on cleanup and released once
+        // detached and the outermost call unwinds; caching and re-inserting
+        // such a node across batches is therefore rejected as a released node.
+        const key = values.accessorKey ? values.accessorKey(owner[0], owner[1]) : `${owner[0]}:${owner[1]}`;
+        let list = ownedNodes.get(key);
+        if (!list) {
+          list = [];
+          ownedNodes.set(key, list);
+          reactive.cleanup(() => {
+            ownedNodes.delete(key);
+            if (live() && !values.closed && list.length) invoke(317, [list]);
+          });
+        }
+        list.push(id);
+      }
+    }
     return value;
   };
   values.makeNode = node;
@@ -64,10 +99,10 @@ export function createDom(invoke, values, reactive, live, wake) {
     if (touches?.isProp(name)) { touches.set(node,name,value,owners.get(node)); return; }
     if (name === "panActivation") touches?.gate(node,value);
     if (name === "ref") { ref(value, node); return; }
-    // A `tooltip` given by a function (in a development bundle an app's
-    // component is its hot proxy's memo) follows what it gives, as QuickJS'
-    // renderer does (`followed` in nsh-js' `dom.rs`).
-    if (name === "tooltip" && typeof value === "function") { bindProp(node, name, value); return; }
+    // A `tooltip` or `dragPreview` given by a function (in a development
+    // bundle an app's component is its hot proxy's memo) follows what it
+    // gives, as QuickJS' renderer does (`followed` in nsh-js' `dom.rs`).
+    if (FOLLOWED.has(name) && typeof value === "function") { bindProp(node, name, value); return; }
     if (/^on[A-Z]/.test(name)) {
       let events = handlers.get(node);
       if (!events) handlers.set(node, events = new Map());
@@ -91,7 +126,7 @@ export function createDom(invoke, values, reactive, live, wake) {
   // had and this one has not unset; the other platforms' are ignored, as
   // QuickJS' renderer does (`platform_props` in nsh-js' `dom.rs`). An
   // unchanged key is set again only when it is a followed `tooltip`
-  // function or a base prop of the same name wrote over it.
+  // function (or `dragPreview`) or a base prop of the same name wrote over it.
   const platformProps = (node, name, value) => {
     const previous = heldProps.get(node)?.get(name);
     hold(node, name, value);
@@ -102,7 +137,7 @@ export function createDom(invoke, values, reactive, live, wake) {
     const set = (key, value) => {
       const full = name === "windows" ? `windows.${key}` : key;
       const same = Object.hasOwn(old, key) && old[key] === value;
-      if (same && keys.get(full) === false && !(key === "tooltip" && typeof value === "function")) return;
+      if (same && keys.get(full) === false && !(FOLLOWED.has(key) && typeof value === "function")) return;
       prop(node, full, value);
       if (value === undefined) keys.delete(full); else keys.set(full, false);
     };
@@ -141,9 +176,12 @@ export function createDom(invoke, values, reactive, live, wake) {
   // As QuickJS's insert (Solid's insertExpression): a returned function gets
   // an effect of its own and each function of an array a memo of its own;
   // tracked by the outer effect, what they read would make the components again.
-  const insert = (parent, value, before = null) => {
+  const insertInto = (parent, value, before = null, clear = false) => {
     let previous = [];
     const show = value => { previous = call(308, [parent, value, previous, before]); };
+    if (clear && typeof reactive.cleanup === "function") {
+      reactive.cleanup(() => { if (live() && previous.length) show(null); });
+    }
     const run = value => {
       if (typeof value === "function") {
         value = value();
@@ -154,6 +192,7 @@ export function createDom(invoke, values, reactive, live, wake) {
     };
     reactive.renderEffect(() => run(value));
   };
+  const insert = (parent, value, before = null) => insertInto(parent, value, before, false);
   const append = (parent, child) => {
     if (values.nodeIds.has(child)) call(302, [parent, child, null]);
     else insert(parent, child);
@@ -276,7 +315,7 @@ export function createDom(invoke, values, reactive, live, wake) {
         release?.();
       };
       const input = props !== null && (typeof props === "object" || typeof props === "function") ? props : {};
-      reactive.root(release => { stop = release; dispose = unmount; insert(root, component(App, input)); });
+      reactive.root(release => { stop = release; dispose = unmount; insertInto(root, component(App, input), null, true); });
       hot?.rendered(App, unmount);
       return unmount;
     },

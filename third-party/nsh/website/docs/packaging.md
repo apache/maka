@@ -1,15 +1,15 @@
 ---
 title: Packaging
 description: Build installable TSX and Rust apps with nsh package for iOS devices, the iOS simulator, Android, macOS, Windows, Linux and the web, with app metadata, icons, signing and distribution outside the stores.
-order: 19
+order: 10
 group: publishing
 ---
 
 # Packaging
 
 `nsh package` turns an app into something you can install: a `.app` for the iOS simulator, a signed `.ipa` for iOS
-devices, a signed `.apk` or `.aab` (Android App Bundle, for Google Play) for Android, a signed `.app` (ad hoc without
-`--sign`) for macOS, a directory and `.tar.gz` for Linux, a directory, `.zip` and installer (`<Name>-setup.exe`, with Inno Setup) for Windows, or a static site for the web. It needs no Xcode project and no Gradle.
+devices, a signed `.apk` or `.aab` (Android App Bundle, for Google Play) for Android, a `.app` for macOS (signed
+with `--sign`, unsigned without it), a directory and `.tar.gz` for Linux, a directory, `.zip` and installer (`<Name>-setup.exe`, with Inno Setup) for Windows, or a static site for the web. It needs no Xcode project and no Gradle.
 
 The Android, Linux, Windows and web file and directory names are the same whatever machine packages them: the
 app's name without what Windows forbids in file names (trailing dots and spaces dropped, a device name such as `NUL`
@@ -65,7 +65,7 @@ TSX app adds its entry (`nsh package App.tsx --target …`).
 | `id` | string | required | The bundle identifier / Android package name, in reverse-DNS form under a domain you own. It also names where the app keeps its [storage](../modules/nsh.md#storage), so each app has its own. `nsh package` and `nsh publish` warn about the `com.example.` placeholder. |
 | `version` | string | `"1.0.0"` | The user-visible version (`CFBundleShortVersionString`, `versionName`). |
 | `build` | number | `1` | The build number (`CFBundleVersion`, `versionCode`). Raise it for every release you upload. |
-| `icon` | string \| object | none | A square PNG, ideally 1024×1024, relative to `nsh.json`, or one per platform ([Icons](#icons)). |
+| `icon` | string \| object | none | An SVG, square PNG (ideally 1024×1024) or Apple `.icon`, relative to `nsh.json`, or one per platform ([Icons](#icons)). |
 
 `nsh.json` also holds `rust` and `root` (the app's crates and its root component, [Building with Rust](./rust.md)),
 `theme` and `appearance`, `tailwind` (see [Tailwind](./tailwind.md)), `capabilities` (see
@@ -132,7 +132,7 @@ writes them in its platform's own form:
 | `--id <id>` | Bundle identifier, such as `com.example.app`. |
 | `--app-version <version>` | Version, such as `1.2.0`. |
 | `--build <n>` | Build number. |
-| `--icon <png>` | App icon: a square PNG, ideally 1024×1024. |
+| `--icon <icon>` | App icon: an SVG, square PNG (ideally 1024×1024) or Apple `.icon`. |
 | `--sign <identity>` | iOS and macOS: the code signing identity (for iOS devices, or macOS packages with Hardened Runtime and a secure timestamp). |
 | `--profile <file>` | iOS: the provisioning profile for devices (`.mobileprovision`). Repeat it to give each [app extension](#app-extensions) its own. macOS: the app's profile (`.provisionprofile`), embedded and granting the entitlements only a profile can; a Mac App Store profile for `--format pkg`. |
 | `--installer-sign <identity>` | macOS `--format pkg`: the identity that signs the installer package (`3rd Party Mac Developer Installer: …`), see [The Mac App Store](#the-mac-app-store). |
@@ -409,9 +409,8 @@ others, for code of the app or an extension that calls Android itself: a bare na
 ```
 
 A normal permission such as `ACCESS_WIFI_STATE` is granted when the app is installed. A runtime permission
-(`ACCESS_FINE_LOCATION`, say) is only declared: the app's own code still asks the user for it. The TSX development
-host (`nsh run --target android` of a TSX app) declares none of these; a Rust app's `nsh run` builds its package and
-declares them.
+(`ACCESS_FINE_LOCATION`, say) is only declared: the app's own code still asks the user for it. `nsh run --target android`
+declares the same extra permissions as the packaged app.
 
 ### Java code
 
@@ -498,8 +497,7 @@ application = ['<provider android:name="com.example.push.Init" android:authoriti
 ```
 
 `nsh run --target android` carries the libraries too: a TSX app's in its development host, a Rust app's in the package
-it builds. The development host has the same package name for every app, so an SDK that checks the app's package name
-(a push service's SDK, a maps SDK) works only in the app's own package: try it with `nsh package --target android --run`.
+it builds. For a TSX app, the development host uses the Android package name derived from the app's `id`.
 
 ### Components and queries
 
@@ -528,9 +526,8 @@ file provider) is left out with a warning:
 The crates the app links add theirs the same way ([What the packaged app needs](./nshm.md#what-the-packaged-app-needs)),
 after the app's. When the app has Android libraries (`.aar`), these entries are merged with what the libraries declare:
 one of the same name as a library's (`<meta-data>` for a provider a library declares) joins it. `<application>`'s own
-attributes stay NSH's. The development host (`nsh run` of a TSX app, and
-`nsh test --target android`) declares the crates' entries but not the app's own; a Rust app's `nsh run` builds its
-package and declares them.
+attributes stay NSH's. `nsh run --target android` includes the app's entries and its crates' entries.
+The shared host for `nsh test --target android` takes only the crates' entries.
 
 ### Google Play: App Bundles
 
@@ -555,7 +552,9 @@ nsh package --target macos --run
 
 Writes `.nsh/out/<Name>.app`: the executable in `Contents/MacOS/`, and `nsh/assets/…`, `nsh/app.json` (the window
 title, the app's appearance, its activation policy and nsh.json's window options) and a TSX app's `nsh/bundle.nshc` in
-`Contents/Resources/`. Without `--sign`, the app is signed ad hoc; it needs macOS 14 or later, or the later version it
+`Contents/Resources/`. Without `--sign`, the app is left unsigned, as an iOS package is, for a pipeline that signs it
+elsewhere ([Unsigned packages](#unsigned-packages)); `--sign -` signs it ad hoc, enough to run it on this Mac. It needs
+macOS 14 or later, or the later version it
 names ([Minimum system version](#minimum-system-version)). See [macOS](./macos.md#packaging).
 
 To sign the app for distribution, pass `--sign <identity>` (such as `"Developer ID Application: …"` or
@@ -568,6 +567,27 @@ nsh package --target macos --sign "Developer ID Application: Example Inc (ABCDE1
 When signed with a certificate, NSH enables Hardened Runtime (`--options runtime`) and a secure timestamp
 (`--timestamp`) as notarization requires, signs any embedded extensions and their nested frameworks/libraries inside-out
 first, signs the `.app`, and verifies the result with `codesign --verify --deep --strict`.
+
+### Unsigned packages
+
+Without `--sign`, `nsh package --target macos` assembles the `.app` and stops there: no `codesign`, no signature check
+and no update archive. It suits a build host without signing keys whose `.app` a signing host signs afterwards:
+
+- The app's `macos.entitlements` are written next to it as `.nsh/out/<executable>.entitlements` (the name without
+  spaces or punctuation), and each extension's as `<extension id>.entitlements`, for that signing.
+- The executable keeps the linker's ad hoc signature, so the unsigned `.app` still opens on the Mac that built it.
+- [App Updates](./app-updates.md) needs an archive of the signed app: an installed app would otherwise update itself to
+  a bundle macOS does not trust. After signing, archive it as `nsh package` names it (`tar -czf
+  <Name>-<version>-<platform>.tar.gz <Name>.app`, the names `nsh package` prints).
+
+```sh
+nsh package --target macos -o build          # build host: build/Notes.app, unsigned
+codesign --force --options runtime --timestamp --sign "Developer ID Application: …" \
+  --entitlements build/Notes.entitlements build/Notes.app
+```
+
+Sign any `Contents/PlugIns/` extensions, with their entitlements, before the app. `--sign -` signs ad hoc and makes the
+update archive.
 
 The app runs on this Mac's processor. `--arch` picks another: `x86_64` for Intel Macs, `arm64` for Apple silicon, or
 `universal` for both in one executable. A runner for another processor needs its Rust target:
@@ -607,7 +627,7 @@ Each package copies the extensions into `Contents/PlugIns/` and syncs their `CFB
 `CFBundleVersion` to match the app's `version` and `build`. Each extension's bundle identifier must start with the app's
 (`<app_id>.`), and when `CFBundleSupportedPlatforms` is present it must include `MacOSX`. Before signing the `.app`,
 NSH signs each extension inside-out — nested `.framework` and `.dylib` items in `Contents/Frameworks/` first (with no
-entitlements), then the `.appex` with its own entitlements — using the package's signing identity (ad hoc or `--sign`).
+entitlements), then the `.appex` with its own entitlements — using the package's signing identity (`--sign`; an unsigned package leaves them unsigned).
 
 ### Sign, notarize and distribute
 
@@ -646,7 +666,7 @@ Once per developer account:
 | `id` | `CFBundleIdentifier` | Also the app's [storage](../modules/nsh.md#storage) location; keep it stable. |
 | `name` | The `.app` name and `CFBundleName` | |
 | `version`, `build` | `CFBundleShortVersionString`, `CFBundleVersion` | `version` must be semver and grow for [self-updates](./app-updates.md). |
-| `icon` (or `icon.macos`) | `AppIcon.icns` | macOS artwork sits inset on a transparent canvas ([Icons](./packaging.md#icons)). |
+| `icon` (or `icon.macos`) | `AppIcon.icns`, or `Assets.car` and an `.icns` for Icon Composer | macOS artwork sits inset on a transparent canvas ([Icons](./packaging.md#icons)). |
 | `macos.infoPlist` | `Info.plist` keys | Usage descriptions and other keys ([Info.plist keys](./packaging.md#infoplist-keys-and-entitlements)). |
 | `macos.entitlements` | The app's entitlements | Signed into the app with Hardened Runtime; add the exceptions it needs, such as camera access. |
 | `LSMinimumSystemVersion` in `macos.infoPlist` | The lowest macOS that opens the app | Default macOS 14 ([Minimum system version](./packaging.md#minimum-system-version)). |
@@ -663,7 +683,8 @@ This writes `.nsh/out/<Name>.app`. With a certificate, NSH signs nested framewor
 with Hardened Runtime (`--options runtime`) and a secure timestamp (`--timestamp`) as notarization requires, and
 verifies the result with `codesign --verify --deep --strict`. `--arch universal` runs on both Apple silicon and Intel
 Macs (it needs `rustup target add x86_64-apple-darwin` for a Rust app); leave it out for this Mac's processor only.
-Without `--sign` the app is signed ad hoc, which runs on the Mac that built it but is stopped by Gatekeeper elsewhere.
+Without `--sign` the app is unsigned, and `--sign -` signs it ad hoc: either runs on the Mac that built it but is
+stopped by Gatekeeper elsewhere.
 
 #### Notarize and staple
 
@@ -708,7 +729,7 @@ manifest, download the archive, verify it and the app's code signature, and repl
 |---|---|
 | `codesign` cannot find the identity | The certificate is not in the keychain the build uses, or its private key is missing: import the `.p12` exported with the key. |
 | `errSecInternalComponent` while signing on CI | The keychain is locked: unlock it (`security unlock-keychain`) and allow `codesign` to use the key (`security set-key-partition-list`). |
-| Notarization `Invalid`: not signed with a valid Developer ID certificate | The app was signed ad hoc or with an Apple Development certificate: package with `--sign "Developer ID Application: …"`. |
+| Notarization `Invalid`: not signed with a valid Developer ID certificate | The app was unsigned, signed ad hoc or signed with an Apple Development certificate: package with `--sign "Developer ID Application: …"`. |
 | Notarization `Invalid`: the signature does not include a secure timestamp | Sign through `nsh package --sign`, which adds it; do not re-sign by hand without `--timestamp`. |
 | "Notes is damaged and can't be opened" after download | The archive lost the signature (zipped with a tool that drops attributes, or modified after signing): archive with `ditto` or `tar` after stapling. |
 | Gatekeeper warns although notarization succeeded | The ticket was not stapled and the Mac is offline, or the downloaded app is not the one notarized: staple, then archive again. |
@@ -1047,7 +1068,8 @@ nsh package --target windows
 
 The installer needs no administrator rights: it installs for the current user in `%LOCALAPPDATA%\Programs\<Name>`,
 adds a Start menu shortcut and an Installed apps entry that uninstalls it, and upgrades an installed copy in place,
-closing the app first. The app's data is never touched, by upgrades or by the uninstaller.
+closing the app first. The app's data stays, through upgrades and uninstalling, except the paths in it that
+`nsh.json` `windows.removeOnUninstall` names, which the uninstaller deletes.
 [Packaging: Windows](./packaging.md#windows) has the details.
 
 #### Sign
@@ -1270,8 +1292,8 @@ Entitlements:
   grants associated domains as `*` and keychain groups as `TEAMID.*`); otherwise `nsh package` stops and names the
   entitlement, so enable its capability for the app's identifier and download the profile again.
 - **The iOS simulator** is signed with the app's entitlements as they are.
-- **macOS** packages are signed with the app's entitlements, ad hoc by default or with `--sign <identity>` (Hardened
-  Runtime). macOS launches an app with `com.apple.developer.*` entitlements or keychain access groups only under a
+- **macOS** packages are signed with the app's entitlements with `--sign <identity>` (Hardened Runtime; `-` signs ad
+  hoc); without `--sign` they are unsigned and the entitlements are written next to the app. macOS launches an app with `com.apple.developer.*` entitlements or keychain access groups only under a
   provisioning profile that grants them: pass it with `--profile <file.provisionprofile>`, and `nsh package` embeds it
   as `Contents/embedded.provisionprofile`, checks those entitlements against it and signs the app with its identity
   (without one, it warns about them). A Mac App Store package always takes its profile ([The Mac App Store](#the-mac-app-store)).
@@ -1388,7 +1410,9 @@ form, is an error that names NSH's minimum, reported as soon as `nsh.json` is re
 
 ## Icons
 
-Give one square PNG, ideally 1024×1024, in `nsh.json` (`"icon": "icon.png"`) or with `--icon`:
+Give one square PNG (ideally 1024×1024) or SVG in `nsh.json` (`"icon": "icon.png"`) or with `--icon`.
+When packaging an SVG, NSH keeps its aspect ratio and centers it on a 1024×1024 PNG canvas before
+generating the platform assets:
 
 - **iOS:** compiled by Xcode's `actool` into the app's asset catalog (`Assets.car`), which derives every size iOS
   needs.
@@ -1403,7 +1427,7 @@ Give one square PNG, ideally 1024×1024, in `nsh.json` (`"icon": "icon.png"`) or
 - **Web:** resized to 32 pixels (the favicon), 180 (`apple-touch-icon`), 192 and 512 (the web app manifest).
 
 Platforms draw icons differently: macOS artwork sits inset on a transparent canvas (824 of 1024 pixels), while
-Windows, Linux and Android fill it. Give `icon` an object to use a PNG per platform; its keys are `macos`, `windows`,
+Windows, Linux and Android fill it. Give `icon` an object to use a different image per platform; its keys are `macos`, `windows`,
 `linux`, `ios`, `android` and `web`, and a platform left out gets the system's default:
 
 ```json
@@ -1414,6 +1438,19 @@ Windows, Linux and Android fill it. Give `icon` an object to use a PNG per platf
     "linux": "icon.png"
   }
 }
+```
+
+For iOS and macOS packages, give the path to an Icon Composer `.icon` directory to keep the layers and appearances.
+With Xcode 26 or later, `nsh package` compiles it into `Assets.car` and includes the fallback icons for older systems.
+On iOS it compiles the launch screen into the same catalog.
+
+`nsh run` and `nsh test` also use the icon. On macOS the development host loads the `.icns` from Xcode.
+Use `nsh test --target macos --foreground` to see it in the Dock: background hosts have no Dock icon.
+On iOS the host includes the compiled catalog. The shared iOS test host uses the project's icon for the whole
+suite. If compilation fails, the CLI warns and the host keeps its default icon.
+
+```json
+{ "icon": { "ios": "Notes.icon", "macos": "Notes.icon", "android": "icon.png" } }
 ```
 
 `icon.android` also takes an adaptive icon, whose layers the launcher masks to its own shape (circle, squircle, ...).

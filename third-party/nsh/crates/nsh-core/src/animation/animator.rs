@@ -420,7 +420,8 @@ impl Animator {
             return false;
         };
         let value = if horizontal { offset.x } else { offset.y };
-        self.graph.set(node, value.0, &mut self.finished);
+        let value = self.graph.input_points(value);
+        self.graph.set(node, value, &mut self.finished);
         true
     }
 
@@ -430,8 +431,8 @@ impl Animator {
         let Some(&node) = self.pulls.get(&id) else {
             return false;
         };
-        self.graph
-            .set(node, distance.0.max(0.0), &mut self.finished);
+        let distance = self.graph.input_points(distance.max(Points::ZERO));
+        self.graph.set(node, distance, &mut self.finished);
         true
     }
 
@@ -461,13 +462,15 @@ impl Animator {
             return;
         };
         let (x, y, start) = (g.values.pan_x, g.values.pan_y, g.start);
+        let (tx, ty) = (
+            self.graph.input_points(translation.x),
+            self.graph.input_points(translation.y),
+        );
         if let Some(n) = x {
-            self.graph
-                .set(n, start[0] + translation.x.0, &mut self.finished);
+            self.graph.set(n, start[0] + tx, &mut self.finished);
         }
         if let Some(n) = y {
-            self.graph
-                .set(n, start[1] + translation.y.0, &mut self.finished);
+            self.graph.set(n, start[1] + ty, &mut self.finished);
         }
     }
 

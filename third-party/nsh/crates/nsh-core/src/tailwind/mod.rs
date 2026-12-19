@@ -619,7 +619,7 @@ pub struct ClassProps {
     /// `text-pretty`: lines wrap, and a last line of a word or two takes
     /// words from the lines above. Set with [`Self::no_wrap`].
     pub pretty: bool,
-    /// `pointerEvents` (`pointer-events-none` / `-auto`).
+    /// `pointerEvents` (`pointer-events-none` / `-auto` / `-box-none`).
     pub pointer_events: Option<PointerEvents>,
     /// `userSelect` (`select-none` / `select-text`; `auto`: none). A
     /// view's reach the texts in it that say none, as CSS's `user-select:

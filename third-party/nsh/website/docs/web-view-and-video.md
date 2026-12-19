@@ -1,8 +1,8 @@
 ---
 title: Web view and video
 description: Showing web pages with WebView and playing video with Video - sources, messaging between the page and the app, navigation, playback control, refs and capabilities.
-order: 45
-group: ui
+order: 80
+group: interaction
 ---
 
 # Web view and video
@@ -517,6 +517,13 @@ function Preview(props: { url: string }) {
   );
 }
 ```
+
+### Inspecting the page
+
+While the app runs in a development host (`nsh run`, `nsh dev`), its pages open in the web engine's developer tools:
+F12 or the context menu's Inspect on Windows, Safari's Develop menu on macOS (13.3 and later) and iOS (16.4 and
+later), Inspect Element in the context menu on Linux, `chrome://inspect` on Android. A packaged app's pages cannot be
+inspected, so a signed-in page's cookies, storage and scripts, and its bridge to the app, stay out of a user's reach.
 
 ### When the page's process ends
 

@@ -4,14 +4,66 @@
 //! to change, the split sides scrolling sideways together, and the text
 //! box's width that soft wrap follows.
 
+use std::ops::Range;
+
 use nsh_core::prelude::*;
 
 use super::{
-    DiffHunkBounds, DiffLine, DiffLineRange, DiffSide, DiffViewEvent,
+    DiffHunkBounds, DiffLine, DiffLineRange, DiffSide, DiffViewEvent, DiffVisibleRange,
     controller::{Dv, line_at, wrap_columns},
     geometry::Geometry,
     layout::Row,
 };
+
+/// The rows in a viewport `height` tall whose top is at `y` in the rows'
+/// coordinates, those partly shown included: none while it shows no row
+/// (before it is laid out, or above or below them all).
+pub(crate) fn rows_in_view(geometry: &Geometry, y: Points, height: Points) -> Range<usize> {
+    let bottom = y + height;
+    if height <= Points::ZERO || bottom <= Points::ZERO || y >= geometry.height() {
+        return 0..0;
+    }
+    let first = geometry.row_at(y.max(Points::ZERO));
+    let mut last = geometry.row_at(bottom);
+    // A row starting at the viewport's bottom edge is not in view.
+    if last > first && geometry.top(last) >= bottom {
+        last -= 1;
+    }
+    first..last + 1
+}
+
+/// Where the top of the view goes (in the rows' coordinates) to show the
+/// box from `top`, `height` tall, as `vertical` places it in a view
+/// `view` tall scrolled to `scrolled`: `None` for `Nearest` while the box
+/// is in full view or covers the view (CSSOM View's `nearest`, as
+/// [`ScrollAlignment`] says).
+pub(crate) fn reveal_y(
+    top: Points,
+    height: Points,
+    scrolled: Points,
+    view: Points,
+    vertical: ScrollAlignment,
+) -> Option<Points> {
+    let bottom = top + height;
+    let start = top;
+    let end = bottom - view;
+    match vertical {
+        ScrollAlignment::Center => Some(top + height / 2.0 - view / 2.0),
+        ScrollAlignment::End => Some(end),
+        ScrollAlignment::Nearest => {
+            let in_view = top >= scrolled && bottom <= scrolled + view;
+            let covers = top <= scrolled && bottom >= scrolled + view;
+            if in_view || covers {
+                None
+            } else if (top < scrolled) == (height <= view) {
+                Some(start)
+            } else {
+                Some(end)
+            }
+        }
+        _ => Some(start),
+    }
+}
 
 /// A press selecting lines on their numbers, while it lasts.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -517,8 +569,8 @@ impl Dv {
 
     /// Scrolls `y` (in row coordinates) to the top of the view (as far as the
     /// content goes), with an animation: to change `hunk`, which navigation
-    /// goes on from.
-    pub(crate) fn scroll_to_y(&self, y: Points, hunk: Option<usize>, animated: bool) {
+    /// goes on from. The offset it scrolls to.
+    pub(crate) fn scroll_to_y(&self, y: Points, hunk: Option<usize>, animated: bool) -> Points {
         let top = self.content_inset_untracked().top;
         let offset = (y + top).clamp(Points::ZERO, self.scroll_range_end());
         self.nav.set(hunk.map(|hunk| Nav {
@@ -528,6 +580,36 @@ impl Dv {
             reached: (self.content_scroll_y.get_untracked() - offset).abs() < px(1.0),
         }));
         self.vscroll.scroll_to(point(px(0.0), offset), animated);
+        offset
+    }
+
+    /// Scrolls line `line` of `side`'s text (its row's lines, the
+    /// annotations under it aside) to where `vertical` puts it, with an
+    /// animation or at once; with `Nearest`, only when it is not in full
+    /// view. Nothing while no row shows it.
+    pub(crate) fn scroll_to_line(
+        &self,
+        side: DiffSide,
+        line: usize,
+        vertical: ScrollAlignment,
+        animated: bool,
+    ) {
+        let (top, height) = {
+            let st = self.st.borrow();
+            let Some(row) = st.row_of(side, line) else {
+                return;
+            };
+            (st.geometry.top(row), st.geometry.text_height(row))
+        };
+        let view = self.viewport.get_untracked().height;
+        if let Some(y) = reveal_y(top, height, self.row_scroll_y(), view, vertical) {
+            let offset = self.scroll_to_y(y, None, animated);
+            if !animated {
+                // As `set_scroll_offset`: the rows in view follow now, and a
+                // reveal right after this one places from here.
+                self.content_scroll_y.set(offset);
+            }
+        }
     }
 
     /// The view scrolled to `y`: a navigation got there, or the user
@@ -597,6 +679,46 @@ impl Dv {
             *reported.borrow_mut() = Some(now.clone());
             dv.emit(DiffViewEvent::HunkBoundsChange(now));
         });
+    }
+
+    /// Reports the lines in view (`onVisibleRangeChange`) once the view is
+    /// laid out, and again whenever a scroll, a resize or a relayout
+    /// changes them: the rows in view are found first (`Geometry`, by
+    /// binary search), and lines are listed only when those rows or the
+    /// rows themselves changed, so a scroll within the same rows costs
+    /// two searches.
+    pub(crate) fn report_visible_range(&self) {
+        let dv = self.clone();
+        let rows_seen = std::cell::RefCell::<Option<(u64, u64, Range<usize>)>>::new(None);
+        let reported = std::cell::RefCell::<Option<DiffVisibleRange>>::new(None);
+        effect(move || {
+            let rev = dv.rev.get();
+            let geo = dv.geo.get();
+            let y = dv.content_scroll_y.get() - dv.content_inset().top;
+            let viewport = dv.viewport.get();
+            if viewport == Size::default() {
+                return;
+            }
+            let rows = rows_in_view(&dv.st.borrow().geometry, y, viewport.height);
+            let seen = Some((rev, geo, rows.clone()));
+            if *rows_seen.borrow() == seen {
+                return;
+            }
+            *rows_seen.borrow_mut() = seen;
+            let now = dv.st.borrow().visible_lines(rows);
+            if reported.borrow().as_ref() == Some(&now) {
+                return;
+            }
+            *reported.borrow_mut() = Some(now.clone());
+            dv.emit(DiffViewEvent::VisibleRangeChange(now));
+        });
+    }
+
+    pub(crate) fn visible_range(&self) -> DiffVisibleRange {
+        let height = self.viewport.get_untracked().height;
+        let st = self.st.borrow();
+        let rows = rows_in_view(&st.geometry, self.row_scroll_y(), height);
+        st.visible_lines(rows)
     }
 
     /// Scrolls `y` to the top of the view (as far as the content goes) at once.
@@ -827,5 +949,23 @@ mod tests {
         assert_eq!(current_of(&spans, px(55.0), px(100.0)), Some(1));
         assert_eq!(current_of(&spans, px(0.0), px(5.0)), None);
         assert_eq!(current_of(&spans, px(90.0), px(100.0)), None);
+    }
+
+    #[test]
+    fn rows_in_view_include_partly_shown_rows_only() {
+        // Rows of 10, the second with 15 of annotations under it.
+        let geometry = Geometry::new(&[1; 5], &[px(0.0), px(15.0)], px(10.0));
+        assert_eq!(rows_in_view(&geometry, px(0.0), px(20.0)), 0..2);
+        // Row 2 starts at 35: a viewport ending there does not show it.
+        assert_eq!(rows_in_view(&geometry, px(5.0), px(30.0)), 0..2);
+        assert_eq!(rows_in_view(&geometry, px(5.0), px(31.0)), 0..3);
+        // Above the rows (a content inset) and past them.
+        assert_eq!(rows_in_view(&geometry, px(-30.0), px(40.0)), 0..1);
+        assert_eq!(rows_in_view(&geometry, px(-30.0), px(30.0)), 0..0);
+        assert_eq!(rows_in_view(&geometry, px(60.0), px(20.0)), 4..5);
+        assert_eq!(rows_in_view(&geometry, px(65.0), px(20.0)), 0..0);
+        // Not laid out, or no rows.
+        assert_eq!(rows_in_view(&geometry, px(0.0), px(0.0)), 0..0);
+        assert_eq!(rows_in_view(&Geometry::default(), px(0.0), px(100.0)), 0..0);
     }
 }

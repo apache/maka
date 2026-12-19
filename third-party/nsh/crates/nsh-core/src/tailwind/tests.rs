@@ -1126,6 +1126,48 @@ fn transitions_and_animations() {
 }
 
 #[test]
+fn ease_cubic_bezier_validates_x_control_points_in_unit_range() {
+    // Boundary x1/x2 values (0 and 1) and overshooting y1/y2 values are valid.
+    for (class, expected) in [
+        (
+            "transition ease-[cubic-bezier(0,0,1,1)]",
+            [0.0, 0.0, 1.0, 1.0],
+        ),
+        (
+            "transition ease-[cubic-bezier(0,-0.5,1,1.5)]",
+            [0.0, -0.5, 1.0, 1.5],
+        ),
+        (
+            "transition ease-[cubic-bezier(0.3,1.25,0.6,-0.25)]",
+            [0.3, 1.25, 0.6, -0.25],
+        ),
+        (
+            "transition ease-[cubic-bezier(1,0,0,1)]",
+            [1.0, 0.0, 0.0, 1.0],
+        ),
+    ] {
+        let t = styled(class).view.transition.unwrap();
+        assert_eq!((t.easing, t.spring), (expected, None), "{class}");
+    }
+    // Per CSS Easing Functions Level 1 §2.2.1, x1 and x2 must lie in [0, 1],
+    // and all control points must be finite numbers.
+    for unknown in [
+        "ease-[cubic-bezier(-0.1,0,0.5,1)]",
+        "ease-[cubic-bezier(1.5,0,0.5,1)]",
+        "ease-[cubic-bezier(0.5,0,-0.1,1)]",
+        "ease-[cubic-bezier(0.5,0,1.5,1)]",
+        "ease-[cubic-bezier(-0.5,0,1.5,1)]",
+        "ease-[cubic-bezier(NaN,0,0.5,1)]",
+        "ease-[cubic-bezier(0.5,0,inf,1)]",
+        "ease-[cubic-bezier(0.5,NaN,0.5,1)]",
+        "ease-[cubic-bezier(0.5,0,0.5,-inf)]",
+    ] {
+        let list = parse(&themed(), unknown);
+        assert_eq!(list.unknown(), [Box::<str>::from(unknown)], "{unknown}");
+    }
+}
+
+#[test]
 fn arbitrary_transition_properties() {
     use crate::effects::TransitionProps;
 
@@ -2111,6 +2153,120 @@ fn negative_arbitrary_tracking() {
 }
 
 #[test]
+fn pointer_events() {
+    use crate::props::PointerEvents as P;
+    let resolve = |classes: &str, env: ClassEnvironment, states: u16| {
+        styled_with(classes, env, (390.0, 844.0), states)
+            .1
+            .pointer_events
+    };
+    let default_env = ClassEnvironment::default();
+    assert_eq!(
+        resolve("pointer-events-none", default_env, 0),
+        Some(P::None)
+    );
+    assert_eq!(
+        resolve("pointer-events-auto", default_env, 0),
+        Some(P::Auto)
+    );
+    assert_eq!(
+        resolve("pointer-events-box-none", default_env, 0),
+        Some(P::BoxNone)
+    );
+    // Later class wins.
+    assert_eq!(
+        resolve(
+            "pointer-events-none pointer-events-box-none",
+            default_env,
+            0
+        ),
+        Some(P::BoxNone)
+    );
+    assert_eq!(
+        resolve(
+            "pointer-events-box-none pointer-events-auto",
+            default_env,
+            0
+        ),
+        Some(P::Auto)
+    );
+    // Variants apply conditionally.
+    assert_eq!(
+        resolve("hover:pointer-events-box-none", default_env, 0),
+        None
+    );
+    assert_eq!(
+        resolve("hover:pointer-events-box-none", default_env, state::HOVERED),
+        Some(P::BoxNone)
+    );
+    let dark_env = ClassEnvironment {
+        dark: true,
+        ..default_env
+    };
+    assert_eq!(
+        resolve("dark:pointer-events-box-none", default_env, 0),
+        None
+    );
+    assert_eq!(
+        resolve("dark:pointer-events-box-none", dark_env, 0),
+        Some(P::BoxNone)
+    );
+    // Inline style wins over plain classes; `!` wins over inline style.
+    let theme = themed();
+    let apply_inline = |classes: &str, inline: P| {
+        let list = parse(&theme, classes);
+        assert!(
+            list.unknown().is_empty(),
+            "unknown classes: {:?}",
+            list.unknown()
+        );
+        let mut style = Style::default();
+        let mut props = ClassProps::default();
+        let group = |_: &str| 0;
+        let context = Context {
+            env: default_env,
+            window: crate::geometry::size_pt(390.0, 844.0),
+            rtl: false,
+            states: 0,
+            position: 0,
+            group: &group,
+        };
+        list.apply(&context, &theme, &mut style, &mut props, |s| {
+            let _ = s.apply_value(
+                crate::style::StyleKey::PointerEvents,
+                &crate::style::PropertyValue::PointerEvents(Some(inline)),
+            );
+        });
+        style.node_props(&mut props);
+        props.pointer_events
+    };
+    assert_eq!(
+        apply_inline("pointer-events-box-none", P::None),
+        Some(P::None)
+    );
+    assert_eq!(
+        apply_inline("!pointer-events-box-none", P::Auto),
+        Some(P::BoxNone)
+    );
+    assert_eq!(
+        apply_inline("pointer-events-box-none!", P::Auto),
+        Some(P::BoxNone)
+    );
+    // Negated or invalid forms are rejected.
+    for invalid in [
+        "-pointer-events-box-none",
+        "pointer-events-box",
+        "pointer-events-[box-none]",
+    ] {
+        assert_eq!(
+            parse(&theme, invalid).unknown(),
+            [Box::<str>::from(invalid)].as_slice(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn placeholder_and_props() {
     let (style, props) = styled_with(
         "placeholder:text-zinc-400 selection:bg-blue-500 caret-blue-500 line-clamp-2 pointer-events-none object-contain select-none",
@@ -2194,7 +2350,56 @@ fn font_tokens_are_tailwinds_sans_and_mono() {
             .font_family,
         Some(FontFamily::new("Fira Code"))
     );
+    assert_eq!(
+        styled_in(&theme, "font-['Fira_Code']").text.font_family,
+        Some(FontFamily::new("Fira Code"))
+    );
     assert_ne!(parse(&theme, "font-sans").deps() & deps::THEME, 0);
+
+    // Fallback stacks with quotes, commas inside quotes, and underscores stay intact.
+    let mut stacks = crate::element::Tokens::default();
+    stacks.set_font(
+        crate::element::FONT_SANS,
+        "\"Inter\", \"Noto Sans SC\", sans-serif",
+    );
+    stacks.set_font(
+        crate::element::FONT_MONO,
+        "'JetBrains Mono', Menlo, monospace",
+    );
+    stacks.set_font("font-display", "'ACME, Inc', My_Font, serif");
+    theme.set_tokens(&stacks);
+    assert_eq!(
+        styled_in(&theme, "font-sans").text.font_family,
+        Some(FontFamily::new("\"Inter\", \"Noto Sans SC\", sans-serif"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-mono").text.font_family,
+        Some(FontFamily::new("'JetBrains Mono', Menlo, monospace"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-(family-name:--font-mono)")
+            .text
+            .font_family,
+        Some(FontFamily::new("'JetBrains Mono', Menlo, monospace"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-display").text.font_family,
+        Some(FontFamily::new("'ACME, Inc', My_Font, serif"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-(family-name:--font-display)")
+            .text
+            .font_family,
+        Some(FontFamily::new("'ACME, Inc', My_Font, serif"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-['ACME,_Inc']").text.font_family,
+        Some(FontFamily::new("'ACME, Inc'"))
+    );
+    assert_eq!(
+        styled_in(&theme, "font-['serif']").text.font_family,
+        Some(FontFamily::new("'serif'"))
+    );
 }
 
 /// `rounded-<step>` and `text-<step>` read the numbers `radius-<step>` and
@@ -3450,4 +3655,61 @@ fn container_queries_compare_the_container_width() {
     // A named query reads its own container.
     assert_eq!(resolve("p-2 @[50px]/side:p-4", None), p(16.0));
     assert_eq!(resolve("p-2 @[150px]/side:p-4", Some(1000.0)), p(8.0));
+}
+
+#[test]
+fn non_positive_aspect_ratios_are_rejected() {
+    let theme = Theme::from_json(r#"{"aspect": {"zero": 0, "neg": -1, "photo": 1.5}}"#).unwrap();
+    for invalid in [
+        "aspect-0/1",
+        "aspect-1/0",
+        "aspect-[0]",
+        "aspect-[0/1]",
+        "aspect-[0.0]",
+        "aspect-[1e-50]",
+        "aspect-[10000000000000000000000000000000000000000/1]",
+        "aspect-zero",
+        "aspect-neg",
+    ] {
+        assert_eq!(
+            parse(&theme, invalid).unknown(),
+            &[invalid.into()],
+            "{invalid} should be rejected as unknown"
+        );
+    }
+
+    assert_eq!(
+        styled_in(&theme, "aspect-16/9").layout.aspect_ratio,
+        Some(16.0 / 9.0)
+    );
+    assert_eq!(
+        styled_in(&theme, "aspect-[1.5]").layout.aspect_ratio,
+        Some(1.5)
+    );
+    assert_eq!(
+        styled_in(&theme, "aspect-photo").layout.aspect_ratio,
+        Some(1.5)
+    );
+    assert_eq!(styled_in(&theme, "aspect-auto").layout.aspect_ratio, None);
+    // An invalid ratio must be reported unknown and must not overwrite an earlier valid one.
+    let list = parse(&theme, "aspect-video aspect-0/1");
+    assert_eq!(list.unknown(), &["aspect-0/1".into()]);
+    let group = |_: &str| 0;
+    let mut style = Style::default();
+    let context = Context {
+        env: ClassEnvironment::default(),
+        window: crate::geometry::size_pt(390.0, 844.0),
+        rtl: false,
+        states: 0,
+        position: 0,
+        group: &group,
+    };
+    list.apply(
+        &context,
+        &theme,
+        &mut style,
+        &mut ClassProps::default(),
+        |_| {},
+    );
+    assert_eq!(style.layout.aspect_ratio, Some(16.0 / 9.0));
 }

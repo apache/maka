@@ -117,6 +117,7 @@ function App() {
   });
 
   const html = signal(editor.getHTML());
+  editor.on("update", () => html.set(editor.getHTML()));
   // The web counts the text of the HTML (a stock tag's span is empty there).
   const length = () => PostLength.ofHtml(html(), LOCALE);
   const max = PostLength.max(LOCALE);
@@ -124,13 +125,15 @@ function App() {
   // The open suggestion: which trigger, what was typed, the candidates and the highlighted one.
   const active = signal<Kind | null>(null);
   const query = signal("");
-  const results = signal<Candidate[]>([]);
+  const results = signal<Candidate[] | null>(null);
   const index = signal(0);
   const seen: Record<string, number> = {};
   let ticket = 0;
 
   const search = (kind: Kind, q: string) => {
     const mine = ++ticket;
+    // Only a completed search can offer a pick or report no matches.
+    results.set(null);
     void KINDS[kind].search(q).then((found) => {
       if (mine !== ticket) return;
       results.set(found);
@@ -159,7 +162,6 @@ function App() {
   const trend = signal<string | null>(null);
 
   editor.on("revision", () => {
-    html.set(editor.getHTML());
     const open = KIND_LIST.find((k) => editor.suggestion(k)?.active) ?? null;
     if (open) {
       const state = editor.suggestion(open)!;
@@ -172,10 +174,13 @@ function App() {
       // Keys the plugin took while active: the list moves or picks.
       if (state.keyCount > (seen[open] ?? 0)) {
         seen[open] = state.keyCount;
-        const n = results().length;
-        if (state.lastKey === "ArrowDown" && n) index.set((index() + 1) % n);
-        else if (state.lastKey === "ArrowUp" && n) index.set((index() + n - 1) % n);
-        else if (n && (state.lastKey === "Enter" || state.lastKey === "Tab")) choose(open, results()[index()]);
+        const items = results();
+        if (items?.length) {
+          const n = items.length;
+          if (state.lastKey === "ArrowDown") index.set((index() + 1) % n);
+          else if (state.lastKey === "ArrowUp") index.set((index() + n - 1) % n);
+          else if (state.lastKey === "Enter" || state.lastKey === "Tab") choose(open, items[index()]);
+        }
       }
     } else if (active()) {
       active.set(null);
@@ -206,12 +211,13 @@ function App() {
   /** What shows by the caret or the tag: the candidates of an open suggestion, or the trend menu. */
   const bubble = () => {
     const kind = active();
-    if (kind) {
+    const items = results();
+    if (kind && items) {
       return (
         <View testID="suggestions" role="listbox" accessibilityLabel={KINDS[kind].title} class="w-64 rounded-lg border border-border bg-popover p-1 shadow-lg">
-          <If when={results().length > 0} else={<Text class="px-2 py-1.5 text-sm text-muted-foreground">没有结果</Text>}>
+          <If when={items.length > 0} else={<Text class="px-2 py-1.5 text-sm text-muted-foreground">没有结果</Text>}>
             <Scroll style={{ maxHeight: 220 }}>
-              <Each of={results()}>
+              <Each of={items}>
                 {(candidate, i) => (
                   <Button
                     role="option"

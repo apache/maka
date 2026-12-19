@@ -922,6 +922,87 @@ fn a_toast_shows_on_the_status_line_with_no_frame() {
         dump(&terminal)
     );
 }
+
+/// A footer using the root's bottom safe area and a stack that stays
+/// mounted after its toast goes away.
+#[component]
+fn PlayerAndToast() -> impl IntoElement {
+    let mounted = signal(true);
+    let saved = signal(true);
+    view()
+        .flex_1()
+        .pb_safe_area()
+        .child(
+            view()
+                .on_press(move || mounted.set(false))
+                .child(text("Remove")),
+        )
+        .child(view().flex_1())
+        .child(text(move || format!("Player {}", safe_area().bottom.0)))
+        .child(when(mounted, move || {
+            toast_stack()
+                .on_cancel(move || saved.set(false))
+                .child(when(saved, || toast().child(text("Saved"))))
+        }))
+}
+
+#[test]
+fn a_mounted_toast_stack_reserves_one_safe_row_for_the_footer() {
+    use nsh_platform_tui::MouseButton;
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    view.load(App::Rust(Root::new::<PlayerAndToast>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "Player 16");
+    assert_eq!(find(&terminal, "Player 16").unwrap().1, 10);
+    assert_eq!(find(&terminal, "Saved").unwrap().1, 11);
+    view.handle(Input::Key {
+        key: "Escape".into(),
+        modifiers: Modifiers::default(),
+        release: false,
+    });
+    draw_until_gone(&mut view, &mut terminal, &rx, "Saved");
+    assert_eq!(find(&terminal, "Player 16").unwrap().1, 10);
+    let (x, y) = find(&terminal, "Remove").unwrap();
+    view.handle(mouse(MouseKind::Down(MouseButton::Left), x, y));
+    view.handle(mouse(MouseKind::Up(MouseButton::Left), x, y));
+    draw_until(&mut view, &mut terminal, &rx, "Player 0");
+    assert_eq!(find(&terminal, "Player 0").unwrap().1, 11);
+}
+
+#[test]
+fn the_status_line_uses_the_terminals_cell_height() {
+    let cells = nsh_platform_tui::CellSize::new(px(8.0), px(8.0)).unwrap();
+    let (mut view, rx) = super::app::surface_with_cells(cells);
+    let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    view.load(App::Rust(Root::new::<PlayerAndToast>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "Player 8");
+    assert_eq!(find(&terminal, "Player 8").unwrap().1, 10);
+    assert_eq!(find(&terminal, "Saved").unwrap().1, 11);
+}
+
+/// An empty stack already owns the line. Edge-to-edge content can
+/// still use it when the app has not asked for padding.
+#[component]
+fn EmptyStatusLine() -> impl IntoElement {
+    view()
+        .flex_1()
+        .child(view().flex_1())
+        .child(text(move || format!("Full {}", safe_area().bottom.0)))
+        .child(toast_stack())
+}
+
+#[test]
+fn the_status_line_leaves_the_viewport_alone() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    view.load(App::Rust(Root::new::<EmptyStatusLine>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "Full 16");
+    assert_eq!(find(&terminal, "Full 16").unwrap().1, 11);
+}
+
 /// A bottom sheet as wide as the screen in an overlay of its own, as a
 /// compact `DockArea` presents its bottom dock: a fill, rounded top
 /// corners and a line along its top only.

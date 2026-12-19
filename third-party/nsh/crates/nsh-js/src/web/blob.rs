@@ -164,8 +164,25 @@ fn blob_parts(cx: Ctx, parts: Raw, native_endings: bool) -> R<Vec<u8>> {
     Ok(out)
 }
 
-/// `{ type, endings }` (and `lastModified` for files).
-fn bag(cx: Ctx, options: Raw) -> R<(String, bool, Option<f64>)> {
+/// Converts a JS number using WebIDL `ConvertToInt(V, 64, "signed")` (`long long`).
+fn to_long_long(n: f64) -> i64 {
+    const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0; // 2^64
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    // IEEE-754 `fmod` against 2^64 is exact and yields `|r| <= 2^64 - 2048`,
+    // which fits losslessly in `u64`.
+    let r = n.trunc() % TWO_POW_64;
+    if r >= 0.0 {
+        (r as u64) as i64
+    } else {
+        ((-r) as u64).wrapping_neg() as i64
+    }
+}
+
+/// Parses `BlobPropertyBag` (`{ endings, type }`), and when `read_last_modified`
+/// is true, `FilePropertyBag`'s `lastModified` (`long long`).
+fn bag(cx: Ctx, options: Raw, read_last_modified: bool) -> R<(String, bool, Option<f64>)> {
     if js::is_nullish(options) {
         return Ok((String::new(), false, None));
     }
@@ -180,14 +197,18 @@ fn bag(cx: Ctx, options: Raw) -> R<(String, bool, Option<f64>)> {
             return Err(js::type_error(cx, &format!("invalid endings `{other}`")));
         }
     };
-    let last = js::get(cx, options, "lastModified")?;
-    let last = if last.is_undefined() {
-        None
-    } else {
-        Some(js::to_number(cx, last.raw())?.trunc())
-    };
     let t = js::get(cx, options, "type")?;
     let t = js::opt_string(cx, t.raw())?.unwrap_or_default();
+    let last = if read_last_modified {
+        let last = js::get(cx, options, "lastModified")?;
+        if last.is_undefined() {
+            None
+        } else {
+            Some(to_long_long(js::to_number(cx, last.raw())?) as f64)
+        }
+    } else {
+        None
+    };
     Ok((normalize_type(&t), native, last))
 }
 
@@ -217,7 +238,7 @@ pub(crate) fn new_file(cx: Ctx, blob: Blob, name: String, last_modified: f64) ->
 
 native!(
     fn blob_constructor(cx, this, args) {
-        let (mime, native, _) = bag(cx, args.get(1))?;
+        let (mime, native, _) = bag(cx, args.get(1), false)?;
         let bytes = blob_parts(cx, args.get(0), native)?;
         instance(cx, this, Class::Blob, Blob::new(bytes, mime))
     }
@@ -228,7 +249,7 @@ native!(
         if args.len() < 2 {
             return Err(js::type_error(cx, "File needs bits and a name"));
         }
-        let (mime, native, last) = bag(cx, args.get(2))?;
+        let (mime, native, last) = bag(cx, args.get(2), true)?;
         let bytes = blob_parts(cx, args.get(0), native)?;
         let name = js::to_string(cx, args.get(1))?;
         let file = File {
@@ -359,8 +380,13 @@ struct BlobUrl {
     image: Option<(Arc<str>, nsh_core::ImageData)>,
 }
 
+/// The fragment-excluded lookup key of a `blob:` URL (W3C File API §7.4).
+fn blob_url_key(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
 fn find_blob_url<'a>(cx: Ctx, url: &str) -> Option<&'a mut BlobUrl> {
-    let url = url.split('#').next().unwrap_or(url);
+    let url = blob_url_key(url);
     blob_urls(cx).map.iter_mut().find(|e| e.url == url)
 }
 
@@ -431,7 +457,8 @@ native!(
 native!(
     fn revoke_object_url(cx, this, args) {
         let url = js::to_string(cx, args.get(0))?;
-        blob_urls(cx).map.retain(|e| e.url != url);
+        let key = blob_url_key(&url);
+        blob_urls(cx).map.retain(|e| e.url != key);
         Ok(V::undefined())
     }
 );

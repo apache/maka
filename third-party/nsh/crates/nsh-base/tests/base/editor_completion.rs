@@ -20,6 +20,7 @@ use nsh_base::editor::{
 };
 use nsh_core::{
     PayloadValue, Size,
+    keymap::When,
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -44,6 +45,8 @@ struct HarnessProps {
     placeholder: Option<String>,
     /// What the app suggests (default [`items`]).
     items: Option<Vec<EditorCompletionItem>>,
+    /// The parent controls the text (`value`, updated from `onChange`).
+    controlled: bool,
 }
 
 fn props(text: &str) -> HarnessProps {
@@ -55,6 +58,7 @@ fn props(text: &str) -> HarnessProps {
         keyword: Vec::new(),
         placeholder: None,
         items: None,
+        controlled: false,
     }
 }
 
@@ -112,6 +116,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let read_only = signal(false);
     let selected = signal(String::from("0:0"));
     let suggested = props.items.clone();
+    let suggested_btn = props.items.clone();
     let ed = component_ref::<Editor>();
     let api = move |f: &dyn Fn(&EditorApi)| {
         if let Some(api) = ed.api::<EditorApi>() {
@@ -128,9 +133,17 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             .focusable(false)
             .on_press(move || api(&*f))
     };
-    let el = editor()
+    let always = || KeyOptions {
+        when: When::Always,
+        ..Default::default()
+    };
+    on_key_with("f6", always(), move |_| api(&|a| a.set_value("x".into())));
+    on_key_with("f7", always(), move |_| {
+        api(&|a| a.set_value("other".into()))
+    });
+    on_key_with("f8", always(), move |_| value.set("other".into()));
+    let mut el = editor()
         .placeholder(props.placeholder.clone().map(SharedString::from))
-        .default_value(props.text.clone())
         .decorations(
             props
                 .keyword
@@ -183,6 +196,10 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         })
         .component_ref(&ed)
         .size_full();
+    el = match props.controlled {
+        true => el.value(move || SharedString::from(value.get())),
+        false => el.default_value(props.text.clone()),
+    };
     view()
         .child(view().test_id("editor").w(px(600.0)).h(px(400.0)).child(el))
         .child(text(move || format!("Value {:?}", value.get())))
@@ -199,6 +216,19 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                     "answer",
                     Box::new(move |a| {
                         a.present_completions(last_id.get_untracked(), items(), None)
+                    }),
+                ))
+                .child(button(
+                    "answer-incomplete",
+                    Box::new(move |a| {
+                        let all = suggested_btn.clone().unwrap_or_else(items);
+                        a.present_completions(last_id.get_untracked(), all, Some(true))
+                    }),
+                ))
+                .child(button(
+                    "answer-empty-incomplete",
+                    Box::new(move |a| {
+                        a.present_completions(last_id.get_untracked(), Vec::new(), Some(true))
                     }),
                 ))
                 .child(button(
@@ -1136,4 +1166,227 @@ fn read_only_blocks_pending_and_active_inline_completions_and_recovers() {
     app.press_key("tab").unwrap();
     app.run_for(Duration::from_millis(10)).unwrap();
     assert!(app.shows(&value("priln!()")));
+}
+
+#[test]
+fn typing_while_an_incomplete_completion_is_in_flight_re_requests_on_answer() {
+    let mut app = start(HarnessProps {
+        answer: false,
+        ..props("")
+    });
+    typed(&mut app, ".");
+    see(&mut app, "Request 1 [] character at 1 from 1");
+    // Type ahead before the app answers request 1.
+    typed(&mut app, "pr");
+    see(&mut app, &value(".pr"));
+    assert!(app.shows("Requests 1"));
+
+    // Answering with an incomplete list re-requests for the updated query
+    // while keeping provisional matches filtered on screen.
+    app.press("id:answer-incomplete").unwrap();
+    see(&mut app, "Request 2 [pr] character at 3 from 1");
+    see(&mut app, "Requests 2");
+    see(&mut app, "print");
+
+    // Typing again and answering with an empty incomplete list also
+    // re-requests instead of dismissing the session.
+    typed(&mut app, "i");
+    see(&mut app, &value(".pri"));
+    app.press("id:answer-empty-incomplete").unwrap();
+    see(&mut app, "Request 3 [pri] character at 4 from 1");
+    see(&mut app, "Requests 3");
+}
+
+#[test]
+fn explicit_completion_range_carries_across_characters_typed_since_request() {
+    let mut item = EditorCompletionItem::new("print");
+    item.insert_text = Some(".print".into());
+    item.range = Some(EditorRange::new(
+        EditorPosition::new(0, 0),
+        EditorPosition::new(0, 1),
+    ));
+    let mut app = start(HarnessProps {
+        items: Some(vec![item]),
+        ..props("")
+    });
+    // Trigger at `.` (range covers 0:0..0:1), then refine locally with `pr`.
+    typed(&mut app, ".");
+    see(&mut app, "Request 1 [] character at 1 from 1");
+    see(&mut app, "print");
+    typed(&mut app, "pr");
+    see(&mut app, &value(".pr"));
+    assert!(app.shows("Requests 1"));
+    app.press_key("enter").unwrap();
+    see(&mut app, &value(".print"));
+    see(&mut app, "Accepted print");
+
+    // Also works when backspacing before accepting while preserving suffix text.
+    let mut item2 = EditorCompletionItem::new("print");
+    item2.insert_text = Some(".print".into());
+    item2.range = Some(EditorRange::new(
+        EditorPosition::new(0, 0),
+        EditorPosition::new(0, 3),
+    ));
+    let mut app = start(HarnessProps {
+        answer: false,
+        items: Some(vec![item2]),
+        ..props(" tail")
+    });
+    typed(&mut app, "");
+    app.press_key("ctrl+home").unwrap();
+    typed(&mut app, ".pr");
+    see(&mut app, &value(".pr tail"));
+    app.press("id:show").unwrap();
+    see(&mut app, "Request 2 [pr] invoked at 3 from 1");
+    // Answer while at `.pr`, then backspace `r` before accepting.
+    app.press("id:answer-incomplete").unwrap();
+    app.press_key("backspace").unwrap();
+    see(&mut app, &value(".p tail"));
+    app.press_key("enter").unwrap();
+    see(&mut app, &value(".print tail"));
+}
+
+#[test]
+fn multi_character_edit_with_trigger_character_requests_character_completion() {
+    let mut app = start(props(""));
+    typed(&mut app, "");
+    // Coalesced sink edit delivering trigger `.` and query `pr` in one edit.
+    sink_text(&mut app, ".pr");
+    see(&mut app, &value(".pr"));
+    see(&mut app, "Request 1 [pr] character at 3 from 1");
+    see(&mut app, "print");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value(".print"));
+    see(&mut app, "Accepted print");
+}
+
+#[test]
+fn set_value_ends_an_active_snippet_before_tab_indents() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) {}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    see(&mut app, "fn");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .fn name(arg) {}"));
+    see(&mut app, "Selected 0:6-0:10");
+
+    // Shortening the text via `set_value` must end the active snippet and
+    // report the clamped selection so Tab indents cleanly instead of jumping
+    // to stale out-of-bounds snippet stops.
+    app.press_key("f6").unwrap();
+    see(&mut app, &value("x"));
+    see(&mut app, "Selected 0:1");
+
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("x   "));
+    see(&mut app, "Selected 0:4");
+
+    // Subsequent typing must not underflow in Plan::commit or corrupt selections.
+    typed(&mut app, "y");
+    see(&mut app, &value("x   y"));
+    see(&mut app, "Selected 0:5");
+}
+
+#[test]
+fn programmatic_text_replacement_dismisses_completion_menu() {
+    // 1. Imperative `set_value` replacement (via key binding, without pressing
+    //    outside the overlay).
+    let mut app = start(props(""));
+    typed(&mut app, "pr");
+    see(&mut app, "println");
+
+    app.press_key("f7").unwrap();
+    see(&mut app, &value("other"));
+    gone(&mut app, "println");
+    assert!(!app.shows("process"));
+    assert_eq!(app.screen().input_field_text("id:editor"), Ok(Some("")));
+
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("ot\nher"));
+    assert!(app.shows("Accepted -"));
+
+    // 2. Controlled `value` prop replacement (via key binding, without pressing
+    //    outside the overlay).
+    let mut app = start(HarnessProps {
+        controlled: true,
+        ..props("")
+    });
+    typed(&mut app, "pr");
+    see(&mut app, "println");
+
+    app.press_key("f8").unwrap();
+    see(&mut app, &value("other"));
+    see(&mut app, "other");
+    gone(&mut app, "println");
+    assert!(!app.shows("process"));
+    assert_eq!(app.screen().input_field_text("id:editor"), Ok(Some("")));
+
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("ot  her"));
+    assert!(app.shows("Accepted -"));
+}
+
+#[test]
+fn programmatic_text_replacement_dismisses_inline_completion() {
+    // 1. Imperative `set_value` dismisses visible ghost text so Tab indents.
+    let mut app = start_paused(HarnessProps {
+        answer: false,
+        inline: Some("ln!()".into()),
+        inline_delay: 50.0,
+        ..props("")
+    });
+    typed(&mut app, "print");
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Inline 1 at 5"));
+    assert!(app.shows("ln!()"));
+
+    app.press_key("f7").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(app.shows(&value("other")));
+    assert!(!app.shows("ln!()"));
+
+    app.press_key("tab").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(app.shows(&value("other   ")));
+    assert!(!app.shows("ln!()"));
+
+    // 2. Controlled `value` replacement dismisses visible ghost text so Tab indents.
+    let mut app = start_paused(HarnessProps {
+        controlled: true,
+        answer: false,
+        inline: Some("ln!()".into()),
+        inline_delay: 50.0,
+        ..props("")
+    });
+    typed(&mut app, "print");
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Inline 1 at 5"));
+    assert!(app.shows("ln!()"));
+
+    app.press_key("f8").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(app.shows(&value("other")));
+    assert!(!app.shows("ln!()"));
+
+    app.press_key("tab").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(app.shows(&value("other   ")));
+    assert!(!app.shows("ln!()"));
+
+    // 3. Pending inline completion timer is cancelled on replacement so no
+    //    stale request fires after the delay elapses.
+    let mut app = start_paused(HarnessProps {
+        answer: false,
+        inline: Some("ln!()".into()),
+        inline_delay: 50.0,
+        ..props("")
+    });
+    typed(&mut app, "p");
+    app.press_key("f7").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(app.shows(&value("other")));
+    assert!(app.shows("Inline -"));
+    assert!(!app.shows("ln!()"));
 }

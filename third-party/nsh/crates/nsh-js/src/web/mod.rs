@@ -287,7 +287,7 @@ pub(crate) fn web<'a>(cx: Ctx) -> &'a mut Web {
 /// What an object's opaque points to.
 struct Slot(RefCell<Box<dyn Object>>);
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The finalizers running on this thread: in a collection, or freeing
     /// an object whose last reference went (any release of a JS value may
     /// run one). No JS may run and no op be made until they return.

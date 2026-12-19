@@ -1,7 +1,7 @@
 ---
 title: Layout
 description: Flexbox with a column default, CSS grid, sizes and percentages, aspect ratio, absolute positioning, measuring with onLayout, responsive layouts and right-to-left, in TSX and Rust.
-order: 34
+order: 50
 group: ui
 demo: guide-layout
 ---
@@ -62,7 +62,7 @@ view()
 | `alignContent` | Lines of a wrapping container | |
 | `flexWrap` | `"nowrap"`, `"wrap"`, `"wrap-reverse"` | `.flex_wrap()` |
 | `flex` | A single-number shorthand (below) | `.flex_1()`, `.flex_auto()`, `.flex_none()` |
-| `flexGrow`, `flexShrink`, `flexBasis` | As in CSS | `.flex_grow(n)`, `.flex_shrink(n)`, `.flex_shrink_0()`, `.basis(length)` |
+| `flexGrow`, `flexShrink`, `flexBasis` | As in CSS | `.flex_grow(n)`, `.flex_shrink(n)`, `.flex_shrink_0()`, `.flex_shrink_1()`, `.basis(length)` |
 | `gap`, `rowGap`, `columnGap` | Space between children | `.gap(length)`, `.gap_y(length)`, `.gap_x(length)`, and the steps `.gap_2()`, `.gap_x_4()`, ... |
 
 `flex-start` and `flex-end` follow the flex direction; `start` and `end` follow the writing direction, as in CSS (right to left, `start` is the right side), and `self-start` / `self-end` the child's own.
@@ -91,6 +91,8 @@ view()
 
 Because minimum sizes default to 0, a `flex: 1` text in a row shrinks and wraps instead of pushing its siblings out. `minWidth: "auto"` / `minHeight: "auto"` (`min-w-auto` / `min-h-auto`, `.min_w(auto())` in Rust) is CSS's automatic minimum: a shrinking item stops at its content's smallest size, the longest word of a text, as on the web.
 
+Because `flexShrink` defaults to 0, a child of a row keeps its content width and overflows rather than shrinking. Set `flexShrink: 1` (`shrink`, `.flex_shrink_1()` in Rust) or `flex: 1` on items that should narrow to the space left by their siblings, including a nested `flexWrap: "wrap"` row whose items should wrap within the outer row (or `maxWidth: "100%"`, `.max_w_full()` in Rust, when it wraps onto its own line).
+
 > [!NOTE]
 > `display: "flex"` means a row, in a style, a class (`flex`) and Rust (`.flex()`) alike, unless a direction is set: `{ display: "flex", flexDirection: "column" }`, `flex flex-col`, `.flex().flex_col()`. A view without `display` needs nothing to be a column.
 
@@ -99,7 +101,7 @@ Because minimum sizes default to 0, a `flex: 1` text in a row shrinks and wraps 
 | Property | Values | Rust |
 |---|---|---|
 | `width`, `height` | Points, a percentage of the parent (`"50%"`), or `"auto"` | `.w(px(120.0))`, `.h(relative(0.5))`, `.w_full()`, `.size(px(44.0))`, the steps `.w_10()`, ... |
-| `minWidth`, `maxWidth`, `minHeight`, `maxHeight` | Points or percentages; `minWidth` / `minHeight` also `"auto"`, the content's smallest size | `.min_w(..)`, `.max_w(..)`, `.min_h(..)`, `.max_h(..)` |
+| `minWidth`, `maxWidth`, `minHeight`, `maxHeight` | Points or percentages; `minWidth` / `minHeight` also `"auto"`, the content's smallest size | `.min_w(..)`, `.max_w(..)`, `.max_w_full()`, `.min_h(..)`, `.max_h(..)`, `.max_h_full()` |
 | `aspectRatio` | Width divided by height: `1`, `16 / 9` | `.aspect_ratio(16.0 / 9.0)`, `.aspect_square()` |
 | `padding`, `paddingHorizontal`, `paddingVertical`, `paddingTop`, ... | Points or percentages | `.p(..)`, `.px(..)`, `.py(..)`, `.pt(..)`, ..., and the steps `.p_4()`, `.px_2()`, ... |
 | `margin`, `marginHorizontal`, `marginVertical`, `marginTop`, ... | Points, percentages, or `"auto"` | `.m(..)`, `.mx(..)`, `.my(..)`, `.mt(..)`, ..., `.mx(auto())` |

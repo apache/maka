@@ -42,8 +42,8 @@ use std::{
 
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use nsh_core::{
-    Bounds, Command, EventKind, EventPayload, JsonValue, NativeProps, NodeId, PayloadValue, Points,
-    ResizeMode, Size, VideoProps, ViewKind, geometry::Point,
+    Bounds, Command, EventKind, EventPayload, FocusDirection, JsonValue, NativeProps, NodeId,
+    PayloadValue, Points, ResizeMode, Size, VideoProps, ViewKind, geometry::Point,
 };
 use nsh_engine::EngineControl;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -107,6 +107,22 @@ pub trait NativeComponent {
     fn set_animated_color(&mut self, name: &str, argb: u32) {
         self.set_prop(name, Some(&JsonValue::from(argb)));
     }
+
+    /// NSH's keyboard focus landed on the component's view, which is a Tab
+    /// stop only when its element is `focusable`: Tab
+    /// ([`FocusDirection::Forward`]: its first control), Shift+Tab
+    /// ([`FocusDirection::Backward`]: its last control), or `ref.focus()`
+    /// ([`FocusDirection::Programmatic`]). Returns true when it moved the
+    /// focus into a widget of its own (`grab_focus`); by default it
+    /// declines and its view holds the focus.
+    fn focus(&mut self, direction: FocusDirection) -> bool {
+        let _ = direction;
+        false
+    }
+
+    /// NSH's keyboard focus left the component's view, after a
+    /// [`Self::focus`].
+    fn blur(&mut self) {}
 }
 
 /// What a component can tell its app. Cheap to clone; usable from any
@@ -115,6 +131,8 @@ pub trait NativeComponent {
 pub struct ComponentContext {
     id: NodeId,
     control: EngineControl,
+    /// Its view, reached on the main thread.
+    view: glib::SendWeakRef<NshView>,
 }
 
 impl std::fmt::Debug for ComponentContext {
@@ -143,6 +161,28 @@ impl ComponentContext {
     pub fn set_size(&self, width: f32, height: f32) {
         self.control
             .set_component_size(self.id, Size::new(Points(width), Points(height)));
+    }
+
+    /// Moves NSH's keyboard focus to the Tab stop after the component's
+    /// view, as Tab from it would: a component whose own controls end hands
+    /// the focus back. It moves on the main thread.
+    pub fn focus_next(&self) {
+        self.focus_move(true);
+    }
+
+    /// Moves NSH's keyboard focus to the Tab stop before the component's
+    /// view, as Shift+Tab from it would. It moves on the main thread.
+    pub fn focus_previous(&self) {
+        self.focus_move(false);
+    }
+
+    fn focus_move(&self, forward: bool) {
+        let view = self.view.clone();
+        glib::MainContext::default().invoke(move || {
+            if let Some(view) = view.upgrade() {
+                focus_from(&view, forward);
+            }
+        });
     }
 }
 
@@ -215,6 +255,11 @@ pub(crate) struct NativeState {
     app_id: RefCell<String>,
     /// The controls, by node.
     hosts: RefCell<FxHashMap<NodeId, Host>>,
+    /// The component view NSH's keyboard focus landed on
+    /// ([`NativeComponent::focus`]), until it leaves; and whether its
+    /// component took it into a widget of its own (the view reports it
+    /// then, else [`crate::key_focus`] does as for any stop).
+    focused: RefCell<Option<(NshView, bool)>>,
 }
 
 impl NativeState {
@@ -274,6 +319,7 @@ impl NativeState {
 
     /// Drops every control (the app stopped): media stops playing.
     pub(crate) fn clear(&self) {
+        self.focused.borrow_mut().take();
         let hosts = std::mem::take(&mut *self.hosts.borrow_mut());
         drop(hosts);
     }
@@ -331,6 +377,12 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
 /// A view was deleted: its control stops (a removal animation may keep
 /// the view on screen a little longer).
 pub(crate) fn deleted(surface: &Rc<Surface>, view: &NshView) {
+    {
+        let mut focused = surface.native.focused.borrow_mut();
+        if focused.as_ref().is_some_and(|(focused, _)| focused == view) {
+            focused.take();
+        }
+    }
     let host = surface.native.hosts.borrow_mut().remove(&view.id());
     drop(host);
 }
@@ -384,6 +436,7 @@ pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) 
     let made = factory(ComponentContext {
         id: view.id(),
         control,
+        view: view.downgrade().into(),
     });
     fill(view, &made.widget());
     surface
@@ -554,6 +607,170 @@ pub(crate) fn component_animated(
             _ => {}
         }
         put_component(surface, id, component);
+    }
+}
+
+thread_local! {
+    /// The component view a `focus_next` / `focus_previous` moves the
+    /// focus out of: GTK's traversal passes it.
+    static LEAVING: RefCell<Option<NshView>> = const { RefCell::new(None) };
+}
+
+/// What GTK's focus traversal does at a view (`NshView::focus`).
+pub(crate) enum Traversal {
+    /// GTK's own (and the stops' offer, [`crate::key_focus::offer`]).
+    Default,
+    /// Among the component's own widgets, which have the focus, without
+    /// offering its view: past the last or first, the traversal moves on.
+    Within,
+    /// Done: whether the focus moved.
+    Done(bool),
+}
+
+/// Whether `view` is a component's view that takes NSH's keyboard focus:
+/// its element is `focusable` (true, not only by taking presses) and it is
+/// a stop. Other components keep GTK's traversal as before.
+fn takes_focus(view: &NshView) -> bool {
+    view.kind() == ViewKind::Native
+        && view.state().props.focusable == Some(true)
+        && crate::key_focus::is_stop(view)
+}
+
+/// The surface `view` is one of.
+fn surface_of(view: &NshView) -> Option<Rc<Surface>> {
+    Surface::all()
+        .into_iter()
+        .find(|surface| crate::window::holds(surface, view))
+}
+
+/// GTK's focus traversal reached `view` in `direction`: a `focusable`
+/// component's view entered by Tab or Shift+Tab hands the focus to its
+/// component ([`NativeComponent::focus`]), else holds it itself; one that
+/// holds it lets Tab move on.
+pub(crate) fn traverse(view: &NshView, direction: gtk::DirectionType) -> Traversal {
+    if LEAVING.with_borrow(|leaving| leaving.as_ref() == Some(view)) {
+        return Traversal::Done(false);
+    }
+    let direction = match direction {
+        gtk::DirectionType::TabForward => FocusDirection::Forward,
+        gtk::DirectionType::TabBackward => FocusDirection::Backward,
+        _ => return Traversal::Default,
+    };
+    if !crate::key_focus::tabbing() || !takes_focus(view) {
+        return Traversal::Default;
+    }
+    if view.is_focus() {
+        return Traversal::Done(false);
+    }
+    if view.focus_child().is_some() {
+        return Traversal::Within;
+    }
+    let Some(surface) = surface_of(view) else {
+        return Traversal::Default;
+    };
+    Traversal::Done(hand_focus(&surface, view, direction) || hold_focus(&surface, view))
+}
+
+/// `focus()` on a `focusable` component's view: its component takes the
+/// focus ([`FocusDirection::Programmatic`]), else the view does. False
+/// when it is not such a view (the caller focuses it as any stop).
+pub(crate) fn focus(view: &NshView) -> bool {
+    if !takes_focus(view) {
+        return false;
+    }
+    if view.focus_child().is_some() {
+        return true;
+    }
+    let Some(surface) = surface_of(view) else {
+        return false;
+    };
+    if !hand_focus(&surface, view, FocusDirection::Programmatic) {
+        hold_focus(&surface, view);
+    }
+    true
+}
+
+/// Whether `view` is a `focusable` component's view whose own widgets
+/// have the focus (`blur()` lets go of it).
+pub(crate) fn holds_focus_within(view: &NshView) -> bool {
+    view.focus_child().is_some() && takes_focus(view)
+}
+
+/// Asks the component of `view` to take the focus: true when it moved it
+/// into a widget of its own, which the view then reports as its focus.
+fn hand_focus(surface: &Surface, view: &NshView, direction: FocusDirection) -> bool {
+    let Some(mut component) = take_component(surface, view.id()) else {
+        return false;
+    };
+    let taken = component.focus(direction);
+    put_component(surface, view.id(), component);
+    if !taken || view.focus_child().is_none() {
+        return false;
+    }
+    // The focus left whatever had it before (`focus_moved` ran meanwhile).
+    surface.native.focused.replace(Some((view.clone(), true)));
+    crate::input::set_state(surface, view, nsh_core::tailwind::state::FOCUSED, true);
+    surface.event(view.id(), EventKind::Focus, EventPayload::None);
+    true
+}
+
+/// The component declined the focus: its view holds it, as any stop.
+fn hold_focus(surface: &Surface, view: &NshView) -> bool {
+    view.set_focusable(true);
+    if !view.grab_focus() {
+        view.set_focusable(false);
+        return false;
+    }
+    surface.native.focused.replace(Some((view.clone(), false)));
+    true
+}
+
+/// A window's focus moved: a component NSH's focus landed on hears it left
+/// ([`NativeComponent::blur`]), and its view reports the blur it reported
+/// the focus of.
+pub(crate) fn focus_moved(surface: &Surface) {
+    let Some((view, reported)) = surface.native.focused.borrow().clone() else {
+        return;
+    };
+    if view.is_focus() || view.focus_child().is_some() {
+        return;
+    }
+    surface.native.focused.borrow_mut().take();
+    if reported {
+        crate::input::set_state(surface, &view, nsh_core::tailwind::state::FOCUSED, false);
+        surface.event(view.id(), EventKind::Blur, EventPayload::None);
+    }
+    if let Some(mut component) = take_component(surface, view.id()) {
+        component.blur();
+        put_component(surface, view.id(), component);
+    }
+}
+
+/// `ComponentContext::focus_next` / `focus_previous`: Tab or Shift+Tab
+/// from the component's view, past its own widgets.
+fn focus_from(view: &NshView, forward: bool) {
+    let Some(window) = view.root().and_downcast::<gtk::Window>() else {
+        return;
+    };
+    let direction = if forward {
+        gtk::DirectionType::TabForward
+    } else {
+        gtk::DirectionType::TabBackward
+    };
+    // The traversal starts from the view: it holds the focus for it.
+    let lent = !view.is_focus() && view.focus_child().is_none();
+    if lent {
+        view.set_focusable(true);
+        if !view.grab_focus() {
+            view.set_focusable(false);
+            return;
+        }
+    }
+    LEAVING.set(Some(view.clone()));
+    crate::key_focus::tab_with(|| window.child_focus(direction));
+    LEAVING.set(None);
+    if lent && !view.is_focus() {
+        view.set_focusable(false);
     }
 }
 

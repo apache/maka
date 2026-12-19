@@ -146,6 +146,11 @@ impl Sdk {
         }
     }
 
+    /// The SDK's directory.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(crate) fn adb(&self) -> PathBuf {
         self.root.join("platform-tools/adb")
     }
@@ -1836,30 +1841,52 @@ const SERIAL_ENV: &str = "ANDROID_SERIAL";
 /// device named but not ready is an error: another one would get the app.
 pub(crate) fn device(sdk: &Sdk, wanted: Option<&str>) -> anyhow::Result<String> {
     let from_env = env::var(SERIAL_ENV).ok();
-    let wanted = match wanted {
+    let chosen = choose_device(&devices(sdk)?, named(wanted, from_env.as_deref()))?;
+    if let Some(warning) = chosen.warning {
+        crate::ui::warn(warning);
+    }
+    Ok(chosen.serial)
+}
+
+/// The serial `wanted` (`--device`) or `ANDROID_SERIAL` names, when that
+/// device is connected; an error when it is and is not ready. `None`: none
+/// is named, or `wanted` names none that is connected.
+pub(crate) fn named_device(sdk: &Sdk, wanted: Option<&str>) -> anyhow::Result<Option<String>> {
+    let from_env = env::var(SERIAL_ENV).ok();
+    let Some(named) = named(wanted, from_env.as_deref()) else {
+        return Ok(None);
+    };
+    let devices = devices(sdk)?;
+    if named.from != SERIAL_ENV && !devices.iter().any(|d| d.serial == named.serial) {
+        return Ok(None);
+    }
+    Ok(Some(choose_device(&devices, Some(named))?.serial))
+}
+
+/// The device asked for: `--device`'s, else `ANDROID_SERIAL`'s.
+fn named<'a>(wanted: Option<&'a str>, from_env: Option<&'a str>) -> Option<Wanted<'a>> {
+    match wanted {
         Some(serial) => Some(Wanted {
             serial,
             from: "--device",
         }),
         None => from_env
-            .as_deref()
             .map(str::trim)
             .filter(|serial| !serial.is_empty())
             .map(|serial| Wanted {
                 serial,
                 from: SERIAL_ENV,
             }),
-    };
+    }
+}
+
+/// What `adb devices` lists.
+fn devices(sdk: &Sdk) -> anyhow::Result<Vec<AdbDevice>> {
     let output = Command::new(sdk.adb())
         .arg("devices")
         .output()
         .context("run adb devices")?;
-    let devices = parse_devices(&String::from_utf8_lossy(&output.stdout));
-    let chosen = choose_device(&devices, wanted)?;
-    if let Some(warning) = chosen.warning {
-        crate::ui::warn(warning);
-    }
-    Ok(chosen.serial)
+    Ok(parse_devices(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// A device or emulator `adb devices` lists.
@@ -2715,10 +2742,11 @@ mod tests {
         let types = nsh_core::file_type::file_types_from_json(&serde_json::json!([
             { "name": "Images", "extensions": ["png"], "mimeTypes": ["image/png"] },
             { "name": "Documents", "extensions": ["pdf"], "mimeTypes": ["application/pdf", "image/png"] },
+            { "name": "Text", "extensions": ["txt"], "mimeTypes": ["text/plain"] },
             { "name": "Notes", "extensions": ["note"] }
         ]));
         let mime_types = crate::package::file_mime_types(&types);
-        assert_eq!(mime_types, ["image/png", "application/pdf"]);
+        assert_eq!(mime_types, ["image/png", "application/pdf", "text/plain"]);
         let manifest = manifest_of(&super::Apk {
             share_mime_types: &mime_types,
             ..apk(false, false)
@@ -2738,20 +2766,23 @@ mod tests {
             );
             assert!(filter.contains(r#"<data android:mimeType="image/png" />"#));
             assert!(filter.contains(r#"<data android:mimeType="application/pdf" />"#));
+            // Text shared to the app comes through the same filter, once.
+            assert!(filter.contains(r#"<data android:mimeType="text/plain" />"#));
+            assert_eq!(filter.matches("text/plain").count(), 1, "{filter}");
             assert!(!filter.contains("BROWSABLE"), "{filter}");
         }
         // The running app gets the share (`onNewIntent`), and `AppActivity`
         // checks it against the same list.
         assert!(manifest.contains(r#"android:launchMode="singleTask""#));
         assert!(manifest.contains(
-            r#"<meta-data android:name="com.longbridge.nsh.SHARE_MIME_TYPES" android:value="image/png application/pdf" />"#
+            r#"<meta-data android:name="com.longbridge.nsh.SHARE_MIME_TYPES" android:value="image/png application/pdf text/plain" />"#
         ));
         let application = manifest.find("<application").unwrap();
         let activity = manifest.find("<activity").unwrap();
         let at = manifest.find("SHARE_MIME_TYPES").unwrap();
         assert!(application < at && at < activity, "{manifest}");
         // Opt in: neither an absent declaration nor extensions alone adds share filters.
-        let extensions_only = crate::package::file_mime_types(&types[2..]);
+        let extensions_only = crate::package::file_mime_types(&types[3..]);
         for share_mime_types in [&[][..], &extensions_only] {
             let none = manifest_of(&super::Apk {
                 share_mime_types,

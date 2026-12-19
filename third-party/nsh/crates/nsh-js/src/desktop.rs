@@ -5,7 +5,9 @@
 //! into [`MenuItem`]s with an id per item, the functions kept by id, and
 //! the platform's [`EventKind::Menu`] calls the chosen item's. Replacing
 //! the application menu keeps its previous functions for one replacement
-//! so queued clicks can still resolve their original items.
+//! so queued clicks can still resolve their original items. UIKit may
+//! present a header menu across any number of replacements, so its
+//! actions and queued selections keep that specific binding alive.
 
 use std::{
     cell::{Cell, RefCell},
@@ -72,10 +74,7 @@ fn menu_lifetime(cx: *mut JsContext, screen: NodeId) -> Arc<MenuLifetime> {
         });
         MenuReleases { notify, screens }
     });
-    Arc::new(MenuLifetime {
-        screen,
-        release: Arc::downgrade(&queue.notify),
-    })
+    Arc::new(MenuLifetime::new(screen, &queue.notify))
 }
 
 struct HeaderBinding {
@@ -105,6 +104,10 @@ pub(crate) struct Menus {
     /// Resolves the promise of the context menu shown (owned), once the
     /// platform reports it closed.
     closed: Cell<JsValue>,
+    /// The Dock menu's functions.
+    dock: RefCell<Vec<(u32, JsValue)>>,
+    /// The previous Dock menu's functions, for queued clicks.
+    dock_retired: RefCell<Vec<(u32, JsValue)>>,
     /// The tray's functions: its menu's and its click's.
     tray: RefCell<Vec<(u32, JsValue)>>,
     /// The previous tray's functions, for clicks queued against its menu
@@ -129,6 +132,8 @@ impl Default for Menus {
             retired: RefCell::default(),
             popup: RefCell::default(),
             header: RefCell::default(),
+            dock: RefCell::default(),
+            dock_retired: RefCell::default(),
             tray: RefCell::default(),
             tray_retired: RefCell::default(),
             tray_click: Cell::new(0),
@@ -207,6 +212,8 @@ impl Menus {
             .drain(..)
             .chain(self.retired.get_mut().drain(..))
             .chain(self.popup.get_mut().drain(..))
+            .chain(self.dock.get_mut().drain(..))
+            .chain(self.dock_retired.get_mut().drain(..))
             .chain(self.tray.get_mut().drain(..))
             .chain(self.tray_retired.get_mut().drain(..))
             .chain(
@@ -589,6 +596,35 @@ unsafe extern "C" fn set_application_menu(
     result.err().unwrap_or(UNDEFINED)
 }
 
+/// `Menu.setDockMenu(items | null)`: macOS only, nothing elsewhere.
+unsafe extern "C" fn set_dock_menu(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    if os(cx) != Os::MacOs {
+        return UNDEFINED;
+    }
+    let list = arg(argc, argv, 0);
+    let result = if nullish(list) {
+        let m = menus(cx);
+        keep_retiring(cx, &m.dock, &m.dock_retired, Vec::new());
+        send(cx, DesktopCommand::SetDockMenu(None))
+    } else {
+        match decode(cx, list) {
+            Ok((items, functions)) => {
+                let m = menus(cx);
+                keep_retiring(cx, &m.dock, &m.dock_retired, functions);
+                let items = MenuItem::with_inline_expanded(&items).into();
+                listen(cx).and_then(|()| send(cx, DesktopCommand::SetDockMenu(Some(items))))
+            }
+            Err(e) => Err(e),
+        }
+    };
+    result.err().unwrap_or(UNDEFINED)
+}
+
 /// `Menu.popup(items, at?)`: a promise, which a wrong item rejects.
 unsafe extern "C" fn popup(
     cx: *mut JsContext,
@@ -708,40 +744,48 @@ unsafe extern "C" fn on_menu(
         return UNDEFINED;
     }
     let m = menus(cx);
-    let f = [&m.app, &m.retired, &m.popup, &m.tray, &m.tray_retired]
-        .into_iter()
-        .find_map(|slot| {
-            slot.borrow()
-                .iter()
-                .find(|(i, _)| *i == id)
-                // SAFETY: a dup for the call.
-                .map(|&(_, f)| unsafe { qjs::JS_DupValue(cx, f) })
-        })
-        .or_else(|| {
-            m.header
-                .borrow()
-                .values()
-                .flatten()
-                .filter(|b| b.live())
-                .find_map(|binding| {
-                    binding
-                        .functions
-                        .iter()
-                        .find(|(i, _)| *i == id)
-                        .map(|&(_, f)| {
-                            // SAFETY: a dup for the call.
-                            unsafe { qjs::JS_DupValue(cx, f) }
-                        })
-                })
-        })
-        .or_else(|| {
-            m.globals
-                .borrow()
-                .iter()
-                .find(|g| g.id == id)
-                // SAFETY: a dup for the call.
-                .map(|g| unsafe { qjs::JS_DupValue(cx, g.on_press) })
-        });
+    let f = [
+        &m.app,
+        &m.retired,
+        &m.popup,
+        &m.dock,
+        &m.dock_retired,
+        &m.tray,
+        &m.tray_retired,
+    ]
+    .into_iter()
+    .find_map(|slot| {
+        slot.borrow()
+            .iter()
+            .find(|(i, _)| *i == id)
+            // SAFETY: a dup for the call.
+            .map(|&(_, f)| unsafe { qjs::JS_DupValue(cx, f) })
+    })
+    .or_else(|| {
+        m.header
+            .borrow()
+            .values()
+            .flatten()
+            .filter(|b| b.live())
+            .find_map(|binding| {
+                binding
+                    .functions
+                    .iter()
+                    .find(|(i, _)| *i == id)
+                    .map(|&(_, f)| {
+                        // SAFETY: a dup for the call.
+                        unsafe { qjs::JS_DupValue(cx, f) }
+                    })
+            })
+    })
+    .or_else(|| {
+        m.globals
+            .borrow()
+            .iter()
+            .find(|g| g.id == id)
+            // SAFETY: a dup for the call.
+            .map(|g| unsafe { qjs::JS_DupValue(cx, g.on_press) })
+    });
     let Some(f) = f else { return UNDEFINED };
     // The tray's click gets `{ bounds }`: the icon's frame, `null` where
     // the platform does not report one.
@@ -1401,6 +1445,8 @@ fn menu(cx: *mut JsContext) -> JsValue {
         let o = qjs::JS_NewObject(cx);
         let set = reactive::new_function(cx, c"setApplicationMenu", set_application_menu, 1);
         qjs::JS_SetPropertyStr(cx, o, c"setApplicationMenu".as_ptr(), set);
+        let dock = reactive::new_function(cx, c"setDockMenu", set_dock_menu, 1);
+        qjs::JS_SetPropertyStr(cx, o, c"setDockMenu".as_ptr(), dock);
         let pop = reactive::new_function(cx, c"popup", popup, 2);
         qjs::JS_SetPropertyStr(cx, o, c"popup".as_ptr(), pop);
         let f = reactive::new_function(cx, c"perform", perform, 1);
@@ -1802,6 +1848,14 @@ export interface MenuModule {
    * again to change it (in an `effect`, it follows the signals it reads);
    * `null` restores the platform's default menu. */
   setApplicationMenu(items: readonly (MenuItem | null | undefined | false)[] | null): void;
+  /** Sets the menu of the app's Dock icon on macOS, shown above the items
+   * the system adds (Options, Show All Windows, Hide, Quit): a "New Window"
+   * item for a multi-window app, say. Items are those of the application
+   * menu, and a chosen one's `onSelect` runs in the running app. Call it
+   * again to change it (in an `effect`, it follows the signals it reads);
+   * `null` removes it. Other platforms have no such menu: it does nothing
+   * there. */
+  setDockMenu(items: readonly (MenuItem | null | undefined | false)[] | null): void;
   /** Performs `role` as the application menu's item of that role does:
    * `"copy"`, `"paste"` and the other edit roles act on the focused view,
    * window roles on the focused window, `"quit"` asks as the Quit item does.
@@ -1929,12 +1983,13 @@ mod tests {
 
     #[test]
     fn cleared_header_menus_live_until_delivery_or_page_disposal() {
-        use nsh_core::{
-            EventKind, EventPayload, Op, PayloadValue, Prop, ROOT_ID, ScreenProp, desktop::MenuItem,
-        };
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
+        };
+
+        use nsh_core::{
+            EventKind, EventPayload, Op, PayloadValue, Prop, ROOT_ID, ScreenProp, desktop::MenuItem,
         };
 
         let host = crate::Host::new().unwrap();

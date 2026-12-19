@@ -158,6 +158,11 @@ pub(super) fn escape_binding(window: NodeId) -> u32 {
 /// An overlay's own state.
 #[derive(Debug)]
 pub(super) struct OverlayState {
+    /// It holds a drag source's preview (`OverlayProp::DragPreview`):
+    /// hidden unless `drag_shown`, while the source is dragged
+    /// (`drag.rs`).
+    pub(super) drag_preview: bool,
+    pub(super) drag_shown: bool,
     /// How it is placed.
     pub(super) config: OverlayConfig,
     /// A layout node the size of the root view, holding the overlay's as
@@ -359,6 +364,8 @@ impl<M: TextEngine> Core<M> {
         self.overlay_state.next_order += 1;
         if let Some(root) = self.nodes[key as usize].root.as_mut() {
             root.overlay = Some(Box::new(OverlayState {
+                drag_preview: false,
+                drag_shown: false,
                 config: OverlayConfig::default(),
                 wrapper,
                 host: None,
@@ -624,6 +631,9 @@ impl<M: TextEngine> Core<M> {
         self.set_inline(key, false);
         let node = &mut self.nodes[key as usize];
         node.fixed_view = true;
+        self.invalidate_parent_column(key);
+        self.hit_epoch += 1;
+        let node = &mut self.nodes[key as usize];
         node.root = Some(Box::default());
         let layout = node.layout.expect("a view has a layout");
         let style = self.layout.style(layout).clone();
@@ -664,6 +674,9 @@ impl<M: TextEngine> Core<M> {
         self.queue_overlays_in(key, true);
         let node = &mut self.nodes[key as usize];
         node.fixed_view = false;
+        self.invalidate_parent_column(key);
+        self.hit_epoch += 1;
+        let node = &mut self.nodes[key as usize];
         node.root = None;
         if let Some(base) = node.rare().base_layout.as_deref() {
             self.layout.set_style(layout, base.clone());
@@ -739,6 +752,34 @@ impl<M: TextEngine> Core<M> {
             self.overlay_state.explicit_anchor_aliases.swap_remove(pos);
         }
         self.layout.remove(state.wrapper);
+    }
+
+    /// Shows drag preview overlay `key` (`drag.rs`), or hides it.
+    pub(super) fn set_drag_preview_shown(&mut self, key: Key, shown: bool) {
+        let Some(state) = self.overlay_mut(key) else {
+            return;
+        };
+        if state.drag_shown == shown {
+            return;
+        }
+        state.drag_shown = shown;
+        state.placed = None;
+        self.overlay_state.queued.push(key);
+        self.needs_layout = true;
+    }
+
+    /// The `OverlayProp::DragPreview` mark of overlay `key`.
+    pub(super) fn set_drag_preview_mark(&mut self, key: Key, mark: bool) {
+        let Some(state) = self.overlay_mut(key) else {
+            return;
+        };
+        if state.drag_preview == mark {
+            return;
+        }
+        state.drag_preview = mark;
+        state.placed = None;
+        self.overlay_state.queued.push(key);
+        self.needs_layout = true;
     }
 
     /// Node `id` is released: the nodes made for its `tooltip` go with it.
@@ -916,6 +957,9 @@ impl<M: TextEngine> Core<M> {
                 if state.config.hint.is_some() && !state.config.open.unwrap_or(state.hint_shown()) {
                     return false;
                 }
+                if state.drag_preview && !state.drag_shown {
+                    return false;
+                }
                 return self.overlay_in_view_live(k);
             }
             k = n.parent;
@@ -1033,24 +1077,42 @@ impl<M: TextEngine> Core<M> {
             let mut expand = std::mem::take(&mut self.overlay_scratch);
             expand.clear();
             for &k in &queued {
-                if let Some(node) = self.nodes.get(k as usize)
-                    && node.subtree_overlays > u32::from(node.is_overlay())
-                {
-                    for &c in &node.children {
-                        if self.nodes[c as usize].subtree_overlays > 0 {
-                            expand.push(c);
-                        }
+                // A deferred detach leaves released keys in `children` until
+                // the flush. Indexing one panics (`invalid key`).
+                let count = {
+                    let Some(node) = self.nodes.get(k as usize) else {
+                        continue;
+                    };
+                    if node.subtree_overlays <= u32::from(node.is_overlay()) {
+                        continue;
+                    }
+                    node.children.len()
+                };
+                for i in 0..count {
+                    let c = self.nodes[k as usize].children[i];
+                    if self.own_child(k, c) && self.nodes[c as usize].subtree_overlays > 0 {
+                        expand.push(c);
                     }
                 }
             }
             while let Some(k) = expand.pop() {
-                let node = &self.nodes[k as usize];
-                if node.is_overlay() {
+                let (is_overlay, nested, count) = {
+                    let Some(node) = self.nodes.get(k as usize) else {
+                        continue;
+                    };
+                    (
+                        node.is_overlay(),
+                        node.subtree_overlays > u32::from(node.is_overlay()),
+                        node.children.len(),
+                    )
+                };
+                if is_overlay {
                     queued.push(k);
                 }
-                if node.subtree_overlays > u32::from(node.is_overlay()) {
-                    for &c in &node.children {
-                        if self.nodes[c as usize].subtree_overlays > 0 {
+                if nested {
+                    for i in 0..count {
+                        let c = self.nodes[k as usize].children[i];
+                        if self.own_child(k, c) && self.nodes[c as usize].subtree_overlays > 0 {
                             expand.push(c);
                         }
                     }
@@ -1150,6 +1212,13 @@ impl<M: TextEngine> Core<M> {
             if !state.config.open.unwrap_or(state.hint_shown()) {
                 target = None;
             }
+        }
+        // A drag preview shows while its source is dragged.
+        if self
+            .overlay(key)
+            .is_some_and(|state| state.drag_preview && !state.drag_shown)
+        {
+            target = None;
         }
         let target_id = target.map(|h| self.nodes[h as usize].id);
         let Some(state) = self.overlay(key) else {
@@ -1590,16 +1659,27 @@ impl<M: TextEngine> Core<M> {
         // an intervening framed node or text span.
         let anchor_node = &self.nodes[anchor as usize];
         let own = u32::from(anchor_node.is_overlay());
-        if anchor_node.subtree_overlays > own {
+        let anchor_id = anchor_node.id;
+        let walk_hints = anchor_node.subtree_overlays > own;
+        let child_count = anchor_node.children.len();
+        if walk_hints {
+            // Released child keys stay listed until the detach flush.
             let mut stack = Vec::new();
-            for &c in &anchor_node.children {
-                if self.nodes[c as usize].subtree_overlays > 0 {
+            for i in 0..child_count {
+                let c = self.nodes[anchor as usize].children[i];
+                if self.own_child(anchor, c) && self.nodes[c as usize].subtree_overlays > 0 {
                     stack.push(c);
                 }
             }
             while let Some(k) = stack.pop() {
-                let n = &self.nodes[k as usize];
-                if n.is_overlay() {
+                let (is_overlay, walk, count) = {
+                    let Some(n) = self.nodes.get(k as usize) else {
+                        continue;
+                    };
+                    let walk = n.layout.is_none();
+                    (n.is_overlay(), walk, n.children.len())
+                };
+                if is_overlay {
                     if self.overlay(k).is_some_and(|s| {
                         s.config.hint.is_some() && matches!(s.config.anchor, OverlayAnchor::None)
                     }) && (!require_in_view || self.overlay_is_in_view(k))
@@ -1608,9 +1688,10 @@ impl<M: TextEngine> Core<M> {
                     {
                         out.push(k);
                     }
-                } else if n.layout.is_none() && !self.is_text_span(k) {
-                    for &c in &n.children {
-                        if self.nodes[c as usize].subtree_overlays > 0 {
+                } else if walk && !self.is_text_span(k) {
+                    for i in 0..count {
+                        let c = self.nodes[k as usize].children[i];
+                        if self.own_child(k, c) && self.nodes[c as usize].subtree_overlays > 0 {
                             stack.push(c);
                         }
                     }
@@ -1619,7 +1700,7 @@ impl<M: TextEngine> Core<M> {
         }
         // 2. Explicit hints naming `anchor.id` directly or through an alias.
         if !self.overlay_state.explicit_anchors.is_empty() {
-            if let Some(list) = self.overlay_state.explicit_anchors.get(&anchor_node.id) {
+            if let Some(list) = self.overlay_state.explicit_anchors.get(&anchor_id) {
                 for &k in list {
                     if self.overlay(k).is_some_and(|s| s.config.hint.is_some())
                         && (!require_in_view || self.overlay_is_in_view(k))
@@ -2069,17 +2150,20 @@ impl<M: TextEngine> Core<M> {
             return self.key(tooltip.content?).ok();
         }
         let key = self.key(id).ok()?;
-        self.nodes[key as usize]
-            .children
-            .iter()
-            .copied()
-            .find(|&c| {
-                self.nodes[c as usize].is_overlay()
-                    && self.overlay(c).is_some_and(|s| {
-                        // An anchored hint is another element's.
-                        s.config.hint.is_some() && matches!(s.config.anchor, OverlayAnchor::None)
-                    })
-            })
+        let count = self.nodes[key as usize].children.len();
+        (0..count).find_map(|i| {
+            let c = self.nodes[key as usize].children[i];
+            // A released key left by a deferred detach is not a tooltip.
+            if !self.own_child(key, c) {
+                return None;
+            }
+            let overlay = self.nodes[c as usize].is_overlay()
+                && self.overlay(c).is_some_and(|s| {
+                    // An anchored hint is another element's.
+                    s.config.hint.is_some() && matches!(s.config.anchor, OverlayAnchor::None)
+                });
+            overlay.then_some(c)
+        })
     }
 
     /// A hint overlay inside element `id`, above it, for its `tooltip`.
@@ -2205,10 +2289,18 @@ impl<M: TextEngine> Core<M> {
         let Ok(escape) = Keystroke::parse_with("escape", false) else {
             return Vec::new();
         };
+        // A drag and drop going on is cancelled by Escape in its window
+        // (`drag.rs`), as a popup there is.
+        let dragging = self
+            .drag
+            .escape_window()
+            .filter(|w| !self.overlay_state.cancel.contains(w));
         self.overlay_state
             .cancel
             .iter()
-            .filter_map(|&window| {
+            .copied()
+            .chain(dragging)
+            .filter_map(|window| {
                 // The focused content takes Escape itself: no binding above
                 // it in its window.
                 if self.overlay_state.escape_to_focus == Some(window) {
@@ -3324,11 +3416,21 @@ impl<M: TextEngine> Core<M> {
     /// Whether `key` or a view of its own `depth` levels below it (not of
     /// an overlay inside it) is a list of options or a menu.
     fn holds_options(&self, key: Key, depth: usize) -> bool {
-        self.is_options(key)
-            || (depth > 0
-                && self.nodes[key as usize].children.iter().any(|&c| {
-                    !self.nodes[c as usize].is_overlay() && self.holds_options(c, depth - 1)
-                }))
+        if self.is_options(key) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let Some(count) = self.nodes.get(key as usize).map(|n| n.children.len()) else {
+            return false;
+        };
+        (0..count).any(|i| {
+            let c = self.nodes[key as usize].children[i];
+            self.own_child(key, c)
+                && !self.nodes[c as usize].is_overlay()
+                && self.holds_options(c, depth - 1)
+        })
     }
 
     /// The native view right before `key` in the app's tree, depth first:
@@ -3458,7 +3560,12 @@ impl<M: TextEngine> Core<M> {
         let own = self.measure(id)?;
         let key = self.key(id).ok()?;
         let mut out: Option<(f32, f32, f32, f32)> = None;
-        for &c in &self.nodes[key as usize].children {
+        let count = self.nodes[key as usize].children.len();
+        for i in 0..count {
+            let c = self.nodes[key as usize].children[i];
+            if !self.own_child(key, c) {
+                continue;
+            }
             let n = &self.nodes[c as usize];
             if n.is_overlay() || n.layout.is_none() {
                 continue;

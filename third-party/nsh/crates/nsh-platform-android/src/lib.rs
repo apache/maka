@@ -46,12 +46,15 @@ mod selectable_view;
 mod shader;
 mod svg;
 mod text;
+#[cfg(feature = "shader")]
+mod vulkan_guard;
 
 use std::ffi::c_void;
 
 pub use component::{ComponentContext, ComponentFactory, Components, NativeComponent};
 pub use host::{run_root, set_runtime};
 /// What [`ui_sets!`] gives.
+pub use nsh_core::FocusDirection;
 pub use nsh_core::element::Registry;
 /// What [`root!`] gives.
 pub use nsh_engine::Root;
@@ -83,6 +86,16 @@ fn ui_sets() -> Vec<nsh_core::element::Registry> {
         return sets();
     }
     fallback_sets()
+}
+
+/// What this library offers the signed packages it runs: the host profile
+/// ([`nsh_engine::host_profile()`]) of the UI sets its engines serve
+/// ([`ui_sets`]). Verifying a package (`NshTrust.openPackage`) and choosing
+/// a downloaded one checks against it, and `NshTrust.getHostProfile` hands
+/// it to Java.
+#[cfg(feature = "js")]
+pub(crate) fn host_profile() -> nsh_engine::package::HostProfile {
+    nsh_engine::host_profile(&ui_sets())
 }
 
 /// `nsh/base` for a library that exports no sets: every part for JS apps,

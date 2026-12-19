@@ -165,8 +165,8 @@ impl UpdatePrompt {
 
 fn message(e: JsError) -> String {
     match e {
-        JsError::Error(m) | JsError::Type(m) => m,
-        other => format!("{other:?}"),
+        JsError::Error(m) | JsError::Type(m) | JsError::Range(m) => m,
+        JsError::Fields(fields) => fields.message,
     }
 }
 

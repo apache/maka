@@ -1,8 +1,8 @@
 ---
 title: nshpkg
 description: "An nshpkg is a JS/TSX module built into one file that an installed app can load: to replace the module it shipped with, or to add features beside it. It never carries Rust. What it can and cannot carry, and where it fits, with a closed-source Pro edition as an example."
-order: 5.75
-group: start
+order: 10
+group: delivery
 ---
 
 # nshpkg
