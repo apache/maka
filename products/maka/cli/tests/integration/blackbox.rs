@@ -46,6 +46,7 @@ pub(crate) fn executable_tempdir() -> tempfile::TempDir {
 #[path = "../support/host.rs"]
 pub(crate) mod host_support;
 
+mod host_diagnostics;
 #[cfg(unix)]
 mod activation;
 mod candidate;

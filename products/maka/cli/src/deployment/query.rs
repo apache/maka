@@ -18,7 +18,7 @@
  */
 
 use super::{Admission, Deployment, RootId, directory, service, store, updates};
-use crate::host_client::{HostClient, LiveHost};
+use crate::host_client::{ConnectError, HostClient, LiveHost};
 use clap::Args;
 use maka_host_runtime::HostError;
 use rusqlite::OptionalExtension;
@@ -80,7 +80,17 @@ enum HostObservation {
 impl Status {
     pub async fn run(self) -> Result<(), HostError> {
         if let Some(root) = self.root {
-            let mut client = HostClient::connect(&root, None).await?;
+            let mut client = HostClient::connect(&root, None)
+                .await
+                .map_err(|error| -> HostError {
+                    match error {
+                        ConnectError::HostNotRunning { ref root_id, .. } => format!(
+                            "{error}; use `maka host status --root-id {root_id}` to observe its managed deployment"
+                        )
+                        .into(),
+                        error => error.into(),
+                    }
+                })?;
             println!("{}", serde_json::to_string(&client.status().await?)?);
             return Ok(());
         }
@@ -185,4 +195,73 @@ pub(super) async fn pending(
         }
         Ok(target)
     }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deployment::Mode;
+    use maka_event_log::root::{RootNamespaces, RootOwner};
+    use std::{fs, path::PathBuf};
+    use uuid::Uuid;
+
+    fn deployment(root: &Path, root_id: &str) -> Deployment {
+        Deployment {
+            deployment_id: Uuid::new_v4(),
+            config_revision: 1,
+            root_id: root_id.to_owned(),
+            root_path: root.to_owned(),
+            executable: PathBuf::from("maka"),
+            sha256: "0".repeat(64),
+            mode: Mode::OnDemand,
+            websocket: "127.0.0.1:0".parse().unwrap(),
+            project_directory_roots: None,
+            admission: Admission::Active,
+        }
+    }
+
+    /// Removes the account-level lease files even when an assertion panics.
+    struct RootFiles {
+        control: PathBuf,
+        lock: PathBuf,
+    }
+
+    impl Drop for RootFiles {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.control);
+            let _ = fs::remove_file(&self.lock);
+        }
+    }
+
+    #[tokio::test]
+    async fn observes_a_stopped_host_and_a_missing_deployment_root_differently() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("root");
+        let namespaces = RootNamespaces::for_current_account().unwrap();
+        let owner = RootOwner::create(&root, &namespaces).unwrap();
+        let _root_files = RootFiles {
+            control: owner.control_directory().to_owned(),
+            lock: owner.lock_path().to_owned(),
+        };
+        let deployment = deployment(&root, owner.root_id());
+
+        match observe_host(&deployment).await {
+            HostObservation::Unavailable { message } => {
+                assert!(message.contains("no Host is running"), "{message}");
+            }
+            _ => panic!("a stopped Host must be observed as unavailable"),
+        }
+
+        drop(owner);
+        fs::remove_dir_all(&root).unwrap();
+        match observe_host(&deployment).await {
+            HostObservation::Unavailable { message } => {
+                assert!(
+                    message.contains("does not exist or is not initialized"),
+                    "{message}"
+                );
+            }
+            _ => panic!("a missing State Root must be observed as unavailable"),
+        }
+    }
 }
