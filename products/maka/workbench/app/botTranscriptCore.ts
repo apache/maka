@@ -108,7 +108,7 @@ export function quoteBotMessage(
  */
 /** Whether this Session is the Bot is `unknown` until the Host has said so. */
 export type BotIdentity = 'unknown' | 'bot' | 'ordinary';
-const IDENTITY_RETRY_MS = [500, 1500, 4000, 10000];
+const RETRY_MS = [500, 1500, 4000, 10000];
 
 export function createBotTranscriptCore(
   host: BotHost,
@@ -307,6 +307,20 @@ export function createBotTranscriptCore(
     }
   };
 
+  // The Host only emits changed heads, so a failed read may never get another wake-up.
+  const syncWithRetry = async () => {
+    for (let attempt = 0; alive; attempt++) {
+      try {
+        await sync();
+        return;
+      } catch {
+        const delay = RETRY_MS[attempt];
+        if (!alive || delay === undefined) return;
+        await wait(delay);
+      }
+    }
+  };
+
   let ready: () => void = () => {};
   const started = new Promise<void>((resolve) => {
     ready = resolve;
@@ -335,7 +349,7 @@ export function createBotTranscriptCore(
           changed();
           return identity === 'bot';
         } catch {
-          const delay = IDENTITY_RETRY_MS[attempt];
+          const delay = RETRY_MS[attempt];
           if (delay === undefined) return false;
           await wait(delay);
         }
@@ -355,8 +369,8 @@ export function createBotTranscriptCore(
       if (!(await identify())) return;
       identified = true;
       if (!current) {
-        await sync().catch(() => {});
-        changed();
+        await syncWithRetry();
+        if (alive) changed();
         return;
       }
       for (let reconnects = 0; alive; ) {
@@ -369,8 +383,8 @@ export function createBotTranscriptCore(
           }
           stream = opened;
           ready();
-          await sync().catch(() => {});
-          for (;;) {
+          await syncWithRetry();
+          while (alive) {
             const latest = await opened.next();
             if (!alive) return;
             if (latest === null) {
@@ -382,17 +396,21 @@ export function createBotTranscriptCore(
               return;
             }
             reconnects = 0;
-            if (latest.sessionId === sessionId) await sync().catch(() => {});
-            changed();
+            if (latest.sessionId === sessionId) await syncWithRetry();
+            if (alive) changed();
           }
         } catch (reason) {
           if (!alive) return;
-          if (isObservationCancelled(reason) && reconnects < 5) {
+          if (isObservationCancelled(reason)) {
+            if (reconnects >= 5) throw reason;
             reconnects += 1;
             if (reconnects > 1) await wait(250 * reconnects);
             continue;
           }
-          throw reason;
+          const delay = RETRY_MS[reconnects];
+          if (opened || delay === undefined) throw reason;
+          reconnects += 1;
+          await wait(delay);
         } finally {
           if (opened && stream === opened) {
             stream = null;
