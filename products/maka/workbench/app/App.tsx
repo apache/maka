@@ -177,6 +177,9 @@ import {
   type WslEnvironmentInfo,
 } from './scopedRoots';
 import { ensurePredictionPreferences } from './messagePrediction';
+import { RoomJoin } from './RoomJoin';
+import { openRoomJoin, roomInviteNavigation } from './roomInviteNavigation';
+import { subscribeRoomInviteLinks } from './roomInviteLinks';
 import { watchNotificationPress } from './notifications';
 import { errorText, renderText, UiError } from './text';
 import { collectUnread, runWithConcurrency } from './unread';
@@ -2256,6 +2259,18 @@ function App(
     }
     apply();
   };
+  if (ownTitleBar)
+    cleanup(
+      subscribeRoomInviteLinks((uri) => {
+        mainWindow?.focus();
+        openRoomJoin(uri);
+      }),
+    );
+  effect(() => {
+    if (roomInviteNavigation()?.kind !== 'relay') return;
+    roomInviteNavigation.set(null);
+    openSettingsFor(localRootId, undefined, 'remote-access#relays');
+  });
   const closeSettings = () => {
     if (!alive || blocked()) return;
     navigationGeneration++;
@@ -3705,6 +3720,14 @@ function App(
         </ModalDialog>
       </If>
       <HostProvider value={appHost}>
+        <RoomJoin
+          initialWorkspace={() => {
+            const current = checkout();
+            return current?.rootId === localRootId ? current.path : undefined;
+          }}
+          defaultName={() => roots().find((root) => root.rootId === localRootId)?.name ?? ''}
+          open={(id) => openSessionOn(localRootId, id, { kind: 'room' })}
+        />
         <Each of={picker() ? [picker()!] : []} key={(choice) => choice.instance}>
           {(choice) => {
             const { root, targets, instance } = choice();

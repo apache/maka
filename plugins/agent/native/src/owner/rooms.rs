@@ -74,6 +74,9 @@ impl Owner {
         input: RoomStateRead,
         scope: &maka_capabilities::call::Scope,
     ) -> Result<RoomStateView, String> {
+        if input.session_id.starts_with("maka://root/") {
+            return self.joined_state(input.session_id, scope).await;
+        }
         self.scoped_session(scope, &input.session_id).await?;
         let state = self
             .rooms()?
@@ -1150,7 +1153,9 @@ fn format_member_tag(
                 member.session_id
             )
         }
-        None if member.session_id.starts_with("guest_agent_") => {
+        None if member.session_id.starts_with("guest_agent_")
+            || member.session_id.starts_with("guest_human_") =>
+        {
             format!("{} ({})", member.title, member.session_id)
         }
         None => match qualify_root {

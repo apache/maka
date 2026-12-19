@@ -704,6 +704,159 @@ async fn agent(
     crate::bot_watch::call(client, "agent", method, input, Default::default()).await
 }
 
+async fn room_output(sandbox: &Sandbox, args: &[&str]) -> std::process::Output {
+    crate::host_support::command(sandbox)
+        .unwrap()
+        .arg("room")
+        .args(args)
+        .arg("--root")
+        .arg(&sandbox.root)
+        .output()
+        .await
+        .unwrap()
+}
+
+async fn room_cli(sandbox: &Sandbox, args: &[&str]) -> serde_json::Value {
+    let output = room_output(sandbox, args).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn room_cli_invite_join_leave() {
+    use crate::host_support::Host as Process;
+    let a = Sandbox::new().await.unwrap();
+    let b = Sandbox::new().await.unwrap();
+    let roles = b.workspace.join(".maka/agents");
+    tokio::fs::create_dir_all(&roles).await.unwrap();
+    tokio::fs::write(
+        roles.join("reader.md"),
+        "---\nname: Reader\n---\nRead the discussion.",
+    )
+    .await
+    .unwrap();
+    let mut first = Process::spawn(&a).unwrap();
+    let mut second = Process::spawn(&b).unwrap();
+    let (mut home, _) = first.ready().await.unwrap();
+    let (mut guest, _) = second.ready().await.unwrap();
+    let created = agent(
+        &home,
+        "create",
+        json!({
+            "kind":"room", "title":"Workshop", "labels":[],
+            "workspace":{"kind":"directory","path":a.workspace}
+        }),
+    )
+    .await;
+    let room = created["session"]["id"].as_str().unwrap();
+    let now = || jiff::Timestamp::now().as_millisecond();
+    let before = now();
+    let invite = room_cli(
+        &a,
+        &[
+            "invite",
+            room,
+            "--mode",
+            "chat_only",
+            "--ttl-hours",
+            "2",
+            "--max-uses",
+            "4",
+        ],
+    )
+    .await;
+    let uri = invite["uri"].as_str().unwrap();
+    let issued = agent(&home, "roomInvites", json!({"sessionId":room})).await;
+    let saved = &issued["invites"][0];
+    assert_eq!(saved["inviteId"], invite["inviteId"]);
+    assert_eq!(saved["maxUses"], 4);
+    assert!((before..=now()).contains(&(saved["expiresAtMs"].as_i64().unwrap() - 7_200_000)));
+
+    for args in [
+        &["join", uri, "--new-role", "reader"][..],
+        &["join", uri, "--bot"],
+    ] {
+        let rejected = room_output(&b, args).await;
+        assert_eq!(rejected.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("chat_only"));
+    }
+    assert_eq!(
+        agent(&guest, "sessionList", json!({})).await["sessions"],
+        json!([])
+    );
+    assert!(agent(&guest, "botOutbox", json!({"limit":0})).await["sessionId"].is_null());
+
+    let visit = async |uri: &str, binding: &[&str], key: &str| {
+        let mut args = vec!["join", uri, "--name", "Ada"];
+        args.extend_from_slice(binding);
+        let joined = room_cli(&b, &args).await;
+        let mut list = agent(&guest, "joinedRooms", json!({})).await;
+        let entry = list["rooms"][0].take();
+        assert_eq!(entry["name"], "Ada");
+        assert_eq!(entry["roomId"], room);
+        assert_eq!(entry["sessionId"], joined["sessionId"]);
+        assert_eq!(entry["membershipId"], joined["membershipId"]);
+        if binding.contains(&"--new-role") {
+            assert_eq!(room_cli(&b, &args).await, joined);
+        }
+        assert_eq!(
+            room_cli(&b, &["leave", joined[key].as_str().unwrap()]).await,
+            true
+        );
+        assert_eq!(
+            agent(&guest, "joinedRooms", json!({})).await["rooms"],
+            json!([])
+        );
+        entry
+    };
+    let human = visit(uri, &[], "membershipId").await;
+    assert_eq!(human["mode"], "chat_only");
+    assert!(human.get("localSessionId").is_none());
+
+    let invite = room_cli(&a, &["invite", room, "--max-uses", "3"]).await;
+    let uri = invite["uri"].as_str().unwrap();
+    let created = visit(uri, &["--new-role", "reader"], "sessionId").await;
+    assert_eq!(created["mode"], "collaborate");
+    let local = created["localSessionId"].as_str().unwrap();
+    let read = agent(&guest, "sessionRead", json!({"sessionId":local})).await;
+    assert_eq!(read["session"]["roleSlug"], "reader");
+    let existing = visit(uri, &["--session", local], "sessionId").await;
+    assert_eq!(existing["localSessionId"], local);
+    let bound = visit(uri, &["--bot"], "membershipId").await;
+    let bot = agent(&guest, "botOutbox", json!({"limit":0})).await;
+    assert_eq!(bound["localSessionId"].as_str().unwrap(), bot["sessionId"]);
+
+    let ticket = room_cli(&a, &["invite", room]).await;
+    let link = ticket["uri"].as_str().unwrap();
+    let preview = agent(&guest, "previewRoomInvite", json!({"uri":link})).await;
+    assert_eq!(preview["title"], "Workshop");
+    let joined = room_cli(&b, &["join", link, "--name", "Lin"]).await;
+    let guest_id = format!("guest_human_{}", joined["membershipId"].as_str().unwrap());
+    let state = agent(&home, "roomState", json!({"sessionId":room})).await;
+    assert!(
+        state["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["sessionId"] == guest_id && m["title"] == "Lin")
+    );
+    let removed = agent(
+        &home,
+        "roomManage",
+        json!({
+            "sessionId":room, "action":{"kind":"remove_members","memberSessionIds":[guest_id]}
+        }),
+    )
+    .await;
+    assert_eq!(removed["removed"], json!([guest_id]));
+    first.quit(&mut home).await.unwrap();
+    second.quit(&mut guest).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bound_agent_and_bot_reply_from_real_hosts() {
     use crate::{

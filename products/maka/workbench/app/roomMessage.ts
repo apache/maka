@@ -74,6 +74,32 @@ export function roomAuthorSession(message: AgentRoomMessage): string | null {
   }
 }
 
+export function isOwnRoomMessage(message: AgentRoomMessage, membershipId?: string): boolean {
+  const author = message.author;
+  return membershipId === undefined
+    ? author.kind === 'human'
+    : author.kind === 'guest_human' && author.membershipId === membershipId;
+}
+
+export function roomAuthorMember(message: AgentRoomMessage, joined: boolean): string | null {
+  const author = message.author;
+  switch (author.kind) {
+    case 'guest_human':
+    case 'guest_agent':
+      return `${author.kind}_${author.membershipId}`;
+    case 'remote_human':
+      return joined ? 'human' : null;
+    case 'remote':
+      return joined ? author.sessionId : roomAuthorSession(message);
+    default:
+      return roomAuthorSession(message);
+  }
+}
+
+export function guestMember(id: string) {
+  return /^(guest_human|guest_agent)_(.+)$/.exec(id);
+}
+
 function roomAuthorKey(message: AgentRoomMessage): string {
   const author = message.author;
   switch (author.kind) {
@@ -251,7 +277,7 @@ export function buildRoomMentionChoices(options: {
 
   for (const member of unmentionedMembers) {
     const id = roomMemberId(member);
-    const title = member.rootId ? (options.name?.(id) ?? member.title) : member.title;
+    const title = options.name?.(id) ?? member.title;
     if (
       !needle ||
       title.toLowerCase().includes(needle) ||

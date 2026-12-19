@@ -32,6 +32,7 @@ use sha2::{Digest, Sha256};
     rename_all_fields = "camelCase"
 )]
 pub enum RoomRequest {
+    State,
     Page {
         position: RoomPosition,
         through: Option<u64>,
@@ -188,7 +189,8 @@ impl RoomStore {
             request,
         };
         match project.request {
-            RoomRequest::Page { .. }
+            RoomRequest::State
+            | RoomRequest::Page { .. }
             | RoomRequest::Search { .. }
             | RoomRequest::Attachment { .. } => self.data.query(project).await,
             RoomRequest::Post { .. }
@@ -227,6 +229,7 @@ impl Query for Project {
         let mut view =
             RoomProjection::load(db, &owner, room, member.title, roster(db, &owner, room)?)?;
         let messages = match self.request {
+            RoomRequest::State => return Ok(view),
             RoomRequest::Page {
                 position,
                 through,

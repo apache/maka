@@ -962,5 +962,22 @@
   "Notifications": "알림",
   "Turn completed": "턴 완료",
   "Turn failed": "턴 실패",
-  "You may not receive notifications when Maka is in the background or disconnected.": "Maka가 백그라운드에서 실행 중이거나 연결이 끊기면 알림을 받지 못할 수 있습니다."
+  "You may not receive notifications when Maka is in the background or disconnected.": "Maka가 백그라운드에서 실행 중이거나 연결이 끊기면 알림을 받지 못할 수 있습니다.",
+  "Join Room": "채팅방 참여",
+  "Join from": "참여할 컴퓨터",
+  "Only this Room is shared.": "이 채팅방만 공유됩니다.",
+  "Chat only": "채팅만",
+  "Collaboration": "협업",
+  "Private network only": "사설 네트워크 전용",
+  "Connect a computer to join a Room.": "채팅방에 참여하려면 컴퓨터를 연결하세요.",
+  "Joined Rooms": "참여 중인 채팅방",
+  "Invite other computers": "다른 컴퓨터 초대",
+  "Create and copy link": "링크 생성 및 복사",
+  "Single use · 24 hours": "1회용 · 24시간 유효",
+  "Disable link": "링크 비활성화",
+  "Leave {name}?": "{name}에서 나갈까요?",
+  "Leave Room": "채팅방 나가기",
+  "Room owner": "방장",
+  "Guest agent": "게스트 에이전트",
+  "Guest": "게스트"
 }

@@ -693,11 +693,15 @@ impl Statement for RemoveMembersStatement {
         ensure_room_writable(c, &owner, &self.session)?;
         let mut removed = Vec::new();
         for member in &self.member_sessions {
-            if c.execute(
-                "DELETE FROM agent_room_members WHERE owner=? AND session=? AND member_session=?",
-                params![owner, &self.session, member],
-            )? > 0
-            {
+            let changed = if let Some(id) = member.strip_prefix("guest_human_") {
+                invite::revoke_active(c, &owner, &self.session, id, true)?
+            } else {
+                c.execute(
+                    "DELETE FROM agent_room_members WHERE owner=? AND session=? AND member_session=?",
+                    params![owner, &self.session, member],
+                )? > 0
+            };
+            if changed {
                 removed.push(member.clone());
             }
         }
@@ -1560,17 +1564,26 @@ fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMe
         });
     }
     let mut guests = c.prepare_cached(
-        "SELECT membership_id,agent_title,created_at FROM agent_room_memberships
-         WHERE owner=? AND room=? AND status='active' AND mode='collaborate' AND agent_title IS NOT NULL
+        "SELECT membership_id,human_display_name,CASE WHEN mode='collaborate' THEN agent_title END,created_at
+         FROM agent_room_memberships WHERE owner=? AND room=? AND status='active'
          ORDER BY created_at,membership_id",
     )?;
     let mut rows = guests.query(params![owner, session])?;
     while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let at = Some(unsigned(row.get(3)?)?);
         members.push(RoomMember::projected(
-            format!("guest_agent_{}", row.get::<_, String>(0)?),
+            format!("guest_human_{id}"),
             row.get(1)?,
-            Some(unsigned(row.get(2)?)?),
+            at,
         ));
+        if let Some(title) = row.get(2)? {
+            members.push(RoomMember::projected(
+                format!("guest_agent_{id}"),
+                title,
+                at,
+            ));
+        }
     }
     Ok(members)
 }

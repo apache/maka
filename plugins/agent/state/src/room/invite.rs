@@ -21,6 +21,14 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub struct ActiveInvite {
+    pub id: String,
+    pub mode: String,
+    pub max_uses: u32,
+    pub uses: u32,
+    pub expires_at: u64,
+}
+
 pub struct Invite {
     pub id: String,
     pub room: String,
@@ -175,6 +183,32 @@ impl RoomStore {
             .await
     }
 
+    pub async fn active_invites(&self, room: String) -> Result<Vec<ActiveInvite>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        self.data
+            .query(Read(move |db: &Connection| {
+                shared_title(db, &owner, &room)?;
+                let mut stmt = db.prepare_cached(
+                    "SELECT invite_id,mode,max_uses,uses,expires_at FROM agent_room_invites
+                 WHERE owner=? AND room=? AND revoked_at IS NULL
+                   AND expires_at>unixepoch('subsec')*1000 AND uses<max_uses
+                 ORDER BY created_at DESC,invite_id",
+                )?;
+                Ok(stmt
+                    .query_map(params![owner, room], |row| {
+                        Ok(ActiveInvite {
+                            id: row.get(0)?,
+                            mode: row.get(1)?,
+                            max_uses: row.get(2)?,
+                            uses: row.get(3)?,
+                            expires_at: row.get(4)?,
+                        })
+                    })?
+                    .collect::<Result<_, _>>()?)
+            }))
+            .await
+    }
+
     pub async fn issue_invite(&self, invite: Invite) -> Result<(), StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         let op = Write(move |db: &Connection| {
@@ -301,12 +335,7 @@ impl RoomStore {
                     notification: Notification::NONE,
                 });
             }
-            db.execute("UPDATE agent_room_memberships SET status='revoked',revoked_at=cast(unixepoch('subsec')*1000 AS INTEGER) WHERE membership_id=?", [&id])?;
-            db.execute("UPDATE agent_room_membership_outbox SET status='cancelled',payload=NULL WHERE membership_id=? AND status='pending' AND terminal IS NULL", [&id])?;
-            if peer.is_none() {
-                db.execute("INSERT INTO agent_room_membership_outbox(membership_id,kind) VALUES(?,'revoked')", [&id])?;
-            }
-            bump(db, &owner, &room)?;
+            revoke_active(db, &owner, &room, &id, peer.is_none())?;
             Ok(change((), Some(room)))
         });
         self.data.write(op).await
@@ -330,6 +359,31 @@ impl RoomStore {
         });
         self.data.query(op).await
     }
+}
+
+pub(super) fn revoke_active(
+    db: &Connection,
+    owner: &str,
+    room: &str,
+    id: &str,
+    notify: bool,
+) -> Result<bool, StoreError> {
+    if db.execute(
+        "UPDATE agent_room_memberships SET status='revoked',revoked_at=cast(unixepoch('subsec')*1000 AS INTEGER)
+         WHERE membership_id=? AND owner=? AND room=? AND status='active'",
+        params![id, owner, room],
+    )? == 0 {
+        return Ok(false);
+    }
+    db.execute("UPDATE agent_room_membership_outbox SET status='cancelled',payload=NULL WHERE membership_id=? AND status='pending' AND terminal IS NULL", [id])?;
+    if notify {
+        db.execute(
+            "INSERT INTO agent_room_membership_outbox(membership_id,kind) VALUES(?,'revoked')",
+            [id],
+        )?;
+    }
+    bump(db, owner, room)?;
+    Ok(true)
 }
 
 fn bump(db: &Connection, owner: &str, room: &str) -> Result<(), StoreError> {

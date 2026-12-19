@@ -25,6 +25,8 @@ import {
   Easing,
   effect,
   lifecycle,
+  platform,
+  Storage,
   reduceMotion,
   Scroll,
   signal,
@@ -35,7 +37,10 @@ import {
   type JSX,
   type ScrollRef,
 } from 'nsh';
-import { MenuItem } from 'nsh/base';
+import { Checkbox, Menu, MenuItem } from 'nsh/base';
+import { host as nativeHost } from 'maka/host';
+import { ChoiceIndicator } from './ChoiceIndicator';
+import { openRoomJoin } from './roomInviteNavigation';
 import { appUpdater } from './appUpdater';
 import type {
   AgentCreated,
@@ -66,6 +71,7 @@ import { dedupePromptHistory } from './promptHistory';
 import { HostProvider, searchSessions, type Host, type Output } from './host';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
+import { toast } from './toastStore';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
 import { WhatsNewSidebarCard } from './WhatsNew';
 import { tr } from './locale';
@@ -137,6 +143,8 @@ import {
   createSerialQueue,
   isSameDayGroupContinuation,
   roomAuthorSession,
+  guestMember,
+  isOwnRoomMessage,
   roomMemberId,
   qualifiedRoomSession,
   roomRootLabel,
@@ -148,6 +156,7 @@ import {
 } from './roomMessage';
 import { motionEnabled, ROOM_SPRING } from './roomMotion';
 
+type JoinedRoom = Output<'agent', 'joinedRooms'>['rooms'][number];
 type RoomManageOutput = Output<'agent', 'roomManage'>;
 const reasonText = (reason: unknown) => (reason instanceof Error ? reason.message : String(reason));
 
@@ -208,7 +217,7 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
     async resolveNames(ids: string[]) {
       const missing = [...new Set(ids)].flatMap<{ id: string; sessionId: string; rootId?: string }>(
         (id) => {
-          if (known().has(id) || unavailableIds.has(id)) return [];
+          if (known().has(id) || unavailableIds.has(id) || guestMember(id)) return [];
           const remote = qualifiedRoomSession(id);
           if (!remote) return participants().has(id) ? [] : [{ id, sessionId: id }];
           if (
@@ -251,7 +260,7 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
         searchSessions(host, 'room', query),
         searchSessions(host, 'agent', query),
       ]);
-      const found = [...rooms, ...conversations];
+      const found = [...rooms, ...conversations].filter((session) => !session.incognito);
       remember(found);
       return found;
     },
@@ -330,6 +339,12 @@ export function createRoomWorkspace(options: {
   const selected = options.selected;
   const { known, remember, rememberParticipants, name, resolveNames, searchSessions } =
     createRoomPeople(host, options.directory);
+  const local = Boolean(host.rootId) && platform.os !== 'web' && host.rootId === nativeHost.rootId;
+  const joined = signal(new Map<string, JoinedRoom>());
+  const joinedError = signal('');
+  const leaving = signal<JoinedRoom | null>(null);
+  const archiveTarget = signal<AgentSession | null>(null);
+  const archive = signal(false);
   const roomMembersMap = signal(new Map<string, AgentRoomMember[]>());
   const error = signal('');
   const searchQuery = signal('');
@@ -372,12 +387,49 @@ export function createRoomWorkspace(options: {
     navigation++;
   });
 
-  const title = () => (selected() ? known().get(selected()!)?.title : undefined) ?? tr('Rooms');
+  let joinedRevision = 0;
+  let wasActive = false;
+  const refreshJoined = async () => {
+    const revision = ++joinedRevision;
+    const { rooms } = await host.query('agent', 'joinedRooms', {});
+    if (!alive || revision !== joinedRevision) return;
+    const next = new Map(rooms.map((room) => [room.sessionId, room]));
+    const id = selected();
+    if (id && qualifiedRoomSession(id) && !next.has(id)) options.selectRoom(null);
+    joined.set(next);
+    joinedError.set('');
+  };
+  const loadJoined = () => {
+    void refreshJoined().catch((reason) => {
+      if (alive) joinedError.set(reasonText(reason));
+    });
+  };
+  effect(() => {
+    const active = local && options.active();
+    const entering = active && !wasActive;
+    wasActive = active;
+    if (!active) return;
+    const id = selected();
+    if (id && qualifiedRoomSession(id)) {
+      roomFilter.set('all');
+      if (!untracked(joined).has(id)) return loadJoined();
+    }
+    if (entering) loadJoined();
+  });
+
+  const title = () => {
+    const id = selected();
+    return (id ? (joined().get(id)?.title ?? known().get(id)?.title) : undefined) ?? tr('Rooms');
+  };
 
   const canLeave = async (id: string) => {
     const generation = navigation;
     const current = () => alive && generation === navigation && selected() === id;
-    if (options.confirmLeaveSession && !(await options.confirmLeaveSession(id, current)))
+    if (
+      !qualifiedRoomSession(id) &&
+      options.confirmLeaveSession &&
+      !(await options.confirmLeaveSession(id, current))
+    )
       return false;
     return current();
   };
@@ -385,7 +437,11 @@ export function createRoomWorkspace(options: {
     const generation = ++navigation;
     try {
       await composer?.flush();
-      if (id !== null && !known().has(id)) await resolveNames([id]);
+      if (id && qualifiedRoomSession(id)) {
+        if (!local) return false;
+        if (!joined().has(id)) await refreshJoined();
+        if (!joined().has(id)) return false;
+      } else if (id && !known().has(id)) await resolveNames([id]);
       if (!alive || generation !== navigation) return false;
       const origin = selected();
       if (origin && origin !== id && (!(await canLeave(origin)) || generation !== navigation))
@@ -533,6 +589,23 @@ export function createRoomWorkspace(options: {
     }
   };
 
+  const archiveSession = async (
+    session: AgentSession,
+    action: 'archive' | 'restore' = 'archive',
+  ) => {
+    const result = roomResult<AgentSessionChanged>(
+      (
+        await host.control('changeSession', {
+          sessionId: session.id,
+          expectedRevision: session.revision,
+          action,
+        })
+      ).reply,
+    );
+    if (result.kind !== 'changed') throw new Error(result.kind);
+    remember([result.session]);
+  };
+
   const changeRoomArchive = async (session: AgentSession, action: 'archive' | 'restore') => {
     if (createBusy()) return;
     createBusy.set(true);
@@ -540,17 +613,7 @@ export function createRoomWorkspace(options: {
     try {
       if (action === 'archive' && selected() === session.id && !(await canLeave(session.id)))
         return;
-      const result = roomResult<AgentSessionChanged>(
-        (
-          await host.control('changeSession', {
-            sessionId: session.id,
-            expectedRevision: session.revision,
-            action,
-          })
-        ).reply,
-      );
-      if (result.kind !== 'changed') throw new Error(result.kind);
-      remember([result.session]);
+      await archiveSession(session, action);
       if (
         alive &&
         action === 'archive' &&
@@ -595,15 +658,80 @@ export function createRoomWorkspace(options: {
     }
   };
 
-  const filteredRooms = () => {
-    const needle = searchQuery().trim().toLowerCase();
-    const list = browser.sessions();
-    if (!needle) return list;
-    return list.filter(
-      (s) =>
-        s.title.toLowerCase().includes(needle) || s.workspace.path.toLowerCase().includes(needle),
-    );
+  const askLeave = async (room: JoinedRoom) => {
+    options.closeNavigation();
+    error.set('');
+    archive.set(false);
+    archiveTarget.set(null);
+    leaving.set(room);
+    const id = room.localSessionId;
+    if (!id) return;
+    try {
+      const [{ session }, { isBot }] = await Promise.all([
+        host.query('agent', 'observe', { sessionId: id }),
+        host.query('agent', 'botOutbox', { sessionId: id, limit: 0 }),
+      ]);
+      if (alive && leaving() === room && !isBot && !session.archived) archiveTarget.set(session);
+    } catch (reason) {
+      if (alive && leaving() === room) error.set(reasonText(reason));
+    }
   };
+
+  const leave = async () => {
+    const room = leaving();
+    if (!room || createBusy()) return;
+    const { sessionId, membershipId } = room;
+    const target = archive() ? archiveTarget() : null;
+    createBusy.set(true);
+    error.set('');
+    try {
+      if (selected() === sessionId) await composer?.flush();
+      roomResult((await host.control('leaveRoom', { sessionId })).reply);
+      joinedRevision++;
+      if (alive && selected() === sessionId) options.selectRoom(null);
+      const remaining = new Map(joined());
+      remaining.delete(sessionId);
+      joined.set(remaining);
+      leaving.set(null);
+      clearSessionReadingPosition(sessionId);
+      await Promise.all([
+        Storage.removeItem('maka.room.read.' + membershipId),
+        Storage.removeItem('maka.room.draft.' + membershipId),
+        target && archiveSession(target),
+      ]);
+    } catch (reason) {
+      if (leaving()) error.set(reasonText(reason));
+      else toast.show({ tone: 'danger', message: reasonText(reason) });
+    } finally {
+      if (alive) createBusy.set(false);
+    }
+  };
+
+  const leaveAction = (room: JoinedRoom) => (
+    <RoomMenuItem label={tr('Leave room')} danger select={() => void askLeave(room)} />
+  );
+
+  const filteredRooms = computed(() => {
+    const needle = searchQuery().trim().toLowerCase();
+    const list = browser
+      .sessions()
+      .filter(
+        (s) =>
+          !needle ||
+          s.title.toLowerCase().includes(needle) ||
+          s.workspace.path.toLowerCase().includes(needle),
+      );
+    if (roomFilter() === 'archived') return list;
+    const remote = [...joined().values()]
+      .filter(
+        (room) =>
+          !needle ||
+          room.title.toLowerCase().includes(needle) ||
+          room.hostName.toLowerCase().includes(needle),
+      )
+      .map((room) => ({ ...room, id: room.sessionId, pinned: false, hasUnread: false }));
+    return [...list, ...remote];
+  });
 
   const roomActions = (session: AgentSession, extra?: JSX.Element) => (
     <>
@@ -671,25 +799,45 @@ export function createRoomWorkspace(options: {
           </If>
           {modeSwitch}
           <View style={{ gap: 2 }}>
-            <Button
-              accessibilityLabel={tr('New room')}
-              onPress={newRoom}
-              style={{
-                ...raisedControlStyle(),
-                borderRadius: radius(8),
-                paddingHorizontal: 8,
-                height: 32,
-                flexDirection: 'row',
-                gap: 8,
-                alignItems: 'center',
-              }}
-              hoverStyle={{ backgroundColor: layered(C.sheet, 'quiet') }}
-              activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
-              focusStyle={quietFocusStyle()}
+            <Menu
+              align="start"
+              offset={4}
+              popupStyle={floatingStyle()}
+              trigger={
+                <Button
+                  accessibilityLabel={tr('Rooms')}
+                  style={{
+                    ...raisedControlStyle(),
+                    borderRadius: radius(8),
+                    paddingHorizontal: 8,
+                    height: 32,
+                    flexDirection: 'row',
+                    gap: 8,
+                    alignItems: 'center',
+                  }}
+                  hoverStyle={{ backgroundColor: layered(C.sheet, 'quiet') }}
+                  activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Icon name="plus" color={C.secondary} />
+                  <Text style={{ color: C.secondary, fontSize: fontSizes.body, flex: 1 }}>
+                    {tr('Rooms')}
+                  </Text>
+                  <Icon name="down" size={12} color={C.muted} />
+                </Button>
+              }
             >
-              <Icon name="plus" color={C.secondary} />
-              <Text style={{ color: C.secondary, fontSize: fontSizes.body }}>{tr('New room')}</Text>
-            </Button>
+              <RoomMenuItem label={tr('New room')} select={newRoom} />
+              <If when={local}>
+                <RoomMenuItem
+                  label={tr('Join room')}
+                  select={() => {
+                    options.closeNavigation();
+                    openRoomJoin();
+                  }}
+                />
+              </If>
+            </Menu>
             <View
               onPress={() => searchInput?.focus()}
               focusable={false}
@@ -790,6 +938,14 @@ export function createRoomWorkspace(options: {
                   style={{ marginBottom: 4 }}
                 />
               </If>
+              <If when={Boolean(joinedError())}>
+                <InlineCallout
+                  surface="chrome"
+                  tone="danger"
+                  message={joinedError()}
+                  action={{ label: tr('Retry'), onPress: loadJoined }}
+                />
+              </If>
               <Each of={filteredRooms()} key={(session) => session.id}>
                 {(session) => (
                   <ContextMenu
@@ -819,10 +975,17 @@ export function createRoomWorkspace(options: {
                         activeStyle={{ backgroundColor: stateLayer('press') }}
                         focusStyle={quietFocusStyle()}
                       >
-                        <SidebarRoomGlyph
-                          members={roomMembersMap().get(session().id) ?? []}
-                          pinned={session().pinned}
-                        />
+                        <If
+                          when={'membershipId' in session()}
+                          else={
+                            <SidebarRoomGlyph
+                              members={roomMembersMap().get(session().id) ?? []}
+                              pinned={session().pinned}
+                            />
+                          }
+                        >
+                          <Icon name="globe" size={14} color={C.muted} />
+                        </If>
                         <Text
                           style={[
                             {
@@ -849,7 +1012,10 @@ export function createRoomWorkspace(options: {
                       </Button>
                     }
                   >
-                    {roomActions(session())}
+                    {(() => {
+                      const item = session();
+                      return 'membershipId' in item ? leaveAction(item) : roomActions(item);
+                    })()}
                   </ContextMenu>
                 )}
               </Each>
@@ -941,6 +1107,14 @@ export function createRoomWorkspace(options: {
     );
   };
 
+  const selectedRooms = computed(() => {
+    const id = selected();
+    if (!id) return [];
+    const guest = joined().get(id);
+    if (!guest && qualifiedRoomSession(id)) return [];
+    return [{ id, guest }];
+  });
+
   const content = () => (
     <HostProvider value={host}>
       <View style={{ flex: 1, minHeight: 0 }}>
@@ -960,34 +1134,49 @@ export function createRoomWorkspace(options: {
           </View>
         </If>
         {/* Keep RoomTimeline mounted across mode switches so scroll position & loaded pages survive. */}
-        <Each of={selected() ? [selected()!] : []} key={(id) => id}>
-          {(id) => (
-            <RoomTimeline
-              sessionId={id()}
-              host={host}
-              visible={shown}
-              foreground={options.foreground}
-              title={title}
-              browser={options.browser}
-              inspecting={options.inspecting}
-              workspacePath={() => known().get(id())?.workspace.path}
-              activeStageContext={options.activeStageContext}
-              directory={options.directory}
-              roomMenuItems={(extra) =>
-                known().has(id()) ? roomActions(known().get(id())!, extra) : extra
-              }
-              name={name}
-              resolveNames={resolveNames}
-              rememberParticipants={(items) => recordRoomMembers(id(), items)}
-              searchSessions={searchSessions}
-              openAgent={options.openAgent}
-              openLink={(target, restoreFocus) => options.openLink(id(), target, restoreFocus)}
-              openAttachment={options.openAttachment}
-              attach={(handle) => {
-                composer = handle;
-              }}
-            />
-          )}
+        <Each of={selectedRooms()} key={({ id, guest }) => guest?.membershipId ?? id}>
+          {(room) => {
+            const { id, guest } = room();
+            return (
+              <RoomTimeline
+                sessionId={id}
+                guest={guest}
+                onGuestUnavailable={guest ? loadJoined : undefined}
+                localOwner={local && !guest}
+                host={host}
+                visible={shown}
+                foreground={options.foreground}
+                title={title}
+                browser={options.browser}
+                inspecting={options.inspecting}
+                workspacePath={() => known().get(id)?.workspace.path}
+                activeStageContext={guest ? undefined : options.activeStageContext}
+                directory={guest ? undefined : options.directory}
+                roomMenuItems={(extra) =>
+                  guest ? (
+                    <>
+                      {extra}
+                      {leaveAction(guest)}
+                    </>
+                  ) : known().has(id) ? (
+                    roomActions(known().get(id)!, extra)
+                  ) : (
+                    extra
+                  )
+                }
+                name={name}
+                resolveNames={resolveNames}
+                rememberParticipants={(items) => recordRoomMembers(id, items)}
+                searchSessions={searchSessions}
+                openAgent={options.openAgent}
+                openLink={(target, restoreFocus) => options.openLink(id, target, restoreFocus)}
+                openAttachment={guest ? undefined : options.openAttachment}
+                attach={(handle) => {
+                  composer = handle;
+                }}
+              />
+            );
+          }}
         </Each>
       </View>
 
@@ -1141,6 +1330,53 @@ export function createRoomWorkspace(options: {
         </ModalDialog>
       </If>
 
+      <If when={shown() && leaving()}>
+        <ModalDialog
+          size="alert"
+          role="alertdialog"
+          accessibilityLabel={tr('Leave room')}
+          onCancel={() => {
+            if (!createBusy()) leaving.set(null);
+          }}
+        >
+          <DialogHeader title={tr('Leave “{title}”?', { title: leaving()!.title })} wrapTitle />
+          <If when={archiveTarget()}>
+            <Checkbox
+              accessibilityLabel={tr('Archive conversation')}
+              checked={archive()}
+              disabled={createBusy()}
+              indicator={
+                <ChoiceIndicator kind="checkbox" checked={archive()} disabled={createBusy()} />
+              }
+              onChange={() => archive.set(!archive())}
+              style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}
+            >
+              <Text style={{ ...bodyTextStyle, flex: 1, color: C.text }}>
+                {tr('Archive conversation')} · {archiveTarget()!.title}
+              </Text>
+            </Checkbox>
+          </If>
+          <If when={error()}>
+            <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+          </If>
+          <DialogFooter>
+            <ActionButton
+              label={tr('Cancel')}
+              tone="quiet"
+              autoFocus
+              onPress={() => leaving.set(null)}
+              disabled={createBusy()}
+            />
+            <ActionButton
+              label={tr('Leave room')}
+              tone="danger"
+              onPress={() => void leave()}
+              disabled={createBusy()}
+            />
+          </DialogFooter>
+        </ModalDialog>
+      </If>
+
       <If when={shown() && removing()}>
         <ModalDialog
           size="alert"
@@ -1180,7 +1416,7 @@ export function createRoomWorkspace(options: {
 
   effect(() => {
     const id = selected();
-    if (id && !untracked(known).has(id))
+    if (id && !qualifiedRoomSession(id) && !untracked(known).has(id))
       void untracked(() => resolveNames([id])).catch((reason) => {
         if (alive) error.set(reasonText(reason));
       });
@@ -1241,13 +1477,10 @@ type RoomVisit =
   | { phase: 'placing'; readSeq: number; target: string }
   | { phase: 'reading'; readSeq: number | null };
 
-const visitMessage = (message: AgentRoomMessage): RoomVisitMessage => ({
-  id: message.id,
-  sequence: message.sequence,
-  own: message.author.kind === 'human',
-});
-
 export function RoomTimeline(props: {
+  guest?: JoinedRoom;
+  onGuestUnavailable?(): void;
+  localOwner?: boolean;
   directory?: RoomDirectory;
   sessionId: string;
   host: Host;
@@ -1268,7 +1501,19 @@ export function RoomTimeline(props: {
   openAttachment?(attachment: AttachmentFilePreview): void;
   attach(handle: RoomComposerHandle | null): void;
 }) {
+  const guest = props.guest;
+  const own = (message: AgentRoomMessage) => isOwnRoomMessage(message, guest?.membershipId);
+  const visitMessage = (message: AgentRoomMessage): RoomVisitMessage => ({
+    id: message.id,
+    sequence: message.sequence,
+    own: own(message),
+  });
+
   const openAgent = (id: string) => {
+    if (guest || guestMember(id)) {
+      if (membersById().has(id)) composer?.mention(id);
+      return;
+    }
     const remote = qualifiedRoomSession(id);
     if (remote) void props.directory?.openAgent(remote.rootId, remote.sessionId);
     else props.openAgent(id);
@@ -1276,12 +1521,25 @@ export function RoomTimeline(props: {
   const openLink = async (target: string, restoreFocus: () => boolean) => {
     const sessionId = qualifiedRoomSession(target) ? target : sessionIdFromLink(target);
     if (sessionId) openAgent(sessionId);
-    else await props.openLink(target, restoreFocus);
+    else if (!guest) await props.openLink(target, restoreFocus);
+    else if (/^https?:\/\//i.test(target)) await props.host.openBrowser(target);
   };
 
   const messages = signal<AgentRoomMessage[]>([]);
   const topic = signal('');
   const members = signal<AgentRoomMember[]>([]);
+  const membersById = computed(() => new Map(members().map((m) => [roomMemberId(m), m])));
+  const name = (id: string) => {
+    const visitor = guestMember(id);
+    if (visitor) {
+      const member = membersById().get(id);
+      const label = visitor[1] === 'guest_agent' ? tr('Guest agent') : tr('Guest');
+      return member ? member.title + ' · ' + label : label;
+    }
+    if (!guest) return props.name(id);
+    if (id === 'human') return guest.hostName;
+    return (membersById().get(id)?.title ?? tr('Deleted session')) + ' · ' + guest.hostName;
+  };
   const pinnedMessages = signal<AgentRoomMessage[]>([]);
   const before = signal<string | null>(null);
   const after = signal<string | null>(null);
@@ -1312,7 +1570,7 @@ export function RoomTimeline(props: {
     const outgoing = sending();
     return (
       outgoing !== null &&
-      message.author.kind === 'human' &&
+      own(message) &&
       message.sequence > outgoing.after &&
       message.content.text.trim() === outgoing.message.content.text.trim()
     );
@@ -1325,7 +1583,7 @@ export function RoomTimeline(props: {
   const promptHistory = computed(() => {
     const texts: string[] = [];
     for (const message of messages()) {
-      if (!message.deletedAt && message.author.kind === 'human' && message.content.text.trim()) {
+      if (!message.deletedAt && own(message) && message.content.text.trim()) {
         texts.push(message.content.text);
       }
     }
@@ -1346,8 +1604,7 @@ export function RoomTimeline(props: {
   const runTimeline = createSerialQueue();
   let alive = true;
   let scroll: ScrollRef | null = null;
-  let stream: { next(): Promise<Output<'agent', 'watch'> | null>; close(): Promise<void> } | null =
-    null;
+  let stream: { close(): Promise<void> } | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let reconnectBackoff = 1000;
   let composer: RoomComposerHandle | null = null;
@@ -1393,7 +1650,7 @@ export function RoomTimeline(props: {
       const roomTitle = props.title?.();
       return chosen.map((message) =>
         exportMessageFromRoomMessage(message, {
-          resolveSessionName: props.name,
+          resolveSessionName: name,
           humanLabel: tr('You'),
           roomTitle,
         }),
@@ -1423,10 +1680,7 @@ export function RoomTimeline(props: {
     if (current.phase !== 'placing' && current.phase !== 'reading') return null;
     const sequence = current.readSeq;
     if (sequence === null) return null;
-    return (
-      messages().find((message) => message.sequence > sequence && message.author.kind !== 'human')
-        ?.id ?? null
-    );
+    return messages().find((message) => message.sequence > sequence && !own(message))?.id ?? null;
   };
 
   const cancelRoomRestore = () => {
@@ -1493,6 +1747,7 @@ export function RoomTimeline(props: {
       members.set(state.members);
       pinnedMessages.set(state.pinned);
     });
+    if (guest) return;
     props.rememberParticipants?.(state.members);
     void props.resolveNames(state.members.filter((member) => member.rootId).map(roomMemberId));
   };
@@ -1514,7 +1769,7 @@ export function RoomTimeline(props: {
     markLive = false,
   ) => {
     if (!alive) return;
-    if (page.participants && page.participants.length > 0) {
+    if (!guest && page.participants && page.participants.length > 0) {
       props.rememberParticipants?.(page.participants);
     }
     if (markLive) {
@@ -1543,6 +1798,7 @@ export function RoomTimeline(props: {
       if (after() === null && tailSeq >= watchState.through) unseenCount.set(0);
       ready.set(true);
     });
+    if (guest) return;
     const ids = page.items.flatMap((message) => [
       ...message.mentions,
       ...(roomAuthorSession(message) ? [roomAuthorSession(message)!] : []),
@@ -1671,23 +1927,31 @@ export function RoomTimeline(props: {
     const captured = (async () => {
       let boundary: RoomBoundary | null = null;
       try {
-        const { session } = await props.host.query('agent', 'observe', {
-          sessionId: props.sessionId,
-        });
-        if (session.hasUnread)
-          boundary = session.lastReadMessageId
-            ? { kind: 'message', id: session.lastReadMessageId }
-            : { kind: 'start' };
-      } catch {
-        // Without the previous position the visit shows no line.
+        if (guest) {
+          const id = await Storage.getItem('maka.room.read.' + guest.membershipId);
+          if (id) boundary = { kind: 'message', id };
+        } else {
+          const { session } = await props.host.query('agent', 'observe', {
+            sessionId: props.sessionId,
+          });
+          if (session.hasUnread)
+            boundary = session.lastReadMessageId
+              ? { kind: 'message', id: session.lastReadMessageId }
+              : { kind: 'start' };
+        }
+      } catch (reason) {
+        if (alive && ticket === tickets) error.set(reasonText(reason));
       }
       if (alive && ticket === tickets) pendingBoundary = { ticket, boundary };
     })();
     boundaryReady = captured;
     void captured
       .then(() => runTimeline(settleVisitLocked))
-      .catch(() => {
-        if (alive && ticket === tickets && visit().phase === 'capturing') readHere(null);
+      .catch((reason) => {
+        if (alive && ticket === tickets && visit().phase === 'capturing') {
+          error.set(reasonText(reason));
+          readHere(null);
+        }
       });
   };
 
@@ -1713,7 +1977,7 @@ export function RoomTimeline(props: {
     for (let i = 0; i < maxPages && alive; i++) {
       const page = await read(position);
       if (!alive) return false;
-      if (page.participants?.length) props.rememberParticipants?.(page.participants);
+      if (!guest && page.participants?.length) props.rememberParticipants?.(page.participants);
       for (const item of page.items) updated.set(item.id, item);
       const pageLast = page.items.at(-1);
       if (!pageLast || !page.after || pageLast.sequence >= stopSeq) break;
@@ -1866,10 +2130,12 @@ export function RoomTimeline(props: {
     try {
       // Subscribe and capture the baseline watch revision BEFORE reading history so any edit or
       // retraction committed around the initial read emits a newer revision on this same stream.
-      const opened = await props.host.subscribe('agent', 'watch', {
-        sessionId: props.sessionId,
-        after: 0,
-      });
+      const opened = guest
+        ? await props.host.subscribe('agent', 'watchRoom', { sessionId: props.sessionId })
+        : await props.host.subscribe('agent', 'watch', {
+            sessionId: props.sessionId,
+            after: 0,
+          });
       if (!alive) {
         await opened.close();
         return;
@@ -1881,7 +2147,7 @@ export function RoomTimeline(props: {
         throw immediateRetry
           ? new Error('client subscription cancelled')
           : new Error(tr('Live updates ended.'));
-      if (first.kind !== 'room') throw new Error(tr('Live updates ended.'));
+      if ('kind' in first && first.kind !== 'room') throw new Error(tr('Live updates ended.'));
       const reconcileWatch = (update: { through: number; revision: number }) =>
         applyRoomWatchUpdate(watchState, update, {
           hasAfterCursor: () => after() !== null,
@@ -1976,7 +2242,7 @@ export function RoomTimeline(props: {
             ? new Error('client subscription cancelled')
             : new Error(tr('Live updates ended.'));
         immediateRetry = true;
-        if (update.kind === 'room') {
+        if (!('kind' in update) || update.kind === 'room') {
           const ok = await runTimeline(() => reconcileWatch(update));
           if (!ok && alive) throw new Error(tr('Live updates ended.'));
         }
@@ -1989,6 +2255,7 @@ export function RoomTimeline(props: {
         } else {
           error.set(reasonText(reason));
           streamBroken.set(true);
+          if (guest) props.onGuestUnavailable?.();
           const waitMs = reconnectBackoff;
           reconnectBackoff = Math.min(reconnectBackoff * 2, 10_000);
           reconnectTimer = setTimeout(() => {
@@ -2033,15 +2300,17 @@ export function RoomTimeline(props: {
     )
       return;
     lastMarked = tail;
-    void props.host
-      .control('markRead', { sessionId: props.sessionId, messageId: tail })
-      .then(({ reply }) => roomResult(reply))
-      .catch((reason) => {
-        if (alive) {
-          lastMarked = null;
-          error.set(reasonText(reason));
-        }
-      });
+    const mark = guest
+      ? Storage.setItem('maka.room.read.' + guest.membershipId, tail)
+      : props.host
+          .control('markRead', { sessionId: props.sessionId, messageId: tail })
+          .then(({ reply }) => roomResult(reply));
+    void mark.catch((reason) => {
+      if (alive) {
+        lastMarked = null;
+        error.set(reasonText(reason));
+      }
+    });
   });
 
   const clearReactionBurst = (messageId: string, emoji: string) => {
@@ -2165,13 +2434,15 @@ export function RoomTimeline(props: {
 
   const roomMenuExtras = () => (
     <>
-      <RoomMenuItem
-        label={tr('Edit room topic')}
-        select={() => {
-          topicDraft.set(topic());
-          editingTopic.set(true);
-        }}
-      />
+      <If when={!guest}>
+        <RoomMenuItem
+          label={tr('Edit room topic')}
+          select={() => {
+            topicDraft.set(topic());
+            editingTopic.set(true);
+          }}
+        />
+      </If>
       <RoomMenuItem label={tr('Room members')} select={() => membersOpen.set(true)} />
     </>
   );
@@ -2195,12 +2466,13 @@ export function RoomTimeline(props: {
           commands={() => {}}
           actions={
             <RoomHeaderControls
+              guest={Boolean(guest)}
               sessionId={props.sessionId}
               host={props.host}
               members={members}
               pinned={pinnedMessages}
               inspecting={() => props.inspecting?.() ?? null}
-              name={props.name}
+              name={name}
               onOpenAgent={openAgent}
               onOpenMembers={() => membersOpen.set(true)}
               onJump={(id) => void focusMessage(id)}
@@ -2282,6 +2554,7 @@ export function RoomTimeline(props: {
             <If when={ready() && messages().length === 0 && visibleSending() === null}>
               <RoomEmptySeating
                 members={members}
+                name={name}
                 onOpenAgent={openAgent}
                 onOpenMembers={() => membersOpen.set(true)}
               />
@@ -2306,6 +2579,7 @@ export function RoomTimeline(props: {
                 );
                 return (
                   <RoomMessageRow
+                    guest={guest}
                     sessionId={props.sessionId}
                     roomTitle={props.title}
                     multiSelect={batchExport.selection}
@@ -2327,7 +2601,7 @@ export function RoomTimeline(props: {
                     repliedMessage={() =>
                       message().replyTo ? map().get(message().replyTo!) : undefined
                     }
-                    name={props.name}
+                    name={name}
                     burstFor={(emoji) => reactionBursts().get(message().id + ':' + emoji) ?? 0}
                     onBurstDone={(emoji) => clearReactionBurst(message().id, emoji)}
                     onRowLayout={handleRowLayout}
@@ -2374,6 +2648,7 @@ export function RoomTimeline(props: {
                 );
                 return (
                   <RoomMessageRow
+                    guest={guest}
                     sending
                     sessionId={props.sessionId}
                     through={throughSignal}
@@ -2392,7 +2667,7 @@ export function RoomTimeline(props: {
                     repliedMessage={() =>
                       outgoing().replyTo ? map().get(outgoing().replyTo!) : undefined
                     }
-                    name={props.name}
+                    name={name}
                     burstFor={() => 0}
                     onReply={() => {}}
                     onJump={(id) => void focusMessage(id)}
@@ -2473,6 +2748,7 @@ export function RoomTimeline(props: {
       <MessageSelectionBar controller={batchExport} />
 
       <RoomComposer
+        guest={guest}
         sessionId={props.sessionId}
         workspacePath={props.workspacePath}
         activeStageContext={props.activeStageContext}
@@ -2488,7 +2764,7 @@ export function RoomTimeline(props: {
               if (alive) error.set(reasonText(reason));
             });
         }}
-        name={props.name}
+        name={name}
         resolveNames={props.resolveNames}
         message={(id) => map().get(id)}
         searchSessions={props.searchSessions}
@@ -2532,17 +2808,17 @@ export function RoomTimeline(props: {
 
       <If when={props.visible() && membersOpen()}>
         <RoomMembersModal
+          guest={Boolean(guest)}
+          localOwner={props.localOwner}
           sessionId={props.sessionId}
           workspacePath={props.workspacePath?.()}
           host={props.host}
           directory={props.directory}
-          name={props.name}
+          name={name}
           members={members}
           searchSessions={props.searchSessions}
           onOpenAgent={openAgent}
-          onChanged={async () => {
-            await refreshState();
-          }}
+          onChanged={loadState}
           onClose={() => membersOpen.set(false)}
         />
       </If>

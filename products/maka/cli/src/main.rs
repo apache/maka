@@ -35,6 +35,7 @@ mod initialize;
 mod logging;
 mod operation;
 mod relay;
+mod room;
 mod run;
 mod sandbox;
 mod serve;

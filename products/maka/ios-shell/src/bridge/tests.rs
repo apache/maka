@@ -140,6 +140,30 @@ fn roster(bridge: &Bridge, root: &str, peer: &str, online: bool) -> Value {
 }
 
 #[tokio::test]
+async fn room_invite_is_delivered_once_at_launch_without_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let uri = "maka://room-invite/v1?payload=test";
+    host.queue_launch_uri(uri.into());
+    let initial = host
+        .bridge
+        .dispatch("ios.bootstrap", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(initial["pendingUri"], uri);
+    assert_eq!(initial["hosts"], json!([]));
+    let next = host
+        .bridge
+        .dispatch("ios.bootstrap", json!({}))
+        .await
+        .unwrap();
+    assert!(next.get("pendingUri").is_none());
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn directory_membership_survives_failed_sync_and_replacement_retires_old_access() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 

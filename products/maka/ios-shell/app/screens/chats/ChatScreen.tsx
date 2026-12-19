@@ -930,6 +930,8 @@ export function ChatScreen(
     return roomReply(target);
   };
   const replyName = (reply?: RoomReply) => {
+    const author = reply && byId().get(reply.id)?.author;
+    if (author?.kind === 'guest_human' || author?.kind === 'guest_agent') return author.displayName;
     if (!reply || (!reply.sender && byId().get(reply.id)?.author.kind !== 'human'))
       return tr('Reply');
     const member = reply.sender && transcriptMembers().get(reply.sender);

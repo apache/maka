@@ -962,5 +962,22 @@
   "Notifications": "Notifications",
   "Turn completed": "Tour terminé",
   "Turn failed": "Échec du tour",
-  "You may not receive notifications when Maka is in the background or disconnected.": "Vous risquez de ne pas recevoir de notifications si Maka est en arrière-plan ou déconnectée."
+  "You may not receive notifications when Maka is in the background or disconnected.": "Vous risquez de ne pas recevoir de notifications si Maka est en arrière-plan ou déconnectée.",
+  "Join Room": "Rejoindre le salon",
+  "Join from": "Rejoindre depuis",
+  "Only this Room is shared.": "Seul ce salon est partagé.",
+  "Chat only": "Discussion uniquement",
+  "Collaboration": "Collaboration",
+  "Private network only": "Réseau privé uniquement",
+  "Connect a computer to join a Room.": "Connectez un ordinateur pour rejoindre un salon.",
+  "Joined Rooms": "Salons rejoints",
+  "Invite other computers": "Inviter d’autres ordinateurs",
+  "Create and copy link": "Créer et copier le lien",
+  "Single use · 24 hours": "Usage unique · 24 heures",
+  "Disable link": "Désactiver le lien",
+  "Leave {name}?": "Quitter {name} ?",
+  "Leave Room": "Quitter le salon",
+  "Room owner": "Propriétaire du salon",
+  "Guest agent": "Agent invité",
+  "Guest": "Invité"
 }

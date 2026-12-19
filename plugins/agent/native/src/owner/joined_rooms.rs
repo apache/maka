@@ -22,16 +22,17 @@ use super::{
     send::{PreparedAgentSend, PreparedSend, QueuedSend},
     *,
 };
+use futures_util::{StreamExt, stream::BoxStream};
 use maka_agent_api::contract::cross_root::{CrossRootAttachment, MAX_HOPS};
 use maka_agent_facts::{
     attachment::AttachmentKind,
     read::ResourceAddress,
-    room::{RoomAuthor, RoomMember, RoomPosition},
+    room::{RoomActor, RoomAuthor, RoomMember, RoomPosition, RoomReaction},
 };
 use maka_agent_state::room::{
-    guest::{Binding, Bindings, Joined, Received},
+    guest::{ActiveRooms, Binding, Bindings, Joined, Received},
     invite::Membership,
-    projection::{RoomProjection, RoomRequest},
+    projection::{ProjectedMember, ProjectedMessage, RoomProjection, RoomRequest},
 };
 use maka_capabilities::call::{Attachments, Scope, immutable_bytes};
 use maka_event_log::{
@@ -52,8 +53,16 @@ pub struct Publication {
     pub hop: u8,
 }
 
+pub enum RoomJoinSource {
+    JoinRoom,
+    SessionManage,
+}
+
 pub trait RoomNetwork: std::marker::Send + Sync {
     fn bind(&self, receiver: RoomReceiver);
+    fn direct_only(&self) -> Result<bool, String>;
+    fn preview<'a>(&'a self, uri: &'a str) -> BoxFuture<'a, Result<RoomInvitePreview, String>>;
+    fn watch<'a>(&'a self, id: &'a str) -> BoxStream<'a, Result<RoomWatermark, String>>;
     fn request<'a>(
         &'a self,
         id: &'a str,
@@ -76,7 +85,8 @@ pub trait RoomNetwork: std::marker::Send + Sync {
         uri: &'a str,
         name: &'a str,
         session: Option<String>,
-    ) -> BoxFuture<'a, Result<String, String>>;
+        source: RoomJoinSource,
+    ) -> BoxFuture<'a, Result<RoomJoined, String>>;
     fn leave<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), String>>;
     fn issue<'a>(
         &'a self,
@@ -84,7 +94,7 @@ pub trait RoomNetwork: std::marker::Send + Sync {
         mode: InviteMode,
         max_uses: u32,
         expires: u64,
-    ) -> BoxFuture<'a, Result<(String, String), String>>;
+    ) -> BoxFuture<'a, Result<RoomInviteCreated, String>>;
 }
 
 #[derive(Clone)]
@@ -231,7 +241,7 @@ impl RoomReceiver {
             root_id: Some(binding.home.root_id.clone()),
             session_id: binding.room_id,
             message_id,
-            author: projected_author(&binding.home.root_id, &post.author, &page),
+            author: projected_author(&binding.home.root_id, &post.author, &page.members),
             reply_to: post.reply_to,
             mentions: post.mentions,
             hop_count: Some(hop),
@@ -265,9 +275,82 @@ impl RoomReceiver {
     }
 }
 
-fn projected_author(root: &str, id: &str, page: &RoomProjection) -> RoomAuthor {
+fn stored_mode(mode: &str) -> Result<InviteMode, String> {
+    InviteMode::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(mode))
+        .map_err(|e| e.to_string())
+}
+
+fn projected_members(members: Vec<ProjectedMember>) -> Vec<RoomMember> {
+    members
+        .into_iter()
+        .map(|m| RoomMember::projected(m.id, m.name, None))
+        .collect()
+}
+
+fn projected_messages(
+    root: &str,
+    items: Vec<ProjectedMessage>,
+    members: &[ProjectedMember],
+) -> Vec<RoomMessage> {
+    items
+        .into_iter()
+        .map(|m| RoomMessage {
+            id: m.id,
+            sequence: m.sequence,
+            at: m.at,
+            author: projected_author(root, &m.author, members),
+            content: RoomContent {
+                text: m.text,
+                attachments: m
+                    .attachments
+                    .into_iter()
+                    .map(|file| HistoryAttachment {
+                        kind: AttachmentKind::from_metadata(&file.mime_type, &file.name),
+                        name: file.name,
+                        mime_type: file.mime_type,
+                        bytes: file.bytes,
+                    })
+                    .collect(),
+            },
+            reply_to: m.reply_to,
+            mentions: m.mentions,
+            deliveries: Vec::new(),
+            delivery_states: Vec::new(),
+            published_evidence: Vec::new(),
+            edited_at: m.edited_at,
+            deleted_at: m.deleted_at,
+            reactions: m
+                .reactions
+                .into_iter()
+                .map(|r| RoomReaction {
+                    emoji: r.emoji,
+                    actors: r.actors.into_iter().map(projected_actor).collect(),
+                })
+                .collect(),
+            pinned: m.pinned,
+        })
+        .collect()
+}
+
+fn projected_actor(id: String) -> RoomActor {
+    if let Some(member) = id.strip_prefix("guest_human_") {
+        RoomActor::GuestHuman {
+            membership_id: member.into(),
+        }
+    } else if let Some(member) = id.strip_prefix("guest_agent_") {
+        RoomActor::GuestAgent {
+            membership_id: member.into(),
+        }
+    } else if id == "human" {
+        RoomActor::Human
+    } else {
+        RoomActor::Session { session_id: id }
+    }
+}
+
+fn projected_author(root: &str, id: &str, members: &[ProjectedMember]) -> RoomAuthor {
     let name = || {
-        page.members
+        members
             .iter()
             .find(|m| m.id == id)
             .map_or_else(|| id.into(), |m| m.name.clone())
@@ -295,7 +378,7 @@ fn projected_author(root: &str, id: &str, page: &RoomProjection) -> RoomAuthor {
 }
 
 impl Owner {
-    pub(super) fn network(&self) -> Result<&dyn RoomNetwork, String> {
+    pub(crate) fn network(&self) -> Result<&dyn RoomNetwork, String> {
         self.network
             .as_deref()
             .ok_or_else(|| "Room transport unavailable".into())
@@ -438,6 +521,175 @@ pub(super) fn summary(binding: &Binding) -> SessionSummary {
 }
 
 impl Owner {
+    pub(crate) async fn join_room(
+        &self,
+        input: JoinRoom,
+        source: RoomJoinSource,
+        scope: &Scope,
+    ) -> Result<RoomJoined, String> {
+        let target = input
+            .session_id
+            .or_else(|| scope.identity.agent().map(|e| e.session_id.clone()));
+        if let Some(session) = &target {
+            if scope
+                .identity
+                .agent()
+                .is_some_and(|e| e.session_id == *session)
+            {
+                self.scoped_session(scope, session).await?;
+            } else {
+                self.require_interaction_access(scope, session).await?;
+            }
+        }
+        self.network()?
+            .join(&input.uri, &input.name, target, source)
+            .await
+    }
+
+    pub(crate) async fn joined_room(&self, uri: &str, scope: &Scope) -> Result<Binding, String> {
+        let (root, room) = cross_root::session_target(None, uri)?;
+        self.joined(&root.ok_or("Qualified Room URI required")?, &room, scope)
+            .await?
+            .ok_or_else(|| "Room not joined".into())
+    }
+
+    pub(crate) async fn leave_room(&self, uri: &str, scope: &Scope) -> Result<(), String> {
+        let binding = self.joined_room(uri, scope).await?;
+        self.network()?.leave(&binding.id).await
+    }
+
+    async fn authorize_room_invite_manage(
+        &self,
+        session_id: &str,
+        scope: &Scope,
+    ) -> Result<(), String> {
+        self.scoped_session(scope, session_id).await?;
+        if !self
+            .rooms()?
+            .exists(session_id)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Err("Room invites are only available for Room sessions".into());
+        }
+        if let Some(exec) = scope.identity.agent() {
+            let members = self
+                .rooms()?
+                .watch_members(session_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !members.iter().any(|m| m == &exec.session_id) {
+                return Err("Only a member of this Room can manage its invites".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn create_room_invite(
+        &self,
+        input: CreateRoomInvite,
+        scope: &Scope,
+    ) -> Result<RoomInviteCreated, String> {
+        self.authorize_room_invite_manage(&input.session_id, scope)
+            .await?;
+        self.network()?
+            .issue(
+                &input.session_id,
+                input.mode,
+                input.max_uses,
+                input.expires_at_ms,
+            )
+            .await
+    }
+
+    pub(crate) async fn revoke_room_invite(
+        &self,
+        input: RevokeRoomInvite,
+        scope: &Scope,
+    ) -> Result<(), String> {
+        self.authorize_room_invite_manage(&input.session_id, scope)
+            .await?;
+        self.rooms()?
+            .revoke_invite(input.invite_id, Some(input.session_id))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn room_invites(
+        &self,
+        input: RoomStateRead,
+        scope: &Scope,
+    ) -> Result<RoomInvites, String> {
+        self.scoped_session(scope, &input.session_id).await?;
+        let invites = self
+            .rooms()?
+            .active_invites(input.session_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(RoomInvites {
+            direct_only: self.network()?.direct_only()?,
+            invites: invites
+                .into_iter()
+                .map(|invite| {
+                    Ok(ActiveRoomInvite {
+                        invite_id: invite.id,
+                        mode: stored_mode(&invite.mode)?,
+                        max_uses: invite.max_uses,
+                        uses: invite.uses,
+                        expires_at_ms: invite.expires_at,
+                    })
+                })
+                .collect::<Result<_, String>>()?,
+        })
+    }
+
+    pub(crate) async fn joined_rooms(&self, scope: &Scope) -> Result<JoinedRooms, String> {
+        let bindings = self
+            .message_writer(scope)?
+            .query(ActiveRooms {
+                local_session: scope.identity.agent().map(|exec| exec.session_id.clone()),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let rooms = bindings
+            .into_iter()
+            .map(|room| {
+                Ok(JoinedRoomSummary {
+                    session_id: room.binding.uri(),
+                    membership_id: room.binding.id,
+                    title: room.binding.title,
+                    host_name: room.host_name,
+                    home_root_id: room.binding.root,
+                    room_id: room.binding.room,
+                    mode: stored_mode(&room.mode)?,
+                    name: room.name,
+                    local_session_id: room.binding.session,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(JoinedRooms { rooms })
+    }
+
+    pub(crate) async fn watch_room(
+        &self,
+        input: RoomStateRead,
+        context: &maka_host_runtime::application::Context,
+    ) -> Result<Value, String> {
+        let scope = context.scope();
+        let binding = self.joined_room(&input.session_id, scope).await?;
+        let mut stream = self.network()?.watch(&binding.id);
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = scope.cancellation.cancelled() => return Err("agent_observation_cancelled".into()),
+                value = stream.next() => value.ok_or("Room subscription closed")??,
+            };
+            context
+                .emit(serde_json::to_value(next).map_err(|e| e.to_string())?)
+                .await?;
+        }
+    }
+
     pub(super) async fn joined(
         &self,
         root: &str,
@@ -466,32 +718,30 @@ impl Owner {
         Ok(Some(binding))
     }
 
-    pub(super) async fn send_joined(
+    pub(crate) async fn send_joined(
         &self,
         binding: Binding,
-        input: SessionSendInput,
+        input: PostToRoom,
+        attachments: &[String],
         operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &Scope,
     ) -> Result<NativeMutation<SendResult>, String> {
-        if input.backend.is_some() || input.expected_run_id.is_some() {
-            return Err("Room posts have no backend or run".into());
-        }
         let caller = scope.identity.agent();
         let source = caller
             .map(|c| c.session_id.as_str())
             .or(binding.session.as_deref());
         let sources = self
-            .prepare_caller_attachment_manifests(source, &input.attachments, scope)
+            .prepare_caller_attachment_manifests(source, attachments, scope)
             .await?;
         let bundle = self.attachment_bundle(&sources, true).await?;
-        let session_id = binding.uri();
+        let session_id = input.session_id;
         let landmark = caller
             .filter(|c| self.bot.is(&c.session_id))
-            .map(|_| reply_label(&binding.title, &input.message));
+            .map(|_| reply_label(&binding.title, &input.text));
         let post = Publication {
             operation: operation.operation,
             agent: caller.is_some(),
-            text: input.message,
+            text: input.text,
             mentions: input.mentions,
             reply_to: input.reply_to,
             attachments: sources.into_iter().map(|(_, m)| m).collect(),
@@ -517,6 +767,50 @@ impl Owner {
         Ok(match change {
             Some(change) => NativeMutation::Commit { value, change },
             None => NativeMutation::Returned(value),
+        })
+    }
+
+    pub(crate) async fn joined_history(
+        &self,
+        binding: Binding,
+        position: RoomPosition,
+        through: Option<u64>,
+    ) -> Result<RoomHistoryPage, String> {
+        let page = self
+            .network()?
+            .request(
+                &binding.id,
+                RoomRequest::Page {
+                    position,
+                    through,
+                    limit: 48,
+                },
+            )
+            .await?;
+        Ok(RoomHistoryPage {
+            items: projected_messages(&binding.root, page.items, &page.members),
+            participants: projected_members(page.members),
+            through: page.through,
+            before: page.before,
+            after: page.after,
+        })
+    }
+
+    pub(super) async fn joined_state(
+        &self,
+        session_id: String,
+        scope: &Scope,
+    ) -> Result<RoomStateView, String> {
+        let binding = self.joined_room(&session_id, scope).await?;
+        let page = self
+            .network()?
+            .request(&binding.id, RoomRequest::State)
+            .await?;
+        Ok(RoomStateView {
+            session_id,
+            topic: page.topic,
+            pinned: projected_messages(&binding.root, page.pinned, &page.members),
+            members: projected_members(page.members),
         })
     }
 
@@ -548,7 +842,7 @@ impl Owner {
                         })
                         .collect();
                     RoomPostEntry {
-                        author: projected_author(&binding.root, &m.author, &page),
+                        author: projected_author(&binding.root, &m.author, &page.members),
                         author_name: page
                             .members
                             .iter()
@@ -580,11 +874,7 @@ impl Owner {
         };
         let room = RoomOverview {
             topic: page.topic,
-            members: page
-                .members
-                .into_iter()
-                .map(|m| RoomMember::projected(m.id, m.name, None))
-                .collect(),
+            members: projected_members(page.members),
             pinned_message_ids: page.pinned.into_iter().map(|p| p.id).collect(),
         };
         Ok(SessionReadOutput {

@@ -740,7 +740,7 @@ pub enum SessionManageOutput {
     },
 }
 
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "AgentRoomInviteMode")]
 pub enum InviteMode {
