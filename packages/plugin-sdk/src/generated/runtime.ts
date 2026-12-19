@@ -9615,6 +9615,7 @@ export interface AgentHistoryLandmarks {
   landmarks: AgentHistoryLandmark[];
 }
 export interface AgentHistoryLandmark {
+  roomReply?: AgentRoomReply | null;
   importedTurn: number | null;
   order: HistoryOrder;
   lastOrder: HistoryOrder;
@@ -9626,6 +9627,11 @@ export interface AgentHistoryLandmark {
    * The Host's attribution of the Turn's opening message, when it generated it.
    */
   origin?: MessageOrigin | null;
+}
+export interface AgentRoomReply {
+  sessionId: string;
+  messageId: string;
+  [k: string]: unknown | undefined;
 }
 /**
  * Lexicographic tree order: original marker sequences followed by the leaf

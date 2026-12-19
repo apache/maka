@@ -18,10 +18,15 @@
  */
 
 use super::*;
+use futures_util::future::BoxFuture;
+use maka_agent_api::contract::InviteMode;
 use maka_agent_state::room::guest::{
-    BeginJoin, Change, Deny, Home, Joined, JoinedRoom, JoinedState, Resume, Update,
+    BeginJoin, Change, Completion, Deny, Home, Joined, JoinedRoom, JoinedState, Resume, Settle,
+    Update,
 };
 use maka_remote_pairing::DeviceIdentity;
+use std::result::Result as StdResult;
+use std::sync::{OnceLock, RwLock, Weak};
 use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
 use tokio::sync::OnceCell;
 use tokio_util::task::AbortOnDropHandle;
@@ -32,9 +37,19 @@ struct Link {
 }
 
 struct Guest {
+    receiver: Arc<RwLock<Option<RoomReceiver>>>,
+    host: OnceLock<Weak<Host>>,
+    direct: OnceCell<(RoomRoutes, AbortOnDropHandle<Result<()>>)>,
+    stop: tokio_util::sync::CancellationToken,
     data: DataWriter,
     root: PathBuf,
     links: Mutex<HashMap<String, Arc<Link>>>,
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
 }
 
 #[derive(Clone)]
@@ -47,12 +62,39 @@ impl GuestRooms {
     pub fn new(data: DataWriter, root: PathBuf) -> Self {
         Self {
             guest: Arc::new(Guest {
+                receiver: Default::default(),
+                host: Default::default(),
+                direct: Default::default(),
+                stop: tokio_util::sync::CancellationToken::new(),
                 data,
                 root,
                 links: Default::default(),
             }),
             subscriptions: Default::default(),
         }
+    }
+
+    pub fn set_host(&self, host: &Arc<Host>) {
+        self.guest
+            .host
+            .set(Arc::downgrade(host))
+            .expect("Host bound once");
+    }
+
+    pub fn home(&self) -> Result<RoomHome> {
+        let guest = &self.guest;
+        let host = guest
+            .host
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or("Room Host unavailable")?;
+        let receiver = guest.receiver()?;
+        Ok(RoomHome {
+            host,
+            owner: receiver.run_owner()?,
+            data: guest.data.clone(),
+            receiver: Some(guest.receiver.clone()),
+        })
     }
 
     pub async fn joined(&self, id: &str) -> Result<Option<JoinedRoom>> {
@@ -189,6 +231,14 @@ impl GuestRooms {
 }
 
 impl Guest {
+    fn receiver(&self) -> Result<RoomReceiver> {
+        self.receiver
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "Agent unavailable".into())
+    }
+
     async fn link(
         &self,
         key: &str,
@@ -303,11 +353,44 @@ impl Guest {
             JoinedState::Active => {}
         }
         let (_link, client) = self.open(&room).await?;
+        let Some(session) = room.local_session_id else {
+            return self.consume(id, delay, &client).await;
+        };
+        let mut changes = self.data.subscribe_session(&session)?;
+        let completions = async {
+            loop {
+                while let Some((op_id, terminal)) = self.data.query(Completion(id.into())).await? {
+                    client
+                        .call::<()>(Stream::Complete {
+                            membership_id: id.into(),
+                            op_id,
+                            terminal,
+                        })
+                        .await?;
+                    self.data.write(Settle(id.into(), op_id)).await?;
+                }
+                changes.changed().await?;
+            }
+        };
+        tokio::select! {
+            result=self.consume(id,delay,&client)=>result,
+            result=completions=>result,
+        }
+    }
+
+    async fn consume(&self, id: &str, delay: &mut Duration, client: &RoomClient) -> Result<()> {
         let mut events = client.events(id).await?;
         loop {
             let event = events.next().await?;
-            *delay = Duration::from_secs(1);
             match event {
+                MemberEvent::Wake {
+                    op_id,
+                    message_id,
+                    hop,
+                } => {
+                    self.receiver()?.wake(id, op_id, message_id, hop).await?;
+                    events.ack().await?;
+                }
                 MemberEvent::Title(title) => {
                     self.update(id, Change::Title(title)).await?;
                     events.ack().await?;
@@ -324,6 +407,119 @@ impl Guest {
                     return ack;
                 }
             }
+            *delay = Duration::from_secs(1);
         }
+    }
+}
+
+impl maka_agent_native::RoomNetwork for GuestRooms {
+    fn bind(&self, receiver: RoomReceiver) {
+        *self.guest.receiver.write().unwrap() = Some(receiver);
+    }
+    fn request<'a>(
+        &'a self,
+        id: &'a str,
+        request: RoomRequest,
+    ) -> BoxFuture<'a, StdResult<RoomProjection, String>> {
+        Box::pin(async move {
+            self.connection(id)
+                .await
+                .map_err(|e| e.to_string())?
+                .request(id, request)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+    fn publish<'a>(
+        &'a self,
+        id: &'a str,
+        post: Publication,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, StdResult<String, String>> {
+        Box::pin(async move {
+            self.connection(id)
+                .await
+                .map_err(|e| e.to_string())?
+                .publish(id, post, bytes)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+    fn attachment<'a>(
+        &'a self,
+        id: &'a str,
+        message: &'a str,
+        file: &'a str,
+    ) -> BoxFuture<'a, StdResult<(String, Vec<u8>), String>> {
+        Box::pin(async move {
+            self.connection(id)
+                .await
+                .map_err(|e| e.to_string())?
+                .read_attachment(id, message, file)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+    fn join<'a>(
+        &'a self,
+        uri: &'a str,
+        name: &'a str,
+        session: Option<String>,
+    ) -> BoxFuture<'a, StdResult<String, String>> {
+        Box::pin(async move {
+            self.join(uri, name, session)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+    fn leave<'a>(&'a self, id: &'a str) -> BoxFuture<'a, StdResult<(), String>> {
+        Box::pin(async move { self.leave(id).await.map_err(|e| e.to_string()) })
+    }
+    fn issue<'a>(
+        &'a self,
+        room: &'a str,
+        mode: InviteMode,
+        max_uses: u32,
+        expires: u64,
+    ) -> BoxFuture<'a, StdResult<(String, String), String>> {
+        Box::pin(async move {
+            let home = self.home().map_err(|e| e.to_string())?;
+            let relays = home.host.room_relays();
+            let routes = if relays.is_empty() {
+                let (routes, _) = self
+                    .guest
+                    .direct
+                    .get_or_try_init(|| async {
+                        let (routes, handle) =
+                            home.bind_direct(self.guest.stop.child_token()).await?;
+                        Result::Ok((routes, AbortOnDropHandle::new(handle)))
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                routes.clone()
+            } else {
+                RoomRoutes {
+                    relays,
+                    direct_addrs: Vec::new(),
+                }
+            };
+            let mode = match mode {
+                InviteMode::Collaborate => RoomMode::Collaborate,
+                InviteMode::ChatOnly => RoomMode::ChatOnly,
+            };
+            let uri = home
+                .issue(
+                    room,
+                    &maka_remote_pairing::default_host_name(),
+                    mode,
+                    routes,
+                    max_uses,
+                    expires,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let ticket = RoomInvite::parse(&uri, now_ms()).map_err(|e| e.to_string())?;
+            Ok((ticket.invite_id, uri))
+        })
     }
 }

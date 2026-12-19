@@ -19,7 +19,11 @@
 
 mod guest;
 pub use guest::GuestRooms;
-use maka_agent_facts::{attachment::StorageRef, durable::RunOwner};
+use maka_agent_facts::{
+    attachment::StorageRef,
+    durable::{RunOwner, Terminal},
+};
+use maka_agent_native::{Publication, RoomReceiver};
 pub use maka_agent_state::room::{
     invite::{AgentHint, MemberEvent, Watermark},
     projection::{RoomProjection, RoomRequest},
@@ -50,6 +54,7 @@ use tokio::{
     io::{AsyncWriteExt, join},
     task::JoinSet,
 };
+use uuid::Uuid;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -84,6 +89,15 @@ enum Stream {
         membership_id: String,
         request: RoomRequest,
     },
+    Complete {
+        membership_id: String,
+        op_id: Uuid,
+        terminal: Terminal,
+    },
+    Publish {
+        membership_id: String,
+        post: Publication,
+    },
     Leave {
         membership_id: String,
     },
@@ -100,6 +114,7 @@ impl std::error::Error for Denied {}
 
 #[derive(Clone)]
 pub struct RoomHome {
+    receiver: Option<Arc<std::sync::RwLock<Option<RoomReceiver>>>>,
     host: Arc<Host>,
     data: DataWriter,
     owner: RunOwner,
@@ -107,7 +122,17 @@ pub struct RoomHome {
 
 impl RoomHome {
     pub fn new(host: Arc<Host>, data: DataWriter, owner: RunOwner) -> Self {
-        Self { host, data, owner }
+        Self {
+            host,
+            data,
+            owner,
+            receiver: None,
+        }
+    }
+    fn receiver(&self) -> Option<RoomReceiver> {
+        self.receiver
+            .as_ref()
+            .and_then(|slot| slot.read().unwrap().clone())
     }
     fn rooms(&self) -> RoomStore {
         RoomStore::new(self.data.clone(), self.owner.clone())
@@ -153,7 +178,7 @@ impl RoomHome {
     }
 
     pub async fn revoke_invite(&self, invite_id: String) -> Result<()> {
-        Ok(self.rooms().revoke_invite(invite_id).await?)
+        Ok(self.rooms().revoke_invite(invite_id, None).await?)
     }
 
     pub async fn kick(&self, membership_id: &str) -> Result<()> {
@@ -294,6 +319,72 @@ impl RoomHome {
                 };
                 reply(io, rooms.redeem(id, hash, guest).await).await
             }
+            Stream::Complete {
+                membership_id,
+                op_id,
+                terminal,
+            } => {
+                let member = rooms.membership(peer, &membership_id).await?;
+                reply(io, member.complete(&self.data, op_id, terminal).await).await
+            }
+            Stream::Publish {
+                membership_id,
+                post,
+            } => {
+                const MAX_PUBLISH_ATTACHMENTS: usize = 32;
+                const MAX_PUBLISH_BYTES: u64 = 64 * 1024 * 1024;
+                let Some(receiver) = self.receiver() else {
+                    return room_send(io, &std::result::Result::<String, Denied>::Err(Denied))
+                        .await;
+                };
+                if rooms.membership(peer, &membership_id).await.is_err()
+                    || rooms
+                        .membership(peer, &membership_id)
+                        .await?
+                        .watermark(&self.data)
+                        .await
+                        .is_err()
+                {
+                    return room_send(io, &std::result::Result::<String, Denied>::Err(Denied))
+                        .await;
+                }
+                let expected = post
+                    .attachments
+                    .iter()
+                    .try_fold(0u64, |acc, item| acc.checked_add(item.bytes));
+                let Some(expected) = expected.filter(|&n| {
+                    post.attachments.len() <= MAX_PUBLISH_ATTACHMENTS && n <= MAX_PUBLISH_BYTES
+                }) else {
+                    return room_send(io, &std::result::Result::<String, Denied>::Err(Denied))
+                        .await;
+                };
+                let max_bytes = if post.attachments.is_empty() {
+                    0
+                } else {
+                    expected
+                        .saturating_add((post.attachments.len() as u64).saturating_mul(4096))
+                        .saturating_add(4096)
+                        .min(MAX_PUBLISH_BYTES) as usize
+                };
+                let bytes = match io.reader_mut().read_to_end(max_bytes).await {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        return room_send(io, &std::result::Result::<String, Denied>::Err(Denied))
+                            .await;
+                    }
+                };
+                if post.attachments.is_empty() && !bytes.is_empty() {
+                    return room_send(io, &std::result::Result::<String, Denied>::Err(Denied))
+                        .await;
+                }
+                match receiver.publish(peer, &membership_id, post, bytes).await {
+                    Ok(message) => reply(io, Ok(message)).await,
+                    Err(error) => {
+                        log::debug!("Room publish rejected: {error}");
+                        room_send(io, &std::result::Result::<String, Denied>::Err(Denied)).await
+                    }
+                }
+            }
             Stream::Leave { membership_id } => {
                 reply(
                     io,
@@ -305,14 +396,64 @@ impl RoomHome {
                 membership_id,
                 request,
             } => {
+                let request = match (request, self.receiver()) {
+                    (
+                        RoomRequest::Post {
+                            text,
+                            mentions,
+                            reply_to,
+                        },
+                        Some(receiver),
+                    ) => {
+                        let message_id = match receiver
+                            .publish(
+                                peer,
+                                &membership_id,
+                                Publication {
+                                    operation: Uuid::new_v4(),
+                                    agent: false,
+                                    text,
+                                    mentions,
+                                    reply_to,
+                                    attachments: Vec::new(),
+                                    hop: 0,
+                                },
+                                Vec::new(),
+                            )
+                            .await
+                        {
+                            Ok(id) => id,
+                            Err(error) => {
+                                log::debug!("Room request post rejected: {error}");
+                                return room_send(
+                                    io,
+                                    &std::result::Result::<RoomProjection, Denied>::Err(Denied),
+                                )
+                                .await;
+                            }
+                        };
+                        RoomRequest::Page {
+                            position: maka_agent_facts::room::RoomPosition::Message { message_id },
+                            through: None,
+                            limit: 1,
+                        }
+                    }
+                    (request, _) => request,
+                };
                 let projected = rooms.project(peer, &membership_id, request).await;
                 match projected {
                     Ok(mut page) if page.attachment.is_some() => {
                         let Some((
                             message,
-                            StorageRef::SessionFile {
-                                session_id,
-                                relative_path,
+                            maka_agent_facts::attachment::AttachmentRef {
+                                storage_ref:
+                                    StorageRef::SessionFile {
+                                        session_id,
+                                        relative_path,
+                                    },
+                                mime_type,
+                                bytes,
+                                ..
                             },
                         )) = page.attachment.take()
                         else {
@@ -325,8 +466,8 @@ impl RoomHome {
                         };
                         tokio::select! {
                             biased;
-                            result = member.watch_attachment(&self.data, &message) => Ok(result?),
-                            result = self.send_attachment(io,page,scope,relative_path) => result,
+                            result = member.watch_attachment(&self.data, &message,&relative_path) => Ok(result?),
+                            result = self.send_attachment(io,(mime_type,bytes),scope,&relative_path) => result,
                         }
                     }
                     result => reply(io, result).await,
@@ -370,16 +511,16 @@ impl RoomHome {
     async fn send_attachment(
         &self,
         io: &mut PeerStream,
-        page: RoomProjection,
+        descriptor: (String, u64),
         scope: SessionScope,
-        id: String,
+        id: &str,
     ) -> Result<()> {
-        reply(io, Ok(page)).await?;
+        reply(io, Ok(descriptor)).await?;
         let store = ArtifactStore::new(self.data.clone());
         let mut offset = 0;
         loop {
             let chunk = store
-                .reference_chunk(scope.clone(), id.clone(), offset, 64 * 1024)
+                .reference_chunk(scope.clone(), id.to_owned(), offset, 64 * 1024)
                 .await?
                 .ok_or(Denied)?;
             io.write_all(&chunk.bytes).await?;
@@ -509,6 +650,15 @@ impl RoomClient {
         message_id: &str,
         attachment_id: &str,
     ) -> Result<Vec<u8>> {
+        Ok(self.read_attachment(id, message_id, attachment_id).await?.1)
+    }
+
+    async fn read_attachment(
+        &self,
+        id: &str,
+        message_id: &str,
+        attachment_id: &str,
+    ) -> Result<(String, Vec<u8>)> {
         let mut io = self
             .open(Stream::Request {
                 membership_id: id.into(),
@@ -518,8 +668,24 @@ impl RoomClient {
                 },
             })
             .await?;
-        room_recv::<_, std::result::Result<RoomProjection, Denied>>(&mut io).await??;
-        Ok(io.reader_mut().read_to_end(64 * 1024 * 1024).await?)
+        let (mime, size) =
+            room_recv::<_, std::result::Result<(String, u64), Denied>>(&mut io).await??;
+        let bytes = io.reader_mut().read_to_end(64 * 1024 * 1024).await?;
+        if bytes.len() as u64 != size {
+            return Err("Incomplete Room attachment".into());
+        }
+        Ok((mime, bytes))
+    }
+    pub async fn publish(&self, id: &str, post: Publication, bytes: Vec<u8>) -> Result<String> {
+        let mut io = self
+            .open(Stream::Publish {
+                membership_id: id.into(),
+                post,
+            })
+            .await?;
+        io.write_all(&bytes).await?;
+        io.shutdown().await?;
+        Ok(room_recv::<_, std::result::Result<String, Denied>>(&mut io).await??)
     }
     pub async fn leave(&self, id: &str) -> Result<()> {
         self.call(Stream::Leave {

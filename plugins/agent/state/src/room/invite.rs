@@ -49,6 +49,8 @@ pub(super) struct Member {
     pub room: String,
     pub name: String,
     pub title: String,
+    pub agent: Option<String>,
+    pub chat_only: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,6 +64,11 @@ pub struct Watermark {
 pub enum MemberEvent {
     Title(String),
     Revoked,
+    Wake {
+        op_id: Uuid,
+        message_id: String,
+        hop: u8,
+    },
 }
 
 fn shared_title(db: &Connection, owner: &str, room: &str) -> Result<String, StoreError> {
@@ -103,20 +110,26 @@ pub(super) fn authorize(
     peer: &str,
     membership: &str,
 ) -> Result<Member, StoreError> {
-    let (room, name): (String, String) = db
+    let (room, name, agent, chat_only): (String, String, Option<String>, bool) = db
         .query_row(
-            "SELECT room,human_display_name FROM agent_room_memberships
+            "SELECT room,human_display_name,CASE WHEN mode='collaborate' THEN agent_title END,mode='chat_only' FROM agent_room_memberships
          WHERE owner=? AND peer_id=? AND membership_id=? AND status='active'",
             params![owner, peer, membership],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?
         .ok_or(StoreError::SessionNotFound)?;
     let title = shared_title(db, owner, &room)?;
-    Ok(Member { room, name, title })
+    Ok(Member {
+        room,
+        name,
+        title,
+        agent,
+        chat_only,
+    })
 }
 
-struct Read<F>(F);
+pub(super) struct Read<F>(pub(super) F);
 impl<T: Send + 'static, F> Query for Read<F>
 where
     F: FnOnce(&Connection) -> Result<T, StoreError> + Send + 'static,
@@ -185,13 +198,13 @@ impl RoomStore {
         self.data.write(op).await
     }
 
-    pub async fn revoke_invite(&self, id: String) -> Result<(), StoreError> {
+    pub async fn revoke_invite(&self, id: String, room: Option<String>) -> Result<(), StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         let op = Write(move |db: &Connection| {
             if db.execute(
                 "UPDATE agent_room_invites SET revoked_at=cast(unixepoch('subsec')*1000 AS INTEGER)
-                       WHERE owner=? AND invite_id=? AND revoked_at IS NULL",
-                params![owner, id],
+                       WHERE owner=?1 AND invite_id=?2 AND revoked_at IS NULL AND (?3 IS NULL OR room=?3)",
+                params![owner, id,room],
             )? == 0
             {
                 return Err(StoreError::SessionNotFound);
@@ -289,7 +302,7 @@ impl RoomStore {
                 });
             }
             db.execute("UPDATE agent_room_memberships SET status='revoked',revoked_at=cast(unixepoch('subsec')*1000 AS INTEGER) WHERE membership_id=?", [&id])?;
-            db.execute("UPDATE agent_room_membership_outbox SET status='cancelled',payload=NULL WHERE membership_id=? AND status='pending'", [&id])?;
+            db.execute("UPDATE agent_room_membership_outbox SET status='cancelled',payload=NULL WHERE membership_id=? AND status='pending' AND terminal IS NULL", [&id])?;
             if peer.is_none() {
                 db.execute("INSERT INTO agent_room_membership_outbox(membership_id,kind) VALUES(?,'revoked')", [&id])?;
             }
@@ -353,6 +366,20 @@ impl Membership {
         .await
     }
 
+    pub fn verify_post(&self, db: &Connection, mentions: &[String]) -> Result<(), StoreError> {
+        authorize(db, &self.owner, &self.peer, &self.id)?;
+        if !mentions.is_empty() {
+            let members = super::projection::roster(db, &self.owner, &self.room)?;
+            if !mentions
+                .iter()
+                .all(|id| members.iter().any(|(member, _)| member == id))
+            {
+                return Err(invalid("Mention target left the room"));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn watermark(&self, data: &DataWriter) -> Result<Watermark, StoreError> {
         let m = self.clone();
         data.query(Read(move |db: &Connection| {
@@ -374,21 +401,17 @@ impl Membership {
         &self,
         data: &DataWriter,
         message: &str,
+        attachment: &str,
     ) -> Result<(), StoreError> {
         let mut changes = data.subscribe_session(&self.room)?;
         loop {
             let m = self.clone();
             let message = message.to_owned();
+            let attachment = attachment.to_owned();
             data.query(Read(move |db: &Connection| {
                 authorize(db, &m.owner, &m.peer, &m.id)?;
-                db.query_row(
-                    "SELECT 1 FROM agent_room_messages
-                     WHERE owner=? AND session=? AND message=? AND deleted_at IS NULL",
-                    params![m.owner, m.room, message],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .ok_or(StoreError::SessionNotFound)
+                super::projection::visible_attachment(db, &m.owner, &m.room, &message, &attachment)
+                    .map(|_| ())
             }))
             .await?;
             changes.changed().await?;
@@ -401,20 +424,33 @@ impl Membership {
     ) -> Result<Option<(i64, MemberEvent)>, StoreError> {
         let m = self.clone();
         let op = Read(move |db: &Connection| {
-            let row: Option<(i64, String, Option<String>)> = db
-                .query_row("SELECT id,kind,payload FROM agent_room_membership_outbox WHERE membership_id=? AND status='pending' ORDER BY id LIMIT 1", [&m.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .optional()?;
-            if let Some((id, kind, payload)) = row {
-                let event = match (kind.as_str(), payload) {
-                    ("revoked", _) => MemberEvent::Revoked,
-                    ("title", Some(title)) => match authorize(db, &m.owner, &m.peer, &m.id) {
-                        Ok(_) => MemberEvent::Title(title),
+            let mut stmt = db.prepare_cached(
+                "SELECT id,kind,payload,op_id,hop FROM agent_room_membership_outbox
+                WHERE membership_id=? AND status='pending' AND acknowledged=0 AND terminal IS NULL ORDER BY id LIMIT 1",
+            )?;
+            let mut rows = stmt.query([&m.id])?;
+            if let Some(row) = rows.next()? {
+                let id = row.get(0)?;
+                let kind: String = row.get(1)?;
+                if kind != "revoked" {
+                    match authorize(db, &m.owner, &m.peer, &m.id) {
+                        Ok(_) => {}
                         Err(StoreError::SessionNotFound)
                             if membership_archived(db, &m.owner, &m.peer, &m.id)? =>
                         {
                             return Ok(None);
                         }
                         Err(error) => return Err(error),
+                    }
+                }
+                let event = match kind.as_str() {
+                    "revoked" => MemberEvent::Revoked,
+                    "title" => MemberEvent::Title(row.get(2)?),
+                    "wake" => MemberEvent::Wake {
+                        message_id: row.get(2)?,
+                        op_id: Uuid::parse_str(&row.get::<_, String>(3)?)
+                            .map_err(|_| invalid("Invalid wake"))?,
+                        hop: row.get(4)?,
                     },
                     _ => return Err(invalid("Unsupported Room event")),
                 };
@@ -434,10 +470,58 @@ impl Membership {
         data.query(op).await
     }
 
+    pub async fn complete(
+        &self,
+        data: &DataWriter,
+        op_id: Uuid,
+        terminal: Terminal,
+    ) -> Result<(), StoreError> {
+        let m = self.clone();
+        let op = op_id.to_string();
+        let outcome = serde_json::to_string(&terminal)?;
+        data.write(Write(move |db: &Connection| {
+            authorize(db, &m.owner, &m.peer, &m.id)?;
+            let changed = db.execute(
+                "UPDATE agent_room_membership_outbox SET terminal=?, acknowledged=1
+                 WHERE membership_id=? AND op_id=? AND terminal IS NULL AND status='pending'",
+                params![outcome, m.id, op],
+            )?;
+            if changed == 0 {
+                db.query_row(
+                    "SELECT 1 FROM agent_room_membership_outbox
+                     WHERE membership_id=? AND op_id=? AND (terminal=? OR status='cancelled')",
+                    params![m.id, op, outcome],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .ok_or(StoreError::SessionNotFound)?;
+                return Ok(Prepared {
+                    value: (),
+                    changed: false,
+                    notification: Notification::NONE,
+                });
+            }
+            bump(db, &m.owner, &m.room)?;
+            Ok(change((), Some(m.room.clone())))
+        }))
+        .await
+    }
+
     pub async fn ack(&self, data: &DataWriter, event: i64) -> Result<(), StoreError> {
-        let id = self.id.clone();
+        let m = self.clone();
         let op = Write(move |db: &Connection| {
-            let changed = db.execute("DELETE FROM agent_room_membership_outbox WHERE membership_id=? AND id=? AND status='pending'", params![id, event])? != 0;
+            if db.execute(
+                "UPDATE agent_room_membership_outbox SET acknowledged=1
+                 WHERE membership_id=? AND id=? AND kind='wake' AND status='pending' AND acknowledged=0",
+                params![m.id, event],
+            )? != 0 {
+                bump(db, &m.owner, &m.room)?;
+                return Ok(change((), Some(m.room.clone())));
+            }
+            let changed = db.execute(
+                "DELETE FROM agent_room_membership_outbox WHERE membership_id=? AND id=? AND kind!='wake'",
+                params![m.id, event],
+            )? != 0;
             Ok(Prepared {
                 value: (),
                 changed,

@@ -165,7 +165,7 @@ async fn seed_pairing_invite(settings: &ConfigurationStore) {
         .unwrap();
 }
 
-async fn continue_room_invite(root: &Path, room: &str, seed: bool, redeem: bool) {
+async fn continue_room_invite(root: &Path, room: &str, seed: bool, redeem: bool, seed_wake: bool) {
     use maka_agent_state::room::{
         RoomStore,
         guest::{BeginJoin, Deny, Home},
@@ -194,6 +194,81 @@ async fn continue_room_invite(root: &Path, room: &str, seed: bool, redeem: bool)
     .unwrap();
     let data = store.data_writer().unwrap();
     let rooms = RoomStore::new(data.clone(), owner);
+    use maka_agent_facts::{
+        durable::{Terminal, UnixMillis},
+        room::{RoomAuthor, RoomDeliveryState},
+    };
+    use maka_agent_state::room::{
+        Post,
+        invite::{AgentHint, MemberEvent},
+    };
+    let wake_id = "compat-room-wake";
+    let peer = "compat-agent";
+    if seed_wake {
+        rooms
+            .issue_invite(Invite {
+                id: wake_id.into(),
+                room: room.into(),
+                hash: [48; 32],
+                label: "Compat".into(),
+                mode: "collaborate".into(),
+                max_uses: 1,
+                expires_at: i64::MAX as u64,
+            })
+            .await
+            .unwrap();
+    }
+    let member = rooms
+        .redeem(
+            wake_id.into(),
+            [48; 32],
+            Redemption {
+                peer: peer.into(),
+                join_id: wake_id.into(),
+                name: "Ada".into(),
+                agent: Some(AgentHint {
+                    session_id: "guest".into(),
+                    title: "Worker".into(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    let membership = rooms.membership(peer, &member).await.unwrap();
+    if seed_wake {
+        let (title, _) = membership.pending(&data).await.unwrap().unwrap();
+        membership.ack(&data, title).await.unwrap();
+        data.write(rooms.post_statement(Post {
+            session: room.into(),
+            id: wake_id.into(),
+            at: UnixMillis(1000),
+            author: RoomAuthor::Human,
+            content: "Compat wake".into(),
+            reply_to: None,
+            mentions: vec![format!("guest_agent_{member}")],
+            deliveries: vec![],
+            published_evidence: vec![],
+        }))
+        .await
+        .unwrap();
+    }
+    if redeem {
+        let (event, MemberEvent::Wake { op_id, .. }) =
+            membership.pending(&data).await.unwrap().unwrap()
+        else {
+            panic!("pending wake lost")
+        };
+        membership.ack(&data, event).await.unwrap();
+        membership
+            .complete(&data, op_id, Terminal::Completed)
+            .await
+            .unwrap();
+        let post = rooms.get(room, wake_id).await.unwrap().unwrap();
+        assert!(matches!(
+            post.delivery_states.as_slice(),
+            [RoomDeliveryState::Silent { .. }]
+        ));
+    }
     let id = "compat-room-invite";
     let hash = [47; 32];
     if seed {
@@ -3175,7 +3250,7 @@ async fn produce_capsule(
         let maka_server = Some(maka_server_compat::produce(bin, capsule_dir, &dirs).await);
         let migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
         if migrations["runtime-rust.sqlite"].contains(&102) {
-            continue_room_invite(&dirs.root,&room_id,true,false).await;
+            continue_room_invite(&dirs.root,&room_id,true,false,true).await;
         }
         CapsuleManifest {
             format_version: 1,
@@ -5726,7 +5801,11 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         // Post-upgrade SQLite integrity and monotonic migration check.
         let upgraded_migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&102));
-        continue_room_invite(&dirs.root,&manifest.room_id,!manifest.migrations["runtime-rust.sqlite"].contains(&102),true).await;
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&103));
+        let versions = &manifest.migrations["runtime-rust.sqlite"];
+        continue_room_invite(
+            &dirs.root, &manifest.room_id, !versions.contains(&102), true, !versions.contains(&103)
+        ).await;
         assert!(
             upgraded_migrations["runtime-rust.sqlite"].contains(&98),
             "cold startup must retire pending memory candidates",

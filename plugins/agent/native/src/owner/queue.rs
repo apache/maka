@@ -338,6 +338,9 @@ impl Owner {
             self.start_completion_notifications();
             self.start_automatic_memory();
             self.start_root_delivery();
+            if let Some(network) = &self.network {
+                network.bind(joined_rooms::RoomReceiver(Arc::downgrade(self)));
+            }
         }
         let owner = self.clone();
         self.producers.spawn(async move { owner.schedule().await });

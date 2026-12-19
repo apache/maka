@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 pub enum RoomRequest {
     Page {
         position: RoomPosition,
+        through: Option<u64>,
         limit: usize,
     },
     Search {
@@ -66,6 +67,7 @@ pub enum RoomRequest {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct RoomProjection {
     pub title: String,
+    pub topic: String,
     pub members: Vec<ProjectedMember>,
     pub items: Vec<ProjectedMessage>,
     pub through: u64,
@@ -73,7 +75,7 @@ pub struct RoomProjection {
     pub after: Option<String>,
     pub pinned: Vec<ProjectedMessage>,
     #[serde(skip)]
-    pub attachment: Option<(String, StorageRef)>,
+    pub attachment: Option<(String, AttachmentRef)>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -143,6 +145,36 @@ struct Project {
 }
 
 impl RoomStore {
+    pub async fn guest_post(
+        &self,
+        peer: String,
+        id: String,
+        agent: bool,
+        text: String,
+        mentions: Vec<String>,
+    ) -> Result<(String, RoomAuthor, Vec<String>, bool), StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        self.data
+            .query(super::invite::Read(move |db: &Connection| {
+                let m = super::invite::authorize(db, &owner, &peer, &id)?;
+                let names = roster(db, &owner, &m.room)?;
+                let targets = normalize_mentions(&m.room, &names, &text, &mentions)?;
+                let author = if agent {
+                    RoomAuthor::GuestAgent {
+                        membership_id: id,
+                        display_name: m.agent.ok_or(StoreError::SessionNotFound)?,
+                    }
+                } else {
+                    RoomAuthor::GuestHuman {
+                        membership_id: id,
+                        display_name: m.name,
+                    }
+                };
+                Ok((m.room, author, targets, m.chat_only))
+            }))
+            .await
+    }
+
     pub async fn project(
         &self,
         peer_id: &str,
@@ -179,36 +211,36 @@ impl Query for Project {
             attachment_id,
         } = self.request
         {
-            let storage = get_raw(db, &owner, room, &message_id)?
-                .filter(|message| message.deleted_at.is_none())
-                .and_then(|message| message.content.attachments)
-                .into_iter()
-                .flatten()
-                .find(|file| attachment_key(room, file) == Some(&attachment_id))
-                .ok_or_else(|| invalid("Room attachment is unavailable"))?;
+            let storage = visible_attachment(db, &owner, room, &message_id, &attachment_id)?;
             return Ok(RoomProjection {
                 title: member.title,
+                topic: String::new(),
                 members: Vec::new(),
                 through: 0,
                 before: None,
                 after: None,
                 items: Vec::new(),
                 pinned: Vec::new(),
-                attachment: Some((message_id, storage.storage_ref)),
+                attachment: Some((message_id, storage)),
             });
         }
         let mut view =
             RoomProjection::load(db, &owner, room, member.title, roster(db, &owner, room)?)?;
         let messages = match self.request {
-            RoomRequest::Page { position, limit } => {
+            RoomRequest::Page {
+                position,
+                through,
+                limit,
+            } => {
                 let page = Page {
                     owner: self.store.owner,
                     session: room.clone(),
-                    through: None,
+                    through,
                     position,
                     limit: limit.min(100) as u32,
                 }
                 .execute(db)?;
+                view.through = page.through;
                 view.before = page.before;
                 view.after = page.after;
                 page.items
@@ -223,6 +255,7 @@ impl Query for Project {
             .into_iter()
             .map(|hit| hit.message)
             .collect(),
+
             _ => unreachable!(),
         };
         view.items = messages
@@ -351,6 +384,22 @@ fn actor_id(room: &str, actor: RoomActor) -> String {
     }
 }
 
+pub(super) fn visible_attachment(
+    db: &Connection,
+    owner: &str,
+    room: &str,
+    message: &str,
+    attachment: &str,
+) -> Result<AttachmentRef, StoreError> {
+    get_raw(db, owner, room, message)?
+        .filter(|message| message.deleted_at.is_none())
+        .and_then(|message| message.content.attachments)
+        .into_iter()
+        .flatten()
+        .find(|file| attachment_key(room, file) == Some(attachment))
+        .ok_or_else(|| invalid("Room attachment is unavailable"))
+}
+
 fn attachment_key<'a>(room: &str, file: &'a AttachmentRef) -> Option<&'a str> {
     match &file.storage_ref {
         StorageRef::SessionFile {
@@ -460,7 +509,11 @@ fn member_id(room: &str, address: &str) -> String {
     }
 }
 
-fn roster(db: &Connection, owner: &str, room: &str) -> Result<Vec<(String, String)>, StoreError> {
+pub(super) fn roster(
+    db: &Connection,
+    owner: &str,
+    room: &str,
+) -> Result<Vec<(String, String)>, StoreError> {
     let mut members = vec![("human".into(), "Human".into())];
     let mut agents = db.prepare_cached(
         "SELECT m.member_session, s.configuration->>'title'
@@ -513,6 +566,11 @@ impl RoomProjection {
         enrich_messages(db, owner, room, &mut pinned)?;
         Ok(Self {
             title,
+            topic: db.query_row(
+                "SELECT topic FROM agent_rooms WHERE owner=? AND session=?",
+                params![owner, room],
+                |r| r.get(0),
+            )?,
             members,
             through: tail(db, owner, room)?,
             before: None,

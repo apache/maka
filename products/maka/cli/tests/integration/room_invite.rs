@@ -343,6 +343,7 @@ async fn scenario(relay: Option<RelayEndpoint>, own_server: bool) {
         }
     );
     let first = request(RoomRequest::Page {
+        through: None,
         position: RoomPosition::Before {
             message_id: reply.clone(),
         },
@@ -353,6 +354,7 @@ async fn scenario(relay: Option<RelayEndpoint>, own_server: bool) {
     assert_eq!(first.items[0].text, "orchid hello");
     assert_eq!(first.after.as_deref(), Some("rm_first"));
     let next = request(RoomRequest::Page {
+        through: None,
         position: RoomPosition::After {
             message_id: first.after.unwrap(),
         },
@@ -410,6 +412,7 @@ async fn scenario(relay: Option<RelayEndpoint>, own_server: bool) {
             reply_to: None,
         },
         RoomRequest::Page {
+            through: None,
             position: RoomPosition::Message {
                 message_id: "rm_hidden".into(),
             },
@@ -586,6 +589,71 @@ async fn scenario(relay: Option<RelayEndpoint>, own_server: bool) {
         .await
         .is_err()
     );
+    if !own_server && routes.relays.is_empty() {
+        use maka_cli::room_protocol::{AgentHint, MemberEvent};
+        let hint = || {
+            Some(AgentHint {
+                session_id: "s_agent".into(),
+                title: "External agent".into(),
+            })
+        };
+        let ticket = issue("s_room").await.unwrap();
+        let member = live
+            .redeem(&ticket, "offline", "Ada", hint())
+            .await
+            .unwrap();
+        let mut events = live.events(&member).await.unwrap();
+        assert_eq!(
+            events.next().await.unwrap(),
+            MemberEvent::Title("Renamed".into())
+        );
+        events.ack().await.unwrap();
+        let mention = |member: &str, id: &str| {
+            let mut msg = post("s_room", id, id);
+            msg.mentions.push(format!("guest_agent_{member}"));
+            rooms.post_statement(msg)
+        };
+        data.write(mention(&member, "rm_pending")).await.unwrap();
+        let wake = events.next().await.unwrap();
+        assert!(matches!(&wake,MemberEvent::Wake{message_id,..} if message_id=="rm_pending"));
+        drop(events);
+        let mut replay = live.events(&member).await.unwrap();
+        assert_eq!(replay.next().await.unwrap(), wake);
+        drop(replay);
+        data.write(rooms.delete_message_statement(
+            "s_room".into(),
+            "rm_pending".into(),
+            RoomActor::Human,
+            UnixMillis(4000),
+        ))
+        .await
+        .unwrap();
+        data.write(mention(&member, "rm_new")).await.unwrap();
+        let mut stream = live.events(&member).await.unwrap();
+        assert!(
+            matches!(stream.next().await.unwrap(),MemberEvent::Wake{message_id,..} if message_id=="rm_new")
+        );
+        drop(stream);
+        live.leave(&member).await.unwrap();
+        let ticket = issue("s_room").await.unwrap();
+        let fresh = live.redeem(&ticket, "fresh", "Ada", hint()).await.unwrap();
+        assert_ne!(member, fresh);
+        let mut stream = live.events(&fresh).await.unwrap();
+        assert_eq!(
+            stream.next().await.unwrap(),
+            MemberEvent::Title("Renamed".into())
+        );
+        stream.ack().await.unwrap();
+        data.write(mention(&fresh, "rm_fresh")).await.unwrap();
+        assert!(
+            matches!(stream.next().await.unwrap(),MemberEvent::Wake{message_id,..} if message_id=="rm_fresh")
+        );
+        stream.ack().await.unwrap();
+        assert_eq!(
+            live.events(&member).await.unwrap().next().await.unwrap(),
+            MemberEvent::Revoked
+        );
+    }
     home.kick(&winner).await.unwrap();
     assert!(redeem(index).await.is_err());
     while guest.joined(&id).await.unwrap().unwrap().state
@@ -608,6 +676,7 @@ async fn scenario(relay: Option<RelayEndpoint>, own_server: bool) {
 
 fn tail() -> RoomRequest {
     RoomRequest::Page {
+        through: None,
         position: RoomPosition::Tail,
         limit: 1,
     }
@@ -625,4 +694,330 @@ async fn denied(peer: &RoomClient, id: &str) {
     assert!(peer.request(id, tail()).await.is_err());
     assert!(peer.request(id, say("revoked")).await.is_err());
     assert!(peer.subscribe(id).await.is_err());
+}
+
+async fn agent(
+    client: &maka_host_runtime::application::host::Client,
+    method: &str,
+    input: serde_json::Value,
+) -> serde_json::Value {
+    crate::bot_watch::call(client, "agent", method, input, Default::default()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bound_agent_and_bot_reply_from_real_hosts() {
+    use crate::{
+        bot_watch::{save_connection, upload_bytes, wait_completed},
+        host_support::Host as Process,
+    };
+    use maka_mock_ai::{
+        ControlPlaneConfig, FinishReason, MockAiBuilder, ModelEntry, NormalizedRequest,
+        NormalizedRole, TurnContext, TurnPlan, Usage,
+    };
+    let a = Sandbox::new().await.unwrap();
+    let b = Sandbox::new().await.unwrap();
+    let mut first = Process::spawn(&a).unwrap();
+    let mut second = Process::spawn(&b).unwrap();
+    let (mut home, _) = first.ready().await.unwrap();
+    let (mut guest, _) = second.ready().await.unwrap();
+    let outgoing = Arc::new(std::sync::Mutex::new(String::new()));
+    let upload = outgoing.clone();
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![
+                ModelEntry::simple("gpt-4.1"),
+                ModelEntry::simple("gpt-4.1-mini"),
+            ],
+            ..Default::default()
+        })
+        .handler_fn(move |req: &NormalizedRequest, _: &TurnContext| {
+            let plan = TurnPlan::new().with_usage(Usage::new(100, 10));
+            let Some(wake) = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == NormalizedRole::User)
+                .map(|m| &m.text)
+                .filter(|t| t.contains("Scope: room-only") && t.contains("fetch-and-reply"))
+            else {
+                return plan.push_text("done").finish(FinishReason::Stop);
+            };
+            let call = |id: &str, name: &str, args| {
+                plan.push_tool_call(id, name, args)
+                    .finish(FinishReason::ToolCalls)
+            };
+            let last = req.messages.last().unwrap();
+            let tool = last.tool_call_id.as_deref();
+            let parse = |prefix: &str| -> serde_json::Value {
+                let line = wake.lines().find_map(|s| s.strip_prefix(prefix)).unwrap();
+                serde_json::from_str(line.strip_suffix(')').unwrap()).unwrap()
+            };
+            match tool {
+                Some("pin") => {
+                    assert!(last.text.contains("pin-tail-verified"), "{}", last.text);
+                    let path = wake
+                        .lines()
+                        .find(|s| s.starts_with("Attachment "))
+                        .unwrap()
+                        .split_once(": ")
+                        .unwrap()
+                        .1;
+                    call("file", "Read", json!({"path":path}))
+                }
+                Some("file") => {
+                    assert!(last.text.contains("visible-on-demand"), "{}", last.text);
+                    let reply = parse("Reply with SessionSend(");
+                    call("room", "Read", json!({"path":reply["sessionId"]}))
+                }
+                Some("room") => {
+                    assert!(
+                        last.text.contains("fetch-and-reply")
+                            && last.text.contains("pin-tail-verified"),
+                        "{}",
+                        last.text
+                    );
+                    let mut reply = parse("Reply with SessionSend(");
+                    reply["message"] = json!("read-and-replied");
+                    reply["attachments"] = json!([*upload.lock().unwrap()]);
+                    call("reply", "SessionSend", reply)
+                }
+                Some("reply") => {
+                    assert!(last.text.contains("posted"), "{}", last.text);
+                    TurnPlan::new()
+                        .push_text("done")
+                        .with_usage(Usage::new(100, 10))
+                        .finish(FinishReason::Stop)
+                }
+                _ if req.tools.iter().any(|t| t.name == "SessionRead")
+                    || tool == Some("discover") =>
+                {
+                    call("pin", "SessionRead", parse("SessionRead("))
+                }
+                _ => call(
+                    "discover",
+                    "tool_search",
+                    json!({"query":"SessionRead SessionSend Read","limit":8}),
+                ),
+            }
+        })
+        .start()
+        .await
+        .unwrap();
+    let connection = save_connection(&guest, &server.base_url()).await;
+    let model =
+        json!({"kind":"model","connectionId":connection,"modelId":"gpt-4.1","thinkingLevel":null});
+    for bot in [true, false] {
+        let created = agent(
+            &home,
+            "create",
+            json!({
+                "kind": "room", "title": "Workshop", "labels": [],
+                "workspace": {"kind": "directory", "path": a.workspace}
+            }),
+        )
+        .await;
+        let room = created["session"]["id"].as_str().unwrap();
+        let pin = agent(
+            &home,
+            "send",
+            json!({"sessionId":room,"message":format!("{}pin-tail-verified","x".repeat(300))}),
+        )
+        .await;
+        agent(
+            &home,
+            "roomManage",
+            json!({"sessionId":room,"action":{"kind":"pin","messageId":pin["messageId"]}}),
+        )
+        .await;
+        let local = if bot {
+            let opened = agent(&guest, "openBot", json!({"title":"Room Bot"})).await;
+            let bot = opened["sessionId"].as_str().unwrap();
+            let start = agent(
+                &guest,
+                "send",
+                json!({"sessionId":bot,"message":"start","backend":model}),
+            )
+            .await;
+            wait_completed(&guest, bot, &start["messageId"]).await;
+            bot.to_owned()
+        } else {
+            let created = agent(
+                &guest,
+                "create",
+                json!({
+                    "title": "Room agent", "labels": [], "backend": model,
+                    "workspace": {"kind": "directory", "path": b.workspace}
+                }),
+            )
+            .await;
+            created["session"]["id"].as_str().unwrap().to_owned()
+        };
+        *outgoing.lock().unwrap() =
+            upload_bytes(&guest, &local, "answer.txt", b"uploaded-by-guest".to_vec()).await;
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 120_000;
+        let invite = agent(&home, "sessionManage", json!({
+            "sessionId": room,
+            "action": {"kind": "create_room_invite", "mode": "collaborate", "maxUses": 1, "expiresAtMs": expires}
+        })).await;
+        let joined = agent(
+            &guest,
+            "sessionManage",
+            json!({
+                "sessionId": local,
+                "action": {"kind": "join_room", "uri": invite["uri"], "name": "Ada"}
+            }),
+        )
+        .await;
+        let member = joined["membershipId"].as_str().unwrap();
+        let target = format!("guest_agent_{member}");
+        let list = agent(&guest, "sessionList", json!({"kind":"room"})).await;
+        assert!(
+            list["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["id"] == joined["sessionId"])
+        );
+        let file = upload_bytes(&home, room, "note.txt", b"visible-on-demand".to_vec()).await;
+        let sent = agent(&home, "send", json!({
+            "sessionId": room, "message": "fetch-and-reply", "mentions": [target], "attachments": [file]
+        })).await;
+        assert_eq!(sent["deliveries"][0]["kind"], "accepted", "{sent}");
+        let read = || agent(&home, "sessionRead", json!({"sessionId":room}));
+        let mut page = read().await;
+        for _ in 0..200 {
+            if page["transcript"]["items"][1]["deliveryStates"][0]["kind"] == "replied" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            page = read().await;
+        }
+        let items = &page["transcript"]["items"];
+        assert_eq!(items[1]["deliveryStates"][0]["kind"], "replied", "{items}");
+        assert_eq!(items[2]["text"], "read-and-replied");
+        assert_eq!(items[2]["author"]["kind"], "guest_agent");
+        assert_eq!(items[2]["author"]["membershipId"], member);
+        assert_eq!(items[2]["replyTo"], sent["messageId"]);
+        assert_eq!(items[2]["attachments"][0]["name"], "answer.txt");
+        let anchor = agent(
+            &guest,
+            "sessionRead",
+            json!({
+                "sessionId":joined["sessionId"], "messageId":pin["messageId"], "anchor":"at"
+            }),
+        )
+        .await;
+        assert_eq!(anchor["transcript"]["items"][0]["id"], pin["messageId"]);
+        assert!(
+            anchor["transcript"]["items"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("pin-tail-verified")
+        );
+        let before = agent(
+            &guest,
+            "sessionRead",
+            json!({
+                "sessionId":joined["sessionId"], "messageId":items[2]["id"], "anchor":"before"
+            }),
+        )
+        .await;
+        assert_eq!(before["transcript"]["items"][0]["id"], pin["messageId"]);
+        assert_eq!(before["transcript"]["items"][1]["id"], sent["messageId"]);
+        let cursor = before["transcript"]["afterCursor"]
+            .as_str()
+            .expect("before-reply page should expose an afterCursor");
+        let next = agent(
+            &guest,
+            "sessionRead",
+            json!({
+                "sessionId":joined["sessionId"], "cursor":cursor
+            }),
+        )
+        .await;
+        assert_eq!(next["transcript"]["items"][0]["id"], items[2]["id"]);
+        let found = agent(
+            &guest,
+            "sessionRead",
+            json!({"sessionId":joined["sessionId"],"searchQuery":"read-and-replied"}),
+        )
+        .await;
+        assert_eq!(found["transcript"]["items"][0]["id"], items[2]["id"]);
+        if bot {
+            second.quit(&mut guest).await.unwrap();
+            let withdrawn=agent(&home,"send",json!({"sessionId":room,"message":"withdrawn-secret","mentions":[target],"attachments":[file]})).await;
+            agent(&home,"roomManage",json!({"sessionId":room,"action":{"kind":"delete_message","messageId":withdrawn["messageId"]}})).await;
+            let offline = agent(
+                &home,
+                "send",
+                json!({"sessionId":room,"message":"offline-silent","mentions":[target]}),
+            )
+            .await;
+            second = Process::spawn(&b).unwrap();
+            guest = second.ready().await.unwrap().0;
+            let mut last = serde_json::Value::Null;
+            for _ in 0..200 {
+                let status = agent(
+                    &home,
+                    "sessionRead",
+                    json!({"sessionId":room,"messageId":offline["messageId"],"anchor":"at"}),
+                )
+                .await;
+                last = status["transcript"]["items"][0]["deliveryStates"][0]["kind"].clone();
+                if last == "silent" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(last, "silent");
+            let transcript = agent(&guest, "sessionRead", json!({"sessionId":local})).await;
+            let messages = transcript["transcript"]["items"].as_array().unwrap();
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|m| m["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("offline-silent")))
+                    .count(),
+                1,
+                "{transcript}"
+            );
+            assert!(!transcript.to_string().contains("withdrawn-secret"));
+            let history = agent(
+                &guest,
+                "history",
+                json!({"sessionId":local,"position":{"kind":"tail"}}),
+            )
+            .await;
+            let marks = agent(
+                &guest,
+                "historyLandmarks",
+                json!({"sessionId":local,"through":history["through"]}),
+            )
+            .await;
+            assert!(
+                marks["landmarks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|mark| mark["roomReply"]
+                        == json!({"sessionId":joined["sessionId"],"messageId":items[2]["id"]})
+                        && mark["label"].as_str().unwrap().contains("read-and-replied")),
+                "{marks}"
+            );
+        }
+        agent(
+            &guest,
+            "sessionManage",
+            json!({"sessionId":joined["sessionId"],"action":{"kind":"leave_room"}}),
+        )
+        .await;
+    }
+    first.quit(&mut home).await.unwrap();
+    second.quit(&mut guest).await.unwrap();
+    server.shutdown().await;
 }

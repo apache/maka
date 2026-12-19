@@ -99,7 +99,8 @@
     "modality_video": "vídeo",
     "prompt_modality_partial": "Seu modelo atual aceita nativamente {supported}, mas não {unsupported}.",
     "prompt_modality_text_only": "Seu modelo atual aceita apenas texto (sem suporte nativo a imagens, áudio, vídeo ou PDF).",
-    "worker_wake": "A última execução (invocação {invocation}) da conversa delegada \"{title}\" ({worker}) {outcome, select, completed {foi concluída} failed {falhou} other {foi interrompida}}. A última mensagem dela e, em caso de falha, o motivo estão anexados abaixo quando disponíveis. Com base nisso, decida se deve informar o usuário ou delegar mais trabalho; leia a conversa com as ferramentas de leitura de conversa apenas quando precisar de mais detalhes."
+    "worker_wake": "A última execução (invocação {invocation}) da conversa delegada \"{title}\" ({worker}) {outcome, select, completed {foi concluída} failed {falhou} other {foi interrompida}}. A última mensagem dela e, em caso de falha, o motivo estão anexados abaixo quando disponíveis. Com base nisso, decida se deve informar o usuário ou delegar mais trabalho; leia a conversa com as ferramentas de leitura de conversa apenas quando precisar de mais detalhes.",
+    "room_reply": "Se uma Sala chamar você, responda na Sala com SessionSend indicando o ID da mensagem em replyTo. SendUser é para o usuário pessoal."
   },
   "discovery": {
     "investigation_focused": "Realize uma investigação autorizada focada nesta direção:",

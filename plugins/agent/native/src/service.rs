@@ -92,12 +92,13 @@ impl Handler for Agent {
                     .operation()
                     .ok_or("agent_mutation_required")
                     .map_err(HandlerError::from)?;
-                owner
-                    .send(input, operation, context.scope())
-                    .await
-                    .map_err(HandlerError::from)?
-                    .complete(&context)
-                    .map_err(HandlerError::from)
+                match context.native_context::<crate::owner::joined_rooms::Ingress>() {
+                    Some(ingress) => owner.room_ingress(input, &context, &ingress).await,
+                    None => owner.send(input, operation, context.scope()).await,
+                }
+                .map_err(HandlerError::from)?
+                .complete(&context)
+                .map_err(HandlerError::from)
             }),
             "create" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
@@ -309,9 +310,24 @@ impl Handler for Agent {
                     .complete(&context)
             }),
             "sessionManage" => handler_rpc(&mut args, |owner, input, context| async move {
+                let input: SessionManageInput = decode(input)?;
+                if context
+                    .caller()
+                    .and_then(maka_host_runtime::application::Caller::authenticated_root)
+                    .is_some()
+                    && matches!(
+                        input.action,
+                        SessionManageAction::JoinRoom { .. }
+                            | SessionManageAction::CreateRoomInvite { .. }
+                            | SessionManageAction::RevokeRoomInvite { .. }
+                            | SessionManageAction::LeaveRoom
+                    )
+                {
+                    return Err("Room invite and membership changes require a local caller".into());
+                }
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
-                    .session_manage_tool(decode(input)?, operation, context.scope())
+                    .session_manage_tool(input, operation, context.scope())
                     .await?
                     .complete(&context)
             }),
