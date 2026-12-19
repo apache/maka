@@ -34,7 +34,7 @@ use nsh_platform_linux::{AppOptions, AppView, gtk4 as gtk, on_tray_lost, tray_re
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
-    rc::Rc,
+    rc::{Rc, Weak},
     time::{Duration, Instant},
 };
 use tokio::{runtime::Handle, sync::watch};
@@ -93,11 +93,9 @@ fn run_deferred(
         );
     glib::set_prgname(Some(APP_ID));
     let app = build_gtk_application();
-    let active_view: Rc<RefCell<Option<AppView>>> = Rc::new(RefCell::new(None));
+    let active_view = Rc::new(RefCell::new(Weak::new()));
     let pending_uri: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(invitation_arg()));
     wire_open_handler(&app, &active_view, &pending_uri);
-    let view_slot = Rc::clone(&active_view);
-    let uri_slot = Rc::clone(&pending_uri);
     let pending = RefCell::new(Some((
         startup_config,
         startup_host,
@@ -193,6 +191,8 @@ fn run_deferred(
         let updater_ref = Rc::clone(&updater_activate);
         let updating_ref = Rc::clone(&updating_activate);
         let startup_error_ref = Rc::clone(&startup_error_activate);
+        let view_slot = Rc::clone(&active_view);
+        let uri_slot = Rc::clone(&pending_uri);
         glib::MainContext::default().spawn_local(async move {
             let Ok(Some(outcome)) = done_rx.await else {
                 return;
@@ -241,7 +241,7 @@ fn run_deferred(
             let current = ConnectedView::new((endpoint, epoch), shell.attach(config));
             placement.restore(&window);
             view.load_with_config(current.config.clone());
-            *view_slot.borrow_mut() = Some(view.clone());
+            *view_slot.borrow_mut() = Rc::downgrade(&view);
             if let Some(uri) = uri_slot.borrow_mut().take() {
                 view.open_url(&uri);
             }
@@ -316,7 +316,7 @@ fn build_gtk_application() -> gtk::Application {
 
 fn wire_open_handler(
     app: &gtk::Application,
-    active_view: &Rc<RefCell<Option<AppView>>>,
+    active_view: &Rc<RefCell<Weak<AppView>>>,
     pending_uri: &Rc<RefCell<Option<String>>>,
 ) {
     let view_slot = Rc::clone(active_view);
@@ -329,7 +329,7 @@ fn wire_open_handler(
                 .then(|| uri.to_string())
         });
         if let Some(uri) = uri {
-            if let Some(view) = view_slot.borrow().as_ref() {
+            if let Some(view) = view_slot.borrow().upgrade() {
                 view.open_url(&uri);
             } else {
                 *uri_slot.borrow_mut() = Some(uri);
@@ -382,11 +382,9 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
     let shell = shell.with_updater(updater);
     glib::set_prgname(Some(APP_ID));
     let app = build_gtk_application();
-    let active_view: Rc<RefCell<Option<AppView>>> = Rc::new(RefCell::new(None));
+    let active_view = Rc::new(RefCell::new(Weak::new()));
     let pending_uri: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(invitation_arg()));
     wire_open_handler(&app, &active_view, &pending_uri);
-    let view_slot = Rc::clone(&active_view);
-    let uri_slot = Rc::clone(&pending_uri);
     let start = RefCell::new(Some((config, placement, endpoint, epoch, root, requests)));
     let closing = detach.clone();
     let updating_exit = updating_rx.clone();
@@ -414,8 +412,8 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
         window.set_child(Some(&view.widget()));
         placement.restore(&window);
         view.load_with_config(current.config.clone());
-        *view_slot.borrow_mut() = Some(view.clone());
-        if let Some(uri) = uri_slot.borrow_mut().take() {
+        *active_view.borrow_mut() = Rc::downgrade(&view);
+        if let Some(uri) = pending_uri.borrow_mut().take() {
             view.open_url(&uri);
         }
         let focus = active.clone();

@@ -2316,24 +2316,17 @@ mod command_tests {
     }
 
     #[test]
-    fn the_tests_own_binary_sits_in_the_checkouts_target() {
-        // A path in the checkout's `target`, as the executable's is when
-        // cargo built it there (`CARGO_TARGET_DIR` elsewhere included, the
-        // walk is over the path given, not where this test runs from).
-        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let exe = manifest
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("target/debug/nsh-under-test.exe");
-        let dir = checkout_of(&exe).expect("the checkout is the manifest's grandparent");
-        assert!(
-            dir.join("Cargo.toml").is_file(),
-            "{} is the checkout",
-            dir.display()
-        );
-        assert!(dir.join("crates/nsh-cli").is_dir());
+    fn checkout_discovery_distinguishes_vendored_sources_from_a_git_checkout() {
+        let root = std::env::temp_dir().join(format!("nsh-checkout-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let tree = root.join("vendor/nsh");
+        let exe = tree.join("target/debug/nsh-under-test.exe");
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::create_dir_all(tree.join("crates/nsh-cli")).unwrap();
+        assert_eq!(checkout_of(&exe), None);
+        std::fs::create_dir(tree.join(".git")).unwrap();
+        assert_eq!(checkout_of(&exe), Some(tree.as_path()));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

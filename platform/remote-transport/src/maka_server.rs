@@ -336,6 +336,7 @@ impl MakaServer {
         )
         .await?;
 
+        let builtin = matches!(options.updates, ServerUpdates::Builtin);
         let initialized = async {
             let addr = relay
                 .https_addr()
@@ -360,7 +361,7 @@ impl MakaServer {
                     vec![SERVER_API_ALPN.to_vec()],
                 )
                 .await?;
-                let registered = if matches!(options.updates, ServerUpdates::Builtin) {
+                let registered = if builtin {
                     control_relays
                         .iter()
                         .filter(|relay| relay.is_publicly_dialable())
@@ -572,15 +573,20 @@ impl MakaServer {
                     cert_sha256: pin.filter(|_| api_https_addr.is_some()).cloned(),
                     relay_urls,
                     control_relay_urls: ready.control_relay_urls.clone(),
-                    profile: control.as_ref().map(|(peer, _)| api::ControlProfile {
-                        peer_id: peer.local_key.to_string(),
-                        endpoint: peer.endpoint.clone(),
-                        open_relays: control_relays
-                            .iter()
-                            .filter(|relay| relay.is_publicly_dialable())
-                            .cloned()
-                            .collect(),
-                        fallback: Vec::new(),
+                    profile: control.as_ref().map(|(peer, _)| {
+                        let routes = if builtin {
+                            api::ControlProfile::Builtin
+                        } else {
+                            api::ControlProfile::Live {
+                                endpoint: peer.endpoint.clone(),
+                                open_relays: control_relays
+                                    .iter()
+                                    .filter(|relay| relay.is_publicly_dialable())
+                                    .cloned()
+                                    .collect(),
+                            }
+                        };
+                        (peer.local_key.to_string(), routes)
                     }),
                     local_relay_url,
                     co_located_relay,

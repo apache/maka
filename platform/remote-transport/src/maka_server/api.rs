@@ -85,41 +85,12 @@ impl CoLocatedRelay {
     }
 }
 
-pub(super) struct ControlProfile {
-    pub(super) peer_id: String,
-    pub(super) endpoint: iroh::Endpoint,
-    pub(super) open_relays: Vec<crate::Relay>,
-    pub(super) fallback: Vec<RelayEndpoint>,
-}
-
-impl ControlProfile {
-    pub(super) fn current(&self) -> Option<crate::ServerProfile> {
-        use iroh::Watcher as _;
-        let statuses = self.endpoint.home_relay_status().get();
-        let mut any_connected = false;
-        let mut live = Vec::new();
-        for status in &statuses {
-            if status.is_connected() {
-                any_connected = true;
-                if let Some(relay) = self
-                    .open_relays
-                    .iter()
-                    .find(|relay| relay.matches_relay_url(status.url()))
-                {
-                    live.push(relay.public.clone());
-                }
-            }
-        }
-        let control_relays = if any_connected {
-            live
-        } else {
-            self.fallback.clone()
-        };
-        (!control_relays.is_empty()).then(|| crate::ServerProfile {
-            control_peer_id: self.peer_id.clone(),
-            control_relays,
-        })
-    }
+pub(super) enum ControlProfile {
+    Builtin,
+    Live {
+        endpoint: iroh::Endpoint,
+        open_relays: Vec<crate::Relay>,
+    },
 }
 
 pub(super) struct Public {
@@ -130,7 +101,7 @@ pub(super) struct Public {
     pub(super) cert_sha256: Option<String>,
     pub(super) relay_urls: Vec<RelayEndpoint>,
     pub(super) control_relay_urls: Vec<RelayEndpoint>,
-    pub(super) profile: Option<ControlProfile>,
+    pub(super) profile: Option<(String, ControlProfile)>,
     pub(super) local_relay_url: Option<RelayEndpoint>,
     pub(super) co_located_relay: Option<CoLocatedRelay>,
     /// All known relay routes belonging to this server's own co-located relay (canonical,
@@ -141,6 +112,33 @@ pub(super) struct Public {
 }
 
 impl Public {
+    fn invite_profile(&self) -> Option<crate::ServerProfile> {
+        use iroh::Watcher as _;
+        let (peer_id, profile) = self.profile.as_ref()?;
+        let control_relays = match profile {
+            ControlProfile::Builtin => self.control_relay_urls.clone(),
+            ControlProfile::Live {
+                endpoint,
+                open_relays,
+            } => endpoint
+                .home_relay_status()
+                .get()
+                .iter()
+                .filter(|status| status.is_connected())
+                .filter_map(|status| {
+                    open_relays
+                        .iter()
+                        .find(|relay| relay.matches_relay_url(status.url()))
+                        .map(|relay| relay.public.clone())
+                })
+                .collect(),
+        };
+        (!control_relays.is_empty()).then(|| crate::ServerProfile {
+            control_peer_id: peer_id.clone(),
+            control_relays,
+        })
+    }
+
     pub(super) fn caller_relay_urls(
         &self,
         scope: ListenerScope,
@@ -610,11 +608,7 @@ impl Api {
             .transaction(move |db, now| directory::invite(db, admin, request, now))
             .await?;
         Ok(Invite {
-            profile: self
-                .public
-                .profile
-                .as_ref()
-                .and_then(ControlProfile::current),
+            profile: self.public.invite_profile(),
             server_url: self.public.server_url.clone(),
             server_urls: self.public.server_urls.clone(),
             cert_sha256: self.public.cert_sha256.clone(),
