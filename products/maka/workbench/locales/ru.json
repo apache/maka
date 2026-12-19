@@ -4766,5 +4766,9 @@
   "Dismiss item": "Закрыть пункт",
   "Waiting on you": "Ожидают вас",
   "{count} waiting on you": "Ожидают вас: {count}",
-  "Open waiting task {title}": "Открыть ожидающую задачу {title}"
+  "Open waiting task {title}": "Открыть ожидающую задачу {title}",
+  "botChoice.pendingCount": "{count, plural, one {# выбор ожидает} few {# выбора ожидают} many {# выборов ожидают} other {# выборов ожидают}}",
+  "Previous pending choice": "Предыдущий ожидающий выбор",
+  "Next pending choice": "Следующий ожидающий выбор",
+  "Jump to pending choice": "Перейти к ожидающему выбору"
 }

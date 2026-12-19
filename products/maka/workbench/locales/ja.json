@@ -4766,5 +4766,9 @@
   "Dismiss item": "項目を閉じる",
   "Waiting on you": "対応待ち",
   "{count} waiting on you": "対応待ち {count} 件",
-  "Open waiting task {title}": "待機中のタスク「{title}」を開く"
+  "Open waiting task {title}": "待機中のタスク「{title}」を開く",
+  "botChoice.pendingCount": "{count, plural, other {# 件の選択待ち}}",
+  "Previous pending choice": "前の選択待ち",
+  "Next pending choice": "次の選択待ち",
+  "Jump to pending choice": "選択待ちへ移動"
 }

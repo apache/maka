@@ -4766,5 +4766,9 @@
   "Dismiss item": "Descartar elemento",
   "Waiting on you": "Pendiente de ti",
   "{count} waiting on you": "{count} pendientes de ti",
-  "Open waiting task {title}": "Abrir tarea en espera {title}"
+  "Open waiting task {title}": "Abrir tarea en espera {title}",
+  "botChoice.pendingCount": "{count, plural, one {# elección pendiente} other {# elecciones pendientes}}",
+  "Previous pending choice": "Elección pendiente anterior",
+  "Next pending choice": "Siguiente elección pendiente",
+  "Jump to pending choice": "Ir a la elección pendiente"
 }

@@ -28,6 +28,7 @@ import {
   untracked,
   View,
   type JSX,
+  type ViewRef,
 } from 'nsh';
 import { ContextMenu, MenuItem } from 'nsh/base';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
@@ -41,7 +42,12 @@ import {
   type BotChoiceDismissHandler,
   type BotChoiceSubmitHandler,
 } from './BotChoiceCard';
-import { formatBotMessagePlainText } from './botChoicesCore';
+import {
+  botChoiceItemKey,
+  formatBotMessagePlainText,
+  resolveBotChoiceNavPosition,
+  type BotOpenChoiceLike,
+} from './botChoicesCore';
 import { ThemeCard } from './ThemeCard';
 import { botPartPrefix } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
@@ -127,6 +133,10 @@ export function BotReply(props: {
   openAttachment?(attachment: AttachmentFilePreview): void;
   onSubmitChoice?: BotChoiceSubmitHandler;
   onDismissChoice?: BotChoiceDismissHandler;
+  openChoices?: () => readonly BotOpenChoiceLike[];
+  highlightedChoiceKey?: () => string | null;
+  onNavigateChoice?: (target: BotOpenChoiceLike) => void;
+  registerChoiceCardRef?: (key: string, node: ViewRef | null, previous?: ViewRef | null) => void;
 }) {
   const marked = signal<ReadonlySet<string>>(new Set());
   const segmentMatches = new Map<string, readonly string[]>();
@@ -557,13 +567,41 @@ export function BotReply(props: {
                   />
                 </If>
                 <If when={Boolean(message().choices)}>
-                  <BotChoiceCard
-                    sessionId={props.sessionId}
-                    sequence={message().sequence}
-                    choices={() => message().choices!}
-                    onSubmit={props.onSubmitChoice}
-                    onDismiss={props.onDismissChoice}
-                  />
+                  {() => {
+                    const cardKey = () =>
+                      botChoiceItemKey(message().sequence, message().choices!.id);
+                    return (
+                      <BotChoiceCard
+                        sessionId={props.sessionId}
+                        sequence={message().sequence}
+                        choices={() => message().choices!}
+                        onSubmit={props.onSubmitChoice}
+                        onDismiss={props.onDismissChoice}
+                        navigation={
+                          props.openChoices
+                            ? () =>
+                                resolveBotChoiceNavPosition(
+                                  props.openChoices!(),
+                                  message().sequence,
+                                  message().choices!.id,
+                                )
+                            : undefined
+                        }
+                        onNavigateChoice={props.onNavigateChoice}
+                        highlighted={
+                          props.highlightedChoiceKey
+                            ? () => props.highlightedChoiceKey!() === cardKey()
+                            : undefined
+                        }
+                        cardRef={
+                          props.registerChoiceCardRef
+                            ? (node, previous) =>
+                                props.registerChoiceCardRef!(cardKey(), node, previous)
+                            : undefined
+                        }
+                      />
+                    );
+                  }}
                 </If>
                 <If when={!!message().discovery && !!props.openInvestigation}>
                   <Button
