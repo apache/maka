@@ -660,7 +660,15 @@ impl Source {
                 model: self.accepted.binding.model.clone(),
                 base_url: model.base_url,
                 auth,
-                headers: material.request_headers,
+                headers: if self.accepted.provider.package_id == maka_providers::api::ID {
+                    maka_providers::api::with_session_header(
+                        &self.accepted.provider.name,
+                        &self.session,
+                        material.request_headers,
+                    )
+                } else {
+                    material.request_headers
+                },
                 network,
                 body_overlay: self
                     .accepted

@@ -60,7 +60,12 @@ pub(super) async fn verify(
     };
     let credentials =
         super::authentication::authorize(provider.facts.auth_kind, request.credential)?;
-    let mut headers = headers(kind, credentials, request.request_headers)?;
+    let request_headers = super::with_session_header(
+        provider.id,
+        &uuid::Uuid::new_v4().to_string(),
+        request.request_headers,
+    );
+    let mut headers = headers(kind, credentials, request_headers)?;
     if let Some(encoding) = configuration.request_compression.header_value() {
         if let Some((_, existing)) = headers
             .iter()
