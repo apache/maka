@@ -2718,6 +2718,8 @@ mod tests {
         held: Notify,
         release: Notify,
         held_count: AtomicUsize,
+        after_x: Notify,
+        release_after_x: Notify,
         steered_wakes: AtomicUsize,
         steering_seen: AtomicUsize,
         steered_reply: AtomicUsize,
@@ -2960,9 +2962,9 @@ mod tests {
                 return send_user(n, "confirm-chain-done", &["chained approvals done"]);
             }
             if id.starts_with("steer-now-x-") {
-                // Hold Run A alive after emitting SendUser X so the test can confirm X was
-                // forwarded to IM and then promote queued message B via real Steer-now (editQueue).
-                script.hold().await;
+                // Steering can cancel the first request before its Notify permit is consumed.
+                script.after_x.notify_one();
+                script.release_after_x.notified().await;
                 return tool_call(format!("steer-now-step3-{n}"), "SessionList", json!({}));
             }
             if id.starts_with("ask-q1-") {
@@ -7028,7 +7030,9 @@ mod tests {
         // 5. Release Hold #1: Run A consumes steered D1 1, emits SendUser X (bot_outbox_sequence=2),
         //    and holds at Hold #2 while seq_choice forwards X to IM ahead of queued B!
         script.release.notify_one();
-        script.wait_held(2).await;
+        tokio::time::timeout(Duration::from_secs(20), script.after_x.notified())
+            .await
+            .expect("the model did not receive the result of SendUser X");
         let after_x = h
             .wait_pull(ch, generation, |items, _| {
                 items.iter().any(|item| item.text == "steer-now reply X")
@@ -7074,7 +7078,7 @@ mod tests {
         // 7. Release Hold #2: Run A drains promoted B, emits SendUser Y (bot_outbox_sequence=3),
         //    and terminates. Both seq_b and seq_choice must complete, with X delivered EXACTLY ONCE
         //    and Y delivered EXACTLY ONCE!
-        script.release.notify_one();
+        script.release_after_x.notify_one();
         let delivered = h.wait_completed(ch, generation, &[seq_b, seq_choice]).await;
         wait_bot_run_completed(&services, &bot, run_a["messageId"].as_str().unwrap()).await;
 
