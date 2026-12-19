@@ -41,8 +41,11 @@ The terminal module (`readOnly`, `palette`, `cursorBlink`,
 `TerminalEmulator::screen_size`), its exports and terminal regression tests
 are synchronized from `longbridge/nsh#6306`
 (`2b84d4ffbb7bb771761f6c16cfcbed74b8adc407`) and `longbridge/nsh#6358`
-(`f1b8cadd37c8bcbaebf7d66b0ade9a625a904294`). Other modules remain at their
-individual recorded revisions.
+(`f1b8cadd37c8bcbaebf7d66b0ade9a625a904294`). Scrolling `Terminal` back to
+the bottom on user input (keys, text, paste, and active IME composition) while
+viewing scrollback is cherry-picked from `longbridge/nsh#6812`
+(`1a0bde480fdd113c23e0eeaf425d22f582325e79`). Other modules
+remain at their individual recorded revisions.
 
 ## Upstream integration
 

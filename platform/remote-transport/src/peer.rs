@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use crate::{Result, TlsTrust, tls};
+use crate::{ROOM_ALPN, Result, TlsTrust, tls};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
     Watcher,
@@ -33,7 +33,7 @@ use iroh_relay::{
 };
 use maka_remote_pairing::{
     DeviceIdentity, DevicePublicKey, RelayEndpoint, SAS_EXPORTER_LABEL, SignedPairingTicket,
-    derive_handshake_sas, parse_peer_id,
+    derive_handshake_sas, parse_peer_id, room_invite::RoomRoutes,
 };
 use rustls::pki_types::ServerName;
 use std::{
@@ -74,14 +74,35 @@ pub(crate) const PAIRING_INFO_ALPN: &[u8] = b"maka/host/v1/pairing-info";
 pub(crate) const PEER_ACCESS_REVOKED_CODE: u32 = 1;
 pub(crate) const LOCAL_ACCESS_BLOCKED_CODE: u32 = 2;
 
+#[derive(Clone)]
 pub struct Relay {
     config: RelayConfig,
-    public: RelayEndpoint,
+    pub(crate) public: RelayEndpoint,
     name: ServerName<'static>,
     trust: TlsTrust,
+    has_auth_token: bool,
 }
 
 impl Relay {
+    pub fn has_auth_token(&self) -> bool {
+        self.has_auth_token
+    }
+
+    pub fn is_publicly_dialable(&self) -> bool {
+        !self.has_auth_token && !matches!(self.trust, TlsTrust::CaDer(_))
+    }
+
+    pub fn matches_url(&self, route: &RelayEndpoint) -> bool {
+        route
+            .url
+            .parse::<RelayUrl>()
+            .is_ok_and(|url| url == self.config.url)
+    }
+
+    pub(crate) fn matches_relay_url(&self, url: &RelayUrl) -> bool {
+        self.config.url == *url
+    }
+
     pub fn new(
         endpoint: &RelayEndpoint,
         ca_der: Option<Vec<u8>>,
@@ -113,6 +134,7 @@ impl Relay {
             RelayUrl::from(url),
             validated.quic_port.map(RelayQuicConfig::new),
         );
+        let has_auth_token = auth_token.is_some();
         if let Some(token) = auth_token {
             validate_bearer(&token)?;
             config = config.with_auth_token(token);
@@ -122,6 +144,7 @@ impl Relay {
             public: endpoint.clone(),
             name,
             trust,
+            has_auth_token,
         })
     }
 }
@@ -149,7 +172,21 @@ impl PeerEndpoint {
         Self::bind_alpn(identity, relays, relay_only, Vec::new()).await
     }
 
-    pub(crate) async fn bind_alpn(
+    pub async fn bind_direct(identity: &DeviceIdentity, alpns: Vec<Vec<u8>>) -> Result<Self> {
+        Self::bind_alpn(identity, &[], false, alpns).await
+    }
+
+    pub async fn bind_room(identity: &DeviceIdentity, routes: &RoomRoutes) -> Result<Self> {
+        routes.validate()?;
+        let relays = routes
+            .relays
+            .iter()
+            .map(|route| Relay::new(route, None, None))
+            .collect::<Result<Vec<_>>>()?;
+        Self::bind(identity, &relays, routes.direct_addrs.is_empty()).await
+    }
+
+    pub async fn bind_alpn(
         identity: &DeviceIdentity,
         relays: &[Relay],
         relay_only: bool,
@@ -174,8 +211,8 @@ impl PeerEndpoint {
                 );
             }
         }
-        if routes.is_empty() {
-            return Err("native peer transport requires a configured relay".into());
+        if routes.is_empty() && relay_only {
+            return Err("relay-only transport requires a configured relay".into());
         }
         let map: RelayMap = relays
             .iter()
@@ -191,7 +228,11 @@ impl PeerEndpoint {
             .crypto_provider(tls::provider())
             .secret_key(SecretKey::from_bytes(identity.secret_bytes()))
             .alpns(alpns)
-            .relay_mode(RelayMode::Custom(map.clone()))
+            .relay_mode(if routes.is_empty() {
+                RelayMode::Disabled
+            } else {
+                RelayMode::Custom(map.clone())
+            })
             .dns_resolver(
                 DnsResolver::builder()
                     .with_system_defaults()
@@ -215,6 +256,44 @@ impl PeerEndpoint {
         self.endpoint.network_change().await;
     }
 
+    pub fn addr(&self) -> EndpointAddr {
+        self.endpoint.addr()
+    }
+
+    pub async fn accept(&self) -> Option<iroh::endpoint::Incoming> {
+        self.endpoint.accept().await
+    }
+
+    pub async fn connect_addr(&self, target: EndpointAddr, alpn: &[u8]) -> Result<Connection> {
+        Ok(self.endpoint.connect(target, alpn).await?)
+    }
+
+    pub async fn connect_room(&self, peer_id: &str, routes: &RoomRoutes) -> Result<Connection> {
+        let key = parse_peer_id(peer_id)?;
+        let mut target = EndpointAddr::new(EndpointId::from_bytes(key.as_bytes())?)
+            .with_addrs(routes.direct_addrs.iter().copied().map(TransportAddr::Ip));
+        for route in &routes.relays {
+            let url = route.url.parse::<RelayUrl>()?;
+            if self.routes.get(&url) != Some(route) {
+                return Err("room relay does not match the configured endpoint".into());
+            }
+            target = target.with_relay_url(url);
+        }
+        let dial = self.connect_addr(target, ROOM_ALPN);
+        if routes.direct_addrs.is_empty() {
+            self.with_relay_auth(dial).await
+        } else {
+            dial.await
+        }
+    }
+
+    fn require_relays(&self) -> Result<()> {
+        if self.routes.is_empty() {
+            return Err("direct-only endpoint has no relay routes".into());
+        }
+        Ok(())
+    }
+
     async fn dial(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
         self.connect_via(
             host_key,
@@ -224,10 +303,54 @@ impl PeerEndpoint {
         .await
     }
 
+    #[cfg(feature = "host")]
+    pub fn shared_relay(&self, routes: &[RelayEndpoint]) -> Option<&RelayEndpoint> {
+        self.endpoint
+            .home_relay_status()
+            .get()
+            .iter()
+            .filter(|status| status.is_connected())
+            .filter_map(|status| self.routes.get(status.url()))
+            .find(|relay| routes.contains(relay))
+    }
+
+    pub async fn connect_route(
+        &self,
+        host_key: &DevicePublicKey,
+        route: &RelayEndpoint,
+    ) -> Result<PeerConnection> {
+        let url = self
+            .routes
+            .iter()
+            .find(|(_, endpoint)| *endpoint == route)
+            .map(|(url, _)| url)
+            .ok_or("relay is not configured on this endpoint")?;
+        self.with_relay_auth(self.connect_via(
+            host_key,
+            [TransportAddr::Relay(url.clone())],
+            ConnectOptions::default(),
+        ))
+        .await
+    }
+
     pub async fn connect_shared(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
+        self.with_relay_auth(self.dial(host_key)).await
+    }
+
+    pub async fn connect_relay_alpn(
+        &self,
+        key: &DevicePublicKey,
+        alpn: &[u8],
+    ) -> Result<Connection> {
+        let target = EndpointAddr::new(EndpointId::from_bytes(key.as_bytes())?)
+            .with_addrs(self.routes.keys().cloned().map(TransportAddr::Relay));
+        self.with_relay_auth(self.connect_addr(target, alpn)).await
+    }
+
+    async fn with_relay_auth<T>(&self, dial: impl Future<Output = Result<T>>) -> Result<T> {
+        self.require_relays()?;
         let mut home = self.endpoint.home_relay_status();
         let mut statuses = home.get();
-        let dial = self.dial(host_key);
         tokio::pin!(dial);
         loop {
             // iroh only exposes home relay failures. Keep the configured routes and
@@ -248,6 +371,7 @@ impl PeerEndpoint {
     }
 
     pub async fn connect(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
+        self.require_relays()?;
         let dial = self.dial(host_key);
         let mut home = self.endpoint.home_relay_status();
         let mut rejected = BTreeMap::new();
@@ -421,7 +545,7 @@ impl PeerEndpoint {
         self.endpoint.close().await;
     }
 
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", feature = "relay-server"))]
     pub(crate) fn connected_relays(
         &self,
         statuses: &[iroh::endpoint::RelayStatus],
@@ -435,8 +559,9 @@ impl PeerEndpoint {
 
     /// Wait for a configured home relay to register. Outgoing connections
     /// do not require this startup step.
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", feature = "relay-server"))]
     pub async fn wait_for_relay(&self) -> Result<Vec<RelayEndpoint>> {
+        self.require_relays()?;
         let mut home = self.endpoint.home_relay_status();
         let mut reports = self.endpoint.net_report();
         let mut report = reports.get();
@@ -534,7 +659,7 @@ impl std::fmt::Display for RelayAuthRejected {
 
 impl std::error::Error for RelayAuthRejected {}
 
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "relay-server"))]
 fn relay_auth_rejected() -> Box<dyn std::error::Error + Send + Sync> {
     Box::new(RelayAuthRejected)
 }
@@ -723,17 +848,7 @@ mod tests {
             let target = DeviceIdentity::generate().unwrap().public_key();
             assert_ne!(imposter.id().as_bytes(), target.as_bytes());
             let identity = DeviceIdentity::generate().unwrap();
-            let client = PeerEndpoint {
-                endpoint: Endpoint::builder(presets::Minimal)
-                    .relay_mode(RelayMode::Disabled)
-                    .secret_key(SecretKey::from_bytes(identity.secret_bytes()))
-                    .bind()
-                    .await
-                    .unwrap(),
-                local_key: identity.public_key(),
-                routes: BTreeMap::new(),
-                relay_map: RelayMap::empty(),
-            };
+            let client = PeerEndpoint::bind_direct(&identity, vec![]).await.unwrap();
             let dial = client.connect_via(
                 &target,
                 [TransportAddr::Ip(imposter.bound_sockets()[0])],

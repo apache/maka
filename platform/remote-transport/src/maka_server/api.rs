@@ -85,6 +85,43 @@ impl CoLocatedRelay {
     }
 }
 
+pub(super) struct ControlProfile {
+    pub(super) peer_id: String,
+    pub(super) endpoint: iroh::Endpoint,
+    pub(super) open_relays: Vec<crate::Relay>,
+    pub(super) fallback: Vec<RelayEndpoint>,
+}
+
+impl ControlProfile {
+    pub(super) fn current(&self) -> Option<crate::ServerProfile> {
+        use iroh::Watcher as _;
+        let statuses = self.endpoint.home_relay_status().get();
+        let mut any_connected = false;
+        let mut live = Vec::new();
+        for status in &statuses {
+            if status.is_connected() {
+                any_connected = true;
+                if let Some(relay) = self
+                    .open_relays
+                    .iter()
+                    .find(|relay| relay.matches_relay_url(status.url()))
+                {
+                    live.push(relay.public.clone());
+                }
+            }
+        }
+        let control_relays = if any_connected {
+            live
+        } else {
+            self.fallback.clone()
+        };
+        (!control_relays.is_empty()).then(|| crate::ServerProfile {
+            control_peer_id: self.peer_id.clone(),
+            control_relays,
+        })
+    }
+}
+
 pub(super) struct Public {
     pub(super) update: Update,
     pub(super) web_ui: Option<&'static [WebAsset]>,
@@ -92,6 +129,8 @@ pub(super) struct Public {
     pub(super) server_urls: Vec<String>,
     pub(super) cert_sha256: Option<String>,
     pub(super) relay_urls: Vec<RelayEndpoint>,
+    pub(super) control_relay_urls: Vec<RelayEndpoint>,
+    pub(super) profile: Option<ControlProfile>,
     pub(super) local_relay_url: Option<RelayEndpoint>,
     pub(super) co_located_relay: Option<CoLocatedRelay>,
     /// All known relay routes belonging to this server's own co-located relay (canonical,
@@ -107,6 +146,9 @@ impl Public {
         scope: ListenerScope,
         headers: Option<&HeaderMap>,
     ) -> Vec<RelayEndpoint> {
+        if !self.control_relay_urls.is_empty() {
+            return self.control_relay_urls.clone();
+        }
         let host = headers.and_then(parse_request_host);
         let is_loopback = scope == ListenerScope::LoopbackOnly
             || host.as_deref().is_some_and(is_loopback_host_str);
@@ -130,6 +172,9 @@ impl Public {
         routes: Vec<RelayEndpoint>,
         caller_relays: &[RelayEndpoint],
     ) -> Vec<RelayEndpoint> {
+        if !self.control_relay_urls.is_empty() {
+            return routes;
+        }
         let mut normalized = Vec::with_capacity(routes.len());
         for route in routes {
             let is_own = self.local_relay_url.as_ref() == Some(&route)
@@ -154,7 +199,7 @@ impl Public {
         snapshot: &mut ServerDirectorySnapshot,
         caller_relays: &[RelayEndpoint],
     ) {
-        if caller_relays.is_empty() {
+        if !self.control_relay_urls.is_empty() || caller_relays.is_empty() {
             return;
         }
         for host in &mut snapshot.hosts {
@@ -565,6 +610,11 @@ impl Api {
             .transaction(move |db, now| directory::invite(db, admin, request, now))
             .await?;
         Ok(Invite {
+            profile: self
+                .public
+                .profile
+                .as_ref()
+                .and_then(ControlProfile::current),
             server_url: self.public.server_url.clone(),
             server_urls: self.public.server_urls.clone(),
             cert_sha256: self.public.cert_sha256.clone(),
@@ -638,7 +688,11 @@ impl Api {
                         invite,
                         member,
                         companion: companion_for_db,
-                        relays: &public.relay_urls,
+                        relays: if public.control_relay_urls.is_empty() {
+                            &public.relay_urls
+                        } else {
+                            &public.control_relay_urls
+                        },
                         now,
                         mode,
                     },

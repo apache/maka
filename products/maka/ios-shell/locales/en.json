@@ -962,5 +962,22 @@
   "Notifications": "Notifications",
   "Turn completed": "Turn completed",
   "Turn failed": "Turn failed",
-  "You may not receive notifications when Maka is in the background or disconnected.": "You may not receive notifications when Maka is in the background or disconnected."
+  "You may not receive notifications when Maka is in the background or disconnected.": "You may not receive notifications when Maka is in the background or disconnected.",
+  "Join Room": "Join Room",
+  "Join from": "Join from",
+  "Only this Room is shared.": "Only this Room is shared.",
+  "Chat only": "Chat only",
+  "Collaboration": "Collaboration",
+  "Private network only": "Private network only",
+  "Connect a computer to join a Room.": "Connect a computer to join a Room.",
+  "Joined Rooms": "Joined Rooms",
+  "Invite other computers": "Invite other computers",
+  "Create and copy link": "Create and copy link",
+  "Single use · 24 hours": "Single use · 24 hours",
+  "Disable link": "Disable link",
+  "Leave {name}?": "Leave {name}?",
+  "Leave Room": "Leave Room",
+  "Room owner": "Room owner",
+  "Guest agent": "Guest agent",
+  "Guest": "Guest"
 }

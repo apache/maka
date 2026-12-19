@@ -60,6 +60,8 @@ pub struct InviteRequest {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Invite {
+    #[serde(flatten)]
+    pub profile: Option<crate::ServerProfile>,
     pub server_url: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub server_urls: Vec<String>,

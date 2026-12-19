@@ -33,6 +33,155 @@ use tokio_rustls::TlsAcceptor;
 
 const TOKEN: &str = "fixture_member_token";
 
+fn server_options(
+    state: &tempfile::TempDir,
+) -> maka_remote_transport::maka_server::MakaServerConfig {
+    use maka_remote_transport::{maka_server::MakaServerConfig, server::RelayTls};
+    let loopback = "127.0.0.1:0".parse().unwrap();
+    let tls = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+    MakaServerConfig {
+        state_dir: state.path().join("server"),
+        relay_http: None,
+        relay_https: Some(loopback),
+        quic: Some(loopback),
+        api_http: Some(loopback),
+        api_https: None,
+        advertise_host: None,
+        extra_advertise_hosts: Vec::new(),
+        credentials: Some(tls),
+        publish_pin: true,
+        relay_auth_token: None,
+        admin_token: None,
+        notify_webhook: None,
+        limits: Default::default(),
+        web_origins: Vec::new(),
+        web_limits: Default::default(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        updates: maka_remote_transport::maka_server::ServerUpdates::Development,
+        web_ui: None,
+        allow_insecure_http: false,
+    }
+}
+
+#[tokio::test]
+async fn cold_directory_from_only_a_control_peer_and_relay() {
+    use maka_remote_client::{RelayEndpoint, ServerConnection, ServerRelayTarget};
+    use maka_remote_transport::{
+        Relay,
+        maka_server::{HeartbeatRequest, InviteRequest, InviteRole, MakaServer, MakaServerClient},
+        server::RelayServer,
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let state = tempfile::tempdir().unwrap();
+        let relay = RelayServer::bind(Some("127.0.0.1:0".parse().unwrap()), None, None, None, None)
+            .await
+            .unwrap();
+        let route = RelayEndpoint {
+            url: format!("http://{}/", relay.http_addr().unwrap()),
+            quic_port: None,
+            cert_sha256: None,
+        };
+        let configured = || Relay::new(&route, None, None).unwrap();
+        let (server, ready) =
+            MakaServer::bind_with_control_relays(server_options(&state), &[configured()])
+                .await
+                .unwrap();
+        let target = || ServerRelayTarget {
+            server_peer_id: ready.control_peer_id.clone().unwrap(),
+            relays: vec![configured()],
+            relay_only: true,
+        };
+        let host_invite = server
+            .inviter()
+            .create_invite(InviteRequest {
+                role: InviteRole::Host,
+                label: None,
+                ttl_secs: 60,
+                max_uses: 1,
+                control: false,
+            })
+            .await
+            .unwrap();
+        let host = DeviceIdentity::generate().unwrap();
+        let host_client = MakaServerClient::via_relay(target()).await.unwrap();
+        let joined = host_client
+            .join_host(
+                &host_invite.token,
+                &host,
+                "b".repeat(64).parse().unwrap(),
+                "Workstation".into(),
+            )
+            .await
+            .unwrap();
+        host_client
+            .heartbeat(
+                &joined.host_token,
+                &HeartbeatRequest {
+                    relay_urls: vec![route.clone()],
+                    capabilities: vec![],
+                    since_revision: None,
+                },
+            )
+            .await
+            .unwrap();
+        drop(host_client);
+        let invite = server
+            .inviter()
+            .create_invite(InviteRequest {
+                role: InviteRole::Device,
+                label: None,
+                ttl_secs: 60,
+                max_uses: 1,
+                control: false,
+            })
+            .await
+            .unwrap();
+        let member = DeviceIdentity::generate().unwrap();
+        let enrollment = MakaServerReadClient::connect(
+            &["http://127.0.0.1:0/".into()],
+            None,
+            false,
+            Some(target()),
+        )
+        .await
+        .unwrap();
+        let token = enrollment
+            .enroll(&member, &invite.token, "Phone")
+            .await
+            .unwrap();
+        drop(enrollment);
+        let http_origin = format!("http://{}/", ready.api_http_addr.unwrap());
+        let http_reader = MakaServerReadClient::connect(
+            &[http_origin],
+            None,
+            true,
+            Some(ServerRelayTarget {
+                server_peer_id: "invalid-peer-id".into(),
+                relays: vec![],
+                relay_only: true,
+            }),
+        )
+        .await
+        .unwrap();
+        let http_dir = ServerConnection::ephemeral(http_reader, token.clone())
+            .directory()
+            .await
+            .unwrap();
+        assert_eq!(http_dir.hosts[0].relay_urls, [route.clone()]);
+        let reader = MakaServerReadClient::via_relay(target()).await.unwrap();
+        let connection = ServerConnection::ephemeral(reader, token);
+        let directory = connection.directory().await.unwrap();
+        assert_eq!(directory.device_denial(&member), None);
+        assert_eq!(directory.hosts.len(), 1);
+        assert_eq!(directory.hosts[0].display_name, "Workstation");
+        assert_eq!(directory.hosts[0].relay_urls, [route]);
+        server.shutdown().await.unwrap();
+        relay.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn server_dial_reports_local_block_only_for_a_current_member() {
     use maka_host_runtime::{
@@ -48,40 +197,14 @@ async fn server_dial_reports_local_block_only_for_a_current_member() {
         host::HostPeerTransport,
         maka_server::{
             CheckHostDeviceRequest, HeartbeatRequest, InviteRequest, InviteRole, MakaServer,
-            MakaServerClient, MakaServerConfig,
+            MakaServerClient,
         },
-        server::RelayTls,
     };
     use tokio_util::sync::CancellationToken;
 
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         let state = tempfile::tempdir().unwrap();
-        let loopback = "127.0.0.1:0".parse().unwrap();
-        let tls = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
-        let (server, ready) = MakaServer::bind(MakaServerConfig {
-            state_dir: state.path().join("server"),
-            relay_http: None,
-            relay_https: Some(loopback),
-            quic: Some(loopback),
-            api_http: Some(loopback),
-            api_https: None,
-            advertise_host: None,
-            extra_advertise_hosts: Vec::new(),
-            credentials: Some(tls),
-            publish_pin: true,
-            relay_auth_token: None,
-            admin_token: None,
-            notify_webhook: None,
-            limits: Default::default(),
-            web_origins: Vec::new(),
-            web_limits: Default::default(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            updates: maka_remote_transport::maka_server::ServerUpdates::Development,
-            web_ui: None,
-            allow_insecure_http: false,
-        })
-        .await
-        .unwrap();
+        let (server, ready) = MakaServer::bind(server_options(&state)).await.unwrap();
         let server_client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
         let admin = ready.admin_token.as_deref().unwrap();
         let invite = |role| InviteRequest {

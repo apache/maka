@@ -479,7 +479,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 route.set(defaultRoute);
                 openTrayMenu.set(true);
               } else if (input.page) {
-                route.set({ instance: context.instance, id: input.page });
+                route.set({ instance: context.instance, id: input.page.split('#')[0]! });
               } else if (input.model) {
                 route.set(connectionsRoute);
                 decisionModel.close();

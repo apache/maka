@@ -192,6 +192,16 @@ const desktopApp = {
   name: 'Maka',
   extra: [
     [
+      'CFBundleURLTypes',
+      [
+        {
+          CFBundleURLName: 'org.apache.maka.room-invite',
+          CFBundleTypeRole: 'Editor',
+          CFBundleURLSchemes: ['maka'],
+        },
+      ],
+    ],
+    [
       'NSMicrophoneUsageDescription',
       'Maka uses the microphone to transcribe speech into your message draft.',
     ],
@@ -501,7 +511,14 @@ function infoPlist({
   const plistValue = (value, indent) => {
     if (typeof value === 'boolean') return `${indent}<${value}/>`;
     if (typeof value === 'string') return `${indent}<string>${escape(value)}</string>`;
-    if (value && typeof value === 'object' && !Array.isArray(value)) {
+    if (Array.isArray(value)) {
+      return [
+        `${indent}<array>`,
+        ...value.map((item) => plistValue(item, `${indent}  `)),
+        `${indent}</array>`,
+      ].join('\n');
+    }
+    if (value && typeof value === 'object') {
       return [
         `${indent}<dict>`,
         ...Object.entries(value).map(([k, v]) => plistEntry(k, v, `${indent}  `)),
@@ -530,10 +547,7 @@ function infoPlist({
       ['CFBundleVersion', build],
       ['LSMinimumSystemVersion', '11.0'],
     ].map(([key, value]) => `  <key>${key}</key>\n  <string>${escape(value)}</string>`),
-    '  <key>CFBundleLocalizations</key>',
-    '  <array>',
-    ...localizations.map((locale) => `    <string>${escape(locale)}</string>`),
-    '  </array>',
+    plistEntry('CFBundleLocalizations', localizations, '  '),
     '  <key>NSHighResolutionCapable</key>',
     '  <true/>',
     ...extra.map(([key, value]) => plistEntry(key, value, '  ')),

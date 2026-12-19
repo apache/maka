@@ -63,6 +63,9 @@ export function roomAuthorSession(message: AgentRoomMessage): string | null {
   const author = message.author;
   switch (author.kind) {
     case 'human':
+    case 'remote_human':
+    case 'guest_human':
+    case 'guest_agent':
       return null;
     case 'session':
       return author.execution.sessionId;
@@ -71,8 +74,52 @@ export function roomAuthorSession(message: AgentRoomMessage): string | null {
   }
 }
 
+export function isOwnRoomMessage(message: AgentRoomMessage, membershipId?: string): boolean {
+  const author = message.author;
+  return membershipId === undefined
+    ? author.kind === 'human'
+    : author.kind === 'guest_human' && author.membershipId === membershipId;
+}
+
+export function roomAuthorMember(message: AgentRoomMessage, joined: boolean): string | null {
+  const author = message.author;
+  switch (author.kind) {
+    case 'guest_human':
+    case 'guest_agent':
+      return `${author.kind}_${author.membershipId}`;
+    case 'remote_human':
+      return joined ? 'human' : null;
+    case 'remote':
+      return joined ? author.sessionId : roomAuthorSession(message);
+    default:
+      return roomAuthorSession(message);
+  }
+}
+
+export function guestMember(id: string) {
+  return /^(guest_human|guest_agent)_(.+)$/.exec(id);
+}
+
+function roomAuthorKey(message: AgentRoomMessage): string {
+  const author = message.author;
+  switch (author.kind) {
+    case 'human':
+      return 'human';
+    case 'remote_human':
+      return `remote_human:${author.rootId}`;
+    case 'guest_human':
+      return `guest_human:${author.membershipId}`;
+    case 'guest_agent':
+      return `guest_agent:${author.membershipId}`;
+    case 'session':
+      return `session:${author.execution.sessionId}`;
+    case 'remote':
+      return `remote:${roomSessionId(author.sessionId, author.rootId)}`;
+  }
+}
+
 export function sameRoomAuthor(a: AgentRoomMessage, b: AgentRoomMessage): boolean {
-  return roomAuthorSession(a) === roomAuthorSession(b);
+  return roomAuthorKey(a) === roomAuthorKey(b);
 }
 
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
@@ -230,7 +277,7 @@ export function buildRoomMentionChoices(options: {
 
   for (const member of unmentionedMembers) {
     const id = roomMemberId(member);
-    const title = member.rootId ? (options.name?.(id) ?? member.title) : member.title;
+    const title = options.name?.(id) ?? member.title;
     if (
       !needle ||
       title.toLowerCase().includes(needle) ||

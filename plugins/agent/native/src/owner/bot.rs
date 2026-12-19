@@ -2051,6 +2051,9 @@ pub(super) fn bot_prompt(
         }
         .to_owned(),
     ];
+    if has("SessionSend") {
+        paragraphs.push(bot_i18n::room_reply(language).to_owned());
+    }
     if let Some(fact) = bot_modality_fact(language, modalities) {
         paragraphs.push(fact);
     }

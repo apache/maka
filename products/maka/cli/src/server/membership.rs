@@ -26,7 +26,7 @@ use maka_host_runtime::{
 };
 use maka_remote_pairing::{DeviceIdentity, HOST_IDENTITY_FILE, RelayEndpoint, default_host_name};
 use maka_remote_transport::{
-    Relay, TlsTrust,
+    Relay, ServerProfile, TlsTrust,
     maka_server::{
         DeviceJoinRequest, HostJoined, MakaServer, MakaServerClient, RegisteredRootId,
         ServerPeerId, dedupe_server_urls, race_reachable_server_client,
@@ -45,6 +45,7 @@ const FILE: &str = "maka-server.json";
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Membership {
+    server_profile: Option<ServerProfile>,
     root_id: RegisteredRootId,
     peer_id: ServerPeerId,
     pub(crate) server_url: String,
@@ -82,24 +83,24 @@ impl Membership {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let mut membership: Self = serde_json::from_slice(&data)?;
+        let value: serde_json::Value = serde_json::from_slice(&data)?;
+        let upgrade = value.get("serverProfile").is_none();
+        let mut membership: Self = serde_json::from_value(value)?;
         let before = membership.relay_urls.len();
-        // Upgrade forward: strip legacy unroutable wildcard relay URLs (0.0.0.0 / ::) persisted
-        // before servers stopped advertising unspecified bind addresses so the first heartbeat
-        // succeeds and repopulates valid routes from the server.
         membership
             .relay_urls
             .retain(|route| !is_unspecified_relay_route(route));
-        if membership.relay_urls.len() != before {
-            log::warn!(
-                "Stripped {} legacy wildcard relay URL(s) from saved maka-server.json; server heartbeat will repopulate canonical routes",
-                before - membership.relay_urls.len()
-            );
+        if upgrade || membership.relay_urls.len() != before {
+            let data = serde_json::to_vec(&membership)?;
+            tokio::task::spawn_blocking(move || write_membership(&root, &data)).await??;
         }
         Ok(Some(membership))
     }
 
-    pub(crate) fn client(&self) -> Result<MakaServerClient, HostError> {
+    pub(crate) async fn client(&self) -> Result<MakaServerClient, HostError> {
+        if let Some(profile) = &self.server_profile {
+            return MakaServerClient::via_relay(profile.target()?).await;
+        }
         MakaServerClient::new_with_local_override(
             &self.server_url,
             tls_trust(&self.trust),
@@ -112,7 +113,7 @@ impl Membership {
         use maka_remote_transport::maka_server::{MirrorPush, MirrorPushed};
 
         if self.no_mirror {
-            let client = self.client()?;
+            let client = self.client().await?;
             let previous_cursor = client.mirror_sync(&self.host_token, None).await?.cursor;
             let result = client
                 .mirror_push(&self.host_token, &MirrorPush::Disable { previous_cursor })
@@ -143,7 +144,10 @@ impl Membership {
             _ => None,
         };
         ExternalServerStatus {
-            server_url: self.server_url.clone(),
+            server_url: match &self.server_profile {
+                Some(profile) => format!("maka://{}/", profile.control_peer_id),
+                None => self.server_url.clone(),
+            },
             mirror_enabled: !self.no_mirror,
             config_sync_enabled: !self.no_config_sync,
             cert_sha256,
@@ -173,7 +177,12 @@ impl Membership {
             .map(|endpoint| {
                 let mut endpoint = endpoint.clone();
                 let mut ca = None;
-                if endpoint.cert_sha256.is_none() && endpoint.url.starts_with("https://") {
+                if self.server_profile.is_none()
+                    && endpoint.cert_sha256.is_none()
+                    && endpoint.url.starts_with("https://")
+                    && reqwest::Url::parse(&self.server_url)?.host()
+                        == reqwest::Url::parse(&endpoint.url)?.host()
+                {
                     match &self.trust {
                         ServerTrust::CaDer(cert) => ca = Some(cert.clone()),
                         ServerTrust::LeafSha256(pin) => {
@@ -218,12 +227,7 @@ impl Membership {
             let root = owner.borrow();
             root.validate_current()?;
             let dir = root.canonical_path();
-            let mut file = tempfile::NamedTempFile::new_in(dir)?;
-            file.write_all(&data)?;
-            file.as_file().sync_all()?;
-            file.persist(dir.join(FILE))?;
-            #[cfg(unix)]
-            std::fs::File::open(dir)?.sync_all()?;
+            write_membership(dir, &data)?;
             Ok(owner)
         })
         .await??)
@@ -261,7 +265,7 @@ impl Membership {
         &mut self,
         root: O,
     ) -> Result<Option<MakaServerClient>, HostError> {
-        if self.ephemeral || self.server_urls.len() <= 1 {
+        if self.server_profile.is_some() || self.ephemeral || self.server_urls.len() <= 1 {
             return Ok(None);
         }
         let Ok((winner, health)) = race_reachable_server_client(
@@ -297,12 +301,23 @@ impl Membership {
     }
 }
 
+fn write_membership(dir: &std::path::Path, data: &[u8]) -> io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(data)?;
+    file.as_file().sync_all()?;
+    file.persist(dir.join(FILE))?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 async fn identity(owner: &RootOwner) -> Result<DeviceIdentity, HostError> {
     let path = owner.canonical_path().join(HOST_IDENTITY_FILE);
     Ok(tokio::task::spawn_blocking(move || DeviceIdentity::load_or_create(&path)).await??)
 }
 
 pub(super) async fn join(owner: RootOwner, request: JoinServer) -> Result<JoinedServer, HostError> {
+    crate::serve::remote_access::require_builtin_disabled(owner.canonical_path()).await?;
     let identity = identity(&owner).await?;
     let (membership, device_token) = enroll(&owner, &identity, request).await?;
     membership.persist(owner).await?;
@@ -320,7 +335,10 @@ pub(crate) async fn enroll(
         &request.server_urls,
         request.allow_insecure_http,
     );
-    let client = if candidates.len() > 1 {
+    let profile = ServerProfile::from_url(&request.server_url)?;
+    let client = if let Some(profile) = &profile {
+        MakaServerClient::via_relay(profile.target()?).await?
+    } else if candidates.len() > 1 {
         race_reachable_server_client(
             &candidates,
             &tls_trust(&request.trust),
@@ -339,9 +357,22 @@ pub(crate) async fn enroll(
     let peer_id = identity.public_key().to_string();
     if let Some(existing) = Membership::load(owner.canonical_path().to_owned()).await? {
         existing.verify_identity(root_id.as_str(), &peer_id)?;
-        let active_url = client.server_url();
-        let same_server = existing.server_url == active_url
-            || existing.server_urls.iter().any(|url| url == &active_url);
+        let same_server = if let Some(profile) = &profile {
+            existing
+                .server_profile
+                .as_ref()
+                .is_some_and(|saved| saved.control_peer_id == profile.control_peer_id)
+                || existing
+                    .server_urls
+                    .iter()
+                    .chain(std::iter::once(&existing.server_url))
+                    .filter_map(|url| ServerProfile::from_url(url).ok().flatten())
+                    .any(|saved| saved.control_peer_id == profile.control_peer_id)
+        } else {
+            let active_url = client.server_url();
+            existing.server_url == active_url
+                || existing.server_urls.iter().any(|url| url == &active_url)
+        };
         if !same_server {
             return Err("this State Root has already joined a different Maka Server".into());
         }
@@ -369,6 +400,10 @@ pub(crate) async fn enroll(
         request.trust,
         joined,
     );
+    if let Some(profile) = profile {
+        membership.server_url = profile.locator()?;
+        membership.server_profile = Some(profile);
+    }
     membership.no_mirror = request.no_mirror;
     membership.no_config_sync = request.no_config_sync;
     membership.allow_insecure_http = request.allow_insecure_http;
@@ -393,6 +428,7 @@ pub(super) async fn join_local(
     trust: ServerTrust,
     allow_insecure_http: bool,
 ) -> Result<RootOwner, HostError> {
+    crate::serve::remote_access::require_builtin_disabled(owner.canonical_path()).await?;
     let identity = identity(&owner).await?;
     let root_id: RegisteredRootId = owner.root_id().parse()?;
     let peer_id = identity.public_key().to_string();
@@ -459,6 +495,7 @@ impl Membership {
         Self {
             root_id,
             peer_id,
+            server_profile: None,
             server_url: server_url.to_owned(),
             server_urls: joined.server_urls,
             join_urls: Vec::new(),

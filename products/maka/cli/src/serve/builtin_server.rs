@@ -149,7 +149,18 @@ impl BuiltinRunning {
                 },
             );
         }
+        if let Some(profile) = &invite.profile {
+            profile.append_to(&mut link)?;
+        }
         let cli_command = match request.role {
+            BuiltinServerInviteRole::Host | BuiltinServerInviteRole::Any
+                if invite.profile.is_some() =>
+            {
+                Some(format!(
+                    "maka host join --invite-link {} --root ~/.maka/root",
+                    shell_quote(link.as_str())
+                ))
+            }
             BuiltinServerInviteRole::Host | BuiltinServerInviteRole::Any => {
                 let mut parts = vec![
                     "maka host join".to_owned(),
@@ -502,6 +513,7 @@ pub(super) async fn start(
     identity: &DeviceIdentity,
     config: BuiltinServerConfig,
     stop: &CancellationToken,
+    relays: &[maka_remote_transport::Relay],
 ) -> Result<StartedBuiltin, HostError> {
     let (raw_state_dir, is_custom_state_dir) = match config.state_dir.as_deref() {
         Some(custom) => (PathBuf::from(custom), true),
@@ -663,7 +675,7 @@ pub(super) async fn start(
         .transpose()?;
 
     let config_sync_key = format!("builtin:{}", state_dir.display());
-    let (server, ready) = MakaServer::bind(MakaServerConfig {
+    let options = MakaServerConfig {
         state_dir: state_dir.clone(),
         relay_http,
         relay_https,
@@ -684,8 +696,8 @@ pub(super) async fn start(
         updates: ServerUpdates::Builtin,
         web_ui: config.web_enabled.then(embedded_web_assets),
         allow_insecure_http,
-    })
-    .await?;
+    };
+    let (server, ready) = MakaServer::bind_with_control_relays(options, relays).await?;
 
     // Connect the local Host over the server's loopback HTTP API listener (always bound on
     // 127.0.0.1:0 in HTTPS mode, or the local bind address in HTTP mode) so local sync survives
@@ -745,7 +757,7 @@ pub(super) async fn start(
     };
 
     // Verify the local Host can reach the bound loopback API before committing configuration.
-    let probe_result = match membership.client() {
+    let probe_result = match membership.client().await {
         Ok(client) => client.health().await.map(|_| ()),
         Err(error) => Err(error),
     };

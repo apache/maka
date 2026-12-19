@@ -446,6 +446,10 @@ test('renderInstallScript emits valid shell for nightly and release channels and
   assert.ok(nightly.includes('TAG="${MAKA_TAG:-nightly}"'));
   assert.ok(nightly.includes('Maka-nightly-macos-arm64.tar.gz'));
   assert.ok(nightly.includes('install-cli-path'));
+  for (const script of [nightly, release]) {
+    assert.match(script, /maka-desktop-shell" %u\nMimeType=x-scheme-handler\/maka;/);
+    assert.ok(script.includes('update-desktop-database'));
+  }
 
   const nightlyPath = join(dir, 'nightly.sh');
   const releasePath = join(dir, 'release.sh');

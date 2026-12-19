@@ -322,8 +322,12 @@ impl Publisher<'_> {
                 .filter(|message| message.deleted_at.is_none())
             {
                 let role = match message.author {
-                    RoomAuthor::Human => "user",
-                    RoomAuthor::Session { .. } | RoomAuthor::Remote { .. } => "assistant",
+                    RoomAuthor::Human
+                    | RoomAuthor::RemoteHuman { .. }
+                    | RoomAuthor::GuestHuman { .. } => "user",
+                    RoomAuthor::Session { .. }
+                    | RoomAuthor::Remote { .. }
+                    | RoomAuthor::GuestAgent { .. } => "assistant",
                 };
                 let part = MirrorMessagePart {
                     message: MirrorMessage {

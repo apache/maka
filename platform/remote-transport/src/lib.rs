@@ -18,6 +18,13 @@
  */
 
 mod peer;
+mod room;
+#[cfg(feature = "server-api-client")]
+mod server_api;
+#[cfg(feature = "server-api-client")]
+pub use server_api::{
+    SERVER_API_ALPN, ServerApiRelayTransport, ServerInvitation, ServerProfile, ServerRelayTarget,
+};
 mod tls;
 pub mod websocket;
 
@@ -34,6 +41,7 @@ pub use peer::{
     HOST_ALPN, LocalAccessBlocked, PathSummary, PeerAccessRevoked, PeerConnection, PeerEndpoint,
     PeerStream, Relay, RelayAuthRejected, SLEEP_WATCH_TICK, sleep_resume_detected,
 };
+pub use room::{ROOM_ALPN, RoomConnection, room_recv, room_recv_limited, room_send};
 pub use tls::TlsTrust;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

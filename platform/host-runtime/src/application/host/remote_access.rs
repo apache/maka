@@ -24,6 +24,7 @@ pub use maka_config::access::PairingInviteState;
 pub use maka_config::remote_access::{
     RelayAuthUpdate, RemoteAccessConfig, RemoteAccessUpdate, RemoteRelayUpdate, RemoteTransport,
 };
+use maka_remote_pairing::RelayEndpoint;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{
@@ -258,7 +259,6 @@ pub enum BuiltinServerState {
 pub enum BuiltinServerBlockedReason {
     ExternalServer,
     InvalidMembership,
-    CliOverride,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,20 +369,39 @@ struct SupervisorChannel {
 
 #[derive(Default)]
 struct RuntimeState {
-    phase: TransportPhase,
-    cli_override: bool,
+    paths: BTreeMap<PathSource, Result<Vec<RelayEndpoint>>>,
+    shared_pairing_relays: Vec<RelayEndpoint>,
+    cli_overrides: CliOverrides,
     sas_generation: u64,
     sas: Option<SasNotice>,
     builtin_server: BuiltinServerStatus,
     external_server: Option<ExternalServerStatus>,
 }
 
-#[derive(Default)]
-enum TransportPhase {
-    #[default]
-    Disabled,
-    Starting,
-    Failed(String),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectoryRole {
+    None,
+    Builtin,
+    Joined,
+    InvalidMembership,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PathSource {
+    ServerDefault,
+    ManualPublic,
+    LocalDirect,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePath {
+    pub source: PathSource,
+    pub status: ConnectionStatus,
+    pub registered_relays: Vec<RelayEndpoint>,
+    pub error: Option<String>,
 }
 
 pub struct HandshakeObservation {
@@ -420,7 +439,7 @@ pub struct SasNotice {
     pub at: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ConnectionStatus {
     Disabled,
@@ -429,9 +448,20 @@ pub enum ConnectionStatus {
     Error,
 }
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliOverrides {
+    pub relays: bool,
+    pub relay_only: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAccessStatus {
+    pub directory_role: DirectoryRole,
+    pub paths: Vec<RemotePath>,
+    pub pairing_paths: Vec<PathSource>,
+    pub room_paths: Vec<PathSource>,
     pub config: RemoteAccessConfig,
     pub status: ConnectionStatus,
     pub peer_id: String,
@@ -440,7 +470,8 @@ pub struct RemoteAccessStatus {
     pub sas: Option<SasNotice>,
     pub invite_state: Option<PairingInviteState>,
     pub error: Option<String>,
-    pub cli_override: bool,
+    pub cli_overrides: CliOverrides,
+    pub builtin_status: BuiltinServerStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_server: Option<ExternalServerStatus>,
 }
@@ -659,23 +690,139 @@ impl Host {
             .map_err(|error| error.to_string())
     }
 
-    pub fn remote_access_reset(&self, online: bool, cli_override: bool) {
-        let mut state = self.remote_access.state.lock().unwrap();
-        state.phase = if online {
-            TransportPhase::Starting
-        } else {
-            TransportPhase::Disabled
+    pub fn set_cli_relay_override(&self, relay_only: bool) {
+        self.remote_access.state.lock().unwrap().cli_overrides = CliOverrides {
+            relays: true,
+            relay_only,
         };
-        state.cli_override = cli_override;
-        state.sas_generation += 1;
-        state.sas = None;
     }
 
-    pub fn remote_access_error(&self, error: String) {
+    pub fn start_remote_path(&self, source: PathSource) {
+        self.remote_access
+            .state
+            .lock()
+            .unwrap()
+            .paths
+            .insert(source, Ok(Vec::new()));
+    }
+
+    pub fn stop_remote_path(&self, source: PathSource) {
         let mut state = self.remote_access.state.lock().unwrap();
-        state.phase = TransportPhase::Failed(error);
-        state.sas_generation += 1;
-        state.sas = None;
+        if source == PathSource::ServerDefault {
+            state.shared_pairing_relays.clear();
+        }
+        if let Some(path) = state.paths.remove(&source) {
+            if source == PathSource::ManualPublic {
+                state.sas_generation += 1;
+                state.sas = None;
+            }
+            if path.is_ok_and(|relays| !relays.is_empty()) {
+                self.remote_access.directory_refresh.notify_one();
+            }
+        }
+    }
+
+    pub fn set_shared_pairing_relays(&self, relays: Vec<RelayEndpoint>) {
+        let mut state = self.remote_access.state.lock().unwrap();
+        let clearing = !state.shared_pairing_relays.is_empty() && relays.is_empty();
+        state.shared_pairing_relays = relays;
+        if clearing && !state.paths.contains_key(&PathSource::ManualPublic) {
+            state.sas_generation += 1;
+            state.sas = None;
+        }
+    }
+
+    pub fn allows_shared_pairing(&self) -> bool {
+        !self
+            .remote_access
+            .state
+            .lock()
+            .unwrap()
+            .shared_pairing_relays
+            .is_empty()
+    }
+
+    pub fn remote_path_error(&self, source: PathSource, error: String) {
+        self.remote_access
+            .state
+            .lock()
+            .unwrap()
+            .paths
+            .insert(source, Err(error));
+    }
+
+    pub fn set_native_relays(&self, source: PathSource, relays: Vec<RelayEndpoint>) -> Result<()> {
+        for relay in &relays {
+            relay.validate().map_err(|error| error.to_string())?;
+        }
+        let mut state = self.remote_access.state.lock().unwrap();
+        if state.paths.get(&source).and_then(|path| path.as_ref().ok()) == Some(&relays) {
+            return Ok(());
+        }
+        let refresh = !relays.is_empty() || source == PathSource::ManualPublic;
+        state.paths.insert(source, Ok(relays));
+        if refresh {
+            self.remote_access.directory_refresh.notify_one();
+        }
+        Ok(())
+    }
+
+    pub fn native_relays(&self) -> Vec<RelayEndpoint> {
+        let mut relays = Vec::new();
+        for route in self
+            .remote_access
+            .state
+            .lock()
+            .unwrap()
+            .paths
+            .values()
+            .filter_map(|p| p.as_ref().ok())
+            .flatten()
+        {
+            if !relays.contains(route) {
+                relays.push(route.clone());
+            }
+        }
+        relays
+    }
+
+    pub fn room_relays(&self) -> Vec<RelayEndpoint> {
+        let state = self.remote_access.state.lock().unwrap();
+        let manual = state
+            .paths
+            .get(&PathSource::ManualPublic)
+            .and_then(|p| p.as_ref().ok())
+            .filter(|relays| !relays.is_empty())
+            .cloned();
+        if let Some(relays) = manual {
+            return relays;
+        }
+        state
+            .paths
+            .get(&PathSource::ServerDefault)
+            .and_then(|p| p.as_ref().ok())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn pairing_relays(&self) -> Vec<RelayEndpoint> {
+        let state = self.remote_access.state.lock().unwrap();
+        let mut relays = state
+            .paths
+            .get(&PathSource::ManualPublic)
+            .and_then(|p| p.as_ref().ok())
+            .cloned()
+            .unwrap_or_default();
+        if !state.shared_pairing_relays.is_empty()
+            && let Some(Ok(server_routes)) = state.paths.get(&PathSource::ServerDefault)
+        {
+            for route in server_routes {
+                if state.shared_pairing_relays.contains(route) && !relays.contains(route) {
+                    relays.push(route.clone());
+                }
+            }
+        }
+        relays
     }
 
     pub fn set_builtin_server_status(&self, status: BuiltinServerStatus) {
@@ -882,11 +1029,6 @@ impl Host {
             .remote_access_config()
             .await
             .map_err(|error| error.to_string())?;
-        let connected_relays: Vec<_> = self
-            .native_relays()
-            .into_iter()
-            .map(|relay| relay.url)
-            .collect();
         let server_devices = self.server_devices().await?;
         let now = now()?;
         let invite_state = match invite_id {
@@ -902,15 +1044,76 @@ impl Host {
             None => None,
         };
         let state = self.remote_access.state.lock().unwrap();
-        let (status, error) = match &state.phase {
-            TransportPhase::Disabled => (ConnectionStatus::Disabled, None),
-            TransportPhase::Starting if !connected_relays.is_empty() => {
-                (ConnectionStatus::Connected, None)
-            }
-            TransportPhase::Starting => (ConnectionStatus::Starting, None),
-            TransportPhase::Failed(error) => (ConnectionStatus::Error, Some(error.clone())),
+        let directory_role = if state.external_server.is_some() {
+            DirectoryRole::Joined
+        } else if state.builtin_server.blocked_reason
+            == Some(BuiltinServerBlockedReason::InvalidMembership)
+        {
+            DirectoryRole::InvalidMembership
+        } else if state.builtin_server.config.enabled {
+            DirectoryRole::Builtin
+        } else {
+            DirectoryRole::None
         };
+        let paths: Vec<_> = state
+            .paths
+            .iter()
+            .map(|(&source, path)| {
+                let status = match path {
+                    Err(_) => ConnectionStatus::Error,
+                    Ok(routes) if routes.is_empty() => ConnectionStatus::Starting,
+                    Ok(_) => ConnectionStatus::Connected,
+                };
+                RemotePath {
+                    source,
+                    status,
+                    registered_relays: path.as_ref().ok().cloned().unwrap_or_default(),
+                    error: path.as_ref().err().cloned(),
+                }
+            })
+            .collect();
+        let connected_relays: Vec<_> = paths
+            .iter()
+            .flat_map(|p| p.registered_relays.iter().map(|relay| relay.url.clone()))
+            .collect();
+        let error = paths.iter().find_map(|path| path.error.clone());
+        let status = if !connected_relays.is_empty() {
+            ConnectionStatus::Connected
+        } else if error.is_some() {
+            ConnectionStatus::Error
+        } else if state.paths.is_empty() {
+            ConnectionStatus::Disabled
+        } else {
+            ConnectionStatus::Starting
+        };
+        let room_paths: Vec<_> = paths
+            .iter()
+            .filter(|p| p.status == ConnectionStatus::Connected)
+            .map(|p| p.source)
+            .collect();
+        let has_shared_pairing = !state.shared_pairing_relays.is_empty()
+            && state
+                .paths
+                .get(&PathSource::ServerDefault)
+                .and_then(|p| p.as_ref().ok())
+                .is_some_and(|routes| {
+                    routes
+                        .iter()
+                        .any(|route| state.shared_pairing_relays.contains(route))
+                });
+        let pairing_paths = room_paths
+            .iter()
+            .copied()
+            .filter(|source| {
+                *source == PathSource::ManualPublic
+                    || (has_shared_pairing && *source == PathSource::ServerDefault)
+            })
+            .collect();
         Ok(RemoteAccessStatus {
+            directory_role,
+            paths,
+            pairing_paths,
+            room_paths,
             config,
             status,
             peer_id: self.device_identity().public_key().to_string(),
@@ -923,7 +1126,8 @@ impl Host {
                 .filter(|notice| now.saturating_sub(notice.at) < 120_000)
                 .cloned(),
             error,
-            cli_override: state.cli_override,
+            builtin_status: state.builtin_server.clone(),
+            cli_overrides: state.cli_overrides,
             external_server: state.external_server.clone(),
         })
     }

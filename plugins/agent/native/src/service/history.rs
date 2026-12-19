@@ -94,6 +94,19 @@ async fn cut(history: &SessionHistory, through: Option<u64>) -> Result<HistoryCu
     .map_err(|e| e.to_string())
 }
 
+fn room_position(position: wire::Position) -> Result<maka_agent_facts::room::RoomPosition, String> {
+    use maka_agent_facts::room::RoomPosition;
+    Ok(match position {
+        wire::Position::Start => RoomPosition::Start,
+        wire::Position::Tail => RoomPosition::Tail,
+        wire::Position::Message { message_id } => RoomPosition::Message { message_id },
+        wire::Position::BeforeMessage { message_id } => RoomPosition::Before { message_id },
+        wire::Position::AfterMessage { message_id } => RoomPosition::After { message_id },
+        wire::Position::AroundMessage { message_id } => RoomPosition::Around { message_id },
+        _ => return Err("agent_cursor_invalid".into()),
+    })
+}
+
 pub(crate) async fn read(
     owner: &Owner,
     scope: &Scope,
@@ -121,6 +134,14 @@ pub(crate) async fn read(
             return Err("invalid execution request: invalid history read".into());
         }
     }
+    if input.session_id.starts_with("maka://root/") {
+        let member = owner.joined_room(&input.session_id, scope).await?;
+        let page = owner
+            .joined_history(member, room_position(input.position)?, input.through)
+            .await?;
+        check_cancelled(scope)?;
+        return Ok(ui::HistoryPage::Room { page });
+    }
     authorize(owner, scope, &input.session_id).await?;
     let state = scoped_state(owner, scope)?;
     let rooms = state.rooms(owner.run_owner());
@@ -129,16 +150,7 @@ pub(crate) async fn read(
         .await
         .map_err(|error| error.to_string())?
     {
-        use maka_agent_facts::room::RoomPosition;
-        let position = match input.position {
-            wire::Position::Start => RoomPosition::Start,
-            wire::Position::Tail => RoomPosition::Tail,
-            wire::Position::Message { message_id } => RoomPosition::Message { message_id },
-            wire::Position::BeforeMessage { message_id } => RoomPosition::Before { message_id },
-            wire::Position::AfterMessage { message_id } => RoomPosition::After { message_id },
-            wire::Position::AroundMessage { message_id } => RoomPosition::Around { message_id },
-            _ => return Err("agent_cursor_invalid".into()),
-        };
+        let position = room_position(input.position)?;
         let page = rooms
             .page(input.session_id.clone(), input.through, position, 48)
             .await

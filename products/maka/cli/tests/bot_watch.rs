@@ -67,7 +67,7 @@ impl maka_capabilities::call::ReadResource for FixtureKey {
     }
 }
 
-async fn call(
+pub(super) async fn call(
     client: &Client,
     endpoint: &str,
     method: &str,
@@ -245,7 +245,7 @@ async fn wait_worker(client: &Client, bot: &str, state: &MockState) -> String {
     panic!("the Bot never created a worker: {session}");
 }
 
-async fn wait_completed(client: &Client, session: &str, message_id: &Value) {
+pub(super) async fn wait_completed(client: &Client, session: &str, message_id: &Value) {
     let target = json!({"kind":"message","messageId":message_id});
     for _ in 0..1500 {
         let work = call(
@@ -268,7 +268,7 @@ async fn wait_completed(client: &Client, session: &str, message_id: &Value) {
     panic!("Run for {session} never completed");
 }
 
-async fn save_connection(client: &Client, base: &str) -> Value {
+pub(super) async fn save_connection(client: &Client, base: &str) -> Value {
     let catalog = call(
         client,
         "settings",
@@ -2810,7 +2810,12 @@ fn tiny_wav_bytes() -> Vec<u8> {
     out
 }
 
-async fn upload_bytes(client: &Client, session: &str, name: &str, bytes: Vec<u8>) -> String {
+pub(super) async fn upload_bytes(
+    client: &Client,
+    session: &str,
+    name: &str,
+    bytes: Vec<u8>,
+) -> String {
     let digest = maka_agent_facts::artifact::content_digest(&bytes);
     let len = bytes.len();
     let payload: Arc<dyn maka_capabilities::call::ReadResource> =

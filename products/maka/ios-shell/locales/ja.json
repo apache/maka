@@ -962,5 +962,22 @@
   "Notifications": "通知",
   "Turn completed": "ターン完了",
   "Turn failed": "ターン失敗",
-  "You may not receive notifications when Maka is in the background or disconnected.": "Maka がバックグラウンドで動作しているときや接続が切れているときは、通知が届かないことがあります。"
+  "You may not receive notifications when Maka is in the background or disconnected.": "Maka がバックグラウンドで動作しているときや接続が切れているときは、通知が届かないことがあります。",
+  "Join Room": "ルームに参加",
+  "Join from": "参加するコンピュータ",
+  "Only this Room is shared.": "このルームだけが共有されます。",
+  "Chat only": "チャットのみ",
+  "Collaboration": "共同作業",
+  "Private network only": "プライベートネットワークのみ",
+  "Connect a computer to join a Room.": "ルームに参加するにはコンピュータに接続してください。",
+  "Joined Rooms": "参加中のルーム",
+  "Invite other computers": "他のコンピュータを招待",
+  "Create and copy link": "リンクを作成してコピー",
+  "Single use · 24 hours": "1 回限り · 24 時間有効",
+  "Disable link": "リンクを無効化",
+  "Leave {name}?": "「{name}」から退出しますか？",
+  "Leave Room": "ルームから退出",
+  "Room owner": "ルームのオーナー",
+  "Guest agent": "ゲストエージェント",
+  "Guest": "ゲスト"
 }

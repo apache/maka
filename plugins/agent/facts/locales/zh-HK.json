@@ -44,7 +44,8 @@
     "prompt_runtime": "只有透過 SendUser 發出的訊息用戶才看得見，其餘輸出都是內部過程；暫時無事可做時單獨呼叫 sleep 結束本輪。",
     "prompt_delegation": "你不直接碰本地檔案、指令、瀏覽器、網絡或 MCP；凡需動手執行的事，委派給 worker 會話並行推進（技能只是說明文件，不授予這些能力）。",
     "prompt_no_delegation": "你不直接碰本地檔案、指令、瀏覽器、網絡或 MCP，目前也無法委派；需要動手執行的事如實告知用戶（技能只是說明文件，不授予這些能力）。",
-    "worker_wake": "你派出的會話「{title}」（{worker}）這一輪{outcome, select, completed {已結束} failed {失敗了} other {被停止了}}（執行編號 {invocation}）。它最後說的話和失敗原因（如有）附在下面。據此決定是否告訴用戶、是否繼續派活；需要更多內容時再用會話讀取工具查看。"
+    "worker_wake": "你派出的會話「{title}」（{worker}）這一輪{outcome, select, completed {已結束} failed {失敗了} other {被停止了}}（執行編號 {invocation}）。它最後說的話和失敗原因（如有）附在下面。據此決定是否告訴用戶、是否繼續派活；需要更多內容時再用會話讀取工具查看。",
+    "room_reply": "收到房間喚醒時，用 SessionSend 直接回覆該房間，replyTo 填入觸發訊息的 ID。SendUser 只發給個人用戶。"
   },
   "discovery": {
     "investigation_memory": "用 DiscoveryMemory 查閱已有認識、調查記錄、修正、用戶反饋和實際通知。調查過不等於通知過。優先保留能帶來新價值的進展，已通知的內容有實質變化時再報告。",
