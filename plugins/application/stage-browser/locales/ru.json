@@ -31,5 +31,7 @@
   "toolCardOpenButton": "Открыть в браузере",
   "secureLabel": "HTTPS",
   "localLabel": "Локальный",
-  "tabCountLabel": "{count}/{max}"
+  "tabCountLabel": "{count}/{max}",
+  "webviewUnavailableTitle": "Встроенный WebView недоступен на этой платформе",
+  "webviewUnavailableHint": "Откройте эту ссылку в системном браузере или вставьте её в диалог."
 }

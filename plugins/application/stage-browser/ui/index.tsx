@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, type JSX, signal } from 'nsh';
+import { cleanup, type JSX, type Signal, signal } from 'nsh';
 import type {
   StageSearchContext,
   StageSearchItem,
@@ -28,7 +28,14 @@ import type {
   UiToolProps,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { BrowserOpenRequest, BrowserPollOutput, BrowserSnapshotOutput } from '../contract';
-import { type BrowserState, createInitialBrowserState } from '../tabState';
+import {
+  type BrowserControlClientLike,
+  BrowserOpenSyncState,
+  browserScopeKey,
+  resolveStageTarget,
+  ScopedBrowserStore,
+} from '../sessionStore';
+import { type BrowserState, MAX_BROWSER_TABS } from '../tabState';
 import { normalizeAddressBarUrl } from '../urlSecurity';
 import {
   type BrowserStageRouteParams,
@@ -45,8 +52,32 @@ const FAST_EMPTY_POLL_THRESHOLD_MS = 250;
 
 export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
   const t = createBrowserTranslator(() => context.locale());
-  const browserState = signal<BrowserState>(createInitialBrowserState());
-  const stageTarget = { path: [...context.instance], id: 'browser' };
+
+  // Session-scoped browser state store: each session maintains isolated tabs, active context,
+  // and consumed route-param keys so distinct sessions never leak webpage context and Stage
+  // tab switches never replay stale BrowserOpen parameters.
+  const scopeSignals = new Map<string, Signal<BrowserState>>();
+  const store = new ScopedBrowserStore({
+    onScopeChange(scopeKey, nextState) {
+      const existing = scopeSignals.get(scopeKey);
+      if (existing) existing.set(nextState);
+    },
+  });
+
+  const getScopeSignal = (sessionId: string | null | undefined): Signal<BrowserState> => {
+    const key = browserScopeKey(sessionId);
+    let sig = scopeSignals.get(key);
+    if (!sig) {
+      sig = signal<BrowserState>(store.getState(sessionId));
+      scopeSignals.set(key, sig);
+    }
+    return sig;
+  };
+
+  // Resolve the active deployment path (instance.path) dynamically rather than context.instance
+  // (UUID identity) so Launchpad search routes match resources.ts Stage lookup reliably.
+  const currentStageTarget = () =>
+    resolveStageTarget(context.runtime.stages(), context.instance, context.package.id, 'browser');
 
   // Background long-poll bridge for Agent BrowserOpen tool requests.
   const control = context.services.control?.[0];
@@ -66,17 +97,20 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
       }, POLL_RETRY_DELAY_MS);
     });
 
-  const dispatchOpenRequests = (requests: readonly BrowserOpenRequest[]) => {
-    for (const req of requests) {
+  const dispatchOpenBatch = (bootId: string, requests: readonly BrowserOpenRequest[]) => {
+    const applied = store.applyHostOpenBatch(bootId, requests);
+    if (applied.limitReachedSessions.length > 0) {
+      context.ui?.toast({
+        tone: 'info',
+        message: t('tabLimitToast', { max: MAX_BROWSER_TABS }),
+      });
+    }
+    // Activate the Stage Browser once per target session without overwriting route params;
+    // all requests in the batch are already applied sequentially to each scope's BrowserState.
+    for (const targetSessionId of applied.sessionsToOpen) {
       context.openStage('browser', {
         tabKey: 'browser',
-        sessionId: req.sessionId,
-        params: {
-          url: req.url,
-          title: req.title,
-          newTab: req.newTab,
-          requestSeq: req.seq,
-        } satisfies BrowserStageRouteParams,
+        sessionId: targetSessionId,
       });
     }
   };
@@ -90,56 +124,39 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
   });
 
   if (control) {
-    void (async () => {
-      let cursor = 0;
-      const syncSnapshot = async (deliverPending: boolean) => {
-        const snap = (await control.query('snapshot', {})) as BrowserSnapshotOutput | null;
-        if (disposed || !snap) return;
-        if (deliverPending && Array.isArray(snap.requests) && snap.requests.length > 0) {
-          dispatchOpenRequests(snap.requests);
-        }
-        if (typeof snap.seq === 'number' && Number.isFinite(snap.seq)) {
-          cursor = Math.max(0, Math.floor(snap.seq));
-        }
-      };
+    const controlClient: BrowserControlClientLike = {
+      query(method: string, input: unknown) {
+        return control.query(method, input) as Promise<
+          BrowserSnapshotOutput | BrowserPollOutput | null
+        >;
+      },
+    };
+    const syncState = new BrowserOpenSyncState();
 
+    void (async () => {
       try {
-        await syncSnapshot(false);
+        // Deliver pending requests queued before UI activation (deduplicated per bootId:seq).
+        await syncState.syncInitial(controlClient, dispatchOpenBatch);
       } catch {
-        // Fallback to cursor 0 if initial snapshot fails temporarily.
+        // Fallback to initial poll if snapshot fails temporarily.
       }
 
       while (!disposed) {
         const startedAt = Date.now();
         try {
-          const reply = (await control.query('pollOpenRequests', {
-            afterSeq: cursor,
-            timeoutMs: POLL_TIMEOUT_MS,
-          })) as BrowserPollOutput | null;
+          const outcome = await syncState.pollOnce(
+            controlClient,
+            POLL_TIMEOUT_MS,
+            dispatchOpenBatch,
+          );
           if (disposed) break;
 
-          // Host restarted (seq counter reset below our cursor): reset cursor and re-pull snapshot
-          // so post-restart BrowserOpen calls are never silently missed.
-          if (reply && typeof reply.seq === 'number' && reply.seq < cursor) {
-            cursor = 0;
-            await syncSnapshot(true);
-            await sleepRetry();
-            continue;
-          }
-
-          const received = reply && Array.isArray(reply.requests) ? reply.requests : [];
-          if (received.length > 0) {
-            dispatchOpenRequests(received);
-            for (const req of received) {
-              if (req.seq > cursor) cursor = req.seq;
-            }
-          }
-          if (reply && typeof reply.seq === 'number' && reply.seq > cursor) {
-            cursor = reply.seq;
-          }
-
-          // Guard against tight spin-loops if host closed its queue and returns immediately with empty requests.
-          if (received.length === 0 && Date.now() - startedAt < FAST_EMPTY_POLL_THRESHOLD_MS) {
+          // Guard against tight spin-loops if host closed its queue and returns immediately.
+          if (
+            outcome.receivedCount === 0 &&
+            !outcome.restarted &&
+            Date.now() - startedAt < FAST_EMPTY_POLL_THRESHOLD_MS
+          ) {
             await sleepRetry();
           }
         } catch {
@@ -155,19 +172,26 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
       browser: {
         kind: 'stage',
         render(stageProps: StageViewProps<unknown, JSX.Element>) {
+          const typedProps = stageProps as StageViewProps<BrowserStageRouteParams, JSX.Element>;
+          const scopeSig = getScopeSignal(typedProps.sessionId);
           return (
             <BrowserStageView
-              stageProps={stageProps as StageViewProps<BrowserStageRouteParams, JSX.Element>}
+              stageProps={typedProps}
               context={context}
-              state={browserState}
+              state={() => scopeSig()}
+              setState={(next) => store.setState(typedProps.sessionId, next)}
+              consumeRouteParams={(params) =>
+                store.consumeRouteParams(typedProps.sessionId, params)
+              }
               t={t}
             />
           );
         },
-        async search(query: string, _ctx: StageSearchContext): Promise<readonly StageSearchItem[]> {
+        async search(query: string, ctx: StageSearchContext): Promise<readonly StageSearchItem[]> {
           const items: StageSearchItem[] = [];
           const trimmed = query.trim();
           const lower = trimmed.toLowerCase();
+          const stageTarget = currentStageTarget();
 
           // 1. Direct URL entry from Launchpad / ⌘K
           if (trimmed.length > 0) {
@@ -192,28 +216,31 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
             }
           }
 
-          // 2. Match currently open browser tabs
-          for (const tab of browserState().tabs) {
-            if (!tab.url) continue;
-            const title = formatTabSearchLabel(tab, t('newTab'));
-            if (
-              lower.length > 0 &&
-              !title.toLowerCase().includes(lower) &&
-              !tab.url.toLowerCase().includes(lower)
-            ) {
-              continue;
+          // 2. Match open browser tabs strictly within the requesting session's scope
+          const scopedState = store.peekState(ctx.sessionId);
+          if (scopedState) {
+            for (const tab of scopedState.tabs) {
+              if (!tab.url) continue;
+              const title = formatTabSearchLabel(tab, t('newTab'));
+              if (
+                lower.length > 0 &&
+                !title.toLowerCase().includes(lower) &&
+                !tab.url.toLowerCase().includes(lower)
+              ) {
+                continue;
+              }
+              items.push({
+                id: `browser-tab:${tab.id}`,
+                title,
+                detail: formatTabSearchDetail(tab, t('searchActiveTabDetail')),
+                icon: 'globe',
+                route: {
+                  target: stageTarget,
+                  tabKey: 'browser',
+                  params: { tabId: tab.id } satisfies BrowserStageRouteParams,
+                },
+              });
             }
-            items.push({
-              id: `browser-tab:${tab.id}`,
-              title,
-              detail: formatTabSearchDetail(tab, t('searchActiveTabDetail')),
-              icon: 'globe',
-              route: {
-                target: stageTarget,
-                tabKey: 'browser',
-                params: { tabId: tab.id } satisfies BrowserStageRouteParams,
-              },
-            });
           }
 
           return items.slice(0, 8);

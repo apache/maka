@@ -31,5 +31,7 @@
   "toolCardOpenButton": "ブラウザで開く",
   "secureLabel": "HTTPS",
   "localLabel": "ローカル",
-  "tabCountLabel": "{count}/{max}"
+  "tabCountLabel": "{count}/{max}",
+  "webviewUnavailableTitle": "このプラットフォームでは内蔵 WebView を利用できません",
+  "webviewUnavailableHint": "システムブラウザでこのリンクを開くか、会話に挿入してください。"
 }

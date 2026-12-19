@@ -31,5 +31,7 @@
   "toolCardOpenButton": "Open in Browser",
   "secureLabel": "HTTPS",
   "localLabel": "Local",
-  "tabCountLabel": "{count}/{max}"
+  "tabCountLabel": "{count}/{max}",
+  "webviewUnavailableTitle": "Embedded WebView is unavailable on this platform",
+  "webviewUnavailableHint": "Open this link in your system browser or insert it into the conversation."
 }

@@ -31,5 +31,7 @@
   "toolCardOpenButton": "Apri nel browser",
   "secureLabel": "HTTPS",
   "localLabel": "Locale",
-  "tabCountLabel": "{count}/{max}"
+  "tabCountLabel": "{count}/{max}",
+  "webviewUnavailableTitle": "La WebView integrata non è disponibile su questa piattaforma",
+  "webviewUnavailableHint": "Apri questo link nel browser di sistema o inseriscilo nella conversazione."
 }

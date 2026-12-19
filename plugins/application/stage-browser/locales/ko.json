@@ -31,5 +31,7 @@
   "toolCardOpenButton": "브라우저에서 열기",
   "secureLabel": "HTTPS",
   "localLabel": "로컬",
-  "tabCountLabel": "{count}/{max}"
+  "tabCountLabel": "{count}/{max}",
+  "webviewUnavailableTitle": "이 플랫폼에서는 내장 WebView를 사용할 수 없습니다",
+  "webviewUnavailableHint": "시스템 브라우저에서 이 링크를 열거나 대화에 삽입하세요."
 }

@@ -20,6 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  beginNativeHistoryStep,
   buildShareLinkPrompt,
   bumpTabReload,
   canTabGoBack,
@@ -34,6 +35,7 @@ import {
   navigateTab,
   openTab,
   openUrlForExternalRequest,
+  resolveMountedTabUrl,
   selectTab,
   setAddressDraft,
   setTabError,
@@ -290,4 +292,77 @@ test('buildShareLinkPrompt formats safe Markdown links, escapes parentheses, and
     buildShareLinkPrompt({ url: 'http://localhost:3000/', title: 'http://localhost:3000/' }),
     'http://localhost:3000/',
   );
+});
+
+test('remount URL preserves in-page navigation across tab switches and native goBack/goForward moves history cursor without duplicating', () => {
+  let state = createInitialBrowserState('https://example.com/a');
+  const tab1 = state.activeTabId;
+
+  // In-page navigation A -> B
+  state = syncWebViewNavigation(state, tab1, {
+    url: 'https://example.com/b',
+    title: 'Page B',
+    loading: false,
+    canGoBack: true,
+    canGoForward: false,
+  });
+  assert.equal(resolveMountedTabUrl(getActiveTab(state)), 'https://example.com/b');
+  assert.deepEqual(getActiveTab(state).history, ['https://example.com/a', 'https://example.com/b']);
+  assert.equal(getActiveTab(state).historyIndex, 1);
+
+  // Native goBack() callback must step historyIndex 1 -> 0 instead of appending [A, B, A]
+  state = beginNativeHistoryStep(state, tab1, 'back');
+  state = syncWebViewNavigation(state, tab1, {
+    url: 'https://example.com/a',
+    title: 'Page A',
+    loading: false,
+    canGoBack: false,
+    canGoForward: true,
+  });
+  assert.deepEqual(getActiveTab(state).history, ['https://example.com/a', 'https://example.com/b']);
+  assert.equal(getActiveTab(state).historyIndex, 0);
+  assert.equal(canTabGoBack(getActiveTab(state)), false);
+  assert.equal(canTabGoForward(getActiveTab(state)), true);
+
+  // Native goForward() callback steps historyIndex 0 -> 1 cleanly
+  state = beginNativeHistoryStep(state, tab1, 'forward');
+  state = syncWebViewNavigation(state, tab1, {
+    url: 'https://example.com/b',
+    title: 'Page B',
+    loading: false,
+    canGoBack: true,
+    canGoForward: false,
+  });
+  assert.deepEqual(getActiveTab(state).history, ['https://example.com/a', 'https://example.com/b']);
+  assert.equal(getActiveTab(state).historyIndex, 1);
+
+  // Trackpad swipe-back (without beginNativeHistoryStep) also steps cursor back instead of appending
+  state = syncWebViewNavigation(state, tab1, {
+    url: 'https://example.com/a',
+    loading: false,
+    canGoBack: false,
+    canGoForward: true,
+  });
+  assert.deepEqual(getActiveTab(state).history, ['https://example.com/a', 'https://example.com/b']);
+  assert.equal(getActiveTab(state).historyIndex, 0);
+
+  // Step forward again to B, switch to Tab 2, then back to Tab 1
+  state = syncWebViewNavigation(state, tab1, {
+    url: 'https://example.com/b',
+    loading: false,
+    canGoBack: true,
+    canGoForward: false,
+  });
+  const opened2 = openTab(state, { url: 'https://example.com/other' });
+  state = opened2.state;
+  state = selectTab(state, tab1);
+
+  // Remounting Tab 1 reloads in-page navigated URL (B), resets stale native flags, and still allows JS back to A
+  const remounted = getActiveTab(state);
+  assert.equal(resolveMountedTabUrl(remounted), 'https://example.com/b');
+  assert.equal(remounted.nativeCanGoBack, false);
+  assert.equal(canTabGoBack(remounted), true);
+  const jsBack = goBackInHistory(state, tab1);
+  assert.equal(jsBack.navigatedUrl, 'https://example.com/a');
+  assert.equal(getActiveTab(jsBack.state).historyIndex, 0);
 });

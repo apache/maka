@@ -33,8 +33,19 @@ interface PendingWaiter {
 }
 
 export type EnqueueOpenResult =
-  | { readonly ok: true; readonly request: BrowserOpenRequest }
+  | {
+      readonly ok: true;
+      readonly request: BrowserOpenRequest;
+      readonly deliveredToActiveUi: boolean;
+    }
   | { readonly ok: false; readonly reason: UrlRejectReason };
+
+function defaultBootId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  return `boot-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export function sanitizeSessionId(raw: unknown): string {
   if (typeof raw !== 'string') return 'unknown';
@@ -47,10 +58,16 @@ export function sanitizeSessionId(raw: unknown): string {
  * via long-poll queries with zero polling spin, bounded waiter count, and deterministic shutdown cleanup.
  */
 export class BrowserOpenQueue {
+  readonly bootId: string;
   private seq = 0;
   private closed = false;
   private readonly requests: BrowserOpenRequest[] = [];
   private readonly waiters = new Set<PendingWaiter>();
+
+  constructor(options?: { readonly bootId?: string }) {
+    const custom = options?.bootId?.trim();
+    this.bootId = custom && custom.length > 0 ? custom.slice(0, 128) : defaultBootId();
+  }
 
   enqueue(input: {
     readonly url: string;
@@ -85,12 +102,13 @@ export class BrowserOpenQueue {
       this.requests.splice(0, this.requests.length - MAX_OPEN_QUEUE_SIZE);
     }
 
-    this.notifyWaiters();
-    return { ok: true, request };
+    const deliveredToActiveUi = this.notifyWaiters() > 0;
+    return { ok: true, request, deliveredToActiveUi };
   }
 
   snapshot(): BrowserSnapshotOutput {
     return {
+      bootId: this.bootId,
       seq: this.seq,
       requests: [...this.requests],
     };
@@ -100,11 +118,28 @@ export class BrowserOpenQueue {
     return this.waiters.size;
   }
 
-  poll(afterSeq: number, timeoutMs = DEFAULT_POLL_TIMEOUT_MS): Promise<BrowserPollOutput> {
+  poll(
+    afterSeq: number,
+    timeoutMs = DEFAULT_POLL_TIMEOUT_MS,
+    clientBootId?: string,
+  ): Promise<BrowserPollOutput> {
+    if (
+      typeof clientBootId === 'string' &&
+      clientBootId.length > 0 &&
+      clientBootId !== this.bootId
+    ) {
+      return Promise.resolve({
+        bootId: this.bootId,
+        seq: this.seq,
+        requests: [...this.requests],
+      });
+    }
+
     const safeAfter = Number.isFinite(afterSeq) && afterSeq >= 0 ? Math.floor(afterSeq) : 0;
     const immediate = this.requestsSince(safeAfter);
     if (immediate.length > 0 || this.closed) {
       return Promise.resolve({
+        bootId: this.bootId,
         seq: this.seq,
         requests: immediate,
       });
@@ -118,7 +153,7 @@ export class BrowserOpenQueue {
       ),
     );
     if (boundedTimeout === 0) {
-      return Promise.resolve({ seq: this.seq, requests: [] });
+      return Promise.resolve({ bootId: this.bootId, seq: this.seq, requests: [] });
     }
 
     // Evict oldest waiter if concurrent waiters exceed MAX_OPEN_QUEUE_WAITERS.
@@ -128,6 +163,7 @@ export class BrowserOpenQueue {
       this.waiters.delete(oldest);
       if (oldest.timer !== null) clearTimeout(oldest.timer);
       oldest.resolve({
+        bootId: this.bootId,
         seq: this.seq,
         requests: this.requestsSince(oldest.afterSeq),
       });
@@ -140,6 +176,7 @@ export class BrowserOpenQueue {
         timer: setTimeout(() => {
           this.waiters.delete(waiter);
           resolve({
+            bootId: this.bootId,
             seq: this.seq,
             requests: this.requestsSince(safeAfter),
           });
@@ -154,6 +191,7 @@ export class BrowserOpenQueue {
     for (const waiter of this.waiters) {
       if (waiter.timer !== null) clearTimeout(waiter.timer);
       waiter.resolve({
+        bootId: this.bootId,
         seq: this.seq,
         requests: this.requestsSince(waiter.afterSeq),
       });
@@ -165,16 +203,20 @@ export class BrowserOpenQueue {
     return this.requests.filter((item) => item.seq > afterSeq);
   }
 
-  private notifyWaiters(): void {
+  private notifyWaiters(): number {
+    let notified = 0;
     for (const waiter of [...this.waiters]) {
       const pending = this.requestsSince(waiter.afterSeq);
       if (pending.length === 0) continue;
       this.waiters.delete(waiter);
       if (waiter.timer !== null) clearTimeout(waiter.timer);
       waiter.resolve({
+        bootId: this.bootId,
         seq: this.seq,
         requests: pending,
       });
+      notified += 1;
     }
+    return notified;
   }
 }

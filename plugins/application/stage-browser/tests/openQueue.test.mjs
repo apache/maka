@@ -108,3 +108,33 @@ test('BrowserOpenQueue caps concurrent waiters and sanitizes sessionId', async (
   await Promise.all(pending.slice(4));
   assert.equal(queue.waiterCount, 0);
 });
+
+test('BrowserOpenQueue reports deliveredToActiveUi accurately and detects host restart via bootId even when seq === afterSeq', async () => {
+  const queue1 = new BrowserOpenQueue({ bootId: 'boot-1' });
+  const rNoWaiter = queue1.enqueue({ url: 'https://example.com/a', sessionId: 'sess-1' });
+  assert.equal(rNoWaiter.ok, true);
+  if (rNoWaiter.ok) assert.equal(rNoWaiter.deliveredToActiveUi, false);
+
+  const poll1 = queue1.poll(1, 5000, 'boot-1');
+  const rWithWaiter = queue1.enqueue({ url: 'https://example.com/b', sessionId: 'sess-1' });
+  assert.equal(rWithWaiter.ok, true);
+  if (rWithWaiter.ok) assert.equal(rWithWaiter.deliveredToActiveUi, true);
+  const reply1 = await poll1;
+  assert.equal(reply1.bootId, 'boot-1');
+  assert.equal(reply1.seq, 2);
+
+  // Simulate host restart with new bootId and the SAME seq (2 === cursor 2)
+  const queue2 = new BrowserOpenQueue({ bootId: 'boot-2' });
+  queue2.enqueue({ url: 'https://example.com/after-restart-1', sessionId: 'sess-1' });
+  queue2.enqueue({ url: 'https://example.com/after-restart-2', sessionId: 'sess-1' });
+
+  const restartReply = await queue2.poll(2, 5000, 'boot-1');
+  assert.equal(restartReply.bootId, 'boot-2');
+  assert.equal(restartReply.seq, 2);
+  assert.deepEqual(
+    restartReply.requests.map((r) => r.url),
+    ['https://example.com/after-restart-1', 'https://example.com/after-restart-2'],
+  );
+  queue1.close();
+  queue2.close();
+});

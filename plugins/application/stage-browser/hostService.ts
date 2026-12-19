@@ -58,8 +58,11 @@ export const BROWSER_OPEN_INPUT_SCHEMA = {
   additionalProperties: false,
 };
 
-export function createStageBrowserHostController(toolProviderContract: Contract) {
-  const queue = new BrowserOpenQueue();
+export function createStageBrowserHostController(
+  toolProviderContract: Contract,
+  options?: { readonly bootId?: string },
+) {
+  const queue = new BrowserOpenQueue(options);
 
   return {
     exports: {
@@ -123,7 +126,8 @@ export function createStageBrowserHostController(toolProviderContract: Contract)
                 url: result.request.url,
                 ...(result.request.title ? { title: result.request.title } : {}),
                 newTab: result.request.newTab,
-                openedInStage: true,
+                openedInStage: result.deliveredToActiveUi,
+                ...(!result.deliveredToActiveUi ? { queued: true } : {}),
               },
               isError: false,
             };
@@ -137,7 +141,7 @@ export function createStageBrowserHostController(toolProviderContract: Contract)
             return queue.snapshot();
           },
           async pollOpenRequests(input: BrowserPollInput) {
-            return queue.poll(input.afterSeq, input.timeoutMs);
+            return queue.poll(input.afterSeq, input.timeoutMs, input.bootId);
           },
         },
       },

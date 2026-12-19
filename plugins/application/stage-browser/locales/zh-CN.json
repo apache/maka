@@ -31,5 +31,7 @@
   "toolCardOpenButton": "在浏览器中打开",
   "secureLabel": "HTTPS",
   "localLabel": "本地",
-  "tabCountLabel": "{count}/{max}"
+  "tabCountLabel": "{count}/{max}",
+  "webviewUnavailableTitle": "当前平台暂不支持内置 WebView",
+  "webviewUnavailableHint": "你可以在系统浏览器中打开该链接，或将其发送到当前对话。"
 }

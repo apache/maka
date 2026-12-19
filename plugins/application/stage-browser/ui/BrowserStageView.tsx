@@ -25,7 +25,6 @@ import {
   openUrl,
   platform,
   Scroll,
-  type Signal,
   signal,
   Text,
   untracked,
@@ -55,7 +54,9 @@ import {
   lineWidth as uiLineWidth,
   radius as uiRadius,
 } from '../../../../products/maka/workbench/app/ui';
+import { probeWebViewAvailability, type WebViewAvailabilityState } from '../sessionStore';
 import {
+  beginNativeHistoryStep,
   type BrowserState,
   type BrowserTab,
   buildShareLinkPrompt,
@@ -69,7 +70,7 @@ import {
   MAX_BROWSER_TABS,
   navigateTab,
   openTab,
-  openUrlForExternalRequest,
+  resolveMountedTabUrl,
   selectTab,
   setAddressDraft,
   setTabError,
@@ -113,10 +114,17 @@ function rejectReasonMessage(reason: UrlRejectReason | undefined, t: BrowserTran
 export function BrowserStageView(props: {
   readonly stageProps: StageViewProps<BrowserStageRouteParams, JSX.Element>;
   readonly context: UiContext<UiHost, JSX.Element>;
-  readonly state: Signal<BrowserState>;
+  readonly state: () => BrowserState;
+  readonly setState: (next: BrowserState) => void;
+  readonly consumeRouteParams: (params: BrowserStageRouteParams | null | undefined) => {
+    readonly applied: boolean;
+    readonly ok: boolean;
+    readonly reason?: string;
+    readonly limitReached?: boolean;
+  };
   readonly t: BrowserTranslator;
 }) {
-  const { stageProps, context, state, t } = props;
+  const { stageProps, context, state, setState, consumeRouteParams, t } = props;
   const theme = context.ui?.theme;
   const colors = theme ? theme.colors : C;
   const rad = (n: number) => (theme ? theme.radius(n) : uiRadius(n));
@@ -134,12 +142,23 @@ export function BrowserStageView(props: {
 
   const addressFocused = signal(false);
   const validationError = signal<string | null>(null);
+  const webViewSupport = signal<WebViewAvailabilityState>(
+    isTerminal() ? 'unavailable' : 'checking',
+  );
 
+  let alive = true;
   let webViewRef: WebViewRef | null = null;
   let webViewTabId: string | null = null;
-  let lastHandledParamKey: string | null = null;
+
+  if (!isTerminal()) {
+    void probeWebViewAvailability(false, () => WebView.available()).then((availability) => {
+      if (!alive) return;
+      webViewSupport.set(availability);
+    });
+  }
 
   cleanup(() => {
+    alive = false;
     stageProps.stage.publishActiveContext(null);
     webViewRef = null;
     webViewTabId = null;
@@ -163,46 +182,22 @@ export function BrowserStageView(props: {
     return deriveTabTitle(tab.url, tab.title, t('newTab'));
   });
 
-  // Apply incoming Stage route params without subscribing to unrelated browser state updates.
+  // Apply incoming Stage route params through the scope-owned deduplicator so switching
+  // Stage tabs (unmounting/remounting this view) never replays previously consumed params.
   effect(() => {
     const rawParams = stageProps.params();
-    if (!rawParams || typeof rawParams !== 'object') return;
-    const key = JSON.stringify([
-      rawParams.requestSeq ?? null,
-      rawParams.tabId ?? null,
-      rawParams.url ?? null,
-      rawParams.title ?? null,
-      rawParams.newTab ?? false,
-    ]);
-    if (key === lastHandledParamKey) return;
-    lastHandledParamKey = key;
-
-    const currentState = untracked(state);
-
-    if (rawParams.tabId) {
-      state.set(selectTab(currentState, rawParams.tabId));
+    const result = consumeRouteParams(rawParams);
+    if (!result.applied) return;
+    if (result.ok) {
       validationError.set(null);
-      return;
-    }
-
-    if (rawParams.url) {
-      const result = openUrlForExternalRequest(currentState, {
-        url: rawParams.url,
-        title: rawParams.title,
-        newTab: rawParams.newTab,
-      });
-      if (result.ok) {
-        state.set(result.state);
-        validationError.set(null);
-        if (result.limitReached) {
-          context.ui?.toast({
-            tone: 'info',
-            message: t('tabLimitToast', { max: MAX_BROWSER_TABS }),
-          });
-        }
-      } else {
-        validationError.set(rejectReasonMessage(result.reason, t));
+      if (result.limitReached) {
+        context.ui?.toast({
+          tone: 'info',
+          message: t('tabLimitToast', { max: MAX_BROWSER_TABS }),
+        });
       }
+    } else {
+      validationError.set(rejectReasonMessage(result.reason as UrlRejectReason | undefined, t));
     }
   });
 
@@ -240,7 +235,7 @@ export function BrowserStageView(props: {
       return;
     }
     validationError.set(null);
-    state.set(result.state);
+    setState(result.state);
   };
 
   const handleNavigatePreset = (url: string) => {
@@ -248,7 +243,7 @@ export function BrowserStageView(props: {
     const result = navigateTab(state(), tab.id, url, { strict: true });
     if (result.ok) {
       validationError.set(null);
-      state.set(result.state);
+      setState(result.state);
     }
   };
 
@@ -262,7 +257,7 @@ export function BrowserStageView(props: {
       return;
     }
     validationError.set(null);
-    state.set(opened.state);
+    setState(opened.state);
   };
 
   const handleCloseTab = (tabId: string) => {
@@ -271,13 +266,13 @@ export function BrowserStageView(props: {
       webViewTabId = null;
     }
     validationError.set(null);
-    state.set(closeTab(state(), tabId));
+    setState(closeTab(state(), tabId));
   };
 
   const handleSelectTab = (tabId: string) => {
     if (activeTab().id === tabId) return;
     validationError.set(null);
-    state.set(selectTab(state(), tabId));
+    setState(selectTab(state(), tabId));
   };
 
   const handleBack = () => {
@@ -285,12 +280,13 @@ export function BrowserStageView(props: {
     if (!canTabGoBack(tab)) return;
     validationError.set(null);
     if (tab.nativeCanGoBack && webViewRef && webViewTabId === tab.id) {
+      setState(beginNativeHistoryStep(state(), tab.id, 'back'));
       webViewRef.goBack();
       return;
     }
     const stepped = goBackInHistory(state(), tab.id);
     if (stepped.navigatedUrl) {
-      state.set(stepped.state);
+      setState(stepped.state);
     }
   };
 
@@ -299,12 +295,13 @@ export function BrowserStageView(props: {
     if (!canTabGoForward(tab)) return;
     validationError.set(null);
     if (tab.nativeCanGoForward && webViewRef && webViewTabId === tab.id) {
+      setState(beginNativeHistoryStep(state(), tab.id, 'forward'));
       webViewRef.goForward();
       return;
     }
     const stepped = goForwardInHistory(state(), tab.id);
     if (stepped.navigatedUrl) {
-      state.set(stepped.state);
+      setState(stepped.state);
     }
   };
 
@@ -316,15 +313,15 @@ export function BrowserStageView(props: {
       if (webViewRef && webViewTabId === tab.id) {
         webViewRef.stopLoading();
       }
-      state.set(syncWebViewNavigation(state(), tab.id, { loading: false }));
+      setState(syncWebViewNavigation(state(), tab.id, { loading: false }));
       return;
     }
     if (!tab.error && webViewRef && webViewTabId === tab.id) {
       webViewRef.reload();
-      state.set(syncWebViewNavigation(state(), tab.id, { loading: true }));
+      setState(syncWebViewNavigation(state(), tab.id, { loading: true }));
       return;
     }
-    state.set(bumpTabReload(state(), tab.id));
+    setState(bumpTabReload(state(), tab.id));
   };
 
   const handleOpenExternal = () => {
@@ -355,7 +352,7 @@ export function BrowserStageView(props: {
   };
 
   const onWebNavigation = (tabId: string, nav: WebViewNavigation, loadingOverride?: boolean) => {
-    state.set(
+    setState(
       syncWebViewNavigation(
         state(),
         tabId,
@@ -375,7 +372,7 @@ export function BrowserStageView(props: {
   // and reloads always navigate the WebView without looping on passive in-page navigations.
   const webViewKey = computed(() => {
     const tab = activeTab();
-    return tab.requestedUrl ? `${tab.id}:${tab.navigationNonce}` : '';
+    return resolveMountedTabUrl(tab) ? `${tab.id}:${tab.navigationNonce}` : '';
   });
 
   return (
@@ -447,7 +444,7 @@ export function BrowserStageView(props: {
                             ...captionTextStyle,
                             flex: 1,
                             color: isSelected() ? colors.text : colors.secondary,
-                            fontWeight: isSelected() ? fontWeights.medium : fontWeights.normal,
+                            fontWeight: isSelected() ? fontWeights.medium : fontWeights.regular,
                           },
                           { numberOfLines: 1 },
                         ]}
@@ -600,14 +597,14 @@ export function BrowserStageView(props: {
             onFocus={() => addressFocused.set(true)}
             onBlur={() => addressFocused.set(false)}
             onChange={({ value }) => {
-              state.set(setAddressDraft(state(), activeTab().id, value));
+              setState(setAddressDraft(state(), activeTab().id, value));
               if (validationError()) validationError.set(null);
             }}
             onSubmit={handleSubmitAddress}
             onKeyPress={({ key }) => {
               if (key === 'Escape') {
                 validationError.set(null);
-                state.set(setAddressDraft(state(), activeTab().id, activeTab().url ?? ''));
+                setState(setAddressDraft(state(), activeTab().id, activeTab().url ?? ''));
               }
             }}
             style={{
@@ -804,53 +801,57 @@ export function BrowserStageView(props: {
           }
         >
           <If
-            when={isTerminal()}
+            when={webViewSupport() === 'unavailable'}
             else={
               <If
                 when={activeTab().error !== null}
                 else={
-                  <Each of={webViewKey() ? [webViewKey()] : []} key={(k) => k}>
-                    {() => {
-                      const mountedTab = untracked(activeTab);
-                      const mountedTabId = mountedTab.id;
-                      const targetUrl = mountedTab.requestedUrl!;
-                      let mountedNode: WebViewRef | null = null;
-                      cleanup(() => {
-                        if (mountedNode && webViewRef === mountedNode) {
-                          webViewRef = null;
-                          webViewTabId = null;
-                        }
-                        mountedNode = null;
-                      });
-                      return (
-                        <WebView
-                          ref={(node: WebViewRef | null) => {
-                            if (node) {
-                              mountedNode = node;
-                              webViewRef = node;
-                              webViewTabId = mountedTabId;
-                            } else if (mountedNode && webViewRef === mountedNode) {
-                              webViewRef = null;
-                              webViewTabId = null;
-                              mountedNode = null;
-                            }
-                          }}
-                          src={targetUrl}
-                          desktop={{ allowsBackForwardNavigationGestures: true }}
-                          ios={{ allowsBackForwardNavigationGestures: true }}
-                          style={{ flex: 1, minHeight: 0 }}
-                          onLoadStart={(nav) => onWebNavigation(mountedTabId, nav, true)}
-                          onLoad={(nav) => onWebNavigation(mountedTabId, nav, false)}
-                          onNavigationStateChange={(nav) => onWebNavigation(mountedTabId, nav)}
-                          onError={({ message }) => {
-                            state.set(
-                              setTabError(state(), mountedTabId, message || t('loadErrorTitle')),
-                            );
-                          }}
-                        />
-                      );
-                    }}
-                  </Each>
+                  <If when={webViewSupport() === 'available'}>
+                    <Each of={webViewKey() ? [webViewKey()] : []} key={(k) => k}>
+                      {() => {
+                        const mountedTab = untracked(activeTab);
+                        const mountedTabId = mountedTab.id;
+                        const targetUrl = resolveMountedTabUrl(mountedTab);
+                        if (!targetUrl) return <View style={{ flex: 1, minHeight: 0 }} />;
+                        let mountedNode: WebViewRef | null = null;
+                        cleanup(() => {
+                          if (mountedNode && webViewRef === mountedNode) {
+                            webViewRef = null;
+                            webViewTabId = null;
+                          }
+                          mountedNode = null;
+                        });
+                        return (
+                          <WebView
+                            ref={(node: WebViewRef | null) => {
+                              if (node) {
+                                mountedNode = node;
+                                webViewRef = node;
+                                webViewTabId = mountedTabId;
+                              } else if (mountedNode && webViewRef === mountedNode) {
+                                webViewRef = null;
+                                webViewTabId = null;
+                                mountedNode = null;
+                              }
+                            }}
+                            src={targetUrl}
+                            incognito
+                            desktop={{ allowsBackForwardNavigationGestures: true }}
+                            ios={{ allowsBackForwardNavigationGestures: true }}
+                            style={{ flex: 1, minHeight: 0 }}
+                            onLoadStart={(nav) => onWebNavigation(mountedTabId, nav, true)}
+                            onLoad={(nav) => onWebNavigation(mountedTabId, nav, false)}
+                            onNavigationStateChange={(nav) => onWebNavigation(mountedTabId, nav)}
+                            onError={({ message }) => {
+                              setState(
+                                setTabError(state(), mountedTabId, message || t('loadErrorTitle')),
+                              );
+                            }}
+                          />
+                        );
+                      }}
+                    </Each>
+                  </If>
                 }
               >
                 {/* Clean inline error state */}
@@ -974,7 +975,9 @@ export function BrowserStageView(props: {
                   {activeTab().url ?? activeTab().requestedUrl ?? ''}
                 </Text>
                 <Text style={{ ...captionTextStyle, color: colors.secondary }}>
-                  {t('terminalUnsupportedTitle')} — {t('terminalUnsupportedHint')}
+                  {isTerminal()
+                    ? `${t('terminalUnsupportedTitle')} — ${t('terminalUnsupportedHint')}`
+                    : `${t('webviewUnavailableTitle')} — ${t('webviewUnavailableHint')}`}
                 </Text>
                 <View style={{ flexDirection: 'row', gap: 8, paddingTop: 4 }}>
                   <Button

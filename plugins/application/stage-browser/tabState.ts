@@ -42,6 +42,8 @@ export interface BrowserTab {
   readonly loading: boolean;
   readonly nativeCanGoBack: boolean;
   readonly nativeCanGoForward: boolean;
+  /** Direction of an in-flight native WebView goBack/goForward step awaiting its load callback. */
+  readonly pendingHistoryStep?: 'back' | 'forward' | null;
   readonly error: string | null;
   /** Monotonic access sequence used for deterministic LRU eviction of inactive tabs at MAX_BROWSER_TABS. */
   readonly lastAccessedAt: number;
@@ -81,9 +83,18 @@ function makeTab(id: string, url: string | null, accessSeq: number, title?: stri
     loading: false,
     nativeCanGoBack: false,
     nativeCanGoForward: false,
+    pendingHistoryStep: null,
     error: null,
     lastAccessedAt: accessSeq,
   };
+}
+
+/**
+ * Resolves the URL a freshly mounted WebView should load for a tab,
+ * preserving the latest in-page navigation (`tab.url`) over the initial `requestedUrl`.
+ */
+export function resolveMountedTabUrl(tab: Pick<BrowserTab, 'url' | 'requestedUrl'>): string | null {
+  return tab.url ?? tab.requestedUrl;
 }
 
 export function createInitialBrowserState(
@@ -158,14 +169,32 @@ export function openTab(
 export function selectTab(state: BrowserState, tabId: string): BrowserState {
   if (state.activeTabId === tabId) return state;
   if (!state.tabs.some((tab) => tab.id === tabId)) return state;
+  const previousActiveId = state.activeTabId;
   const nextAccess = state.accessSeq + 1;
   return {
     ...state,
     activeTabId: tabId,
     accessSeq: nextAccess,
-    tabs: state.tabs.map((tab) =>
-      tab.id === tabId ? { ...tab, lastAccessedAt: nextAccess } : tab,
-    ),
+    tabs: state.tabs.map((tab) => {
+      if (tab.id === tabId) {
+        return {
+          ...tab,
+          lastAccessedAt: nextAccess,
+          nativeCanGoBack: false,
+          nativeCanGoForward: false,
+          pendingHistoryStep: null,
+        };
+      }
+      if (tab.id === previousActiveId) {
+        return {
+          ...tab,
+          nativeCanGoBack: false,
+          nativeCanGoForward: false,
+          pendingHistoryStep: null,
+        };
+      }
+      return tab;
+    }),
   };
 }
 
@@ -269,6 +298,7 @@ export function navigateTab(
       loading: true,
       nativeCanGoBack: false,
       nativeCanGoForward: false,
+      pendingHistoryStep: null,
       error: null,
       lastAccessedAt: nextAccess,
     };
@@ -279,6 +309,16 @@ export function navigateTab(
     ok: true,
     url: validation.url,
   };
+}
+
+export function beginNativeHistoryStep(
+  state: BrowserState,
+  tabId: string,
+  direction: 'back' | 'forward',
+): BrowserState {
+  return updateTabById(state, tabId, (tab) =>
+    tab.pendingHistoryStep === direction ? tab : { ...tab, pendingHistoryStep: direction },
+  );
 }
 
 export function goBackInHistory(
@@ -301,6 +341,7 @@ export function goBackInHistory(
     loading: true,
     nativeCanGoBack: false,
     nativeCanGoForward: false,
+    pendingHistoryStep: null,
     error: null,
   }));
   return { state: nextState, navigatedUrl: targetUrl };
@@ -326,6 +367,7 @@ export function goForwardInHistory(
     loading: true,
     nativeCanGoBack: false,
     nativeCanGoForward: false,
+    pendingHistoryStep: null,
     error: null,
   }));
   return { state: nextState, navigatedUrl: targetUrl };
@@ -386,15 +428,42 @@ export function syncWebViewNavigation(
     let nextUrl = tab.url;
     let nextHistory = tab.history;
     let nextHistoryIndex = tab.historyIndex;
+    let nextPendingStep = tab.pendingHistoryStep ?? null;
 
     if (typeof patch.url === 'string' && patch.url.trim()) {
       const validated = validateStrictHttpUrl(patch.url);
       if (validated.ok) {
         nextUrl = validated.url;
-        const pushed = pushHistory(tab.history, tab.historyIndex, validated.url);
-        nextHistory = pushed.history;
-        nextHistoryIndex = pushed.historyIndex;
+        const currentUrl = tab.historyIndex >= 0 ? tab.history[tab.historyIndex] : undefined;
+        const prevUrl = tab.historyIndex > 0 ? tab.history[tab.historyIndex - 1] : undefined;
+        const fwdUrl =
+          tab.historyIndex >= 0 && tab.historyIndex + 1 < tab.history.length
+            ? tab.history[tab.historyIndex + 1]
+            : undefined;
+
+        if (currentUrl === validated.url) {
+          if (patch.loading === false) nextPendingStep = null;
+        } else if (
+          (nextPendingStep === 'back' && prevUrl === validated.url) ||
+          (nextPendingStep === null && prevUrl === validated.url && patch.canGoForward === true)
+        ) {
+          nextHistoryIndex = tab.historyIndex - 1;
+          nextPendingStep = null;
+        } else if (
+          (nextPendingStep === 'forward' && fwdUrl === validated.url) ||
+          (nextPendingStep === null && fwdUrl === validated.url && patch.canGoBack === true)
+        ) {
+          nextHistoryIndex = tab.historyIndex + 1;
+          nextPendingStep = null;
+        } else {
+          const pushed = pushHistory(tab.history, tab.historyIndex, validated.url);
+          nextHistory = pushed.history;
+          nextHistoryIndex = pushed.historyIndex;
+          nextPendingStep = null;
+        }
       }
+    } else if (patch.loading === false) {
+      nextPendingStep = null;
     }
 
     const nextTitle =
@@ -413,6 +482,7 @@ export function syncWebViewNavigation(
       nativeCanGoBack: typeof patch.canGoBack === 'boolean' ? patch.canGoBack : tab.nativeCanGoBack,
       nativeCanGoForward:
         typeof patch.canGoForward === 'boolean' ? patch.canGoForward : tab.nativeCanGoForward,
+      pendingHistoryStep: nextPendingStep,
       error: patch.loading ? null : tab.error,
     };
   });

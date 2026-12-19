@@ -93,8 +93,21 @@ test('stage-browser JS host exposes BrowserOpen toolProvider and control bridge'
     assert.equal(polled.requests[0].sessionId, 'sess-42');
 
     const snap = await exports.control.service.snapshot();
+    assert.equal(typeof snap.bootId, 'string');
+    assert.ok(snap.bootId.length > 0);
     assert.equal(snap.seq, 1);
     assert.equal(snap.requests.length, 1);
+
+    // Without any active UI waiter (waiterCount === 0), openedInStage must be false (queued: true)
+    const queuedOnly = await exports.tools.service.callTool({
+      name: STAGE_BROWSER_OPEN_TOOL_NAME,
+      arguments: { url: 'https://example.com/queued' },
+      sessionId: 'sess-42',
+    });
+    assert.equal(queuedOnly.isError, false);
+    assert.equal(queuedOnly.content.ok, true);
+    assert.equal(queuedOnly.content.openedInStage, false);
+    assert.equal(queuedOnly.content.queued, true);
   } finally {
     await close();
   }
