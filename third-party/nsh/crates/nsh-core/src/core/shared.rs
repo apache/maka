@@ -1741,10 +1741,16 @@ impl<M: TextEngine> Core<M> {
             .map(|(_, _, k)| self.nodes[k as usize].id)
     }
 
-    pub(super) fn dialog_zoom_target(&self, name: &str, dialog: NodeId) -> Option<NodeId> {
+    pub(super) fn dialog_zoom_target(
+        &self,
+        name: &str,
+        scope: Option<&str>,
+        dialog: NodeId,
+    ) -> Option<NodeId> {
         self.shared.views.iter().find_map(|(&k, shared)| {
             (shared.key.as_deref() == Some(name)
                 && self.shared_root(k) == dialog
+                && self.shared_scope(k).map(|s| &**s) == scope
                 && self.window_frame_unclipped(k).is_some())
             .then(|| self.nodes[k as usize].id)
         })

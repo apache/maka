@@ -24,9 +24,7 @@ use nsh_core::{
     platform::Os,
 };
 use objc2::{ProtocolType, msg_send};
-use objc2_app_kit::{
-    NSEvent, NSEventModifierFlags, NSTextInputClient, NSTextView, NSView, NSWindow,
-};
+use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSTextInputClient, NSView, NSWindow};
 use objc2_foundation::NSObjectProtocol;
 
 use crate::surface::Surface;
@@ -130,32 +128,6 @@ pub(crate) fn fires_now(surface: &Rc<Surface>, event: &NSEvent) -> bool {
         return false;
     }
     let ctrl_for_command = surface.environment.get().ctrl_for_command;
-    if let Some(keystroke) = stroke
-        && focus.editing
-        && crate::text::can_copy(surface)
-    {
-        let field_selected = crate::popup::focus_window(&window)
-            .firstResponder()
-            .is_some_and(|r| {
-                r.downcast_ref::<NSTextView>()
-                    .is_some_and(|v| v.selectedRange().length > 0)
-            });
-        if !field_selected {
-            let m = keystroke.modifiers;
-            let is_copy = keystroke.key == Key::Char('c')
-                && !m.alt
-                && !m.shift
-                && ((m.cmd && !m.ctrl) || (ctrl_for_command && m.ctrl && !m.cmd));
-            if is_copy {
-                return crate::text::copy(surface);
-            }
-            if keystroke.key == Key::Escape && m == Modifiers::default() {
-                crate::text::clear(surface);
-                return true;
-            }
-            crate::text::clear(surface);
-        }
-    }
     let repeat = event.isARepeat();
     let found = match stroke {
         Some(keystroke) => {
@@ -183,16 +155,35 @@ pub(crate) fn fires_now(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     if around()
         && let Some(keystroke) = stroke
     {
+        let m = keystroke.modifiers;
+        if keystroke.key == Key::Escape && m == Modifiers::default() {
+            crate::text::clear(surface);
+            return true;
+        }
+        if ctrl_for_command
+            && keystroke.key == Key::Char('c')
+            && m.ctrl
+            && !m.cmd
+            && !m.alt
+            && !m.shift
+        {
+            return crate::text::copy(surface);
+        }
         let fires = matches!(found, nsh_core::keymap::KeyMatch::Fire(_));
-        if fires && let Some(act) = text_command(keystroke) {
+        let around_cmd = if ctrl_for_command {
+            None
+        } else {
+            text_command(keystroke)
+        };
+        if fires && let Some(act) = around_cmd {
             act(surface);
             return true;
         }
         let edits = match found.fired() {
             Some(id) => table.bindings().iter().any(|b| b.id == id && b.for_focus),
-            None => !keystroke.modifiers.holds_shortcut(),
+            None => !m.holds_shortcut(),
         };
-        if edits && text_command(keystroke).is_none() {
+        if edits && around_cmd.is_none() {
             crate::text::clear(surface);
         }
     }
@@ -399,6 +390,13 @@ fn secure_focus(window: &NSWindow) -> bool {
 /// Where the keyboard focus is: `Some(true)` in a text input or hosted
 /// view of the surface (an AppKit view of its own), `Some(false)` on one
 /// of nsh's views or nowhere, `None` in another surface's views.
+pub(crate) fn belongs_to_surface(surface: &Surface, window: &NSWindow) -> bool {
+    let Some(root) = crate::window::root_in(surface, window) else {
+        return false;
+    };
+    editing(window, &root).is_some()
+}
+
 fn editing(window: &NSWindow, root: &crate::view::NshView) -> Option<bool> {
     let Some(responder) = crate::popup::focus_window(window).firstResponder() else {
         return Some(false);

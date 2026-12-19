@@ -1063,17 +1063,21 @@ impl Visual {
             {
                 native.set_glass_overflow(overflow);
             }
-            if b.is_glass && !overflow {
-                let key = GlassCornerKey::from_radii(corners.raw, corners.fitted);
+            if b.is_glass {
+                let key = if overflow {
+                    GlassCornerKey::Uniform(0.0)
+                } else {
+                    GlassCornerKey::from_radii(corners.raw, corners.fitted)
+                };
                 if b.glass_corners != Some(key) && set_glass_corners(&b.view, key) {
                     if b.mask.take().is_some() {
                         b.view.setMaskView(None);
                     }
-                    b.view.setClipsToBounds(true);
                     b.glass_corners = Some(key);
                 }
-            } else if b.is_glass && overflow {
-                b.glass_corners = None;
+                if b.glass_corners.is_some() {
+                    b.view.setClipsToBounds(!overflow);
+                }
             }
             if b.glass_corners.is_none() {
                 let layer = b.view.layer();
@@ -1600,6 +1604,81 @@ mod tests {
         let backdrop = backdrop_of(&host);
         backdrop.layoutIfNeeded();
         assert_eq!(corners_of(&backdrop), [0.0, 0.0, 0.0, 0.0]);
+
+        // 8. Glass container transitioning between rounded, zero-radius overflow=visible,
+        //    and zero-radius overflow=hidden clears UICornerConfiguration and updates clipping.
+        let make_container = |r: f32, overflow_hidden: bool| ViewStyle {
+            glass_container_spacing: px(16.0),
+            overflow_hidden,
+            corner_radius: nsh_core::Corners {
+                top_left: Some(px(r)),
+                top_right: Some(px(r)),
+                bottom_right: Some(px(r)),
+                bottom_left: Some(px(r)),
+            },
+            ..ViewStyle::default()
+        };
+        let mut cdecor = crate::decor::Decor::default();
+        let chost = UIView::new(mtm);
+        chost.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(200.0, 44.0)));
+        cdecor.apply(
+            &chost,
+            Kind::View,
+            &make_container(12.0, true),
+            Color::TRANSPARENT,
+            mtm,
+        );
+        let cb = backdrop_of(&chost);
+        cb.layoutIfNeeded();
+        assert_eq!(corners_of(&cb), [12.0, 12.0, 12.0, 12.0]);
+        assert!(cb.clipsToBounds());
+
+        cdecor.apply(
+            &chost,
+            Kind::View,
+            &make_container(0.0, false),
+            Color::TRANSPARENT,
+            mtm,
+        );
+        let cb = backdrop_of(&chost);
+        cb.layoutIfNeeded();
+        assert_eq!(corners_of(&cb), [0.0, 0.0, 0.0, 0.0]);
+        assert!(!cb.clipsToBounds());
+
+        cdecor.apply(
+            &chost,
+            Kind::View,
+            &make_container(0.0, true),
+            Color::TRANSPARENT,
+            mtm,
+        );
+        let cb = backdrop_of(&chost);
+        cb.layoutIfNeeded();
+        assert_eq!(corners_of(&cb), [0.0, 0.0, 0.0, 0.0]);
+        assert!(cb.clipsToBounds());
+
+        cdecor.apply(
+            &chost,
+            Kind::View,
+            &make_container(0.0, false),
+            Color::TRANSPARENT,
+            mtm,
+        );
+        let cb = backdrop_of(&chost);
+        cb.layoutIfNeeded();
+        assert!(!cb.clipsToBounds());
+
+        cdecor.apply(
+            &chost,
+            Kind::View,
+            &make_container(12.0, true),
+            Color::TRANSPARENT,
+            mtm,
+        );
+        let cb = backdrop_of(&chost);
+        cb.layoutIfNeeded();
+        assert_eq!(corners_of(&cb), [12.0, 12.0, 12.0, 12.0]);
+        assert!(cb.clipsToBounds());
     }
 
     /// Plain `backdropFilter: blur(...)` views (without `UIGlassEffect`) keep

@@ -153,7 +153,10 @@ pub(crate) fn install(surface: &Rc<Surface>) {
 /// The monitor's decision: whether `event` is consumed.
 fn press(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
-        return matches!(event.r#type(), NSEventType::KeyDown | NSEventType::KeyUp);
+        return event
+            .window(surface.mtm)
+            .is_some_and(|w| crate::keymap::belongs_to_surface(surface, &w))
+            && matches!(event.r#type(), NSEventType::KeyDown | NSEventType::KeyUp);
     }
     match event.r#type() {
         NSEventType::KeyDown => {

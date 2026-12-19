@@ -1375,8 +1375,8 @@ mod tests {
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let viewport = CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 100.0));
         let host = UIView::initWithFrame(UIView::alloc(mtm), viewport);
-        host.addSubview(&crate::native_view::scroll_view(mtm));
-        let scroll = crate::mount::first_scroll_view(&host).unwrap();
+        let scroll = crate::native_view::scroll_view(mtm);
+        host.addSubview(&scroll);
         scroll.setFrame(viewport);
         scroll.setContentSize(CGSize::new(500.0, 500.0));
         let content = UIView::new(mtm);

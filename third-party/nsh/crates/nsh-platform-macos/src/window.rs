@@ -1545,7 +1545,6 @@ fn apply_request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
 /// `id` is ordered out, one in full screen once it has left full screen
 /// ([`crate::window_state::hide`]), so its space does not stay behind.
 pub(crate) fn hide(surface: &Surface, id: NodeId, window: &NSWindow) {
-    crate::input::window_hidden(surface, id);
     if let Some(w) = surface.windows.borrow().get(&id) {
         w.showing.set(Showing::Done);
     }
@@ -2638,8 +2637,6 @@ fn main_close_press(surface: &Surface, reason: CloseReason) -> bool {
         });
     });
     if !sent.get() {
-        // No app to decide against closing: `closeOnPress` is the app's say.
-        held.pending_close.set(Some((serial, true)));
         // Out of windowShouldClose: before the close's own callbacks run.
         DispatchQueue::main().exec_async(move || complete_close(key, serial));
     } else if close {

@@ -147,29 +147,6 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The active locale changed: rebuild every text and input block's
-    /// AttributedText and InputConfig with the new locale so platform text
-    /// engines re-shape locale-dependent glyphs (such as CJK Han variants).
-    pub(super) fn locale_changed(&mut self) {
-        self.fonts_changed();
-        let blocks: Vec<(Key, Kind)> = self
-            .nodes
-            .iter()
-            .filter(|(_, n)| {
-                matches!(n.kind, Kind::Text | Kind::Input) && !n.inline && n.layout.is_some()
-            })
-            .map(|(k, n)| (k as Key, n.kind))
-            .collect();
-        for (key, kind) in blocks {
-            if kind == Kind::Text {
-                self.mark(key, dirty::TEXT_BUILD);
-            } else {
-                self.measure_input(key);
-                self.mark(key, dirty::INPUT);
-            }
-        }
-    }
-
     /// The platform's views must get everything again, as new views do, and
     /// text is measured again: the unit the platform converted the values
     /// with changed (Android's density). The views stay, scrolled where they

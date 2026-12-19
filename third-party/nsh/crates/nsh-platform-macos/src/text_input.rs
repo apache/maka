@@ -6729,7 +6729,7 @@ fn focused_editor_in(
     surface: &Surface,
     window: &objc2_app_kit::NSWindow,
 ) -> Option<(NshView, Rc<InputState>, Retained<NSTextView>)> {
-    let responder = window.firstResponder()?;
+    let responder = crate::popup::focus_window(window).firstResponder()?;
     let object: &AnyObject = &responder;
     let cx = if let Some(area) = object.downcast_ref::<TextArea>() {
         area.ivars().get().cloned()
@@ -6748,9 +6748,7 @@ fn focused_editor_in(
     if owner_surface.key() != surface.key()
         || !input.focused.get()
         || !view.can_reach()
-        || !view
-            .ns()
-            .isDescendantOf(&crate::navigation::focus_scope_of(surface, window))
+        || !view.is_within(&crate::navigation::focus_scope_of(surface, window))
     {
         return None;
     }
@@ -6809,6 +6807,7 @@ pub(crate) fn wants_text(surface: &Surface) -> bool {
 enum Held {
     NsKey(Retained<NSEvent>),
     MenuPaste {
+        window: Retained<objc2_app_kit::NSWindow>,
         plain: bool,
     },
     #[cfg(any(feature = "dev", feature = "terminal"))]
@@ -7011,14 +7010,20 @@ fn queue_if_unsettled(surface: &Surface, operation: impl FnOnce() -> Held) -> bo
 }
 
 fn hold_menu_paste(cx: &Ctx, plain: bool) -> bool {
-    let Some((surface, _, _)) = cx.get() else {
+    let Some((surface, view, _)) = cx.get() else {
         return false;
     };
-    queue_if_unsettled(&surface, || Held::MenuPaste { plain })
+    let Some(window) = view.ns().window() else {
+        return false;
+    };
+    queue_if_unsettled(&surface, || Held::MenuPaste { window, plain })
 }
 
-fn replay_menu_paste(surface: &Surface, plain: bool) {
-    let Some((_, _, editor)) = focused_editor(surface) else {
+fn replay_menu_paste(surface: &Surface, window: &objc2_app_kit::NSWindow, plain: bool) {
+    if crate::window::root_in(surface, window).is_none() {
+        return;
+    }
+    let Some((_, _, editor)) = focused_editor_in(surface, window) else {
         return;
     };
     with_replaying(surface, || {
@@ -7098,7 +7103,7 @@ fn replay_nsevent(surface: &Rc<Surface>, event: &NSEvent) {
                 return;
             }
             if !flags.intersects(NSEventModifierFlags::Control | NSEventModifierFlags::Option)
-                && let Some((_, input, editor)) = focused_editor(surface)
+                && let Some((_, input, editor)) = focused_editor_in(surface, &window)
                 && let Some(chars) = event.charactersIgnoringModifiers()
             {
                 let key = chars.to_string();
@@ -7275,7 +7280,7 @@ fn flush_pending(surface: &Rc<Surface>) {
         }
         match next {
             Held::NsKey(event) => replay_nsevent(surface, &event),
-            Held::MenuPaste { plain } => replay_menu_paste(surface, plain),
+            Held::MenuPaste { window, plain } => replay_menu_paste(surface, &window, plain),
             #[cfg(any(feature = "dev", feature = "terminal"))]
             Held::Paste { window, content } => {
                 with_replaying(surface, || {

@@ -2062,34 +2062,22 @@ pub(crate) fn key_now(surface: &Rc<Surface>, event: KeyEvent) -> bool {
         return event.vk == VK_MENU && input.alt_combo.replace(false);
     }
     let window = surface.input_root().id();
-    if !MODIFIER_KEYS.contains(&event.vk)
+    let m = event.modifiers;
+    if event.vk == 0x1B
+        && !m.ctrl
+        && !m.alt
+        && !m.shift
+        && !m.meta
         && crate::text_input::focused_in(surface, window).is_some()
         && !crate::text_input::focused_has_selection(surface)
+        && !crate::text_input::composing_focused_in(surface, window)
         && (crate::text::has_selection(surface) || crate::selectable_view::has_selection(surface))
+        && (crate::text::key(surface, &event) || crate::selectable_view::key(surface, &event))
     {
-        let m = event.modifiers;
-        let is_copy =
-            m.ctrl && !m.alt && !m.meta && (event.vk == 0x43 || (event.vk == 0x2D && !m.shift));
-        let is_escape = event.vk == 0x1B
-            && !m.ctrl
-            && !m.alt
-            && !m.shift
-            && !m.meta
-            && !crate::text_input::composing_focused_in(surface, window);
-        if is_copy && crate::keymap::for_focus_copy(surface, &event) {
-            return true;
+        if event.translated {
+            crate::keymap::drop_char(surface, window);
         }
-        if is_copy || is_escape {
-            if crate::text::key(surface, &event) || crate::selectable_view::key(surface, &event) {
-                if event.translated {
-                    crate::keymap::drop_char(surface, window);
-                }
-                return true;
-            }
-        } else {
-            crate::text::clear_surface(surface);
-            crate::selectable_view::clear_surface(surface);
-        }
+        return true;
     }
     if !MODIFIER_KEYS.contains(&event.vk) {
         surface.chrome.context_area.take();
@@ -4756,11 +4744,67 @@ mod tests {
             ));
             assert_eq!(surface.events_sent(), sent_before_copy);
 
-            // With a `for_focus` `ctrl+c` binding (as Terminal registers for SIGINT),
-            // Ctrl+Shift+C must copy the selection without clearing it or firing `ctrl+c`,
-            // while plain Ctrl+C still fires the focused binding.
+            // An explicit app Ctrl+Shift+C shortcut fires even with external text selected
+            // (nsh#6759), while an unmatched Ctrl+Shift+C copies the selection without clearing it.
             surface.record_events();
             surface.take_events();
+            crate::keymap::set(
+                &surface,
+                std::sync::Arc::new(nsh_core::keymap::Keymap::new(vec![
+                    nsh_core::keymap::KeyBinding::new(
+                        2,
+                        nsh_core::keymap::Keystroke::parse(
+                            "ctrl+c",
+                            nsh_core::platform::Os::Windows,
+                        )
+                        .unwrap(),
+                        nsh_core::keymap::When::Always,
+                        false,
+                    )
+                    .focus_keys(true),
+                    nsh_core::keymap::KeyBinding::new(
+                        3,
+                        nsh_core::keymap::Keystroke::parse(
+                            "ctrl+shift+c",
+                            nsh_core::platform::Os::Windows,
+                        )
+                        .unwrap(),
+                        nsh_core::keymap::When::Always,
+                        false,
+                    ),
+                ])),
+            );
+            assert!(key(
+                &surface,
+                KeyEvent::synthetic(
+                    0x43,
+                    true,
+                    false,
+                    Modifiers {
+                        ctrl: true,
+                        shift: true,
+                        ..Default::default()
+                    }
+                )
+            ));
+            assert_eq!(
+                surface.take_events(),
+                vec![(
+                    ROOT_ID,
+                    EventKind::KeyCommand,
+                    EventPayload::Value(PayloadValue::Number(3.0)),
+                )],
+                "explicit app Ctrl+Shift+C must fire with external text selected"
+            );
+            assert!(
+                crate::text::has_selection(&surface)
+                    || crate::selectable_view::has_selection(&surface),
+                "app Ctrl+Shift+C must preserve the selection"
+            );
+
+            // Without a Ctrl+Shift+C binding, Ctrl+Shift+C copies the external selection;
+            // plain Ctrl+C also copies the external selection (nsh#6680) until Escape clears it,
+            // after which plain Ctrl+C reaches the focused binding.
             crate::keymap::set(
                 &surface,
                 std::sync::Arc::new(nsh_core::keymap::Keymap::new(vec![
@@ -4811,6 +4855,31 @@ mod tests {
                     }
                 )
             ));
+            assert!(
+                surface.take_events().is_empty(),
+                "plain Ctrl+C copies external selection over the focused binding (nsh#6680)"
+            );
+            assert!(key(
+                &surface,
+                KeyEvent::synthetic(0x1B, true, false, Modifiers::default())
+            ));
+            assert!(
+                !crate::text::has_selection(&surface)
+                    && !crate::selectable_view::has_selection(&surface),
+                "bare Escape clears the external selection"
+            );
+            assert!(key(
+                &surface,
+                KeyEvent::synthetic(
+                    0x43,
+                    true,
+                    false,
+                    Modifiers {
+                        ctrl: true,
+                        ..Default::default()
+                    }
+                )
+            ));
             assert_eq!(
                 surface.take_events(),
                 vec![(
@@ -4818,7 +4887,7 @@ mod tests {
                     EventKind::KeyCommand,
                     EventPayload::Value(PayloadValue::Number(2.0)),
                 )],
-                "plain Ctrl+C must still reach the focused ctrl+c binding"
+                "after Escape clears external selection, plain Ctrl+C fires the focused binding"
             );
 
             assert!(key(

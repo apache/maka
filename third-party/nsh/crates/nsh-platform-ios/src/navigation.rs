@@ -1715,7 +1715,9 @@ define_class!(
             // A swipe back that the user cancels ends without `didShow`, so the
             // bar has to be put back where the stack now says it belongs once
             // the interaction ends (a completed one lands on the same value).
-            if nav.tabBarController().is_none()
+            if !nav
+                .tabBarController()
+                .is_some_and(|tabs| crate::tab_view::is_ours(&tabs))
                 && let Some(coordinator) = nav.transitionCoordinator()
             {
                 let nav = unsafe {
@@ -3207,7 +3209,10 @@ fn hides_bar(nav: &UINavigationController) -> bool {
 /// `sync_bottom_bar` for a stack that did not move. The app owns its
 /// independent `hidden` prop throughout both paths.
 fn update_bottom_bar(nav: &UINavigationController, update: BottomBarUpdate) {
-    if let Some(tabs) = nav.tabBarController() {
+    if let Some(tabs) = nav
+        .tabBarController()
+        .filter(|tabs| crate::tab_view::is_ours(tabs))
+    {
         crate::tab_view::update_navigation(tabs, nav, update);
         return;
     }

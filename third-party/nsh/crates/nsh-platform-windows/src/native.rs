@@ -873,17 +873,19 @@ pub(crate) fn component_at(surface: &Surface, owner: HWND, at: POINT) -> Option<
     })
 }
 
-/// The window that receives keyboard focus back from a hosted child when a
-/// dialog or modal is presented over `window` (`ROOT_ID` for the main window,
-/// or an app window's root id), given the thread's currently focused `focus`.
-#[cfg(test)]
-fn keyboard_target(surface: &Surface, window: NodeId, focus: HWND) -> Option<HWND> {
+fn keyboard_hwnd(surface: &Surface, window: NodeId) -> Option<HWND> {
     let hwnd = if window == nsh_core::ROOT_ID {
         surface.hwnd()
     } else {
-        crate::app_window::hwnd_of(surface, window).unwrap_or_default()
+        crate::app_window::hwnd_of(surface, window)?
     };
-    if hwnd.is_invalid() || focus.is_invalid() || focus == hwnd {
+    (!hwnd.is_invalid()).then_some(hwnd)
+}
+
+#[cfg(test)]
+fn keyboard_target(surface: &Surface, window: NodeId, focus: HWND) -> Option<HWND> {
+    let hwnd = keyboard_hwnd(surface, window)?;
+    if focus.is_invalid() || focus == hwnd {
         return None;
     }
     // SAFETY: plain window-hierarchy query on live windows of this thread.
@@ -895,10 +897,8 @@ fn keyboard_target(surface: &Surface, window: NodeId, focus: HWND) -> Option<HWN
 /// that had the focus gives it back to `window`'s HWND, as a web view
 /// resigns first responder when something is presented over it.
 pub(crate) fn take_keyboard(surface: &Surface, window: NodeId) {
-    let hwnd = if window == nsh_core::ROOT_ID {
-        surface.hwnd()
-    } else {
-        crate::app_window::hwnd_of(surface, window).unwrap_or_else(|| surface.hwnd())
+    let Some(hwnd) = keyboard_hwnd(surface, window) else {
+        return;
     };
     crate::window::reclaim_keyboard(hwnd);
 }

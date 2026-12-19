@@ -2530,9 +2530,6 @@ impl<M: TextEngine> Core<M> {
             self.localize_platform();
             self.update_shaping_locale();
         }
-        if locale_changed {
-            self.locale_changed();
-        }
         // A main window that keeps its placement saves it as it changes.
         if let Some(state) = environment.window_state {
             self.keep_window_placement(crate::ROOT_ID, &state);

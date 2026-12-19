@@ -99,11 +99,6 @@ impl<M: TextEngine> Core<M> {
         }
         let hidden = hidden || self.layout.displays_none(layout);
         if hidden {
-            // Cells keep independent layout caches. Re-emit their descendants
-            // when shown again, even if their measured size has not changed.
-            if self.nodes[key as usize].kind == Kind::Cell {
-                self.nodes[key as usize].relaid = true;
-            }
             self.layout.emitted(layout);
             self.nodes[key as usize].emitted = None;
             if self.nodes[key as usize].rare().follow.is_some() {

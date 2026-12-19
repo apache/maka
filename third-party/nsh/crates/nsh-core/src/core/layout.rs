@@ -683,7 +683,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(name) = root.zoom_transition.as_deref() {
             let scope = self.shared_scope(key).map(|s| &**s);
             config.zoom_source = self.shared_source(name, scope, key);
-            config.zoom_target = self.dialog_zoom_target(name, self.nodes[key as usize].id);
+            config.zoom_target = self.dialog_zoom_target(name, scope, self.nodes[key as usize].id);
         }
         config
     }

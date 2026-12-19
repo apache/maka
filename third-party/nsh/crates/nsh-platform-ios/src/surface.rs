@@ -1753,9 +1753,6 @@ fn bottom_overlap(bounds: CGRect, frame: CGRect) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use objc2_core_foundation::CGPoint;
-
-    use super::*;
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
         CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))

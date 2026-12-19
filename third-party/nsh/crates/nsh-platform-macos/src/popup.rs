@@ -261,9 +261,6 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
     panel.setFloatingPanel(false);
     panel.setBecomesKeyOnlyIfNeeded(true);
     panel.setAcceptsMouseMovedEvents(true);
-    if view.state().props().pointer_events == nsh_core::PointerEvents::None {
-        panel.setIgnoresMouseEvents(true);
-    }
     panel.setCollectionBehavior(
         NSWindowCollectionBehavior::Transient
             | NSWindowCollectionBehavior::IgnoresCycle
@@ -407,11 +404,6 @@ fn place(popup: &Popup) {
     popup.host.setBoundsOrigin(area.origin);
     if !holds(&popup.host, &popup.view) {
         popup.host.addSubview(popup.view.ns());
-    }
-    if popup.view.state().props().pointer_events == nsh_core::PointerEvents::None
-        && !popup.panel.ignoresMouseEvents()
-    {
-        popup.panel.setIgnoresMouseEvents(true);
     }
 }
 

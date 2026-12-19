@@ -2057,7 +2057,6 @@
     "crates/nsh-platform-tui/src/palette.rs": "a4a31bd3854a4084cf8c5a17fcd852f0d3f2b32ad7c9ba7144e18cd48f0a6fb8",
     "crates/nsh-platform-tui/src/perf.rs": "5aca52a0e241d9f48f9c4a24fcfd7e6b08d2fa8cbf3cd53e402631684be02b40",
     "crates/nsh-platform-tui/src/perf/output.rs": "3da48580d05cacd4a85b0b41bc263b25df7516f040bcda603ec2221eaf906b69",
-    "crates/nsh-platform-tui/src/protocol.rs": "ce736d1a6260f8dedc8b39b264f43f07231c68623a647db016d2b03012b9d11e",
     "crates/nsh-platform-tui/src/render.rs": "ad5d038bccf1411966a74df34fcd2a1cbc8e48005406e179ab89203437f570b2",
     "crates/nsh-platform-tui/src/run.rs": "37932b79d1927ee045deab6c21750cefc119dc6ab7fa37384b57292c7ea01bd8",
     "crates/nsh-platform-tui/src/scrollbar.rs": "d6daf2252721f921f0939d6ca1449ca0a5110b01f0f711adf96a43f8ca0b6626",
@@ -12539,10 +12538,6 @@
     "crates/nsh-platform-tui/src/perf/output.rs": {
       "repository": "https://github.com/longbridge/nsh",
       "revision": "d01cd3cce6645391c65a379d6230c2d2e651d55f"
-    },
-    "crates/nsh-platform-tui/src/protocol.rs": {
-      "repository": "https://github.com/M4n5ter/nsh",
-      "revision": "de176695240d550f2b303643b8019146c7989e7f"
     },
     "crates/nsh-platform-tui/src/render.rs": {
       "repository": "https://github.com/longbridge/nsh",

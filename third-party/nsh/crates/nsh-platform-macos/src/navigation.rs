@@ -1573,7 +1573,7 @@ pub(crate) fn focus_scope_of(
 /// Whether `view` is in the focus scope of the window it is in.
 pub(crate) fn in_focus_scope(surface: &Surface, view: &NSView) -> bool {
     view.window()
-        .is_some_and(|window| view.isDescendantOf(&focus_scope_of(surface, &window)))
+        .is_some_and(|window| crate::view::is_descendant(view, &focus_scope_of(surface, &window)))
 }
 
 /// Goes back (the newest modal, the innermost stack or the app's

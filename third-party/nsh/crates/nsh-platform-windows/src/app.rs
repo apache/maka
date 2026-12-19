@@ -616,19 +616,6 @@ impl AppView {
         crate::app_window::is_visible(&self.surface, id)
     }
 
-    /// An embedded view (not [`run_app`]'s) mounts a plain JS root in itself,
-    /// as it does a Rust app and as on macOS, rather than in an implicit
-    /// `main` window of its own (#4143). The app's `<Window>`s still open
-    /// windows.
-    fn root_context(&self) -> nsh_core::element::EngineContext {
-        let context = nsh_core::element::EngineContext::default();
-        #[cfg(feature = "js")]
-        if !self.surface.standalone.get() {
-            return nsh_engine::with_inline_root(context);
-        }
-        context
-    }
-
     /// The login item of the app this view runs: the standalone app's alone
     /// ([`run_app`]'s view, not one embedded in another app, also while the
     /// standalone app runs on this thread), when its runner says.

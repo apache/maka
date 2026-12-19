@@ -46,43 +46,6 @@ pub(crate) fn clear(surface: &Surface) {
     surface.keymap.table.borrow_mut().take();
 }
 
-/// Before copying a selection around a focused field, let the focused view's
-/// own `for_focus` copy binding (such as `RichEditor` with an active document
-/// selection) take the key. App-level shortcuts (`for_focus == false`) do not
-/// preempt a visible text selection.
-pub(crate) fn for_focus_copy(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
-    let Some(table) = surface.keymap.table.borrow().clone() else {
-        return false;
-    };
-    let Some(keystroke) = keystroke(event) else {
-        return false;
-    };
-    let window = surface.input_root().id();
-    let binding = table.bindings().iter().rev().find(|b| {
-        b.for_focus && b.in_text && b.keystroke == keystroke && b.window.is_none_or(|w| w == window)
-    });
-    let Some(binding) = binding else {
-        return false;
-    };
-    let found = match (event.repeat && !binding.repeat, binding.pass_through) {
-        (true, true) => KeyMatch::None,
-        (true, false) => KeyMatch::Held,
-        (false, true) => KeyMatch::Notify(binding.id),
-        (false, false) => KeyMatch::Fire(binding.id),
-    };
-    if let Some(id) = found.fired() {
-        surface.event(
-            ROOT_ID,
-            EventKind::KeyCommand,
-            EventPayload::Value(PayloadValue::Number(id as f64)),
-        );
-    }
-    if found.consumed() && event.translated {
-        drop_char(surface, surface.input_root().id());
-    }
-    found.consumed()
-}
-
 /// A key down: whether one of the bindings consumes it (it fired one, or,
 /// held, repeats one). A binding passing the key through fires and leaves
 /// it to the window.
@@ -119,7 +82,12 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     // bindings) makes the field's text the newer: the selection around it
     // goes.
     if keystroke.is_some() && crate::text_input::copies_around(surface, window) {
-        if matches!(found, KeyMatch::Fire(_)) && is_text_command(event) {
+        let m = event.modifiers;
+        let is_unmatched_shifted_copy =
+            found == KeyMatch::None && m.ctrl && m.shift && !m.alt && !m.meta && event.vk == 0x43;
+        if (matches!(found, KeyMatch::Fire(_)) && is_text_command(event))
+            || is_unmatched_shifted_copy
+        {
             let done =
                 crate::text::key(surface, event) || crate::selectable_view::key(surface, event);
             if done && event.translated {

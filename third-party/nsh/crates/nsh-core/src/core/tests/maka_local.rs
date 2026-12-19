@@ -2812,6 +2812,30 @@ fn a_dialog_returns_to_the_current_item_and_not_a_recycled_cell() {
     assert_eq!(pair(&c.commit().unwrap().items), Some((None, Some(6))));
     apply(&mut c, shared_view(5, 1, &frame, "two", false));
     assert_eq!(pair(&c.commit().unwrap().items), Some((Some(5), Some(6))));
+
+    // A target inside a nested different sharedScope must not match the
+    // default-scope dialog zoom.
+    apply_parts(
+        &mut c,
+        [
+            tagged(7, 4, Tag::View, &[]),
+            vec![
+                prop_op(7, Prop::SharedScope(Some("other".into()))),
+                Op::Remove {
+                    parent: 4,
+                    child: 6,
+                },
+                Op::Insert {
+                    parent: 7,
+                    child: 6,
+                    before: None,
+                },
+            ],
+        ],
+    );
+    assert_eq!(pair(&c.commit().unwrap().items), Some((Some(5), None)));
+    apply(&mut c, shared_view(8, 4, &frame, "two", false));
+    assert_eq!(pair(&c.commit().unwrap().items), Some((Some(5), Some(8))));
 }
 
 thread_local! {
