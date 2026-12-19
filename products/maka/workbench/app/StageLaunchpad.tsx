@@ -170,7 +170,11 @@ export function StageLaunchpad(props: {
       void Promise.all(
         stages.map((item) =>
           rt
-            .searchStage(item, q, { sessionId: sid, workspaceDirectory })
+            .searchStage(item, q, {
+              sessionId: sid,
+              workspaceDirectory,
+              workspaceAvailable: allowWorkspace,
+            })
             .catch(() => [] as readonly StageSearchItem[]),
         ),
       ).then((batches) => {

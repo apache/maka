@@ -26,8 +26,11 @@ import {
 } from '../../../../plugins/agent/conversations/ui/botWorkspaceUi.ts';
 import { sendReceiptFailure } from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
 import {
+  canOpenWorkspaceResource,
+  canShowWorkspaceChangesCommand,
   filterLaunchpadStages,
   isLaunchpadWorkspaceAllowed,
+  isWorkspaceStageContribution,
   parseStageUriTarget,
   WORKSPACE_FILES_PACKAGE_ID,
 } from '../app/stage/launchpadCore.ts';
@@ -251,13 +254,44 @@ test('StageLaunchpad hides workspace/files/changes/terminals for Bot sessions wh
   );
 });
 
-test('parseStageUriTarget trims surrounding whitespace and normalizes custom plugin Stage schemes', () => {
+test('workspace resource boundary and show-changes command guard block hidden-workspace sessions', () => {
+  const hideForBot = (sid) => sid === 'bot-session-1';
+  const sessions = ['bot-session-1', 'regular-session-1'];
+
+  // createResources boundary helpers: Bot session is blocked, regular session is allowed.
+  assert.equal(canOpenWorkspaceResource('bot-session-1', hideForBot), false);
+  assert.equal(canOpenWorkspaceResource(null, hideForBot), false);
+  assert.equal(canOpenWorkspaceResource('regular-session-1', hideForBot), true);
+  assert.equal(canOpenWorkspaceResource('regular-session-1'), true);
+
+  // Command palette show-changes enabled guard blocks Bot, null, and unadmitted sessions.
+  assert.equal(canShowWorkspaceChangesCommand('bot-session-1', sessions, hideForBot), false);
+  assert.equal(canShowWorkspaceChangesCommand(null, sessions, hideForBot), false);
+  assert.equal(canShowWorkspaceChangesCommand('unknown-session', sessions, hideForBot), false);
+  assert.equal(canShowWorkspaceChangesCommand('regular-session-1', sessions, hideForBot), true);
+
+  // Workspace-owned Stage identification blocks workspace-files contributions only.
+  assert.equal(
+    isWorkspaceStageContribution({ instance: { package: { id: WORKSPACE_FILES_PACKAGE_ID } } }),
+    true,
+  );
+  assert.equal(
+    isWorkspaceStageContribution({ instance: { package: { id: 'maka.notes' } } }),
+    false,
+  );
+});
+
+test('parseStageUriTarget trims whitespace and lowercases URI scheme while preserving path and query case', () => {
   assert.deepEqual(parseStageUriTarget('  product-studio://project/alpha  '), {
     uri: 'product-studio://project/alpha',
     scheme: 'product-studio',
   });
   assert.deepEqual(parseStageUriTarget('\tNOTE://daily/2026-12-19\n'), {
-    uri: 'NOTE://daily/2026-12-19',
+    uri: 'note://daily/2026-12-19',
+    scheme: 'note',
+  });
+  assert.deepEqual(parseStageUriTarget('  NOTE://Daily/MyNote-2026-12-19?Tab=Preview#SectionA  '), {
+    uri: 'note://Daily/MyNote-2026-12-19?Tab=Preview#SectionA',
     scheme: 'note',
   });
   assert.deepEqual(parseStageUriTarget('artifact://canvas/123'), {

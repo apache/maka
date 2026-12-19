@@ -62,7 +62,7 @@ import type { ViewerImage } from '../ImageViewer';
 import { registerMediaOpener, type MediaPreview } from '../viewers/MediaViewer';
 import { selectionLeaveDialog } from '../viewers/SelectionAsk';
 import { tr } from '../locale';
-import { parseStageUriTarget } from './launchpadCore';
+import { isWorkspaceStageContribution, parseStageUriTarget } from './launchpadCore';
 import {
   type CodeDefinitionResult as AgentCodeDefinitionResult,
   type CodeHoverResult as AgentCodeHoverResult,
@@ -402,6 +402,9 @@ export function createResources(
   const admitsScope = (target: StageScope) =>
     target.kind === 'session' ? admits(target.sessionId) : admitsRoot();
 
+  const workspaceToolsHidden = (sessionId: string | null) =>
+    sessionId !== null && (options.hideWorkspaceTools?.(sessionId) ?? false);
+
   const reveal = () => {
     if (!shown()) {
       instance.set(instance() + 1);
@@ -459,7 +462,7 @@ export function createResources(
   };
 
   const openPullRequest = (target: WorkspacePullRequestTarget) => {
-    if (!admits(target.sessionId)) return;
+    if (!admits(target.sessionId) || workspaceToolsHidden(target.sessionId)) return;
     if (deferSelectionLeave(() => openPullRequest(target))) return;
     const repoKey = target.repo
       ? `${target.repo.host.toLowerCase()}/${target.repo.owner}/${target.repo.repo}`
@@ -535,10 +538,11 @@ export function createResources(
     if (!admitsScope(targetScope)) return false;
     if (deferSelectionLeave(() => openPluginStageInScope(contribution, targetScope, stageOptions)))
       return true;
-    const workspaceOwned = contribution.instance.package?.id === 'maka.agent.workspace-files';
+    const workspaceOwned = isWorkspaceStageContribution(contribution);
     if (workspaceOwned) {
       if (targetScope.kind !== 'session') return false;
       const targetSession = targetScope.sessionId;
+      if (workspaceToolsHidden(targetSession)) return false;
       if (contribution.id === 'terminals') {
         inventory({ sessionId: targetSession, kind: 'terminals' });
         return true;
@@ -607,7 +611,7 @@ export function createResources(
     stageOptions?: StageOpenOptions,
   ): boolean => {
     if (contribution.declaration.kind !== 'stage') return false;
-    const workspaceOwned = contribution.instance.package?.id === 'maka.agent.workspace-files';
+    const workspaceOwned = isWorkspaceStageContribution(contribution);
     const targetScope = resolveScopeForStage(stageOptions?.sessionId, !workspaceOwned);
     if (!targetScope) return false;
     return openPluginStageInScope(contribution, targetScope, stageOptions);
@@ -901,6 +905,7 @@ export function createResources(
 
   const inventory = (target: { sessionId: string | null; kind: ResourceSection }) => {
     if (target.sessionId === null && target.kind !== 'launchpad') return;
+    if (target.kind !== 'launchpad' && workspaceToolsHidden(target.sessionId)) return;
     const targetScope = scopeForSession(target.sessionId);
     if (!admitsScope(targetScope)) return;
     if (deferSelectionLeave(() => inventory(target))) return;
@@ -1183,7 +1188,7 @@ export function createResources(
   };
 
   const openFiles = (target: { sessionId: string }) => {
-    if (admits(target.sessionId)) {
+    if (admits(target.sessionId) && !workspaceToolsHidden(target.sessionId)) {
       inventory({ ...target, kind: 'files' });
       opener = headerOpener(target.sessionId);
       focusRequest.set(true);
@@ -1191,7 +1196,7 @@ export function createResources(
   };
 
   const openChanges = (target: { sessionId: string; worktreePath?: string | null }) => {
-    if (admits(target.sessionId)) {
+    if (admits(target.sessionId) && !workspaceToolsHidden(target.sessionId)) {
       if (target.worktreePath !== undefined) {
         reviewStore.setActiveWorktree(target.sessionId, target.worktreePath);
       }
@@ -1589,8 +1594,7 @@ export function createResources(
         }));
     },
     runtime: options.runtime ?? null,
-    hideWorkspaceTools: (sessionId: string | null) =>
-      sessionId !== null && (options.hideWorkspaceTools?.(sessionId) ?? false),
+    hideWorkspaceTools: workspaceToolsHidden,
     stageContributions: () => options.runtime?.stages() ?? [],
     openPluginStage,
     openPluginStageInScope,

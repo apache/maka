@@ -23,7 +23,7 @@ export interface LaunchpadStageContributionLike {
   readonly declaration: {
     readonly kind: string;
     readonly launchpad?: boolean;
-    readonly order?: number;
+    readonly order?: number | null;
   };
   readonly instance: {
     readonly package?: {
@@ -58,9 +58,35 @@ export function filterLaunchpadStages<T extends LaunchpadStageContributionLike>(
     });
 }
 
+export function isWorkspaceStageContribution(
+  contribution: Pick<LaunchpadStageContributionLike, 'instance'>,
+): boolean {
+  return contribution.instance.package?.id === WORKSPACE_FILES_PACKAGE_ID;
+}
+
+export function canOpenWorkspaceResource(
+  sessionId: string | null,
+  hideWorkspaceTools?: (sessionId: string) => boolean,
+): boolean {
+  return sessionId !== null && !(hideWorkspaceTools?.(sessionId) ?? false);
+}
+
+export function canShowWorkspaceChangesCommand(
+  sessionId: string | null,
+  sessions: readonly string[],
+  hideWorkspaceTools?: (sessionId: string) => boolean,
+): boolean {
+  return (
+    sessionId !== null &&
+    sessions.includes(sessionId) &&
+    canOpenWorkspaceResource(sessionId, hideWorkspaceTools)
+  );
+}
+
 export function parseStageUriTarget(raw: string): { uri: string; scheme: string } | null {
-  const uri = raw.trim();
-  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri);
+  const trimmed = raw.trim();
+  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/s.exec(trimmed);
   if (!match) return null;
-  return { uri, scheme: match[1].toLowerCase() };
+  const scheme = match[1].toLowerCase();
+  return { uri: `${scheme}:${match[2]}`, scheme };
 }
