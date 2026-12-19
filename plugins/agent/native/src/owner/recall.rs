@@ -415,6 +415,7 @@ impl Recall {
             })
             .await?;
         let facts = self.facts(call, query, source_session).await;
+        let searched_every_session = found.gaps.is_empty() && found.next_tool_before.is_none();
         let mut gaps = found.gaps;
         gaps.extend(facts.gaps);
         Ok(search::ResultSet {
@@ -422,7 +423,7 @@ impl Recall {
             next_facts_after: facts.next,
             next_tool_before: found.next_tool_before,
             passages,
-            searched_every_session: gaps.is_empty() && found.next_tool_before.is_none(),
+            searched_every_session,
             gaps,
         })
     }
