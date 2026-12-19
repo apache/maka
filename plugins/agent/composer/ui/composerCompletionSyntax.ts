@@ -17,7 +17,41 @@
  * under the License.
  */
 
-import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
+import type { AgentSession, WorkspacePath } from '../../../../packages/plugin-sdk/src/index.js';
+
+export type FileDirectoryHint = { prefix: string; path: WorkspacePath };
+
+/**
+ * Whether `workspacePath` belongs to a Windows filesystem Host (drive path
+ * such as `C:\...` / `C:/...` or UNC `\\server\...`). POSIX absolute paths
+ * (`/...`) return `false` regardless of the local UI client OS.
+ */
+export function isWindowsWorkspacePath(workspacePath: string | null | undefined): boolean {
+  if (!workspacePath || workspacePath.startsWith('/')) return false;
+  return /^[a-zA-Z]:[\\/]/.test(workspacePath) || workspacePath.startsWith('\\\\');
+}
+
+export function parseFileCompletionQuery(
+  typed: string,
+  directoryHint: FileDirectoryHint | null,
+  windows: boolean,
+): { query: string; directory: WorkspacePath | null } {
+  // `./` (and `.\` on Windows) names the workspace root; `~` is resolved by the Host.
+  const normalized = windows ? typed.replaceAll('\\', '/') : typed;
+  const value = normalized === '.' ? '' : normalized.replace(/^(\.\/)+/, '');
+  const slash = value === '~' ? value.length : value.lastIndexOf('/');
+  if (slash <= 0) return { query: value, directory: null };
+  const prefix = value.slice(0, slash);
+  if (directoryHint?.prefix === prefix) {
+    return { query: value.slice(slash + 1), directory: directoryHint.path };
+  }
+  let binary = '';
+  for (const byte of new TextEncoder().encode(prefix)) binary += String.fromCharCode(byte);
+  return {
+    query: value.slice(slash + 1),
+    directory: { bytesBase64: btoa(binary) },
+  };
+}
 
 export type Selection = { start: number; end: number };
 export type CompletionToken = {
