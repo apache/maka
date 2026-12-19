@@ -162,10 +162,28 @@ pub struct PostToRoom {
     pub reply_to: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "AgentRoomLinkKind")]
+pub enum RoomLinkKind {
+    Direct,
+    Relay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentRoomLink")]
+pub struct RoomLink {
+    pub kind: RoomLinkKind,
+    pub rtt_ms: u64,
+}
+
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentRoomWatermark")]
 pub struct RoomWatermark {
     pub through: u64,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<RoomLink>,
 }

@@ -43,7 +43,7 @@ use maka_remote_pairing::{
 };
 use maka_remote_transport::{
     PeerEndpoint, PeerStream, ROOM_ALPN, Result, RoomConnection, host::HostPeerTransport,
-    room_recv, room_recv_limited, room_send,
+    room_link_metrics, room_recv, room_recv_limited, room_send,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{

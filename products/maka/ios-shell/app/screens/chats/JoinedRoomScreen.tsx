@@ -31,7 +31,12 @@ import {
   type ListRef,
 } from 'nsh';
 import { Input, NavPage } from 'nsh/base';
-import { isOwnRoomMessage, roomAuthorMember } from '../../../../workbench/app/roomMessage';
+import {
+  formatRoomLatency,
+  isOwnRoomMessage,
+  roomAuthorMember,
+  type RoomLink,
+} from '../../../../workbench/app/roomMessage';
 import { watchHost, type AgentHistoryPage, type HistoryPosition } from '../../bridge';
 import { tr } from '../../locale';
 import { getDraft, setDraft } from '../../state/chat';
@@ -57,6 +62,7 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
   const page = signal<RoomPage | null>(null);
   const earlier = signal(false);
   const issue = signal('');
+  const link = signal<RoomLink | null>(null);
   const messages = () => page()?.items ?? [];
   const members = computed(() => new Map(page()?.participants?.map((m) => [m.sessionId, m])));
   const byId = computed(() => new Map(messages().map((message, index) => [message.id, index])));
@@ -77,8 +83,12 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
     let disposed = false;
     let reading = false;
     let changed = false;
+    let lastWatermark: { through: number; revision: number } | null = null;
     const report = (cause: unknown) => {
-      if (!disposed) issue.set(String(cause));
+      if (!disposed) {
+        link.set(null);
+        issue.set(String(cause));
+      }
     };
     const refresh = async () => {
       changed = true;
@@ -101,6 +111,26 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
         reading = false;
       }
     };
+    const onWatch = (event: unknown) => {
+      if (disposed) return;
+      const watermark = event as {
+        through?: number;
+        revision?: number;
+        link?: { kind: 'direct' | 'relay'; rttMs: number } | null;
+      };
+      if (watermark && 'link' in watermark) link.set(watermark.link ?? null);
+      if (
+        lastWatermark &&
+        watermark?.through === lastWatermark.through &&
+        watermark?.revision === lastWatermark.revision
+      ) {
+        return;
+      }
+      if (typeof watermark?.through === 'number' && typeof watermark?.revision === 'number') {
+        lastWatermark = { through: watermark.through, revision: watermark.revision };
+      }
+      void refresh();
+    };
     issue.set('');
     const stop = watchHost(
       rootId,
@@ -108,11 +138,12 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
       crypto.randomUUID(),
       'watchRoom',
       { sessionId },
-      refresh,
+      onWatch,
       report,
     );
     cleanup(() => {
       disposed = true;
+      link.set(null);
       stop();
     });
   });
@@ -168,8 +199,15 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
       if (work.canWrite()) list?.scrollToEnd({ animated: false });
     });
   const openInfo = () => info.set(true);
+  const linkLabel = () => {
+    const current = link();
+    if (!current) return null;
+    const path = current.kind === 'direct' ? tr('Direct') : tr('Relay');
+    return `${path} · ${formatRoomLatency(current.rttMs)}`;
+  };
   const nativeHeader = computed(() => ({
     headerRightItems: [
+      ...(linkLabel() ? [{ key: 'link', label: linkLabel()!, onPress: openInfo }] : []),
       { key: 'info', symbol: 'info.circle', label: tr('Room info'), onPress: openInfo },
     ],
   }));
@@ -184,7 +222,12 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
           title={title}
           onBack={props.back}
           trailing={
-            <ActionButton title={tr('Room info')} variant="quiet" compact onPress={openInfo} />
+            <ActionButton
+              title={linkLabel() ?? tr('Room info')}
+              variant="quiet"
+              compact
+              onPress={openInfo}
+            />
           }
         />
       }
@@ -305,6 +348,7 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
         <If when={info()}>
           <JoinedRoomInfoSheet
             room={props.room}
+            link={link}
             onClose={() => info.set(false)}
             onLeave={props.back}
           />

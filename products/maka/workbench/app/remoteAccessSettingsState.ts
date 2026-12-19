@@ -180,6 +180,12 @@ function parseCsvList(raw: string): string[] {
     .filter((entry) => entry.length > 0);
 }
 
+export const DEFAULT_RELAY_QUIC_PORT = '7842';
+
+export function isPlainHttpUrl(url: string): boolean {
+  return url.trim().toLowerCase().startsWith('http://');
+}
+
 function isLoopbackIp(ip: string): boolean {
   const trimmed = ip.trim();
   return trimmed === '::1' || trimmed === '127.0.0.1' || /^127\.\d+\.\d+\.\d+$/.test(trimmed);
@@ -216,7 +222,7 @@ export function createRemoteAccessSettings() {
 
   const joinInviteLink = signal('');
   const joinExposeAsHost = signal(true);
-  const joinDisplayName = signal('');
+  const joinDisplayName = signal<string | null>(null);
   const joinNoMirror = signal(false);
   const joinNoConfigSync = signal(false);
   const joinAllowInsecureHttp = signal(false);
@@ -276,7 +282,7 @@ export function createRemoteAccessSettings() {
   const blank = (): RelayDraft => ({
     id: ++nextId,
     url: '',
-    quicPort: '',
+    quicPort: DEFAULT_RELAY_QUIC_PORT,
     certSha256: '',
     caDerPath: '',
     auth: 'keep',
@@ -314,7 +320,12 @@ export function createRemoteAccessSettings() {
       bindIp: config.bindIp ?? '',
       extraHosts: [...combinedExtraHosts].join(', '),
       tlsMode,
-      quicPort: config.quicPort != null ? String(config.quicPort) : '',
+      quicPort:
+        config.quicPort != null
+          ? String(config.quicPort)
+          : config.enabled
+            ? ''
+            : DEFAULT_RELAY_QUIC_PORT,
       tlsCertPath: config.tlsCertPath ?? '',
       tlsKeyPath: config.tlsKeyPath ?? '',
       webEnabled: config.webEnabled,
@@ -476,6 +487,7 @@ export function createRemoteAccessSettings() {
     }
   };
   const portError = (relay: RelayDraft) =>
+    !isPlainHttpUrl(relay.url) &&
     relay.quicPort.trim() !== '' &&
     (!/^\d+$/.test(relay.quicPort.trim()) ||
       Number(relay.quicPort) < 1 ||
@@ -597,15 +609,18 @@ export function createRemoteAccessSettings() {
       {
         enabled,
         relayOnly,
-        relays: relays.map((relay) => ({
-          endpoint: {
-            url: relay.url.trim(),
-            quicPort: relay.quicPort.trim() ? Number(relay.quicPort) : null,
-            certSha256: relay.certSha256.trim() || null,
-          },
-          caDerPath: relay.caDerPath.trim() || null,
-          auth: { kind: relayAuth(relay) },
-        })),
+        relays: relays.map((relay) => {
+          const plainHttp = isPlainHttpUrl(relay.url);
+          return {
+            endpoint: {
+              url: relay.url.trim(),
+              quicPort: !plainHttp && relay.quicPort.trim() ? Number(relay.quicPort) : null,
+              certSha256: !plainHttp ? relay.certSha256.trim() || null : null,
+            },
+            caDerPath: !plainHttp ? relay.caDerPath.trim() || null : null,
+            auth: { kind: relayAuth(relay) },
+          };
+        }),
       },
       relays.map((relay) => (relay.auth === 'replace' ? relay.token : null)),
     )) as Config;
@@ -704,8 +719,8 @@ export function createRemoteAccessSettings() {
     },
     joinExposeAsHost,
     setJoinExposeAsHost: joinExposeAsHost.set,
-    joinDisplayName,
-    setJoinDisplayName: joinDisplayName.set,
+    joinDisplayName: () => joinDisplayName() ?? status()?.localComputerName ?? '',
+    setJoinDisplayName: (value: string) => joinDisplayName.set(value),
     joinNoMirror,
     setJoinNoMirror: joinNoMirror.set,
     joinNoConfigSync,
@@ -733,7 +748,7 @@ export function createRemoteAccessSettings() {
           exposeAsHost:
             status()?.directoryRole === 'none' &&
             (!!fleetServer()?.serverUrl || joinExposeAsHost()),
-          displayName: joinDisplayName().trim() || null,
+          displayName: (joinDisplayName() ?? '').trim() || null,
           noMirror: joinNoMirror(),
           noConfigSync: joinNoConfigSync(),
           allowInsecureHttp: joinAllowInsecureHttp(),
@@ -890,6 +905,7 @@ export function createRemoteAccessSettings() {
       deviceError.set('');
       manualBearer.set('');
       joinInviteLink.set('');
+      joinDisplayName.set(null);
       joinAllowInsecureHttp.set(false);
       builtinInviteControl.set(false);
       status.set(null);

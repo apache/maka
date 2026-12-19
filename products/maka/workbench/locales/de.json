@@ -4780,5 +4780,14 @@
   "Cleared": "Geleert",
   "Cursor": "Cursor",
   "Schedule last run {time}": "Letzte Ausführung {time}",
-  "Consecutive errors: {count}": "Aufeinanderfolgende Fehler: {count}"
+  "Consecutive errors: {count}": "Aufeinanderfolgende Fehler: {count}",
+  "Connection": "Verbindung",
+  "Hosted by {name}": "Gehostet von {name}",
+  "Disabled (leave blank)": "Deaktiviert (leer lassen)",
+  "Optional · 64 hex characters": "Optional · 64 Hex-Zeichen",
+  "Default: system CA": "Standard: System-CA",
+  "Default: {name}": "Standard: {name}",
+  "Paste invitation link or code": "Einladungslink oder -code einfügen",
+  "e.g. {example}": "z. B. {example}",
+  "Optional · e.g. {example}": "Optional · z. B. {example}"
 }

@@ -979,5 +979,7 @@
   "Leave Room": "ルームから退出",
   "Room owner": "ルームのオーナー",
   "Guest agent": "ゲストエージェント",
-  "Guest": "ゲスト"
+  "Guest": "ゲスト",
+  "Direct": "直接接続",
+  "Relay": "リレー"
 }

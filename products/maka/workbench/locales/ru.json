@@ -4780,5 +4780,14 @@
   "Cleared": "Очищено",
   "Cursor": "Курсор",
   "Schedule last run {time}": "Последний запуск {time}",
-  "Consecutive errors: {count}": "Ошибок подряд: {count}"
+  "Consecutive errors: {count}": "Ошибок подряд: {count}",
+  "Connection": "Подключение",
+  "Hosted by {name}": "Хост: {name}",
+  "Disabled (leave blank)": "Отключено (оставьте пустым)",
+  "Optional · 64 hex characters": "Необязательно · 64 hex-символа",
+  "Default: system CA": "По умолчанию: системный CA",
+  "Default: {name}": "По умолчанию: {name}",
+  "Paste invitation link or code": "Вставьте ссылку или код приглашения",
+  "e.g. {example}": "напр., {example}",
+  "Optional · e.g. {example}": "Необязательно · напр., {example}"
 }

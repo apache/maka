@@ -979,5 +979,7 @@
   "Leave Room": "채팅방 나가기",
   "Room owner": "방장",
   "Guest agent": "게스트 에이전트",
-  "Guest": "게스트"
+  "Guest": "게스트",
+  "Direct": "직접 연결",
+  "Relay": "릴레이"
 }

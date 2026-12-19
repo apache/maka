@@ -47,6 +47,7 @@ import {
 } from './SettingsPage';
 import {
   builtinDraftUsesHttps,
+  isPlainHttpUrl,
   type RemoteAccessSettingsOwner,
   type ServerScope,
 } from './remoteAccessSettingsState';
@@ -420,7 +421,7 @@ function PublicRelay({ owner, address }: Props & { address(node: InputRef): void
               ref={(node) => {
                 if (index() === 0) address(node);
               }}
-              placeholder="https://relay.example.com"
+              placeholder={tr('e.g. {example}', { example: 'https://relay.example.com' })}
               value={relay().url}
               disabled={disabled()}
               error={
@@ -457,28 +458,30 @@ function PublicRelay({ owner, address }: Props & { address(node: InputRef): void
               </SettingsAnchor>
             </If>
             <If when={advanced()}>
-              <SettingsInput
-                label={tr('QUIC port (optional)')}
-                placeholder="7840"
-                value={relay().quicPort}
-                disabled={disabled()}
-                error={owner.portError(relay()) ? tr('Enter a port from 1 to 65535.') : undefined}
-                change={(quicPort) => owner.editRelay(relay().id, { quicPort })}
-              />
-              <SettingsInput
-                label={tr('Certificate SHA-256 (optional)')}
-                placeholder={tr('64 hex characters')}
-                value={relay().certSha256}
-                disabled={disabled()}
-                change={(certSha256) => owner.editRelay(relay().id, { certSha256 })}
-              />
-              <SettingsInput
-                label={tr('CA certificate path (optional)')}
-                placeholder="/path/to/ca.der"
-                value={relay().caDerPath}
-                disabled={disabled()}
-                change={(caDerPath) => owner.editRelay(relay().id, { caDerPath })}
-              />
+              <If when={!isPlainHttpUrl(relay().url)}>
+                <SettingsInput
+                  label={tr('QUIC UDP port')}
+                  placeholder={tr('Disabled (leave blank)')}
+                  value={relay().quicPort}
+                  disabled={disabled()}
+                  error={owner.portError(relay()) ? tr('Enter a port from 1 to 65535.') : undefined}
+                  change={(quicPort) => owner.editRelay(relay().id, { quicPort })}
+                />
+                <SettingsInput
+                  label={tr('Certificate SHA-256 (optional)')}
+                  placeholder={tr('Optional · 64 hex characters')}
+                  value={relay().certSha256}
+                  disabled={disabled()}
+                  change={(certSha256) => owner.editRelay(relay().id, { certSha256 })}
+                />
+                <SettingsInput
+                  label={tr('CA certificate path (optional)')}
+                  placeholder={tr('Default: system CA')}
+                  value={relay().caDerPath}
+                  disabled={disabled()}
+                  change={(caDerPath) => owner.editRelay(relay().id, { caDerPath })}
+                />
+              </If>
               <SettingsSelect
                 label={tr('Bearer token')}
                 value={owner.relayAuth(relay())}
@@ -794,7 +797,7 @@ function Computers({ owner }: Props) {
                   />
                   <SettingsInput
                     label={tr('Endpoint URL')}
-                    placeholder="wss://host.example.com/ws"
+                    placeholder={tr('e.g. {example}', { example: 'wss://host.example.com/ws' })}
                     value={owner.manualEndpoint()}
                     disabled={owner.manualBusy()}
                     change={owner.setManualEndpoint}
@@ -808,7 +811,7 @@ function Computers({ owner }: Props) {
                   />
                   <SettingsInput
                     label={tr('Name (optional)')}
-                    placeholder="Linux Workstation"
+                    placeholder={tr('Optional · e.g. {example}', { example: 'Linux Workstation' })}
                     value={owner.manualName()}
                     disabled={owner.manualBusy()}
                     change={owner.setManualName}
@@ -858,6 +861,7 @@ function Join({ owner }: Props) {
     <>
       <SettingsInput
         label={tr('Invitation link or code')}
+        placeholder={tr('Paste invitation link or code')}
         value={owner.joinInviteLink()}
         masked
         disabled={owner.joinBusy()}
@@ -866,12 +870,14 @@ function Join({ owner }: Props) {
       <If when={owner.usingCode()}>
         <SettingsInput
           label={tr('Server URL')}
+          placeholder={tr('e.g. {example}', { example: 'https://maka.example.com:3341' })}
           value={owner.joinUrl()}
           disabled={owner.joinBusy()}
           change={owner.joinUrl.set}
         />
         <SettingsInput
           label={tr('Certificate SHA-256 (optional)')}
+          placeholder={tr('Optional · 64 hex characters')}
           value={owner.joinPin()}
           disabled={owner.joinBusy()}
           change={owner.joinPin.set}
@@ -889,8 +895,12 @@ function Join({ owner }: Props) {
         {() => (
           <>
             <SettingsInput
-              label={tr('Computer name (optional)')}
-              placeholder={owner.status()?.localComputerName}
+              label={tr('Computer name')}
+              placeholder={
+                owner.status()?.localComputerName
+                  ? tr('Default: {name}', { name: owner.status()!.localComputerName })
+                  : undefined
+              }
               value={owner.joinDisplayName()}
               disabled={owner.joinBusy()}
               change={owner.setJoinDisplayName}
@@ -1107,13 +1117,13 @@ function BuiltinDetails({ owner }: Props) {
         change={(value) => owner.setBuiltinBindMode(value as 'localOnly' | 'network' | 'custom')}
       />
       <If when={form().bindMode === 'custom'}>
-        {field('bindIp', tr('Bind IP address'), '100.64.0.10')}
+        {field('bindIp', tr('Bind IP address'), tr('e.g. {example}', { example: '100.64.0.10' }))}
       </If>
       <If when={form().bindMode !== 'localOnly'}>
         {field(
           'extraHosts',
           tr('Additional addresses (optional)'),
-          '100.64.0.10, maka.example.com',
+          tr('Optional · e.g. {example}', { example: '100.64.0.10, maka.example.com' }),
         )}
         <SettingsSelect
           label={tr('TLS & transport')}
@@ -1127,8 +1137,16 @@ function BuiltinDetails({ owner }: Props) {
           change={(value) => owner.editBuiltin({ tlsMode: value as 'auto' | 'custom' | 'http' })}
         />
         <If when={usesHttps() && form().tlsMode === 'custom'}>
-          {field('tlsCertPath', tr('TLS certificate path'), '/path/to/fullchain.pem')}
-          {field('tlsKeyPath', tr('TLS private key path'), '/path/to/privkey.pem')}
+          {field(
+            'tlsCertPath',
+            tr('TLS certificate path'),
+            tr('e.g. {example}', { example: '/path/to/fullchain.pem' }),
+          )}
+          {field(
+            'tlsKeyPath',
+            tr('TLS private key path'),
+            tr('e.g. {example}', { example: '/path/to/privkey.pem' }),
+          )}
         </If>
       </If>
 
@@ -1147,7 +1165,7 @@ function BuiltinDetails({ owner }: Props) {
         onPress={() => owner.editBuiltin({ mirrorEnabled: !form().mirrorEnabled })}
       />
       <If when={usesHttps()}>
-        {field('quicPort', tr('QUIC UDP port'), '7840')}
+        {field('quicPort', tr('QUIC UDP port'), tr('Disabled (leave blank)'))}
 
         <SettingsSelect
           label={tr('Relay auth token')}
@@ -1181,8 +1199,16 @@ function BuiltinDetails({ owner }: Props) {
           />
         </If>
       </If>
-      {field('webOrigins', tr('Additional web origins'), 'https://maka.example.com')}
-      {field('notifyWebhook', tr('Notification webhook URL'), 'https://hooks.example.com/maka')}
+      {field(
+        'webOrigins',
+        tr('Additional web origins'),
+        tr('Optional · e.g. {example}', { example: 'https://maka.example.com' }),
+      )}
+      {field(
+        'notifyWebhook',
+        tr('Notification webhook URL'),
+        tr('Optional · e.g. {example}', { example: 'https://hooks.example.com/maka' }),
+      )}
       {field('stateDir', tr('Custom data directory'), tr('Default (<root>/maka-server)'))}
 
       <If when={live()?.config.enabled}>

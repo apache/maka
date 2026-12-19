@@ -979,5 +979,7 @@
   "Leave Room": "Sair da sala",
   "Room owner": "Proprietário da sala",
   "Guest agent": "Agente convidado",
-  "Guest": "Convidado"
+  "Guest": "Convidado",
+  "Direct": "Direta",
+  "Relay": "Relay"
 }

@@ -19,7 +19,12 @@
 
 import { computed, resource, Scroll, signal, Text, token, View } from 'nsh';
 import { AlertDialog, MenuButton, type MenuButtonItem } from 'nsh/base';
-import { guestMember, roomMemberId } from '../../../../workbench/app/roomMessage';
+import {
+  formatRoomLatency,
+  guestMember,
+  roomMemberId,
+  type RoomLink,
+} from '../../../../workbench/app/roomMessage';
 import { formatCompactTime } from '../../../../../../plugins/shared/makaServer';
 import { createTextCopy } from '../../copyText';
 import { tr } from '../../locale';
@@ -412,7 +417,12 @@ function RoomInvites(props: {
   );
 }
 
-export function JoinedRoomInfoSheet(props: { room: JoinedRoom; onClose(): void; onLeave(): void }) {
+export function JoinedRoomInfoSheet(props: {
+  room: JoinedRoom;
+  link?: () => RoomLink | null;
+  onClose(): void;
+  onLeave(): void;
+}) {
   const { rootId, sessionId, hostName, title } = props.room;
   const work = settingsWork(rootId);
   const rpc = settingsRpc(rootId, work.writeGeneration);
@@ -438,7 +448,23 @@ export function JoinedRoomInfoSheet(props: { room: JoinedRoom; onClose(): void; 
     <ConversationSheet title={tr('Room info')} busy={work.busy()} onClose={props.onClose}>
       <Scroll style={{ flex: 1 }}>
         <InsetGroup elevated>
-          <GroupRow title={title} subtitle={hostName} />
+          <GroupRow
+            title={title}
+            subtitle={hostName}
+            divider={Boolean(props.link?.() || state()?.topic)}
+          />
+          <If when={props.link?.()}>
+            {(current) => {
+              const path = current().kind === 'direct' ? tr('Direct') : tr('Relay');
+              return (
+                <GroupRow
+                  title={tr('Connection')}
+                  subtitle={`${path} · ${formatRoomLatency(current().rttMs)}`}
+                  divider={Boolean(state()?.topic)}
+                />
+              );
+            }}
+          </If>
           <If when={state()?.topic}>
             <GroupRow title={tr('Room topic')} subtitle={state()!.topic} />
           </If>

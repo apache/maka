@@ -27,6 +27,24 @@ use tokio::{
 pub const ROOM_ALPN: &[u8] = b"maka-room/v1";
 pub type RoomConnection = iroh::endpoint::Connection;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomLinkMetrics {
+    pub direct: bool,
+    pub rtt_ms: u64,
+}
+
+pub fn room_link_metrics(conn: &RoomConnection) -> Option<RoomLinkMetrics> {
+    let paths = conn.paths();
+    let path = paths
+        .iter()
+        .find(|path| path.is_selected())
+        .or_else(|| paths.iter().next())?;
+    Some(RoomLinkMetrics {
+        direct: path.is_ip(),
+        rtt_ms: u64::try_from(path.rtt().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const BLOCK_IN_PLACE_THRESHOLD: usize = 64 * 1024;
 

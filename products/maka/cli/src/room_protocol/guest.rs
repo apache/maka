@@ -23,7 +23,8 @@ use futures_util::{
     stream::{self, BoxStream},
 };
 use maka_agent_api::contract::{
-    InviteMode, RoomInviteCreated, RoomInvitePreview, RoomJoined, RoomWatermark,
+    InviteMode, RoomInviteCreated, RoomInvitePreview, RoomJoined, RoomLink, RoomLinkKind,
+    RoomWatermark,
 };
 use maka_agent_native::RoomJoinSource;
 use maka_agent_state::room::guest::{
@@ -36,6 +37,18 @@ use std::sync::{OnceLock, RwLock, Weak};
 use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
 use tokio::sync::OnceCell;
 use tokio_util::task::AbortOnDropHandle;
+
+fn selected_room_link(conn: &RoomConnection) -> Option<RoomLink> {
+    let metrics = room_link_metrics(conn)?;
+    Some(RoomLink {
+        kind: if metrics.direct {
+            RoomLinkKind::Direct
+        } else {
+            RoomLinkKind::Relay
+        },
+        rtt_ms: metrics.rtt_ms,
+    })
+}
 
 struct Link {
     routes: RoomRoutes,
@@ -488,20 +501,87 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         Box::pin(async move { self.preview_invite(uri).await.map_err(|e| e.to_string()) })
     }
     fn watch<'a>(&'a self, id: &'a str) -> BoxStream<'a, StdResult<RoomWatermark, String>> {
-        Box::pin(stream::try_unfold(None, move |view| async move {
-            let mut view = match view {
-                Some(view) => view,
-                None => self
-                    .connection(id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .subscribe(id)
-                    .await
-                    .map_err(|e| e.to_string())?,
-            };
-            let Watermark { through, revision } = view.next().await.map_err(|e| e.to_string())?;
-            Ok(Some((RoomWatermark { through, revision }, Some(view))))
-        }))
+        use futures_util::StreamExt as _;
+        const LINK_REFRESH: Duration = Duration::from_secs(5);
+        struct WatchState {
+            view: View,
+            conn: RoomConnection,
+            tick: tokio::time::Interval,
+            last: Option<(u64, u64, Option<RoomLink>)>,
+        }
+        Box::pin(stream::try_unfold(
+            None::<WatchState>,
+            move |state| async move {
+                let mut state = match state {
+                    Some(state) => state,
+                    None => {
+                        let client = self.connection(id).await.map_err(|e| e.to_string())?;
+                        let view = client.subscribe(id).await.map_err(|e| e.to_string())?;
+                        let mut tick = tokio::time::interval(LINK_REFRESH);
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        tick.tick().await;
+                        WatchState {
+                            view,
+                            conn: client.0,
+                            tick,
+                            last: None,
+                        }
+                    }
+                };
+                if state.last.is_none() {
+                    let Watermark { through, revision } =
+                        state.view.next().await.map_err(|e| e.to_string())?;
+                    let link = selected_room_link(&state.conn);
+                    state.last = Some((through, revision, link));
+                    return Ok(Some((
+                        RoomWatermark {
+                            through,
+                            revision,
+                            link,
+                        },
+                        Some(state),
+                    )));
+                }
+                let mut paths = state.conn.paths_stream();
+                let mut paths_open = paths.next().await.is_some();
+                loop {
+                    let (last_through, last_revision, last_link) =
+                        state.last.expect("initialized watch watermark");
+                    let next_wm = tokio::select! {
+                        next = state.view.next() => {
+                            let Watermark { through, revision } = next.map_err(|e| e.to_string())?;
+                            let link = selected_room_link(&state.conn);
+                            Some((through, revision, link))
+                        }
+                        path_event = paths.next(), if paths_open => {
+                            if path_event.is_none() {
+                                paths_open = false;
+                                None
+                            } else {
+                                let link = selected_room_link(&state.conn);
+                                (link != last_link).then_some((last_through, last_revision, link))
+                            }
+                        }
+                        _ = state.tick.tick() => {
+                            let link = selected_room_link(&state.conn);
+                            (link != last_link).then_some((last_through, last_revision, link))
+                        }
+                    };
+                    if let Some((through, revision, link)) = next_wm {
+                        drop(paths);
+                        state.last = Some((through, revision, link));
+                        return Ok(Some((
+                            RoomWatermark {
+                                through,
+                                revision,
+                                link,
+                            },
+                            Some(state),
+                        )));
+                    }
+                }
+            },
+        ))
     }
     fn request<'a>(
         &'a self,

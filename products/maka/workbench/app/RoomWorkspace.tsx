@@ -152,6 +152,7 @@ import {
   roomAvatarInitial,
   roomResult,
   workspaceTailName,
+  type RoomLink,
   type RoomWatchState,
 } from './roomMessage';
 import { motionEnabled, ROOM_SPRING } from './roomMotion';
@@ -1551,6 +1552,7 @@ export function RoomTimeline(props: {
   const showTimelineLoading = delayed(() => !ready(), LOADING_DELAY_MS);
   const error = signal('');
   const streamBroken = signal(false);
+  const guestLink = signal<RoomLink | null>(null);
   const loadingEarlier = signal(false);
   const loadingNewer = signal(false);
   const atEnd = signal(peekRoomReadingPosition(props.sessionId) === null);
@@ -2148,6 +2150,7 @@ export function RoomTimeline(props: {
           ? new Error('client subscription cancelled')
           : new Error(tr('Live updates ended.'));
       if ('kind' in first && first.kind !== 'room') throw new Error(tr('Live updates ended.'));
+      if (guest && 'link' in first) guestLink.set(first.link ?? null);
       const reconcileWatch = (update: { through: number; revision: number }) =>
         applyRoomWatchUpdate(watchState, update, {
           hasAfterCursor: () => after() !== null,
@@ -2243,6 +2246,12 @@ export function RoomTimeline(props: {
             : new Error(tr('Live updates ended.'));
         immediateRetry = true;
         if (!('kind' in update) || update.kind === 'room') {
+          if (guest && 'link' in update) {
+            guestLink.set(update.link ?? null);
+            if (update.through === watchState.through && update.revision === watchState.revision) {
+              continue;
+            }
+          }
           const ok = await runTimeline(() => reconcileWatch(update));
           if (!ok && alive) throw new Error(tr('Live updates ended.'));
         }
@@ -2255,6 +2264,7 @@ export function RoomTimeline(props: {
         } else {
           error.set(reasonText(reason));
           streamBroken.set(true);
+          guestLink.set(null);
           if (guest) props.onGuestUnavailable?.();
           const waitMs = reconnectBackoff;
           reconnectBackoff = Math.min(reconnectBackoff * 2, 10_000);
@@ -2467,6 +2477,8 @@ export function RoomTimeline(props: {
           actions={
             <RoomHeaderControls
               guest={Boolean(guest)}
+              hostName={guest?.hostName}
+              link={guest ? guestLink : undefined}
               sessionId={props.sessionId}
               host={props.host}
               members={members}
@@ -2809,6 +2821,8 @@ export function RoomTimeline(props: {
       <If when={props.visible() && membersOpen()}>
         <RoomMembersModal
           guest={Boolean(guest)}
+          hostName={guest?.hostName}
+          link={guest ? guestLink : undefined}
           localOwner={props.localOwner}
           sessionId={props.sessionId}
           workspacePath={props.workspacePath?.()}
