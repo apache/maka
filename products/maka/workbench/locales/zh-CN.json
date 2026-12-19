@@ -4766,5 +4766,9 @@
   "Dismiss item": "关闭事项",
   "Waiting on you": "待你处理",
   "{count} waiting on you": "{count} 项待你处理",
-  "Open waiting task {title}": "打开等待处理的任务 {title}"
+  "Open waiting task {title}": "打开等待处理的任务 {title}",
+  "botChoice.pendingCount": "{count, plural, other {# 项待选择}}",
+  "Previous pending choice": "上一项待选择",
+  "Next pending choice": "下一项待选择",
+  "Jump to pending choice": "跳转到待选择项"
 }

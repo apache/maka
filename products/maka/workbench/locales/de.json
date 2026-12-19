@@ -4766,5 +4766,9 @@
   "Dismiss item": "Punkt verwerfen",
   "Waiting on you": "Wartet auf dich",
   "{count} waiting on you": "{count} warten auf dich",
-  "Open waiting task {title}": "Wartende Aufgabe {title} öffnen"
+  "Open waiting task {title}": "Wartende Aufgabe {title} öffnen",
+  "botChoice.pendingCount": "{count, plural, one {# offene Auswahl} other {# offene Auswahlen}}",
+  "Previous pending choice": "Vorherige offene Auswahl",
+  "Next pending choice": "Nächste offene Auswahl",
+  "Jump to pending choice": "Zur offenen Auswahl springen"
 }

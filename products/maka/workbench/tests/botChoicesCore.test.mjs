@@ -21,12 +21,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS,
+  botChoiceEntryKey,
+  botChoiceItemKey,
   buildChoiceRespondInput,
   canSubmitChoice,
+  computeChoiceScrollOffset,
   createBotChoiceDispatcher,
   createChoiceDraft,
   createChoicePointerClickState,
   deriveBotActionQueue,
+  deriveBotChoiceViewportStrip,
   formatBotChoicePlainText,
   formatBotMessagePlainText,
   formatChoiceOptionDisplayLabels,
@@ -35,10 +39,15 @@ import {
   hasNewBotActionQueueItems,
   initialChoiceFocusIndex,
   isBotChoiceDismissed,
+  isChoiceCardRectVisible,
+  isOpenChoiceVisibleInViewport,
   isSingleActionChoice,
   mapBotChoiceErrorKey,
+  resolveBotChoiceNavPosition,
+  resolveBotChoiceStripStepTarget,
   resolveChoiceSubmitDraft,
   setChoiceNote,
+  stepBotChoiceCyclic,
   stepBotChoiceKeyboard,
   toggleChoiceOption,
 } from '../app/botChoicesCore.ts';
@@ -1014,4 +1023,351 @@ test('createBotChoiceDispatcher runs distinct cards D1 and D2 concurrently witho
   const r1 = await p1;
   assert.equal(r1.kind, 'resolved');
   assert.equal(r1.sequence, 1);
+});
+
+test('1/N cyclic card navigation hides on single or settled cards and wraps cleanly across multiple open cards', () => {
+  const c1 = {
+    sequence: 10,
+    turnId: 'turn-1',
+    at: 1000,
+    choices: { ...singlePrompt, id: 'D10', prompt: 'Pick rollout strategy', resolution: null },
+  };
+  const c2 = {
+    sequence: 12,
+    turnId: 'turn-2',
+    at: 2000,
+    choices: { ...multiPrompt, id: 'D12', prompt: 'Select release checks', resolution: null },
+  };
+  const c3 = {
+    sequence: 15,
+    turnId: 'turn-3',
+    at: 3000,
+    choices: {
+      id: 'D15',
+      prompt: 'Approve database migration?',
+      mode: 'single',
+      options: [{ id: 'approve', label: 'Approve migration' }],
+      resolution: null,
+    },
+  };
+  const decided = {
+    sequence: 8,
+    turnId: 'turn-0',
+    at: 800,
+    choices: {
+      ...singlePrompt,
+      id: 'D8',
+      resolution: {
+        selectedOptionIds: ['canary'],
+        selectedLabels: ['Canary 10%'],
+        resolvedAt: 900,
+      },
+    },
+  };
+  const dismissed = {
+    sequence: 9,
+    turnId: 'turn-0b',
+    at: 850,
+    choices: {
+      ...singlePrompt,
+      id: 'D9',
+      resolution: {
+        selectedOptionIds: [],
+        selectedLabels: [],
+        resolvedAt: 860,
+        dismissedBy: 'user',
+      },
+    },
+  };
+
+  // Single open card: no navigation controls.
+  assert.equal(resolveBotChoiceNavPosition([decided, c1, dismissed], 10, 'D10'), null);
+  assert.equal(resolveBotChoiceNavPosition([decided, c1, dismissed], 8, 'D8'), null);
+  assert.equal(resolveBotChoiceNavPosition([decided, c1, dismissed], 9, 'D9'), null);
+
+  // Multiple open cards: decided/dismissed cards are excluded from count and cyclic order.
+  const queue = [decided, c1, dismissed, c2, c3];
+  const nav1 = resolveBotChoiceNavPosition(queue, 10, 'D10');
+  assert.ok(nav1);
+  assert.equal(nav1.index, 1);
+  assert.equal(nav1.total, 3);
+  assert.equal(nav1.prev.sequence, 15);
+  assert.equal(nav1.next.sequence, 12);
+
+  const nav2 = resolveBotChoiceNavPosition(queue, 12, 'D12');
+  assert.ok(nav2);
+  assert.equal(nav2.index, 2);
+  assert.equal(nav2.total, 3);
+  assert.equal(nav2.prev.sequence, 10);
+  assert.equal(nav2.next.sequence, 15);
+
+  const nav3 = resolveBotChoiceNavPosition(queue, 15, 'D15');
+  assert.ok(nav3);
+  assert.equal(nav3.index, 3);
+  assert.equal(nav3.total, 3);
+  assert.equal(nav3.prev.sequence, 12);
+  assert.equal(nav3.next.sequence, 10);
+
+  // Settled cards never get nav metadata even when openCount > 1.
+  assert.equal(resolveBotChoiceNavPosition(queue, 8, 'D8'), null);
+  assert.equal(resolveBotChoiceNavPosition(queue, 9, 'D9'), null);
+
+  // Cyclic stepper helper handles null focus and wrap-around.
+  assert.equal(stepBotChoiceCyclic(queue, null, 1)?.sequence, 10);
+  assert.equal(stepBotChoiceCyclic(queue, null, -1)?.sequence, 15);
+  assert.equal(stepBotChoiceCyclic(queue, botChoiceItemKey(15, 'D15'), 1)?.sequence, 10);
+  assert.equal(stepBotChoiceCyclic(queue, botChoiceItemKey(10, 'D10'), -1)?.sequence, 15);
+  assert.equal(stepBotChoiceCyclic([decided, dismissed], null, 1), null);
+});
+
+test('isChoiceCardRectVisible requires meaningful overlap and rejects barely-peeking or off-screen cards', () => {
+  const viewport = { top: 100, height: 600 }; // [100, 700]
+  assert.equal(isChoiceCardRectVisible({ top: 200, height: 150 }, viewport), true);
+  assert.equal(isChoiceCardRectVisible({ top: 660, height: 150 }, viewport), true); // 40px visible
+  assert.equal(isChoiceCardRectVisible({ top: 690, height: 150 }, viewport), false); // only 10px peeking
+  assert.equal(isChoiceCardRectVisible({ top: -100, height: 150 }, viewport), false); // completely above
+  assert.equal(isChoiceCardRectVisible({ top: 700, height: 150 }, viewport), false); // completely below
+  // Small compact/terminal card (32px tall): threshold caps at 50% (16px).
+  assert.equal(isChoiceCardRectVisible({ top: 682, height: 32 }, viewport), true); // 18px >= 16px
+  assert.equal(isChoiceCardRectVisible({ top: 690, height: 32 }, viewport), false); // 10px < 16px
+  assert.equal(isChoiceCardRectVisible({ top: Number.NaN, height: 100 }, viewport), false);
+  assert.equal(isChoiceCardRectVisible({ top: 200, height: 0 }, viewport), false);
+});
+
+test('viewport-aware strip hides when all open choices are visible, shows when scrolled off or in cold history, and drops settled cards', () => {
+  const cold = {
+    sequence: 2,
+    turnId: 'turn-cold',
+    at: 200,
+    choices: {
+      ...singlePrompt,
+      id: 'D2',
+      prompt: 'Older page rollout approval\nsecond line',
+      resolution: null,
+    },
+  };
+  const c1 = {
+    sequence: 10,
+    turnId: 'turn-1',
+    at: 1000,
+    choices: { ...singlePrompt, id: 'D10', prompt: 'Pick rollout strategy', resolution: null },
+  };
+  const c2 = {
+    sequence: 12,
+    turnId: 'turn-2',
+    at: 2000,
+    choices: { ...multiPrompt, id: 'D12', prompt: 'Select release checks', resolution: null },
+  };
+  const settled = {
+    sequence: 14,
+    turnId: 'turn-3',
+    at: 3000,
+    choices: {
+      ...singlePrompt,
+      id: 'D14',
+      prompt: 'Already handled',
+      resolution: {
+        selectedOptionIds: ['canary'],
+        selectedLabels: ['Canary 10%'],
+        resolvedAt: 3100,
+      },
+    },
+  };
+  const dismissed = {
+    sequence: 16,
+    turnId: 'turn-4',
+    at: 4000,
+    choices: {
+      ...singlePrompt,
+      id: 'D16',
+      prompt: 'Dismissed card',
+      resolution: {
+        selectedOptionIds: [],
+        selectedLabels: [],
+        resolvedAt: 4100,
+        dismissedBy: 'bot',
+      },
+    },
+  };
+
+  // 1. All open choices visible in viewport -> strip auto-hides (zero screen space).
+  const allVisibleSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
+    visibleRowKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
+  };
+  const hiddenStrip = deriveBotChoiceViewportStrip([c1, c2, settled, dismissed], allVisibleSnap);
+  assert.equal(hiddenStrip.visible, false);
+  assert.equal(hiddenStrip.openCount, 2);
+  assert.equal(hiddenStrip.offViewportCount, 0);
+  assert.equal(hiddenStrip.activeChoice, null);
+
+  // 2. Partial scroll: turn-1 scrolled above viewport, turn-2 still visible -> strip shows.
+  const partialSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
+    visibleRowKeys: new Set([botChoiceEntryKey('turn-2')]),
+  };
+  const partialStrip = deriveBotChoiceViewportStrip([c1, c2, settled], partialSnap);
+  assert.equal(partialStrip.visible, true);
+  assert.equal(partialStrip.openCount, 2);
+  assert.equal(partialStrip.offViewportCount, 1);
+  assert.equal(partialStrip.activeChoice?.sequence, 10);
+  assert.equal(partialStrip.summary, 'Pick rollout strategy');
+  assert.equal(partialStrip.activeIsColdHistory, false);
+
+  // Single off-viewport choice: both ↑ and ↓ jump straight to it.
+  assert.equal(resolveBotChoiceStripStepTarget(partialStrip, [c1, c2], null, -1)?.sequence, 10);
+  assert.equal(resolveBotChoiceStripStepTarget(partialStrip, [c1, c2], null, 1)?.sequence, 10);
+
+  // 3. Tall turn edge case: row is in visibleRowKeys, but measuredCardVisibility says card is off-screen.
+  const tallTurnSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1')]),
+    visibleRowKeys: new Set([botChoiceEntryKey('turn-1')]),
+    measuredCardVisibility: new Map([[botChoiceItemKey(10, 'D10'), false]]),
+  };
+  assert.equal(isOpenChoiceVisibleInViewport(c1, tallTurnSnap), false);
+  const tallStrip = deriveBotChoiceViewportStrip([c1], tallTurnSnap);
+  assert.equal(tallStrip.visible, true);
+  assert.equal(tallStrip.activeChoice?.sequence, 10);
+
+  // Once the card itself scrolls into view, strip hides.
+  const tallVisibleSnap = {
+    ...tallTurnSnap,
+    measuredCardVisibility: new Map([[botChoiceItemKey(10, 'D10'), true]]),
+  };
+  assert.equal(deriveBotChoiceViewportStrip([c1], tallVisibleSnap).visible, false);
+
+  // 4. Cold history unloaded card (not in loadedEntryKeys) is treated as off-viewport even when loaded cards are visible.
+  const coldStrip = deriveBotChoiceViewportStrip([cold, c1, c2], allVisibleSnap);
+  assert.equal(coldStrip.visible, true);
+  assert.equal(coldStrip.openCount, 3);
+  assert.equal(coldStrip.offViewportCount, 1);
+  assert.equal(coldStrip.activeChoice?.sequence, 2);
+  assert.equal(coldStrip.summary, 'Older page rollout approval second line');
+  assert.equal(coldStrip.activeIsColdHistory, true);
+
+  // 5. All open choices off-viewport (e.g. user scrolled far down or switched to Trajectory view).
+  const allOffSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
+    visibleRowKeys: new Set(),
+  };
+  const allOffStrip = deriveBotChoiceViewportStrip([cold, c1, c2], allOffSnap);
+  assert.equal(allOffStrip.visible, true);
+  assert.equal(allOffStrip.offViewportCount, 3);
+  assert.equal(allOffStrip.activeChoice?.sequence, 2);
+  // Without prior focus: ↑ jumps to latest off-viewport (12), ↓ jumps to earliest (2).
+  assert.equal(
+    resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], null, -1)?.sequence,
+    12,
+  );
+  assert.equal(resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], null, 1)?.sequence, 2);
+  // With prior focus on D10: ↑ steps to D2, ↓ steps to D12.
+  assert.equal(
+    resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], botChoiceItemKey(10, 'D10'), -1)
+      ?.sequence,
+    2,
+  );
+  assert.equal(
+    resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], botChoiceItemKey(10, 'D10'), 1)
+      ?.sequence,
+    12,
+  );
+
+  // Trajectory view treats all open choices as off-viewport.
+  const trajectoryStrip = deriveBotChoiceViewportStrip([c1], {
+    ...allVisibleSnap,
+    inChatView: false,
+  });
+  assert.equal(trajectoryStrip.visible, true);
+
+  // 6. All decided / dismissed -> strip hidden with openCount 0.
+  const emptyStrip = deriveBotChoiceViewportStrip([settled, dismissed], allOffSnap);
+  assert.equal(emptyStrip.visible, false);
+  assert.equal(emptyStrip.openCount, 0);
+});
+
+test('computeChoiceScrollOffset positions tall-turn choice cards at ~25% viewport height and clamps within scroll bounds', () => {
+  // Viewport [100, 700] (height 600), desired top = 100 + 150 = 250.
+  // Card currently at y=950 (below viewport in a tall turn), currentOffset=400 -> target=400+(950-250)=1100.
+  assert.equal(
+    computeChoiceScrollOffset({
+      currentOffset: 400,
+      maxOffset: 1500,
+      viewportTop: 100,
+      viewportHeight: 600,
+      cardTop: 950,
+    }),
+    1100,
+  );
+
+  // Card above viewport at y=-150, currentOffset=800 -> target=800+(-150-250)=400.
+  assert.equal(
+    computeChoiceScrollOffset({
+      currentOffset: 800,
+      maxOffset: 1500,
+      viewportTop: 100,
+      viewportHeight: 600,
+      cardTop: -150,
+    }),
+    400,
+  );
+
+  // Clamps to 0 at top and maxOffset at bottom.
+  assert.equal(
+    computeChoiceScrollOffset({
+      currentOffset: 50,
+      maxOffset: 1500,
+      viewportTop: 100,
+      viewportHeight: 600,
+      cardTop: 100,
+    }),
+    0,
+  );
+  assert.equal(
+    computeChoiceScrollOffset({
+      currentOffset: 1300,
+      maxOffset: 1500,
+      viewportTop: 100,
+      viewportHeight: 600,
+      cardTop: 900,
+    }),
+    1500,
+  );
+
+  // Unmeasured maxOffset (null) avoids clamping upper bound prematurely.
+  assert.equal(
+    computeChoiceScrollOffset({
+      currentOffset: 0,
+      maxOffset: null,
+      viewportTop: 100,
+      viewportHeight: 600,
+      cardTop: 1050,
+    }),
+    800,
+  );
+
+  // Invalid / zero viewport returns null.
+  assert.equal(
+    computeChoiceScrollOffset({
+      currentOffset: 0,
+      maxOffset: 1000,
+      viewportTop: 100,
+      viewportHeight: 0,
+      cardTop: 400,
+    }),
+    null,
+  );
+  assert.equal(
+    computeChoiceScrollOffset({
+      currentOffset: Number.NaN,
+      maxOffset: 1000,
+      viewportTop: 100,
+      viewportHeight: 600,
+      cardTop: 400,
+    }),
+    null,
+  );
 });

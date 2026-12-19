@@ -4766,5 +4766,9 @@
   "Dismiss item": "항목 닫기",
   "Waiting on you": "응답 대기 중",
   "{count} waiting on you": "응답 대기 중 {count}건",
-  "Open waiting task {title}": "대기 중인 작업 {title} 열기"
+  "Open waiting task {title}": "대기 중인 작업 {title} 열기",
+  "botChoice.pendingCount": "{count, plural, other {선택 대기 #건}}",
+  "Previous pending choice": "이전 선택 대기",
+  "Next pending choice": "다음 선택 대기",
+  "Jump to pending choice": "선택 대기로 이동"
 }
