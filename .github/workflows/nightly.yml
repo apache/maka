@@ -239,9 +239,9 @@ jobs:
       needs.artifacts.result == 'success' &&
       needs.build-ios.result == 'success' &&
       (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped')
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     environment: nightly
-    timeout-minutes: 15
+    timeout-minutes: 45
     permissions:
       contents: write
     steps:
@@ -252,6 +252,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "26"
+          package-manager-cache: false
 
       - name: Download nightly platform artifacts
         uses: actions/download-artifact@v8
@@ -259,6 +260,18 @@ jobs:
           pattern: nightly-pkg-*
           path: dist
           merge-multiple: true
+
+      - name: Sign and notarize macOS nightly artifacts (if configured)
+        uses: ./.github/actions/sign-macos
+        with:
+          channel: nightly
+          version: ${{ needs.prepare.outputs.version }}
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
 
       - name: Include installer script and ASF DISCLAIMER
         run: |

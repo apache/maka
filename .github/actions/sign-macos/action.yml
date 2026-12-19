@@ -1,0 +1,103 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Sign and notarize macOS artifacts
+description: Sign the macOS app and DMG in dist and staple notarization tickets before publication.
+inputs:
+  channel:
+    description: Distribution channel (nightly or release).
+    required: true
+  version:
+    description: Exact package version.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Sign and notarize with Developer ID
+      id: sign
+      shell: bash
+      env:
+        CHANNEL: ${{ inputs.channel }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        if [[ -z "$CSC_LINK" && -z "$CSC_KEY_PASSWORD" && -z "$APPLE_API_KEY_CONTENT" && -z "$APPLE_API_KEY_ID" && -z "$APPLE_API_ISSUER" ]]; then
+          echo "Apple signing secrets not configured in $CHANNEL environment; keeping ad-hoc signed macOS artifacts."
+          exit 0
+        fi
+        if [[ -z "$CSC_LINK" || -z "$CSC_KEY_PASSWORD" || -z "$APPLE_API_KEY_CONTENT" || -z "$APPLE_API_KEY_ID" || -z "$APPLE_API_ISSUER" ]]; then
+          echo "::error::macOS signing requires all five secrets: CSC_LINK, CSC_KEY_PASSWORD, APPLE_API_KEY, APPLE_API_KEY_ID, and APPLE_API_ISSUER."
+          exit 1
+        fi
+        umask 077
+        signing=$(mktemp -d "$RUNNER_TEMP/maka-mac-signing.XXXXXX")
+        echo "directory=$signing" >> "$GITHUB_OUTPUT"
+        keychain="$signing/signing.keychain-db"
+        password=$(openssl rand -hex 24)
+        echo "::add-mask::$password"
+        printf '%s' "$CSC_LINK" | base64 --decode > "$signing/cert.p12"
+        security list-keychains -d user | sed -E 's/^[[:space:]]*"//; s/"$//' > "$signing/keychains"
+        security create-keychain -p "$password" "$keychain"
+        security set-keychain-settings -lut 21600 "$keychain"
+        security unlock-keychain -p "$password" "$keychain"
+        security import "$signing/cert.p12" -P "$CSC_KEY_PASSWORD" -t cert -f pkcs12 -k "$keychain" -T /usr/bin/codesign
+        rm -f "$signing/cert.p12"
+        security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+        previous=()
+        while IFS= read -r path; do previous+=("$path"); done < "$signing/keychains"
+        security list-keychains -d user -s "$keychain" "${previous[@]}"
+        identity=$(security find-identity -v -p codesigning "$keychain" | sed -nE 's/.*"(Developer ID Application:[^"]*)".*/\1/p' | head -n 1)
+        if [[ -z "$identity" ]]; then
+          echo "::error::No Developer ID Application identity found in CSC_LINK"
+          exit 1
+        fi
+        key_path="$signing/AuthKey_Maka.p8"
+        printf '%s' "$APPLE_API_KEY_CONTENT" > "$key_path"
+        unset CSC_LINK CSC_KEY_PASSWORD APPLE_API_KEY_CONTENT
+        # Restore standard umask before extracting and repacking Maka.app so
+        # bundle directories and executables keep 0755/0644 permissions.
+        umask 022
+        # Avoid HTTP/3 UDP 443 ticket delivery stalls on macOS runners.
+        echo 'block return out quick proto udp from any to any port 443' | sudo pfctl -f - || true
+        sudo pfctl -E || true
+        MAKA_CODESIGN_IDENTITY="$identity" \
+          APPLE_API_KEY="$key_path" \
+          APPLE_API_KEY_ID="$APPLE_API_KEY_ID" \
+          APPLE_API_ISSUER="$APPLE_API_ISSUER" \
+          node scripts/rust/package-nightly.mjs sign-macos \
+            --channel "$CHANNEL" \
+            --version "$VERSION" \
+            --dir dist \
+            --require-notarization
+
+    - name: Remove Apple signing material
+      if: always() && steps.sign.outputs.directory != ''
+      shell: bash
+      env:
+        SIGNING_DIR: ${{ steps.sign.outputs.directory }}
+      run: |
+        result=0
+        if [[ -f "$SIGNING_DIR/keychains" ]]; then
+          previous=()
+          while IFS= read -r path; do previous+=("$path"); done < "$SIGNING_DIR/keychains"
+          security list-keychains -d user -s "${previous[@]}" || result=1
+        fi
+        if [[ -f "$SIGNING_DIR/signing.keychain-db" ]]; then
+          security delete-keychain "$SIGNING_DIR/signing.keychain-db" || result=1
+        fi
+        rm -rf "$SIGNING_DIR"
+        exit "$result"
