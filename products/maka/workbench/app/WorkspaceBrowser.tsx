@@ -107,6 +107,7 @@ import {
   type UnifiedSidebarGroup,
 } from './sidebarMultiComputer';
 import { sessionKey, type ScopedSessionRef } from './scopedRoots';
+import { pathBasename, splitPathSegments } from './pathUtils';
 import { ProjectMenuItems } from './ProjectActions';
 import type { SidebarProjectRemoveTarget } from './projectRegistration';
 import { SessionActions } from './SessionActions';
@@ -715,9 +716,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         browser.projects().find((project) => project.reference.id === scope.projectId)?.name ??
         tr('Project')
       );
-    return (
-      visibleSessions()[0]?.workspace.path.split('/').filter(Boolean).at(-1) ?? tr('Workspace')
-    );
+    const firstPath = visibleSessions()[0]?.workspace.path;
+    return (firstPath ? splitPathSegments(firstPath).at(-1) : undefined) ?? tr('Workspace');
   };
   const scopes = computed(() => [
     { id: 'all', title: tr('All workspaces'), detail: '', scope: { kind: 'all' } as BrowserScope },
@@ -781,7 +781,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     props.fleet ? props.fleet.roots().some((root) => root.kind === 'local') : true;
   const localWorkspaceLabel = (workspace: { projectId?: string | null; path: string }) => {
     const project = workspace.projectId ? projectsById().get(workspace.projectId) : undefined;
-    return project?.name ?? (workspace.path.split('/').filter(Boolean).at(-1) || workspace.path);
+    return project?.name ?? (pathBasename(workspace.path) || workspace.path);
   };
   const localGroups = computed(() => {
     const raw = desktopSidebarGroups(visibleSessions(), browser.projects(), bubbledChildren(), {
@@ -800,8 +800,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             ? tr('Ungrouped')
             : group.customGroup
               ? group.customGroup.name
-              : (group.project?.name ??
-                (group.path!.split('/').filter(Boolean).at(-1) || group.path!));
+              : (group.project?.name ?? (pathBasename(group.path!) || group.path!));
       return { ...group, name };
     });
   });
@@ -3591,8 +3590,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               {session() && branchCaption(session()!)
                                 ? `${branchCaption(session()!)} · `
                                 : ''}
-                              {session()?.workspace.path.split('/').filter(Boolean).at(-1) ||
-                                session()?.workspace.path}
+                              {session()?.workspace.path
+                                ? pathBasename(session()!.workspace.path)
+                                : undefined}
                             </Text>
                           </If>
                         </Button>
