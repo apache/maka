@@ -360,8 +360,8 @@ impl MakaServer {
                     vec![SERVER_API_ALPN.to_vec()],
                 )
                 .await?;
-                peer.wait_for_relay().await?;
-                Some(peer)
+                let registered = peer.wait_for_relay().await?;
+                Some((peer, registered))
             };
             let (store, worker, admin_token) =
                 directory::Store::open(&state_dir, options.admin_token).await?;
@@ -450,11 +450,11 @@ impl MakaServer {
             server_url: server_url.clone(),
             server_urls: server_urls.clone(),
             relay_urls: relay_urls.clone(),
-            control_peer_id: control.as_ref().map(|peer| peer.local_key.to_string()),
-            control_relay_urls: control_relays
-                .iter()
-                .map(|relay| relay.public.clone())
-                .collect(),
+            control_peer_id: control.as_ref().map(|(peer, _)| peer.local_key.to_string()),
+            control_relay_urls: control
+                .as_ref()
+                .map(|(_, registered)| registered.clone())
+                .unwrap_or_default(),
             admin_token,
             web_url: options.web_ui.as_ref().map(|_| server_url.clone()),
         };
@@ -564,15 +564,29 @@ impl MakaServer {
                     cert_sha256: pin.filter(|_| api_https_addr.is_some()).cloned(),
                     relay_urls,
                     control_relay_urls: ready.control_relay_urls.clone(),
+                    profile: control.as_ref().map(|(peer, _)| api::ControlProfile {
+                        peer_id: peer.local_key.to_string(),
+                        endpoint: peer.endpoint.clone(),
+                        open_relays: control_relays
+                            .iter()
+                            .filter(|relay| relay.is_publicly_dialable())
+                            .cloned()
+                            .collect(),
+                        fallback: Vec::new(),
+                    }),
                     local_relay_url,
                     co_located_relay,
                     own_relay_routes,
-                    relay_auth_token: options.relay_auth_token,
+                    relay_auth_token: if control_relays.is_empty() {
+                        options.relay_auth_token
+                    } else {
+                        None
+                    },
                 }
             }),
         });
-        if let Some(peer) = control {
-            let router = api::router((*api).clone(), true, api::ListenerScope::ControlRelay);
+        if let Some((peer, _)) = control {
+            let router = api::router((*api).clone(), true, api::ListenerScope::External);
             tasks.spawn(serve_control(
                 peer,
                 router,

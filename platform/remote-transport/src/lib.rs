@@ -21,7 +21,9 @@ mod peer;
 #[cfg(feature = "server-api-client")]
 mod server_api;
 #[cfg(feature = "server-api-client")]
-pub use server_api::{SERVER_API_ALPN, ServerApiRelayTransport, ServerRelayTarget};
+pub use server_api::{
+    SERVER_API_ALPN, ServerApiRelayTransport, ServerInvitation, ServerProfile, ServerRelayTarget,
+};
 mod tls;
 pub mod websocket;
 

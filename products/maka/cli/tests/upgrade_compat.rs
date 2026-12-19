@@ -3507,6 +3507,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     };
     let enrollment_id = load().await.enrollment_id();
     assert!(!enrollment_id.is_nil());
+    let upgraded: Value = serde_json::from_slice(&fs::read(&membership).unwrap()).unwrap();
+    assert_eq!(upgraded.get("serverProfile"), Some(&Value::Null));
     assert_eq!(load().await.enrollment_id(), enrollment_id);
     verify_client_journal_upgrade(capsule_dir, work_tmp.path()).await;
     let canonical_base = fs::canonicalize(capsule_dir).unwrap();

@@ -74,14 +74,35 @@ pub(crate) const PAIRING_INFO_ALPN: &[u8] = b"maka/host/v1/pairing-info";
 pub(crate) const PEER_ACCESS_REVOKED_CODE: u32 = 1;
 pub(crate) const LOCAL_ACCESS_BLOCKED_CODE: u32 = 2;
 
+#[derive(Clone)]
 pub struct Relay {
     config: RelayConfig,
     pub(crate) public: RelayEndpoint,
     name: ServerName<'static>,
     trust: TlsTrust,
+    has_auth_token: bool,
 }
 
 impl Relay {
+    pub fn has_auth_token(&self) -> bool {
+        self.has_auth_token
+    }
+
+    pub fn is_publicly_dialable(&self) -> bool {
+        !self.has_auth_token && !matches!(self.trust, TlsTrust::CaDer(_))
+    }
+
+    pub fn matches_url(&self, route: &RelayEndpoint) -> bool {
+        route
+            .url
+            .parse::<RelayUrl>()
+            .is_ok_and(|url| url == self.config.url)
+    }
+
+    pub(crate) fn matches_relay_url(&self, url: &RelayUrl) -> bool {
+        self.config.url == *url
+    }
+
     pub fn new(
         endpoint: &RelayEndpoint,
         ca_der: Option<Vec<u8>>,
@@ -113,6 +134,7 @@ impl Relay {
             RelayUrl::from(url),
             validated.quic_port.map(RelayQuicConfig::new),
         );
+        let has_auth_token = auth_token.is_some();
         if let Some(token) = auth_token {
             validate_bearer(&token)?;
             config = config.with_auth_token(token);
@@ -122,6 +144,7 @@ impl Relay {
             public: endpoint.clone(),
             name,
             trust,
+            has_auth_token,
         })
     }
 }
@@ -248,6 +271,36 @@ impl PeerEndpoint {
             self.routes.keys().cloned().map(TransportAddr::Relay),
             ConnectOptions::default(),
         )
+        .await
+    }
+
+    #[cfg(feature = "host")]
+    pub fn shared_relay(&self, routes: &[RelayEndpoint]) -> Option<&RelayEndpoint> {
+        self.endpoint
+            .home_relay_status()
+            .get()
+            .iter()
+            .filter(|status| status.is_connected())
+            .filter_map(|status| self.routes.get(status.url()))
+            .find(|relay| routes.contains(relay))
+    }
+
+    pub async fn connect_route(
+        &self,
+        host_key: &DevicePublicKey,
+        route: &RelayEndpoint,
+    ) -> Result<PeerConnection> {
+        let url = self
+            .routes
+            .iter()
+            .find(|(_, endpoint)| *endpoint == route)
+            .map(|(url, _)| url)
+            .ok_or("relay is not configured on this endpoint")?;
+        self.with_relay_auth(self.connect_via(
+            host_key,
+            [TransportAddr::Relay(url.clone())],
+            ConnectOptions::default(),
+        ))
         .await
     }
 
