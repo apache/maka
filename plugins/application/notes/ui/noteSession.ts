@@ -860,9 +860,9 @@ export function createNotesDocSession(options: {
     emit();
     try {
       await backend.vault().awaitPendingFlush(docKeyOf({ kind: 'workspace', target }));
-      if (!alive || opening !== attempt || seq !== openSeq) return false;
+      if (!alive || opening !== attempt) return false;
       const view = await backend.readWorkspace(target);
-      if (!alive || opening !== attempt || seq !== openSeq) return false;
+      if (!alive || opening !== attempt) return false;
       if (view.kind === 'text') {
         const committed = await commitLoaded(
           attempt,
@@ -921,14 +921,14 @@ export function createNotesDocSession(options: {
         await backend
           .vault()
           .awaitPendingFlush(docKeyOf({ kind: 'personal', id: initialTargetId }));
-        if (!alive || opening !== attempt || seq !== openSeq) return false;
+        if (!alive || opening !== attempt) return false;
       }
       let resolvedId: string;
       let content: string;
       let revision: string;
       if (explicitId) {
         const doc = await backend.readPersonal(explicitId);
-        if (!alive || opening !== attempt || seq !== openSeq) return false;
+        if (!alive || opening !== attempt) return false;
         if (!doc) {
           backend.vault().clear(docKeyOf({ kind: 'personal', id: explicitId }));
           opening = null;
@@ -941,7 +941,7 @@ export function createNotesDocSession(options: {
         revision = doc.revision;
       } else if (initialTargetId) {
         const doc = await backend.readPersonal(initialTargetId);
-        if (!alive || opening !== attempt || seq !== openSeq) return false;
+        if (!alive || opening !== attempt) return false;
         if (doc) {
           resolvedId = doc.id;
           content = doc.content;
@@ -949,7 +949,7 @@ export function createNotesDocSession(options: {
         } else {
           const untitled = t('Untitled');
           const created = await backend.createPersonal(untitled, `# ${untitled}\n\n`);
-          if (!alive || opening !== attempt || seq !== openSeq) return false;
+          if (!alive || opening !== attempt) return false;
           resolvedId = created.id;
           content = created.content;
           revision = created.revision;
@@ -957,7 +957,7 @@ export function createNotesDocSession(options: {
       } else {
         const untitled = t('Untitled');
         const created = await backend.createPersonal(untitled, `# ${untitled}\n\n`);
-        if (!alive || opening !== attempt || seq !== openSeq) return false;
+        if (!alive || opening !== attempt) return false;
         resolvedId = created.id;
         content = created.content;
         revision = created.revision;

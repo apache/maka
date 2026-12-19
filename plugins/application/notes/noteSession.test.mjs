@@ -97,6 +97,7 @@ function makeHarness(overrides = {}) {
       return personal.get(id) ?? null;
     },
     async createPersonal(title, content) {
+      if (overrides.createPersonal) return overrides.createPersonal(title, content);
       const id = `created-${personal.size + 1}`;
       const doc = { id, content, revision: `r-${id}-1` };
       personal.set(id, doc);
@@ -1582,7 +1583,7 @@ test('openPersonal(sameId) cancels an in-flight navigation awaiting flushSave so
   };
   const h2 = makeHarness({
     personal: [['a', { id: 'a', content: '# Note A', revision: 'rA1' }]],
-    workspace: [['workspace:sess-1:{"utf8":"README.md"}', { text: '# Readme', version: 'w1' }]],
+    workspace: [['README.md', { text: '# Readme', version: 'w1' }]],
     savePersonal: async (id, content) => {
       await saveGate2.promise;
       h2.personal.set(id, { id, content, revision: 'rA2' });
@@ -1599,8 +1600,48 @@ test('openPersonal(sameId) cancels an in-flight navigation awaiting flushSave so
 
   saveGate2.resolve();
   assert.equal(await navToWs, false);
+  assert.equal(h2.session.openError, null);
   assert.equal(h2.session.current?.target.kind, 'personal');
   assert.equal(h2.session.current?.target.id, 'a');
   assert.equal(h2.editor.body, '# Note A edited 2');
   h2.session.dispose();
+});
+
+test('failed createPersonal while note B is loading does not leak opening/loading state', async () => {
+  const readBGate = deferred();
+  const h = makeHarness({
+    personal: [
+      ['a', { id: 'a', content: '# Note A', revision: 'rA1' }],
+      ['b', { id: 'b', content: '# Note B', revision: 'rB1' }],
+    ],
+    readPersonal: async (id, personal) => {
+      if (id === 'b') await readBGate.promise;
+      return personal.get(id) ?? null;
+    },
+    createPersonal: async () => {
+      throw new Error('disk full');
+    },
+  });
+
+  await h.session.openPersonal('a');
+  const openB = h.session.openPersonal('b');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.session.loading, true);
+
+  // createPersonal increments openSeq and fails while B is still loading.
+  assert.equal(await h.session.createPersonal('New Note'), false);
+
+  // Once readPersonal('b') resolves, B must finish loading and clear opening (loading === false).
+  readBGate.resolve();
+  assert.equal(await openB, true);
+  assert.equal(h.session.loading, false);
+  assert.equal(h.session.current?.target.id, 'b');
+
+  // Subsequent edits and saves on B must not be blocked by a leaked opening handle.
+  h.editor.setBody('# Note B edited');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  assert.equal(h.session.current?.save.kind, 'dirty');
+  assert.equal(await h.session.flushSave(), true);
+  assert.equal(h.personal.get('b')?.content, '# Note B edited');
+  h.session.dispose();
 });
