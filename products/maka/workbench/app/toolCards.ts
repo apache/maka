@@ -30,6 +30,7 @@ export type ToolSection = {
   text: string | { tokens: number; prefix?: string };
   style?: 'text' | 'code';
   tone?: 'added' | 'removed' | 'warning' | 'error';
+  fold?: boolean;
 };
 export type ToolRead = {
   content: string;

@@ -566,7 +566,10 @@ function Sections(props: {
           };
           const isCode = () => section().style === 'code' && tokens() === undefined;
           const folded = () =>
-            desktop && isCode() && props.field === 'arguments' && plainText() !== ''
+            desktop &&
+            isCode() &&
+            (props.field === 'arguments' || section().fold === true) &&
+            plainText() !== ''
               ? foldCodeLines(plainText())
               : null;
           const shownCode = () => {
