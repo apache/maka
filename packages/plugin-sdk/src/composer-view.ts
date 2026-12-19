@@ -120,11 +120,13 @@ export interface ComposerAttachmentTarget {
   id: string;
 }
 
-/** Native paste payload matching `RichEditorPastedFiles` (`RichEditorFile` entries). */
+/** Native paste payload matching `ComposerPastedFiles` (`RichEditorFile` entries). */
 export interface ComposerPaste {
   uris: string[];
   files: { name: string; mime: string; data: Uint8Array }[];
   tooLarge?: { name: string }[];
+  /** Original pasted text for terminal path-list guesses, inserted as text if paths do not exist. */
+  fallbackText?: string | null;
 }
 
 /**

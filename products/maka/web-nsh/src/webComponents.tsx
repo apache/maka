@@ -62,6 +62,7 @@ export type ComposerPastePayload = {
   uris: string[];
   files: { name: string; mime: string; data: Uint8Array }[];
   tooLarge?: { name: string }[];
+  fallbackText?: string | null;
 };
 
 export type ComposerInputRef = {
