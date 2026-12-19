@@ -71,6 +71,14 @@ export function canOpenWorkspaceResource(
   return sessionId !== null && !(hideWorkspaceTools?.(sessionId) ?? false);
 }
 
+export function shouldDispatchFileToExtensionStage(
+  hasAnchor: boolean,
+  displaySession: string | null,
+  hideWorkspaceTools?: (sessionId: string) => boolean,
+): boolean {
+  return !hasAnchor && canOpenWorkspaceResource(displaySession, hideWorkspaceTools);
+}
+
 export function canShowWorkspaceChangesCommand(
   sessionId: string | null,
   sessions: readonly string[],

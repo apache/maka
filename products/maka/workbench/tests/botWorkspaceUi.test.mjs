@@ -32,6 +32,7 @@ import {
   isLaunchpadWorkspaceAllowed,
   isWorkspaceStageContribution,
   parseStageUriTarget,
+  shouldDispatchFileToExtensionStage,
   WORKSPACE_FILES_PACKAGE_ID,
 } from '../app/stage/launchpadCore.ts';
 
@@ -279,6 +280,14 @@ test('workspace resource boundary and show-changes command guard block hidden-wo
     isWorkspaceStageContribution({ instance: { package: { id: 'maka.notes' } } }),
     false,
   );
+
+  // Baka .md file links and Markdown attachments must bypass stageForExtension and open via openFileRaw.
+  assert.equal(shouldDispatchFileToExtensionStage(false, 'bot-session-1', hideForBot), false);
+  assert.equal(shouldDispatchFileToExtensionStage(false, null, hideForBot), false);
+  // Explicit line anchors always use the raw code viewer even for regular workspace sessions.
+  assert.equal(shouldDispatchFileToExtensionStage(true, 'regular-session-1', hideForBot), false);
+  // Regular workspace sessions without anchors continue dispatching .md files to extension stages.
+  assert.equal(shouldDispatchFileToExtensionStage(false, 'regular-session-1', hideForBot), true);
 });
 
 test('parseStageUriTarget trims whitespace and lowercases URI scheme while preserving path and query case', () => {

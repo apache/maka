@@ -32,6 +32,7 @@ import {
   buildNoteSessionPrompt,
   canAccessWorkspaceNotes,
   clearNoteFilters,
+  resolveNotesStageRoute,
   countActiveNoteFilters,
   createWorkspaceMarkdownCache,
   DEFAULT_NOTE_FILTER_STATE,
@@ -683,4 +684,51 @@ test('canAccessWorkspaceNotes separates session ownership from workspace availab
   // Regular workspace sessions allow workspace Markdown access (explicit or default).
   assert.equal(canAccessWorkspaceNotes('session-1', true), true);
   assert.equal(canAccessWorkspaceNotes('session-1', undefined), true);
+});
+
+test('resolveNotesStageRoute never falls back to opening or creating personal notes for explicit file routes when workspace is hidden', () => {
+  const fileParams = {
+    kind: 'file',
+    fileTarget: {
+      sessionId: 'bot-session-1',
+      path: { relative: 'report.md' },
+      parent: null,
+      title: 'report.md',
+    },
+  };
+
+  // Hidden-workspace session (Baka) receiving an explicit file route returns blocked-file, never default-personal.
+  assert.deepEqual(
+    resolveNotesStageRoute(fileParams, { workspaceAllowed: false, hasCurrentDoc: false }),
+    { kind: 'blocked-file' },
+  );
+  // Regular workspace session opens the workspace file normally.
+  assert.deepEqual(
+    resolveNotesStageRoute(fileParams, { workspaceAllowed: true, hasCurrentDoc: false }),
+    { kind: 'workspace-file' },
+  );
+  // Personal note URIs and explicit personal routes keep working in Baka.
+  assert.deepEqual(
+    resolveNotesStageRoute(
+      { uri: 'note://daily/2026-12-19' },
+      { workspaceAllowed: false, hasCurrentDoc: false },
+    ),
+    { kind: 'personal-uri', uri: 'note://daily/2026-12-19' },
+  );
+  assert.deepEqual(
+    resolveNotesStageRoute(
+      { kind: 'personal', noteId: 'daily/2026-12-19' },
+      { workspaceAllowed: false, hasCurrentDoc: false },
+    ),
+    { kind: 'personal-id', noteId: 'daily/2026-12-19' },
+  );
+  // Empty params open default personal note only when no document is loaded yet.
+  assert.deepEqual(
+    resolveNotesStageRoute(undefined, { workspaceAllowed: false, hasCurrentDoc: false }),
+    { kind: 'default-personal' },
+  );
+  assert.deepEqual(
+    resolveNotesStageRoute(undefined, { workspaceAllowed: false, hasCurrentDoc: true }),
+    { kind: 'noop' },
+  );
 });

@@ -62,7 +62,11 @@ import type { ViewerImage } from '../ImageViewer';
 import { registerMediaOpener, type MediaPreview } from '../viewers/MediaViewer';
 import { selectionLeaveDialog } from '../viewers/SelectionAsk';
 import { tr } from '../locale';
-import { isWorkspaceStageContribution, parseStageUriTarget } from './launchpadCore';
+import {
+  isWorkspaceStageContribution,
+  parseStageUriTarget,
+  shouldDispatchFileToExtensionStage,
+} from './launchpadCore';
 import {
   type CodeDefinitionResult as AgentCodeDefinitionResult,
   type CodeHoverResult as AgentCodeHoverResult,
@@ -720,8 +724,14 @@ export function createResources(
   ) => {
     if (!admits(displaySession)) return;
     // Dispatch workspace files to any registered Stage claiming their file extension
-    // (unless an explicit line anchor jump was requested for code review).
-    const stageForExt = !target.anchor
+    // unless an explicit line anchor jump was requested for code review or the session
+    // hides workspace tools (so Baka .md deliverables/attachments open in the raw file
+    // viewer instead of falling into Notes' workspace-file flow).
+    const stageForExt = shouldDispatchFileToExtensionStage(
+      Boolean(target.anchor),
+      displaySession,
+      workspaceToolsHidden,
+    )
       ? options.runtime?.stageForExtension?.(target.title)
       : undefined;
     if (stageForExt) {

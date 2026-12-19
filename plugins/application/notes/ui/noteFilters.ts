@@ -309,3 +309,35 @@ export function canAccessWorkspaceNotes(
 ): sessionId is string {
   return sessionId !== null && (workspaceAvailable ?? true);
 }
+
+export type NotesRouteDecision =
+  | { readonly kind: 'workspace-file' }
+  | { readonly kind: 'blocked-file' }
+  | { readonly kind: 'personal-uri'; readonly uri: string }
+  | { readonly kind: 'personal-id'; readonly noteId?: string }
+  | { readonly kind: 'default-personal' }
+  | { readonly kind: 'noop' };
+
+export function resolveNotesStageRoute(
+  params: unknown,
+  options: { readonly workspaceAllowed: boolean; readonly hasCurrentDoc: boolean },
+): NotesRouteDecision {
+  if (params && typeof params === 'object' && 'kind' in params && params.kind === 'file') {
+    return options.workspaceAllowed ? { kind: 'workspace-file' } : { kind: 'blocked-file' };
+  }
+  if (
+    params &&
+    typeof params === 'object' &&
+    'uri' in params &&
+    typeof params.uri === 'string' &&
+    params.uri.startsWith('note://')
+  ) {
+    return { kind: 'personal-uri', uri: params.uri };
+  }
+  if (params && typeof params === 'object' && 'kind' in params && params.kind === 'personal') {
+    const noteId =
+      'noteId' in params && typeof params.noteId === 'string' ? params.noteId : undefined;
+    return { kind: 'personal-id', ...(noteId !== undefined ? { noteId } : {}) };
+  }
+  return options.hasCurrentDoc ? { kind: 'noop' } : { kind: 'default-personal' };
+}

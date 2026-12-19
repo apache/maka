@@ -107,6 +107,7 @@ import {
   buildNoteSessionPrompt,
   canAccessWorkspaceNotes,
   normalizeNoteStatus,
+  resolveNotesStageRoute,
   truncateCodePoints,
   WORKFLOW_STATUSES,
 } from './noteFilters.ts';
@@ -1984,23 +1985,43 @@ export function NotesStageView(props: {
       const remembered = tabKey ? store.vault().getTab(tabKey) : undefined;
       if (remembered && remembered.params === params) {
         store.vault().deleteTab(tabKey!);
-        if (remembered.target.kind === 'workspace' && workspaceAllowed()) {
-          void loadWorkspaceFile(remembered.target.target);
-        } else if (remembered.target.kind === 'personal') {
-          void openPersonalNote(remembered.target.id);
+        if (remembered.target.kind === 'workspace') {
+          if (workspaceAllowed()) {
+            void loadWorkspaceFile(remembered.target.target);
+          } else if (stageProps.stage.openRawFile?.(remembered.target.target)) {
+            stageProps.stage.close();
+          }
         } else {
-          void openPersonalNote();
+          void openPersonalNote(remembered.target.id);
         }
         return;
       }
-      if (params && 'kind' in params && params.kind === 'file' && workspaceAllowed()) {
+      const decision = resolveNotesStageRoute(params, {
+        workspaceAllowed: workspaceAllowed(),
+        hasCurrentDoc: Boolean(docSession.current),
+      });
+      if (
+        decision.kind === 'workspace-file' &&
+        params &&
+        'kind' in params &&
+        params.kind === 'file'
+      ) {
         void loadWorkspaceFile(params.fileTarget as WorkspaceMarkdownFileTarget);
-      } else if (params && 'uri' in params && params.uri.startsWith('note://')) {
-        const id = parseNoteUri(params.uri);
+      } else if (decision.kind === 'blocked-file') {
+        if (
+          params &&
+          'kind' in params &&
+          params.kind === 'file' &&
+          stageProps.stage.openRawFile?.(params.fileTarget)
+        ) {
+          stageProps.stage.close();
+        }
+      } else if (decision.kind === 'personal-uri') {
+        const id = parseNoteUri(decision.uri);
         void openPersonalNote(id || undefined);
-      } else if (params && 'kind' in params && params.kind === 'personal') {
-        void openPersonalNote(params.noteId);
-      } else if (!docSession.current) {
+      } else if (decision.kind === 'personal-id') {
+        void openPersonalNote(decision.noteId);
+      } else if (decision.kind === 'default-personal') {
         void openPersonalNote();
       }
     });
