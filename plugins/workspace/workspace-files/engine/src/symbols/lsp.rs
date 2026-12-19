@@ -1040,21 +1040,38 @@ async fn read_rpc_frame<R: tokio::io::AsyncRead + Unpin>(
 }
 
 fn home_dirs() -> Vec<PathBuf> {
+    home_dirs_with(
+        |key| env::var_os(key),
+        cfg!(windows),
+        || {
+            #[cfg(windows)]
+            {
+                maka_sandbox::account_home().ok()
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        },
+    )
+}
+
+fn home_dirs_with(
+    env_var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    windows: bool,
+    account_home: impl FnOnce() -> Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let non_empty = |key: &str| {
+        env_var(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
     let mut homes = Vec::new();
-    #[cfg(windows)]
-    let candidates = [
-        maka_sandbox::account_home().ok(),
-        env::var_os("USERPROFILE")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from),
-        env::var_os("HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from),
-    ];
-    #[cfg(not(windows))]
-    let candidates = [env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)];
+    let candidates: Vec<Option<PathBuf>> = if windows {
+        vec![account_home(), non_empty("USERPROFILE"), non_empty("HOME")]
+    } else {
+        vec![non_empty("HOME").or_else(|| non_empty("USERPROFILE"))]
+    };
     for home in candidates.into_iter().flatten() {
         if !homes.iter().any(|existing| existing == &home) {
             homes.push(home);
@@ -1156,18 +1173,25 @@ fn file_uri(path: &Path) -> String {
     let normalized = normalize_windows_uri_path(path);
     #[cfg(windows)]
     let path = normalized.as_path();
+    // Encode standard remote UNC paths as `file://server/share/...`, but keep
+    // `\\localhost\share\...` in the 4-slash form (`file:////localhost/share/...`)
+    // so `uri_to_path` does not misinterpret the `localhost` authority as a
+    // local filesystem path.
     #[cfg(windows)]
-    let is_unc = matches!(
+    let use_unc_authority = matches!(
         path.components().next(),
         Some(std::path::Component::Prefix(prefix))
-            if matches!(prefix.kind(), std::path::Prefix::UNC(..))
+            if matches!(
+                prefix.kind(),
+                std::path::Prefix::UNC(server, _) if !server.eq_ignore_ascii_case("localhost")
+            )
     );
     #[cfg(not(windows))]
-    let is_unc = false;
+    let use_unc_authority = false;
     let raw = path.to_string_lossy().replace('\\', "/");
     let mut encoded = String::with_capacity(raw.len() + 16);
     encoded.push_str("file://");
-    let body = if is_unc && let Some(unc) = raw.strip_prefix("//") {
+    let body = if use_unc_authority && let Some(unc) = raw.strip_prefix("//") {
         unc
     } else {
         if !raw.starts_with('/') {
@@ -1404,8 +1428,70 @@ mod tests {
             uri_to_path("file:////server/share/my%20project/lib.rs"),
             Some(PathBuf::from(r"\\server\share\my project\lib.rs"))
         );
+        assert_eq!(
+            file_uri(Path::new(r"\\localhost\share\my project\lib.rs")),
+            "file:////localhost/share/my%20project/lib.rs"
+        );
+        assert_eq!(
+            uri_to_path(&file_uri(Path::new(r"\\localhost\share\my project\lib.rs"))),
+            Some(PathBuf::from(r"\\localhost\share\my project\lib.rs"))
+        );
+        assert_eq!(
+            uri_to_path(&file_uri(Path::new(r"\\LOCALHOST\share\repo\a.rs"))),
+            Some(PathBuf::from(r"\\LOCALHOST\share\repo\a.rs"))
+        );
+        assert_eq!(
+            uri_to_path(&file_uri(Path::new(r"\\?\UNC\localhost\share\repo\a.rs"))),
+            Some(PathBuf::from(r"\\localhost\share\repo\a.rs"))
+        );
         assert_eq!(uri_to_path("file://server%2Fevil/share/lib.rs"), None);
         assert_eq!(uri_to_path("https://example.com/lib.rs"), None);
+    }
+
+    #[test]
+    fn home_dirs_preserves_windows_order_and_unix_userprofile_fallback() {
+        let env_from = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
+        };
+
+        let win = home_dirs_with(
+            env_from(&[
+                ("USERPROFILE", r"C:\Users\Alice"),
+                ("HOME", r"C:\Users\GitBash"),
+            ]),
+            true,
+            || Some(PathBuf::from(r"C:\Users\Account")),
+        );
+        assert_eq!(
+            win,
+            vec![
+                PathBuf::from(r"C:\Users\Account"),
+                PathBuf::from(r"C:\Users\Alice"),
+                PathBuf::from(r"C:\Users\GitBash"),
+            ]
+        );
+
+        let unix_home = home_dirs_with(
+            env_from(&[
+                ("HOME", "/home/alice"),
+                ("USERPROFILE", "/fallback/profile"),
+            ]),
+            false,
+            || None,
+        );
+        assert_eq!(unix_home, vec![PathBuf::from("/home/alice")]);
+
+        let unix_fallback = home_dirs_with(
+            env_from(&[("HOME", ""), ("USERPROFILE", "/fallback/profile")]),
+            false,
+            || None,
+        );
+        assert_eq!(unix_fallback, vec![PathBuf::from("/fallback/profile")]);
     }
 
     #[cfg(not(windows))]
