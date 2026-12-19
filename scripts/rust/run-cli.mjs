@@ -24,6 +24,34 @@ import { compileCli } from './build-cli.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
+// Mirrors the `Command` enum in products/maka/cli/src/args.rs. A missing entry only
+// builds the desktop shell unnecessarily; keep it in sync when subcommands change.
+const subcommands = new Set([
+  'desktop',
+  'terminal-shell',
+  'run',
+  'application',
+  'relay',
+  'host',
+  'code',
+  'acp',
+  'checkpoint',
+  'inspect',
+  'sandbox',
+  'update',
+]);
+const helpFlags = new Set(['-h', '--help', '-V', '--version']);
+
+/**
+ * macOS execs the sibling desktop shell for the interactive terminal entry
+ * (no subcommand, or `terminal-shell`), so that entry must build it too.
+ */
+function needsDesktopShell(argv, platform) {
+  if (argv.includes('desktop')) return true;
+  if (platform !== 'darwin' || argv.some((arg) => helpFlags.has(arg))) return false;
+  return argv.includes('terminal-shell') || !argv.some((arg) => subcommands.has(arg));
+}
+
 /** Select development build capabilities before Cargo resolves native dependencies. */
 export async function runCli(
   argv,
@@ -34,7 +62,7 @@ export async function runCli(
     platform,
     osRelease,
     repositoryRoot,
-    desktop: argv.includes('desktop'),
+    desktop: needsDesktopShell(argv, platform),
   });
   if (build.code !== 0 || build.signal) return { code: build.code, signal: build.signal };
   return await new Promise((resolveRun, reject) => {
