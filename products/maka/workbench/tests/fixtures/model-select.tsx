@@ -83,16 +83,19 @@ mount(() => {
   currentLocale.set('en');
   const backend = signal<ModelBackend | null>(null);
   const instance = signal<number | null>(null);
+  const searches = signal<string[]>([]);
   const managed = signal(0);
   let serial = 0;
   let catalog = CHOICES;
   let publication = 0;
   let refreshing = true;
+  let watchFailed = false;
   const readers = new Set<() => void>();
   cleanup(
     events.on('fixture.publish', (value: any) => {
       if (value.choices) catalog = value.choices;
       refreshing = value.refreshing ?? false;
+      watchFailed = value.watchFailed ?? false;
       publication += 1;
       for (const notify of readers) notify();
     }),
@@ -145,6 +148,7 @@ mount(() => {
           if (notify) readers.delete(notify);
           notify = null;
           if (closed) return null;
+          if (watchFailed) throw new Error('Model stream disconnected');
           read = publication;
           return {
             kind: 'ready',
@@ -162,6 +166,7 @@ mount(() => {
     },
     query: async (_endpoint: string, method: string, input: any) => {
       if (method === 'models') {
+        if (input.kind === 'start') searches.set([...searches(), input.query]);
         const q = String(input?.query ?? '')
           .trim()
           .toLowerCase();
@@ -184,6 +189,7 @@ mount(() => {
   return (
     <HostProvider value={host}>
       <View style={{ flex: 1, justifyContent: 'flex-end', padding: 16, gap: 8 }}>
+        <Text>{`Searches:${JSON.stringify(searches())}`}</Text>
         <Text>{managed() > 0 ? `Managed:${managed()}` : 'Idle'}</Text>
         <Text>{backend() ? `Selected:${backendName(backend()!)}` : 'No selection'}</Text>
         <ModelSelect
