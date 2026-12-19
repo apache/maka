@@ -2077,7 +2077,7 @@ async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
                 .unwrap();
         }
     }
-    drop(store);
+    store.close().await.unwrap();
 
     let catalog_rev_before: i64;
     {
@@ -2180,7 +2180,7 @@ async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
     let upgraded = maka_event_log::RootStore::open(root.clone(), &all_migrations)
         .await
         .unwrap();
-    drop(upgraded);
+    upgraded.close().await.unwrap();
 
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let state_of = |id: &str| -> (i64, i64) {
