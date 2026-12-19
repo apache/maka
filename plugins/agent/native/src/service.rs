@@ -17,6 +17,7 @@
  * under the License.
  */
 
+use crate::executor::CatalogRead;
 use crate::owner::resolve_session;
 use crate::{contract::*, owner::Owner};
 use futures_util::future::BoxFuture;
@@ -877,6 +878,8 @@ impl Handler for Agent {
             "watchModels" => json_rpc(&mut args, |owner, input, context| async move {
                 let input: maka_agent_api::contract::ModelsWatch = decode(input)?;
                 let mut changes = owner.executors.external_catalog_changes();
+                let mut remote = owner.remote_inference.catalog_changes();
+                let mut read = CatalogRead::Refresh;
                 let root = owner
                     .store
                     .owned_root()
@@ -884,31 +887,42 @@ impl Handler for Agent {
                 let mut configuration = root.capability_changes();
                 loop {
                     configuration.borrow_and_update();
+                    remote.borrow_and_update();
                     if let Some(changes) = changes.as_mut() {
                         changes.borrow_and_update();
                     }
                     context
                         .emit(encode(
                             owner
-                                .models(
-                                    maka_agent_api::contract::ModelsRead::Start {
-                                        query: input.query.clone(),
-                                    },
+                                .models_page(
+                                    input.query.clone(),
+                                    None,
+                                    read,
                                     &context.scope().cancellation,
                                 )
                                 .await?,
                         )?)
                         .await?;
-                    tokio::select! { biased;
+                    read = tokio::select! { biased;
                         () = context.scope().cancellation.cancelled() => return Err("agent_model_observation_cancelled".into()),
-                        result = configuration.changed() => result.map_err(|_| "agent_model_observation_closed")?,
+                        result = configuration.changed() => {
+                            result.map_err(|_| "agent_model_observation_closed")?;
+                            CatalogRead::Refresh
+                        }
+                        result = remote.changed() => {
+                            result.map_err(|_| "agent_model_observation_closed")?;
+                            CatalogRead::Snapshot
+                        }
                         result = async {
                             match changes.as_mut() {
                                 Some(changes) => changes.changed().await.map_err(|_| "agent_model_observation_closed"),
                                 None => std::future::pending().await,
                             }
-                        } => result?,
-                    }
+                        } => {
+                            result?;
+                            CatalogRead::Snapshot
+                        }
+                    };
                 }
             }),
             "models" => json_rpc(&mut args, |owner, input, context| async move {

@@ -256,33 +256,34 @@ impl Owner {
         input: ModelsRead,
         cancellation: &CancellationToken,
     ) -> Result<ModelsPage, String> {
+        let (query, continuation, read) = match input {
+            ModelsRead::Start { query } => (query, None, CatalogRead::Refresh),
+            ModelsRead::Continue { revision, cursor } => (
+                cursor.query,
+                Some((revision, cursor.offset)),
+                CatalogRead::Snapshot,
+            ),
+        };
+        self.models_page(query, continuation, read, cancellation)
+            .await
+    }
+
+    pub(crate) async fn models_page(
+        &self,
+        query: String,
+        continuation: Option<(String, u64)>,
+        read: CatalogRead,
+        cancellation: &CancellationToken,
+    ) -> Result<ModelsPage, String> {
         if cancellation.is_cancelled() {
             return Err(ExecutorError::Cancelled.to_string());
         }
-        let refresh = matches!(input, ModelsRead::Start { .. });
-        let (query, offset, expected) = match input {
-            ModelsRead::Start { query } => (query, 0, None),
-            ModelsRead::Continue { revision, cursor } => {
-                (cursor.query, cursor.offset, Some(revision))
-            }
-        };
         if query.chars().any(char::is_control) {
             return Err("agent_model_query_invalid".into());
         }
         let mut choices = self.native_choices().await?;
         let mut refreshing = false;
-        match self
-            .external_choices(
-                None,
-                if refresh {
-                    CatalogRead::Refresh
-                } else {
-                    CatalogRead::Snapshot
-                },
-                cancellation,
-            )
-            .await
-        {
+        match self.external_choices(None, read, cancellation).await {
             Ok((external, pending, _)) => {
                 choices.extend(external);
                 refreshing = pending;
@@ -294,16 +295,17 @@ impl Owner {
                 tracing::warn!(%error, "External model discovery unavailable; retaining native choices")
             }
         }
-        choices.extend(self.remote_choices(refresh, cancellation).await);
+        let (remote, pending) = self.remote_choices(read == CatalogRead::Refresh);
+        choices.extend(remote);
+        refreshing |= pending;
         let revision = hex::encode(Sha256::digest(
             serde_json::to_vec(&choices).map_err(|e| e.to_string())?,
         ));
-        if expected
-            .as_ref()
-            .is_some_and(|expected| *expected != revision)
-        {
-            return Ok(ModelsPage::Changed);
-        }
+        let offset = match continuation {
+            Some((expected, _)) if expected != revision => return Ok(ModelsPage::Changed),
+            Some((_, offset)) => offset,
+            None => 0,
+        };
         let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
         choices.retain(|choice| {
             let haystack = format!(
@@ -466,66 +468,22 @@ impl Owner {
         }
     }
 
-    async fn remote_choices(
-        &self,
-        refresh: bool,
-        cancellation: &CancellationToken,
-    ) -> Vec<ModelChoice> {
+    fn remote_choices(&self, refresh: bool) -> (Vec<ModelChoice>, bool) {
         let Some(router) = self.remote_inference.router() else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
-        let peers = router.peers();
-        if peers.is_empty() {
-            return Vec::new();
+        let (choices, refreshing, work) = self
+            .remote_inference
+            .all_cached_catalogs(router.peers(), refresh);
+        for peer in work {
+            self.workers
+                .spawn(self.remote_inference.clone().refresh_catalog(
+                    router.clone(),
+                    peer,
+                    self.stop.clone(),
+                ));
         }
-        if refresh {
-            let futs = peers.iter().filter(|p| p.online).map(|peer| {
-                let router = router.clone();
-                let root_id = peer.root_id.clone();
-                let name = peer.name.clone();
-                let cancel = cancellation.clone();
-                async move {
-                    let res = tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => return None,
-                        res = tokio::time::timeout(
-                            Duration::from_secs(3),
-                            crate::remote_inference::model::fetch_peer_catalog(&router, &root_id, &name, true),
-                        ) => res,
-                    };
-                    match res {
-                        Ok(Ok(catalog)) => Some((root_id, catalog)),
-                        Ok(Err(error)) => {
-                            tracing::debug!(%root_id, %error, "Skipping peer model catalog");
-                            None
-                        }
-                        Err(_) => {
-                            tracing::debug!(%root_id, "Peer model catalog fetch timed out");
-                            None
-                        }
-                    }
-                }
-            });
-            for (root_id, catalog) in futures_util::future::join_all(futs)
-                .await
-                .into_iter()
-                .flatten()
-            {
-                self.remote_inference.store_catalog(root_id, catalog);
-            }
-        }
-        let cached = self.remote_inference.all_cached_catalogs();
-        let mut out = Vec::new();
-        for peer in &peers {
-            if !peer.online {
-                continue;
-            }
-            if let Some(entry) = cached.get(&peer.root_id) {
-                out.extend(entry.native.iter().cloned());
-                out.extend(entry.external.iter().cloned());
-            }
-        }
-        out
+        (choices, refreshing)
     }
 }
 fn external_selection(

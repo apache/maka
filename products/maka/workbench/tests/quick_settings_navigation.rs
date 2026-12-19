@@ -102,6 +102,55 @@ fn fixture_app(fixture: &str) -> nsh_testing::Headless {
     )
 }
 
+#[test]
+fn model_picker_uses_watch_page_until_search() {
+    let mut app = fixture_app("tests/fixtures/model-select.tsx");
+    app.wait_for("role:button[Choose model and effort]")
+        .unwrap();
+    app.press("role:button[Choose model and effort]").unwrap();
+    app.wait_for("role:button[Use Reasoning model · OpenAI]")
+        .unwrap();
+    app.wait_for("text:Searches:[]").unwrap();
+    app.type_text("label:Search models and sources", "k")
+        .unwrap();
+    app.wait_for(r#"text:Searches:["k"]"#).unwrap();
+    app.wait_for("role:button[Use Plain model · DeepSeek]")
+        .unwrap();
+    assert!(!app.shows("Reasoning model"));
+    app.send_host_event("fixture.publish", serde_json::json!({}))
+        .unwrap();
+    app.wait_for(r#"text:Searches:["k","k"]"#).unwrap();
+    app.press_key("backspace").unwrap();
+    app.wait_for("role:button[Use Reasoning model · OpenAI]")
+        .unwrap();
+    app.wait_for(r#"text:Searches:["k","k"]"#).unwrap();
+}
+
+#[test]
+fn model_picker_retry_queries_after_watch_failure() {
+    let mut app = fixture_app("tests/fixtures/model-select.tsx");
+    app.wait_for("role:button[Choose model and effort]")
+        .unwrap();
+    app.press("role:button[Choose model and effort]").unwrap();
+    app.wait_for("role:button[Use Reasoning model · OpenAI]")
+        .unwrap();
+    app.send_host_event(
+        "fixture.publish",
+        serde_json::json!({
+            "watchFailed": true,
+            "choices": [{
+                "label": "New model", "sourceName": "Cloud", "thinkingLevels": [],
+                "selection": {"kind": "model", "connectionId": "cloud", "modelId": "new"}
+            }]
+        }),
+    )
+    .unwrap();
+    app.wait_for("role:button[Retry model catalog]").unwrap();
+    app.press("role:button[Retry model catalog]").unwrap();
+    app.wait_for(r#"text:Searches:[""]"#).unwrap();
+    app.wait_for("role:button[Use New model · Cloud]").unwrap();
+}
+
 fn sidebar_hover_app(os: Os) -> nsh_testing::Headless {
     let mut app = fixture_app_with(
         "tests/fixtures/sidebar-hover-peek.tsx",

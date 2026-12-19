@@ -29,7 +29,7 @@ use maka_host_runtime::application::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::Path,
     sync::{Arc, Mutex, Weak},
@@ -56,9 +56,24 @@ pub(crate) struct CachedPeerCatalog {
 }
 
 #[derive(Default)]
+struct PeerCatalogs {
+    cached: BTreeMap<String, CachedPeerCatalog>,
+    refreshing: BTreeSet<String>,
+}
+
+impl PeerCatalogs {
+    fn fresh(&self, root_id: &str) -> Option<&CachedPeerCatalog> {
+        self.cached
+            .get(root_id)
+            .filter(|entry| entry.fetched_at.elapsed() < CATALOG_CACHE_TTL)
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct RemoteInference {
     router: Option<Arc<dyn RootRouter>>,
-    catalog_cache: Mutex<BTreeMap<String, CachedPeerCatalog>>,
+    catalogs: Mutex<PeerCatalogs>,
+    catalog_changes: tokio::sync::watch::Sender<()>,
     conversations: Mutex<BTreeMap<(String, Uuid), (Instant, maka_model::Conversation)>>,
     registrations: Mutex<Vec<RootStreamRegistration>>,
 }
@@ -67,9 +82,7 @@ impl RemoteInference {
     pub(crate) fn new(router: Option<Arc<dyn RootRouter>>) -> Arc<Self> {
         Arc::new(Self {
             router,
-            catalog_cache: Mutex::new(BTreeMap::new()),
-            conversations: Mutex::new(BTreeMap::new()),
-            registrations: Mutex::new(Vec::new()),
+            ..Self::default()
         })
     }
 
@@ -162,17 +175,69 @@ impl RemoteInference {
     }
 
     pub(crate) fn cached_catalog_fresh(&self, root_id: &str) -> Option<CachedPeerCatalog> {
-        let guard = self.catalog_cache.lock().unwrap();
-        let entry = guard.get(root_id)?;
-        (entry.fetched_at.elapsed() < CATALOG_CACHE_TTL).then(|| entry.clone())
+        self.catalogs.lock().unwrap().fresh(root_id).cloned()
     }
 
     pub(crate) fn store_catalog(&self, root_id: String, entry: CachedPeerCatalog) {
-        self.catalog_cache.lock().unwrap().insert(root_id, entry);
+        self.catalogs.lock().unwrap().cached.insert(root_id, entry);
     }
 
-    pub(crate) fn all_cached_catalogs(&self) -> BTreeMap<String, CachedPeerCatalog> {
-        self.catalog_cache.lock().unwrap().clone()
+    pub(crate) fn catalog_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.catalog_changes.subscribe()
+    }
+
+    pub(crate) fn all_cached_catalogs(
+        &self,
+        peers: Vec<PeerRootSummary>,
+        refresh: bool,
+    ) -> (Vec<ModelChoice>, bool, Vec<PeerRootSummary>) {
+        let mut choices = Vec::new();
+        let mut pending = false;
+        let mut work = Vec::new();
+        let mut catalogs = self.catalogs.lock().unwrap();
+        for peer in peers.into_iter().filter(|peer| peer.online) {
+            if let Some(entry) = catalogs.cached.get(&peer.root_id) {
+                choices.extend_from_slice(&entry.native);
+                choices.extend_from_slice(&entry.external);
+            }
+            if catalogs.refreshing.contains(&peer.root_id) {
+                pending = true;
+            } else if refresh && catalogs.fresh(&peer.root_id).is_none() {
+                catalogs.refreshing.insert(peer.root_id.clone());
+                work.push(peer);
+            }
+        }
+        (choices, pending || !work.is_empty(), work)
+    }
+
+    pub(crate) async fn refresh_catalog(
+        self: Arc<Self>,
+        router: Arc<dyn RootRouter>,
+        peer: PeerRootSummary,
+        stop: CancellationToken,
+    ) {
+        let root_id = peer.root_id;
+        let mut refreshed = None;
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => {}
+            result = tokio::time::timeout(
+                Duration::from_secs(3),
+                model::fetch_peer_catalog(&router, &root_id, &peer.name, true),
+            ) => match result {
+                Ok(Ok(catalog)) => refreshed = Some(catalog),
+                Ok(Err(error)) => tracing::debug!(%root_id, %error, "Skipping peer model catalog"),
+                Err(_) => tracing::debug!(%root_id, "Peer model catalog fetch timed out"),
+            }
+        }
+        {
+            let mut catalogs = self.catalogs.lock().unwrap();
+            catalogs.refreshing.remove(&root_id);
+            if let Some(catalog) = refreshed {
+                catalogs.cached.insert(root_id, catalog);
+            }
+        }
+        self.catalog_changes.send_replace(());
     }
 }
 
