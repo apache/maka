@@ -65,7 +65,10 @@ fn shell() -> impl IntoElement {
 | `fontSize` | `number` | `13` | 字号，单位为点。 |
 | `lineHeight` | `number` | `18` | 每行高度，单位为点。 |
 | `accessibilityLabel` | `string` | 无 | 屏幕阅读器读出的终端名称。 |
-| `cursorClass`、`cursorStyle` | `string`、`StyleProp<ViewStyle>` | 无 | 光标：覆盖在所在单元格上、一格宽的方块，颜色和形状由应用决定。 |
+| `cursorClass`、`cursorStyle` | `string`、`StyleProp<ViewStyle>` | 无 | 覆盖默认光标样式：聚焦时为半透明前景色方块，失焦时为空心框，只读时隐藏。 |
+| `cursorBlink` | `boolean` | `true` | 聚焦时每 530 毫秒切换一次显示状态。输入或移动光标会让光标重新显示。开启减少动态效果时，或在 Linux 上空闲 10 秒后，光标保持常亮。 |
+| `readOnly` | `boolean` | `false` | 停止向程序发送用户输入，释放键盘焦点并取消待处理的聚焦请求。仍可滚动、选择和复制文本，模拟器也会继续应答程序的查询。 |
+| `palette` | `TerminalPalette` | 无 | 可选的 `foreground`、`background` 和 `ansi`（16 个 CSS 颜色，先普通后高亮）。 |
 | `sendComposing` | `boolean` | `false` | 键盘正在组字时就逐次发送，而不只在提交时发送：手机键盘尚在组字的单词，每个字母一输入就送达程序（同一会话的其他屏幕也能看到）；已发送的字母被改写（自动更正、选用建议）时，发送退格和新文本。此时组字内容不在光标处绘制，由程序回显。用字母组字的输入法（拼音、假名）会先发送这些字母再删除。 |
 | `class`、`style` | `string`、`StyleProp<ViewStyle>` | 无 | 终端本身：背景、内边距、边框。 |
 
@@ -87,11 +90,11 @@ fn shell() -> impl IntoElement {
 | `reset()` | 清空屏幕和回滚缓冲区。 |
 | `clear_input()` | 像 Enter 一样忘掉隐藏输入框中已输入的内容：供自行向程序发送 Enter 的应用（按键栏）使用，使手机键盘只对接下来输入的内容组字。 |
 | `text()` | 所有行的文本，返回 Promise。 |
-| `focus()` | 获取键盘焦点，手机上会弹出软键盘。 |
+| `focus()` | 输入框完成布局后获取键盘焦点，手机上会弹出软键盘。只读时忽略此请求。 |
 
 ## 颜色
 
-程序要求的颜色按原样显示：16 个 ANSI 颜色使用 VS Code 终端的配色，在浅色和深色背景上都清晰可读；256 色和 24 位颜色按给定值显示。没有指定颜色的文字使用主题的 `foreground`；没有背景色的单元格显示终端自身的背景，即应用的 `class`。
+默认情况下，前 16 个 ANSI 颜色使用 VS Code 终端配色，未指定颜色的文字使用主题的 `foreground`，未指定背景色的单元格显示终端自身的背景。可用 `palette` 覆盖这些默认值。其余索引色和 24 位颜色按程序给出的值显示。
 
 ## 替换模拟器
 

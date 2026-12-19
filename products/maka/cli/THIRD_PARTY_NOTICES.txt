@@ -4052,10 +4052,10 @@ json-strip-comments@3.1.2 (Apache-2.0)
 kurbo@0.13.1 (Apache-2.0 OR MIT)
 lru-slab@0.1.3 (MIT OR Apache-2.0 OR Zlib); authors declared by package: Benjamin Saunders <ben.e.saunders@gmail.com>
 nohash-hasher@0.2.0 (Apache-2.0 OR MIT); authors declared by package: Parity Technologies <admin@parity.io>
-nsh-js@0.9.0 (Apache-2.0)
+nsh-js@0.10.0 (Apache-2.0)
 numtoa@0.2.4 (MIT OR Apache-2.0); authors declared by package: Michael Aaron Murphy <mmstickman@gmail.com>
 polycool@0.4.0 (MIT OR Apache-2.0)
-quickjs-jit-stdlib@0.14.2 (Apache-2.0)
+quickjs-jit-stdlib@0.15.1 (Apache-2.0)
 quinn-proto@0.11.19 (MIT OR Apache-2.0)
 quinn-udp@0.5.16 (MIT OR Apache-2.0)
 quinn@0.11.12 (MIT OR Apache-2.0)
@@ -4119,7 +4119,7 @@ https://crates.io/api/v1/crates/lru-slab/0.1.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/nohash-hasher/0.2.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/numtoa/0.2.4/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/polycool/0.4.0/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/quickjs-jit-stdlib/0.14.2/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/quickjs-jit-stdlib/0.15.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/quinn-proto/0.11.19/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/quinn-udp/0.5.16/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/quinn/0.11.12/download :: LICENSE-APACHE
@@ -28620,7 +28620,7 @@ For these and/or other purposes and motivations, and without any expectation of 
 
 ================================================================================
 
-nsh-base@0.9.0 (Apache-2.0)
+nsh-base@0.10.0 (Apache-2.0)
 
 https://github.com/longbridge/nsh#e5dddd00330542ae7f1d0543913ec7e40a168841 (adapted; third-party/nsh/crates/nsh-base) :: fonts/katex.LICENSE.txt
 
@@ -28722,7 +28722,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ================================================================================
 
-nsh-base@0.9.0 (Apache-2.0)
+nsh-base@0.10.0 (Apache-2.0)
 
 https://github.com/longbridge/nsh#e5dddd00330542ae7f1d0543913ec7e40a168841 (adapted; third-party/nsh/crates/nsh-base) :: src/emoji_picker/emoji.LICENSE.txt
 
@@ -28797,26 +28797,26 @@ authorization of the copyright holder.
 
 ================================================================================
 
-nsh-base@0.9.0 (Apache-2.0)
-nsh-bundler@0.9.0 (Apache-2.0)
-nsh-core@0.9.0 (Apache-2.0)
-nsh-engine@0.9.0 (Apache-2.0)
-nsh-i18n@0.9.0 (Apache-2.0)
-nsh-js@0.9.0 (Apache-2.0)
-nsh-macros@0.9.0 (Apache-2.0)
-nsh-package@0.9.0 (Apache-2.0)
-nsh-platform-apple@0.9.0 (Apache-2.0)
-nsh-platform-linux@0.9.0 (Apache-2.0)
-nsh-platform-macos@0.9.0 (Apache-2.0)
-nsh-platform-tui@0.9.0 (Apache-2.0)
-nsh-platform-windows@0.9.0 (Apache-2.0)
-nsh-updater@0.9.0 (Apache-2.0)
+nsh-base@0.10.0 (Apache-2.0)
+nsh-bundler@0.10.0 (Apache-2.0)
+nsh-core@0.10.0 (Apache-2.0)
+nsh-engine@0.10.0 (Apache-2.0)
+nsh-i18n@0.10.0 (Apache-2.0)
+nsh-js@0.10.0 (Apache-2.0)
+nsh-macros@0.10.0 (Apache-2.0)
+nsh-package@0.10.0 (Apache-2.0)
+nsh-platform-apple@0.10.0 (Apache-2.0)
+nsh-platform-linux@0.10.0 (Apache-2.0)
+nsh-platform-macos@0.10.0 (Apache-2.0)
+nsh-platform-tui@0.10.0 (Apache-2.0)
+nsh-platform-windows@0.10.0 (Apache-2.0)
+nsh-updater@0.10.0 (Apache-2.0)
 
 https://raw.githubusercontent.com/longbridge/nsh/3f8ecd8b3c55ad6274c6babbf7ee55c4cd4ae359/LICENSE-APACHE
-https://raw.githubusercontent.com/longbridge/nsh/79cdf201c902501d60cb01e786373207c05e33af/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/ca5e3ec5a5375f62b813e8cdd7d6c81964353b03/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/d0b7aff3f29c5b11fe50768da7b8a1e170b57d79/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/e5dddd00330542ae7f1d0543913ec7e40a168841/LICENSE-APACHE
+https://raw.githubusercontent.com/longbridge/nsh/ff39f3a8a2796f3ceb03630dbbc7d1678e08a181/LICENSE-APACHE
 
 Copyright 2026 Longbridge <https://longbridge.com>
 
@@ -38396,11 +38396,16 @@ SOFTWARE.
 ================================================================================
 
 quickjs-jit-core@0.14.2 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>, K. <kayo@illumium.org>
-quickjs-jit-macro@0.14.2 (MIT); authors declared by package: K. <kayo@illumium.org>, Mees Delzenne <mees.delzenne@gmail.com>
+quickjs-jit-core@0.15.1 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>, K. <kayo@illumium.org>
+quickjs-jit-macro@0.15.1 (MIT); authors declared by package: K. <kayo@illumium.org>, Mees Delzenne <mees.delzenne@gmail.com>
 quickjs-jit-sys@0.14.2 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>
+quickjs-jit-sys@0.15.1 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>
 quickjs-jit@0.14.2 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>, K. <kayo@illumium.org>
+quickjs-jit@0.15.1 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>, K. <kayo@illumium.org>
 
 https://crates.io/api/v1/crates/quickjs-jit/0.14.2/download :: LICENSE
+https://crates.io/api/v1/crates/quickjs-jit/0.15.1/download :: LICENSE
+https://raw.githubusercontent.com/longbridge/quickjs-jit/43132269fd04c91ea79c63e68210e7aff7adb203/LICENSE
 https://raw.githubusercontent.com/longbridge/rquickjs/c4d75b659ee2ef3e510e222203607b988fba494a/LICENSE
 
 MIT License
@@ -38428,9 +38433,9 @@ SOFTWARE.
 
 ================================================================================
 
-quickjs-jit-stdlib@0.14.2 (Apache-2.0)
+quickjs-jit-stdlib@0.15.1 (Apache-2.0)
 
-https://crates.io/api/v1/crates/quickjs-jit-stdlib/0.14.2/download :: NOTICE
+https://crates.io/api/v1/crates/quickjs-jit-stdlib/0.15.1/download :: NOTICE
 
 quickjs-jit-stdlib
 
@@ -38446,8 +38451,10 @@ Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 ================================================================================
 
 quickjs-jit-sys@0.14.2 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>
+quickjs-jit-sys@0.15.1 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>
 
 https://crates.io/api/v1/crates/quickjs-jit-sys/0.14.2/download :: vendor/wasi-libc/NOTICE.md
+https://crates.io/api/v1/crates/quickjs-jit-sys/0.15.1/download :: vendor/wasi-libc/NOTICE.md
 
 # Vendored wasi-libc
 
@@ -38479,9 +38486,11 @@ then re-run `sh scripts/vendor-wasm-libc.sh` from the repo root.
 ================================================================================
 
 quickjs-jit-sys@0.14.2 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>
+quickjs-jit-sys@0.15.1 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>
 v8x@149.4.0-rc.4 (MIT OR Apache-2.0); authors declared by package: Divy Srivastava <me@littledivy.com>
 
 https://crates.io/api/v1/crates/quickjs-jit-sys/0.14.2/download :: quickjs/LICENSE
+https://crates.io/api/v1/crates/quickjs-jit-sys/0.15.1/download :: quickjs/LICENSE
 https://crates.io/api/v1/crates/v8x/149.4.0-rc.4/download :: vendor/quickjs-ng/LICENSE
 
 The MIT License (MIT)
@@ -44950,9 +44959,9 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-taffy@0.16.0 (MIT); authors declared by package: Alice Cecile <alice.i.cecile@gmail.com>, Johnathan Kelley <jkelleyrtp@gmail.com>, Nico Burns <nico@nicoburns.com>
+taffy@0.17.0 (MIT); authors declared by package: Alice Cecile <alice.i.cecile@gmail.com>, Johnathan Kelley <jkelleyrtp@gmail.com>, Nico Burns <nico@nicoburns.com>
 
-https://raw.githubusercontent.com/DioxusLabs/taffy/497de49c200daee81a18ce627bec98d5340ae57a/LICENSE
+https://raw.githubusercontent.com/DioxusLabs/taffy/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE
 
 MIT License
 

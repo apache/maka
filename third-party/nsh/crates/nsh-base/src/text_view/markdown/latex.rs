@@ -15,7 +15,7 @@ use super::{
     cjk::is_cjk,
     container::{fence_closes, fence_opens, is_blank_line, strip_containers},
     mapped::{Source, Writer},
-    streaming::{spans, tex_end},
+    streaming::{Search, TexEnd, spans},
 };
 
 /// `source` with its TeX delimiters rewritten as dollars.
@@ -33,25 +33,38 @@ pub(super) fn rewrite_mapped(source: Source) -> Source {
     if !source.contains("\\(") && !source.contains("\\[") {
         return source;
     }
-    rewrite_lines(source, &mut |_, _| {})
+    rewrite_lines(&source, &mut |_, _| {})
 }
 
 /// [`rewrite`] of `source`, which also tells where its lines after a blank
 /// line outside fenced code start: `blank(at, written)`, `at` the offset in
 /// `source` and `written` the one in what is returned. The scan is there in
 /// the state it starts in, so what follows such a line is rewritten the
-/// same with or without the text before it.
-pub(super) fn rewrite_blanks(source: Source, blank: &mut dyn FnMut(usize, usize)) -> Source {
-    rewrite_lines(source, blank)
+/// same with or without the text before it. Returns `None` when `source`
+/// holds no TeX delimiter (`\(` or `\[`) and no fence inside `$$` can hide a
+/// blank line from this scan, so both the text and blank-line offsets stay
+/// unchanged.
+pub(super) fn rewrite_blanks(
+    source: &Source,
+    blank: &mut dyn FnMut(usize, usize),
+) -> Option<Source> {
+    if !source.contains("\\(")
+        && !source.contains("\\[")
+        && (!source.contains("$$") || (!source.contains("```") && !source.contains("~~~")))
+    {
+        return None;
+    }
+    Some(rewrite_lines(source, blank))
 }
 
-fn rewrite_lines(source: Source, blank: &mut dyn FnMut(usize, usize)) -> Source {
+fn rewrite_lines(source: &Source, blank: &mut dyn FnMut(usize, usize)) -> Source {
     let lines = lines(&source);
     let mut out = source.writer();
     // The lines of text (not code, not blank) not written out yet: a
     // formula in text may run over lines of a paragraph.
     let mut text: Option<usize> = None;
     let mut fence: Option<(u8, usize)> = None;
+    let mut no_display_before = 0;
     let mut i = 0;
     while i < lines.len() {
         let (start, end, next) = lines[i];
@@ -73,8 +86,9 @@ fn rewrite_lines(source: Source, blank: &mut dyn FnMut(usize, usize)) -> Source 
         }
         if let Some(open) = fence_opens(content) {
             fence = Some(open);
-        } else if display && let Some(last) = display_end(&source, &lines, i) {
-            display_formula(&source, &lines, i, last, &mut out);
+        } else if display && let Some(last) = display_end(source, &lines, i, &mut no_display_before)
+        {
+            display_formula(source, &lines, i, last, &mut out);
             i = last + 1;
             continue;
         } else if !is_blank_line(content) {
@@ -114,7 +128,15 @@ fn lines(source: &str) -> Vec<(usize, usize, usize)> {
 
 /// The line that ends the display formula line `first` opens: the first
 /// ending with `\]`, before a blank line.
-fn display_end(source: &str, lines: &[(usize, usize, usize)], first: usize) -> Option<usize> {
+fn display_end(
+    source: &str,
+    lines: &[(usize, usize, usize)],
+    first: usize,
+    no_end: &mut usize,
+) -> Option<usize> {
+    if first < *no_end {
+        return None;
+    }
     for (i, &(start, end, _)) in lines.iter().enumerate().skip(first) {
         let mut content = strip_containers(&source[start..end]).trim_end();
         if i == first {
@@ -130,12 +152,14 @@ fn display_end(source: &str, lines: &[(usize, usize, usize)], first: usize) -> O
                 return None;
             }
         } else if content.is_empty() {
+            *no_end = i;
             return None;
         }
         if content.ends_with("\\]") && !content.ends_with("\\\\]") {
             return Some(i);
         }
     }
+    *no_end = lines.len();
     None
 }
 
@@ -204,6 +228,9 @@ fn display_formula(
 fn inline(text: &str, out: &mut Writer<'_>) {
     let (code, open_code) = spans(text, false);
     let bytes = text.as_bytes();
+    let mut ends = TexEnd::default();
+    let mut dollars = Search::default();
+    let mut blanks = Search::default();
     let mut copied = 0;
     let mut i = 0;
     let mut span_index = 0;
@@ -223,7 +250,7 @@ fn inline(text: &str, out: &mut Writer<'_>) {
             i += 1;
             continue;
         }
-        if let Some(end) = tex_end(text, i) {
+        if let Some(end) = ends.end(text, i) {
             let body = &text[i + 2..end - 2];
             // Brackets in a row (`\[1\]\[3\]`) or holding no formula are
             // escaped brackets.
@@ -233,7 +260,14 @@ fn inline(text: &str, out: &mut Writer<'_>) {
                     || !is_formula(body));
             // Dollars inside would end the formula early; a blank line
             // ends the paragraph.
-            if !brackets && !body.trim().is_empty() && !body.contains('$') && !body.contains("\n\n")
+            if !brackets
+                && !body.trim_start().is_empty()
+                && dollars
+                    .find(text, i + 2, "$")
+                    .is_none_or(|at| at >= end - 2)
+                && blanks
+                    .find(text, i + 2, "\n\n")
+                    .is_none_or(|at| at >= end - 2)
             {
                 out.copy(&text[copied..i]);
                 out.replace_slice("$$", &text[i..i + 2]);
@@ -342,5 +376,56 @@ mod tests {
         check("\\[2^{10}\\]", "$$\n2^{10}\n$$");
         // `\(…\)` is unchanged: a number is a formula there.
         check("答案是 \\(2\\)", "答案是 $$2$$");
+    }
+
+    #[test]
+    fn unclosed_openers_use_cached_closer_and_body_searches() {
+        for repeated in [
+            "\\(a".repeat(2_000),
+            "\\[a".repeat(2_000),
+            format!("x {}{}$\\]", "\\[".repeat(2_000), "a".repeat(500)),
+            format!("x {}{}$\\)", "\\(".repeat(2_000), "a".repeat(500)),
+        ] {
+            check(&repeated, &repeated);
+        }
+        let blank_rejected = format!("{}{}\n\n\\)", "\\(".repeat(2_000), "a".repeat(500));
+        let source = super::Source::original(&blank_rejected);
+        let mut out = source.writer();
+        super::inline(&source, &mut out);
+        assert_eq!(&*out.finish(), blank_rejected);
+
+        check("\\(a$b\\) \\(c\\)", "\\(a$b\\) $$c$$");
+        check("\\(a\n\nb\\) \\(c\\)", "\\(a\n\nb\\) $$c$$");
+        check("\\(a\\[b\\)c\\]", "$$a\\[b$$c\\]");
+        check("\\(a\\[b\\\\)c\\]", "$$a\\[b\\$$c\\]");
+        check("\\[a$b\\] \\[x^2\\]", "\\[a$b\\] $$x^2$$");
+    }
+
+    #[test]
+    fn display_end_cache_preserves_invalid_blank_and_later_closers() {
+        check("\\[1\\]\n\\[\nx^2\n\\]", "\\[1\\]\n$$\nx^2\n$$");
+        check(
+            "\\[x\\] and more\n\\[\nx^2\n\\]",
+            "$$x$$ and more\n$$\nx^2\n$$",
+        );
+        check("\\[\nx\n\n\\[\ny\n\\]", "\\[\nx\n\n$$\ny\n$$");
+        check("\\[a\n\\[b\\]", "$$\na\n\\[b\n$$");
+        let unclosed = "\\[\n".repeat(1_500);
+        check(&unclosed, &unclosed);
+        assert!(
+            super::rewrite_blanks(&super::Source::original("Plain\n\nText\n"), &mut |_, _| {
+                unreachable!()
+            })
+            .is_none()
+        );
+        let mut blanks = Vec::new();
+        assert!(
+            super::rewrite_blanks(
+                &super::Source::original("$$\n```\n$$\n\nhello\n"),
+                &mut |a, b| blanks.push((a, b)),
+            )
+            .is_some()
+        );
+        assert!(blanks.is_empty());
     }
 }

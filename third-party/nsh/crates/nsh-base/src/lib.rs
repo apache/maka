@@ -38,6 +38,7 @@ pub mod dock;
 pub mod editor;
 #[cfg(feature = "emoji-picker")]
 mod emoji_picker;
+mod fold;
 mod hover_card;
 mod keys;
 mod link;
@@ -286,15 +287,18 @@ pub use crate::{
         toolbar_group, toolbar_separator,
     },
     tooltip::{Tooltip, TooltipElement, TooltipEvent, TooltipProps, tooltip},
-    tree::{Tree, TreeApi, TreeElement, TreeEntry, TreeEvent, TreeItem, TreeProps, tree},
+    tree::{
+        Tree, TreeApi, TreeElement, TreeEntry, TreeEvent, TreeItem, TreeItemPress, TreeProps, tree,
+    },
 };
 #[cfg(feature = "editor")]
 pub use crate::{
     diff::{
-        DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffFileStatus, DiffHunk, DiffHunkBounds,
-        DiffIndicators, DiffInline, DiffLayout, DiffLine, DiffLineRange, DiffSeparator, DiffSide,
-        DiffStats, DiffStatsOptions, DiffView, DiffViewApi, DiffViewClasses, DiffViewElement,
-        DiffViewEvent, DiffViewPart, DiffViewProps, DiffViewStyles, diff_view,
+        DiffAnnotation, DiffChange, DiffDecoration, DiffExpand, DiffFile, DiffFileStatus, DiffHunk,
+        DiffHunkBounds, DiffIndicators, DiffInline, DiffLayout, DiffLine, DiffLineRange,
+        DiffRevealOptions, DiffSeparator, DiffSide, DiffStats, DiffStatsOptions, DiffView,
+        DiffViewApi, DiffViewClasses, DiffViewElement, DiffViewEvent, DiffViewPart, DiffViewProps,
+        DiffViewStyles, DiffVisibleLines, DiffVisibleRange, diff_view,
     },
     editor::{
         Editor, EditorApi, EditorBlock, EditorBlockPlacement, EditorBounds, EditorClasses,
@@ -507,7 +511,7 @@ pub mod parts {
     /// data (fetched by the web runtime the first time a picker shows).
     #[cfg(feature = "emoji-picker")]
     pub fn emoji_picker(registry: &mut Registry) {
-        registry.register::<EmojiPicker>();
+        registry.register::<EmojiPicker>().provides("emoji-picker");
     }
 
     /// `Carousel` and its parts.
@@ -547,13 +551,16 @@ pub mod parts {
     /// The `Editor`: a code editor.
     #[cfg(feature = "editor")]
     pub fn editor(registry: &mut Registry) {
-        registry.register::<Editor>();
+        registry.register::<Editor>().provides("editor");
     }
 
     /// `DiffView`: the changes between two texts or of a patch.
     #[cfg(feature = "editor")]
     pub fn diff(registry: &mut Registry) {
-        registry.register::<DiffView>().module::<DiffView>();
+        registry
+            .register::<DiffView>()
+            .module::<DiffView>()
+            .provides("diff");
     }
 
     /// `RichEditor`, with its schema, session and plugin classes and its
@@ -562,12 +569,13 @@ pub mod parts {
     pub fn rich_editor(registry: &mut Registry) {
         registry.register::<rich_editor::view::RichEditor>();
         rich_editor::js::register(registry);
+        registry.provides("rich-editor");
     }
 
     /// `Terminal`.
     #[cfg(feature = "term")]
     pub fn term(registry: &mut Registry) {
-        registry.register::<crate::Terminal>();
+        registry.register::<crate::Terminal>().provides("term");
     }
 
     /// `DataTable`.
@@ -604,7 +612,7 @@ pub mod parts {
     /// Charts' parts, a module of their own: `nsh/base/plot`.
     #[cfg(feature = "plot")]
     pub fn plot(registry: &mut Registry) {
-        registry.submodule(plot::registry());
+        registry.submodule(plot::registry()).provides("plot");
     }
 }
 
@@ -615,6 +623,27 @@ pub fn specs() -> Vec<Arc<ComponentSpec>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn select_item_declares_keywords() {
+        let declarations = nsh_core::element::declarations(&super::registry(), &[]);
+        let item = declarations
+            .split_once("export interface SelectItem")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(item.contains("keywords?: (string)[];"), "{item}");
+        let entry = declarations
+            .split_once("export interface SelectEntry")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(!entry.contains("keywords"), "{entry}");
+    }
+
     /// A `ToggleGroup` may leave its axis out, keeping both pairs of arrow
     /// keys and no orientation: the generated declaration says so.
     #[test]
@@ -927,7 +956,7 @@ mod web_gates {
 
     use crate::parts::{self, Part};
 
-    thread_local! {
+    nsh_core::pooled_thread_local! {
         static GATED: RefCell<Vec<Part>> = const { RefCell::new(Vec::new()) };
     }
 
@@ -983,6 +1012,66 @@ mod web_gates {
 
 #[cfg(all(target_arch = "wasm32", feature = "web-gates"))]
 pub use web_gates::gated_parts;
+
+#[cfg(test)]
+mod provided_parts {
+    use nsh_core::element::Registry;
+
+    /// The optional parts `set` and its submodules provide, sorted.
+    fn provided(set: &Registry) -> Vec<&'static str> {
+        let mut parts: Vec<_> = set
+            .sets()
+            .into_iter()
+            .flat_map(|s| s.provided().iter().copied())
+            .collect();
+        parts.sort();
+        parts
+    }
+
+    /// The whole set provides the parts of the features this build has.
+    #[test]
+    fn the_set_provides_the_parts_built_in() {
+        let mut built: Vec<&str> = [
+            ("diff", cfg!(feature = "editor")),
+            ("editor", cfg!(feature = "editor")),
+            ("emoji-picker", cfg!(feature = "emoji-picker")),
+            ("plot", cfg!(feature = "plot")),
+            ("rich-editor", cfg!(feature = "rich-editor")),
+            ("term", cfg!(feature = "term")),
+        ]
+        .into_iter()
+        .filter_map(|(part, on)| on.then_some(part))
+        .collect();
+        built.sort();
+        assert_eq!(provided(&crate::registry()), built);
+        assert!(
+            provided(&crate::registry_of([
+                crate::parts::core as crate::parts::Part
+            ]))
+            .is_empty()
+        );
+    }
+
+    /// `Editor` and `DiffView` are parts of their own, which a runtime
+    /// may register one without the other: each reports only itself.
+    #[cfg(feature = "editor")]
+    #[test]
+    fn the_editor_and_the_diff_view_are_reported_apart() {
+        use crate::parts::{Part, core, diff, editor};
+        assert_eq!(
+            provided(&crate::registry_of([core as Part, editor])),
+            ["editor"]
+        );
+        assert_eq!(
+            provided(&crate::registry_of([core as Part, diff])),
+            ["diff"]
+        );
+        assert_eq!(
+            provided(&crate::registry_of([core as Part, diff, editor])),
+            ["diff", "editor"]
+        );
+    }
+}
 
 #[cfg(test)]
 mod component_parts {

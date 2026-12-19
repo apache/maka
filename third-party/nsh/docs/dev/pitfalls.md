@@ -52,7 +52,7 @@ Things that were found the hard way. Read the section of the area you change bef
   layout could round a node from stale values (a frame one point off from a layout from scratch). The core reaches every node through
   its parent, its containing block (there is no `position: static`), and sums the origins from the root down, in Taffy's order, so the
   `f32` sums and the rounding are Taffy's to the bit (`--trace` output is unchanged).
-- **Layout rounds to device pixels, not whole points** (`round`, `rounded` and `ceil_to_pixel` in `core/mod.rs`, at the
+- **Layout rounds to device pixels, not whole points** (`round`, `rounded` and `ceil_to_pixel` in `core/text_measure.rs`, at the
   environment's `pixelRatio`). Android's densities are not whole numbers (2.625 on a 420 dpi phone), and its views sit on whole
   pixels, each frame rounded in its parent (`Mounter.frame`): rounded to whole points, a box 4 points down (10.5 pixels) and 30
   tall was 78 pixels while a child as tall was 79, so a scroll view cut the child's last row of pixels off; and a text measured
@@ -306,7 +306,10 @@ Things that were found the hard way. Read the section of the area you change bef
   decoration updates still apply at once.
 - **Core Animation always draws `border` above sublayers**, while CSS borders are below children: non-clipping views use a stroke layer below
   the children; when clipping both look the same, so the layer's own border is used.
-- **A UIScrollView's sublayers scroll with its content** (`bounds.origin` is the scroll offset), so scroll views cannot use shape layers / masks.
+- **A UIScrollView's sublayers and `layer.mask` scroll with its content** (`bounds.origin` is the scroll offset): scroll views avoid
+  standalone shape/paint sublayers (using `cornerRadius` / `border`), and any NSH-owned viewport mask (`maskImage` / `clipPath`) uses a
+  top-left-anchored `layer.mask` that `NshScrollView::sync_mask` repositions in `setBounds:` (mirroring any running `bounds.origin`
+  animation).
 - **UIKit callbacks may fire synchronously while the Mounter applies a batch** (e.g. setting `contentOffset` triggers `scrollViewDidScroll`):
   when `EventTarget::with_mounter` cannot borrow, it defers to the next main-queue turn; never `borrow_mut` directly.
 - **Views with a transform must not set `frame`**: always use `bounds` + `center`, keeping the bounds origin (a scroll view's bounds origin is
@@ -492,16 +495,35 @@ Things that were found the hard way. Read the section of the area you change bef
   reads the element's value as soon as the call returns, while the new value comes from the engine thread in a later
   batch: a step whose value arrives after VoiceOver read the old one announces the new one (`NshView::late_step_value`),
   one that arrives before it asked is read by VoiceOver itself.
-- **iOS, a `UIVisualEffectView` takes its shape through `maskView` only**: UIKit's documentation of
-  `UIVisualEffectView` says a mask on the layer of an effect view, or of one of its superviews, breaks the effect.
-  UIKit copies the mask view when it is set, so changing the mask view's geometry afterwards does nothing: a new size
-  or shape needs the mask view set again. A backdrop blur or glass with unequal corner radii gets a new mask view,
-  configured whole before it is set, whenever its size or radii change (`visual.rs` `set_backdrop`); one with a
-  single radius uses the layer's corners. A view with `overflow: hidden` and unequal radii still masks its own layer
-  (`decor.rs`), which is its effect view's superview: the case the documentation names, not changed yet.
+- **iOS, a `UIVisualEffectView` takes its shape through `maskView` (blur) or `cornerConfiguration` (iOS 26 glass)**:
+  UIKit's documentation of `UIVisualEffectView` says a mask on the layer of an effect view, or of one of its superviews,
+  breaks the effect. UIKit copies the mask view when it is set, so changing the mask view's geometry afterwards does
+  nothing: a new size or shape needs the mask view set again. On iOS 26+, a `UIVisualEffectView` carrying `UIGlassEffect`
+  additionally derives its corners from `UIView.cornerConfiguration` (`UICornerConfiguration`): setting only
+  `layer.cornerRadius` leaves `cornerConfiguration` square, and UIKit resets the glass back to square corners when
+  re-laying out after interactive glass presses or dismissing a nested `MenuButton`'s `UIContextMenuInteraction`.
+  Glass views therefore shape themselves with `cornerConfiguration` (handling capsules, uniform radii and independent
+  corners natively without a `maskView`), while `UIBlurEffect` and pre-iOS 26 fallbacks keep `layer.cornerRadius` for a
+  shared radius and a fresh `maskView` for unequal radii (`visual.rs` `set_backdrop`). A view with `overflow: hidden`
+  and unequal radii still masks its own layer (`decor.rs`), which is its effect view's superview: the case the
+  documentation names, not changed yet.
+- **iOS, a horizontal scroll view in a pager**: UIKit hands a nested drag over only for zoomable scroll views. A drag
+  that starts at an inner view's edge and moves out goes to the pager (the inner pan does not begin), but one that
+  reaches the edge on the way rubber-bands the inner view, and UIKit passes only that rubber band on to the pager, which
+  bounces back as the finger lifts: the drag never pages. Turning `bounces` off does not help. `scroll_handoff.rs`
+  holds the inner view at its edge with `bounces` off for the rest of the drag and moves the pager itself, from where
+  it last left it, since UIKit may still move it too.
+  `UIPanGestureRecognizer.translationInView:` of a scroll view counts its own scrolling (its bounds' origin), so the
+  finger's movement is read in the window and turned by each view's scale, or moving the pager fed back into the drag.
 
 ## Android
 
+- **Android, thread-local keys**: Rust has no native thread-locals on Android (`rustc --print cfg` has no
+  `target_thread_local`), so std's `thread_local!` makes one `pthread_key_create` key per static, the first time any
+  thread reads it, and never frees it. The process has 128 keys (`PTHREAD_KEYS_MAX`), shared with ART, the system's
+  libraries and the graphics drivers; when they run out std aborts (`out of TLS keys`, SIGABRT in
+  `LazyKey::lazy_init`) at whichever static comes next, so the crash moves around. NSH's statics share one key
+  (`nsh_core::pooled_thread_local!`, see [engineering](engineering.md#code-conventions)).
 - **Android, the stack's `Toolbar` and the views it holds**: `Toolbar` lays its own title out before the views it
   holds, whatever their gravity, so a `headerLeft` added as a `START` view showed after a plain `title`. It measures
   the views it holds in child order but lays the `START` ones out in reverse in RTL, so no order of separate views puts
@@ -523,6 +545,12 @@ Things that were found the hard way. Read the section of the area you change bef
   to the new one, so nothing keeps the old activity. Windows of the activity's own (modal dialogs, alerts, menus,
   date pickers) must leave the old activity before it is destroyed, or they leak with it (`WindowLeaked`); code that
   needs the `Activity` unwraps the context (`SystemUi.activity`), never tests `instanceof Activity`.
+- **Android, borders and paths on the render thread**: Skia draws a rectangle or a round rectangle (`drawRect`,
+  `drawRoundRect`, a path made by `addRoundRect`) as an analytic op, but any other path (an outer-minus-inner ring, a
+  continuous corner) as `TriangulatingPathOp`, antialiased through a path atlas that a page of them fills
+  (`Atlas full` in a `gfx` trace) on every frame it draws. `Decor.drawBorders` fills square solid sides of one color
+  as rectangles: a list row's separator or a table cell's border was such a ring. Opaque bands overlap at the corners
+  (no antialiased seam where they meet); a translucent color takes the bands for one side only.
 - **Android, API levels and lint**: hosts that compile the Java runtime run Android Lint over it (NewApi,
   WrongConstant), while NSH's own build runs only javac. A class or helper reached only behind `SDK_INT >= N` carries
   `@TargetApi(N)`, as `Backdrop` does; a guard lint cannot see through (a helper that returns the check) is written at
@@ -580,6 +608,11 @@ Things that were found the hard way. Read the section of the area you change bef
   view animations report nothing per frame; `Mounter.transform` holds the frames' reports in NSH's view groups and
   sends them once the animations rest or after a batch. The transforms stay the views' own, so touches and the
   nodes' bounds follow them. `tests/transform-a11y/run.py` checks it on a device or emulator.
+- **Android, per-view maps outlive a deleted view**: node ids are never reused, so an entry `Mounter` keeps per id is
+  freed only by `Mounter.delete`. Any map keyed by node id (or holding a view) needs its removal there. `effects`,
+  `stickyHosts` and `stickyOffsets` had none: a deleted `ScrollBox` with sticky cells (sticky headers, a built-in
+  scroll bar) stayed reachable with its scroller, content and spinner, 4 views per removed list (#6028).
+  `ScrollBox.forgetSticky` drops its cells' entries; `tests/delete-forgets/run.py` checks it on a device or emulator.
 - **Android, shadows moved by fractions of a pixel**: Skia caches a shadow's blurred mask keyed on the subpixel part
   of its position, so a view moved by a fractional offset each frame blurs its shadows again every frame (on the GPU,
   each into a new render target, slow on PowerVR). `StackBox`'s push / pop slides move by whole pixels; going back to
@@ -614,6 +647,39 @@ Things that were found the hard way. Read the section of the area you change bef
   So does a box with a child drawn through a layer of its own (a `filter`, a blend mode: `Effects.layered`): hwui
   filters a layer again for every clip it is drawn under, and the seven pieces made the gallery's Aurora card (four
   blurred, drifting gradients) blur 28 times a frame, 75–85 % janky frames on a Pixel 10 Pro; 13–20 % in one layer.
+- **Android, damage of a small animation**: hwui redraws only what changed (the damage of each frame,
+  `CanvasContext::computeDirtyRect`), but two things made it the whole scroll view or window on every frame of one
+  sweeping progress bar. A node that does not clip to its bounds damages everything up to the nearest one that does
+  (`RenderNode::damageSelf`), and boxes draw their children unclipped, as CSS's `overflow: visible` does
+  (`setClipChildren(false)`, which sets every child's `clipToBounds`). A box therefore clips its children when all
+  of them draw only inside their bounds (no outer shadow, outline, filter or elevation) and lie inside it or under its
+  `overflow: hidden` (`Box.recheck`): that clips nothing. A canvas or an image does; a box does when its children
+  all do or it clips them; a text does when its glyphs, measured as its layout is set (`TextBox.measureInk`, each run
+  of one paint by `Paint.getTextBounds`), lie inside it (left to right, unjustified, without ellipsis, decorations
+  or shadow; otherwise it is not known to). An invalidation does not always reach the boxes above (`View.invalidate`
+  reports nothing from a view out of a window, or from an empty one: a DataTable's 0 × 0 box of cells placed outside
+  it), and a box clipping one whose descendants spilled would hide them, so a box or text whose inside-ness changes
+  tells its parent itself (`Box.reportInside`, `TextBox.setLayout`). A first version that counted boxes without
+  that report hid every DataTable cell. Still, one sibling that may draw outside (a button's outer shadow) keeps its
+  box from clipping any child: `setClipChildren` is all or none. Second, a node a frame reaches twice once it changed
+  damages without bounds (`RenderNode::prepareTreeImpl`, "We hit the same node a second time"), and
+  `drawInCorners` drew every child once per piece. Nested, those pieces also multiplied the nodes the RenderThread's
+  `prepareTree` walks each frame: the gallery's Styles page, its blurred cards in view, spent 1.7 s there per frame
+  while scrolled. Each piece now draws only the children that may draw in it
+  (`Box.childDrawsIn`, what the corners' test already asks), and a box records again when a child it left out
+  comes to draw there (`Box.recheckPieces`, and `drawsInCulledCorner` for the corners it left unclipped, where it
+  used to record again on any change inside), and after any layout under it, since a change there can come from a
+  view whose invalidation reports nothing.
+- **Android, a canvas's curves on every frame**: Skia's GPU backend fills a curve, and strokes most paths, from a
+  coverage mask it rasterizes on the CPU (on the hwuiTask threads) and uploads as a texture, and keeps that mask only
+  for the path it was made from: the key is the path's generation (`fAllowPathMaskCaching`; Android ignores the
+  fraction of a pixel it is moved by). A canvas replay builds its paths anew, so a canvas redrawn on every frame for
+  one animated value, the Stocks watchlist's sparklines each pulsing a ring at its newest point, rasterized and
+  uploaded all of its curves on every frame (~29 textures a frame on a Pixel 10 Pro). `CanvasPainter.stable` draws
+  the path a fill or stroke drew in the last replay when it is built of the same elements, and a path that is one
+  whole, unrotated circle or ellipse as an oval (`Path.addOval`), which Skia draws analytically: the ring, whose
+  radius changes on every frame, needs no mask either. A path that changed since the last replay draws as built
+  (an animated path changes again, and keeping a copy of it would cost more than it saves).
 - **Android, backdrop blur**: `Backdrop` records what lies behind the view into a `RenderNode` before every frame,
   and hwui draws that whole node into a layer and blurs it every frame. The node is recorded at the size where the
   blur's deviation is 4 px (Skia's GPU blur scales its input down to that before blurring anyway) and stretched
@@ -628,7 +694,9 @@ Things that were found the hard way. Read the section of the area you change bef
   blur (#4229). Software drawing cannot draw a WebView, a video, a view with a `RenderEffect` or on its own layer,
   nor the blur of a backdrop over this one; a backdrop holding any of those still records into the node directly
   (`Backdrop.needsRenderNodes`), and so does one whose content changes on frame after frame and takes over a
-  millisecond to draw in software (`Backdrop.COSTLY`). A blurred view's display list holds its
+  millisecond to draw in software, and longer than the RenderThread would take to walk the views behind
+  (`Backdrop.costly`): by time alone, a list of cards under several blurs went to the nodes too, and each backdrop
+  made the RenderThread walk its hundreds of views on every frame. A blurred view's display list holds its
   backdrop node, so a backdrop that records it holds everything behind it a second time, and hwui's `prepareTree`
   walks a node once for every display list that draws it: the five stacked layers of a progressive blur (the
   gallery's Styles page) walked the window 31 times a frame, 37 ms of a Pixel 10 Pro's RenderThread while scrolling
@@ -699,6 +767,15 @@ Things that were found the hard way. Read the section of the area you change bef
   with none, box-none away from its children, or alpha 0 (UIKit's hit test skips it) still passes it on. Views of
   other kinds under it (web views) do not check it. `tests/touch-routing/run.py` checks the routing on a device or
   emulator; `tests/covered-press.test.tsx` checks a Sheet with `nsh test --target android`.
+- **Android, Samsung's S Pen side button**: with the button held, Samsung devices report the pen's
+  touches as actions 211 to 214 (down, up, move and cancel) instead of the standard actions. A
+  view group only routes a gesture that starts with `ACTION_DOWN`, so those touches stopped at
+  the window's root, no NSH view saw them and `TouchTracker`'s `barrel` stayed unset (holding
+  the side button did not erase). `SamsungPen` rewrites them in `AppActivity` and `DevActivity`'s
+  `dispatchTouchEvent` to the standard actions with `BUTTON_STYLUS_PRIMARY`, and ends the open
+  gesture with an up where the pen is when pressing or releasing the button while the pen is
+  down starts a new down. `tests/samsung-pen/run.py` checks the actions, button state, gesture
+  breaks and batched samples on a device or emulator.
 - **Android, `lifecycle()` and window focus**: the notification shade and system dialogs take the window's focus but
   leave the activity resumed, so `lifecycle()` also follows the focus (`WindowFocus`): inactive while no window of the
   app has it. NSH's own windows take it from the activity's too (a modal, an alert, a menu): each reports its focus
@@ -719,6 +796,14 @@ Things that were found the hard way. Read the section of the area you change bef
   activity's pre-draw, or code `post`ed to the container, land one frame late: the dialog draws once at rest first
   (#5263). Held looks listen on each held view's window (`Mounter.listenForHeld`), and `ModalHost` starts its entrance
   from a one-shot pre-draw on the container. `tests/modal-first-frame/run.py` checks both on a device or emulator.
+- **Android, a backdrop in a modal**: a modal's content is in a dialog window of its own, and a view's
+  `getRootView()` is that window's root, which holds nothing of the app under it. A `backdropFilter` that records only
+  its own window's tree blurs an empty, transparent backdrop there, and the app shows through sharp. `Backdrop` draws
+  what `ModalHost.under` lists (the app's view, then the dialogs shown under it) first, into a picture, and an
+  invalidation in those windows invalidates the backdrop's view, which nothing else would draw again.
+  `Window.setBackgroundBlurRadius` is not used: it blurs the whole window rather than the view's shape, and the system
+  turns cross-window blur off on some devices and in battery saver. `tests/dialog-backdrop/run.py` checks it on a
+  device or emulator.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive
@@ -766,7 +851,9 @@ Things that were found the hard way. Read the section of the area you change bef
   pan and end at all.
 - **Android, `Dialog` content placement**: `Box.place` lays a view out at its core frame directly, so the status bar offset of a
   non-translucent `Dialog` (no `statusBarTranslucent`) is a content view inside the Android dialog's container, not an offset applied to the root's layout; the dialog
-  copies the activity's bar appearance (light / dark icons).
+  copies the activity's bar appearance (light / dark icons). `ModalHost` reads its window's own `SafeInsets` for dialogs
+  and sheets. The visible bars can omit a display cutout. Below API 30, limit the bottom system inset to the navigation
+  bar before merging the cutout, since only that system inset includes the keyboard.
 - **Android, nested scrolling**: scroll views enable nested scrolling, or an outer vertical ScrollView intercepts every vertical
   drag meant for an inner one.
 - **Android, a zoomed scroll view in a pager**: `HorizontalScrollView` intercepts a move past the touch slop before the
@@ -1088,6 +1175,14 @@ Things that were found the hard way. Read the section of the area you change bef
   it does not accept the first mouse, so in a window that never becomes key (a background test host) a press there
   is lost, while a key window hands it on to the content under it. The test hosts' window does that too
   (`window.rs` `NshWindow`).
+- **In a `FullSizeContentView` window, AppKit's `-[NSView _opaqueRectForWindowMoveWhenInTitlebar]` checks
+  `acceptsFirstResponder` before `mouseDownCanMoveWindow`** when computing the WindowServer draggable title-bar
+  region (`_resetDragMargins`). If a window's root `NshView` (including an app `<Window>` root whose node id is not
+  `ROOT_ID`) returns `false` from `acceptsFirstResponder`, AppKit skips `mouseDownCanMoveWindow` (`false`) on the
+  root and leaves non-key-stop (`focusable={false}`) views inside the system title-bar strip exposed to WindowServer
+  window dragging and delayed/dropped non-key clicks. Both `ROOT_ID` and `<Window>` roots must accept first responder
+  (without mutating input state during display cycles: `view.rs` `accepts_first_responder`), and `input::window_drag`
+  handles unclaimed hidden-title-bar drags for every window (`window::hidden_title_bar_top`).
 - `window.sendEvent:` delivers an event without making it `NSApp.currentEvent`, and synthesized mouse moves only arrive
   when the window accepts mouse moved events; a window-less `CGEvent`'s location is in screen coordinates. The test
   agent's input posts to the application's queue (`synth.rs`).
@@ -1200,10 +1295,11 @@ Things that were found the hard way. Read the section of the area you change bef
   shows (`backdrop.rs`).
 - **`IDCompositionVisual::AddVisual(visual, TRUE, NULL)` puts the visual below all its siblings**, not on top: to
   stack bottom to top, insert each one above the one added before it (`compose.rs`).
-- **A focused WebView2 page has the keyboard in a window of its own** (`Chrome_WidgetWin_0`, a child of the
-  surface's window): the surface's window gets no keys until it takes the focus back, so alerts and dialogs take it
-  (`native::take_keyboard`), and the test agent's typing and keys post to that window while it has the focus. A
-  `MoveFocus` right after the click needs a few hundred milliseconds before typed characters reach the page.
+- **A focused WebView2 page has the keyboard in a window of its own** (`Chrome_WidgetWin_0`, a child of the window
+  showing the page — an app window's own HWND in `<Window>` apps, else the surface's window): that window gets no keys
+  until it takes the focus back, so alerts and modals take it (`native::take_keyboard`), and the test agent's typing
+  and keys post to that window while it has the focus. A `MoveFocus` right after the click needs a few hundred
+  milliseconds before typed characters reach the page.
 - **`std::fs::canonicalize` returns verbatim paths** (`\\?\C:\…`), which rolldown and path prefix comparisons do not
   take: the bundler and the CLI canonicalize with `dunce::canonicalize`, which keeps plain paths when they are valid;
   capability checks, trusted anchors and grant roots all go through `nsh_core::access::canonicalize`, which does the

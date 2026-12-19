@@ -159,6 +159,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let follow = props.follow;
     let refuse_press_outside = props.refuse_press_outside;
     let mut el = select()
+        .test_id("sel")
         .items(items)
         .searchable(searchable)
         .disabled(disabled)
@@ -167,9 +168,11 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .search_accessibility_label("Search food")
         .search_test_id("food-search")
         .accessibility_label("Food")
+        .app_class("disabled:opacity-50")
         .trigger(
             view()
                 .test_id("trigger")
+                .app_class("disabled:opacity-50")
                 .accessibility_state(move || AccessibilityState {
                     invalid: invalid.get(),
                     busy,
@@ -183,6 +186,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .cleanable(props.cleanable)
         .clear_button(text("Clear"))
         .clear_button_accessibility_label("Clear food")
+        .clear_button_class("disabled:opacity-50")
         .item_class("focus:opacity-50")
         .render_item(|e: &SelectEntry| text(e.title.clone()))
         .on_change(move |v: &Option<SharedString>| {
@@ -1208,6 +1212,39 @@ fn search_filters_the_items_and_their_sections() {
 }
 
 #[test]
+fn search_matches_item_keywords_and_drops_empty_sections() {
+    let items = vec![
+        SelectItem::new("apple", "Apple")
+            .group("Fruits")
+            .keywords(["orchard", "Honeycrisp"]),
+        SelectItem::new("carrot", "Carrot")
+            .group("Vegetables")
+            .keywords(["root", "orange"]),
+        SelectItem::new("rice", "Rice").keywords(["grain"]),
+    ];
+    let mut app = desktop(HarnessProps {
+        searchable: true,
+        ..props(items)
+    });
+    app.open_list();
+    app.type_text("Search", "ROOT").unwrap();
+    app.see_row(">Carrot");
+    app.see("Vegetables");
+    assert!(!app.shows("Apple"));
+    assert!(!app.shows("Fruits"));
+    assert!(!app.shows("Rice"));
+    app.key("enter");
+    app.gone("role:listbox");
+    app.see("Value: carrot");
+
+    app.open_list();
+    app.type_text("Search", "grain").unwrap();
+    app.see_row(">Rice");
+    assert!(!app.shows("Carrot"));
+    assert!(!app.shows("Vegetables"));
+}
+
+#[test]
 fn typing_in_the_search_field_is_reported_and_a_new_opening_is_not() {
     let mut app = desktop(HarnessProps {
         searchable: true,
@@ -1374,6 +1411,38 @@ fn typeahead_jumps_to_the_next_title_starting_with_what_was_typed() {
     app.wait(Duration::from_millis(1100)).unwrap();
     app.key("r");
     app.see_row(">Rice");
+}
+
+#[test]
+fn typeahead_matches_title_only_and_ignores_keywords() {
+    let items = vec![
+        SelectItem::new("apple", "Apple").keywords(["orchard"]),
+        SelectItem::new("carrot", "Carrot").keywords(["root"]),
+        SelectItem::new("plum", "Plum"),
+    ];
+    let mut app = focused(props(items));
+    // Closed trigger: a keyword's initial chooses nothing; a title's does.
+    app.key("o");
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.see("Value: none");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("r");
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.see("Value: none");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("c");
+    app.see("Value: carrot");
+
+    // Open list without search: a keyword's initial leaves the highlight.
+    app.key("down");
+    app.see_row(">Carrot ✓");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("o");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted().as_deref(), Some("Carrot"));
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("p");
+    app.see_row(">Plum");
 }
 
 #[test]
@@ -2297,4 +2366,251 @@ fn render_item_content_is_held_to_its_row() {
             "{id}: {inner:?} in {row:?}"
         );
     }
+}
+
+fn assert_select_disabled(app: &mut App, disabled: bool, with_clear: bool) {
+    let expected_opacity = if disabled { 0.5 } else { 1.0 };
+    let selectors: &[&str] = if with_clear {
+        &["id:sel", "id:trigger", "role:button[Clear food]"]
+    } else {
+        &["id:sel", "id:trigger"]
+    };
+    for sel in selectors {
+        let opacity = app.screen().view_style(sel).unwrap().unwrap().opacity;
+        assert!(
+            (opacity - expected_opacity).abs() < 0.01,
+            "{sel}: opacity {opacity}"
+        );
+        assert_eq!(app.screen().enabled(sel).unwrap(), !disabled, "{sel}");
+    }
+    if disabled {
+        for sel in selectors {
+            assert!(
+                app.press(sel).is_err(),
+                "{sel} should reject press while disabled"
+            );
+        }
+        assert_eq!(app.screen().count("role:listbox").unwrap(), 0);
+    }
+}
+
+#[test]
+fn a_disabled_select_disables_its_root_and_parts() {
+    let mut app = desktop(HarnessProps {
+        disabled: true,
+        cleanable: true,
+        value: Some("apple".into()),
+        ..props(fruits())
+    });
+    assert_select_disabled(&mut app, true, true);
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.see("Value: apple");
+}
+
+#[test]
+fn toggling_disabled_updates_select_root_and_restores_selection() {
+    let mut app = desktop(props(fruits()));
+    assert_select_disabled(&mut app, false, false);
+
+    app.key("f10");
+    app.settle();
+    assert_select_disabled(&mut app, true, false);
+
+    app.key("f10");
+    app.settle();
+    assert_select_disabled(&mut app, false, false);
+
+    app.press("id:sel").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.press("role:option[Carrot]").unwrap();
+    app.gone("role:listbox");
+    app.see("Value: carrot");
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct PositionProps {
+    top: f32,
+    items: usize,
+    cover: Option<bool>,
+    default_value: Option<String>,
+    presentation: nsh_base::MenuPresentation,
+}
+
+#[component]
+fn PositionedSelect(props: PositionProps) -> impl IntoElement {
+    let pos = signal(None::<(Placement, Bounds<Points>, Size<Points>)>);
+    let mut el = select()
+        .items(many(props.items))
+        .presentation(props.presentation)
+        .accessibility_label("Food")
+        .render_item(|e: &SelectEntry| view().h(px(30.0)).child(text(e.title.clone())))
+        .trigger(
+            view()
+                .test_id("trigger")
+                .w(px(160.0))
+                .h(px(30.0))
+                .child(text("Pick")),
+        )
+        .on_position(move |e: &SelectEvent| {
+            if let SelectEvent::Position(placement, bounds, available) = e {
+                pos.set(Some((*placement, *bounds, *available)));
+            }
+        })
+        .w(px(160.0));
+    if let Some(cover) = props.cover {
+        el = el.cover(cover);
+    }
+    if let Some(value) = props.default_value {
+        el = el.default_value(SharedString::from(value));
+    }
+    view().pt(px(props.top)).pl(px(20.0)).child(el).child(
+        view()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .child(text(move || match pos.get() {
+                None => "Pos: none".to_owned(),
+                Some((placement, bounds, available)) => format!(
+                    "Pos: {:?} {},{} {}x{} avail={}x{} held={}",
+                    placement,
+                    bounds.origin.x.0.round() as i32,
+                    bounds.origin.y.0.round() as i32,
+                    bounds.size.width.0.round() as i32,
+                    bounds.size.height.0.round() as i32,
+                    available.width.0.round() as i32,
+                    available.height.0.round() as i32,
+                    bounds.size.height <= available.height + px(0.5),
+                ),
+            })),
+    )
+}
+
+fn start_positioned_select(props: PositionProps, height: f32, os: Os, idiom: Idiom) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(height)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<PositionedSelect>(
+            move || props.clone(),
+        ))
+    };
+    config.environment.os = os;
+    config.environment.idiom = idiom;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("text:Pick").unwrap();
+    app
+}
+
+#[test]
+fn on_position_reports_placement_bounds_and_available_room() {
+    // Opens below the trigger (20, 40, 160 × 30) in a 390 × 300 window:
+    // 20 rows (600 pt) are clamped to the 230 pt room below, verifying both
+    // internal `room` max-height and the forwarded `SelectEvent::Position`.
+    let mut app = start_positioned_select(
+        PositionProps {
+            top: 40.0,
+            items: 20,
+            cover: None,
+            default_value: None,
+            presentation: nsh_base::MenuPresentation::Auto,
+        },
+        300.0,
+        Os::Windows,
+        Idiom::Desktop,
+    );
+    assert!(app.shows("Pos: none"));
+    app.press("role:combobox").unwrap();
+    app.wait_for("text:Pos: Bottom 20,70 160x230 avail=390x230 held=true")
+        .unwrap();
+
+    // Near the bottom of a 390 × 400 window (trigger at y = 330..360):
+    // 6 rows (180 pt) fit only above, so it flips to Top.
+    let mut app = start_positioned_select(
+        PositionProps {
+            top: 330.0,
+            items: 6,
+            cover: None,
+            default_value: None,
+            presentation: nsh_base::MenuPresentation::Auto,
+        },
+        400.0,
+        Os::Windows,
+        Idiom::Desktop,
+    );
+    app.press("role:combobox").unwrap();
+    app.wait_for("text:Pos: Top 20,150 160x180 avail=390x330 held=true")
+        .unwrap();
+}
+
+#[test]
+fn on_position_fires_with_cover_and_preserves_item_alignment() {
+    let mut app = start_positioned_select(
+        PositionProps {
+            top: 200.0,
+            items: 6,
+            cover: Some(true),
+            default_value: Some("item3".into()),
+            presentation: nsh_base::MenuPresentation::Auto,
+        },
+        844.0,
+        Os::Windows,
+        Idiom::Desktop,
+    );
+    app.press("role:combobox").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    // Item 3 sits 90 pt below the popup's top, so covering the trigger at
+    // y = 200 puts the popup's origin at y = 110 (< 200).
+    app.wait_until("covered position reported", Duration::from_secs(5), |s| {
+        s.texts().iter().any(|t| {
+            let Some(rest) = t.strip_prefix("Pos: ") else {
+                return false;
+            };
+            let mut parts = rest.split_whitespace();
+            let _placement = parts.next();
+            let Some(origin) = parts.next() else {
+                return false;
+            };
+            let Some((x, y)) = origin.split_once(',') else {
+                return false;
+            };
+            x == "20" && y.parse::<i32>().is_ok_and(|y| y < 200)
+        })
+    })
+    .unwrap();
+}
+
+#[test]
+fn on_position_does_not_fire_in_sheet_presentation() {
+    let mut app = start_positioned_select(
+        PositionProps {
+            top: 40.0,
+            items: 3,
+            cover: None,
+            default_value: None,
+            presentation: nsh_base::MenuPresentation::Sheet,
+        },
+        844.0,
+        Os::Ios,
+        Idiom::Phone,
+    );
+    app.press("role:combobox").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Pos: none"));
+
+    // Popover presentation on a phone reports its anchored popup position.
+    let mut app = start_positioned_select(
+        PositionProps {
+            top: 40.0,
+            items: 3,
+            cover: None,
+            default_value: None,
+            presentation: nsh_base::MenuPresentation::Popover,
+        },
+        844.0,
+        Os::Ios,
+        Idiom::Phone,
+    );
+    app.press("role:combobox").unwrap();
+    app.wait_for("text:Pos: Bottom 20,70 160x90 avail=390x774 held=true")
+        .unwrap();
 }

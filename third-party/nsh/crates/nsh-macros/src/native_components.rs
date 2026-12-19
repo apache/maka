@@ -20,6 +20,13 @@ const PLATFORMS: &[(&str, &str)] = &[
     ("linux", "target_os = \"linux\""),
     ("ios", "target_os = \"ios\""),
     ("android", "target_os = \"android\""),
+    // The terminal host is built for the desktop nsh runs on (the OS
+    // `nsh-platform-tui` reports), as the GPUI host is, never for a phone or
+    // the web, where the app's crate is built without the terminal's crate.
+    (
+        "tui",
+        "any(target_os = \"linux\", target_os = \"macos\", windows)",
+    ),
 ];
 
 pub(crate) fn expand(platform: Ident, item: ItemFn) -> syn::Result<TokenStream2> {
@@ -160,7 +167,7 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                error.contains("one of `windows`, `macos`, `linux`, `ios`, `android`"),
+                error.contains("one of `windows`, `macos`, `linux`, `ios`, `android`, `tui`"),
                 "{platform}: {error}"
             );
         }

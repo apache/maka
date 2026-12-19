@@ -542,6 +542,23 @@ fn place_across_dpi(hwnd: HWND, native: RECT, margins: Margins, flags: SET_WINDO
     }
 }
 
+/// The visible rectangle `hwnd` would take after `frame` (native pixels),
+/// without moving it: what [`set_bounds`] is about to apply.
+pub(crate) fn target_visible_rect(hwnd: HWND, frame: &WindowFrame) -> Option<RECT> {
+    if !top_level(hwnd) {
+        return None;
+    }
+    let rect = window_rect(hwnd)?;
+    let margins = margins(hwnd, rect);
+    let visible = inset(rect, margins);
+    with_screens(|screens| {
+        let current = screen_of(screens, hwnd, visible)?;
+        let bounds = moved(current.bounds(visible), frame);
+        let target = screens.logical_screen(bounds).unwrap_or(&current);
+        Some(target.native_bounds(bounds))
+    })
+}
+
 /// `SetWindowPos` to `target`, keeping that size through a change of scale
 /// ([`placing`]).
 fn place_at(hwnd: HWND, target: RECT, flags: SET_WINDOW_POS_FLAGS) {

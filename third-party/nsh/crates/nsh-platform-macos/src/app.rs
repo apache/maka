@@ -22,7 +22,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSAutoresizingMaskOptions, NSScreen, NSView, NSWindow,
+    NSApplicationTerminateReply, NSAutoresizingMaskOptions, NSMenu, NSScreen, NSView, NSWindow,
     NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
@@ -105,6 +105,17 @@ pub(crate) fn ui_sets() -> Vec<nsh_core::element::Registry> {
         })
 }
 
+/// What this host offers the signed packages it runs: the host profile
+/// ([`nsh_engine::host_profile()`]) of the UI sets its engines serve
+/// ([`set_ui_sets`]). A launcher choosing a package
+/// (`nsh_engine::updates::launch`) or verifying one
+/// (`nsh_engine::load_package`) passes it, so a package needing a Rust
+/// nshm or a runtime part this build lacks is refused before it runs.
+#[cfg(feature = "js")]
+pub fn host_profile() -> nsh_engine::package::HostProfile {
+    nsh_engine::host_profile(&ui_sets())
+}
+
 /// What [`run_app`] runs.
 #[derive(Debug)]
 #[allow(
@@ -185,6 +196,14 @@ pub struct AppOptions {
     /// macos` sets it (the development host's `--background`) unless told
     /// `--foreground`: the test agent's input goes to the window directly.
     pub background: bool,
+    /// Runs [`run_app`]'s app with nothing of it on the screen: its windows,
+    /// and those AppKit opens for it (alerts, menus, file panels), are
+    /// composited and drawn as shown ones, below the desktop picture, and
+    /// its tray item is not in the menu bar. It implies
+    /// [`background`](Self::background). False by default; `nsh test
+    /// --target macos --headless` sets it (the development host's
+    /// `--headless`).
+    pub headless: bool,
     /// How [`run_app`]'s app takes part in the system's UI: a Dock icon and
     /// the menu bar ([`Regular`](ActivationPolicy::Regular), the default)
     /// or neither ([`Accessory`](ActivationPolicy::Accessory), a menu bar
@@ -289,6 +308,7 @@ impl Default for AppOptions {
             display: None,
             keep_size: false,
             background: false,
+            headless: false,
             activation_policy: ActivationPolicy::Regular,
             keep_alive_on_close: false,
             min_size: None,
@@ -507,7 +527,7 @@ impl AppView {
             cache: options.cache.clone(),
             storage: options.storage.clone(),
             clock: Default::default(),
-            context: Default::default(),
+            context: nsh_engine::desktop_context(self.surface.standalone.get()),
             pinned: Default::default(),
             clipboard: None,
             host: options.host.clone(),
@@ -653,6 +673,33 @@ impl AppView {
         self.fps.borrow().as_ref().map(|h| h.monitor().clone())
     }
 
+    /// The embedding app's appearance, which stands in for the system's:
+    /// [`Appearance::Light`] or [`Appearance::Dark`] (the host's own light
+    /// or dark mode), or [`Appearance::System`] to follow the system's
+    /// again, at once and for every app loaded later. An appearance the app
+    /// sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins,
+    /// as it does over the system's.
+    pub fn set_appearance(&self, appearance: Appearance) {
+        self.surface.host_dark.set(match appearance {
+            Appearance::Light => Some(false),
+            Appearance::Dark => Some(true),
+            Appearance::System => None,
+        });
+        crate::system::host_appearance_changed(&self.surface);
+    }
+
+    /// Development: loads the app from a `nsh dev` server (`ws://host:port/ws`)
+    /// and loads it again on every rebuild (in place when it can: hot
+    /// updates), with the dev server's assets, and build and runtime errors
+    /// shown over the app (Cmd+R loads the latest build again). Its
+    /// logs reach the developer's terminal once the embedding app installed
+    /// [`crate::dev::init_logging`]. Connecting again replaces the session;
+    /// dropping the view ends it.
+    #[cfg(feature = "dev")]
+    pub fn connect_dev_server(self: &Rc<Self>, url: impl Into<String>) {
+        crate::dev::start(self, url.into());
+    }
+
     /// The embedding app's locale, which stands in for the user's: what
     /// `Intl` formats for by default and what `locale()` (`nsh/device`) and
     /// Rust components' `locale()` read, at once and for every app loaded
@@ -685,6 +732,24 @@ impl AppView {
     pub fn set_font_weight_offset(&self, offset: Option<i16>) {
         let mut host = self.surface.host_environment.get();
         host.font_weight_offset = offset;
+        self.surface.host_environment.set(host);
+        crate::system::host_environment_changed(&self.surface);
+    }
+
+    /// Draws the app `scale` times as large as the platform's points (1.0,
+    /// the default: as large), as an app's interface zoom does: text,
+    /// spacing, sizes, radii, borders, shadows, images and icons grow
+    /// together, on whole device pixels. The app keeps laying out in its
+    /// own points, in a window `scale` times smaller: `windowSize()` and
+    /// breakpoints follow, as a browser's do under its zoom, and with
+    /// [`AppView::set_font_scale`] text grows by both. Held to 0.5–3; a
+    /// value that is not finite and positive is 1.0. Views keep their
+    /// state, focus and scroll positions; it applies at once and to every
+    /// app loaded later. System UI (menus, alerts, pickers) keeps the
+    /// system's size.
+    pub fn set_ui_scale(&self, scale: f32) {
+        let mut host = self.surface.host_environment.get();
+        host.ui_scale = Some(scale);
         self.surface.host_environment.set(host);
         crate::system::host_environment_changed(&self.surface);
     }
@@ -1048,25 +1113,51 @@ define_class!(
         }
 
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
-        fn should_handle_reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
+        fn should_handle_reopen(&self, app: &NSApplication, visible: bool) -> bool {
             let running = RUNNING.with(|running| {
                 running
                     .borrow()
                     .as_ref()
                     .map(|running| (running.window.clone(), running.view.surface().clone()))
             });
-            if let Some((_window, surface)) = running {
-                // The app opens or focuses the window it wants: there is no
-                // privileged main window to show.
-                surface.event(
-                    nsh_core::ROOT_ID,
-                    nsh_core::EventKind::Window,
-                    nsh_core::EventPayload::Window(Box::new(
-                        nsh_core::desktop::WindowEvent::Reopen,
-                    )),
-                );
+            match dock_reopen(
+                running
+                    .as_ref()
+                    .is_some_and(|(_, surface)| surface.engine_running()),
+                running.is_some(),
+                visible,
+            ) {
+                // The engine thread is gone. Restarting the process is what
+                // opens a window; posting `reopen` into that thread does not.
+                DockReopen::Restart => restart_app(),
+                // The window already closed and the runner stopped, but this
+                // process is still the one the Dock activates.
+                DockReopen::Relaunch => {
+                    RESTART.set(true);
+                    finish_running(app);
+                }
+                DockReopen::Deliver { show_host } => {
+                    let (window, surface) = running.expect("runner");
+                    if show_host && !window.isVisible() {
+                        window.makeKeyAndOrderFront(None);
+                    }
+                    surface.event(
+                        nsh_core::ROOT_ID,
+                        nsh_core::EventKind::Window,
+                        nsh_core::EventPayload::Window(Box::new(
+                            nsh_core::desktop::WindowEvent::Reopen,
+                        )),
+                    );
+                }
             }
             false
+        }
+
+        // The Dock icon's menu the app set (`Menu.setDockMenu`), asked
+        // each time it opens.
+        #[unsafe(method_id(applicationDockMenu:))]
+        fn dock_menu(&self, _app: &NSApplication) -> Option<Retained<NSMenu>> {
+            crate::dock::menu()
         }
 
         #[unsafe(method(applicationWillTerminate:))]
@@ -1337,6 +1428,58 @@ pub(crate) fn restart_app() {
             finish_running(&NSApplication::sharedApplication(mtm));
         }
     });
+}
+
+/// What a Dock click does. A click must open a window; it must not be posted
+/// into an engine thread that is no longer reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DockReopen {
+    /// The runner is up and the engine thread is gone. Quit, then start again.
+    Restart,
+    /// The runner already stopped, but this process is still the one the Dock
+    /// activates. [`restart_app`] does nothing in that state.
+    Relaunch,
+    /// The engine is reading. Deliver `reopen`. Show the host window when
+    /// nothing else is on screen: an implicit root has no listener of its own.
+    Deliver { show_host: bool },
+}
+
+/// `engine_alive`: the engine thread is still reading input.
+/// `runner_alive`: the standalone runner is still installed.
+/// A missing runner is decided first, so a dead engine is not told to restart
+/// a runner that is already gone.
+pub(crate) fn dock_reopen(
+    engine_alive: bool,
+    runner_alive: bool,
+    any_window_visible: bool,
+) -> DockReopen {
+    if !runner_alive {
+        DockReopen::Relaunch
+    } else if !engine_alive {
+        DockReopen::Restart
+    } else {
+        DockReopen::Deliver {
+            show_host: !any_window_visible,
+        }
+    }
+}
+
+/// The `nsh-engine` thread panicked, or was already gone when the last window
+/// closed. Hop to the main thread and end the standalone process. A Dock click
+/// then launches a new one. This does not restart by itself: a panic on the
+/// first frame would loop. Safe to call from the engine thread; it does not
+/// join that thread.
+pub(crate) fn engine_thread_lost() {
+    dispatch2::DispatchQueue::main().exec_async(engine_thread_lost_on_main);
+}
+
+fn engine_thread_lost_on_main() {
+    if RUNNING.with(|running| running.borrow().is_none()) {
+        return;
+    }
+    if let Some(mtm) = MainThreadMarker::new() {
+        finish_running(&NSApplication::sharedApplication(mtm));
+    }
 }
 
 /// Reports a standalone quit request without waiting for the engine.
@@ -1670,6 +1813,10 @@ fn run_window(
     options.notifications = true;
     options.handoff |= nsh_platform_apple::handoff::declared();
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
+    if options.headless {
+        options.background = true;
+        nsh_platform_apple::headless::enable(mtm);
+    }
     crate::window::note_launch();
     let app = NSApplication::sharedApplication(mtm);
     let policy = activation_policy(&options);
@@ -1689,6 +1836,9 @@ fn run_window(
     // nsh.json `window`: known before the window is made, so its first
     // frame has it. A dev server's app comes later (its window options with it).
     let dev_host = matches!(&start, Start::Source(source) if source.is_dev_server());
+    if dev_host && nsh_platform_apple::headless::is_enabled() {
+        nsh_platform_apple::headless::quit_with_parent();
+    }
     let loaded = match start {
         Start::Source(AppSource::Rust(root)) => Loaded::App(App::Rust(root)),
         Start::Source(AppSource::Bundle(bundle)) => Loaded::App(App::Js(bundle)),
@@ -1771,6 +1921,11 @@ fn run_window(
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     let view = AppView::new(mtm, options.clone());
     view.surface().standalone.set(true);
+    {
+        let mut env = view.surface().environment.get();
+        env.media_session = true;
+        view.surface().environment.set(env);
+    }
     // The application takes the app's appearance from its launch on.
     crate::system::apply_appearance(view.surface());
     if !shown {
@@ -1945,6 +2100,27 @@ mod tests {
         assert_eq!(secondary(&[primary, built_in]), Some(1));
         assert_eq!(secondary(&[primary, primary, built_in]), Some(2));
         assert_eq!(secondary(&[primary, primary]), None);
+    }
+
+    /// A Dock click with no engine must not be delivered as `reopen`. A runner
+    /// that already stopped is relaunched; a live engine with nothing visible
+    /// shows the host window.
+    #[test]
+    fn dock_reopen_restarts_a_dead_engine_and_shows_a_hidden_host() {
+        use super::{DockReopen, dock_reopen};
+
+        assert_eq!(dock_reopen(false, false, false), DockReopen::Relaunch);
+        assert_eq!(dock_reopen(false, false, true), DockReopen::Relaunch);
+        assert_eq!(dock_reopen(false, true, false), DockReopen::Restart);
+        assert_eq!(dock_reopen(false, true, true), DockReopen::Restart);
+        assert_eq!(
+            dock_reopen(true, true, false),
+            DockReopen::Deliver { show_host: true }
+        );
+        assert_eq!(
+            dock_reopen(true, true, true),
+            DockReopen::Deliver { show_host: false }
+        );
     }
 
     #[test]

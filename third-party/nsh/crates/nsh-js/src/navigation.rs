@@ -498,6 +498,7 @@ unsafe extern "C" fn navigate(
     };
     let a0 = arg(argc, argv, 0);
     let dup = |v: JsValue| unsafe { qjs::JS_DupValue(cx, v) };
+    let previous_len = routes.len();
     match magic {
         // A stack is read as the arrays apps hand in are: one longer than
         // the bound could no longer be navigated, so it does not grow past it.
@@ -514,20 +515,22 @@ unsafe extern "C" fn navigate(
             return unsafe { qjs::JS_ThrowRangeError(cx, c"%s".as_ptr(), message.as_ptr()) };
         }
         0 => routes.push(entry(cx, dup(a0))),
-        1 => {
+        1 | 2 => {
             let mut count = 1f64;
             // SAFETY: converting a live value.
-            if !unsafe { qjs::JS_IsUndefined(a0) } {
+            if magic == 1 && !unsafe { qjs::JS_IsUndefined(a0) } {
                 unsafe { qjs::JS_ToFloat64(cx, &mut count, a0) };
             }
-            let keep = routes.len().saturating_sub(count.max(0.0) as usize).max(1);
-            for v in routes.drain(keep.min(routes.len())..) {
-                free(cx, v);
-            }
-        }
-        2 => {
-            for v in routes.drain(1.min(routes.len())..) {
-                free(cx, v);
+            let keep = if magic == 2 {
+                1
+            } else {
+                routes.len().saturating_sub(count.max(0.0) as usize).max(1)
+            };
+            if keep < routes.len() {
+                dom::update_pop_animation(cx, *routes.last().expect("a page"));
+                for v in routes.drain(keep..) {
+                    free(cx, v);
+                }
             }
         }
         3 => {
@@ -588,6 +591,14 @@ unsafe extern "C" fn navigate(
                 free(cx, routes.remove(at));
             }
         }
+    }
+    // A pop at the root or a missing page leaves every entry in place.
+    // Publishing a fresh array would report a route change to the app.
+    if matches!(magic, 1 | 2 | 5 | 6) && routes.len() == previous_len {
+        for e in routes {
+            free(cx, e);
+        }
+        return reactive::finish_value(cx, UNDEFINED);
     }
     // SAFETY: a new array taking the routes.
     let next = unsafe { qjs::JS_NewArrayFrom(cx, routes.len() as c_int, routes.as_mut_ptr()) };
@@ -732,18 +743,18 @@ unsafe extern "C" fn stack_row(
     free(cx, navigator);
     let popped = native(cx, pop_route, 0, &mut [entries, entry]);
     free(cx, entries);
-    free(cx, entry);
     // An accessor (e.g. a component made hot) may render another screen
     // later.
     let result =
         if unsafe { qjs::JS_IsFunction(cx, rendered) } && dom::node_id(cx, rendered).is_none() {
-            let wrap = native(cx, screen_of_accessor, 0, &mut [rendered, popped]);
+            let wrap = native(cx, screen_of_accessor, 0, &mut [rendered, popped, entry]);
             reactive::memo(cx, wrap, false)
         } else {
-            screen_for(cx, rendered, popped)
+            screen_for(cx, rendered, popped, entry)
         };
     free(cx, rendered);
     free(cx, popped);
+    free(cx, entry);
     result
 }
 
@@ -769,8 +780,8 @@ unsafe extern "C" fn screen_of_accessor(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: two data values: the accessor and the pop callback.
-    let (accessor, popped) = unsafe { (*data, *data.add(1)) };
+    // SAFETY: the accessor, the pop callback and the entry it pops.
+    let (accessor, popped, entry) = unsafe { (*data, *data.add(1), *data.add(2)) };
     let mut rendered = unsafe { qjs::JS_Call(cx, accessor, UNDEFINED, 0, ptr::null_mut()) };
     // A component rendering another gives an accessor around the next one
     // (each made hot is one): read them all, tracked, down to what the
@@ -788,14 +799,14 @@ unsafe extern "C" fn screen_of_accessor(
     if unsafe { qjs::JS_IsException(rendered) } {
         return rendered;
     }
-    let r = reactive::untracked_with(cx, || screen_for(cx, rendered, popped));
+    let r = reactive::untracked_with(cx, || screen_for(cx, rendered, popped, entry));
     free(cx, rendered);
     r
 }
 
 /// The screen for what a route rendered (borrowed): itself when it is one,
 /// else a screen around it; told about native pops (`popped`).
-fn screen_for(cx: *mut JsContext, rendered: JsValue, popped: JsValue) -> JsValue {
+fn screen_for(cx: *mut JsContext, rendered: JsValue, popped: JsValue, entry: JsValue) -> JsValue {
     let node = if dom::node_tag(cx, rendered) == Some(Tag::Screen) {
         // SAFETY: a dup returned.
         unsafe { qjs::JS_DupValue(cx, rendered) }
@@ -822,7 +833,7 @@ fn screen_for(cx: *mut JsContext, rendered: JsValue, popped: JsValue) -> JsValue
     };
     // SAFETY: an inline tag check.
     if !unsafe { qjs::JS_IsException(node) } {
-        dom::set_popped(cx, node, popped);
+        dom::set_popped(cx, node, popped, entry);
     }
     node
 }
@@ -979,6 +990,73 @@ unsafe extern "C" fn read_prop(
     }
 }
 
+/// The props of a page normally follow a render effect. A pop disposes
+/// that effect in the computation pass, so give the transition a memo
+/// the pop can bring up to date before changing the routes.
+unsafe extern "C" fn page_animation(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: the memo holds the page and its props.
+    let (node, props) = unsafe { (*data, *data.add(1)) };
+    let value = get(cx, props, c"animation");
+    // SAFETY: inline checks of live values.
+    if unsafe { qjs::JS_IsException(value) || qjs::JS_IsStrictEqual(cx, value, arg(argc, argv, 0)) }
+    {
+        return value;
+    }
+    if let Err(e) = dom::set_prop_value(cx, node, "animation", value) {
+        free(cx, value);
+        return e;
+    }
+    value
+}
+
+fn bind_page_animation(cx: *mut JsContext, node: JsValue, props: JsValue) -> Result<(), JsValue> {
+    // Plain values go straight to the page. Only a getter or a live
+    // spread can change as the page leaves.
+    // SAFETY: a live props object. A successful lookup owns the three
+    // descriptor values. The atom is ours on every path.
+    unsafe {
+        if !qjs::JS_IsProxy(props) {
+            let atom = qjs::JS_NewAtom(cx, c"animation".as_ptr());
+            if atom == qjs::JS_ATOM_NULL {
+                return Err(qjs::JS_EXCEPTION);
+            }
+            let mut desc = qjs::JSPropertyDescriptor {
+                flags: 0,
+                value: UNDEFINED,
+                getter: UNDEFINED,
+                setter: UNDEFINED,
+            };
+            let found = qjs::JS_GetOwnProperty(cx, &mut desc, props, atom);
+            qjs::JS_FreeAtom(cx, atom);
+            if found < 0 {
+                return Err(qjs::JS_EXCEPTION);
+            }
+            if found == 0 {
+                return Ok(());
+            }
+            let dynamic = qjs::JS_IsFunction(cx, desc.getter);
+            free(cx, desc.getter);
+            free(cx, desc.setter);
+            if !dynamic {
+                let result = dom::set_prop_value(cx, node, "animation", desc.value);
+                free(cx, desc.value);
+                return result;
+            }
+            free(cx, desc.value);
+        }
+    }
+    let read = native(cx, page_animation, 1, &mut [node, props]);
+    dom::bind_page_animation(cx, node, read);
+    Ok(())
+}
+
 /// `<NavPage title … header headerLeft headerRight headerTitle>`: one page
 /// of a stack, with its header options.
 unsafe extern "C" fn screen(
@@ -1003,11 +1081,13 @@ unsafe extern "C" fn screen(
                 "headerLeft",
                 "headerRight",
                 "headerTitle",
+                "animation",
                 "onDismiss",
                 "onBackPress",
                 "onInsets",
             ],
         )?;
+        bind_page_animation(cx, node, props)?;
         let (insets, on_insets) = native_insets(cx, true);
         let id = dom::node_id(cx, node).expect("a node");
         let r = dom::set_handler(cx, id, EventKind::Insets, on_insets);

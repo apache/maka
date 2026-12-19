@@ -139,10 +139,10 @@ define_class!(
     /// there a press on the app's own views was lost. The key window hands such a press on to
     /// the content under it, so this window does too: what the title bar
     /// would only take to make the window key goes to the content's view at
-    /// that point, as do its drags and release. From macOS 27 the strip of
-    /// a hidden title bar over the content (the frame above its content
-    /// layout rectangle) needs it too, where AppKit hits the app's own view
-    /// and still gives the press only to a view that is a key stop.
+    /// that point, as do its drags and release. Hits inside the content (in a
+    /// hidden title bar's strip on macOS 27+) need no special hand-on here
+    /// because every window root accepts first responder (`NshView::acceptsFirstResponder`)
+    /// and answers `false` to `mouseDownCanMoveWindow`.
     #[unsafe(super(NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = WindowIvars]
@@ -222,11 +222,8 @@ impl NshWindow {
     }
 
     /// The content's view under left press `event` when, in this window
-    /// that is not key, AppKit would not give it to the app's own view:
-    /// either a view outside the content that does not accept the first
-    /// mouse (a toolbar the title bar has), or, from macOS 27, the title
-    /// bar's strip over the content (a hidden title bar's), where AppKit
-    /// takes a press for the title bar's own unless its view is a key stop.
+    /// that is not key, AppKit would give it to a view outside the content
+    /// that does not accept the first mouse (a toolbar the title bar has).
     fn title_bar_press_target(&self, event: &NSEvent) -> Option<Retained<NSView>> {
         if self.isKeyWindow() {
             return None;
@@ -237,13 +234,7 @@ impl NshWindow {
         let at = event.locationInWindow();
         // The frame view's superview is none: it takes window points.
         let hit = frame.hitTest(at)?;
-        if hit.isDescendantOf(&content) {
-            // The title bar is the frame above the content layout rectangle.
-            let layout = self.contentLayoutRect();
-            if at.y < layout.origin.y + layout.size.height {
-                return None;
-            }
-        } else if hit.acceptsFirstMouse(Some(event)) {
+        if hit.isDescendantOf(&content) || hit.acceptsFirstMouse(Some(event)) {
             return None;
         }
         content.hitTest(frame.convertPoint_fromView(at, None))
@@ -391,8 +382,7 @@ pub(crate) struct Held {
     resizable: Cell<bool>,
     minimizable: Cell<bool>,
     closable: Cell<bool>,
-    /// The window shows through (`transparent`, or a `backdrop`): nothing
-    /// is painted behind the root.
+    /// Whether the app asked for a transparent window (`transparent`).
     transparent: Cell<bool>,
     /// Its backdrop under the root.
     backdrop: RefCell<Option<Retained<NSVisualEffectView>>>,
@@ -448,9 +438,15 @@ impl Held {
         // `serial` stays: a queued reply may belong to the old app.
     }
 
-    /// Whether nothing is painted behind the root.
-    pub(crate) fn transparent(&self) -> bool {
-        self.transparent.get()
+    /// Whether a backdrop view sits under the root.
+    pub(crate) fn has_backdrop(&self) -> bool {
+        self.backdrop.borrow().is_some()
+    }
+
+    /// Whether nothing is painted behind the root on its container layer
+    /// (`transparent`, or a `backdrop` view sits there instead).
+    pub(crate) fn shows_through(&self) -> bool {
+        self.transparent.get() || self.has_backdrop()
     }
 }
 
@@ -543,6 +539,29 @@ pub(crate) fn visible_container(surface: &Surface) -> Option<Retained<NSView>> {
         .or_else(|| normal().next())
         .or_else(|| windows.values().find(|w| w.window.isVisible()))
         .map(|w| w.container.clone())
+}
+
+/// How far a hidden title bar reaches down window `id`'s root (`ROOT_ID`
+/// for the main window), in points: the strip where an unclaimed press
+/// drags the window (`input::window_drag`). Zero under the system's title
+/// bar.
+pub(crate) fn hidden_title_bar_top(surface: &Surface, id: NodeId) -> f32 {
+    if id == ROOT_ID {
+        return surface.environment.get().title_bar.top.0;
+    }
+    surface
+        .windows
+        .try_borrow()
+        .ok()
+        .and_then(|windows| {
+            let w = windows.get(&id)?;
+            Some(
+                crate::chrome::title_bar_area(&w.held.title_bar, &w.window)
+                    .top
+                    .0,
+            )
+        })
+        .unwrap_or(0.0)
 }
 
 /// How far a hidden title bar reaches down `container` (a container of
@@ -1014,7 +1033,7 @@ fn apply(
         let content_size =
             was_deferred.then(|| window.contentRectForFrameRect(window.frame()).size);
         let hidden = held.title_bar.style.get() == TitleBarStyle::Hidden;
-        window.setStyleMask(style_mask(&StyleInputs {
+        let mask = style_mask(&StyleInputs {
             kind,
             frame: held.frame.get(),
             title_bar_hidden: hidden,
@@ -1022,7 +1041,9 @@ fn apply(
             minimizable: held.minimizable.get(),
             closable: held.closable.get(),
             activate: held.activate.get(),
-        }));
+        });
+        // Only AppKit may change FullScreen, during a full screen transition.
+        window.setStyleMask(mask | (window.styleMask() & NSWindowStyleMask::FullScreen));
         if let Some(size) = content_size {
             window.setContentSize(size);
         }
@@ -1267,6 +1288,46 @@ fn backdrop_of(material: NSVisualEffectMaterial) -> Backdrop {
     }
 }
 
+/// What a window's `transparent` and `backdrop` attributes ask of its
+/// `NSWindow` and the root container's layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowLook {
+    /// `NSWindow.isOpaque`: false only when the window itself is
+    /// `transparent`. `NSVisualEffectView` with `BehindWindow` blends
+    /// through an opaque window on its own, whereas clearing the window
+    /// for a backdrop makes a standard title bar transparent behind the
+    /// traffic lights and title.
+    window_opaque: bool,
+    /// Clear `NSWindow.backgroundColor` to `clearColor` (else keep or
+    /// restore an opaque window background).
+    clear_window_background: bool,
+    /// Paint `surface.background` on the root container's layer behind the
+    /// root (skipped when transparent or covered by a backdrop view).
+    paint_container_background: bool,
+}
+
+fn window_look(transparent: bool, backdrop: Backdrop) -> WindowLook {
+    let has_backdrop = backdrop != Backdrop::None;
+    WindowLook {
+        window_opaque: !transparent,
+        clear_window_background: transparent,
+        paint_container_background: !transparent && !has_backdrop,
+    }
+}
+
+/// Keeps `color` only when it is fully opaque: an embedded surface's
+/// transparent fallback (`rgba(0, 0, 0, 0)`) must never clear an opaque
+/// `NSWindow`'s background color.
+fn opaque_surface_color(color: Option<nsh_core::Color>) -> Option<nsh_core::Color> {
+    color.filter(|c| c.0 & 0xff == 0xff)
+}
+
+/// The opaque `NSWindow` background color for `surface`: its opaque surface
+/// background when it has one, else AppKit's standard window background.
+fn window_background(color: Option<nsh_core::Color>) -> Retained<NSColor> {
+    opaque_surface_color(color).map_or_else(NSColor::windowBackgroundColor, ns_color)
+}
+
 /// The window's background: transparent and its backdrop.
 fn set_look(
     surface: &Surface,
@@ -1276,9 +1337,10 @@ fn set_look(
     transparent: bool,
     backdrop: Backdrop,
 ) {
-    let see_through = transparent || backdrop != Backdrop::None;
-    held.transparent.set(see_through);
-    window.setOpaque(!see_through);
+    let look = window_look(transparent, backdrop);
+    let was_opaque = window.isOpaque();
+    held.transparent.set(transparent);
+    window.setOpaque(look.window_opaque);
     // The root's container: the view the root and the backdrop are in.
     let root = if id == ROOT_ID {
         Some(surface.root.clone())
@@ -1290,16 +1352,17 @@ fn set_look(
             .and_then(|w| w.get(&id).map(|w| w.view.clone()))
     };
     let container = root.as_ref().and_then(|r| crate::view::superview(r.ns()));
-    if see_through {
+    if look.clear_window_background {
         window.setBackgroundColor(Some(&NSColor::clearColor()));
-        if let Some(layer) = container.as_ref().and_then(|c| c.layer()) {
-            crate::surface::quiet(|| layer.setBackgroundColor(None));
-        }
-    } else if let Some(color) = surface.background.get() {
-        window.setBackgroundColor(Some(&ns_color(color)));
-        if let Some(layer) = container.as_ref().and_then(|c| c.layer()) {
-            crate::surface::quiet(|| layer.setBackgroundColor(Some(&crate::text::cg_color(color))));
-        }
+    } else {
+        window.setBackgroundColor(Some(&window_background(surface.background.get())));
+    }
+    if let Some(layer) = container.as_ref().and_then(|c| c.layer()) {
+        let cg = look
+            .paint_container_background
+            .then(|| opaque_surface_color(surface.background.get()).map(crate::text::cg_color))
+            .flatten();
+        crate::surface::quiet(|| layer.setBackgroundColor(cg.as_deref()));
     }
     let mut effect = held.backdrop.borrow_mut();
     match (material(backdrop), container) {
@@ -1335,6 +1398,9 @@ fn set_look(
                 view.removeFromSuperview();
             }
         }
+    }
+    if was_opaque != look.window_opaque && window.isVisible() {
+        window.invalidateShadow();
     }
 }
 
@@ -2537,6 +2603,18 @@ fn main_close_press(surface: &Surface, reason: CloseReason) -> bool {
     if held.pending_close.get().is_some() {
         return false;
     }
+    // The engine thread is gone, so it cannot emit Quit or answer a confirm.
+    // Close on the main thread anyway: a last window must end the process
+    // here, including when close would only have hidden a live engine.
+    if !surface.engine_running() {
+        let key = surface.key();
+        held.pending_close.set(Some((held.serial.get(), true)));
+        DispatchQueue::main().exec_async(move || {
+            let _ = crate::app::close_main_window(key);
+            crate::app::engine_thread_lost();
+        });
+        return false;
+    }
     if crate::app::ask_main_window_quit(surface.key(), held.close_on_press.get()) {
         return false;
     }
@@ -2846,14 +2924,17 @@ pub(crate) fn set_appearance(surface: &Surface, appearance: Option<&objc2_app_ki
 /// root, as the main window does behind its root, but for those that show
 /// through.
 pub(crate) fn set_background(surface: &Surface, color: nsh_core::Color) {
-    let ns = ns_color(color);
+    let ns = window_background(Some(color));
+    let cg = opaque_surface_color(Some(color)).map(crate::text::cg_color);
     let Ok(windows) = surface.windows.try_borrow() else {
         return;
     };
     for w in windows.values().filter(|w| !w.held.transparent.get()) {
         w.window.setBackgroundColor(Some(&ns));
-        if let Some(layer) = w.container.layer() {
-            crate::surface::quiet(|| layer.setBackgroundColor(Some(&crate::text::cg_color(color))));
+        if !w.held.has_backdrop()
+            && let Some(layer) = w.container.layer()
+        {
+            crate::surface::quiet(|| layer.setBackgroundColor(cg.as_deref()));
         }
     }
 }
@@ -2995,14 +3076,15 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &objc2_foundation::NSNotification) {
             let (key, id) = *self.ivars();
-            let (blur, pointer_id) = Surface::with_key(key)
-                .map(|surface| {
-                    (
-                        pending_blur(&surface, id),
-                        crate::input::pointer_id_for_root(&surface, id),
-                    )
-                })
-                .unwrap_or((None, None));
+            let Some(surface) = Surface::with_key(key) else {
+                return;
+            };
+            crate::input::window_resigned_key(&surface, id);
+            let blur = pending_blur(&surface, id);
+            let pointer_id = crate::input::pointer_id_for_root(&surface, id);
+            if blur.is_none() && pointer_id.is_none() {
+                return;
+            }
             // After AppKit picked the next key window.
             DispatchQueue::main().exec_async(move || {
                 crate::popup::resign_key_unfocused();
@@ -3318,6 +3400,66 @@ mod tests {
             assert_eq!(backdrop_of(material(backdrop).unwrap()), backdrop);
         }
         assert_eq!(material(Backdrop::None), None);
+    }
+
+    #[test]
+    fn window_look_keeps_backdrop_windows_opaque_and_clears_only_the_container() {
+        assert_eq!(
+            window_look(false, Backdrop::None),
+            WindowLook {
+                window_opaque: true,
+                clear_window_background: false,
+                paint_container_background: true,
+            }
+        );
+        for backdrop in [
+            Backdrop::Window,
+            Backdrop::Sidebar,
+            Backdrop::Popover,
+            Backdrop::Hud,
+        ] {
+            assert_eq!(
+                window_look(false, backdrop),
+                WindowLook {
+                    window_opaque: true,
+                    clear_window_background: false,
+                    paint_container_background: false,
+                },
+                "{backdrop:?} without transparent"
+            );
+            assert_eq!(
+                window_look(true, backdrop),
+                WindowLook {
+                    window_opaque: false,
+                    clear_window_background: true,
+                    paint_container_background: false,
+                },
+                "{backdrop:?} with transparent"
+            );
+        }
+        assert_eq!(
+            window_look(true, Backdrop::None),
+            WindowLook {
+                window_opaque: false,
+                clear_window_background: true,
+                paint_container_background: false,
+            }
+        );
+    }
+
+    #[test]
+    fn opaque_surface_color_rejects_transparent_fallbacks() {
+        assert_eq!(opaque_surface_color(None), None);
+        assert_eq!(
+            opaque_surface_color(Some(nsh_core::Color::rgba(0, 0, 0, 0))),
+            None
+        );
+        assert_eq!(
+            opaque_surface_color(Some(nsh_core::Color::rgba(255, 255, 255, 128))),
+            None
+        );
+        let solid = nsh_core::Color::rgba(10, 10, 10, 255);
+        assert_eq!(opaque_surface_color(Some(solid)), Some(solid));
     }
 
     #[test]

@@ -532,9 +532,23 @@ event text:"Detail page" onTransitionStart closing=true
 expect Heard: start true
 event text:"Detail page" onGestureCancel closing=true
 expect Heard: cancel true
+# Change the animation and pop together. The engine test checks the
+# leaving page's config, which the headless script can no longer query.
+tap text:Fade back
+expect List page
+absent Detail page
 covers [events] onTransitionStart
 covers [events] onTransitionEnd
 covers [events] onGestureCancel
+# base-nav-shared-scope
+tap id:case-base-nav-shared-scope
+# Two groups carry the same keys in scopes of their own; the page opened
+# from one sets its scope, so its hero grows out of that group's view. The
+# headless runtime runs no motion and no step reads where a move starts,
+# so the script checks that the scoped pages mount and push.
+expect List page
+tap text:Open favorites
+expect Detail from favorites
 # base-nav-header-items
 tap id:case-base-nav-header-items
 # iOS bar buttons at both ends (`ios.headerLeftItems`, `ios.headerRightItems`)
@@ -551,6 +565,12 @@ prop id:home title Header items
 # base-nav-stack-change
 tap id:case-base-nav-stack-change
 # onChange: not for the first routes, then once per change with the routes after it.
+expect Changes: 0 none
+tap text:Pop
+expect Changes: 0 none
+tap text:Root
+expect Changes: 0 none
+tap text:Remove missing
 expect Changes: 0 none
 tap text:Push
 expect Changes: 1 home>p1
@@ -2394,6 +2414,14 @@ expect Red
 tap label:Red
 expect One: red
 absent Green
+# Typing matches an item's `keywords` as well as its `title`.
+type id:one-input jade
+expect Green
+absent Red
+absent Blue
+tap label:Green
+expect One: green
+prop label:One accessibilityValue text=Green
 covers [nsh/base] Combobox
 covers [props] Combobox.items
 covers [props] Combobox.multiple
@@ -2464,6 +2492,15 @@ prop label:ClearOwn role button
 frame label:ClearOwn 154 0 20 20
 tap label:ClearOwn
 expect Own: 0
+# A search the app answers: its query filters nothing, and while it is
+# `loading` the list is busy and `empty` waits.
+tap id:server
+expect Server A
+expect Server B
+absent NoServerFood
+prop scroll:label:"Server A" accessibilityState busy=true
+event label:"Server A" onCancel
+absent Server A
 covers [props] Combobox.open
 covers [props] Combobox.defaultOpen
 covers [props] Combobox.popupClass
@@ -2483,6 +2520,8 @@ covers [props] Combobox.suffix
 covers [props] Combobox.renderItem
 covers [props] Combobox.renderGroup
 covers [props] Combobox.defaultQuery
+covers [props] Combobox.filterable
+covers [props] Combobox.loading
 covers [props] Combobox.empty
 covers [props] Combobox.cleanable
 covers [props] Combobox.clearButton
@@ -3325,6 +3364,19 @@ expect Carrot
 tap below:parent:scroll:label:Apple
 expect Find: false backdropPress
 absent Apple
+# Search matches `keywords` as well as `title`, ignoring case, and drops
+# sections with no match.
+tap id:find
+expect Apple
+type id:find-search ROOT
+expect Carrot
+expect Vegetables
+absent Apple
+absent Fruits
+absent Rice
+event label:Carrot onCancel
+expect Find: false cancel
+absent Carrot
 covers [props] Select.searchable
 covers [props] Select.searchPlaceholder
 covers [props] Select.searchAccessibilityLabel
@@ -4998,6 +5050,26 @@ covers [props] Editor.tabSize
 covers [props] Editor.hardTabs
 covers [props] Editor.cursorSurroundingLines
 
+# base-editor-paste
+tap id:case-base-editor-paste
+# The default `pasteBehavior` reports `onPaste` and inserts the pasted text.
+expect InsertPaste: none
+expect InsertValue: init
+event label:PasteInsert onPaste text=hello
+expect InsertPaste: hello html 0 files 0 tooLarge 0 uris 0
+expect InsertValue: helloinit
+# With `pasteBehavior="report"` the editor reports `onPaste` and inserts nothing
+# unless the app inserts it.
+event label:PasteReport onPaste text=blocked
+expect ReportPaste: blocked html 0 files 0 tooLarge 0 uris 0
+expect ReportValue: init
+absent ReportValue: blockedinit
+event label:PasteReport onPaste text=insert:ok
+expect ReportPaste: insert:ok html 0 files 0 tooLarge 0 uris 0
+expect ReportValue: okinit
+covers [events] onPaste
+covers [props] pasteBehavior
+
 # base-diff
 tap id:case-base-diff
 # Two changes, one line each, with a line of context around them: the
@@ -5273,6 +5345,10 @@ tap text:RunSession
 expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
 expect References: [Guide](/guide)
+expect Destinations: docs\#intro My Docs\#1.png
+expect Literal entities: /&copy; /&#35;.png &amp;
+expect Code span: [ a ]
+expect Heading hashes: Issue ###
 expect Serialize: a|b
 expect Check: 1
 expect Plugin: watch true
@@ -5765,6 +5841,14 @@ expect Size truextrue
 # What the user types goes to the app as data.
 type label:Shell ls
 expect Typed [ls]
+style id:terminal-cursor backgroundColor #00ff00ff
+style id:terminal-cursor opacity 0.5
+# With blinking off the cursor stays visible past the first blink.
+wait 600
+nostyle id:terminal-cursor visibility
+covers [props] Terminal.cursorBlink
+covers [props] Terminal.cursorClass
+covers [props] Terminal.cursorStyle
 # The ref's text, then a reset clears it.
 tap id:read
 expect Typed [red lide]
@@ -5775,6 +5859,24 @@ covers [props] accessibilityLabel
 covers [events] Terminal.onData
 covers [events] Terminal.onResize
 covers [events] Terminal.onTitleChange
+
+# base-terminal-options
+tap id:case-base-terminal-options
+type label:Console t
+key left
+expect Sent [t<ESC>[D]
+# Output still uses the palette. Inverse text takes the background color.
+tap id:term-lock
+expect Read-only output
+style text:"Read-only output" color #ddddddff
+style text:Inverse color #112233ff
+# A read-only terminal ignores focus and sends no further keys.
+tap id:term-focus
+key left
+absent [t<ESC>[D<ESC>[D]
+expect Sent [t<ESC>[D]
+covers [props] Terminal.readOnly
+covers [props] Terminal.palette
 
 # base-terminal-props
 tap id:case-base-terminal-props
@@ -5819,6 +5921,51 @@ covers [props] DiffView.lineNumbers
 covers [props] DiffView.lineHeight
 covers [props] contentInset
 covers [props] DiffView.selectLineOnPress
+
+# base-diff-decorations
+tap id:case-base-diff-decorations
+expect let more = 2;
+# The app's decorations: the old side's style, the new side's class and a
+# number token, in the unified layout.
+style span:stale color #ff0000ff
+style span:fresh color #00ff00ff
+style span:more color #953800ff
+# The built-in highlighting is off: once the syntaxes could have loaded,
+# Rust's `let` is still the plain foreground (#8250dfff, the keyword color,
+# with it on).
+wait 1000
+style span:"let more" color #0a0a0aff
+covers [props] DiffView.decorations
+covers [props] DiffView.highlighting
+
+# base-diff-visible-range
+tap id:case-base-diff-visible-range
+# Once laid out: rows 0 to 4 of 20 points in a viewport of 100.
+expect Visible: old 0-4 new 0-4
+# Scrolled to 470: rows 23 (partly) to 28 (row 29 starts below).
+tap id:scroll-down
+expect Visible: old 23-28 new 23-28
+tap id:read-visible
+expect Read: old 23-28 new 23-28
+covers [events] DiffView.onVisibleRangeChange
+
+# base-diff-reveal
+tap id:case-base-diff-reveal
+expect line 1 changed
+expect ⋯ 56
+# 5 rows of 20, the 56 lines after the change's context collapsed.
+expect Scrolled: 0 100
+# New line 40 expands the separator down to 3 lines past it (16 stay
+# collapsed) and is centered: row 40 of 45 (800) in a viewport of 100.
+tap id:reveal
+expect ⋯ 16
+expect Scrolled: 760 900
+expect line 41
+# b.txt's line 22 is row 15 of 17 (300): its bottom at the viewport's.
+tap id:reveal-patch
+expect Patch scrolled: 220
+expect b22
+covers [nsh/base] DiffView
 
 # base-rich-editor-content-size
 # The extent excludes the viewport's minimum height and follows width.
@@ -5884,6 +6031,24 @@ absent No files
 expect Pinned files
 covers [props] Tree.header
 covers [props] Tree.empty
+
+# base-tree-item-press
+# `onItemPress` reports each tap of an enabled row with its clicks, a tap on
+# the selected row too, and a folder's after it expands.
+tap id:case-base-tree-item-press
+expect Selected: none
+expect Presses: none
+tap label:lib.rs
+expect Selected: src/lib.rs
+expect Presses: src/lib.rs:1
+wait 600
+tap label:lib.rs
+expect Presses: src/lib.rs:1,src/lib.rs:1
+wait 600
+tap label:lazy
+expect Expanded: src,lazy
+expect Presses: src/lib.rs:1,src/lib.rs:1,lazy:1
+covers [events] Tree.onItemPress
 
 # base-host-accessibility
 # A component's host takes a view's accessibility props, as a view does.
@@ -6020,6 +6185,35 @@ covers [props] ContextMenu.grabberClass
 covers [props] ContextMenu.grabberStyle
 covers [props] ContextMenu.grabberContent
 covers [props] ContextMenu.grabberAccessibilityLabel
+# base-dropdown-presentation
+tap id:case-base-dropdown-presentation
+expect Presentation: popover
+# "popover" on a phone: the select's list is a popup under its trigger and
+# as wide as it (100 points tall: its popupStyle), not the phone's sheet.
+tap id:dp-select
+expect DpApple
+frame parent:scroll:label:DpApple 20 99 120 100
+tap text:DpApple
+absent DpApple
+# "sheet": the sheet at the bottom of the screen, as wide as it.
+tap id:toggle-presentation
+expect Presentation: sheet
+tap id:dp-select
+expect DpApple
+frame parent:scroll:label:DpApple 0 744 390 100
+tap text:DpApple
+absent DpApple
+# A combobox's list and a date picker's calendar take it too.
+tap id:dp-combobox
+expect DpRust
+frame parent:scroll:label:DpRust 20 133 370 100
+tap id:dp-combobox
+absent DpRust
+tap id:dp-date
+expect DpDateHeader
+frame parent:parent:text:DpDateHeader 20 167 120 100
+tap id:dp-date
+absent DpDateHeader
 # base-text-view-search
 tap id:case-base-text-view-search
 # The plain text the ranges are of: the filler paragraph (40 times 34

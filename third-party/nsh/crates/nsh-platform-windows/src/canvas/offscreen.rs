@@ -705,6 +705,7 @@ mod tests {
         let image = CanvasBitmap {
             frame: crate::image::Frame::from_bgra(w, h, data),
             scale: 2.0,
+            vector: true,
         };
         let uri: Arc<str> = Arc::from("asset:/mark.svg");
         let draw = |source, dest: [f32; 4]| CanvasOp::DrawImage {

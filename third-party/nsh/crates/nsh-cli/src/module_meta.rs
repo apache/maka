@@ -661,21 +661,17 @@ impl ModuleMeta {
         under(&mut config.ios.entitlements, &self.ios_entitlements);
         under(&mut config.macos.info_plist, &self.macos_info);
         under(&mut config.macos.entitlements, &self.macos_entitlements);
-        join_strings(
-            &mut config.android.permissions,
-            self.android_permissions.clone(),
-        );
-        join_strings(&mut config.android.queries, self.android_queries.clone());
-        join_strings(
-            &mut config.android.application,
-            self.android_application.clone(),
-        );
-        // The app's own first, then the crates'.
-        join_libraries(
-            &mut config.android.libraries,
-            self.android_libraries.clone(),
-        );
+        self.apply_android(&mut config.android);
         Ok(())
+    }
+
+    /// The APK and the development host take the app's entries first.
+    pub(crate) fn apply_android(&self, config: &mut crate::package::AndroidConfig) {
+        join_strings(&mut config.permissions, self.android_permissions.clone());
+        join_strings(&mut config.queries, self.android_queries.clone());
+        join_strings(&mut config.application, self.android_application.clone());
+        // The app's own first, then the crates'.
+        join_libraries(&mut config.libraries, self.android_libraries.clone());
     }
 }
 

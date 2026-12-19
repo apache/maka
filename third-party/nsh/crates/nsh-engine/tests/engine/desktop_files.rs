@@ -1,6 +1,6 @@
-//! `openPath`, `revealPath`, `moveToTrash` and `pickSavePath` of `nsh/desktop`: what they
-//! refuse before asking the platform (a relative path, a path the app's
-//! capabilities do not grant, a filter without extensions).
+//! `openPath`, `revealPath`, `moveToTrash` and `FileDialog` of `nsh/desktop`:
+//! what they refuse before asking the platform (a relative path, a path the
+//! app's capabilities do not grant, a filter without extensions).
 
 use std::time::Duration;
 
@@ -39,7 +39,7 @@ fn bundle(app: &str, tag: &str) -> Bundle {
 }
 
 const APP: &str = r#"import { mount, signal, Text } from "nsh";
-import { moveToTrash, openPath, pickSavePath, revealPath } from "nsh/desktop";
+import { FileDialog, moveToTrash, openPath, revealPath } from "nsh/desktop";
 
 const log = signal<string[]>([]);
 const say = (s: string) => log.set([...log(), s]);
@@ -50,9 +50,9 @@ Promise.resolve().then(() => revealPath("/nsh-test-not-granted/file.md")).catch(
 Promise.resolve().then(() => moveToTrash("notes.md")).catch(fail("trash-relative"));
 Promise.resolve().then(() => moveToTrash("/nsh-test-not-granted/file.md")).catch(fail("trash-ungranted"));
 Promise.resolve()
-  .then(() => pickSavePath({ filters: [{ name: "None", extensions: [] }] }))
+  .then(() => FileDialog.saveFile({ filters: [{ name: "None", extensions: [] }] }))
   .catch(fail("filter"));
-Promise.resolve().then(() => pickSavePath({ directory: "docs" })).catch(fail("directory"));
+Promise.resolve().then(() => FileDialog.saveFile({ directory: "docs" })).catch(fail("directory"));
 
 mount(() => <Text>{log().join(" | ")}</Text>);
 "#;

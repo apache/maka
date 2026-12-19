@@ -40,6 +40,9 @@ on:
       - "examples/tasks/**"
       - "examples/tasks-rs/**"
       - "examples/extra/**"
+      - "tests/compat/rust/generic-maps/**"
+      - "tests/compat/rust/tagged-enum/**"
+      - "tests/web/by-name/**"
       - ".github/ci/wasi-test.mjs"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -107,7 +110,7 @@ jobs:
         run: echo "RUST_MIN_STACK=268435456" >> "$GITHUB_ENV"
       - name: Install GTK 4 and GStreamer
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y libgtk-4-dev
       - name: Setup Rust
         if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@stable
@@ -176,7 +179,7 @@ jobs:
       # C code (zstd) clang and llvm-ar. The describe program links the gallery's crate,
       # whose native entry (`cargo run`) uses GTK 4 on Linux.
       - name: Install clang, LLVM, GTK 4, WebKitGTK and GStreamer
-        run: sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown, wasm32-wasip1
@@ -221,6 +224,19 @@ jobs:
             echo "The Rust app's web runtime unexpectedly carries JS"
             exit 1
           fi
+      # A TSX entry whose Rust code makes a component of its own UI set only
+      # by name (#6538): the packaged page has the component's part as a
+      # side module and loads it, in Chrome, when the component is first made.
+      # The browser test drives Chrome through Node's built-in `WebSocket`
+      # (Node 22 or later).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Publish a TSX entry that makes its own components by name
+        run: |
+          ./target/debug/nsh package tests/web/by-name --target web -o target/by-name-web
+          CHROME=google-chrome NSH_BY_NAME_SITE="target/by-name-web/By Name Web" \
+            node --test crates/nsh-platform-web/web/by-name-browser.test.mjs
       - name: Test the Rust app and check that it builds no JS engine, bundler or WebKitGTK
         run: |
           # `nsh` describes the app's crates with the generated `describe`
@@ -260,6 +276,8 @@ jobs:
           for app in counter extra gallery post-editor rust-exports tasks tasks-rs; do
             ./target/debug/nsh test "examples/$app"
           done
+          ./target/debug/nsh test tests/compat/rust/generic-maps
+          ./target/debug/nsh test tests/compat/rust/tagged-enum
       # NSH's generated declarations type-check themselves: apps skip
       # checking them (`skipLibCheck`), which would hide a broken one.
       - name: Type-check the generated declarations
@@ -285,6 +303,15 @@ jobs:
         run: |
           ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target web
           ./target/debug/nsh test crates/nsh-testing/tests/testing/clock-navigation --target web
+      - name: Install the wasm-bindgen CLI
+        run: |
+          # rust-exports registers a GPU view renderer, so its web runtime
+          # takes the wasm-bindgen glue path; the CLI must match the crate.
+          # Before the Chrome tests: they build rust-exports' web runtime too.
+          v=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"/\1/p;}' Cargo.lock)
+          case "$v" in *[!0-9.]* | "") echo "expected one wasm-bindgen in Cargo.lock, got: $v" >&2; exit 1 ;; esac
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$v/wasm-bindgen-$v-x86_64-unknown-linux-musl.tar.gz" | tar xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/wasm-bindgen-$v-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
       # The same tests in the runner's Chrome, headless, with the browser's
       # trusted input (`nsh test --target web`): those a real platform runs
       # (real time). The slowest part of the job: main's scheduled runs only.
@@ -311,6 +338,8 @@ jobs:
           # One Escape in a dialog's field closes the dialog.
           ./target/debug/nsh test crates/nsh-platform-web/tests/dialog-escape --target web
           ./target/debug/nsh test crates/nsh-platform-web/tests/sheet-viewport --target web
+          # A drag on a list's index in a sheet does not drag the sheet.
+          ./target/debug/nsh test crates/nsh-platform-web/tests/sheet-index --target web
           # Apps with Rust crates, in their hosts' runtime: a TSX app and a
           # Rust app (its root).
           ./target/debug/nsh test examples/rust-exports/App.test.tsx --target web

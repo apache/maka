@@ -205,6 +205,31 @@ pub enum FamilyName<'a> {
     Named(&'a str),
 }
 
+/// A family of a `fontFamily` list: a bare generic name is a keyword in any
+/// case (`Monospace`), as CSS keywords are and as [`css_font_families`]
+/// writes it; a quoted one always names a family.
+fn family_name(name: &str, quoted: bool) -> FamilyName<'_> {
+    const GENERIC: [(&str, FamilyName<'static>); 10] = [
+        ("system-ui", FamilyName::System),
+        ("sans-serif", FamilyName::System),
+        ("ui-sans-serif", FamilyName::System),
+        ("-apple-system", FamilyName::System),
+        ("BlinkMacSystemFont", FamilyName::System),
+        ("serif", FamilyName::Serif),
+        ("ui-serif", FamilyName::Serif),
+        ("monospace", FamilyName::Monospace),
+        ("ui-monospace", FamilyName::Monospace),
+        ("ui-rounded", FamilyName::Rounded),
+    ];
+    if quoted {
+        return FamilyName::Named(name);
+    }
+    GENERIC
+        .iter()
+        .find(|(keyword, _)| keyword.eq_ignore_ascii_case(name))
+        .map_or(FamilyName::Named(name), |(_, family)| *family)
+}
+
 /// Scans a quoted `fontFamily` item after its opening `quote`: returns the
 /// unescaped, trimmed family name (borrowing when no `\` escape appears) and
 /// the slice after the closing quote (or `""` if unclosed).
@@ -288,15 +313,7 @@ pub fn font_families(value: &str) -> impl Iterator<Item = FamilyName<'_>> {
                 if family.is_empty() {
                     continue;
                 }
-                return Some(match family {
-                    name if quoted => FamilyName::Named(name),
-                    "system-ui" | "sans-serif" | "ui-sans-serif" | "-apple-system"
-                    | "BlinkMacSystemFont" => FamilyName::System,
-                    "serif" | "ui-serif" => FamilyName::Serif,
-                    "monospace" | "ui-monospace" => FamilyName::Monospace,
-                    "ui-rounded" => FamilyName::Rounded,
-                    name => FamilyName::Named(name),
-                });
+                return Some(family_name(family, quoted));
             }
         },
     )
@@ -333,15 +350,7 @@ pub fn for_each_font_family(value: &str, mut resolve: impl FnMut(FamilyName<'_>)
             (name, false)
         };
         if !family.is_empty() {
-            resolve(match family {
-                name if quoted => FamilyName::Named(name),
-                "system-ui" | "sans-serif" | "ui-sans-serif" | "-apple-system"
-                | "BlinkMacSystemFont" => FamilyName::System,
-                "serif" | "ui-serif" => FamilyName::Serif,
-                "monospace" | "ui-monospace" => FamilyName::Monospace,
-                "ui-rounded" => FamilyName::Rounded,
-                name => FamilyName::Named(name),
-            });
+            resolve(family_name(family, quoted));
         }
     }
 }
@@ -472,6 +481,131 @@ impl TextDecoration {
     pub const fn is_none(self) -> bool {
         !self.underline && !self.line_through
     }
+
+    /// Where a solid underline goes in text of `size` when no
+    /// `underlineOffset` is set, as the browser draws it
+    /// (`text-underline-position: auto`, WebKit's rule): its thickness is
+    /// `thickness`, or a sixteenth of the size without one
+    /// (`text-decoration-thickness: auto`), and its top edge
+    /// `max(1, ceil(thickness / 2))` points below the baseline. Returns
+    /// that top (y down) and the thickness.
+    ///
+    /// Not the font's own `underlinePosition`, which AppKit uses: fonts
+    /// put it 0.07–0.16 em down, about 0.08 em lower than browsers at
+    /// 48 pt, and a CJK fallback font's lower one would move the line of a
+    /// mixed run. Descenders that cross the line break it ([`SkipInk`]).
+    /// Every backend that draws underlines itself follows this; apps do
+    /// not call it.
+    #[doc(hidden)]
+    pub fn auto_underline(size: f32, thickness: Option<f32>) -> (f32, f32) {
+        let thickness = thickness
+            .filter(|t| *t > 0.0)
+            .unwrap_or(size.max(0.0) / 16.0);
+        ((thickness / 2.0).ceil().max(1.0), thickness)
+    }
+}
+
+/// How a solid underline skips the ink of the glyphs it runs under, as
+/// browsers (`text-decoration-skip-ink: auto`) and CoreText draw it: the
+/// line stays where it is ([`TextDecoration::auto_underline`] or
+/// `underlineOffset`), and breaks where a glyph's outline crosses it, so the descenders of
+/// `g j p q y` are drawn over a gap instead of through the line.
+///
+/// A backend collects, for each glyph, where its outline crosses the band
+/// [`SkipInk::band`] around the line ([`SkipInk::segment`] per outline
+/// segment), widens each crossing by [`SkipInk::pad`], and draws the
+/// pieces of the line [`SkipInk::pieces`] leaves. Apps do not call it.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkipInk {
+    /// Top of the band glyph outlines are tested against, y down from the
+    /// baseline.
+    pub top: f32,
+    /// Bottom of the band.
+    pub bottom: f32,
+    /// How far each crossing is widened on both sides.
+    pub pad: f32,
+}
+
+impl SkipInk {
+    /// Clearance between the line and the ink it skips, in ems of the
+    /// glyphs' font (Chrome and CoreText leave about this much).
+    pub const PAD_EM: f32 = 0.08;
+
+    /// The band for a line whose top edge is `top` below the baseline
+    /// (y down) and `thickness` thick, in a font of `size`: the line
+    /// itself, as Blink tests glyphs against it. Growing it upward would
+    /// catch the bowls of `o e s c` and the bottoms of CJK ideographs that
+    /// dip just under the baseline and break ordinary words; the clearance
+    /// only widens each crossing sideways.
+    pub fn band(top: f32, thickness: f32, size: f32) -> Self {
+        Self {
+            top,
+            bottom: top + thickness,
+            pad: size * Self::PAD_EM,
+        }
+    }
+
+    /// Where the outline segment `(x0, y0)..(x1, y1)` (y down from the
+    /// baseline) lies inside the band: its left and right x, if any part
+    /// of it does. The crossing of a closed outline with the band spans
+    /// from the least to the greatest of these over its segments.
+    pub fn segment(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<(f32, f32)> {
+        let (lo, hi) = (y0.min(y1), y0.max(y1));
+        if hi < self.top || lo > self.bottom {
+            return None;
+        }
+        if hi - lo <= f32::EPSILON {
+            return Some((x0.min(x1), x0.max(x1)));
+        }
+        let at = |y: f32| x0 + (x1 - x0) * (y - y0) / (y1 - y0);
+        let (a, b) = (at(lo.max(self.top)), at(hi.min(self.bottom)));
+        Some((a.min(b), a.max(b)))
+    }
+
+    /// Whether the line is drawn across a glyph `advance` wide in a font
+    /// of `size` instead of breaking around it: a full-em glyph (CJK
+    /// ideographs, kana, hangul, full-width forms), as WebKit draws
+    /// ideographic scripts over (their bottoms sit on the line by design,
+    /// breaking it would cut under every character). Latin glyphs that
+    /// wide (`M`, `W`) have no descenders to skip.
+    pub fn draws_over(advance: f32, size: f32) -> bool {
+        size > 0.0 && advance >= size * 0.9
+    }
+
+    /// Adds the crossing `span` of one glyph (its own left and right x)
+    /// to `gaps`, widened by the clearance.
+    pub fn push(&self, gaps: &mut Vec<(f32, f32)>, span: Option<(f32, f32)>) {
+        if let Some((l, r)) = span {
+            gaps.push((l - self.pad, r + self.pad));
+        }
+    }
+
+    /// What is left of the line `left..right` outside `gaps` (in any
+    /// order, may overlap): its pieces, left to right. Pieces shorter than
+    /// half a point are dropped, as browsers drop slivers between close
+    /// descenders.
+    pub fn pieces(left: f32, right: f32, gaps: &mut [(f32, f32)]) -> Vec<(f32, f32)> {
+        gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out = Vec::new();
+        let mut at = left;
+        for &(l, r) in gaps.iter() {
+            if r <= at {
+                continue;
+            }
+            if l >= right {
+                break;
+            }
+            if l - at >= 0.5 {
+                out.push((at, l));
+            }
+            at = at.max(r);
+        }
+        if right - at >= 0.5 {
+            out.push((at, right));
+        }
+        out
+    }
 }
 
 /// How decoration lines are drawn (`textDecorationStyle`).
@@ -488,6 +622,124 @@ pub enum DecorationStyle {
     Dashed,
     /// A wavy line.
     Wavy,
+}
+
+/// Where the dashes of a dashed decoration line go: dashes three times the
+/// line's thickness long, with gaps near twice it, widened or narrowed so
+/// that the line starts and ends with a whole dash, as browsers draw
+/// `text-decoration-style: dashed`. A line too short for two dashes is
+/// drawn whole.
+///
+/// Every backend that draws decoration lines itself lays its dashes out
+/// with this, over each line [`decoration_strokes`] finds; apps do not use
+/// it.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct DecorationDashes {
+    /// The length of a dash.
+    pub dash: Points,
+    /// The room between two dashes (0 for a line drawn whole).
+    pub gap: Points,
+    /// How many dashes there are (1 for a line drawn whole).
+    pub count: u32,
+}
+
+impl DecorationDashes {
+    /// The dashes of a line `length` long and `thickness` thick.
+    pub fn new(length: Points, thickness: Points) -> Self {
+        let (length, thickness) = (length.0, thickness.0);
+        let (dash, gap) = (3.0 * thickness, 2.0 * thickness);
+        // Also a line of no length or thickness, or NaN.
+        if !(dash > 0.0 && length > 2.0 * dash) {
+            return Self {
+                dash: Points(length.max(0.0)),
+                gap: Points::ZERO,
+                count: 1,
+            };
+        }
+        // As many dashes as fit with gaps of at least `gap`, or one more
+        // with narrower gaps: whichever gaps are nearer `gap`, the narrower
+        // on a tie (Chromium's `SelectBestDashGap`). The line starting and
+        // ending with a dash has one gap fewer than dashes.
+        let fewer = ((length + gap) / (dash + gap)).floor();
+        let wider = if fewer > 1.0 {
+            (length - fewer * dash) / (fewer - 1.0)
+        } else {
+            f32::INFINITY
+        };
+        let narrower = (length - (fewer + 1.0) * dash) / fewer;
+        let (count, gap) = if narrower <= 0.0 || (wider - gap).abs() < (narrower - gap).abs() {
+            (fewer, wider)
+        } else {
+            (fewer + 1.0, narrower)
+        };
+        Self {
+            dash: Points(dash),
+            gap: Points(gap),
+            count: count as u32,
+        }
+    }
+
+    /// The dashes, from the line's start, cut to `from..to`: all of them
+    /// for `0.0..length`, or those of a stretch of the line drawn by
+    /// itself, as the text of one font in a span of several, so that the
+    /// dashes run on across the stretches.
+    pub fn within(self, from: Points, to: Points) -> impl Iterator<Item = (Points, Points)> {
+        let (from, to, dash) = (from.0, to.0, self.dash.0);
+        let pitch = dash + self.gap.0;
+        // The first dash ending past `from`.
+        let first = if pitch > 0.0 {
+            ((from - dash) / pitch).ceil().max(0.0) as u32
+        } else {
+            0
+        };
+        (first..self.count)
+            .map(move |i| {
+                let start = i as f32 * pitch;
+                (start.max(from), (start + dash).min(to))
+            })
+            .take_while(move |&(start, _)| start < to)
+            .filter(|&(start, end)| end > start)
+            .map(|(start, end)| (Points(start), Points(end)))
+    }
+}
+
+/// Calls `stroke` with each run of `pieces` (in drawing order) that makes
+/// one decoration line, with the line's left and right edges: pieces of the
+/// same key side by side, as the runs a span's text is drawn in when it
+/// takes several fonts, make one line, so that its dashes run on across
+/// them ([`DecorationDashes::within`]). `key` gives a piece's key (its
+/// span, and its line if pieces of several lines are drawn together) and
+/// its left and right edges.
+///
+/// Backends that draw a span's decorations a run at a time use this; apps
+/// do not.
+#[doc(hidden)]
+pub fn decoration_strokes<'a, T, K: PartialEq>(
+    pieces: &'a [T],
+    key: impl Fn(&'a T) -> (K, Points, Points),
+    mut stroke: impl FnMut(&'a [T], Points, Points),
+) {
+    // Runs are laid side by side; a little room for rounding.
+    const TOUCH: f32 = 0.5;
+    let mut i = 0;
+    while let Some(piece) = pieces.get(i) {
+        let (k, mut left, mut right) = key(piece);
+        let mut j = i + 1;
+        while let Some(next) = pieces.get(j) {
+            let (next_key, l, r) = key(next);
+            // After it or, right to left, before it.
+            if next_key != k || ((l - right).0.abs() > TOUCH && (r - left).0.abs() > TOUCH) {
+                break;
+            }
+            left = Points(left.0.min(l.0));
+            right = Points(right.0.max(r.0));
+            j += 1;
+        }
+        stroke(&pieces[i..j], left, right);
+        i = j;
+    }
 }
 
 /// How glyph edges are smoothed (`fontSmoothing`, CSS's
@@ -1677,6 +1929,10 @@ pub(crate) struct Pending {
     border_logical: [Option<Points>; 2],
     /// `borderStyle: "none"` / `"hidden"`: every used width is 0.
     border_hidden: bool,
+    /// Physical horizontal writes that came *after* a logical `start` / `end`
+    /// declaration, so [`apply_direction`] lets the later physical side win
+    /// without losing the logical side in the opposite direction.
+    pub(crate) logical_overrides: LogicalOverrides,
     /// `position: "fixed"`: laid out and mounted in its root view's box.
     pub(crate) fixed_position: bool,
     /// `position: "sticky"`: laid out as `relative`, its insets where it
@@ -1988,13 +2244,56 @@ pub(crate) fn unstyled_layout() -> taffy::Style {
     layout
 }
 
+/// Tracks which physical horizontal sides (`LEFT`, `RIGHT`) were written
+/// after each logical slot (`[start, end]`), using 2 bits per slot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LogicalPairOverride(u8);
+
+impl LogicalPairOverride {
+    const LEFT: u8 = 1;
+    const RIGHT: u8 = 2;
+
+    fn clear_slot(&mut self, slot: usize) {
+        self.0 &= !(0b11 << (slot * 2));
+    }
+
+    fn override_side(&mut self, left: bool) {
+        let bit = if left { Self::LEFT } else { Self::RIGHT };
+        self.0 |= bit | (bit << 2);
+    }
+
+    fn override_both(&mut self) {
+        self.0 = 0b1111;
+    }
+
+    fn is_overridden(self, slot: usize, left: bool) -> bool {
+        let bit = if left { Self::LEFT } else { Self::RIGHT };
+        self.0 & (bit << (slot * 2)) != 0
+    }
+}
+
+/// Physical-over-logical side overrides recorded while declarations apply,
+/// consumed by [`apply_direction`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LogicalOverrides {
+    margin: LogicalPairOverride,
+    padding: LogicalPairOverride,
+    inset: LogicalPairOverride,
+    border_width: LogicalPairOverride,
+    border_color: LogicalPairOverride,
+    radius_top: LogicalPairOverride,
+    radius_bottom: LogicalPairOverride,
+}
+
 /// Lays a node out in direction `rtl`: its left and right properties keep
 /// their sides, as in CSS, and its start / end ones take the sides the
-/// direction gives them.
+/// direction gives them unless a later physical declaration wrote that side.
 pub(crate) fn apply_direction(
     layout: &mut taffy::Style,
     view: &mut ViewStyle,
     logical: &Logical,
+    overrides: &LogicalOverrides,
+    mut env: Option<&mut EnvEdges>,
     rtl: bool,
 ) {
     layout.direction = if rtl {
@@ -2007,40 +2306,66 @@ pub(crate) fn apply_direction(
     }
     // Start is the left side left to right.
     for (i, left) in [!rtl, rtl].into_iter().enumerate() {
-        if let Some(v) = logical.margin[i] {
+        let side = if left { 3 } else { 1 };
+        if !overrides.margin.is_overridden(i, left)
+            && let Some(v) = logical.margin[i]
+        {
             set_side(&mut layout.margin, left, v);
+            if let Some(env) = env.as_deref_mut() {
+                env.margin[side] = None;
+            }
         }
-        if let Some(v) = logical.padding[i] {
+        if !overrides.padding.is_overridden(i, left)
+            && let Some(v) = logical.padding[i]
+        {
             set_side(&mut layout.padding, left, v);
+            if let Some(env) = env.as_deref_mut() {
+                env.padding[side] = None;
+            }
         }
-        if let Some(v) = logical.inset[i] {
+        if !overrides.inset.is_overridden(i, left)
+            && let Some(v) = logical.inset[i]
+        {
             set_side(&mut layout.inset, left, v);
         }
-        let side = if left { 3 } else { 1 };
-        if let Some(w) = logical.border_width[i] {
+        if !overrides.border_width.is_overridden(i, left)
+            && let Some(w) = logical.border_width[i]
+        {
             set_side(&mut layout.border, left, LengthPercentage::length(w.0));
             *view.borders.width_mut(side) = w;
         }
-        if let Some(c) = logical.border_color[i] {
+        if !overrides.border_color.is_overridden(i, left)
+            && let Some(c) = logical.border_color[i]
+        {
             view.borders.colors[side] = c;
         }
     }
     // Corners: top start, top end, bottom end, bottom start.
-    let [top_start, top_end, bottom_end, bottom_start] = logical.radius;
     let c = &mut view.corner_radius;
-    let (top_left, top_right, bottom_right, bottom_left) = if rtl {
-        (top_end, top_start, bottom_start, bottom_end)
-    } else {
-        (top_start, top_end, bottom_end, bottom_start)
-    };
-    for (corner, r) in [
-        (&mut c.top_left, top_left),
-        (&mut c.top_right, top_right),
-        (&mut c.bottom_right, bottom_right),
-        (&mut c.bottom_left, bottom_left),
-    ] {
-        if r.is_some() {
-            *corner = r;
+    for (i, left) in [!rtl, rtl].into_iter().enumerate() {
+        if !overrides.radius_top.is_overridden(i, left)
+            && let Some(r) = logical.radius[i]
+        {
+            if left {
+                c.top_left = Some(r);
+            } else {
+                c.top_right = Some(r);
+            }
+        }
+        // Bottom slot 0 is bottom_start (`radius[3]`), slot 1 is bottom_end (`radius[2]`).
+        let bottom = if i == 0 {
+            logical.radius[3]
+        } else {
+            logical.radius[2]
+        };
+        if !overrides.radius_bottom.is_overridden(i, left)
+            && let Some(r) = bottom
+        {
+            if left {
+                c.bottom_left = Some(r);
+            } else {
+                c.bottom_right = Some(r);
+            }
         }
     }
 }
@@ -2201,9 +2526,9 @@ style_keys! {
     BackdropFilter = "backdropFilter": View "string" "CSS filters of what is behind the view (`blur(10px)`).",
     MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. It transitions (`transitionProperty: \"mask-image\"`, or `all`) between gradients of the same kind and number of stops, each stop's color and position on its own, so a fade can grow in from an edge; any other change, and to or from `none`, applies at once, as in CSS. Not drawn on GPUI.",
     ClipPath = "clipPath": View "string" "CSS's `clip-path` with an `inset()` shape: `\"inset(8px 0 0 50% round 12px)\"` moves each edge in (one to four lengths or percentages of the width or height, as `margin`) and rounds the corners (`round`, one to four radii in points), or `\"none\"`. Everything the view draws, the views in it included, shows only inside the shape, and only there does a press reach the view or the views in it. It transitions (`transitionProperty: \"clip-path\"`, or `all`), each edge and radius on its own, so a panel can open out of a corner; to or from `none` it changes at once, as in CSS.",
-    GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\" | \"regular interactive\" | \"clear interactive\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to. `interactive` after the material lets the glass react to presses on iOS 26 and macOS 27 and later (it swells and highlights under the finger or pointer, and clips its content to the glass shape regardless of `overflow`); elsewhere it is the plain material.",
+    GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\" | \"regular interactive\" | \"clear interactive\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later, and as a matching glass material on Android 13 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to. `interactive` after the material lets the glass react to presses on iOS 26, macOS 27 and Android 13 and later (it swells and highlights under the finger or pointer, and clips its content to the glass shape regardless of `overflow`); elsewhere it is the plain material.",
     GlassContainerSpacing = "glassContainerSpacing": View "number" "Positive distance in points at which descendant glass merges on iOS 26+. Zero disables grouping. Takes precedence over glassEffect.",
-    GlassTintColor = "glassTintColor": View "ColorValue" "A tint of the glass material (`glassEffect`; iOS 26 and macOS 26 and later): the color the native glass takes on, or `null` for the system default. A transparent color is an explicit tint, not a reset. Has no effect without glass; the blur fallback on earlier systems stays unchanged.",
+    GlassTintColor = "glassTintColor": View "ColorValue" "A tint of the glass material (`glassEffect`; iOS 26, macOS 26 and Android 13 and later): the color the glass takes on, or `null` for the system default. A transparent color is an explicit tint, not a reset. Has no effect without glass; the blur fallback on earlier systems stays unchanged.",
     MixBlendMode = "mixBlendMode": View "\"normal\" | \"multiply\" | \"screen\" | \"overlay\" | \"darken\" | \"lighten\" | \"color-dodge\" | \"color-burn\" | \"hard-light\" | \"soft-light\" | \"difference\" | \"exclusion\" | \"hue\" | \"saturation\" | \"color\" | \"luminosity\" | \"plus-darker\" | \"plus-lighter\"" "How the view blends with what is behind it.",
     OutlineWidth = "outlineWidth": View "number" "A line outside the border that takes no space.",
     OutlineColor = "outlineColor": View "ColorValue",
@@ -2706,10 +3031,11 @@ impl StylePatch {
     /// Sets property `key` of the style object this patch records on
     /// `style`, and records it. As in React Native, a longhand
     /// (`borderTopWidth`, `marginHorizontal`, `flexGrow`, ...) wins over
-    /// its shorthand (`borderWidth`, `margin`, `flex`) in one object
-    /// whatever their order: a shorthand set after its longhands is
-    /// recorded before them, and they apply again; a `null` longhand is
-    /// unset, so its shorthand shows.
+    /// its shorthand (`borderWidth`, `margin`, `flex`) and a logical
+    /// `start` / `end` property wins over its physical horizontal
+    /// counterpart in one object whatever their order: a shorthand or
+    /// physical side set after them is recorded before them, and they
+    /// apply again; a `null` longhand is unset, so its shorthand shows.
     pub fn set(
         &mut self,
         style: &mut Style,
@@ -2756,24 +3082,31 @@ impl StylePatch {
         }
         let decl = StyleDecl::Set(key, parsed);
         let longhands = key.longhands();
+        let after = if !longhands.is_empty() {
+            longhands
+        } else {
+            key.logical_counterparts()
+        };
         let Some(at) = self
             .decls
             .iter()
-            .position(|d| matches!(d, StyleDecl::Set(k, _) if longhands.contains(k)))
+            .position(|d| matches!(d, StyleDecl::Set(k, _) if after.contains(k)))
         else {
             self.decls.push(decl);
             return Ok(());
         };
-        // Nulls set before are dropped (the shorthand shows); the others
-        // apply again over it.
-        self.decls.retain(
-            |d| !matches!(d, StyleDecl::Set(k, PropertyValue::Default) if longhands.contains(k)),
-        );
+        if !longhands.is_empty() {
+            // Nulls set before are dropped (the shorthand shows); the others
+            // apply again over it.
+            self.decls.retain(
+                |d| !matches!(d, StyleDecl::Set(k, PropertyValue::Default) if longhands.contains(k)),
+            );
+        }
         let at = at.min(self.decls.len());
         self.decls.insert(at, decl);
         for d in &self.decls[at + 1..] {
             if let StyleDecl::Set(k, v) = d
-                && longhands.contains(k)
+                && after.contains(k)
             {
                 let _ = style.apply_value(*k, v);
             }
@@ -2904,8 +3237,10 @@ impl StyleKey {
                 K::MarginRight,
                 K::MarginBottom,
                 K::MarginLeft,
+                K::MarginStart,
+                K::MarginEnd,
             ],
-            K::MarginHorizontal => &[K::MarginLeft, K::MarginRight],
+            K::MarginHorizontal => &[K::MarginLeft, K::MarginRight, K::MarginStart, K::MarginEnd],
             K::MarginVertical => &[K::MarginTop, K::MarginBottom],
             K::Padding => &[
                 K::PaddingHorizontal,
@@ -2914,25 +3249,60 @@ impl StyleKey {
                 K::PaddingRight,
                 K::PaddingBottom,
                 K::PaddingLeft,
+                K::PaddingStart,
+                K::PaddingEnd,
             ],
-            K::PaddingHorizontal => &[K::PaddingLeft, K::PaddingRight],
+            K::PaddingHorizontal => &[
+                K::PaddingLeft,
+                K::PaddingRight,
+                K::PaddingStart,
+                K::PaddingEnd,
+            ],
             K::PaddingVertical => &[K::PaddingTop, K::PaddingBottom],
             K::BorderWidth => &[
                 K::BorderTopWidth,
                 K::BorderRightWidth,
                 K::BorderBottomWidth,
                 K::BorderLeftWidth,
+                K::BorderStartWidth,
+                K::BorderEndWidth,
             ],
             K::BorderColor => &[
                 K::BorderTopColor,
                 K::BorderRightColor,
                 K::BorderBottomColor,
                 K::BorderLeftColor,
+                K::BorderStartColor,
+                K::BorderEndColor,
             ],
             K::Gap => &[K::RowGap, K::ColumnGap],
             K::Flex => &[K::FlexGrow, K::FlexShrink, K::FlexBasis],
             K::GridColumn => &[K::GridColumnStart, K::GridColumnEnd],
             K::GridRow => &[K::GridRowStart, K::GridRowEnd],
+            _ => &[],
+        }
+    }
+
+    /// Logical `start` / `end` properties that take precedence over this
+    /// physical horizontal property within a single style object regardless of
+    /// key order (matching Yoga and avoiding JS spread / array-merge key-slot
+    /// dependence). Kept separate from [`Self::longhands`] so physical writes
+    /// still respect declaration order across layers and do not drop deferred
+    /// logical values or null-reset logical properties.
+    fn logical_counterparts(self) -> &'static [StyleKey] {
+        use StyleKey as K;
+        match self {
+            K::Left | K::Right => &[K::Start, K::End],
+            K::MarginLeft | K::MarginRight => &[K::MarginStart, K::MarginEnd],
+            K::PaddingLeft | K::PaddingRight => &[K::PaddingStart, K::PaddingEnd],
+            K::BorderLeftWidth | K::BorderRightWidth => &[K::BorderStartWidth, K::BorderEndWidth],
+            K::BorderLeftColor | K::BorderRightColor => &[K::BorderStartColor, K::BorderEndColor],
+            K::BorderTopLeftRadius | K::BorderTopRightRadius => {
+                &[K::BorderTopStartRadius, K::BorderTopEndRadius]
+            }
+            K::BorderBottomLeftRadius | K::BorderBottomRightRadius => {
+                &[K::BorderBottomStartRadius, K::BorderBottomEndRadius]
+            }
             _ => &[],
         }
     }
@@ -3065,11 +3435,15 @@ const CURRENT_KEYS: [StyleKey; 11] = [
     StyleKey::TintColor,
 ];
 
+const BORDER_PHYSICAL_BITS: u16 = 0b00_1111;
+const BORDER_LOGICAL_BITS: u16 = 0b11_0000;
+const BORDER_ALL_BITS: u16 = BORDER_PHYSICAL_BITS | BORDER_LOGICAL_BITS;
+
 /// The bits of [`CURRENT_KEYS`] color property `key` sets (`borderColor`:
-/// every side's), if it takes `currentColor`.
+/// every physical and logical side's), if it takes `currentColor`.
 fn current_bits(key: StyleKey) -> Option<u16> {
     if key == StyleKey::BorderColor {
-        return Some(0b1111);
+        return Some(BORDER_ALL_BITS);
     }
     let bit = CURRENT_KEYS.iter().position(|k| *k == key)?;
     Some(1 << bit)
@@ -3250,9 +3624,9 @@ fn duration(v: StyleValue<'_>) -> Result<f32, StyleError> {
         StyleValue::Null => Ok(0.0),
         StyleValue::Str(s) => {
             let s = s.trim();
-            let ms = if let Some(n) = s.strip_suffix("ms") {
+            let ms = if let Some(n) = css::strip_unit(s, "ms") {
                 css::number(n)
-            } else if let Some(n) = s.strip_suffix('s') {
+            } else if let Some(n) = css::strip_unit(s, "s") {
                 css::number(n).map(|n| n * 1000.0)
             } else {
                 css::number(s)
@@ -3273,22 +3647,26 @@ fn timing_function(v: StyleValue<'_>) -> Result<[f32; 4], StyleError> {
         "ease-in" => [0.42, 0.0, 1.0, 1.0],
         "ease-out" => [0.0, 0.0, 0.58, 1.0],
         "ease-in-out" => [0.42, 0.0, 0.58, 1.0],
-        s => {
-            let args = s
-                .strip_prefix("cubic-bezier(")
-                .and_then(|a| a.strip_suffix(')'))
-                .ok_or(StyleError::InvalidValue)?;
-            let n: Vec<f32> = args
-                .split(',')
-                .map(css::number)
-                .collect::<Option<_>>()
-                .ok_or(StyleError::InvalidValue)?;
-            let [a, b, c, d] = n.as_slice() else {
-                return Err(StyleError::InvalidValue);
-            };
-            [*a, *b, *c, *d]
-        }
+        s => cubic_bezier_function(s).ok_or(StyleError::InvalidValue)?,
     })
+}
+
+/// A CSS `cubic-bezier(x1, y1, x2, y2)` timing function. Per CSS Easing
+/// Functions Level 1, `x1` and `x2` must be in `0..=1`; `y1` and `y2` may
+/// overshoot outside `0..=1`.
+pub(crate) fn cubic_bezier_function(s: &str) -> Option<[f32; 4]> {
+    let args = s.strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
+    let mut parts = args.split(',').map(css::number);
+    let [x1, y1, x2, y2] = [
+        parts.next()??,
+        parts.next()??,
+        parts.next()??,
+        parts.next()??,
+    ];
+    if parts.next().is_some() {
+        return None;
+    }
+    ((0.0..=1.0).contains(&x1) && (0.0..=1.0).contains(&x2)).then_some([x1, y1, x2, y2])
 }
 
 /// `spring(stiffness, damping)` or `spring(stiffness, damping, mass)`, NSH's
@@ -4112,12 +4490,18 @@ impl Style {
     pub(crate) fn apply_current_color(&mut self, current: Color) {
         if !self.pending.current_values.is_empty() {
             // Taken out while they apply: setting a key drops its entry.
+            // Preserve `current_colors` and logical-vs-physical declaration
+            // order recorded when the deferred values were originally applied.
+            let current_colors = self.pending.current_colors;
+            let overrides = self.pending.logical_overrides;
             let values = std::mem::take(&mut self.pending.current_values);
             for (key, value) in &values {
                 let value = css::with_current_color(value, current);
                 let _ = self.set_key(*key, StyleValue::Str(&value));
             }
             self.pending.current_values = values;
+            self.pending.current_colors = current_colors;
+            self.pending.logical_overrides = overrides;
         }
         let mask = self.pending.current_drop_shadows;
         if mask != 0 {
@@ -4264,6 +4648,19 @@ impl Style {
             if !self.pending.border_hidden {
                 self.set_used_border_width(side, w);
             }
+            match side {
+                1 => self
+                    .pending
+                    .logical_overrides
+                    .border_width
+                    .override_side(false),
+                3 => self
+                    .pending
+                    .logical_overrides
+                    .border_width
+                    .override_side(true),
+                _ => {}
+            }
         }
     }
 
@@ -4281,9 +4678,29 @@ impl Style {
     }
 
     fn set_logical_border_width(&mut self, i: usize, w: Option<Points>) {
+        self.pending.logical_overrides.border_width.clear_slot(i);
         self.pending.border_logical[i] = w;
         if !self.pending.border_hidden {
             self.logical.border_width[i] = w;
+        }
+    }
+
+    fn record_border_color_order(&mut self, key: StyleKey) {
+        match key {
+            StyleKey::BorderColor => self.pending.logical_overrides.border_color.override_both(),
+            StyleKey::BorderRightColor => self
+                .pending
+                .logical_overrides
+                .border_color
+                .override_side(false),
+            StyleKey::BorderLeftColor => self
+                .pending
+                .logical_overrides
+                .border_color
+                .override_side(true),
+            StyleKey::BorderStartColor => self.pending.logical_overrides.border_color.clear_slot(0),
+            StyleKey::BorderEndColor => self.pending.logical_overrides.border_color.clear_slot(1),
+            _ => {}
         }
     }
 
@@ -4291,6 +4708,19 @@ impl Style {
         let c = c.unwrap_or(Color::BLACK);
         for &side in sides {
             self.view.borders.colors[side] = c;
+            match side {
+                1 => self
+                    .pending
+                    .logical_overrides
+                    .border_color
+                    .override_side(false),
+                3 => self
+                    .pending
+                    .logical_overrides
+                    .border_color
+                    .override_side(true),
+                _ => {}
+            }
         }
     }
 
@@ -4300,6 +4730,7 @@ impl Style {
         if let Some(bits) = current_bits(key) {
             self.pending.current_colors &= !bits;
         }
+        self.record_border_color_order(key);
         self.put_color(key, color);
     }
 
@@ -4343,7 +4774,10 @@ impl Style {
         use PropertyValue as V;
         use StyleKey as K;
         if !self.pending.current_values.is_empty() {
-            self.pending.current_values.retain(|(k, _)| *k != key);
+            let longhands = key.longhands();
+            self.pending
+                .current_values
+                .retain(|(k, _)| *k != key && !longhands.contains(k));
         }
         match value {
             V::Default => return self.apply_value(key, &key.default_value()),
@@ -4359,7 +4793,13 @@ impl Style {
             // The last value wins: `currentColor` is filled in once the
             // style is in place, another value takes its place.
             if current {
-                self.pending.current_colors |= bits;
+                if key == K::BorderColor {
+                    self.pending.current_colors =
+                        (self.pending.current_colors & !BORDER_LOGICAL_BITS) | BORDER_PHYSICAL_BITS;
+                } else {
+                    self.pending.current_colors |= bits;
+                }
+                self.record_border_color_order(key);
                 return Ok(());
             }
             self.pending.current_colors &= !bits;
@@ -4401,9 +4841,15 @@ impl Style {
             (K::MaxHeight, V::Lpa(v)) => l.max_size.height = *v,
             (K::AspectRatio, V::OptNumber(v)) => l.aspect_ratio = v.map(|n| n.0),
             (K::Top, V::Lpa(v)) => l.inset.top = *v,
-            (K::Right, V::Lpa(v)) => l.inset.right = *v,
+            (K::Right, V::Lpa(v)) => {
+                l.inset.right = *v;
+                self.pending.logical_overrides.inset.override_side(false);
+            }
             (K::Bottom, V::Lpa(v)) => l.inset.bottom = *v,
-            (K::Left, V::Lpa(v)) => l.inset.left = *v,
+            (K::Left, V::Lpa(v)) => {
+                l.inset.left = *v;
+                self.pending.logical_overrides.inset.override_side(true);
+            }
             (
                 K::Margin
                 | K::MarginHorizontal
@@ -4423,6 +4869,11 @@ impl Style {
                 for &side in edges(key) {
                     *[&mut m.top, &mut m.right, &mut m.bottom, &mut m.left][side] = length;
                     self.pending.env.margin[side] = var;
+                    match side {
+                        1 => self.pending.logical_overrides.margin.override_side(false),
+                        3 => self.pending.logical_overrides.margin.override_side(true),
+                        _ => {}
+                    }
                 }
             }
             (
@@ -4444,6 +4895,11 @@ impl Style {
                 for &side in edges(key) {
                     *[&mut p.top, &mut p.right, &mut p.bottom, &mut p.left][side] = length;
                     self.pending.env.padding[side] = var;
+                    match side {
+                        1 => self.pending.logical_overrides.padding.override_side(false),
+                        3 => self.pending.logical_overrides.padding.override_side(true),
+                        _ => {}
+                    }
                 }
             }
             (K::Gap, V::Lp(v)) => {
@@ -4462,33 +4918,89 @@ impl Style {
             (K::ZIndex, V::Number(n)) => self.z_index = n.0 as i32,
             (K::VerticalAlign, V::VerticalAlign(v)) => self.vertical_align = *v,
             (K::Direction, V::OptBool(v)) => self.direction = *v,
-            (K::MarginStart, V::OptLpa(v)) => self.logical.margin[0] = *v,
-            (K::MarginEnd, V::OptLpa(v)) => self.logical.margin[1] = *v,
-            (K::PaddingStart, V::OptLp(v)) => self.logical.padding[0] = *v,
-            (K::PaddingEnd, V::OptLp(v)) => self.logical.padding[1] = *v,
-            (K::Start, V::OptLpa(v)) => self.logical.inset[0] = *v,
-            (K::End, V::OptLpa(v)) => self.logical.inset[1] = *v,
+            (K::MarginStart, V::OptLpa(v)) => {
+                self.logical.margin[0] = *v;
+                self.pending.logical_overrides.margin.clear_slot(0);
+            }
+            (K::MarginEnd, V::OptLpa(v)) => {
+                self.logical.margin[1] = *v;
+                self.pending.logical_overrides.margin.clear_slot(1);
+            }
+            (K::PaddingStart, V::OptLp(v)) => {
+                self.logical.padding[0] = *v;
+                self.pending.logical_overrides.padding.clear_slot(0);
+            }
+            (K::PaddingEnd, V::OptLp(v)) => {
+                self.logical.padding[1] = *v;
+                self.pending.logical_overrides.padding.clear_slot(1);
+            }
+            (K::Start, V::OptLpa(v)) => {
+                self.logical.inset[0] = *v;
+                self.pending.logical_overrides.inset.clear_slot(0);
+            }
+            (K::End, V::OptLpa(v)) => {
+                self.logical.inset[1] = *v;
+                self.pending.logical_overrides.inset.clear_slot(1);
+            }
             (K::BorderStartWidth, V::OptPoints(w)) => self.set_logical_border_width(0, *w),
             (K::BorderEndWidth, V::OptPoints(w)) => self.set_logical_border_width(1, *w),
-            (K::BorderStartColor, V::Color(c)) => self.logical.border_color[0] = *c,
-            (K::BorderEndColor, V::Color(c)) => self.logical.border_color[1] = *c,
-            (K::BorderTopStartRadius, V::OptPoints(r)) => self.logical.radius[0] = *r,
-            (K::BorderTopEndRadius, V::OptPoints(r)) => self.logical.radius[1] = *r,
-            (K::BorderBottomEndRadius, V::OptPoints(r)) => self.logical.radius[2] = *r,
-            (K::BorderBottomStartRadius, V::OptPoints(r)) => self.logical.radius[3] = *r,
+            (K::BorderStartColor, V::Color(c)) => {
+                self.logical.border_color[0] = *c;
+                self.pending.logical_overrides.border_color.clear_slot(0);
+            }
+            (K::BorderEndColor, V::Color(c)) => {
+                self.logical.border_color[1] = *c;
+                self.pending.logical_overrides.border_color.clear_slot(1);
+            }
+            (K::BorderTopStartRadius, V::OptPoints(r)) => {
+                self.logical.radius[0] = *r;
+                self.pending.logical_overrides.radius_top.clear_slot(0);
+            }
+            (K::BorderTopEndRadius, V::OptPoints(r)) => {
+                self.logical.radius[1] = *r;
+                self.pending.logical_overrides.radius_top.clear_slot(1);
+            }
+            (K::BorderBottomEndRadius, V::OptPoints(r)) => {
+                self.logical.radius[2] = *r;
+                self.pending.logical_overrides.radius_bottom.clear_slot(1);
+            }
+            (K::BorderBottomStartRadius, V::OptPoints(r)) => {
+                self.logical.radius[3] = *r;
+                self.pending.logical_overrides.radius_bottom.clear_slot(0);
+            }
 
             // View
             (K::BackgroundColor, V::Color(c)) => {
                 self.view.background_color = c.unwrap_or(Color::TRANSPARENT)
             }
             (K::BorderRadius, V::Points(r)) => self.view.border_radius = *r,
-            (K::BorderTopLeftRadius, V::OptPoints(r)) => self.view.corner_radius.top_left = *r,
-            (K::BorderTopRightRadius, V::OptPoints(r)) => self.view.corner_radius.top_right = *r,
+            (K::BorderTopLeftRadius, V::OptPoints(r)) => {
+                self.view.corner_radius.top_left = *r;
+                self.pending
+                    .logical_overrides
+                    .radius_top
+                    .override_side(true);
+            }
+            (K::BorderTopRightRadius, V::OptPoints(r)) => {
+                self.view.corner_radius.top_right = *r;
+                self.pending
+                    .logical_overrides
+                    .radius_top
+                    .override_side(false);
+            }
             (K::BorderBottomRightRadius, V::OptPoints(r)) => {
-                self.view.corner_radius.bottom_right = *r
+                self.view.corner_radius.bottom_right = *r;
+                self.pending
+                    .logical_overrides
+                    .radius_bottom
+                    .override_side(false);
             }
             (K::BorderBottomLeftRadius, V::OptPoints(r)) => {
-                self.view.corner_radius.bottom_left = *r
+                self.view.corner_radius.bottom_left = *r;
+                self.pending
+                    .logical_overrides
+                    .radius_bottom
+                    .override_side(true);
             }
             (K::BorderColor, V::Color(c)) => self.set_border_color(&[0, 1, 2, 3], *c),
             (K::BorderTopColor, V::Color(c)) => self.set_border_color(&[0], *c),
@@ -4761,6 +5273,188 @@ impl Style {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_underline_sits_where_the_browser_puts_it() {
+        use super::TextDecoration;
+        // WebKit at 16/24/48 pt: a 1/1.5/3 pt line, its top 1/1/2 pt
+        // below the baseline.
+        assert_eq!(TextDecoration::auto_underline(16.0, None), (1.0, 1.0));
+        assert_eq!(TextDecoration::auto_underline(24.0, None), (1.0, 1.5));
+        assert_eq!(TextDecoration::auto_underline(48.0, None), (2.0, 3.0));
+        // A thickness of its own keeps the gap at half of it, at least 1.
+        assert_eq!(TextDecoration::auto_underline(16.0, Some(4.0)), (2.0, 4.0));
+        assert_eq!(TextDecoration::auto_underline(16.0, Some(0.0)), (1.0, 1.0));
+    }
+
+    #[test]
+    fn an_underline_breaks_where_glyphs_cross_it() {
+        use super::SkipInk;
+        // A 1 pt line 1.5 pt below the baseline at 10 pt: the band is the
+        // line itself, so ink that only dips under the baseline is kept.
+        let band = SkipInk::band(1.5, 1.0, 10.0);
+        assert!((band.top - 1.5).abs() < 1e-5 && (band.bottom - 2.5).abs() < 1e-5);
+        assert_eq!(band.segment(0.0, 0.0, 3.0, 1.2), None);
+        // A segment above the band (an `o`'s bowl) does not cross it; a
+        // descender's stem does, at its x; a slanted tail across the band
+        // spans the x it has inside it.
+        assert_eq!(band.segment(0.0, -5.0, 3.0, 0.5), None);
+        assert_eq!(band.segment(2.0, -5.0, 2.0, 3.0), Some((2.0, 2.0)));
+        let (l, r) = band.segment(0.0, 0.0, 4.0, 4.0).unwrap();
+        assert!((l - 1.5).abs() < 1e-5 && (r - 2.5).abs() < 1e-5);
+        // The line keeps what is outside the widened crossings, and drops
+        // a sliver between two close descenders.
+        let mut gaps = Vec::new();
+        band.push(&mut gaps, Some((5.0, 6.0)));
+        band.push(&mut gaps, Some((2.0, 3.0)));
+        band.push(&mut gaps, Some((7.0, 7.5)));
+        // A full-em glyph (CJK) is drawn over; a Latin one is skipped.
+        assert!(SkipInk::draws_over(16.0, 16.0) && !SkipInk::draws_over(9.0, 16.0));
+        let near = |a: &[(f32, f32)], b: &[(f32, f32)]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| (x.0 - y.0).abs() < 1e-4 && (x.1 - y.1).abs() < 1e-4)
+        };
+        assert!(near(&gaps[..1], &[(4.2, 6.8)]));
+        let pieces = SkipInk::pieces(0.0, 10.0, &mut gaps);
+        assert!(near(&pieces, &[(0.0, 1.2), (8.3, 10.0)]), "{pieces:?}");
+        assert_eq!(SkipInk::pieces(0.0, 10.0, &mut []), vec![(0.0, 10.0)]);
+    }
+
+    #[test]
+    fn dashed_lines_start_and_end_with_whole_dashes() {
+        use super::DecorationDashes;
+        let new =
+            |length: f32, thickness: f32| DecorationDashes::new(Points(length), Points(thickness));
+        let within = |d: DecorationDashes, from: f32, to: f32| -> Vec<(f32, f32)> {
+            d.within(Points(from), Points(to))
+                .map(|(start, end)| (start.0, end.0))
+                .collect()
+        };
+        // Chrome's dashed underlines 2 px thick at one device pixel a
+        // px (`underline decoration-dashed decoration-2` on 32 to 87 px of
+        // text), measured on its screenshots: their dash counts and gaps.
+        for (length, count, gap) in [
+            (32.0, 4, 8.0 / 3.0),
+            (36.0, 4, 4.0),
+            (64.0, 7, 22.0 / 6.0),
+            (72.0, 8, 24.0 / 7.0),
+            (74.0, 8, 26.0 / 7.0),
+            (87.0, 9, 33.0 / 8.0),
+        ] {
+            let d = new(length, 2.0);
+            assert_eq!((d.dash, d.count), (Points(6.0), count), "{length}");
+            assert!((d.gap.0 - gap).abs() < 1e-4, "{length}: gap {:?}", d.gap);
+        }
+        // Any length: whole dashes at both ends, with the gap nearest two
+        // thicknesses that one dash more or fewer would give.
+        for t in [1.0f32, 1.5, 2.0, 3.0] {
+            let dash = 3.0 * t;
+            let mut length = 2.0 * dash + 0.25;
+            while length < 300.0 {
+                let d = new(length, t);
+                let dashes = within(d, 0.0, length);
+                assert_eq!(dashes.len() as u32, d.count, "{t} {length}");
+                assert!(d.count >= 2 && d.gap.0 > 0.0, "{t} {length}: {d:?}");
+                assert_eq!(dashes[0].0, 0.0);
+                let end = dashes[dashes.len() - 1].1;
+                assert!((end - length).abs() < 1e-3, "{t} {length}: ends at {end}");
+                for (start, end) in &dashes {
+                    assert!(
+                        (end - start - dash).abs() < 1e-3,
+                        "{t} {length}: {dashes:?}"
+                    );
+                }
+                for n in [d.count - 1, d.count + 1] {
+                    let other = (length - n as f32 * dash) / (n as f32 - 1.0);
+                    if n >= 2 && other > 0.0 {
+                        assert!(
+                            (d.gap.0 - 2.0 * t).abs() <= (other - 2.0 * t).abs() + 1e-4,
+                            "{t} {length}: gap {:?} rather than {other}",
+                            d.gap
+                        );
+                    }
+                }
+                length += 0.25;
+            }
+        }
+        // Too short for two dashes: one, the whole line, as Chrome draws it.
+        let short = new(12.0, 2.0);
+        assert_eq!(
+            (short.dash, short.gap, short.count),
+            (Points(12.0), Points(0.0), 1)
+        );
+        assert_eq!(within(short, 0.0, 12.0), [(0.0, 12.0)]);
+        assert_eq!(within(new(0.0, 2.0), 0.0, 0.0), []);
+        assert_eq!(within(new(f32::NAN, 2.0), 0.0, 9.0), []);
+        assert_eq!(new(30.0, 0.0).count, 1);
+    }
+
+    #[test]
+    fn a_dashed_line_drawn_in_pieces_has_the_dashes_of_the_whole() {
+        use super::DecorationDashes;
+        let d = DecorationDashes::new(Points(64.0), Points(2.0));
+        let within = |from: f32, to: f32| -> Vec<(f32, f32)> {
+            d.within(Points(from), Points(to))
+                .map(|(start, end)| (start.0, end.0))
+                .collect()
+        };
+        let whole = within(0.0, 64.0);
+        // Cut inside the third and the fourth dash.
+        let mut joined: Vec<(f32, f32)> = Vec::new();
+        for (from, to) in [(0.0, 20.5), (20.5, 33.0), (33.0, 64.0)] {
+            for (start, end) in within(from, to) {
+                assert!(start >= from && end <= to, "{from}..{to}: {start}..{end}");
+                match joined.last_mut() {
+                    Some(last) if last.1 == start => last.1 = end,
+                    _ => joined.push((start, end)),
+                }
+            }
+        }
+        assert_eq!(joined.len(), whole.len(), "{joined:?}");
+        for (a, b) in joined.iter().zip(&whole) {
+            assert!(
+                (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4,
+                "{joined:?}"
+            );
+        }
+        // A piece between two dashes has none.
+        assert_eq!(within(6.5, 9.5), []);
+    }
+
+    #[test]
+    fn a_span_drawn_in_several_fonts_makes_one_decoration_line() {
+        use super::decoration_strokes;
+        let strokes = |pieces: &[(u32, f32, f32)]| {
+            let mut out = Vec::new();
+            decoration_strokes(
+                pieces,
+                |&(span, left, right)| (span, Points(left), Points(right)),
+                |run, left, right| out.push((run.len(), left.0, right.0)),
+            );
+            out
+        };
+        // Span 1 in two fonts, span 2, then span 1 again past a gap (on
+        // the other side of a right-to-left word) in two runs a rounding
+        // apart.
+        assert_eq!(
+            strokes(&[
+                (1, 0.0, 20.0),
+                (1, 20.0, 35.5),
+                (2, 35.5, 50.0),
+                (1, 60.0, 70.0),
+                (1, 70.2, 80.0),
+            ]),
+            [(2, 0.0, 35.5), (1, 35.5, 50.0), (2, 60.0, 80.0)]
+        );
+        // Right to left: the runs come from the right.
+        assert_eq!(
+            strokes(&[(1, 30.0, 50.0), (1, 10.0, 30.0), (1, 0.0, 9.0)]),
+            [(2, 10.0, 50.0), (1, 0.0, 9.0)]
+        );
+        assert_eq!(strokes(&[]), []);
+    }
+
+    #[test]
     fn vertical_align_takes_baseline_shifts() {
         use super::{StyleKey, StyleValue, VerticalAlign};
         use crate::geometry::{percentage, px};
@@ -4803,6 +5497,14 @@ mod tests {
     }
 
     #[test]
+    fn durations_read_their_unit_in_any_case() {
+        use super::{StyleValue, duration};
+        assert_eq!(duration(StyleValue::Str("150ms")), Ok(150.0));
+        assert_eq!(duration(StyleValue::Str("150MS")), Ok(150.0));
+        assert_eq!(duration(StyleValue::Str("0.2S")), Ok(200.0));
+    }
+
+    #[test]
     fn font_family_lists_name_their_families_in_order() {
         use super::{FamilyName, font_families};
         let list: Vec<_> =
@@ -4827,6 +5529,33 @@ mod tests {
             [FamilyName::Rounded]
         );
         assert_eq!(font_families(" , ").count(), 0);
+    }
+
+    #[test]
+    fn generic_families_are_keywords_in_any_case() {
+        use super::{FamilyName, css_font_families, font_families, for_each_font_family};
+        let value = "Monospace, SANS-SERIF, Serif, UI-Rounded, 'Monospace'";
+        let expected = [
+            FamilyName::Monospace,
+            FamilyName::System,
+            FamilyName::Serif,
+            FamilyName::Rounded,
+            FamilyName::Named("Monospace"),
+        ];
+        assert_eq!(font_families(value).collect::<Vec<_>>(), expected);
+        let mut resolved = Vec::new();
+        for_each_font_family(value, |family| {
+            resolved.push(match family {
+                FamilyName::Named(name) => format!("named {name}"),
+                generic => format!("{generic:?}"),
+            })
+        });
+        assert_eq!(
+            resolved,
+            ["Monospace", "System", "Serif", "Rounded", "named Monospace"]
+        );
+        // The web runtime already writes them as keywords.
+        assert_eq!(css_font_families("Monospace"), "Monospace");
     }
 
     #[test]
@@ -5328,6 +6057,31 @@ mod tests {
         assert_eq!(s.layout.grid_template_row_names.len(), 3);
         s.set("gridTemplateRows", StyleValue::Null).unwrap();
         assert!(s.layout.grid_template_row_names.is_empty());
+    }
+
+    #[test]
+    fn grid_auto_flow_validation() {
+        let mut s = Style::default();
+        s.set("gridAutoFlow", StyleValue::Str("dense column"))
+            .unwrap();
+        assert_eq!(s.layout.grid_auto_flow, taffy::GridAutoFlow::ColumnDense);
+        for bad in [
+            "",
+            "   ",
+            "row column",
+            "row row",
+            "dense dense",
+            "row dense column",
+        ] {
+            assert_eq!(
+                s.set("gridAutoFlow", StyleValue::Str(bad)),
+                Err(StyleError::InvalidValue),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(s.layout.grid_auto_flow, taffy::GridAutoFlow::ColumnDense);
+        s.set("gridAutoFlow", StyleValue::Null).unwrap();
+        assert_eq!(s.layout.grid_auto_flow, taffy::GridAutoFlow::Row);
     }
 
     #[test]
@@ -5866,6 +6620,45 @@ mod tests {
             "cubic-bezier(0.4, 0, , 0.2, 1)",
             "cubic-bezier(0.4, 0, 0.2, 1,)",
             "cubic-bezier(0.4, oops, 0, 0.2, 1)",
+        ] {
+            for key in ["transitionTimingFunction", "animationTimingFunction"] {
+                assert!(s.set(key, Str(bad)).is_err(), "{key}: {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn cubic_bezier_validates_x_control_points_in_unit_range() {
+        use StyleValue::Str;
+        let mut s = Style::default();
+        s.set("animationName", Str("spin")).unwrap();
+        // Boundary x1/x2 values (0 and 1) and overshooting y1/y2 values are valid.
+        for (input, expected) in [
+            ("cubic-bezier(0, 0, 1, 1)", [0.0, 0.0, 1.0, 1.0]),
+            ("cubic-bezier(0, -0.5, 1, 1.5)", [0.0, -0.5, 1.0, 1.5]),
+            (
+                "cubic-bezier(0.3, 1.25, 0.6, -0.25)",
+                [0.3, 1.25, 0.6, -0.25],
+            ),
+            ("cubic-bezier(1, 0, 0, 1)", [1.0, 0.0, 0.0, 1.0]),
+        ] {
+            s.set("transitionTimingFunction", Str(input)).unwrap();
+            assert_eq!(s.view.transition.unwrap().easing, expected, "{input}");
+            s.set("animationTimingFunction", Str(input)).unwrap();
+            assert_eq!(s.view.animation.unwrap().easing, expected, "{input}");
+        }
+        // Per CSS Easing Functions Level 1 §2.2.1, x1 and x2 must lie in [0, 1],
+        // and all control points must be finite numbers.
+        for bad in [
+            "cubic-bezier(-0.1, 0, 0.5, 1)",
+            "cubic-bezier(1.5, 0, 0.5, 1)",
+            "cubic-bezier(0.5, 0, -0.1, 1)",
+            "cubic-bezier(0.5, 0, 1.5, 1)",
+            "cubic-bezier(-0.5, 0, 1.5, 1)",
+            "cubic-bezier(NaN, 0, 0.5, 1)",
+            "cubic-bezier(0.5, 0, inf, 1)",
+            "cubic-bezier(0.5, NaN, 0.5, 1)",
+            "cubic-bezier(0.5, 0, 0.5, -inf)",
         ] {
             for key in ["transitionTimingFunction", "animationTimingFunction"] {
                 assert!(s.set(key, Str(bad)).is_err(), "{key}: {bad}");
@@ -6449,6 +7242,247 @@ mod tests {
                     Style::default().set(key, StyleValue::Str(bad)),
                     Err(StyleError::InvalidValue),
                     "{key}: {bad}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn logical_and_physical_cascade_and_deferred_current_color() {
+        use StyleValue::{Number, Str};
+
+        let resolve = |s: &Style, rtl: bool| {
+            let mut layout = s.layout.clone();
+            let mut view = s.view.clone();
+            let mut env = s.pending.env;
+            apply_direction(
+                &mut layout,
+                &mut view,
+                &s.logical,
+                &s.pending.logical_overrides,
+                Some(&mut env),
+                rtl,
+            );
+            (layout, view, env)
+        };
+
+        // Interleaved marginStart -> marginLeft -> marginEnd:
+        // LTR: start->left blocked by marginLeft (8), end->right applies (32).
+        // RTL: start->right applies (16), end->left applies (32, came after marginLeft).
+        let mut s = Style::default();
+        s.set("marginStart", Number(16.0)).unwrap();
+        s.set("marginLeft", Number(8.0)).unwrap();
+        s.set("marginEnd", Number(32.0)).unwrap();
+        let (ltr, _, _) = resolve(&s, false);
+        let (rtl, _, _) = resolve(&s, true);
+        assert_eq!(
+            (ltr.margin.left, ltr.margin.right),
+            (
+                LengthPercentageAuto::length(8.0),
+                LengthPercentageAuto::length(32.0)
+            )
+        );
+        assert_eq!(
+            (rtl.margin.left, rtl.margin.right),
+            (
+                LengthPercentageAuto::length(32.0),
+                LengthPercentageAuto::length(16.0)
+            )
+        );
+
+        // Inset start/left and end/right: colliding side yields to later physical write,
+        // non-colliding side stays intact in the opposite direction.
+        let mut s = Style::default();
+        s.set("start", Number(20.0)).unwrap();
+        s.set("left", Number(4.0)).unwrap();
+        let (ltr, _, _) = resolve(&s, false);
+        let (rtl, _, _) = resolve(&s, true);
+        assert_eq!(
+            (ltr.inset.left, ltr.inset.right),
+            (
+                LengthPercentageAuto::length(4.0),
+                LengthPercentageAuto::auto()
+            )
+        );
+        assert_eq!(
+            (rtl.inset.left, rtl.inset.right),
+            (
+                LengthPercentageAuto::length(4.0),
+                LengthPercentageAuto::length(20.0)
+            )
+        );
+
+        let mut s = Style::default();
+        s.set("end", Number(30.0)).unwrap();
+        s.set("right", Number(6.0)).unwrap();
+        let (ltr, _, _) = resolve(&s, false);
+        let (rtl, _, _) = resolve(&s, true);
+        assert_eq!(
+            (ltr.inset.left, ltr.inset.right),
+            (
+                LengthPercentageAuto::auto(),
+                LengthPercentageAuto::length(6.0)
+            )
+        );
+        assert_eq!(
+            (rtl.inset.left, rtl.inset.right),
+            (
+                LengthPercentageAuto::length(30.0),
+                LengthPercentageAuto::length(6.0)
+            )
+        );
+
+        // Border widths preserve logical/physical override across borderStyle none -> solid.
+        let mut s = Style::default();
+        s.set("borderStartWidth", Number(5.0)).unwrap();
+        s.set("borderLeftWidth", Number(2.0)).unwrap();
+        s.set("borderStyle", Str("none")).unwrap();
+        s.set("borderStyle", Str("solid")).unwrap();
+        let (_, ltr_v, _) = resolve(&s, false);
+        let (_, rtl_v, _) = resolve(&s, true);
+        assert_eq!(
+            ltr_v.borders.widths.to_array(),
+            [px(0.0), px(0.0), px(0.0), px(2.0)]
+        );
+        assert_eq!(
+            rtl_v.borders.widths.to_array(),
+            [px(0.0), px(5.0), px(0.0), px(2.0)]
+        );
+
+        // Deferred `color-mix(currentColor, ...)` preserves cascade order on both sides.
+        let text = Color(0x0080_00ff);
+        let red = Color::parse("red").unwrap();
+        let blue = Color::parse("blue").unwrap();
+        let mut s = Style::default();
+        s.set(
+            "borderStartColor",
+            Str("color-mix(in srgb, currentColor, #ffffff)"),
+        )
+        .unwrap();
+        s.set("borderLeftColor", Str("red")).unwrap();
+        s.apply_current_color(text);
+        let (_, ltr_v, _) = resolve(&s, false);
+        let (_, rtl_v, _) = resolve(&s, true);
+        assert_eq!(ltr_v.borders.colors[3], red);
+        assert_eq!(rtl_v.borders.colors[3], red);
+        assert_ne!(rtl_v.borders.colors[1], Color::BLACK);
+        assert_ne!(rtl_v.borders.colors[1], red);
+
+        // Shorthand `borderColor` drops stale deferred `borderStartColor`.
+        s.set("borderColor", Str("blue")).unwrap();
+        s.apply_current_color(text);
+        let (_, ltr_v, _) = resolve(&s, false);
+        let (_, rtl_v, _) = resolve(&s, true);
+        assert_eq!(ltr_v.borders.colors, [blue; 4]);
+        assert_eq!(rtl_v.borders.colors, [blue; 4]);
+
+        // Plain `borderColor: currentColor` does not spuriously populate `logical.border_color`,
+        // yet still overrides an earlier `borderStartColor`.
+        let mut plain = Style::default();
+        plain.set("borderColor", Str("currentColor")).unwrap();
+        plain.apply_current_color(text);
+        assert!(plain.logical.is_empty());
+        assert_eq!(plain.view.borders.colors, [text; 4]);
+
+        let mut over = Style::default();
+        over.set("borderStartColor", Str("red")).unwrap();
+        over.set("borderColor", Str("currentColor")).unwrap();
+        over.apply_current_color(text);
+        let (_, ltr_v, _) = resolve(&over, false);
+        let (_, rtl_v, _) = resolve(&over, true);
+        assert_eq!(ltr_v.borders.colors, [text; 4]);
+        assert_eq!(rtl_v.borders.colors, [text; 4]);
+
+        // Deferred `borderColor: color-mix(currentColor, ...)` followed by
+        // `borderStartColor: currentColor` or `borderLeftColor: currentColor`
+        // must not wipe out `current_colors` during `apply_current_color` replay.
+        let mut s = Style::default();
+        s.set(
+            "borderColor",
+            Str("color-mix(in srgb, currentColor, #ffffff)"),
+        )
+        .unwrap();
+        s.set("borderStartColor", Str("currentColor")).unwrap();
+        s.apply_current_color(text);
+        let (_, ltr_v, _) = resolve(&s, false);
+        let (_, rtl_v, _) = resolve(&s, true);
+        assert_eq!(ltr_v.borders.colors[3], text);
+        assert_ne!(ltr_v.borders.colors[1], text);
+        assert_eq!(rtl_v.borders.colors[1], text);
+        assert_ne!(rtl_v.borders.colors[3], text);
+
+        let mut s = Style::default();
+        s.set(
+            "borderColor",
+            Str("color-mix(in srgb, currentColor, #ffffff)"),
+        )
+        .unwrap();
+        s.set("borderLeftColor", Str("currentColor")).unwrap();
+        s.apply_current_color(text);
+        let (_, ltr_v, _) = resolve(&s, false);
+        assert_eq!(ltr_v.borders.colors[3], text);
+        assert_ne!(ltr_v.borders.colors[1], text);
+
+        // Top-end and bottom-start logical vs physical corner radii + `borderRadius` shorthand.
+        let mut s = Style::default();
+        s.set("borderRadius", Number(10.0)).unwrap();
+        s.set("borderTopEndRadius", Number(7.0)).unwrap();
+        s.set("borderTopRightRadius", Number(3.0)).unwrap();
+        s.set("borderBottomStartRadius", Number(6.0)).unwrap();
+        s.set("borderBottomLeftRadius", Number(2.0)).unwrap();
+        let (_, ltr_v, _) = resolve(&s, false);
+        let (_, rtl_v, _) = resolve(&s, true);
+        assert_eq!(
+            ltr_v.radii().to_array(),
+            [px(10.0), px(3.0), px(10.0), px(2.0)]
+        );
+        assert_eq!(
+            rtl_v.radii().to_array(),
+            [px(7.0), px(3.0), px(6.0), px(2.0)]
+        );
+
+        // Within one `StylePatch` object, logical start/end wins over physical
+        // left/right and shorthands in any key order (matching Yoga).
+        for order in [
+            [
+                ("padding", Number(4.0)),
+                ("paddingLeft", Number(8.0)),
+                ("paddingStart", Number(16.0)),
+            ],
+            [
+                ("paddingStart", Number(16.0)),
+                ("paddingLeft", Number(8.0)),
+                ("padding", Number(4.0)),
+            ],
+            [
+                ("paddingLeft", Number(8.0)),
+                ("paddingStart", Number(16.0)),
+                ("padding", Number(4.0)),
+            ],
+        ] {
+            let mut patch = StylePatch::default();
+            let mut live = Style::default();
+            for (k, v) in order {
+                patch.set(&mut live, k, v).unwrap();
+            }
+            let mut replayed = Style::default();
+            patch.apply(&mut replayed);
+            for st in [&live, &replayed] {
+                let (ltr, _, _) = resolve(st, false);
+                let (rtl, _, _) = resolve(st, true);
+                assert_eq!(
+                    (ltr.padding.left, ltr.padding.right),
+                    (
+                        LengthPercentage::length(16.0),
+                        LengthPercentage::length(4.0)
+                    )
+                );
+                assert_eq!(
+                    (rtl.padding.left, rtl.padding.right),
+                    (
+                        LengthPercentage::length(8.0),
+                        LengthPercentage::length(16.0)
+                    )
                 );
             }
         }

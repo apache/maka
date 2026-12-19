@@ -771,8 +771,16 @@ impl AudioPlayer {
         self.settings.get()
     }
 
-    /// Changes its settings (volume and rate clamped to their ranges).
+    /// Changes its settings (volume and rate clamped to their ranges, a NaN
+    /// one taken as the default, as [`Sound::play`] does).
     pub fn set_settings(&self, mut settings: PlayerSettings) {
+        // `f32::clamp` passes NaN through, and a NaN never equals itself.
+        if settings.volume.is_nan() {
+            settings.volume = 1.0;
+        }
+        if settings.rate.is_nan() {
+            settings.rate = 1.0;
+        }
         settings.volume = settings.volume.clamp(0.0, 1.0);
         settings.rate = settings.rate.clamp(0.5, 2.0);
         if settings == self.settings.get() {
@@ -806,6 +814,35 @@ impl Drop for AudioPlayer {
 #[cfg(test)]
 mod tests {
     use super::asset_uri;
+
+    /// A NaN volume or rate is the default, not stored: it would reach the
+    /// platform unclamped and never equal the settings it replaces.
+    #[test]
+    fn nan_settings_are_the_default() {
+        use super::{AudioPlayer, PlayerSettings, Weak};
+        let (_sink, events) = crate::audio::channel();
+        let player = AudioPlayer {
+            id: 0,
+            events,
+            executor: Weak::new(),
+            settings: std::cell::Cell::new(PlayerSettings::default()),
+        };
+        player.set_settings(PlayerSettings {
+            volume: f32::NAN,
+            rate: f32::NAN,
+            ..PlayerSettings::default()
+        });
+        assert_eq!(player.settings(), PlayerSettings::default());
+        player.set_settings(PlayerSettings {
+            volume: 7.0,
+            rate: 0.0,
+            ..PlayerSettings::default()
+        });
+        assert_eq!(
+            (player.settings().volume, player.settings().rate),
+            (1.0, 0.5)
+        );
+    }
 
     #[test]
     fn relative_paths_are_assets() {

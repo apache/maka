@@ -748,6 +748,9 @@ pub struct Capabilities {
     pub notifications: bool,
     /// The app may play sound (`Sound` and `AudioPlayer` of `nsh`).
     pub audio: bool,
+    /// The app may claim the system's media controls (`MediaSession` of
+    /// `nsh`).
+    pub media_session: bool,
     /// Media sources may name Android MediaStore items
     /// (`content://media/…`), which the system gates by the app's media
     /// permission (`mediaLibrary`).
@@ -1373,6 +1376,7 @@ impl Capabilities {
             speech: true,
             notifications: true,
             audio: true,
+            media_session: true,
             media_library: true,
             application: true,
             home_dir: true,
@@ -1433,6 +1437,7 @@ impl Capabilities {
             speech,
             notifications,
             audio,
+            media_session,
             media_library,
             application,
             home_dir,
@@ -1477,6 +1482,7 @@ impl Capabilities {
         flag("speech", *speech, outer.speech)?;
         flag("notifications", *notifications, outer.notifications)?;
         flag("audio", *audio, outer.audio)?;
+        flag("mediaSession", *media_session, outer.media_session)?;
         flag("mediaLibrary", *media_library, outer.media_library)?;
         flag("application", *application, outer.application)?;
         flag("homeDir", *home_dir, outer.home_dir)?;
@@ -1548,7 +1554,7 @@ impl Capabilities {
     /// `dropped`: lenient, recording what unknown keys dropped; `None`:
     /// strict.
     fn parse(value: &Value, mut dropped: Option<&mut Vec<String>>) -> Result<Self, String> {
-        const KNOWN: [&str; 17] = [
+        const KNOWN: [&str; 18] = [
             "windows",
             "network",
             "webview",
@@ -1559,6 +1565,7 @@ impl Capabilities {
             "speech",
             "notifications",
             "audio",
+            "mediaSession",
             "mediaLibrary",
             "application",
             "homeDir",
@@ -1722,6 +1729,11 @@ impl Capabilities {
             caps.audio = audio
                 .as_bool()
                 .ok_or("capabilities.audio must be a boolean")?;
+        }
+        if let Some(media_session) = obj.get("mediaSession") {
+            caps.media_session = media_session
+                .as_bool()
+                .ok_or("capabilities.mediaSession must be a boolean")?;
         }
         if let Some(media_library) = obj.get("mediaLibrary") {
             caps.media_library = media_library
@@ -1995,6 +2007,9 @@ impl Capabilities {
         }
         if self.audio {
             obj.insert("audio".into(), true.into());
+        }
+        if self.media_session {
+            obj.insert("mediaSession".into(), true.into());
         }
         if self.media_library {
             obj.insert("mediaLibrary".into(), true.into());
@@ -2936,6 +2951,12 @@ impl Access {
     /// Whether the app may play sound (`Sound` and `AudioPlayer` of `nsh`).
     pub fn allows_audio(&self) -> bool {
         self.each(|c| c.audio)
+    }
+
+    /// Whether the app may claim the system's media controls (`MediaSession`
+    /// of `nsh`).
+    pub fn allows_media_session(&self) -> bool {
+        self.each(|c| c.media_session)
     }
 
     /// Whether the app may act on the application as a whole: the main
@@ -5351,5 +5372,41 @@ mod tests {
             let c = caps(serde_json::json!({ "openUrl": json }));
             assert_eq!(c.to_json()["openUrl"], json);
         }
+    }
+
+    #[test]
+    fn media_session_capability_round_trips_and_intersects() {
+        let caps = |json: serde_json::Value| Capabilities::from_json(&json).unwrap();
+        let access =
+            |declared: Capabilities, granted: Option<Capabilities>| Access { declared, granted };
+
+        assert!(Access::default().allows_media_session());
+        assert!(!access(caps(serde_json::json!({})), None).allows_media_session());
+        assert!(
+            !access(caps(serde_json::json!({ "mediaSession": false })), None)
+                .allows_media_session()
+        );
+        assert!(
+            access(caps(serde_json::json!({ "mediaSession": true })), None).allows_media_session()
+        );
+
+        // Host ceiling narrows `mediaSession: true` down to false when the host omits it.
+        let narrowed = access(
+            caps(serde_json::json!({ "mediaSession": true })),
+            Some(caps(serde_json::json!({}))),
+        );
+        assert!(!narrowed.allows_media_session());
+
+        let allowed = access(
+            caps(serde_json::json!({ "mediaSession": true })),
+            Some(caps(serde_json::json!({ "mediaSession": true }))),
+        );
+        assert!(allowed.allows_media_session());
+
+        assert!(Capabilities::from_json(&serde_json::json!({ "mediaSession": "yes" })).is_err());
+        let granted = caps(serde_json::json!({ "mediaSession": true }));
+        assert_eq!(granted.to_json()["mediaSession"], serde_json::json!(true));
+        let denied = caps(serde_json::json!({ "mediaSession": false }));
+        assert_eq!(denied.to_json().get("mediaSession"), None);
     }
 }

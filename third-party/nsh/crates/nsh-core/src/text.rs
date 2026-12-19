@@ -18,7 +18,9 @@ use crate::{
     },
 };
 
+mod ui_scale;
 pub mod woff;
+pub(crate) use ui_scale::UiScaled;
 
 /// Fully resolved character style of a text run.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2521,21 +2523,37 @@ impl ApproxLayout {
 pub(crate) struct MeasureCache<P> {
     current: FxHashMap<(u64, u32), Size<Points>>,
     previous: FxHashMap<(u64, u32), Size<Points>>,
+    /// Final layouts of plain text by content, in two generations like the
+    /// sizes: a text equal to the one laid out (colors aside), in a box of
+    /// the same size, shows the same layout ([`MeasureCache::laid_out`]).
+    laid: FxHashMap<(u64, u32, u32), SharedLayout>,
+    laid_previous: FxHashMap<(u64, u32, u32), SharedLayout>,
     pixel_ratio: f32,
     cell: Option<Size<Points>>,
     /// The commit of a burst of resizes under way (`Core::set_resizing`):
     /// text it did not find near the screen is not measured.
     pub(crate) resizing: Option<u32>,
-    /// The height of a line of each style (with the paragraph's strut) a
-    /// text far from the screen was estimated in, measured on one
-    /// character ([`MeasureCache::line`]): a few styles make most texts.
-    lines: Vec<(ResolvedTextStyle, Option<ResolvedTextStyle>, Points)>,
+    /// The height and optional first-line baseline of each style (with the
+    /// paragraph's strut) a text far from the screen was estimated in, measured
+    /// on one character ([`MeasureCache::line`], [`MeasureCache::line_baseline`]):
+    /// a few styles make most texts.
+    lines: Vec<LineMetrics>,
+    /// Monotonic commit counter bumped at the start of `Core::commit_items`:
+    /// deferred estimates created in the current commit never set
+    /// `resize_settling` when realized in a later round of the same commit.
+    pub(crate) commit_seq: u64,
     /// How many times the text engine measured a text, which no clearing
     /// resets ([`crate::WorkCounts::text_measures`]).
     pub(crate) measures: u64,
     /// How many text measurements the node or this cache held
     /// ([`crate::WorkCounts::text_cache_hits`]).
     pub(crate) hits: u64,
+    /// How many texts were prepared for typesetting where this cache was at
+    /// hand ([`crate::WorkCounts::text_prepares`]).
+    pub(crate) prepares: u64,
+    /// How many final layouts [`MeasureCache::laid_out`] gave
+    /// ([`crate::WorkCounts::text_layout_shared`]).
+    pub(crate) laid_shared: u64,
     /// Whether the text engine's work is timed (`Core::set_phase_timing`).
     pub(crate) timing: bool,
     /// The text engine's time since the last commit phase took it, while
@@ -2545,10 +2563,24 @@ pub(crate) struct MeasureCache<P> {
     /// commit and should be released once `flush_text` finishes laying out
     /// (unless a live resize is under way).
     pub(crate) prepared_layouts: Vec<taffy::NodeId>,
+    /// Layout nodes of texts that keep `TextContext::prepared` past their
+    /// commit, laid out at another width in a burst of width changes, until
+    /// it ends (`Core::release_kept_text`).
+    pub(crate) kept: Vec<taffy::NodeId>,
+    /// A commit kept a text's typesetting state since the driver last
+    /// asked (`Core::take_text_kept`).
+    pub(crate) kept_by_commit: bool,
     /// Typesetting states equal texts share ([`SharedPrepared`]).
     pub(crate) shared: SharedPrepared<P>,
-    /// How many times the text engine prepared a text.
-    pub(crate) prepares: u64,
+}
+
+/// Cached one-character line height and lazily computed first-line baseline
+/// for deferred text estimation (`core/text_measure.rs`).
+struct LineMetrics {
+    style: ResolvedTextStyle,
+    strut: Option<ResolvedTextStyle>,
+    height: Points,
+    baseline: Option<Option<Points>>,
 }
 
 /// The typesetting state ([`TextEngine::Prepared`]) of the texts a
@@ -2575,6 +2607,14 @@ pub(crate) struct SharedPrepared<P> {
     previous: FxHashMap<u64, SharedEntry<P>>,
     /// How many times a block took a state another block prepared.
     pub(crate) hits: u64,
+}
+
+/// A final layout kept by [`MeasureCache::laid_out`], with the text and
+/// options it was laid out for.
+struct SharedLayout {
+    text: Arc<AttributedText>,
+    options: TextOptions,
+    layout: TextLayout,
 }
 
 struct SharedEntry<P> {
@@ -2680,26 +2720,42 @@ impl<P> Default for MeasureCache<P> {
         Self {
             current: FxHashMap::default(),
             previous: FxHashMap::default(),
+            laid: FxHashMap::default(),
+            laid_previous: FxHashMap::default(),
             pixel_ratio: 1.0,
             cell: None,
             resizing: None,
             lines: Vec::new(),
+            commit_seq: 0,
             measures: 0,
             hits: 0,
+            prepares: 0,
+            laid_shared: 0,
             timing: false,
             typeset: std::time::Duration::ZERO,
             prepared_layouts: Vec::new(),
+            kept: Vec::new(),
+            kept_by_commit: false,
             shared: SharedPrepared::default(),
-            prepares: 0,
         }
     }
 }
 
 impl<P> MeasureCache<P> {
-    const GENERATION: usize = 512;
+    /// The most sizes per generation. A page holds about as many texts as
+    /// one generation: a table of 150 rows by 6 columns (900 texts) swapped
+    /// out and back in finds all of them, where 512 measured most of them
+    /// again. A size is a few bytes.
+    const GENERATION: usize = 2048;
     /// The most line heights [`MeasureCache::learn_line`] keeps; a text in
     /// another style is estimated as before.
     const LINES: usize = 32;
+    /// The most final layouts per generation ([`MeasureCache::laid_out`]):
+    /// both generations hold as many as the sizes' ones, so a page shown
+    /// again (a tab switched back) takes its texts' layouts instead of
+    /// typesetting each again. Only texts that left the screen cost memory
+    /// here: the shown ones hold their layouts anyway.
+    const LAYOUTS: usize = 2048;
     /// Retained capacity ceiling for [`Self::prepared_layouts`] between
     /// commits so a large initial mount does not keep a large scratch buffer.
     pub(crate) const PREPARED_SCRATCH_CAP: usize = 256;
@@ -2777,6 +2833,8 @@ impl<P> MeasureCache<P> {
     pub(crate) fn clear(&mut self) {
         self.current.clear();
         self.previous.clear();
+        self.laid.clear();
+        self.laid_previous.clear();
         self.lines.clear();
         // Typesetting states hold the fonts they were made with.
         self.shared.clear();
@@ -2791,8 +2849,8 @@ impl<P> MeasureCache<P> {
     ) -> Option<Points> {
         self.lines
             .iter()
-            .find(|(s, t, _)| s == style && t == strut)
-            .map(|&(_, _, line)| line)
+            .find(|entry| entry.style == *style && entry.strut == *strut)
+            .map(|entry| entry.height)
     }
 
     /// Keeps the height of a line of text in `style` under `strut`, up to
@@ -2803,8 +2861,77 @@ impl<P> MeasureCache<P> {
         strut: Option<ResolvedTextStyle>,
         line: Points,
     ) {
+        if let Some(entry) = self
+            .lines
+            .iter_mut()
+            .find(|entry| entry.style == style && entry.strut == strut)
+        {
+            entry.height = line;
+            return;
+        }
         if self.lines.len() < Self::LINES {
-            self.lines.push((style, strut, line));
+            self.lines.push(LineMetrics {
+                style,
+                strut,
+                height: line,
+                baseline: None,
+            });
+        }
+    }
+
+    /// Whether `(style, strut)` is already in [`Self::lines`] or there is room
+    /// to store it, so deferred baseline estimation never prepares a sample
+    /// that cannot be cached.
+    pub(crate) fn can_cache_line(
+        &self,
+        style: &ResolvedTextStyle,
+        strut: &Option<ResolvedTextStyle>,
+    ) -> bool {
+        self.lines.len() < Self::LINES
+            || self
+                .lines
+                .iter()
+                .any(|entry| entry.style == *style && entry.strut == *strut)
+    }
+
+    /// The first-line baseline of text in `style` under `strut`, when already
+    /// measured and kept by [`MeasureCache::learn_line_baseline`].
+    pub(crate) fn line_baseline(
+        &self,
+        style: &ResolvedTextStyle,
+        strut: &Option<ResolvedTextStyle>,
+    ) -> Option<Option<Points>> {
+        self.lines
+            .iter()
+            .find(|entry| entry.style == *style && entry.strut == *strut)
+            .and_then(|entry| entry.baseline)
+    }
+
+    /// Keeps the height and first-line baseline of text in `style` under
+    /// `strut`, up to [`MeasureCache::LINES`] styles.
+    pub(crate) fn learn_line_baseline(
+        &mut self,
+        style: ResolvedTextStyle,
+        strut: Option<ResolvedTextStyle>,
+        line: Points,
+        baseline: Option<Points>,
+    ) {
+        if let Some(entry) = self
+            .lines
+            .iter_mut()
+            .find(|entry| entry.style == style && entry.strut == strut)
+        {
+            entry.height = line;
+            entry.baseline = Some(baseline);
+            return;
+        }
+        if self.lines.len() < Self::LINES {
+            self.lines.push(LineMetrics {
+                style,
+                strut,
+                height: line,
+                baseline: Some(baseline),
+            });
         }
     }
 
@@ -2838,11 +2965,77 @@ impl<P> MeasureCache<P> {
     }
 
     fn insert_key(&mut self, key: (u64, u32), size: Size<Points>) {
-        if self.current.len() >= Self::GENERATION {
+        // Taking the place of an entry of this generation fills nothing.
+        if self.current.len() >= Self::GENERATION && !self.current.contains_key(&key) {
             self.previous = std::mem::take(&mut self.current);
             self.current.reserve(Self::GENERATION);
         }
         self.current.insert(key, size);
+    }
+
+    /// The final layout kept for a text with `layout_hash` in a box of
+    /// `size`, when one is cached for a text that typesets and draws as
+    /// `text` does with `options`: colors aside, as [`SharedPrepared`]
+    /// matches texts, since the hash alone may collide and the platform keeps
+    /// what it draws other than colors (decorations) in the layout.
+    pub(crate) fn laid_out(
+        &mut self,
+        layout_hash: u64,
+        size: Size<Points>,
+        text: &Arc<AttributedText>,
+        options: &TextOptions,
+    ) -> Option<TextLayout> {
+        let key = Self::laid_key(layout_hash, size);
+        let fits = |e: &SharedLayout| {
+            e.options == *options && (Arc::ptr_eq(&e.text, text) || e.text.same_but_colors(text))
+        };
+        if let Some(e) = self.laid.get(&key) {
+            if !fits(e) {
+                return None;
+            }
+            self.laid_shared += 1;
+            return Some(e.layout.clone());
+        }
+        let e = self.laid_previous.remove(&key)?;
+        if !fits(&e) {
+            return None;
+        }
+        self.laid_shared += 1;
+        let layout = e.layout.clone();
+        self.insert_laid_key(key, e);
+        Some(layout)
+    }
+
+    /// Keeps `layout`, the final layout of `text` with `options` (its
+    /// hash `layout_hash`) in a box of `size` ([`MeasureCache::laid_out`]).
+    pub(crate) fn insert_laid(
+        &mut self,
+        layout_hash: u64,
+        size: Size<Points>,
+        text: &Arc<AttributedText>,
+        options: &TextOptions,
+        layout: TextLayout,
+    ) {
+        self.insert_laid_key(
+            Self::laid_key(layout_hash, size),
+            SharedLayout {
+                text: text.clone(),
+                options: *options,
+                layout,
+            },
+        );
+    }
+
+    fn laid_key(layout_hash: u64, size: Size<Points>) -> (u64, u32, u32) {
+        (layout_hash, size.width.0.to_bits(), size.height.0.to_bits())
+    }
+
+    fn insert_laid_key(&mut self, key: (u64, u32, u32), entry: SharedLayout) {
+        // Taking the place of an entry of this generation fills nothing.
+        if self.laid.len() >= Self::LAYOUTS && !self.laid.contains_key(&key) {
+            self.laid_previous = std::mem::take(&mut self.laid);
+        }
+        self.laid.insert(key, entry);
     }
 
     #[cfg(test)]
@@ -2909,6 +3102,77 @@ fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_layout_overwritten_in_a_full_generation_keeps_the_older_ones() {
+        let mut cache = MeasureCache::<()>::default();
+        let text = Arc::new(AttributedText::default());
+        let options = TextOptions::default();
+        let boxed = Size::new(Points(10.0), Points(10.0));
+        let layout = || TextLayout(Arc::new(()));
+        let key = |hash| MeasureCache::<()>::laid_key(hash, boxed);
+        // One generation of keys fills it; another pushes it to the older one.
+        let n = MeasureCache::<()>::LAYOUTS as u64;
+        for hash in (0..n).chain(10_000..10_000 + n) {
+            cache.insert_laid(hash, boxed, &text, &options, layout());
+        }
+        assert!(cache.laid.contains_key(&key(10_000 + n - 1)));
+        assert!(cache.laid_previous.contains_key(&key(0)));
+        // Overwriting a layout of the full current generation takes no new place.
+        cache.insert_laid(10_000, boxed, &text, &options, layout());
+        assert_eq!(
+            (cache.laid.len(), cache.laid_previous.len()),
+            (n as usize, n as usize)
+        );
+        assert!(
+            cache.laid_previous.contains_key(&key(0)),
+            "the older generation stands"
+        );
+        // A new key does push it out, from both generations.
+        cache.insert_laid(20_000, boxed, &text, &options, layout());
+        assert_eq!(
+            (cache.laid.len(), cache.laid_previous.len()),
+            (1, n as usize)
+        );
+        assert!(!cache.laid_previous.contains_key(&key(0)));
+        assert!(!cache.laid.contains_key(&key(0)));
+    }
+
+    #[test]
+    fn a_size_overwritten_in_a_full_generation_keeps_the_older_ones() {
+        let mut cache = MeasureCache::<()>::default();
+        let size = Size::new(Points(1.0), Points(1.0));
+        // One generation of keys fills it; another pushes it to the older one.
+        let n = MeasureCache::<()>::GENERATION as u64;
+        for hash in (0..n).chain(10_000..10_000 + n) {
+            cache.insert(hash, None, size);
+        }
+        assert_eq!(
+            (cache.current.len(), cache.previous.len()),
+            (n as usize, n as usize)
+        );
+        // Overwriting a size of the full current generation takes no new place.
+        cache.insert(10_000, None, Size::new(Points(2.0), Points(2.0)));
+        assert_eq!(
+            (cache.current.len(), cache.previous.len()),
+            (n as usize, n as usize)
+        );
+        assert!(
+            cache
+                .previous
+                .contains_key(&MeasureCache::<()>::key(0, None)),
+            "the older generation stands"
+        );
+        // A new key does push it out. Checked without `get`: a hit there
+        // promotes its key and pushes the generation out by itself.
+        cache.insert(20_000, None, size);
+        assert_eq!((cache.current.len(), cache.previous.len()), (1, n as usize));
+        assert!(
+            !cache
+                .previous
+                .contains_key(&MeasureCache::<()>::key(1, None))
+        );
+    }
 
     #[test]
     fn shared_prepared_states_match_their_text_and_stay_bounded() {
@@ -3998,7 +4262,7 @@ impl TextGeometry {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     static GEOMETRY: std::cell::RefCell<Option<TextGeometry>> =
         const { std::cell::RefCell::new(None) };
 }

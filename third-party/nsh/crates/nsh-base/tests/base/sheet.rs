@@ -85,6 +85,57 @@ fn a_bottom_sheet_can_be_swiped_closed() {
     app.wait_for("text:requests:1").unwrap();
 }
 
+/// A sheet that can be swiped closed, with a list index inside: a view that
+/// claims the touches that go down on it (blocking native gestures, as
+/// `onResponderGrant` returning true does). This holds the headless runner
+/// to the contract; the platforms' pans are checked by
+/// `nsh-platform-ios/tests/sheet/Swipe.test.tsx`,
+/// `nsh-platform-android/tests/sheet-index.test.tsx` and
+/// `nsh-platform-web/tests/sheet-index`.
+#[component]
+fn IndexScreen() -> impl IntoElement {
+    let open = signal(true);
+    let requests = signal(0);
+    view()
+        .child(text(move || format!("requests:{}", requests.get())))
+        .child(
+            sheet()
+                .open(move || Some(open.get()))
+                .close_on_swipe(true)
+                .on_open_change(move |_: &nsh_base::SheetEvent| {
+                    requests.update(|n| *n += 1);
+                    open.set(false);
+                })
+                .child(
+                    view()
+                        .h(px(260.0))
+                        .child(view().h(px(44.0)).child(text("Sheet body")))
+                        .child(
+                            view()
+                                .test_id("index")
+                                .h(px(200.0))
+                                .claim_touches(TouchClaim::on_start())
+                                .keep_touches(true),
+                        ),
+                ),
+        )
+}
+
+#[test]
+fn a_drag_on_a_blocking_responder_inside_does_not_move_the_sheet() {
+    let mut app = start::<IndexScreen>();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+    app.drag(
+        "id:index",
+        point(px(0.0), px(150.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+    app.wait_for("text:requests:0").unwrap();
+    app.wait_for("Sheet body").unwrap();
+}
+
 #[test]
 fn a_short_drag_returns_without_a_close_request() {
     let mut app = start::<SwipeScreen>();

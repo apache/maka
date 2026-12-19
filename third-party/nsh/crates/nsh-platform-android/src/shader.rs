@@ -60,6 +60,8 @@ use nsh_core::{
     geometry::{Points, size},
     shader::{ShaderInput, ShaderLayer},
 };
+#[cfg(feature = "shader")]
+use nsh_engine::shader::VulkanGuard;
 use nsh_engine::shader::{Frame, PixelFormat, Renderer, ShaderView};
 use rustc_hash::FxHashMap;
 
@@ -88,6 +90,9 @@ pub(crate) struct Shaders {
     /// The views asked about each frame ([`out_of_sight`]), kept for the
     /// allocation.
     asked: Vec<i32>,
+    /// Shared Android Vulkan crash guard (`files/nsh/vulkan-guard.json`).
+    #[cfg(feature = "shader")]
+    vulkan_guard: Option<Arc<VulkanGuard>>,
 }
 
 /// A page or a dialog coming or going: when its view's transition clock
@@ -151,10 +156,27 @@ impl Shaders {
         unavailable
     }
 
+    /// Sets the process-wide Android Vulkan crash guard before any device opens.
+    #[cfg(feature = "shader")]
+    pub(crate) fn set_vulkan_guard(&mut self, guard: Option<Arc<VulkanGuard>>) {
+        self.vulkan_guard = guard;
+    }
+
     fn renderer(&mut self) -> Option<&Renderer> {
         // Android's ARGB_8888 is R, G, B, A in memory, premultiplied.
+        #[cfg(feature = "shader")]
+        let guard = self.vulkan_guard.clone();
         self.renderer
-            .get_or_insert_with(|| Renderer::new(PixelFormat::Rgba))
+            .get_or_insert_with(|| {
+                #[cfg(feature = "shader")]
+                {
+                    Renderer::new_with_vulkan_guard(PixelFormat::Rgba, guard)
+                }
+                #[cfg(not(feature = "shader"))]
+                {
+                    Renderer::new(PixelFormat::Rgba)
+                }
+            })
             .as_ref()
     }
 

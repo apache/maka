@@ -1,8 +1,8 @@
 ---
 title: 无障碍
 description: 让应用配合 VoiceOver 和 TalkBack 使用：标签、角色、状态、值、自定义操作、分组与隐藏、播报与焦点、文字大小以及减少动态效果。
-order: 48
-group: ui
+order: 120
+group: interaction
 ---
 
 # 无障碍
@@ -13,7 +13,7 @@ NSH 用原生视图渲染，所以平台的辅助技术（iOS 和 Mac Catalyst �
 
 - **文本会被朗读。** 文本元素是一个无障碍元素，标签就是它的文字。没有标签的视图会朗读其内部的文字。
 - **文本里的链接和行内视图可以逐个到达。** 在 iOS 和 macOS 的 VoiceOver 下，文本中每个可按压的片段（嵌套的 `<Text onPress>`、Markdown 链接）各是一个链接，激活即按下它，用链接转子可在链接间跳转；文本里的每个行内视图各是一个元素，在句中它所在的位置被读到。在 iOS 上，给了标签、角色或自身带按压的文本仍是一个元素。
-- **可按压视图是元素。** 带按压或长按处理函数（`.on_press`、`onPress`）的视图默认是无障碍元素，激活它（在 VoiceOver 或 TalkBack 下双击）就会按下它。
+- **可按压视图是元素。** 带按压或长按处理函数（`.on_press`、`onPress`）的视图默认是无障碍元素，激活它（在 VoiceOver 或 TalkBack 下双击）就会按下它。如果这些按压另有途径可以到达（例如应用自己绘制、按下即放置光标的文本区域），`.accessible(false)`（`accessible={false}`）让这个视图不再是元素，它里面的内容仍会被读到。
 - **输入框是文本框**，带有占位文字、值和键盘。
 - **文字跟随用户的大小设置。** 见[文字大小](#文字大小)。
 
@@ -346,6 +346,8 @@ view()
 
 带标签的容器仍是容器：`"list"`、`"listbox"`、`"group"`、`"toolbar"`、`"radiogroup"`、`"tablist"`、`"navigation"`、`"region"` 或 `"dialog"` 的标签是读屏进入时念出的名字，里面的元素仍然一个个读到。VoiceOver 还会告诉用户列表从哪里开始、到哪里结束。只有要整体朗读时，才把容器设为无障碍元素。
 
+按钮作为一个元素朗读，和网页一样，按钮里的内容只用于呈现。`"button"` 角色的视图（或可按压的视图）把里面的文字读作自己的名字；设置了 `accessibilityLabel` 时，名字就是这个标签，里面的文字不再朗读。嵌套在里面的按钮仍是各自独立的元素。所以在包含其他按钮的可点击卡片上，要么不设标签，让里面的文字作为名字，要么把用户需要听到的内容都写进标签。
+
 隐藏没有信息量的东西：装饰性图片、分隔线、旁边文字已经表达了同样意思的图标。
 
 ```tsx
@@ -360,7 +362,7 @@ view()
 
 | 成员 | 说明 |
 |---|---|
-| `screenReaderEnabled()` | VoiceOver 或 TalkBack 是否在运行（响应式）。 |
+| `screenReaderEnabled()` | 是否有读屏在运行（响应式）：VoiceOver、TalkBack，以及 Windows 上设置了系统读屏标志的读屏（讲述人、NVDA、JAWS）。 |
 | `reduceMotion()` | 用户是否要求减少动态效果（响应式）。 |
 | `announce(message)` | 屏幕阅读器朗读 `message`。 |
 | `setAccessibilityFocus(ref)` | 把屏幕阅读器的焦点移到某个视图。 |

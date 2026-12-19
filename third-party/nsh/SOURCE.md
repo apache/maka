@@ -20,7 +20,7 @@
 # Native Shell (NSH)
 
 This directory contains NSH from [`longbridge/nsh`](https://github.com/longbridge/nsh),
-synchronized through revision `5d7c37b268119ba23f282ad4245dc8bb477836a0`.
+synchronized through revision `ff39f3a8a2796f3ceb03630dbbc7d1678e08a181` (0.10.0).
 The original import came from `M4n5ter/nsh`, branch
 `tui/terminal-backend`, at `de176695240d550f2b303643b8019146c7989e7f`.
 
@@ -37,15 +37,11 @@ the KaTeX fonts into `OUT_DIR/katex.pack.zst` at build time from the external
 Original licenses, source, resources, tests and independent workspaces retain
 their attribution.
 
-The terminal module (`readOnly`, `palette`, `cursorBlink`,
-`TerminalEmulator::screen_size`), its exports and terminal regression tests
-are synchronized from `longbridge/nsh#6306`
-(`2b84d4ffbb7bb771761f6c16cfcbed74b8adc407`) and `longbridge/nsh#6358`
-(`f1b8cadd37c8bcbaebf7d66b0ade9a625a904294`). Scrolling `Terminal` back to
-the bottom on user input (keys, text, paste, and active IME composition) while
-viewing scrollback is cherry-picked from `longbridge/nsh#6812`
-(`1a0bde480fdd113c23e0eeaf425d22f582325e79`). Other modules
-remain at their individual recorded revisions.
+Scrolling `Terminal` back to the bottom on user input (keys, text, paste, and
+active IME composition) while viewing scrollback is cherry-picked from
+`longbridge/nsh#6812` (`1a0bde480fdd113c23e0eeaf425d22f582325e79`). Earlier
+backports (`#6306`, `#6358`) are now part of the synced upstream baseline
+`ff39f3a8a`. Other modules remain at their individual recorded revisions.
 
 ## Upstream integration
 
@@ -81,7 +77,7 @@ keeping aliases or older implementations.
 The iOS shell links [`nsh-system-controls` 0.2.0](https://crates.io/crates/nsh-system-controls/0.2.0)
 (revision `3d984f8e4168a101c70ef0860537c8d8621edae4`) via the source-only
 manifest patch in `third-party/nsh-system-controls` (bumping its NSH
-dependency requirements from `0.8` to `0.9` until an official `0.9` release
+dependency requirements from `0.8` to `0.10` until an official `0.10` release
 publishes). Its Cargo dependencies share the host's vendored NSH types; the UI
 compiler and runtime register the extension's own module.
 

@@ -1,7 +1,7 @@
 ---
 title: Building a platform
 description: "Bring Native Shell apps to a platform of your own: the engine, mount batches, text and input a backend implements, the nsh command line's external targets, and the WeChat Mini Program platform as a worked example."
-order: 17
+order: 120
 group: platforms
 ---
 

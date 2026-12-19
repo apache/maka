@@ -190,7 +190,7 @@ impl std::fmt::Debug for Control {
     }
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The request of this thread (one thread per request).
     static REQUEST: RefCell<Option<Arc<Control>>> = const { RefCell::new(None) };
 }

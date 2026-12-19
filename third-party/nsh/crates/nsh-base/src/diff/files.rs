@@ -190,8 +190,9 @@ pub(crate) struct FileSection {
     /// What the ref and the header are told (`collapsed` aside).
     file: DiffFile,
     model: DiffModel,
-    old: String,
-    new: String,
+    /// Its old and new texts, as byte ranges of the joined texts.
+    old: Range<usize>,
+    new: Range<usize>,
     /// Its hunks' headers, in its texts.
     headers: Vec<Header>,
     /// Its first line in the joined old text.
@@ -259,6 +260,12 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
         if !new.is_empty() {
             out.segments.1.push(Segment::new(new_at, &new, syntax));
         }
+        let old_bytes = out.old.len()..out.old.len() + old.len();
+        let new_bytes = out.new.len()..out.new.len() + new.len();
+        let (old_lines, new_lines) = (
+            model::line_starts(&old).len(),
+            model::line_starts(&new).len(),
+        );
         append(&mut out.old, &old);
         append(&mut out.new, &new);
         let first_hunk = hunks.len();
@@ -290,11 +297,11 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
             new_at,
             header_at,
             model,
-            old,
-            new,
+            old: old_bytes,
+            new: new_bytes,
         };
-        old_at += model::line_starts(&section.old).len();
-        new_at += model::line_starts(&section.new).len();
+        old_at += old_lines;
+        new_at += new_lines;
         header_at += file.hunks.len();
         if out.path.is_none() {
             out.path = path;
@@ -363,6 +370,31 @@ impl Files {
             .map(|at| self.sections[at].file.index as usize)
     }
 
+    /// Each file's path and its lines in `side`'s joined text of `total`
+    /// lines, in order.
+    pub(crate) fn lines(
+        &self,
+        side: DiffSide,
+        total: usize,
+    ) -> impl Iterator<Item = (&str, Range<usize>)> {
+        let at = move |section: &FileSection| match side {
+            DiffSide::Old => section.old_at,
+            DiffSide::New => section.new_at,
+        };
+        self.sections.iter().enumerate().map(move |(i, section)| {
+            let end = self.sections.get(i + 1).map_or(total, at);
+            (
+                section.file.path.as_str(),
+                at(section)..end.max(at(section)),
+            )
+        })
+    }
+
+    /// The path of file `index`.
+    pub(crate) fn path(&self, index: usize) -> Option<&str> {
+        self.sections.get(index).map(|f| f.file.path.as_str())
+    }
+
     /// How many files there are.
     pub(crate) fn count(&self) -> usize {
         self.sections.len()
@@ -370,7 +402,7 @@ impl Files {
 
     /// The rows: each file's (its header first when `headers`), unless it
     /// is collapsed, moved into the joined texts.
-    pub(crate) fn rows(&self, layout: Layout, headers: bool) -> Vec<Row> {
+    pub(crate) fn rows(&self, old: &str, new: &str, layout: Layout, headers: bool) -> Vec<Row> {
         let mut rows = Vec::new();
         for (i, f) in self.sections.iter().enumerate() {
             if headers {
@@ -386,8 +418,13 @@ impl Files {
                 headers: f.headers.clone(),
             };
             let first_hunk = f.file.first_hunk as usize;
-            let file_rows =
-                layout::rows(&f.model, &f.old, &f.new, &options, &Expansions::default());
+            let file_rows = layout::rows(
+                &f.model,
+                &old[f.old.clone()],
+                &new[f.new.clone()],
+                &options,
+                &Expansions::default(),
+            );
             rows.extend(file_rows.into_iter().map(|row| match row {
                 Row::Line {
                     old,
@@ -716,7 +753,7 @@ Binary files a/logo.png and b/logo.png differ
         let joined = join(PATCH, None, false);
         let mut files = Files::default();
         files.set(joined.sections);
-        let rows = files.rows(Layout::Unified, true);
+        let rows = files.rows(&joined.old, &joined.new, Layout::Unified, true);
         assert_eq!(rows[0], Row::File { file: 0 });
         assert_eq!(file_row(&rows, 1), Some(10));
         assert_eq!(file_row(&rows, 2), Some(14));
@@ -747,14 +784,14 @@ Binary files a/logo.png and b/logo.png differ
         assert_eq!(files.set_collapsed("a.rs", Some(true)), None);
         assert_eq!(files.collapsed_file_of_hunk(1).as_deref(), Some("a.rs"));
         assert_eq!(files.collapsed_file_of_hunk(2), None);
-        let rows = files.rows(Layout::Unified, true);
+        let rows = files.rows(&joined.old, &joined.new, Layout::Unified, true);
         assert_eq!(&rows[..2], &[Row::File { file: 0 }, Row::File { file: 1 }]);
         assert_eq!(rows.len(), 6);
         // Without headers there is no header row.
         files.set_collapsed("a.rs", Some(false));
         assert!(
             !files
-                .rows(Layout::Split, false)
+                .rows(&joined.old, &joined.new, Layout::Split, false)
                 .contains(&Row::File { file: 0 })
         );
         assert_eq!(files.set_collapsed("missing", None), None);

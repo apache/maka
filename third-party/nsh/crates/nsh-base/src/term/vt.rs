@@ -250,33 +250,74 @@ fn runs(row: &Row) -> TerminalLine {
     TerminalLine::new(out)
 }
 
+fn push_scrollback_row(scrollback: &mut VecDeque<Row>, max_scrollback: usize, row: Row) -> Row {
+    if max_scrollback == 0 {
+        return row;
+    }
+    let spare = if scrollback.len() == max_scrollback {
+        scrollback.pop_front().unwrap_or_default()
+    } else {
+        Row::new()
+    };
+    scrollback.push_back(row);
+    spare
+}
+
+/// Resizes `grid` to `cols` by `rows`, keeping rows up to cursor row `y`.
+/// When `scrollback` is `Some`, top rows pushed off the screen go into it.
+fn resize_grid(
+    grid: &mut Vec<Row>,
+    y: &mut usize,
+    cols: usize,
+    rows: usize,
+    mut scrollback: Option<(&mut VecDeque<Row>, usize)>,
+) {
+    for row in grid.iter_mut() {
+        resize_row(row, cols);
+    }
+    // Shrinking keeps the rows up to the cursor: those above go to the
+    // scrollback, as terminals do.
+    while grid.len() > rows {
+        if *y + 1 < grid.len() && grid.last().is_some_and(is_blank) {
+            grid.pop();
+        } else {
+            let row = grid.remove(0);
+            if let Some((history, max)) = &mut scrollback {
+                push_scrollback_row(history, *max, row);
+            }
+            *y = y.saturating_sub(1);
+        }
+    }
+    while grid.len() < rows {
+        grid.push(blank(cols, TerminalStyle::default()));
+    }
+    debug_assert!(
+        grid.iter().all(|row| wide_cells_intact(row)),
+        "a resize split a wide character"
+    );
+}
+
 impl State {
     fn resize(&mut self, cols: usize, rows: usize) {
+        let (cols, rows) = (cols.max(1), rows.max(1));
         if cols == self.cols && rows == self.rows {
             return;
         }
-        for row in self.screen.iter_mut() {
-            resize_row(row, cols);
-        }
-        // Shrinking keeps the rows up to the cursor: those above go to the
-        // scrollback, as terminals do.
-        while self.screen.len() > rows {
-            if self.y + 1 < self.screen.len() && self.screen.last().is_some_and(is_blank) {
-                self.screen.pop();
-            } else {
-                let row = self.screen.remove(0);
-                self.push_scrollback(row);
-                self.y = self.y.saturating_sub(1);
-            }
-        }
-        while self.screen.len() < rows {
-            self.screen.push(blank(cols, TerminalStyle::default()));
-        }
-        if let Some((primary, _)) = &mut self.primary {
-            for row in primary.iter_mut() {
-                resize_row(row, cols);
-            }
-            primary.resize(rows, blank(cols, TerminalStyle::default()));
+        let active_scrollback = self
+            .primary
+            .is_none()
+            .then_some((&mut self.scrollback, self.max_scrollback));
+        resize_grid(&mut self.screen, &mut self.y, cols, rows, active_scrollback);
+        if let Some((primary, saved)) = &mut self.primary {
+            resize_grid(
+                primary,
+                &mut saved.y,
+                cols,
+                rows,
+                Some((&mut self.scrollback, self.max_scrollback)),
+            );
+            saved.x = saved.x.min(cols - 1);
+            saved.y = saved.y.min(rows - 1);
         }
         self.cols = cols;
         self.rows = rows;
@@ -285,10 +326,6 @@ impl State {
         self.x = self.x.min(cols - 1);
         self.y = self.y.min(rows - 1);
         self.wrap_pending = false;
-        debug_assert!(
-            self.screen.iter().all(|row| wide_cells_intact(row)),
-            "a resize split a wide character"
-        );
     }
 
     /// Checks, in debug builds, that row `y` holds no orphaned half of a
@@ -304,16 +341,10 @@ impl State {
     /// Keeps the departing row and returns a spare one for the screen.
     /// While history is growing there is no spare yet.
     fn push_scrollback(&mut self, row: Row) -> Row {
-        if self.primary.is_some() || self.max_scrollback == 0 {
+        if self.primary.is_some() {
             return row;
         }
-        let spare = if self.scrollback.len() == self.max_scrollback {
-            self.scrollback.pop_front().unwrap_or_default()
-        } else {
-            Row::new()
-        };
-        self.scrollback.push_back(row);
-        spare
+        push_scrollback_row(&mut self.scrollback, self.max_scrollback, row)
     }
 
     /// A line feed at the lower margin. Only a region starting at the
@@ -570,6 +601,7 @@ impl Perform for State {
             }
             0x09 => {
                 self.x = ((self.x / 8 + 1) * 8).min(self.cols - 1);
+                self.wrap_pending = false;
             }
             0x0a..=0x0c => self.linefeed(),
             0x0d => {
@@ -677,6 +709,7 @@ impl Perform for State {
                 }
                 self.top = top;
                 self.x = 0;
+                self.wrap_pending = false;
             }
             'S' => self.scroll_up_no_scrollback(n),
             'T' => self.scroll_down(n),
@@ -722,6 +755,7 @@ impl Perform for State {
                 self.linefeed();
             }
             ([], b'M') => {
+                self.wrap_pending = false;
                 if self.y == self.top {
                     self.scroll_down(1);
                 } else {
@@ -904,6 +938,159 @@ mod tests {
         t.feed(b"a0\r\na1\r\na2\r\na3\r\na4");
         assert_eq!(screen(&t), ["a1", "a2", "a3", "a4"]);
         assert_eq!(t.line_count(), 4);
+    }
+
+    #[test]
+    fn shrinking_on_alternate_screen_preserves_primary_rows_and_scrollback() {
+        let mut t = term(6, 10);
+        t.feed(b"row0\r\nrow1\r\nrow2\r\nrow3\r\nrow4\r\nrow5\r\nrow6\r\nrow7\r\nrow8\r\nrow9");
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 4, row: 9 }));
+
+        t.feed(b"\x1b[?1049h");
+        t.feed(b"alt0\r\nalt1\r\nalt2\r\nalt3\r\nalt4\r\nalt5\r\nalt6\r\nalt7\r\nalt8\r\nalt9");
+        t.resize(TerminalSize::new(6, 4));
+
+        // While on the alternate screen, its own departing rows stay out of
+        // scrollback while the primary screen's top rows move into scrollback.
+        assert_eq!(screen(&t), ["alt6", "alt7", "alt8", "alt9"]);
+        assert_eq!(t.line_count(), 10);
+        let history: Vec<String> = (0..6).map(|i| t.line(i).text()).collect();
+        assert_eq!(history, ["row0", "row1", "row2", "row3", "row4", "row5"]);
+
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(screen(&t), ["row6", "row7", "row8", "row9"]);
+        assert_eq!(t.line_count(), 10);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 4, row: 3 }));
+        t.feed(b"!");
+        assert_eq!(screen(&t), ["row6", "row7", "row8", "row9!"]);
+    }
+
+    #[test]
+    fn shrinking_on_alternate_screen_pops_trailing_blanks_before_scrolling_primary() {
+        let mut t = term(6, 8);
+        t.feed(b"row0\r\nrow1\r\nrow2");
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 4, row: 2 }));
+
+        t.feed(b"\x1b[?1049h");
+        // Shrinking to 5 rows only drops trailing blank rows below saved.y.
+        t.resize(TerminalSize::new(6, 5));
+        assert_eq!(t.line_count(), 5);
+
+        // Shrinking further to 2 rows drops the remaining blanks first, then
+        // moves only row0 into scrollback and decrements saved.y by 1.
+        t.resize(TerminalSize::new(6, 2));
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(screen(&t), ["row1", "row2"]);
+        assert_eq!(t.line_count(), 3);
+        assert_eq!(t.line(0).text(), "row0");
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 4, row: 1 }));
+    }
+
+    #[test]
+    fn shrinking_on_alternate_screen_clamps_saved_cursor_and_respects_bounds() {
+        // Narrowing + shrinking then growing keeps saved.x/saved.y clamped to
+        // the intermediate minimum and keeps wide cells intact.
+        let mut t = term(8, 6);
+        t.feed("abcdef\r\n中文字\r\n123456".as_bytes());
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 6, row: 2 }));
+        t.feed(b"\x1b[?1049h");
+        t.resize(TerminalSize::new(3, 2));
+        t.resize(TerminalSize::new(8, 4));
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(after(&mut t, ""), ["中", "123", "", ""]);
+        assert_eq!(t.line_count(), 5);
+        assert_eq!(t.line(0).text(), "abc");
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 2, row: 1 }));
+
+        // Minimal / zero row resize clamps cleanly to a 1-row screen.
+        let mut t = term(6, 5);
+        t.feed(b"r0\r\nr1\r\nr2\r\nr3\r\nr4");
+        t.feed(b"\x1b[?1049h");
+        t.resize(TerminalSize::new(6, 0));
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(screen(&t), ["r4"]);
+        assert_eq!(t.line_count(), 5);
+        let history: Vec<String> = (0..4).map(|i| t.line(i).text()).collect();
+        assert_eq!(history, ["r0", "r1", "r2", "r3"]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 2, row: 0 }));
+
+        // Respects max_scrollback cap and zero scrollback.
+        let mut t = VtEmulator::new(TerminalSize::new(6, 4), 1);
+        t.feed(b"a\r\nb\r\nc\r\nd\x1b[?1049h");
+        t.resize(TerminalSize::new(6, 2));
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(screen(&t), ["c", "d"]);
+        assert_eq!(t.line_count(), 3);
+        assert_eq!(t.line(0).text(), "b");
+
+        let mut t = VtEmulator::new(TerminalSize::new(6, 4), 0);
+        t.feed(b"a\r\nb\r\nc\r\nd\x1b[?1049h");
+        t.resize(TerminalSize::new(6, 2));
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(screen(&t), ["c", "d"]);
+        assert_eq!(t.line_count(), 2);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 1 }));
+    }
+
+    #[test]
+    fn shrinking_on_alternate_screen_1047_preserves_primary_rows() {
+        let mut t = term(6, 5);
+        t.feed(b"r0\r\nr1\r\nr2\r\nr3\r\nr4");
+        t.feed(b"\x1b[?1047h\x1b[1;2H");
+        t.resize(TerminalSize::new(6, 2));
+        t.feed(b"\x1b[?1047l");
+        assert_eq!(screen(&t), ["r3", "r4"]);
+        assert_eq!(t.line_count(), 5);
+        let history: Vec<String> = (0..3).map(|i| t.line(i).text()).collect();
+        assert_eq!(history, ["r0", "r1", "r2"]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 0 }));
+    }
+
+    #[test]
+    fn insert_line_clears_wrap_pending() {
+        let mut t = term(4, 3);
+        t.feed(b"abcd\x1b[LX");
+        assert_eq!(screen(&t), ["X", "abcd", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 0 }));
+    }
+
+    #[test]
+    fn delete_line_clears_wrap_pending() {
+        let mut t = term(4, 3);
+        t.feed(b"abcd\x1b[MX");
+        assert_eq!(screen(&t), ["X", "", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 0 }));
+    }
+
+    #[test]
+    fn reverse_index_clears_wrap_pending() {
+        // Moving up within the screen.
+        let mut t = term(4, 3);
+        t.feed(b"\r\nabcd\x1bMX");
+        assert_eq!(screen(&t), ["   X", "abcd", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
+
+        // At the top margin, scrolling down also clears wrap_pending.
+        let mut t = term(4, 3);
+        t.feed(b"abcd\x1bMX");
+        assert_eq!(screen(&t), ["   X", "abcd", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
+    }
+
+    #[test]
+    fn tab_clears_wrap_pending() {
+        let mut t = term(4, 2);
+        t.feed(b"abcd\tX");
+        assert_eq!(screen(&t), ["abcX", ""]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
+    }
+
+    #[test]
+    fn sgr_preserves_wrap_pending() {
+        let mut t = term(4, 2);
+        t.feed(b"abcd\x1b[31mX");
+        assert_eq!(screen(&t), ["abcd", "X"]);
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 1, row: 1 }));
     }
 
     #[test]

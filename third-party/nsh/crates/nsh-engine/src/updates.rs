@@ -10,7 +10,8 @@
 //! - `trying.nshpkg`: `next.nshpkg` once a launch starts it, until it
 //!   proves healthy (it then becomes `current.nshpkg`) or fails (it is
 //!   deleted). Still there at a launch, the run before never proved
-//!   healthy (the process crashed): it is deleted and the app goes back.
+//!   healthy (the process crashed, or its engine or main thread hung
+//!   until it was ended): it is deleted and the app goes back.
 //!   A download during the trial writes `next.nshpkg` without touching it;
 //! - `current.nshpkg`: the package that last proved healthy;
 //! - `trust/`: the trust store's state (accepted builds, revocations);
@@ -21,7 +22,10 @@
 //!   share `trust/`, keyed by their own ids, which never are the app's.
 //!
 //! [`launch`] picks what a packaged app's launcher runs; any failure there
-//! runs the shipped bundle. A package runs with the shipped app's id, URL
+//! runs the shipped bundle. A package that needs more than the app offers
+//! (its host profile, [`crate::host_profile()`]: a Rust nshm or a runtime part
+//! the app's build lacks) does not run either, but stays installed: a later
+//! build of the app may run it. A package runs with the shipped app's id, URL
 //! schemes and trusted paths, its own declared capabilities granted at most
 //! what the shipped app declares, and `nsh/updater` reads the shipped
 //! app's update configuration ([`Bundle::updater_config`]).
@@ -39,7 +43,9 @@ use std::{
     },
 };
 
-use nsh_package::{ApiVersion, PackageReceipt, PublicKey, TrustStore, VerifiedPackage};
+use nsh_package::{
+    ApiVersion, HostProfile, PackageReceipt, PublicKey, TrustStore, VerifiedPackage,
+};
 
 use crate::{AppError, Bundle, BundleCode, LoadedPackage, Policy, Trial};
 pub use crate::{ExtensionCode, LaunchedExtension, UnloadedExtension};
@@ -109,13 +115,20 @@ impl Launch {
 /// newer signed package from its updates when its `nsh.json` trusts
 /// package roots (`"updater": { "packages": { "roots": [...] } }`) and
 /// `support_dir` is its engine's [`crate::EngineConfig::support_dir`].
-/// Never fails: any problem with a package is
+/// `host` is what the app offers packages: [`crate::host_profile()`] of the
+/// UI sets its engines serve; a package (or extension) needing more does
+/// not run. Never fails: any problem with a package is
 /// logged and the shipped bundle runs.
-pub fn launch(shipped: Bundle, resources: &Path, support_dir: Option<&Path>) -> Launch {
+pub fn launch(
+    shipped: Bundle,
+    resources: &Path,
+    support_dir: Option<&Path>,
+    host: &HostProfile,
+) -> Launch {
     let assets = resources.join("assets");
     let config = std::fs::read(assets.join(nsh_updater::CONFIG_ASSET)).ok();
     let mut shipped = shipped;
-    let mut launch = match package_to_run(&mut shipped, config, support_dir) {
+    let mut launch = match package_to_run(&mut shipped, config, support_dir, host) {
         Some(run) => Launch {
             bundle: run.bundle,
             assets: run.assets,
@@ -131,6 +144,7 @@ pub fn launch(shipped: Bundle, resources: &Path, support_dir: Option<&Path>) -> 
         &mut launch.bundle,
         Some(&resources.join(ASSETS).join(EXTENSIONS)),
         support_dir,
+        host,
     );
     launch
 }
@@ -149,12 +163,13 @@ pub struct PackageRun {
 
 /// [`launch`] for a launcher that reads its resources itself (Android's,
 /// from the APK): `config` is the shipped `nsh-updater.json`, which
-/// `shipped` gets as its [`Bundle::updater_config`]. `None`: the shipped
-/// bundle runs.
+/// `shipped` gets as its [`Bundle::updater_config`]; `host` as for
+/// [`launch`]. `None`: the shipped bundle runs.
 pub fn package_to_run(
     shipped: &mut Bundle,
     config: Option<Vec<u8>>,
     support_dir: Option<&Path>,
+    host: &HostProfile,
 ) -> Option<PackageRun> {
     // `nsh/updater` reads the shipped configuration, whatever runs.
     shipped.updater_config = config.map(Arc::from);
@@ -163,7 +178,7 @@ pub fn package_to_run(
         shipped.app_id.as_deref(),
     )?;
     let dir = updates_dir(support_dir?, &update.app_id);
-    let chosen = choose(&dir, &update)?;
+    let chosen = choose(&dir, &update, host)?;
     let app = chosen.loaded.app.clone();
     log::info!(
         "running package {} {} (build {}), shipped build {}",
@@ -258,7 +273,7 @@ struct Chosen {
 }
 
 /// The launch decision (module docs).
-fn choose(dir: &Path, shipped: &Shipped) -> Option<Chosen> {
+fn choose(dir: &Path, shipped: &Shipped, host: &HostProfile) -> Option<Chosen> {
     let (next, trying, current) = (dir.join(NEXT), dir.join(TRYING), dir.join(CURRENT));
     if !next.exists() && !trying.exists() && !current.exists() {
         return None;
@@ -273,15 +288,15 @@ fn choose(dir: &Path, shipped: &Shipped) -> Option<Chosen> {
     let packages = dir.join(PACKAGES);
     if trying.exists() {
         log::warn!(
-            "updates: the package started last never ran {}s without a fatal error; it is \
-             deleted and the app goes back",
+            "updates: the package started last never ran {}s without a fatal error, its \
+             main thread answering; it is deleted and the app goes back",
             crate::TRIAL_PERIOD.as_secs()
         );
         remove(&trying);
     }
     let mut chosen = None;
     if next.exists() {
-        match open(&trust, &next, &packages, shipped) {
+        match open(&trust, &next, &packages, shipped, host) {
             Ok(loaded) => match std::fs::rename(&next, &trying) {
                 Ok(()) => {
                     let trial = PackageTrial {
@@ -298,21 +313,27 @@ fn choose(dir: &Path, shipped: &Shipped) -> Option<Chosen> {
                 }
                 Err(err) => log::error!("updates: cannot start the package's trial: {err}"),
             },
-            Err(err) => {
+            Err(Refused::Incompatible(err)) => {
+                log::warn!("updates: the downloaded package does not run on this build: {err}");
+            }
+            Err(Refused::Invalid(err)) => {
                 log::warn!("updates: downloaded package refused: {err}");
                 remove(&next);
             }
         }
     }
     if chosen.is_none() && current.exists() {
-        match open(&trust, &current, &packages, shipped) {
+        match open(&trust, &current, &packages, shipped, host) {
             Ok(loaded) => {
                 chosen = Some(Chosen {
                     loaded,
                     trial: None,
                 })
             }
-            Err(err) => {
+            Err(Refused::Incompatible(err)) => {
+                log::warn!("updates: the installed package does not run on this build: {err}");
+            }
+            Err(Refused::Invalid(err)) => {
                 log::warn!("updates: the installed package does not run: {err}");
                 remove(&current);
             }
@@ -332,20 +353,25 @@ fn choose(dir: &Path, shipped: &Shipped) -> Option<Chosen> {
 
 /// Verifies the package at `path` for the shipped app and extracts its
 /// assets: refused unless it is the app's, newer than the shipped build
-/// and runs here (`TrustStore::verify`).
+/// and runs here (`TrustStore::verify`, and `host` meets what it needs).
+/// Only a package this build does not meet the needs of is
+/// [`Refused::Incompatible`]: a later build may run it.
 fn open(
     trust: &TrustStore,
     path: &Path,
     packages: &Path,
     shipped: &Shipped,
-) -> Result<LoadedPackage, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    host: &HostProfile,
+) -> Result<LoadedPackage, Refused<String>> {
+    let bytes =
+        std::fs::read(path).map_err(|e| Refused::Invalid(format!("{}: {e}", path.display())))?;
     // The header's claims are checked before anything is extracted.
     let package = trust
         .verify(&bytes, crate::BYTECODE_VERSION)
-        .map_err(|e| e.to_string())?;
-    check_app(&package.app, shipped)?;
-    crate::unpack_verified_package(package, packages)
+        .map_err(|e| Refused::Invalid(e.to_string()))?;
+    check_app(&package.app, shipped).map_err(Refused::Invalid)?;
+    crate::runs_on(&package, host).map_err(|e| Refused::Incompatible(e.to_string()))?;
+    crate::unpack_verified_package(package, packages).map_err(Refused::Invalid)
 }
 
 fn check_app(app: &nsh_package::App, shipped: &Shipped) -> Result<(), String> {
@@ -372,14 +398,16 @@ fn remove(path: &Path) {
 /// Verifies a downloaded package as [`launch`] will (`nsh/updater`'s
 /// `downloadPackage`): signed by a release key one of `roots` certifies,
 /// for app `app_id`, newer than `newer_than` (the running build) and the
-/// builds accepted before, for this runtime. Accepts nothing and extracts
-/// nothing; `dir` is the app's [`updates_dir`]. Returns its app.
+/// builds accepted before, for this runtime and what `host` (the app's
+/// [`crate::host_profile()`]) offers. Accepts nothing and extracts nothing;
+/// `dir` is the app's [`updates_dir`]. Returns its app.
 pub fn verify_download(
     file: &Path,
     dir: &Path,
     app_id: &str,
     roots: &[String],
     newer_than: u64,
+    host: &HostProfile,
 ) -> Result<nsh_package::App, String> {
     let roots = roots
         .iter()
@@ -405,6 +433,7 @@ pub fn verify_download(
             package.app.id, extension.host
         ));
     }
+    crate::runs_on(&package, host).map_err(|e| e.to_string())?;
     Ok(package.app)
 }
 
@@ -412,10 +441,12 @@ pub fn verify_download(
 /// `downloadExtension`): signed by a release key one of `roots` (the app's
 /// `extensions.roots`) certifies, extension `id` of the app whose update
 /// configuration is `config`, for an API it offers, this runtime and
-/// capabilities within `policy` (the running app's), newer than
-/// `newer_than` (the installed build) and the builds of `id` accepted
-/// before. Accepts nothing and extracts nothing; `dir` is the app's
-/// [`updates_dir`]. Returns its app.
+/// capabilities within `policy` (the running app's), what `host` (the
+/// app's [`crate::host_profile()`]) offers, newer than `newer_than` (the
+/// installed build) and the builds of `id` accepted before. Accepts nothing
+/// and extracts nothing; `dir` is the app's [`updates_dir`]. Returns its
+/// app.
+#[allow(clippy::too_many_arguments, reason = "each says what is checked")]
 pub fn verify_extension_download(
     file: &Path,
     dir: &Path,
@@ -424,6 +455,7 @@ pub fn verify_extension_download(
     policy: &Policy,
     roots: &[String],
     newer_than: u64,
+    host: &HostProfile,
 ) -> Result<nsh_package::App, String> {
     let config = nsh_updater::Config::parse(config).map_err(|e| e.to_string())?;
     let extensions = config
@@ -442,6 +474,7 @@ pub fn verify_extension_download(
         api: extensions.api,
         roots,
         policy: policy.clone(),
+        profile: host.clone(),
     };
     let trust = host.trust(dir)?;
     let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -521,12 +554,18 @@ impl Trial for PackageTrial {
 /// left to be undone at the next launch when the app fails. Never fails:
 /// what does not verify is logged and skipped. [`launch`] calls it; a
 /// launcher that reads its resources itself calls it after
-/// [`package_to_run`].
-pub fn extensions_to_run(bundle: &mut Bundle, shipped: Option<&Path>, support_dir: Option<&Path>) {
+/// [`package_to_run`]. `host` as for [`launch`]: an extension needing more
+/// is listed as installed but not run.
+pub fn extensions_to_run(
+    bundle: &mut Bundle,
+    shipped: Option<&Path>,
+    support_dir: Option<&Path>,
+    host: &HostProfile,
+) {
     let Some(host) = bundle
         .updater_config
         .as_deref()
-        .and_then(|config| Host::read(config, bundle))
+        .and_then(|config| Host::read(config, bundle, host))
     else {
         return;
     };
@@ -594,12 +633,14 @@ struct Host {
     roots: Vec<PublicKey>,
     /// What the running app may reach: an extension declares at most this.
     policy: Policy,
+    /// What the app offers packages: an extension needs at most this.
+    profile: HostProfile,
 }
 
 impl Host {
     /// `None` when the app runs no extensions, or its configuration is not
     /// for the bundle's app.
-    fn read(config: &[u8], bundle: &Bundle) -> Option<Host> {
+    fn read(config: &[u8], bundle: &Bundle, profile: &HostProfile) -> Option<Host> {
         let config = nsh_updater::Config::parse(config).ok()?;
         let extensions = config.extensions.as_ref()?;
         if bundle.app_id.as_deref().is_some_and(|id| id != config.id) {
@@ -620,6 +661,7 @@ impl Host {
                 .filter_map(|root| PublicKey::from_base64(root).ok())
                 .collect(),
             policy: bundle.policy.clone(),
+            profile: profile.clone(),
         })
     }
 
@@ -633,14 +675,15 @@ impl Host {
     }
 }
 
-/// Why an extension package does not run.
+/// Why a package does not run.
 #[derive(Debug)]
-enum Refused {
+enum Refused<T = UnloadedExtension> {
     /// It cannot run here, ever: deleted.
     Invalid(String),
-    /// Signed for this app, but not for its API, this runtime or its
-    /// capabilities: kept installed and listed, as a later app may run it.
-    Incompatible(UnloadedExtension),
+    /// Signed for this app, but not for its API, this runtime, its
+    /// capabilities or what the app's build offers: kept installed (an
+    /// extension listed), as a later app may run it.
+    Incompatible(T),
 }
 
 impl std::fmt::Display for Refused {
@@ -652,11 +695,20 @@ impl std::fmt::Display for Refused {
     }
 }
 
+impl std::fmt::Display for Refused<String> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::Invalid(reason) | Refused::Incompatible(reason) => f.write_str(reason),
+        }
+    }
+}
+
 /// Verifies `bytes` as an extension of `host`: signed by a release key
 /// the extension roots certify for its id (not revoked, not older than a
 /// build accepted before), its `extension` field naming this app, an API
-/// the app's accepts, a runtime this one is, and capabilities within the
-/// app's. `id`: the id it must have (its directory's).
+/// the app's accepts, a runtime this one is, what the app offers and
+/// capabilities within the app's. `id`: the id it must have (its
+/// directory's).
 fn verify_extension(
     trust: &TrustStore,
     bytes: &[u8],
@@ -722,6 +774,9 @@ fn verify_extension(
             "it needs the app's extension API {}, the app offers {}",
             extension.api, host.api
         )));
+    }
+    if let Err(unmet) = crate::runs_on(&package, &host.profile) {
+        return Err(incompatible(unmet.to_string()));
     }
     if let Some(json) = &package.capabilities {
         let (declared, dropped) = nsh_core::access::Capabilities::from_json_lenient(json)
@@ -816,8 +871,8 @@ fn choose_extension(
     let (next, trying, current) = (dir.join(NEXT), dir.join(TRYING), dir.join(CURRENT));
     if trying.exists() {
         log::warn!(
-            "extensions: {id}'s build started last never ran {}s without a fatal error; it \
-             is deleted and the extension goes back",
+            "extensions: {id}'s build started last never ran {}s without a fatal error, its \
+             main thread answering; it is deleted and the extension goes back",
             crate::TRIAL_PERIOD.as_secs()
         );
         remove(&trying);
@@ -1078,21 +1133,24 @@ mod tests {
         }
 
         fn package(&self, id: &str, build_number: u64) -> Vec<u8> {
-            let contents = Contents {
-                app: nsh_package::App {
+            self.package_needing(id, build_number, &[])
+        }
+
+        /// Build `build_number` of app `id`, needing each Rust nshm of
+        /// `needs` (crate, lowest version).
+        fn package_needing(&self, id: &str, build_number: u64, needs: &[(&str, &str)]) -> Vec<u8> {
+            let contents = Contents::new(
+                nsh_package::App {
                     id: id.into(),
                     name: "App".into(),
                     version: format!("1.0.{build_number}"),
                     build: build_number,
                 },
-                capabilities: Some(serde_json::json!({ "clipboard": true })),
-                source: format!("globalThis.build = {build_number};"),
-                bytecode: None,
-                source_map: None,
-                assets: vec![("a.txt".into(), build_number.to_string().into_bytes())],
-                min_runtime: None,
-                extension: None,
-            };
+                format!("globalThis.build = {build_number};"),
+            )
+            .capabilities(serde_json::json!({ "clipboard": true }))
+            .asset("a.txt", build_number.to_string().into_bytes());
+            let contents = requiring(contents, needs);
             let cert = if id == ID {
                 self.cert.clone()
             } else {
@@ -1135,17 +1193,96 @@ mod tests {
         AppError::new(AppErrorKind::Load, "Error: boom")
     }
 
+    /// An app on this runtime that links no Rust nshm and has no optional
+    /// parts: it meets every package that needs nothing more.
+    fn any_host() -> HostProfile {
+        HostProfile::new(nsh_package::RUNTIME_VERSION)
+    }
+
+    /// An app build that links the nshm `acme-ui` 0.3.1.
+    fn acme_host() -> HostProfile {
+        any_host().link(nsh_package::LinkedNshm::new("acme-ui", "0.3.1"))
+    }
+
+    /// `contents`, also requiring each (crate, version) of `needs`.
+    fn requiring(contents: Contents, needs: &[(&str, &str)]) -> Contents {
+        needs.iter().fold(contents, |contents, (name, version)| {
+            contents.require(*name, nsh_package::NshmRequirement::new(*version))
+        })
+    }
+
+    #[test]
+    fn a_download_needing_more_than_the_app_offers_waits_and_the_installed_one_runs() {
+        let (keys, dir) = (Keys::new(), temp("unmet-next"));
+        put(&dir, CURRENT, &keys.package(ID, 2));
+        put(
+            &dir,
+            NEXT,
+            &keys.package_needing(ID, 3, &[("acme-ui", "0.4.0")]),
+        );
+        let chosen = choose(&dir, &keys.shipped(1), &acme_host()).unwrap();
+        assert_eq!(chosen.loaded.app.build, 2);
+        assert!(chosen.trial.is_none());
+        // Kept, not started: a later build of the app may run it.
+        assert!(dir.join(NEXT).exists() && !dir.join(TRYING).exists());
+        let newer = any_host().link(nsh_package::LinkedNshm::new("acme-ui", "0.4.2"));
+        let chosen = choose(&dir, &keys.shipped(1), &newer).unwrap();
+        assert_eq!(chosen.loaded.app.build, 3);
+        assert!(chosen.trial.is_some());
+    }
+
+    #[test]
+    fn an_installed_package_needing_more_than_the_app_offers_runs_the_shipped_bundle() {
+        let (keys, dir) = (Keys::new(), temp("unmet-current"));
+        put(
+            &dir,
+            CURRENT,
+            &keys.package_needing(ID, 2, &[("acme-ui", "0.3.0")]),
+        );
+        assert_eq!(
+            chosen_build(&choose(&dir, &keys.shipped(1), &acme_host())),
+            Some(2)
+        );
+        // A build without the nshm, or with an older one: the shipped
+        // bundle runs, and the package stays installed.
+        let older = any_host().link(nsh_package::LinkedNshm::new("acme-ui", "0.2.9"));
+        for host in [any_host(), older] {
+            assert!(choose(&dir, &keys.shipped(1), &host).is_none());
+            assert!(dir.join(CURRENT).exists());
+        }
+        assert_eq!(
+            chosen_build(&choose(&dir, &keys.shipped(1), &acme_host())),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn a_download_needing_more_than_the_app_offers_is_refused() {
+        let (keys, dir) = (Keys::new(), temp("unmet-download"));
+        let roots = [keys.root.public().to_base64()];
+        let file = dir.join("next.nshpkg.part");
+        put(
+            &dir,
+            "next.nshpkg.part",
+            &keys.package_needing(ID, 3, &[("acme-ui", "0.3.0")]),
+        );
+        let err = verify_download(&file, &dir, ID, &roots, 2, &any_host()).unwrap_err();
+        assert!(err.contains("`acme-ui` 0.3.0"), "{err}");
+        let app = verify_download(&file, &dir, ID, &roots, 2, &acme_host()).unwrap();
+        assert_eq!(app.build, 3);
+    }
+
     #[test]
     fn nothing_downloaded_runs_the_shipped_bundle() {
         let (keys, dir) = (Keys::new(), temp("none"));
-        assert!(choose(&dir, &keys.shipped(1)).is_none());
+        assert!(choose(&dir, &keys.shipped(1), &any_host()).is_none());
     }
 
     #[test]
     fn a_new_package_runs_on_trial_and_is_installed_once_healthy() {
         let (keys, dir) = (Keys::new(), temp("healthy"));
         put(&dir, NEXT, &keys.package(ID, 2));
-        let chosen = choose(&dir, &keys.shipped(1));
+        let chosen = choose(&dir, &keys.shipped(1), &any_host());
         assert_eq!(chosen_build(&chosen), Some(2));
         let chosen = chosen.unwrap();
         assert!(dir.join(TRYING).exists() && !dir.join(NEXT).exists());
@@ -1160,7 +1297,7 @@ mod tests {
         assert!(!dir.join(NEXT).exists() && !dir.join(TRYING).exists());
         assert!(dir.join(CURRENT).exists());
         // Installed: the next launch runs it, off trial.
-        let again = choose(&dir, &keys.shipped(1)).unwrap();
+        let again = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
         assert_eq!(again.loaded.app.build, 2);
         assert!(again.trial.is_none());
         // Accepted: build 1 would now be refused.
@@ -1173,9 +1310,12 @@ mod tests {
         let (keys, dir) = (Keys::new(), temp("crash"));
         put(&dir, CURRENT, &keys.package(ID, 2));
         put(&dir, NEXT, &keys.package(ID, 3));
-        assert_eq!(chosen_build(&choose(&dir, &keys.shipped(1))), Some(3));
+        assert_eq!(
+            chosen_build(&choose(&dir, &keys.shipped(1), &any_host())),
+            Some(3)
+        );
         // The process died before the trial ended: it is still on trial.
-        let rolled_back = choose(&dir, &keys.shipped(1));
+        let rolled_back = choose(&dir, &keys.shipped(1), &any_host());
         assert_eq!(chosen_build(&rolled_back), Some(2));
         assert!(!dir.join(NEXT).exists() && !dir.join(TRYING).exists());
         // Only the running package's assets are kept.
@@ -1185,17 +1325,39 @@ mod tests {
         assert_eq!(kept.len(), 1);
     }
 
+    /// The engine refusing a package for its requirements fails its trial
+    /// (`script.rs`): the package is deleted and the next launch runs the
+    /// installed one, even on a build that meets it, so no launch retries it.
+    #[test]
+    fn a_package_the_engine_finds_unmet_fails_its_trial() {
+        let (keys, dir) = (Keys::new(), temp("unmet"));
+        put(&dir, CURRENT, &keys.package(ID, 2));
+        put(
+            &dir,
+            NEXT,
+            &keys.package_needing(ID, 3, &[("acme-ui", "0.3.0")]),
+        );
+        let chosen = choose(&dir, &keys.shipped(1), &acme_host()).unwrap();
+        assert_eq!(chosen.loaded.app.build, 3);
+        chosen.trial.unwrap().failed(&fatal());
+        assert!(!dir.join(NEXT).exists() && !dir.join(TRYING).exists());
+        assert_eq!(
+            chosen_build(&choose(&dir, &keys.shipped(1), &acme_host())),
+            Some(2)
+        );
+    }
+
     #[test]
     fn a_fatal_error_deletes_the_package() {
         let (keys, dir) = (Keys::new(), temp("fatal"));
         put(&dir, NEXT, &keys.package(ID, 2));
-        let chosen = choose(&dir, &keys.shipped(1)).unwrap();
+        let chosen = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
         let trial = chosen.trial.unwrap();
         trial.failed(&fatal());
         trial.healthy();
         assert!(!dir.join(NEXT).exists() && !dir.join(TRYING).exists());
         assert!(!dir.join(CURRENT).exists());
-        assert!(choose(&dir, &keys.shipped(1)).is_none());
+        assert!(choose(&dir, &keys.shipped(1), &any_host()).is_none());
     }
 
     #[test]
@@ -1213,7 +1375,10 @@ mod tests {
         ] {
             let dir = temp(name);
             put(&dir, NEXT, &bytes);
-            assert!(choose(&dir, &keys.shipped(1)).is_none(), "{name}");
+            assert!(
+                choose(&dir, &keys.shipped(1), &any_host()).is_none(),
+                "{name}"
+            );
             assert!(!dir.join(NEXT).exists(), "{name}");
         }
     }
@@ -1222,9 +1387,12 @@ mod tests {
     fn a_newer_app_replaces_the_installed_package() {
         let (keys, dir) = (Keys::new(), temp("newer-app"));
         put(&dir, CURRENT, &keys.package(ID, 2));
-        assert_eq!(chosen_build(&choose(&dir, &keys.shipped(1))), Some(2));
+        assert_eq!(
+            chosen_build(&choose(&dir, &keys.shipped(1), &any_host())),
+            Some(2)
+        );
         // The app was updated to build 2 (or later): it runs its own.
-        assert!(choose(&dir, &keys.shipped(2)).is_none());
+        assert!(choose(&dir, &keys.shipped(2), &any_host()).is_none());
         assert!(!dir.join(CURRENT).exists());
     }
 
@@ -1232,13 +1400,16 @@ mod tests {
     fn an_older_download_than_the_installed_package_is_refused() {
         let (keys, dir) = (Keys::new(), temp("older"));
         put(&dir, NEXT, &keys.package(ID, 3));
-        choose(&dir, &keys.shipped(1))
+        choose(&dir, &keys.shipped(1), &any_host())
             .unwrap()
             .trial
             .unwrap()
             .healthy();
         put(&dir, NEXT, &keys.package(ID, 2));
-        assert_eq!(chosen_build(&choose(&dir, &keys.shipped(1))), Some(3));
+        assert_eq!(
+            chosen_build(&choose(&dir, &keys.shipped(1), &any_host())),
+            Some(3)
+        );
         assert!(!dir.join(NEXT).exists());
     }
 
@@ -1246,12 +1417,15 @@ mod tests {
     fn a_download_during_a_trial_waits_for_the_next_launch() {
         let (keys, dir) = (Keys::new(), temp("during"));
         put(&dir, NEXT, &keys.package(ID, 2));
-        let trial = choose(&dir, &keys.shipped(1)).unwrap().trial.unwrap();
+        let trial = choose(&dir, &keys.shipped(1), &any_host())
+            .unwrap()
+            .trial
+            .unwrap();
         put(&dir, NEXT, &keys.package(ID, 3));
         trial.healthy();
         let trust = keys.shipped(1).trust(&dir).unwrap();
         assert_eq!(trust.accepted_build(ID), Some(2));
-        let next = choose(&dir, &keys.shipped(1)).unwrap();
+        let next = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
         assert_eq!(next.loaded.app.build, 3);
         assert!(next.trial.is_some());
     }
@@ -1262,13 +1436,13 @@ mod tests {
         let roots = [keys.root.public().to_base64()];
         let file = dir.join("next.nshpkg.part");
         put(&dir, "next.nshpkg.part", &keys.package(ID, 3));
-        let app = verify_download(&file, &dir, ID, &roots, 2).unwrap();
+        let app = verify_download(&file, &dir, ID, &roots, 2, &any_host()).unwrap();
         assert_eq!(app.build, 3);
-        assert!(verify_download(&file, &dir, ID, &roots, 3).is_err());
-        assert!(verify_download(&file, &dir, "com.example.other", &roots, 2).is_err());
+        assert!(verify_download(&file, &dir, ID, &roots, 3, &any_host()).is_err());
+        assert!(verify_download(&file, &dir, "com.example.other", &roots, 2, &any_host()).is_err());
         let other = [Keys::new().root.public().to_base64()];
-        assert!(verify_download(&file, &dir, ID, &other, 2).is_err());
-        assert!(verify_download(&file, &dir, ID, &[], 2).is_err());
+        assert!(verify_download(&file, &dir, ID, &other, 2, &any_host()).is_err());
+        assert!(verify_download(&file, &dir, ID, &[], 2, &any_host()).is_err());
         let trust = keys.shipped(1).trust(&dir).unwrap();
         assert_eq!(trust.accepted_build(ID), None);
     }
@@ -1308,7 +1482,7 @@ mod tests {
             });
 
         assert!(shipped.main_window.is_some());
-        let launched = launch(shipped.clone(), &resources, Some(&data));
+        let launched = launch(shipped.clone(), &resources, Some(&data), &any_host());
         assert_eq!(launched.package.as_ref().map(|a| a.build), Some(2));
         let bundle = &launched.bundle;
         assert_eq!(bundle.links, shipped.links);
@@ -1320,11 +1494,11 @@ mod tests {
         assert!(launched.assets.join("a.txt").exists());
 
         // Without a data directory, or roots, the shipped bundle runs.
-        let plain = launch(shipped.clone(), &resources, None);
+        let plain = launch(shipped.clone(), &resources, None, &any_host());
         assert!(plain.package.is_none() && plain.bundle.updater_config.is_some());
         assert_eq!(plain.assets, resources.join("assets"));
         let elsewhere = dir.join("other");
-        let shipped_only = launch(shipped, &elsewhere, Some(&data));
+        let shipped_only = launch(shipped, &elsewhere, Some(&data), &any_host());
         assert!(shipped_only.package.is_none() && shipped_only.bundle.updater_config.is_none());
     }
 
@@ -1349,6 +1523,8 @@ mod tests {
         host: &'a str,
         api: (u32, u32),
         capabilities: Option<serde_json::Value>,
+        /// The Rust nshm it needs (crate, lowest version).
+        needs: &'a [(&'a str, &'a str)],
     }
 
     impl Default for Ext<'_> {
@@ -1359,30 +1535,31 @@ mod tests {
                 host: ID,
                 api: (1, 2),
                 capabilities: None,
+                needs: &[],
             }
         }
     }
 
     impl Keys {
         fn extension(&self, ext: Ext<'_>) -> Vec<u8> {
-            let contents = Contents {
-                app: nsh_package::App {
+            let mut contents = Contents::new(
+                nsh_package::App {
                     id: ext.id.into(),
                     name: "Tools".into(),
                     version: format!("0.1.{}", ext.build),
                     build: ext.build,
                 },
-                capabilities: ext.capabilities,
-                source: format!("export default () => {};", ext.build),
-                bytecode: None,
-                source_map: None,
-                assets: vec![("a.txt".into(), ext.build.to_string().into_bytes())],
-                min_runtime: None,
-                extension: Some(nsh_package::Extension::new(
-                    ext.host,
-                    ApiVersion::new(ext.api.0, ext.api.1),
-                )),
-            };
+                format!("export default () => {};", ext.build),
+            )
+            .asset("a.txt", ext.build.to_string().into_bytes())
+            .extension(nsh_package::Extension::new(
+                ext.host,
+                ApiVersion::new(ext.api.0, ext.api.1),
+            ));
+            if let Some(capabilities) = ext.capabilities {
+                contents = contents.capabilities(capabilities);
+            }
+            contents = requiring(contents, ext.needs);
             build(&contents, &self.release, &self.cert).unwrap()
         }
 
@@ -1395,8 +1572,34 @@ mod tests {
                     declared: declared.map(|json| crate::parse_capabilities(json).unwrap()),
                     ..Policy::default()
                 },
+                profile: any_host(),
             }
         }
+    }
+
+    #[test]
+    fn an_extension_needing_more_than_the_app_offers_is_listed_not_run() {
+        let keys = extension_keys(&["com.example.app.*"]);
+        let mut host = keys.host((1, 4), None);
+        let dir = temp("ext-unmet");
+        let trust = host.trust(&dir).unwrap();
+        let needing = keys.extension(Ext {
+            needs: &[("acme-ui", "0.3.0")],
+            ..Ext::default()
+        });
+        let Err(Refused::Incompatible(unloaded)) =
+            verify_extension(&trust, &needing, Some(EXT), &host)
+        else {
+            panic!("an extension this build cannot run is incompatible, not invalid");
+        };
+        assert!(
+            unloaded.reason.contains("`acme-ui` 0.3.0"),
+            "{}",
+            unloaded.reason
+        );
+        assert_eq!((unloaded.id.as_str(), unloaded.build), (EXT, 2));
+        host.profile = acme_host();
+        assert!(verify_extension(&trust, &needing, Some(EXT), &host).is_ok());
     }
 
     #[test]
@@ -1532,7 +1735,8 @@ mod tests {
                 ..Ext::default()
             }),
         );
-        let err = verify_download(&dir.join("x.nshpkg"), &dir, ID, &roots, 1).unwrap_err();
+        let err =
+            verify_download(&dir.join("x.nshpkg"), &dir, ID, &roots, 1, &any_host()).unwrap_err();
         assert!(err.contains("extension"), "{err}");
         let trust = Shipped {
             app_id: ID.into(),
@@ -1544,9 +1748,10 @@ mod tests {
             &dir.join("x.nshpkg"),
             &dir.join(PACKAGES),
             &trust,
+            &any_host(),
         )
         .unwrap_err();
-        assert!(err.contains("extension"), "{err}");
+        assert!(err.to_string().contains("extension"), "{err}");
     }
 
     fn choose_ext(
@@ -1678,6 +1883,7 @@ mod tests {
                 &Policy::default(),
                 &roots,
                 newer_than,
+                &any_host(),
             )
         };
         let tools = ext_keys.extension(Ext::default());
@@ -1742,7 +1948,7 @@ mod tests {
         put(&updates, NEXT, &keys.package(ID, 2));
         let shipped = Bundle::source("1".into()).with_app_id(Some(ID));
 
-        let launched = launch(shipped.clone(), &resources, Some(&data));
+        let launched = launch(shipped.clone(), &resources, Some(&data), &any_host());
         assert_eq!(launched.package.as_ref().map(|a| a.build), Some(2));
         let ids: Vec<_> = launched
             .extensions()
@@ -1761,10 +1967,14 @@ mod tests {
 
         // Shipped again (an app relaunched, or one with an older copy):
         // the installed one stays.
-        let again = launch(shipped.clone(), &resources, Some(&data));
+        let again = launch(shipped.clone(), &resources, Some(&data), &any_host());
         assert_eq!(again.extensions().len(), 2);
         assert!(again.bundle.trial.is_none());
         // Without a data directory, none run.
-        assert!(launch(shipped, &resources, None).extensions().is_empty());
+        assert!(
+            launch(shipped, &resources, None, &any_host())
+                .extensions()
+                .is_empty()
+        );
     }
 }

@@ -196,6 +196,36 @@ fn the_keys_bring_the_item_they_reach_into_view() {
 }
 
 #[test]
+fn the_pointer_focuses_an_item_at_the_edge_without_scrolling() {
+    let mut app = start(nsh_testing::windowed_root::<LongMenu>(), 300.0);
+    app.press("id:open").unwrap();
+    app.wait_for("Item 1").unwrap();
+    // Item 9 ends at the viewport's bottom edge: a focus the platforms
+    // scroll into view (with their margin) would move the list under the
+    // still pointer, onto the next item, and on to the end.
+    let focuses = |app: &Headless| {
+        app.screen()
+            .commands()
+            .iter()
+            .filter(|(_, c)| matches!(c, Command::Focus | Command::FocusInPlace))
+            .map(|(_, c)| c.clone())
+            .collect::<Vec<_>>()
+    };
+    let before = focuses(&app).len();
+    app.hover("Item 9").unwrap();
+    assert_eq!(
+        focuses(&app)[before..],
+        [Command::FocusInPlace],
+        "the pointer's focus leaves the list where it is"
+    );
+    assert_eq!(scrolls(&app), 0);
+    // The keys go on from the item the pointer focused.
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:chose:Item 10").unwrap();
+}
+
+#[test]
 fn up_from_the_first_item_goes_around_and_scrolls_to_the_last() {
     choose(&["down", "up"], "Item 20");
 }

@@ -4,6 +4,8 @@ platform linux terminal
 tap id:case-mod-device-terminal
 expect OS: linux
 expect Idiom: terminal
+# With no status line the full height stays available.
+expect Bottom inset: 0
 expect Select: desktop
 prop id:bar desktop.windowDrag true
 covers [nsh] platform

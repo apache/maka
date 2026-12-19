@@ -70,11 +70,32 @@ pub struct UnknownClassAt {
 /// another app's, with an `nsh.json` of its own) are skipped; a module
 /// that does not parse is left to the type check.
 pub fn unknown_classes(dir: &Path, root: &Path) -> Result<Vec<UnknownClassAt>, crate::BundleError> {
+    Ok(check_jsx(dir, root, None)?.unknown_classes)
+}
+
+/// Static source diagnostics from one pass over the app's JSX files.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct JsxDiagnostics {
+    /// Classes absent from the app's theme and Tailwind.
+    pub unknown_classes: Vec<UnknownClassAt>,
+    /// WGSL sources rejected by the shader compiler.
+    pub invalid_shaders: Vec<crate::shaders::InvalidShaderAt>,
+}
+
+/// Checks the same files and theme as [`unknown_classes`]. Pass the core's
+/// [`nsh_core::shader::Shader::compile`] with feature `shader` to also check
+/// static shader sources without adding the compiler to other bundler users.
+pub fn check_jsx(
+    dir: &Path,
+    root: &Path,
+    compile: Option<nsh_core::shader::Compile>,
+) -> Result<JsxDiagnostics, crate::BundleError> {
     let theme = crate::bundle::class_theme(dir)?;
     let mut files = Vec::new();
     jsx_files(root, &mut files);
     files.sort();
-    let mut found = Vec::new();
+    let mut found = JsxDiagnostics::default();
     for path in files {
         let Ok(source) = crate::app_dir::read(&path) else {
             continue;
@@ -90,12 +111,15 @@ pub fn unknown_classes(dir: &Path, root: &Path) -> Result<Vec<UnknownClassAt>, c
         let rel = path.strip_prefix(dir).unwrap_or(&path);
         let rel = rel.to_string_lossy().replace('\\', "/");
         for u in check(&parsed.program, &source, &theme) {
-            found.push(UnknownClassAt {
+            found.unknown_classes.push(UnknownClassAt {
                 file: rel.clone(),
                 line: u.line,
                 column: u.column,
                 class: u.class,
             });
+        }
+        if let Some(compile) = compile {
+            crate::shaders::check(&parsed.program, &rel, compile, &mut found.invalid_shaders);
         }
     }
     Ok(found)

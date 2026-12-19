@@ -1,7 +1,7 @@
 ---
 title: OTA Updates
 description: "Deliver a packaged app's TSX as a signed package, to iOS and Android too, without a new app build: keys, releases from CI, the in-app flow, trial runs and rollback."
-order: 20.7
+order: 30
 group: delivery
 ---
 
@@ -38,8 +38,15 @@ the stores on iOS and Android, and through [App Updates](./app-updates.md) or th
 Each package names the lowest NSH runtime that runs it (`minRuntime`), by default the version of the `nsh` that
 published it, and an app with an older runtime is not offered it. Publish OTA releases with the `nsh` version the apps
 in the field were built with, or with `--min-runtime` when the TSX uses only what that runtime has ([Which runtimes run
-a package](./signed-packages.md#which-runtimes-run-a-package)). When the app needs a newer runtime, ship a new app
-build; the app below checks for a package first and for a new app when there is none.
+a package](./signed-packages.md#which-runtimes-run-a-package)). A package also names the Rust nshm it imports, at the
+versions `nsh.lock` pins, and the runtime parts it needs ([Native code a package
+needs](./signed-packages.md#native-code-a-package-needs)): apps that link an older version of such an nshm are not
+offered it. When the app needs a newer runtime, ship a new app build; the app below checks for a package first and for a new app when there
+is none.
+
+A package can also name the [native code it needs](./signed-packages.md#native-code-a-package-needs): Rust nshm at a
+lowest version, and optional runtime parts such as `plot`. An app whose build does not have them is not offered the
+package either, so a release that needs a newer nshm reaches only the app builds that link it.
 
 ## Set up once
 
@@ -132,6 +139,16 @@ limits what else they can do:
 
 `allowHttp` applies only to runtime feeds. `"url"`, `"github"` and `"channels"` stay HTTPS.
 
+### A service that chooses the package
+
+A server that picks a package for each app, rather than serving one manifest to every app, can make the same choice
+the app makes. The app's Rust side has its host profile (`host_profile()` of its platform crate): its runtime version,
+the Rust nshm it links with their versions, and its runtime parts. The profile serializes to JSON, so the app can
+send it with its request, and the server offers only a package the profile meets. A server written in Rust parses the
+profile as `nsh_updater::HostProfile` and compares it with an entry through
+`HostProfile::check(&entry.requirements())`, the rule the app and its launcher apply. The app still checks what it
+is offered, so a server that gets it wrong offers nothing the app runs.
+
 ### CI secrets
 
 Store the release key, its certificate and the update key as secrets of the repository that publishes the releases:
@@ -181,6 +198,26 @@ roots in `nsh.json`, then writes `dist/latest.json` with a `"package"` entry and
   }
 }
 ```
+
+When the package needs Rust nshm or runtime parts, the entry also carries them, under the names and in the shape of
+the package's header (they are left out when it needs none):
+
+```json
+"package": {
+  "version": "1.2.1",
+  "build": 13,
+  "url": "com.example.notes-13.nshpkg",
+  "sha256": "9f2c…",
+  "minRuntime": "0.4.0",
+  "requires": { "acme-ui": { "version": "0.3.0" }, "acme-charts": { "version": "1.1.0", "optional": true } },
+  "parts": ["plot"]
+}
+```
+
+`checkForPackage()` offers the package only when the app meets all of it, compared as the app compares the package
+itself before running it. A manifest offers one package, so an app that cannot run it is offered none until a release
+it can run. An entry without `requires` and `parts` needs neither: manifests written before these fields stay
+valid, and older runtimes ignore the fields and compare `minRuntime` only.
 
 The package's `url` is its file name, next to the manifest; `--base-url` puts it elsewhere. On GitHub, use the
 release's own `releases/download/<tag>` so publishing a newer release cannot move it. A release with only a
@@ -366,6 +403,10 @@ The packages live in the `updates` directory of the app's data directory (`proce
    `trying.nshpkg` and runs on trial. Refused, it is deleted.
 3. Otherwise `current.nshpkg` runs when it still verifies and its build is higher than the app's own; otherwise it is
    deleted.
+
+   A package that needs [native code](./signed-packages.md#native-code-a-package-needs) the app's build does not have
+   (an nshm, a newer version of one, a runtime part) is not run at either step but stays: a later build of the app may
+   run it.
 4. Otherwise the code the app was built with runs.
 
 The app always starts: any problem with a package is logged, and the next choice down runs.
@@ -375,12 +416,13 @@ most the capabilities the installed app declares.
 
 ### The trial
 
-A package on trial is healthy once it has run 10 seconds past its first frame, or when the user quits the app before
-then. It then becomes `current.nshpkg`, and its build is recorded as accepted. It fails when its code does not load
-(an exception at the top level of a module, for example) or its VM is stopped (a memory or time limit): it is
-deleted, and the next start runs what ran before. A crash or a forced quit during the trial leaves `trying.nshpkg`
-behind, which the next start deletes. An error thrown later, in an event handler for example, is reported as usual and
-does not end the trial.
+A package on trial is healthy once it has run 10 seconds past its first frame with the app's code and its UI thread
+still responding, or when the user quits the app before then. It then becomes `current.nshpkg`, and its build is
+recorded as accepted. It fails when its code does not load (an exception at the top level of a module, for example) or
+its VM is stopped (a memory or time limit): it is deleted, and the next start runs what ran before. A crash or a forced
+quit during the trial leaves `trying.nshpkg` behind, which the next start deletes. So does a UI that stops
+responding: the package never proves healthy, and once the app is ended the next start runs what ran before. An error
+thrown later, in an event handler for example, is reported as usual and does not end the trial.
 
 ### Rollback protection
 
@@ -396,6 +438,10 @@ fix, and [revoke](./signed-packages.md#revoke-keys-and-packages) the bad one if 
 - The manifest has no `"package"`: pass `--package` to `nsh update-manifest`.
 - The package's build is not higher than the code the app runs: `runningPackage()`, else the app's own `build`.
 - Its `minRuntime` is newer than the app's runtime: publish with the `nsh` the app was built with, or ship a new app.
+- The app's build lacks native code the package needs: an nshm it does not link, links at an older or incompatible
+  version, or a runtime part it was built without. The app logs a warning naming what is missing:
+  ``updates: not offering com.example.notes build 13: this host cannot run the package: …``. Ship a new app build,
+  or publish the package for what the apps in the field have.
 - On GitHub, the release is a draft or a prerelease, or a newer release without a package is the latest.
 
 It rejects, as `checkForUpdate` does, when the manifest cannot be fetched, is not signed by `publicKey`'s key, or is
@@ -416,6 +462,8 @@ The error starts with `package refused:` and says why:
 | `its build 13 is not newer than the app's 13` | Raise `build` |
 | `it is com.example.other, the app is com.example.notes` | The package is another app's |
 | `the package needs runtime 0.5.0 or newer; this runtime is 0.4.0` | Publish for the older runtime, or ship a new app |
+| ``this host cannot run the package: it needs `…` 0.4.0 or a compatible newer version; …`` | The app's build lacks [native code](./signed-packages.md#native-code-a-package-needs) the package needs (an nshm or a newer version of one): ship a new app, or build the package with the app's version locked in `nsh.lock` |
+| ``this host cannot run the package: it needs the runtime part `…`, which the host was built without`` | The app was built without that runtime part: ship a new app |
 
 A refused package leaves nothing behind and the app keeps running what it ran. An interrupted transfer keeps its
 partial file keyed to the package so the next `downloadPackage()` call resumes where it left off.
@@ -425,12 +473,15 @@ partial file keyed to the package so the next `downloadPackage()` call resumes w
 The launcher logs why, in the terminal or the platform's log: the unified log on macOS and iOS, under the app's id
 (Console, `log stream --predicate 'subsystem == "com.example.notes"'`;
 [A packaged app's logs](./dev-server-and-debugging.md#a-packaged-apps-logs)), `adb logcat` on Android. The first
-three lines below are warnings, logged on every platform; the last one is an info line, logged on Android:
+four lines below are warnings, logged on every platform; the last one is an info line, logged on Android. A package
+the app's build cannot run (the fourth line, or `the installed package does not run on this build`) is kept, not
+deleted:
 
 ```text
 updates: downloaded package refused: …
 updates: the package started last never ran 10s without a fatal error; it is deleted and the app goes back
 updates: the installed package does not run: its build 13 is not newer than the app's 20
+updates: the downloaded package does not run on this build: this host cannot run the package: …
 running package com.example.notes 1.2.1 (build 13), shipped build 12
 ```
 

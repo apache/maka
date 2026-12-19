@@ -116,6 +116,10 @@ mod nshm {
                 // SAFETY: the linker resolves each gate to the module's
                 // `nsh_have_*` or to `nsh_part_none`, both of this type.
                 $(unsafe { $gate(&mut registry) };)*
+                // Listed as linked only when a module is.
+                if !registry.provided().is_empty() {
+                    registry.defined_by(nsh_extra::__NSH_NATIVE_MODULE_CRATE);
+                }
                 registry
             }
         };

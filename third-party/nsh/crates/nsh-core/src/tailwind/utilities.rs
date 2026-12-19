@@ -883,6 +883,24 @@ impl Parts {
 
 // --- Values -----------------------------------------------------------------
 
+/// Unquotes a single quoted family name (`'Fira Code'` -> `Fira Code`),
+/// keeping quotes on comma-separated fallback stacks (`'JetBrains Mono',
+/// monospace`), names with commas or escapes (`'ACME, Inc'`, `"A\"B"`),
+/// and quoted CSS generic keywords (`"serif"`).
+fn unquote_single_family(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'"' | b'\'') && bytes[bytes.len() - 1] == bytes[0] {
+        let quote = bytes[0] as char;
+        let inner = &value[1..value.len() - 1];
+        if !inner.contains([quote, ',', '\\'])
+            && !crate::style::is_css_generic_keyword(inner.trim())
+        {
+            return inner;
+        }
+    }
+    value
+}
+
 /// `[...]` contents with `_` as spaces (`\_` stays an underscore).
 fn arbitrary(v: &str) -> Option<Cow<'_, str>> {
     let inner = v.strip_prefix('[')?.strip_suffix(']')?;
@@ -1422,9 +1440,9 @@ fn millis(v: &str) -> Option<f32> {
     match arbitrary(v) {
         Some(a) => {
             let a = a.trim();
-            if let Some(n) = a.strip_suffix("ms") {
+            if let Some(n) = crate::css::strip_unit(a, "ms") {
                 arbitrary_num(n)
-            } else if let Some(n) = a.strip_suffix('s') {
+            } else if let Some(n) = crate::css::strip_unit(a, "s") {
                 arbitrary_num(n).map(|s| s * 1000.0)
             } else {
                 arbitrary_num(a)
@@ -1434,21 +1452,39 @@ fn millis(v: &str) -> Option<f32> {
     }
 }
 
-/// A factor from a percentage step (`scale-150` = 1.5) or arbitrary.
-fn percent_factor(v: &str) -> Option<f32> {
-    match arbitrary(v) {
+/// A non-negative filter factor from a percentage step (`brightness-150` =
+/// 1.5) or arbitrary CSS amount (`[150%]`, `[1.5]`).
+/// CSS Filter Effects 1 §5 forbids negative filter amounts.
+fn non_negative_factor(v: &str) -> Option<f32> {
+    let factor = match arbitrary(v) {
         Some(a) => css::amount(&a),
         None => int(v).map(|n| n / 100.0),
-    }
+    }?;
+    (factor.is_finite() && factor >= 0.0).then_some(factor)
+}
+
+/// A unit-interval filter factor (`grayscale`, `invert`, `sepia`): rejects
+/// negative and non-finite amounts and clamps amounts over 100% to `1.0`,
+/// matching CSS Filter Effects 1 §5 and `css::filter`.
+fn unit_factor(v: &str) -> Option<f32> {
+    non_negative_factor(v).map(|n| n.min(1.0))
 }
 
 /// An opacity from a percentage (`opacity-50`, `opacity-2.5`) or
 /// arbitrary.
 fn opacity_factor(v: &str) -> Option<f32> {
-    match arbitrary(v) {
+    let factor = match arbitrary(v) {
         Some(a) => css::amount(&a),
         None => num(v).map(|n| n / 100.0),
-    }
+    }?;
+    factor.is_finite().then_some(factor)
+}
+
+/// A `backdrop-opacity` filter factor: accepts the same fractional percentage
+/// steps and arbitrary values as `opacity-*`, rejects negative and non-finite
+/// amounts, and clamps amounts over 100% to `1.0`.
+fn filter_opacity_factor(v: &str) -> Option<f32> {
+    opacity_factor(v).filter(|n| *n >= 0.0).map(|n| n.min(1.0))
 }
 
 /// A scale factor: a percentage step (`scale-95`) or arbitrary, with or
@@ -2131,6 +2167,11 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
             K::PointerEvents,
             PropertyValue::PointerEvents(Some(PointerEvents::Auto)),
         ),
+        // NSH's React Native value, for the view alone (not inherited).
+        "pointer-events-box-none" => Decl::Set(
+            K::PointerEvents,
+            PropertyValue::PointerEvents(Some(PointerEvents::BoxNone)),
+        ),
         // `user-select` of a text that says `auto` is its parent's: the
         // classes of the views around it reach it (`Core::rebuild_text`).
         "select-none" => Decl::Set(K::UserSelect, PropertyValue::OptBool(Some(false))),
@@ -2369,7 +2410,10 @@ static PREFIXES: &[(&str, Handler)] = &[
                 None => fraction(v)?,
             },
         };
-        one(setn(K::AspectRatio, r))
+        one(Decl::Set(
+            K::AspectRatio,
+            K::AspectRatio.number_value(r).ok()?,
+        ))
     }),
     // Flex and grid.
     ("flex", |t, v, _| {
@@ -2512,11 +2556,11 @@ static PREFIXES: &[(&str, Handler)] = &[
         }
         let a = arbitrary(v)?;
         if let Some(family) = arbitrary_hinted(&a, "family-name") {
-            return one(sets(K::FontFamily, family.trim_matches(['"', '\''])));
+            return one(sets(K::FontFamily, unquote_single_family(family)));
         }
         match arbitrary_num(&a) {
             Some(w) => one(setn(K::FontWeight, w)),
-            None => one(sets(K::FontFamily, a.trim_matches(['"', '\'']))),
+            None => one(sets(K::FontFamily, unquote_single_family(&a))),
         }
     }),
     ("text-shadow", |t, v, _| {
@@ -2863,13 +2907,13 @@ static PREFIXES: &[(&str, Handler)] = &[
     }),
     ("backdrop-blur", |t, v, _| blur(t, v, true)),
     ("backdrop-brightness", |_, v, _| {
-        one(filter(true, 1, Filter::Brightness(percent_factor(v)?)))
+        one(filter(true, 1, Filter::Brightness(non_negative_factor(v)?)))
     }),
     ("backdrop-contrast", |_, v, _| {
-        one(filter(true, 2, Filter::Contrast(percent_factor(v)?)))
+        one(filter(true, 2, Filter::Contrast(non_negative_factor(v)?)))
     }),
     ("backdrop-grayscale", |_, v, _| {
-        one(filter(true, 3, Filter::Grayscale(percent_factor(v)?)))
+        one(filter(true, 3, Filter::Grayscale(unit_factor(v)?)))
     }),
     ("backdrop-hue-rotate", |_, v, n| {
         one(filter(
@@ -2879,26 +2923,30 @@ static PREFIXES: &[(&str, Handler)] = &[
         ))
     }),
     ("backdrop-invert", |_, v, _| {
-        one(filter(true, 5, Filter::Invert(percent_factor(v)?)))
+        one(filter(true, 5, Filter::Invert(unit_factor(v)?)))
     }),
     ("backdrop-opacity", |_, v, _| {
-        one(filter(true, 6, Filter::Opacity(opacity_factor(v)?)))
+        one(filter(true, 6, Filter::Opacity(filter_opacity_factor(v)?)))
     }),
     ("backdrop-saturate", |_, v, _| {
-        one(filter(true, 7, Filter::Saturate(percent_factor(v)?)))
+        one(filter(true, 7, Filter::Saturate(non_negative_factor(v)?)))
     }),
     ("backdrop-sepia", |_, v, _| {
-        one(filter(true, 8, Filter::Sepia(percent_factor(v)?)))
+        one(filter(true, 8, Filter::Sepia(unit_factor(v)?)))
     }),
     ("blur", |t, v, _| blur(t, v, false)),
     ("brightness", |_, v, _| {
-        one(filter(false, 1, Filter::Brightness(percent_factor(v)?)))
+        one(filter(
+            false,
+            1,
+            Filter::Brightness(non_negative_factor(v)?),
+        ))
     }),
     ("contrast", |_, v, _| {
-        one(filter(false, 2, Filter::Contrast(percent_factor(v)?)))
+        one(filter(false, 2, Filter::Contrast(non_negative_factor(v)?)))
     }),
     ("grayscale", |_, v, _| {
-        one(filter(false, 3, Filter::Grayscale(percent_factor(v)?)))
+        one(filter(false, 3, Filter::Grayscale(unit_factor(v)?)))
     }),
     ("hue-rotate", |_, v, n| {
         one(filter(
@@ -2908,13 +2956,13 @@ static PREFIXES: &[(&str, Handler)] = &[
         ))
     }),
     ("invert", |_, v, _| {
-        one(filter(false, 5, Filter::Invert(percent_factor(v)?)))
+        one(filter(false, 5, Filter::Invert(unit_factor(v)?)))
     }),
     ("saturate", |_, v, _| {
-        one(filter(false, 6, Filter::Saturate(percent_factor(v)?)))
+        one(filter(false, 6, Filter::Saturate(non_negative_factor(v)?)))
     }),
     ("sepia", |_, v, _| {
-        one(filter(false, 7, Filter::Sepia(percent_factor(v)?)))
+        one(filter(false, 7, Filter::Sepia(unit_factor(v)?)))
     }),
     ("drop-shadow", |t, v, _| {
         if v == "none" && !t.drop_shadows.contains_key("none") {
@@ -3032,15 +3080,7 @@ static PREFIXES: &[(&str, Handler)] = &[
                 };
                 return part(Part::Spring(crate::style::spring_of(physics)?));
             }
-            None => {
-                let a = arbitrary(v)?;
-                let args = a.strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
-                let n: Vec<f32> = args.split(',').map(css::number).collect::<Option<_>>()?;
-                let [a, b, c, d] = n.as_slice() else {
-                    return None;
-                };
-                [*a, *b, *c, *d]
-            }
+            None => crate::style::cubic_bezier_function(&arbitrary(v)?)?,
         };
         part(Part::Ease(e))
     }),
@@ -3349,6 +3389,10 @@ fn blur(theme: &Theme, v: &str, backdrop: bool) -> Option<Vec<Decl>> {
             None => class_length(theme, &arbitrary(v)?)?,
         },
     };
+    // CSS Filter Effects 1 §5 forbids negative blur radii.
+    if !r.is_finite() || r < 0.0 {
+        return None;
+    }
     one(filter(backdrop, 0, Filter::Blur(px(r))))
 }
 
@@ -3501,6 +3545,13 @@ fn preset(keyframes: Keyframes) -> KeyframeAnimation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arbitrary_durations_read_their_unit_in_any_case() {
+        assert_eq!(millis("[300ms]"), Some(300.0));
+        assert_eq!(millis("[300MS]"), Some(300.0));
+        assert_eq!(millis("[0.3S]"), Some(300.0));
+    }
 
     /// The linear prefix scan the bucketed dispatch replaces.
     fn reference(theme: &Theme, utility: &str) -> Option<Vec<Decl>> {
@@ -3802,5 +3853,168 @@ mod tests {
             parse(&theme, "bg-[currentColor]/50"),
             Some(vec![Decl::SetCurrentColor(K::BackgroundColor, 0.5)])
         );
+    }
+
+    #[test]
+    fn rejects_negative_and_non_finite_filter_values() {
+        let theme = Theme::default();
+        for utility in [
+            "blur-[-4px]",
+            "blur-[-1rem]",
+            "blur-[calc(2px-6px)]",
+            "blur-[1e38rem]",
+            "blur-[NaNpx]",
+            "blur-[Infinitypx]",
+            "backdrop-blur-[-4px]",
+            "backdrop-blur-[-1rem]",
+            "backdrop-blur-[calc(2px-6px)]",
+            "backdrop-blur-[1e38rem]",
+            "brightness-[-50%]",
+            "brightness-[-1]",
+            "brightness-[NaN]",
+            "brightness-[Infinity]",
+            "backdrop-brightness-[-50%]",
+            "backdrop-brightness-[-1]",
+            "contrast-[-50%]",
+            "contrast-[-1]",
+            "backdrop-contrast-[-50%]",
+            "backdrop-contrast-[-1]",
+            "grayscale-[-50%]",
+            "grayscale-[-1]",
+            "backdrop-grayscale-[-50%]",
+            "backdrop-grayscale-[-1]",
+            "invert-[-50%]",
+            "invert-[-1]",
+            "backdrop-invert-[-50%]",
+            "backdrop-invert-[-1]",
+            "saturate-[-50%]",
+            "saturate-[-1]",
+            "backdrop-saturate-[-50%]",
+            "backdrop-saturate-[-1]",
+            "sepia-[-50%]",
+            "sepia-[-1]",
+            "backdrop-sepia-[-50%]",
+            "backdrop-sepia-[-1]",
+            "backdrop-opacity-[-50%]",
+            "backdrop-opacity-[-0.5]",
+            "backdrop-opacity-[NaN]",
+            "backdrop-opacity-[Infinity]",
+            "backdrop-opacity-1000000000000000000000000000000000000000",
+            "-blur-sm",
+            "-backdrop-blur-md",
+            "-brightness-50",
+            "-backdrop-brightness-50",
+            "-contrast-50",
+            "-backdrop-contrast-50",
+            "-grayscale-50",
+            "-backdrop-grayscale-50",
+            "-invert-50",
+            "-backdrop-invert-50",
+            "-saturate-50",
+            "-backdrop-saturate-50",
+            "-sepia-50",
+            "-backdrop-sepia-50",
+            "-backdrop-opacity-50",
+        ] {
+            assert_eq!(parse(&theme, utility), None, "{utility}");
+        }
+
+        let custom = Theme::from_json(r#"{ "blur": { "bad": -4, "": -2 } }"#).unwrap();
+        for utility in ["blur-bad", "backdrop-blur-bad", "blur", "backdrop-blur"] {
+            assert_eq!(parse(&custom, utility), None, "{utility}");
+        }
+    }
+
+    #[test]
+    fn clamps_unit_interval_filters_and_preserves_valid_filters() {
+        let theme = Theme::default();
+
+        // Unit-interval filters clamp values above 100% / 1.0 to 1.0.
+        for (utility, expected) in [
+            ("grayscale-150", filter(false, 3, Filter::Grayscale(1.0))),
+            ("grayscale-[200%]", filter(false, 3, Filter::Grayscale(1.0))),
+            ("grayscale-[1.5]", filter(false, 3, Filter::Grayscale(1.0))),
+            (
+                "backdrop-grayscale-150",
+                filter(true, 3, Filter::Grayscale(1.0)),
+            ),
+            (
+                "backdrop-grayscale-[200%]",
+                filter(true, 3, Filter::Grayscale(1.0)),
+            ),
+            ("invert-200", filter(false, 5, Filter::Invert(1.0))),
+            ("invert-[150%]", filter(false, 5, Filter::Invert(1.0))),
+            ("invert-[1.5]", filter(false, 5, Filter::Invert(1.0))),
+            ("backdrop-invert-200", filter(true, 5, Filter::Invert(1.0))),
+            (
+                "backdrop-invert-[150%]",
+                filter(true, 5, Filter::Invert(1.0)),
+            ),
+            ("sepia-150", filter(false, 7, Filter::Sepia(1.0))),
+            ("sepia-[200%]", filter(false, 7, Filter::Sepia(1.0))),
+            ("sepia-[1.5]", filter(false, 7, Filter::Sepia(1.0))),
+            ("backdrop-sepia-150", filter(true, 8, Filter::Sepia(1.0))),
+            ("backdrop-sepia-[200%]", filter(true, 8, Filter::Sepia(1.0))),
+            (
+                "backdrop-opacity-150",
+                filter(true, 6, Filter::Opacity(1.0)),
+            ),
+            (
+                "backdrop-opacity-[200%]",
+                filter(true, 6, Filter::Opacity(1.0)),
+            ),
+            (
+                "backdrop-opacity-[1.5]",
+                filter(true, 6, Filter::Opacity(1.0)),
+            ),
+            // Valid in-range unit-interval filters (including fractional backdrop-opacity).
+            ("grayscale-0", filter(false, 3, Filter::Grayscale(0.0))),
+            ("grayscale-50", filter(false, 3, Filter::Grayscale(0.5))),
+            ("invert-50", filter(false, 5, Filter::Invert(0.5))),
+            ("sepia-100", filter(false, 7, Filter::Sepia(1.0))),
+            (
+                "backdrop-opacity-2.5",
+                filter(true, 6, Filter::Opacity(0.025)),
+            ),
+            ("backdrop-opacity-50", filter(true, 6, Filter::Opacity(0.5))),
+            // Negative hue-rotate, >100% unbounded filters, and blur-none stay intact.
+            (
+                "-hue-rotate-45",
+                filter(false, 4, Filter::HueRotate(deg(-45.0))),
+            ),
+            (
+                "hue-rotate-[-45deg]",
+                filter(false, 4, Filter::HueRotate(deg(-45.0))),
+            ),
+            (
+                "-backdrop-hue-rotate-30",
+                filter(true, 4, Filter::HueRotate(deg(-30.0))),
+            ),
+            (
+                "backdrop-hue-rotate-[-90deg]",
+                filter(true, 4, Filter::HueRotate(deg(-90.0))),
+            ),
+            ("brightness-150", filter(false, 1, Filter::Brightness(1.5))),
+            (
+                "backdrop-brightness-150",
+                filter(true, 1, Filter::Brightness(1.5)),
+            ),
+            ("contrast-200", filter(false, 2, Filter::Contrast(2.0))),
+            (
+                "backdrop-contrast-200",
+                filter(true, 2, Filter::Contrast(2.0)),
+            ),
+            ("saturate-200", filter(false, 6, Filter::Saturate(2.0))),
+            (
+                "backdrop-saturate-200",
+                filter(true, 7, Filter::Saturate(2.0)),
+            ),
+            ("blur-none", filter(false, 0, Filter::Blur(px(0.0)))),
+            ("backdrop-blur-none", filter(true, 0, Filter::Blur(px(0.0)))),
+            ("blur-[0px]", filter(false, 0, Filter::Blur(px(0.0)))),
+            ("backdrop-blur-[0]", filter(true, 0, Filter::Blur(px(0.0)))),
+        ] {
+            assert_eq!(parse(&theme, utility), Some(vec![expected]), "{utility}");
+        }
     }
 }

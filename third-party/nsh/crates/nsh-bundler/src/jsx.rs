@@ -145,7 +145,7 @@ fn export_name(n: &ModuleExportName<'_>) -> String {
 }
 
 /// The primitives `program` imports: local name -> what its tag compiles to.
-fn imported_primitives(program: &Program<'_>) -> HashMap<String, Compiled> {
+pub(crate) fn imported_primitives(program: &Program<'_>) -> HashMap<String, Compiled> {
     let mut out = HashMap::new();
     for statement in &program.body {
         let Statement::ImportDeclaration(i) = statement else {
@@ -518,6 +518,8 @@ fn packable(name: &str) -> bool {
                 | "desktop"
                 | "web"
                 | "tooltip"
+                | "dragPreview"
+                | "canDrop"
                 | "selectionMenu"
                 | "panActivation"
         )
@@ -1032,7 +1034,19 @@ impl<'a> Compiler<'a, '_> {
             _ => true,
         });
         let opening = el.opening_element.unbox();
-        for attr in opening.attributes {
+        // Each attribute's name, for the spreads before it to leave out.
+        let names: Vec<Option<String>> = opening
+            .attributes
+            .iter()
+            .map(|attr| match attr {
+                JSXAttributeItem::Attribute(a) => match &a.name {
+                    JSXAttributeName::Identifier(id) => Some(id.name.to_string()),
+                    JSXAttributeName::NamespacedName(_) => None,
+                },
+                JSXAttributeItem::SpreadAttribute(_) => None,
+            })
+            .collect();
+        for (i, attr) in opening.attributes.into_iter().enumerate() {
             match attr {
                 JSXAttributeItem::Attribute(a) => {
                     let a = a.unbox();
@@ -1067,7 +1081,26 @@ impl<'a> Compiler<'a, '_> {
                     self.visit_expression(&mut e);
                     let spread = self.use_helper("spread");
                     let source = spread_source(e, g);
-                    body.push_str(&format!("{spread}({v}, {source});"));
+                    // A later attribute wins (JSX): the spread leaves its
+                    // name out, else the spread's effect, run again after
+                    // the attribute's, would set its own value over it.
+                    let mut later: Vec<&str> = names[i + 1..]
+                        .iter()
+                        .flatten()
+                        .map(String::as_str)
+                        .collect();
+                    later.sort_unstable();
+                    later.dedup();
+                    if later.is_empty() {
+                        body.push_str(&format!("{spread}({v}, {source});"));
+                    } else {
+                        let skip = later
+                            .iter()
+                            .map(|n| format!("{}: 1", quote(n)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        body.push_str(&format!("{spread}({v}, {source}, {{ {skip} }});"));
+                    }
                 }
             }
         }
@@ -2007,6 +2040,22 @@ mod tests {
         ] {
             assert!(code.contains(expected), "{expected}\n{code}");
         }
+    }
+
+    /// Attributes after a host spread win over it: the spread is told to
+    /// leave their names out; those before it are the spread's to set.
+    #[test]
+    fn host_spreads_leave_out_the_attributes_after_them() {
+        let code = flat(
+            &compile(
+                r#"import { View } from "nsh";
+            declare const props: { class?: string }, x: string;
+            export const a = <View testID="t" {...props} class={`own ${x}`} testID={x} />;"#,
+            )
+            .unwrap(),
+        );
+        let expected = r#"_$spread(__nsh_hv0, props, { "class": 1, "testID": 1 });"#;
+        assert!(code.contains(expected), "{expected}\n{code}");
     }
 
     #[test]

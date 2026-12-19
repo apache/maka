@@ -77,7 +77,7 @@ fn shade(uv: vec2f) -> vec4f
 | 内置值 | 类型 | 值 |
 |---|---|---|
 | `nsh.size` | `vec2f` | 视图的尺寸，单位为点。 |
-| `nsh.time` | `f32` | shader 出现以来的秒数。读取它的 shader 会动起来：在屏幕上时每帧绘制。 |
+| `nsh.time` | `f32` | shader 出现以来的秒数。读取它的 shader 在屏幕上可见时，默认每个显示帧都绘制。 |
 | `nsh.scale` | `f32` | 当前绘制帧每点的像素数。 |
 
 `uv * nsh.size` 是以点为单位的位置；`nsh.size.x / nsh.size.y` 是宽高比，用它可以让圆在非正方形区域里保持圆形。
@@ -168,6 +168,18 @@ const paused = signal(false);
 ```
 
 不读取 `nsh.time` 的 shader 在尺寸或 uniform 变化时绘制，其余时间保持画面。
+
+## 帧率
+
+`frameRate` 限制时间驱动的 shader 每秒重绘的次数。
+例如，给缓慢变化的背景设置 `frameRate={30}`，仅由 `nsh.time` 触发的重绘每秒最多 30 次。时钟仍按实际经过的时间计时，动画速度不变。
+尺寸、输入画面或 uniform 变化时仍会立即请求重绘，包括动画驱动的 uniform。
+
+```tsx
+<Shader source={GLOW} frameRate={30} uniforms={{ tint: "#38bdf8" }} style={{ height: 200 }} />
+```
+
+仅 `Shader` 支持此属性。不传或设为 0 时，帧率跟随屏幕刷新率。
 
 ## 渲染比例
 
@@ -272,9 +284,10 @@ shader 接受 [view](./view.md) 的属性，另外还有：
 | `source` | `.source(program)` | `string` | 定义 `fn shade(uv: vec2f) -> vec4f` 的 WGSL 源码。Rust 用 `Shader::compile(source)` 编译。 |
 | `uniforms` | `.uniform(name, value)` | `Record<string, ShaderUniform>` | `struct Uniforms` 各成员的值，按名称：数、颜色、动画值以及它们的列表。 |
 | `paused` | `.paused(bool)` | `boolean` | 停止 `nsh.time` 的时钟。默认 `false`。 |
+| `frameRate` | `.frame_rate(hz)` | `number` | 限制仅由 `nsh.time` 触发的重绘频率（仅 `Shader`）。传入有限正数设置上限，单位为 Hz。其他值恢复默认的屏幕刷新率。 |
 | `renderScale` | `.render_scale(n)` | `number` | 按屏幕每点像素数的多少比例渲染每一帧，大于 0、最大 1，拉伸铺满区域（仅 `Shader`）。默认 1。 |
 
-`ShaderEffect` 和 `ScreenEffect` 接受上述属性（`source` 可省略），另外还有：
+`ShaderEffect` 和 `ScreenEffect` 接受 `source`（可省略）、`uniforms` 和 `paused`，另外还有：
 
 | 属性 | Rust | 类型 | 说明 |
 |---|---|---|---|
@@ -296,6 +309,8 @@ shader 接受 [view](./view.md) 的属性，另外还有：
 | `transitionShader` | `.transition_shader(TransitionShader::new(program))`、`.uniform(name, value)`、`.duration(Duration)` | `{ source: string; uniforms?: Record<string, ShaderUniform>; duration?: number }` | 页面或对话框出现和离开时经过的 shader，取代它的 `animation`。`duration` 以毫秒为单位，默认 350。 |
 
 ## 错误
+
+运行 [`nsh check`](../docs/cli.md#nsh-check) 可以在启动应用前发现 WGSL 编译错误。它会检查从 `nsh` 导入的 `Shader`、`ShaderEffect`、`ShaderTransition`、`ScreenEffect` 和 `ScreenTransition` 的 `source`，包括字符串字面量、同一文件内的 `const` 字符串，以及由这些字符串拼接或插值得到的模板。
 
 NSH 在设置源码时检查每个 shader，然后才交给 GPU。无法编译的 shader 会输出一条警告，给出源码中的行号、列号和问题，例如：
 
@@ -335,7 +350,7 @@ the shader of node 12: 2:1: `shade` takes the point's `uv: vec2f` and returns it
 
 在 Windows 上，第一个 shader 会在后台打开 GPU 设备。设备就绪前，shader 视图显示自己的背景和子元素，页面或对话框使用常规过渡动画，无需等待 shader。
 
-shader 每个显示帧最多绘制一次，并且只在显示的内容变化时绘制：uniform 固定的 shader 只绘制一次，读取 `nsh.time` 的 shader 每帧绘制，带动画 uniform 的 shader 在动画进行时绘制。
+shader 每个显示帧最多绘制一次，并且只在显示的内容变化时绘制：uniform 固定的 shader 只绘制一次，读取 `nsh.time` 的 shader 按设置的[帧率](#帧率)绘制，带动画 uniform 的 shader 在动画进行时绘制。
 
 ### shader 能否绘制
 
@@ -368,5 +383,6 @@ fn backdrop(program: Shader) -> impl IntoElement {
 |---|---|
 | `.uniform(name, value)` | 设置 `struct Uniforms` 的一个成员：一个数、一个 `Color` 或 `Hsla`、`[f32; 2]` / `[f32; 3]` / `[f32; 4]`，或一个 `Vec<UniformValue>`。绑定的值（`move \|\| …`）变化时重新设置；动画值（`&wave`：一个数，或用于 `vec3f` / `vec4f` 的颜色）在原生侧逐帧驱动它。 |
 | `.paused(bool)` | 停止 `nsh.time` 的时钟；可绑定。 |
+| `.frame_rate(hz)` | 限制填充背景时由时间触发的重绘频率。可传 `f32` 或绑定值。 |
 
 子元素用 `.child(..)` 添加，样式用常用的类型化方法。`shader_effect()`、`shader_transition()`、`screen_effect()` 和 `screen_transition()` 创建其他元素，方法见上表。

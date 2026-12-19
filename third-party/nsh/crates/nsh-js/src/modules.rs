@@ -132,8 +132,28 @@ const NSH: &[Item] = &[
         "computed",
         Export::Function(reactive::computed, 2),
         Ts::function(
-            "A value derived from signals, computed again when they change (and read).",
-            &["<T>(fn: (previous: T | undefined) => T, options?: SignalOptions<T>): Accessor<T>"],
+            "A value derived from signals, computed again when they change (and read). An `async`\n`fn` makes a resource: what it reads before its first `await` loads it again when it\nchanges, only the latest run counts (the one it supersedes is aborted, `info.signal`),\nand the value stays while loading again, as `resource` does.",
+            // The first is the last for a `T` the app names (`never` when it
+            // does not, which no `fn` is): TypeScript types `fn` by the first
+            // overload it tries, so `computed<T>(...)` would otherwise take
+            // `previous` for a load's info and widen the literals `fn` returns.
+            // Its `fn` returns no promise: a `void`, `unknown` or `any` takes one
+            // too, and would make an `async` `fn` a value (`0 extends 1 & T` is
+            // `any`, which an intersection would leave `any`).
+            &[
+                "<T = never>(fn: ((previous: T | undefined) => (0 extends 1 & T ? unknown : NoInfer<T>) & (string | number | bigint | boolean | symbol | null | undefined | void | (object & { then?: never }))) & ([T] extends [never] ? never : unknown), options?: SignalOptions<T>): Accessor<T>",
+                "<T>(fn: (info: ResourceInfo) => Promise<T>, options: ResourceOptions<T> & { initialValue: T }): InitializedResource<T>",
+                "<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>",
+                "<T>(fn: (previous: T | undefined) => T, options?: SignalOptions<T>): Accessor<T>",
+            ],
+        ),
+    ),
+    (
+        "linkedSignal",
+        Export::Value(reactive::linked_signal_export),
+        Ts::function(
+            "A signal whose value is `fn()`, computed again when what `fn` reads changes, that can\nalso be set: a value set holds until the source changes again.",
+            &["<T>(fn: () => T, options?: SignalOptions<T>): Signal<T>"],
         ),
     ),
     (
@@ -232,6 +252,16 @@ const NSH: &[Item] = &[
             "Its children, or `fallback` once something under them threw (a component's body, a\nbinding, an effect, a listener): what failed goes, and `fallback(error, reset)` shows the\nthrown value; `reset()` renders the children again. A function fallback is always\ncalled so; an element is shown as is. What throws in the fallback goes to\nthe boundary above.",
             &[
                 "(props: { fallback: JSX.Element | ((error: unknown, reset: () => void) => JSX.Element); children?: JSX.Element }): JSX.Element",
+            ],
+        ),
+    ),
+    (
+        "Loading",
+        Export::Function(dom::loading, 1),
+        Ts::function(
+            "Its children, or `fallback` while a resource made under them loads its first value.\nThe children are built at once (their resources start loading) and shown once every\nfirst load ended (loaded or failed); loading again later keeps them shown. A resource\nwaits for the nearest `<Loading>` above it.",
+            &[
+                "(props: { fallback?: JSX.Element | (() => JSX.Element); children?: JSX.Element }): JSX.Element",
             ],
         ),
     ),
@@ -764,7 +794,7 @@ impl ModuleTable {
             return object;
         }
         if spec.flat {
-            for f in spec.functions.iter().filter(|f| !f.getter) {
+            for f in spec.functions.iter().filter(|f| !f.getter && !f.setter) {
                 let Some(members) = self
                     .registries
                     .iter()
@@ -987,8 +1017,8 @@ fn registry_exports(registry: &Registry, out: &mut Vec<(String, Made)>) {
             continue;
         }
         if m.flat {
-            // A getter reads the object's property; it is no export.
-            for f in m.functions.iter().filter(|f| !f.getter) {
+            // An accessor reads or writes the object's property; it is no export.
+            for f in m.functions.iter().filter(|f| !f.getter && !f.setter) {
                 let members = registry.function_members(f.name);
                 out.push((
                     f.name.to_owned(),

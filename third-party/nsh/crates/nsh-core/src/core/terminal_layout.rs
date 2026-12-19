@@ -58,7 +58,8 @@
 //!   Cell from 8pt, two from 24pt (at most one on a control or a box of
 //!   text), one from 4pt against a parent's border with no padding of the
 //!   parent's there ([`framing`]: a tree's list in its box); vertical padding a row from 12pt (none on a control or a box
-//!   of text);
+//!   of text). The status line's safe-area padding keeps its row even
+//!   on a grid of shorter Cells;
 //! - **split** along `flexDirection` (reversed for the `-reverse` ones):
 //!   `flexGrow` is ratatui's `Fill(grow)`, every other child its content's
 //!   size; a child's explicit width (points, or a percentage) is its
@@ -264,6 +265,8 @@ pub(crate) struct Role {
     /// pads it below its header, which it takes as given (whole rows, the
     /// nearest), as the root's.
     pub(crate) fills: bool,
+    /// Its bottom padding includes the status line's safe area.
+    pub(crate) safe_bottom: bool,
     /// Its explicit size is its size, whatever it holds: a native
     /// component, which draws itself in it; an image, a video, a web view
     /// or a shader, which keeps its box blank; a list, whose cells are
@@ -1008,6 +1011,13 @@ fn insets(
     let ((_, l), (_, r)) = reach(tree, grid, node, parent_width);
     padding.l = padding.l.max(l);
     padding.r = padding.r.max(r);
+    // The status line occupies a whole row even when Cells are shorter
+    // than the threshold for decorative spacing or the box is compact.
+    if tree.role(node).safe_bottom
+        && grid.rows(lp(tree.style(node).padding.bottom, parent_width)) > 0
+    {
+        padding.b = padding.b.max(1);
+    }
     (border, padding)
 }
 

@@ -654,6 +654,14 @@ final class TextLayouts {
         return Math.min(count, owner[0].prepared.maxLines);
     }
 
+    /** Whether a final layout {@code l} is of justified text: its lines spread past their runs' advances. */
+    static boolean justified(Layout l) {
+        CharSequence text = l.getText();
+        if (!(text instanceof Spanned)) return false;
+        Owner[] owner = ((Spanned) text).getSpans(0, text.length(), Owner.class);
+        return owner.length > 0 && owner[0].prepared != null && owner[0].prepared.justify;
+    }
+
     /**
      * The layout to ask where characters are in a final layout {@code l}: the
      * same text, spans and width laid out without the {@code PrecomputedText},
@@ -669,9 +677,13 @@ final class TextLayouts {
      * end, the highlight and the handles landed elsewhere, and a tap could
      * miss its link. Positions at span boundaries (backgrounds, underlines)
      * are right, so drawing keeps the measured layout.
+     *
+     * <p>Android 8 has no {@code PrecomputedText} ({@link #prepare} does not
+     * make one there): naming the class throws {@code NoClassDefFoundError},
+     * so the level is checked first.
      */
     static Layout geometry(Layout l) {
-        if (l == null || !(l.getText() instanceof PrecomputedText)) return l;
+        if (l == null || android.os.Build.VERSION.SDK_INT < 28 || !(l.getText() instanceof PrecomputedText)) return l;
         Spanned text = (Spanned) l.getText();
         Owner[] owner = text.getSpans(0, text.length(), Owner.class);
         return owner.length == 0 || owner[0].prepared == null ? l : owner[0].prepared.geometry(l);
@@ -1439,6 +1451,59 @@ final class TextLayouts {
             this.thicknessPx = thicknessPx;
             this.offsetPx = offsetPx;
             this.shiftPx = shiftPx;
+        }
+
+        /**
+         * The pieces, in pairs of x, of a solid underline from {@code x1} to {@code x2} that skips ink
+         * ({@code text-decoration-skip-ink: auto}): the first {@code count} values of {@code crossings} are pairs of
+         * x where glyph ink crosses the line, in any order; each is widened by {@code pad} on both sides, and pieces
+         * shorter than {@code min} left between them are dropped.
+         */
+        static float[] skipInk(float x1, float x2, float[] crossings, int count, float pad, float min) {
+            if (count == 0) return x2 - x1 >= min ? new float[] {x1, x2} : new float[0];
+            long[] order = new long[count / 2];
+            for (int i = 0; i < order.length; i++) {
+                // Sorted by left edge: the edge's sortable float bits above, the index below.
+                int bits = Float.floatToIntBits(crossings[i * 2]);
+                order[i] = ((long) (bits ^ ((bits >> 31) & 0x7fffffff)) << 32) | i;
+            }
+            java.util.Arrays.sort(order);
+            float[] out = new float[order.length * 2 + 2];
+            int n = 0;
+            float at = x1;
+            for (long o : order) {
+                int i = (int) o;
+                float left = crossings[i * 2] - pad, right = crossings[i * 2 + 1] + pad;
+                if (left - at >= min) {
+                    out[n++] = at;
+                    out[n++] = Math.min(left, x2);
+                }
+                at = Math.max(at, right);
+                if (at >= x2) break;
+            }
+            if (x2 - at >= min) {
+                out[n++] = at;
+                out[n++] = x2;
+            }
+            return java.util.Arrays.copyOf(out, n);
+        }
+
+        /**
+         * {@code nsh_core::DecorationDashes}: the room between the dashes of a
+         * dashed line {@code length} long and {@code thickness} thick, whose
+         * dashes are three thicknesses long, with gaps near two widened or
+         * narrowed so that the line starts and ends with a whole dash; 0 for a
+         * line too short for two dashes, drawn whole.
+         */
+        static float dashGap(float length, float thickness) {
+            float dash = thickness * 3, gap = thickness * 2;
+            if (!(dash > 0 && length > 2 * dash)) return 0;
+            // As many dashes as fit with gaps of at least `gap`, or one more
+            // with narrower gaps: whichever gaps are nearer `gap`.
+            float fewer = (float) Math.floor((length + gap) / (dash + gap));
+            float wider = fewer > 1 ? (length - fewer * dash) / (fewer - 1) : Float.POSITIVE_INFINITY;
+            float narrower = (length - (fewer + 1) * dash) / fewer;
+            return narrower <= 0 || Math.abs(wider - gap) < Math.abs(narrower - gap) ? wider : narrower;
         }
     }
 
