@@ -165,6 +165,100 @@ async fn seed_pairing_invite(settings: &ConfigurationStore) {
         .unwrap();
 }
 
+async fn continue_room_invite(root: &Path, room: &str, seed: bool, redeem: bool) {
+    use maka_agent_state::room::{
+        RoomStore,
+        guest::{BeginJoin, Deny, Home},
+        invite::{Invite, Redemption},
+    };
+    let db = root.join("runtime-rust.sqlite");
+    let session = room.to_owned();
+    let owner = tokio::task::spawn_blocking(move || {
+        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let owner: String = conn
+            .query_row(
+                "SELECT owner FROM agent_rooms WHERE session=?",
+                [session],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&owner).unwrap()
+    })
+    .await
+    .unwrap();
+    let store = maka_transport::open_store(
+        open_compat_root_owner(root).await,
+        &maka_product_native::root_migrations(),
+    )
+    .await
+    .unwrap();
+    let data = store.data_writer().unwrap();
+    let rooms = RoomStore::new(data.clone(), owner);
+    let id = "compat-room-invite";
+    let hash = [47; 32];
+    if seed {
+        rooms
+            .issue_invite(Invite {
+                id: id.into(),
+                room: room.into(),
+                hash,
+                label: "Compat".into(),
+                mode: "chat_only".into(),
+                max_uses: 1,
+                expires_at: i64::MAX as u64,
+            })
+            .await
+            .unwrap();
+    }
+    let join = data
+        .write(BeginJoin {
+            home: Home {
+                peer_id: "compat-home".into(),
+                root_id: "compat-root".into(),
+            },
+            invite_id: id.into(),
+            room_id: room.into(),
+            room_title: "Compat".into(),
+            home_name: "Compat".into(),
+            mode: "chat_only".into(),
+            routes_json: r#"{"relays":[],"directAddrs":["127.0.0.1:9000"]}"#.into(),
+            local_session_id: None,
+            human_display_name: "Ada".into(),
+            at: 1000,
+        })
+        .await
+        .unwrap();
+    if redeem {
+        assert_eq!(
+            rooms.preview_invite(id.into(), hash).await.unwrap(),
+            rooms.shared_title(room).await.unwrap()
+        );
+        let guest = || Redemption {
+            peer: "compat-peer".into(),
+            join_id: join.join_id.clone(),
+            name: "Ada".into(),
+            agent: None,
+        };
+        let member = rooms.redeem(id.into(), hash, guest()).await.unwrap();
+        assert_eq!(
+            rooms.redeem(id.into(), hash, guest()).await.unwrap(),
+            member
+        );
+        assert!(rooms.preview_invite(id.into(), hash).await.is_err());
+        let membership = rooms.membership("compat-peer", &member).await.unwrap();
+        rooms.revoke_member(&member, None).await.unwrap();
+        assert_eq!(
+            membership.pending(&data).await.unwrap().unwrap().1,
+            maka_agent_state::room::invite::MemberEvent::Revoked
+        );
+        assert_eq!(
+            data.write(Deny(join.join_id)).await.unwrap(),
+            Some(join.key_file)
+        );
+    }
+    store.close().await.unwrap();
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CapsuleManifest {
@@ -3080,6 +3174,9 @@ async fn produce_capsule(
         settings.close().await.unwrap();
         let maka_server = Some(maka_server_compat::produce(bin, capsule_dir, &dirs).await);
         let migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
+        if migrations["runtime-rust.sqlite"].contains(&102) {
+            continue_room_invite(&dirs.root,&room_id,true,false).await;
+        }
         CapsuleManifest {
             format_version: 1,
             base_dir: canonical_base.to_string_lossy().into_owned(),
@@ -5628,6 +5725,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
 
         // Post-upgrade SQLite integrity and monotonic migration check.
         let upgraded_migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&102));
+        continue_room_invite(&dirs.root,&manifest.room_id,!manifest.migrations["runtime-rust.sqlite"].contains(&102),true).await;
         assert!(
             upgraded_migrations["runtime-rust.sqlite"].contains(&98),
             "cold startup must retire pending memory candidates",

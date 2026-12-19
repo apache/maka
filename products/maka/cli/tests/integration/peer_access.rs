@@ -97,6 +97,10 @@ pub(super) async fn open_host(sandbox: &fixture::Sandbox) -> Arc<Host> {
             .await
             .unwrap(),
     );
+    open_stored_host(store).await
+}
+
+pub(super) async fn open_stored_host(store: Arc<RootStore>) -> Arc<Host> {
     let package = |id: &str, host: Value| {
         Package::new(BTreeMap::from([(
             "maka.extension.json".into(),

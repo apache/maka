@@ -56,6 +56,8 @@ mod network_sandbox;
 mod peer_access;
 #[cfg(unix)]
 mod remote_transport;
+#[cfg(unix)]
+mod room_invite;
 mod run;
 mod sandbox;
 mod startup;

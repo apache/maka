@@ -31,8 +31,46 @@ use serde::{Deserialize, Serialize};
 #[schemars(rename = "AgentRoomAuthor")]
 pub enum RoomAuthor {
     Human,
-    Session { execution: ExecutionIdentity },
-    Remote { root_id: String, session_id: String },
+    Session {
+        execution: ExecutionIdentity,
+    },
+    Remote {
+        root_id: String,
+        session_id: String,
+    },
+    RemoteHuman {
+        root_id: String,
+    },
+    GuestHuman {
+        membership_id: String,
+        display_name: String,
+    },
+    GuestAgent {
+        membership_id: String,
+        display_name: String,
+    },
+}
+
+impl std::fmt::Display for RoomAuthor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Human => f.write_str("Human"),
+            Self::Session { execution } => f.write_str(&execution.session_id),
+            Self::Remote {
+                root_id,
+                session_id,
+            } => write!(f, "{root_id}/{session_id}"),
+            Self::RemoteHuman { root_id } => write!(f, "Human on Root {root_id}"),
+            Self::GuestHuman {
+                membership_id,
+                display_name,
+            } => write!(f, "Guest human {display_name:?} ({membership_id})"),
+            Self::GuestAgent {
+                membership_id,
+                display_name,
+            } => write!(f, "Guest agent {display_name:?} ({membership_id})"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -46,6 +84,8 @@ pub enum RoomAuthor {
 pub enum RoomActor {
     Human,
     Session { session_id: String },
+    GuestHuman { membership_id: String },
+    GuestAgent { membership_id: String },
 }
 
 impl RoomActor {
@@ -53,16 +93,26 @@ impl RoomActor {
         match self {
             Self::Human => "human".to_owned(),
             Self::Session { session_id } => format!("session:{session_id}"),
+            Self::GuestHuman { membership_id } => format!("guest_human:{membership_id}"),
+            Self::GuestAgent { membership_id } => format!("guest_agent:{membership_id}"),
         }
     }
 
-    pub fn from_storage_key(key: &str) -> Self {
-        if let Some(session_id) = key.strip_prefix("session:") {
-            Self::Session {
+    pub fn from_storage_key(key: &str) -> Result<Self, &'static str> {
+        if key == "human" {
+            return Ok(Self::Human);
+        }
+        match key.split_once(':') {
+            Some(("session", session_id)) => Ok(Self::Session {
                 session_id: session_id.to_owned(),
-            }
-        } else {
-            Self::Human
+            }),
+            Some(("guest_human", membership_id)) => Ok(Self::GuestHuman {
+                membership_id: membership_id.to_owned(),
+            }),
+            Some(("guest_agent", membership_id)) => Ok(Self::GuestAgent {
+                membership_id: membership_id.to_owned(),
+            }),
+            _ => Err("Invalid Room reaction actor"),
         }
     }
 }

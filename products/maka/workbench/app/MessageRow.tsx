@@ -404,15 +404,18 @@ export function MessageRow({
               const roomName = rawOrigin.rootId
                 ? remoteLabel(rawOrigin.rootId, rawOrigin.sessionId)
                 : sessionTitle(rawOrigin.sessionId, senders);
-              if (rawOrigin.author.kind === 'human') {
+              if (rawOrigin.author.kind === 'human' || rawOrigin.author.kind === 'remote_human') {
                 return tr('From room human', { room: roomName });
               }
+              const sender =
+                rawOrigin.author.kind === 'guest_human' || rawOrigin.author.kind === 'guest_agent'
+                  ? rawOrigin.author.displayName
+                  : rawOrigin.author.kind === 'remote'
+                    ? remoteLabel(rawOrigin.author.rootId, rawOrigin.author.sessionId)
+                    : sessionTitle(rawOrigin.author.execution.sessionId, senders);
               return tr('From room agent', {
                 room: roomName,
-                sender:
-                  rawOrigin.author.kind === 'remote'
-                    ? remoteLabel(rawOrigin.author.rootId, rawOrigin.author.sessionId)
-                    : sessionTitle(rawOrigin.author.execution.sessionId, senders),
+                sender,
               });
             }
             return senderLabel(sender()!, senders);
