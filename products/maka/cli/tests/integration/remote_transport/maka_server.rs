@@ -1006,7 +1006,7 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
         }
         let status=Client::remote_access_status(&socket,local.epoch(),None).await.unwrap();
         assert_eq!(status.directory_role,DirectoryRole::Joined);
-        assert!(!status.cli_override);
+        assert!(!status.cli_overrides.relays);
         assert_eq!(status.pairing_paths,[PathSource::ManualPublic]);
         let route_b = [Relay::new(&b,None,None).unwrap()];
         let transport=HostPeerTransport::bind(&target,&route_b,true).await.unwrap();
@@ -1690,7 +1690,7 @@ async fn live_host_join_shares_the_same_cli_relay() {
                 .unwrap();
             if status.server_devices.is_some() && !status.connected_relays.is_empty() {
                 assert_eq!(status.connected_relays, [relay_url.as_str()]);
-                assert!(status.cli_override);
+                assert!(status.cli_overrides.relays);
                 break;
             }
             sleep(Duration::from_millis(50)).await;

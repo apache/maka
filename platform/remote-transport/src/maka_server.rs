@@ -360,7 +360,15 @@ impl MakaServer {
                     vec![SERVER_API_ALPN.to_vec()],
                 )
                 .await?;
-                let registered = peer.wait_for_relay().await?;
+                let registered = if matches!(options.updates, ServerUpdates::Builtin) {
+                    control_relays
+                        .iter()
+                        .filter(|relay| relay.is_publicly_dialable())
+                        .map(|relay| relay.public.clone())
+                        .collect()
+                } else {
+                    peer.wait_for_relay().await?
+                };
                 Some((peer, registered))
             };
             let (store, worker, admin_token) =

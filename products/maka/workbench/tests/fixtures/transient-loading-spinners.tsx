@@ -151,7 +151,7 @@ function Fixture() {
     },
   } as unknown as ComposerSession<JSX.Element>;
 
-  const pending = {
+  const pending: NonNullable<ReturnType<NonNullable<ComposerViewInput['pending']>>> = {
     id: 'p1',
     workspace: () => '/work/alpha',
     backend: () => backend,
@@ -165,6 +165,10 @@ function Fixture() {
       access: () => null,
       requestPermissions: () => null,
       pending: () => false,
+      host: () => ({}),
+      selectAccess: unused,
+      selectRequests: unused,
+      selectHost: unused,
     },
     draft: pendingDraft,
     changeDraft: (t: string) => pendingDraft.set(t),
@@ -173,13 +177,18 @@ function Fixture() {
     ready: () => true,
     files: () => [],
     picking: () => false,
+    intake: unused,
+    reportError: unused,
+    removeFile: unused,
+    openPicker: unused,
+    submit: unused,
     completion: {
       files: null,
       sessions: async () => [],
       pathLabel: unused,
       skills: async () => ({ skills: [] }),
     },
-  } as unknown as NonNullable<ReturnType<NonNullable<ComposerViewInput['pending']>>>;
+  };
 
   const makeInst = (slug: string, title: string) => ({
     instance: [`${slug}-inst`],
