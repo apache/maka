@@ -198,6 +198,45 @@ fn digits_fill_the_selected_segment_and_move_on() {
 }
 
 #[test]
+fn a_key_burst_enters_each_digit_once_across_segments() {
+    let mut app = start(props());
+    app.press("text:09").unwrap();
+    app.press_keys(&["1", "4", "5"]).unwrap();
+    assert!(app.settle());
+    assert_eq!(log(&app), "01:30:00 14:30:00 14:05:00");
+}
+
+#[test]
+fn a_digit_after_completing_minutes_starts_a_new_edit() {
+    for paste in [true, false] {
+        let mut app = start(props());
+        app.press("text:30").unwrap();
+        see(&mut app, "30^");
+        if paste {
+            app.paste("label:Start time", &nsh_core::PasteEvent::new("30"))
+                .unwrap();
+        } else {
+            app.press_keys(&["3", "0"]).unwrap();
+        }
+        assert!(app.settle());
+        app.press_key("3").unwrap();
+        assert!(app.settle());
+        assert_eq!(log(&app), "09:03:00 09:30:00 09:03:00");
+    }
+}
+
+#[test]
+fn repeating_zero_edits_the_next_segment() {
+    let mut app = start(props());
+    app.press("text:09").unwrap();
+    for _ in 0..3 {
+        app.press_key("0").unwrap();
+        assert!(app.settle());
+    }
+    assert_eq!(log(&app), "00:30:00 00:00:00");
+}
+
+#[test]
 fn up_and_down_step_the_segment_and_backspace_resets_it() {
     let mut app = start(props());
     app.press("text:30").unwrap();
@@ -591,4 +630,47 @@ fn disabled_time_field_blocks_edits_and_drops_focus() {
     assert!(app.screen().shows("10"));
     assert!(app.screen().shows("30"));
     assert_eq!(log(&app), "10:30:00");
+}
+
+#[test]
+fn backspace_in_a_key_burst_clears_the_selected_segment() {
+    for (segment, keys, expected) in [
+        (
+            "30",
+            &["3", "0", "backspace"][..],
+            "09:03:00 09:30:00 09:00:00",
+        ),
+        ("09", &["backspace", "1"], "00:30:00 01:30:00"),
+        ("09", &["backspace", "backspace"], "00:30:00"),
+    ] {
+        let mut app = start(props());
+        app.press(&format!("text:{segment}")).unwrap();
+        see(&mut app, &format!("{segment}^"));
+        app.press_keys(keys).unwrap();
+        assert!(app.settle());
+        assert_eq!(log(&app), expected, "{keys:?}");
+    }
+}
+
+#[test]
+fn paste_after_segment_navigation_includes_the_whole_time() {
+    let mut app = start(props());
+    app.press("text:09").unwrap();
+    see(&mut app, "09^");
+    app.paste("label:Start time", &nsh_core::PasteEvent::new("09"))
+        .unwrap();
+    see(&mut app, "30^");
+    app.press_key("left").unwrap();
+    see(&mut app, "09^");
+    app.paste("label:Start time", &nsh_core::PasteEvent::new("0945"))
+        .unwrap();
+    assert!(app.settle());
+    assert_eq!(
+        app.screen().input_text("label:Start time").unwrap(),
+        Some("09:45")
+    );
+    assert_eq!(
+        log(&app),
+        "00:30:00 09:30:00 00:30:00 09:30:00 09:04:00 09:45:00"
+    );
 }

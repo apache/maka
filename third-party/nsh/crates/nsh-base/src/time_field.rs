@@ -10,9 +10,8 @@
 //!   `a` / `p` set AM / PM; Backspace and Delete reset the segment.
 //! - **One native text field**, transparent and behind the segments, owns
 //!   the keyboard, as `OtpInput`'s does: the platforms' typing, the numeric
-//!   keypad on phones and the field screen readers know, its text the time
-//!   as it shows. What the field gains (digits, `a`, `p`) or loses goes to
-//!   the selected segment; then the field holds the time again.
+//!   keypad on phones and the field screen readers know. Its accessible
+//!   value is the formatted time, independent of the keyboard buffer.
 //! - **A press** on a segment selects it and focuses the field; on the
 //!   selected AM / PM it switches them (a phone's keypad has no `a` / `p`).
 //!   A press elsewhere on the field selects the first.
@@ -503,10 +502,10 @@ pub(crate) fn field(
     ));
     let shown =
         move || editor.with(|e| e.time.format(e.precision.format(e.hour_cycle)).to_string());
-    // What the native field holds: the time as it shows, or what the user
-    // just typed until it is taken back to that.
-    let text_now = signal(untracked(shown));
-    let correction = stored(None::<Spawned<()>>);
+    // Formatting the input itself races edits already queued by the platform.
+    // Keep the keyboard buffer independent of the selected segment and time.
+    const SINK_LIMIT: usize = 256;
+    let sink = signal(String::new());
     let echoes = stored(Vec::<String>::new());
     let focused = signal(false);
     let field_ref = element_ref();
@@ -529,16 +528,6 @@ pub(crate) fn field(
             });
         });
     });
-    // The field's text follows the time shown.
-    effect(move || {
-        let now = shown();
-        untracked(|| {
-            if text_now.get() != now {
-                text_now.set(now);
-            }
-        });
-    });
-
     // Turning disabled while focused drops the keyboard focus immediately so
     // no platform can leave a stale focus behind.
     effect(move || {
@@ -570,30 +559,11 @@ pub(crate) fn field(
         }
     });
 
-    // What the user typed into the native field goes to the segment.
-    let typed = {
+    let insert = {
         let edit = edit.clone();
-        move |text: &str| {
-            if let Some(task) = correction.replace(None) {
-                task.cancel();
-            }
+        move |inserted: &str| {
             if config.disabled.get_untracked() {
-                let now = untracked(shown);
-                if text_now.get_untracked() != now {
-                    text_now.set(now);
-                } else if now != text {
-                    text_now.set(text.to_owned());
-                    let task = spawn(async move {
-                        text_now.set(now);
-                    });
-                    correction.replace(Some(task));
-                }
                 return;
-            }
-            let before = text_now.get_untracked();
-            let (deleted, inserted) = diff(&before, text);
-            if inserted.is_empty() && deleted > 0 {
-                edit(&SegmentEditor::clear_segment);
             }
             for c in inserted.chars() {
                 if let Some(d) = digit(c) {
@@ -604,20 +574,11 @@ pub(crate) fn field(
                     edit(&move |e: &mut SegmentEditor| e.input_period(pm));
                 }
             }
-            // Back to the time as it shows: through the typed text first, in a
-            // run of its own, so the binding sends it even when the time is
-            // the same.
-            let now = untracked(shown);
-            text_now.set(text.to_owned());
-            let task = spawn(async move {
-                text_now.set(now.clone());
-                if !config.disabled.get_untracked() {
-                    field_ref.set_selection(utf16_len(&now), utf16_len(&now));
-                }
-            });
-            correction.replace(Some(task));
         }
     };
+    let paste = insert.clone();
+    let clear = edit.clone();
+    let backspace = edit.clone();
 
     // The keys while the field has the focus: bound again only when the
     // focus or `disabled` change, not on every edit.
@@ -708,13 +669,58 @@ pub(crate) fn field(
         .disabled(config.disabled)
         .optional_label(config.accessibility_label)
         .accessibility_described_by_target(config.accessibility_described_by)
-        .value(move || text_now.get())
-        .on_change(move |text: &str| typed(text))
+        .accessibility_value(move || {
+            Some(nsh_core::AccessibilityValue {
+                text: Some(shown().into()),
+                ..Default::default()
+            })
+        })
+        .paste_behavior(PasteBehavior::Report)
+        .on_paste(move |event: &PasteEvent| paste(&event.text))
+        .value(move || {
+            sink.with(|text| {
+                if text.len() > SINK_LIMIT {
+                    String::new()
+                } else {
+                    text.clone()
+                }
+            })
+        })
+        .on_key_press(move |key: &str| {
+            if key == "Backspace"
+                && !config.disabled.get_untracked()
+                && sink.with_untracked(|s| s.is_empty() || s.len() > SINK_LIMIT)
+            {
+                backspace(&SegmentEditor::clear_segment);
+            }
+        })
+        .on_change(move |text: &str| {
+            // After emptying a long buffer, queued edits can still arrive with
+            // the old contents. A new short edit starts in the empty field.
+            let (deleted, inserted) = sink.with_untracked(|before| {
+                if before.len() > SINK_LIMIT && text.len() < SINK_LIMIT {
+                    (0, text)
+                } else {
+                    diff(before, text)
+                }
+            });
+            if inserted.is_empty() && deleted > 0 && !config.disabled.get_untracked() {
+                clear(&SegmentEditor::clear_segment);
+            }
+            insert(inserted);
+            sink.set(text.to_owned());
+        })
         .on_selection_change(move |selection: &Selection| {
             if config.disabled.get_untracked() {
                 return;
             }
-            let end = utf16_len(&text_now.get_untracked());
+            let end = sink.with_untracked(|s| {
+                if s.len() > SINK_LIMIT {
+                    0
+                } else {
+                    utf16_len(s)
+                }
+            });
             if (selection.start, selection.end) != (end, end) {
                 field_ref.set_selection(end, end);
             }
@@ -727,6 +733,7 @@ pub(crate) fn field(
             focused.set(true);
         })
         .on_blur(move || {
+            sink.set(String::new());
             focused.set(false);
             commit(&SegmentEditor::hold);
         })
