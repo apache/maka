@@ -694,6 +694,103 @@ async fn storage_lifecycle_policy_defaults_commits_validates_and_omits_default_i
 }
 
 #[tokio::test]
+async fn dictation_policy_defaults_commits_validates_and_omits_default_in_storage() {
+    use maka_agent_facts::configuration::policy::{
+        DictationPolicy, DictationProtocol, DictationTarget,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let owner = root(temp.path());
+    let store = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+
+    let initial = store.runtime_policy().await.unwrap();
+    assert_eq!(initial.policy.dictation, DictationPolicy::default());
+
+    assert!(matches!(
+        store
+            .set_dictation(
+                0,
+                DictationPolicy {
+                    target: Some(DictationTarget::Connection {
+                        connection_id: "  ".into(),
+                        protocol: DictationProtocol::OpenaiAudioTranscriptions,
+                        model: Some("whisper-1".into()),
+                    }),
+                    allow_loopback: false,
+                    language: None,
+                    prompt: None,
+                }
+            )
+            .await,
+        Err(maka_config::ConfigError::Invalid(_))
+    ));
+    assert!(matches!(
+        store
+            .set_dictation(
+                0,
+                DictationPolicy {
+                    target: None,
+                    allow_loopback: false,
+                    language: Some("en\x00".into()),
+                    prompt: None,
+                }
+            )
+            .await,
+        Err(maka_config::ConfigError::Invalid(_))
+    ));
+
+    let custom = DictationPolicy {
+        target: Some(DictationTarget::Connection {
+            connection_id: "conn-openai".into(),
+            protocol: DictationProtocol::OpenaiAudioTranscriptions,
+            model: Some("  gpt-4o-mini-transcribe  ".into()),
+        }),
+        allow_loopback: true,
+        language: Some("  zh  ".into()),
+        prompt: Some("  Maka, RFC 8174  ".into()),
+    };
+    assert_eq!(
+        store.set_dictation(0, custom).await.unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 1 }
+    );
+    store.close().await.unwrap();
+
+    let reopened = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    assert_eq!(
+        reopened.runtime_policy().await.unwrap().policy.dictation,
+        DictationPolicy {
+            target: Some(DictationTarget::Connection {
+                connection_id: "conn-openai".into(),
+                protocol: DictationProtocol::OpenaiAudioTranscriptions,
+                model: Some("gpt-4o-mini-transcribe".into()),
+            }),
+            allow_loopback: true,
+            language: Some("zh".into()),
+            prompt: Some("Maka, RFC 8174".into()),
+        }
+    );
+    assert_eq!(
+        reopened
+            .set_dictation(1, DictationPolicy::default())
+            .await
+            .unwrap(),
+        RuntimePolicyMutationResult::Committed { revision: 2 }
+    );
+    reopened.close().await.unwrap();
+
+    let db = database(&owner);
+    let raw: String = db
+        .query_row(
+            "SELECT document FROM runtime_policy WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(doc["policy"].get("dictation").is_none());
+}
+
+#[tokio::test]
 async fn configuration_stores_share_root_connection_and_isolate_handle_shutdown() {
     use maka_event_log::root::RootNamespaces;
     use std::sync::Arc;

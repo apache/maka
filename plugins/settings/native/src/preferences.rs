@@ -42,6 +42,47 @@ pub struct ImageGenerationChoice {
     pub label: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsDictationChoice")]
+pub struct DictationChoice {
+    pub name: String,
+    pub provider_name: String,
+    pub basis: maka_agent_facts::configuration::ConnectionVersionBasis,
+    pub supported_protocols: Vec<maka_agent_facts::configuration::policy::DictationProtocol>,
+    pub default_protocol: maka_agent_facts::configuration::policy::DictationProtocol,
+    pub default_model: Option<String>,
+    pub backend_kind: maka_agent_facts::configuration::policy::DictationBackendKind,
+    pub execution_site: maka_agent_facts::configuration::policy::DictationExecutionSite,
+    pub audio_destination: maka_agent_facts::configuration::policy::DictationAudioDestination,
+    pub recognition_mode: maka_agent_facts::configuration::policy::DictationRecognitionMode,
+    pub is_loopback: bool,
+    pub endpoint_host: Option<String>,
+    pub has_credential: bool,
+    pub api_key_required: bool,
+    pub ready: bool,
+    pub blocked_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsDictationResolved")]
+pub struct DictationResolved {
+    pub name: String,
+    pub provider_name: String,
+    pub basis: maka_agent_facts::configuration::ConnectionVersionBasis,
+    pub protocol: maka_agent_facts::configuration::policy::DictationProtocol,
+    pub model: Option<String>,
+    pub backend_kind: maka_agent_facts::configuration::policy::DictationBackendKind,
+    pub execution_site: maka_agent_facts::configuration::policy::DictationExecutionSite,
+    pub audio_destination: maka_agent_facts::configuration::policy::DictationAudioDestination,
+    pub recognition_mode: maka_agent_facts::configuration::policy::DictationRecognitionMode,
+    pub is_loopback: bool,
+    pub endpoint_host: Option<String>,
+    pub ready: bool,
+    pub blocked_reason: Option<String>,
+}
+
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "SettingsAssistantPreferences")]
@@ -66,6 +107,9 @@ pub struct Preferences {
     pub image_generation_resolved: Option<ImageGenerationChoice>,
     pub storage_lifecycle: maka_agent_facts::configuration::policy::StorageLifecyclePolicy,
     pub remote_model_sharing: maka_agent_facts::configuration::policy::RemoteModelSharingPolicy,
+    pub dictation: maka_agent_facts::configuration::policy::DictationPolicy,
+    pub dictation_choices: Vec<DictationChoice>,
+    pub dictation_resolved: Option<DictationResolved>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -124,6 +168,9 @@ pub enum Mutation {
     RemoteModelSharing {
         value: maka_agent_facts::configuration::policy::RemoteModelSharingPolicy,
     },
+    Dictation {
+        value: maka_agent_facts::configuration::policy::DictationPolicy,
+    },
 }
 #[derive(Serialize, JsonSchema)]
 #[serde(
@@ -177,6 +224,8 @@ async fn read_preferences(
     )
     .map(to_choice);
     let image_generation_choices = all_candidates.into_iter().map(to_choice).collect();
+    let (dictation_choices, dictation_resolved) =
+        crate::dictation::choices_and_resolved(store, &snapshot.policy.dictation).await?;
     let language = snapshot
         .policy
         .language
@@ -209,6 +258,9 @@ async fn read_preferences(
         image_generation_resolved,
         storage_lifecycle: snapshot.policy.storage_lifecycle,
         remote_model_sharing: snapshot.policy.remote_model_sharing,
+        dictation: snapshot.policy.dictation,
+        dictation_choices,
+        dictation_resolved,
     })
 }
 
@@ -372,6 +424,7 @@ pub(crate) async fn update(
                 .set_remote_model_sharing(input.expected_revision, value)
                 .await
         }
+        Mutation::Dictation { value } => store.set_dictation(input.expected_revision, value).await,
     };
     let result = match result {
         Ok(RuntimePolicyMutationResult::Committed { revision }) => Updated::Committed { revision },

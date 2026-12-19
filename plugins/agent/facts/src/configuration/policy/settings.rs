@@ -131,6 +131,94 @@ impl ImageGenerationPolicy {
     }
 }
 
+pub const MAX_DICTATION_MODEL_CHARS: usize = 256;
+pub const MAX_DICTATION_LANGUAGE_CHARS: usize = 32;
+pub const MAX_DICTATION_PROMPT_CHARS: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "DictationProtocol")]
+pub enum DictationProtocol {
+    DeepseekToolsAsr,
+    OpenaiAudioTranscriptions,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "DictationBackendKind")]
+pub enum DictationBackendKind {
+    Connection,
+    System,
+    ManagedRuntime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "DictationExecutionSite")]
+pub enum DictationExecutionSite {
+    CaptureDevice,
+    SettingsHost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "DictationAudioDestination")]
+pub enum DictationAudioDestination {
+    DeviceOnly,
+    SystemManaged,
+    HostLoopback,
+    RemoteEndpoint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "DictationRecognitionMode")]
+pub enum DictationRecognitionMode {
+    Batch,
+    Live,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "DictationTarget")]
+pub enum DictationTarget {
+    Connection {
+        connection_id: String,
+        protocol: DictationProtocol,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "DictationPolicy")]
+pub struct DictationPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<DictationTarget>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_loopback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
+impl DictationPolicy {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 pub const DEFAULT_COLD_ARCHIVE_AFTER_DAYS: u32 = 14;
 pub const DEFAULT_PRUNE_STALE_TRACES_AFTER_DAYS: u32 = 90;
 pub const MAX_STORAGE_LIFECYCLE_DAYS: u32 = 3650;

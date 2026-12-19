@@ -55,6 +55,11 @@ function Fixture() {
             prompt: null,
           },
           defaultPredictionPrompt: 'Predict the next message.',
+          dictation: {
+            allowLoopback: false,
+          },
+          dictationChoices: [],
+          dictationResolved: null,
         };
       }
       if (endpoint === 'settings' && method === 'dictationConnections') return [];
@@ -75,12 +80,12 @@ function Fixture() {
 
   const instance = ['settings'];
   const contribution = {
-    key: 'general',
-    id: 'general',
+    key: 'dictation',
+    id: 'dictation',
     instance: { instance, path: instance },
     declaration: {
       kind: 'settings',
-      title: { fallback: 'General', translations: { 'zh-CN': '通用', 'zh-TW': '一般' } },
+      title: { fallback: 'Dictation', translations: { 'zh-CN': '语音听写', 'zh-TW': '語音聽寫' } },
     },
   };
 
@@ -92,7 +97,7 @@ function Fixture() {
     operations: { pending: async () => [] },
     locale: () => 'en' as const,
     restored: {
-      route: { instance, id: 'general' },
+      route: { instance, id: 'dictation' },
     },
     runtime: {
       setLocale: () => {},
@@ -100,12 +105,12 @@ function Fixture() {
       ready: () => true,
       settings: () => [contribution],
       settingsSearch() {
-        const entry = activated.exports?.general;
+        const entry = activated.exports?.dictation;
         return entry?.kind === 'settings' ? (entry.search?.() ?? []) : [];
       },
       render: (_target: unknown, props: UiViewProps<JSX.Element>) => {
-        const entry = activated.exports?.general;
-        if (entry?.kind !== 'settings') throw new Error('Missing general settings export');
+        const entry = activated.exports?.dictation;
+        if (entry?.kind !== 'settings') throw new Error('Missing dictation settings export');
         return entry.render(props);
       },
     },
@@ -113,12 +118,12 @@ function Fixture() {
 
   activated = activate(context);
   const settingsView = activated.exports?.Settings;
-  const general = activated.exports?.general;
-  if (settingsView?.kind !== 'view' || general?.kind !== 'settings') {
+  const dictation = activated.exports?.dictation;
+  if (settingsView?.kind !== 'view' || dictation?.kind !== 'settings') {
     throw new Error('Missing settings contributions');
   }
 
-  const items = general.search?.() ?? [];
+  const items = dictation.search?.() ?? [];
   const micItem = items.find((item) => item.id === 'microphone');
   const opened = signal(true);
   const viewInput: SettingsViewInput = {

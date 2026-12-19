@@ -55,6 +55,10 @@ export default localizePackage({
           kind: 'settings',
           title: localizedTitle('Models'),
         },
+        dictation: {
+          kind: 'settings',
+          title: localizedTitle('Dictation'),
+        },
         memory: {
           kind: 'settings',
           title: localizedTitle('Memory'),

@@ -62,6 +62,9 @@ function makePreferences(overrides = {}) {
     imageGeneration: { mode: 'auto' },
     imageGenerationChoices: [],
     imageGenerationResolved: null,
+    dictation: {},
+    dictationChoices: [],
+    dictationResolved: null,
     ...overrides,
   };
 }

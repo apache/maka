@@ -70,6 +70,7 @@ import {
   encodeChannelSearchTarget,
   isChannelSettingsContribution,
 } from './channelSettingsCore';
+import { supportsDictation } from './dictationPreferences';
 import { filterSettings, resolveSettingsPage, type SearchDestination } from './settingsSearch';
 import {
   SettingsSearch,
@@ -102,6 +103,7 @@ import {
 const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> = {
   general: 'settings',
   connections: 'cpu',
+  dictation: 'mic',
   memory: 'thinking',
   roles: 'bot',
   skills: 'book',
@@ -155,6 +157,9 @@ export function ModelSettings(props: {
           (localTarget ||
             (item.id !== 'remote-access' && item.id !== 'system-permissions') ||
             !sameValue(item.instance.instance, props.context.instance)) &&
+          (item.id !== 'dictation' ||
+            !sameValue(item.instance.instance, props.context.instance) ||
+            supportsDictation()) &&
           (item.id !== 'system-permissions' ||
             !sameValue(item.instance.instance, props.context.instance) ||
             (platform.os === 'macos' && platform.idiom !== 'terminal')),

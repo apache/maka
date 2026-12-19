@@ -54,9 +54,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
       'screenshot image export picture theme light dark 截图 截屏 消息截图 导出 图片 浅色 深色 主题',
     ],
     ['language', 'Language', '语言 中文 英文'],
-    ['dictation', 'Dictation', '听写 语音'],
-    ['enable-dictation', 'Enable dictation', '开启听写 voice'],
-    ['microphone', 'Microphone', '麦克风'],
+
     ['default-sandbox-policy', 'Default sandbox policy', 'sandbox 沙盒 权限'],
     ['workspace-instructions', 'Workspace instructions', '工作区指令'],
     ['global-instructions', 'Global instructions', '全局指令'],
@@ -152,9 +150,21 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['search-folders', 'Search folders', '文件搜索 目录'],
   ],
   dictation: [
-    ['listen-when-quick-tools-opens', 'Listen when Quick Tools opens', '打开快捷面板时听写'],
-    ['enable-dictation', 'Enable dictation', '语音 听写'],
+    ['enable-dictation', 'Enable dictation', '开启听写 语音 听写 voice speech asr'],
     ['microphone', 'Microphone', '麦克风'],
+    ['listen-when-quick-tools-opens', 'Listen when Quick Tools opens', '打开快捷面板时听写'],
+    [
+      'transcription-connection',
+      'Model connection',
+      '语音转写 连接 听写模型 deepseek openai groq siliconflow whisper',
+    ],
+    ['transcription-model', 'Transcription model', '转写模型 语音模型 whisper sensevoice'],
+    [
+      'allow-loopback',
+      'Allow local loopback endpoints',
+      '本机 回环 本地兼容服务 localhost 127.0.0.1 whisper.cpp faster-whisper vllm',
+    ],
+    ['dictation-advanced', 'Advanced', '语言提示 提示词 language prompt hints'],
   ],
   screenshot: [
     ['color', 'Color', '颜色'],
