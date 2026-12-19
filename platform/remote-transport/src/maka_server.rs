@@ -591,11 +591,7 @@ impl MakaServer {
                     local_relay_url,
                     co_located_relay,
                     own_relay_routes,
-                    relay_auth_token: if control_relays.is_empty() {
-                        options.relay_auth_token
-                    } else {
-                        None
-                    },
+                    relay_auth_token: options.relay_auth_token,
                 }
             }),
         });

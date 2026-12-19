@@ -405,10 +405,14 @@ pub(super) async fn supervise(
                                 .await
                                 .map(|status| status.reachable_addresses)
                                 .unwrap_or_default();
+                            let detected =
+                                builtin_server::detected_network_addresses(&active_builtin_config)
+                                    .await;
                             if update.relays.iter().any(|relay| {
                                 builtin_server::is_own_relay_with_addresses(
                                     &active_builtin_config,
                                     &reachable,
+                                    &detected,
                                     &relay.endpoint.url,
                                 )
                             }) {
@@ -1510,8 +1514,13 @@ async fn sync_directory(
                 }
                 return Ok(Some(revision));
             }
+            let effective_public = if membership.ephemeral {
+                builtin_public(&public.borrow())
+            } else {
+                public.borrow().clone()
+            };
             let reconcile_public = membership.relay_urls != update.relay_urls
-                && public.borrow().relays.iter().any(|relay| {
+                && effective_public.relays.iter().any(|relay| {
                     membership.relay_urls.iter().any(|d| relay.matches_url(d))
                         != update.relay_urls.iter().any(|d| relay.matches_url(d))
                 });
@@ -1540,20 +1549,19 @@ async fn sync_directory(
                     &ingress,
                     stop,
                     &router,
-                    public.borrow().clone(),
+                    effective_public.clone(),
                     initial.take(),
                     &membership.relay_urls,
                 );
             }
             if transport.is_none() {
-                let config = public.borrow().clone();
                 let relays = membership.relays()?;
                 transport = Some(start_joined(
                     rooms,
                     host,
                     relays,
-                    config.relay_only
-                        && config
+                    effective_public.relay_only
+                        && effective_public
                             .relays
                             .iter()
                             .any(|r| membership.relay_urls.iter().any(|d| r.matches_url(d))),

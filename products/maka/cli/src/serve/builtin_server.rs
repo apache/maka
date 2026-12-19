@@ -498,7 +498,9 @@ pub(super) fn validate_config(config: &mut BuiltinServerConfig) -> Result<(), St
 
 fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
-        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 pub(super) fn is_own_relay_url(
@@ -538,13 +540,32 @@ pub(super) fn is_own_relay_url(
 pub(super) fn is_own_relay_with_addresses(
     config: &BuiltinServerConfig,
     addresses: &[BuiltinServerAddress],
+    detected: &[String],
     url: &str,
 ) -> bool {
-    let entries: Vec<(String, BuiltinServerAddressKind)> = addresses
+    let mut entries: Vec<(String, BuiltinServerAddressKind)> = addresses
         .iter()
         .map(|addr| (addr.host.clone(), addr.kind))
         .collect();
+    entries.extend(
+        detected
+            .iter()
+            .map(|host| (host.clone(), BuiltinServerAddressKind::Lan)),
+    );
     is_own_relay_url(config, &entries, url)
+}
+
+pub(super) async fn detected_network_addresses(config: &BuiltinServerConfig) -> Vec<String> {
+    if effective_bind_ip(config).is_ok_and(|ip| ip.is_unspecified()) {
+        tokio::task::spawn_blocking(detect_reachable_addresses)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|addr| addr.host)
+            .collect()
+    } else {
+        Vec::new()
+    }
 }
 
 pub(super) struct StartedBuiltin {
@@ -748,10 +769,16 @@ pub(super) async fn start(
         web_ui: config.web_enabled.then(embedded_web_assets),
         allow_insecure_http,
     };
+    let mut own_host_entries = host_entries.clone();
+    own_host_entries.extend(
+        detected
+            .iter()
+            .map(|addr| (addr.host.clone(), BuiltinServerAddressKind::Lan)),
+    );
     let control_relays: Vec<maka_remote_transport::Relay> = relays
         .iter()
         .filter(|relay| {
-            if is_own_relay_url(&config, &host_entries, relay.url()) {
+            if is_own_relay_url(&config, &own_host_entries, relay.url()) {
                 log::warn!(
                     "ignoring public relay {} because it points to the built-in Maka Server's own relay",
                     relay.url()

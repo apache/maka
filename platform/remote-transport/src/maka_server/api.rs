@@ -177,15 +177,30 @@ impl Public {
         self.relay_urls.clone()
     }
 
+    pub(super) fn uses_control_relays(&self, caller_relays: &[RelayEndpoint]) -> bool {
+        !caller_relays.is_empty()
+            && caller_relays
+                .iter()
+                .all(|route| self.control_relay_urls.contains(route))
+    }
+
+    pub(super) fn caller_relay_auth_token(
+        &self,
+        caller_relays: &[RelayEndpoint],
+    ) -> Option<String> {
+        if self.uses_control_relays(caller_relays) {
+            None
+        } else {
+            self.relay_auth_token.clone()
+        }
+    }
+
     pub(super) fn normalize_host_relay_urls(
         &self,
         routes: Vec<RelayEndpoint>,
         caller_relays: &[RelayEndpoint],
     ) -> Vec<RelayEndpoint> {
-        let caller_uses_control = !caller_relays.is_empty()
-            && caller_relays
-                .iter()
-                .all(|route| self.control_relay_urls.contains(route));
+        let caller_uses_control = self.uses_control_relays(caller_relays);
         let mut normalized = Vec::with_capacity(routes.len());
         for route in routes {
             let is_own = !self.control_relay_urls.contains(&route)
@@ -211,17 +226,15 @@ impl Public {
         snapshot: &mut ServerDirectorySnapshot,
         caller_relays: &[RelayEndpoint],
     ) {
-        if caller_relays.is_empty()
-            || caller_relays
-                .iter()
-                .all(|route| self.control_relay_urls.contains(route))
-        {
+        if caller_relays.is_empty() || self.uses_control_relays(caller_relays) {
             return;
         }
         for host in &mut snapshot.hosts {
             let mut projected = Vec::with_capacity(host.relay_urls.len());
             for route in &host.relay_urls {
-                if self.relay_urls.contains(route) {
+                if self.relay_urls.contains(route)
+                    || (self.control_relay_urls.contains(route) && is_loopback_relay_url(route))
+                {
                     for candidate in caller_relays {
                         if !projected.contains(candidate) {
                             projected.push(candidate.clone());
@@ -238,7 +251,9 @@ impl Public {
 
 fn is_loopback_host_str(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
-        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 fn is_loopback_relay_url(route: &RelayEndpoint) -> bool {
@@ -447,11 +462,12 @@ async fn device_join(
     let invite = TokenHash::new(invite);
     let public = api.public.clone();
     let caller_relays = public.caller_relay_urls(scope, Some(&headers));
+    let relay_auth_token = public.caller_relay_auth_token(&caller_relays);
     let mut directory = api
         .store
         .transaction(move |db, now| {
             directory::join_device(db, request, invite, member, now)?;
-            directory::snapshot(db, None, now, public.relay_auth_token.clone())
+            directory::snapshot(db, None, now, relay_auth_token)
         })
         .await?;
     api.public.project_directory(&mut directory, &caller_relays);
@@ -474,21 +490,14 @@ async fn heartbeat(
             .map_err(|_| Error::Invalid("invalid Host relay route"))?;
     }
     let caller_relays = api.public.caller_relay_urls(scope, Some(&headers));
+    let relay_auth_token = api.public.caller_relay_auth_token(&caller_relays);
     request.relay_urls = api
         .public
         .normalize_host_relay_urls(request.relay_urls, &caller_relays);
-    let public = api.public.clone();
     let mut heartbeat = api
         .store
         .transaction(move |db, now| {
-            directory::heartbeat(
-                db,
-                token,
-                request,
-                now,
-                caller_relays,
-                public.relay_auth_token.clone(),
-            )
+            directory::heartbeat(db, token, request, now, caller_relays, relay_auth_token)
         })
         .await?;
     heartbeat.web_gateway = api.web.is_some();
@@ -504,11 +513,10 @@ async fn directory(
     let token = TokenHash::new(bearer(&headers)?);
     let public = api.public.clone();
     let caller_relays = public.caller_relay_urls(scope, Some(&headers));
+    let relay_auth_token = public.caller_relay_auth_token(&caller_relays);
     let mut snapshot = api
         .store
-        .transaction(move |db, now| {
-            directory::snapshot(db, Some(token), now, public.relay_auth_token.clone())
-        })
+        .transaction(move |db, now| directory::snapshot(db, Some(token), now, relay_auth_token))
         .await?;
     api.public.project_directory(&mut snapshot, &caller_relays);
     Ok(Json(snapshot))
@@ -700,6 +708,12 @@ impl Api {
         let invite = TokenHash::new(invite);
         let public = self.public.clone();
         let caller_relays = public.caller_relay_urls(scope, headers);
+        let relay_auth_token = public.caller_relay_auth_token(&caller_relays);
+        let join_relays = if public.uses_control_relays(&caller_relays) {
+            caller_relays.clone()
+        } else {
+            public.relay_urls.clone()
+        };
         let mut directory = self
             .store
             .transaction(move |db, now| {
@@ -710,16 +724,12 @@ impl Api {
                         invite,
                         member,
                         companion: companion_for_db,
-                        relays: if public.control_relay_urls.is_empty() {
-                            &public.relay_urls
-                        } else {
-                            &public.control_relay_urls
-                        },
+                        relays: &join_relays,
                         now,
                         mode,
                     },
                 )?;
-                directory::snapshot(db, None, now, public.relay_auth_token.clone())
+                directory::snapshot(db, None, now, relay_auth_token)
             })
             .await?;
         self.public
