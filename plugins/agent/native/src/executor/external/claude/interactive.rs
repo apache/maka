@@ -536,7 +536,9 @@ fn configuration_directory_with_fallback(
             .or_else(account_home)
             .or_else(|| non_empty("HOME").map(PathBuf::from))
     } else {
-        non_empty("HOME").map(PathBuf::from)
+        non_empty("HOME")
+            .or_else(|| non_empty("USERPROFILE"))
+            .map(PathBuf::from)
     };
     home.map(|home| home.join(".claude"))
         .ok_or_else(|| Error::Invalid("Claude configuration directory is unavailable".into()))
@@ -1298,6 +1300,14 @@ mod config_dir_tests {
         )
         .unwrap();
         assert_eq!(dir, PathBuf::from("/home/alice").join(".claude"));
+
+        let fallback = configuration_directory_with_fallback(
+            env_from(&[("HOME", ""), ("USERPROFILE", "/fallback/profile")]),
+            false,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(fallback, PathBuf::from("/fallback/profile").join(".claude"));
 
         let empty =
             configuration_directory_with_fallback(env_from(&[("HOME", "")]), false, || None);
