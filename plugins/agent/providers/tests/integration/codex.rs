@@ -34,7 +34,7 @@ fn connection() -> Connection {
 }
 
 #[tokio::test]
-async fn server_side_compaction_requires_connection_opt_in() {
+async fn server_side_compaction_defaults_on_only_for_new_subscriptions() {
     let provider = Codex::new(Arc::new(
         maka_providers::catalog::Snapshot::bundled().unwrap(),
     ));
@@ -43,11 +43,18 @@ async fn server_side_compaction_requires_connection_opt_in() {
     )
     .unwrap()
     .remove(0);
-    for (setting, expected) in [(None, false), (Some(true), true), (Some(false), false)] {
-        let mut connection = connection();
-        if let Some(enabled) = setting {
-            connection.configuration["serverSideCompaction"] = json!(enabled);
-        }
+    let definition = provider.definition().unwrap();
+    let create = |input| definition.configure(input).unwrap();
+    for (configuration, expected) in [
+        (create(json!({})), true),
+        (create(json!({"serverSideCompaction": false})), false),
+        (create(json!({"serverSideCompaction": true})), true),
+        (connection().configuration, false),
+    ] {
+        let connection = Connection {
+            configuration,
+            ..connection()
+        };
         let model = provider
             .resolve(Resolve {
                 service_tier: None,

@@ -115,6 +115,7 @@ export function ConnectionFormScreen(
         ? await readCredential(rpc, facts.target.connectionId, 'usage')
         : null;
     detail.set(facts);
+    provider.set(descriptor);
     credential.set(stored);
     usage.set(storedUsage);
     const initial = facts
@@ -129,8 +130,6 @@ export function ConnectionFormScreen(
     enabled.set(facts?.enabled ?? true);
     compaction.set(configuration().serverSideCompaction === true);
     overlay.set(initialOverlay());
-    provider.set(descriptor);
-    if (!facts) baseUrl.set(String(configuration().baseUrl ?? ''));
   };
   const reload = () => void work.run(load);
   const dirtyDetails = () =>
