@@ -169,6 +169,7 @@ struct Term {
     owner: Owner,
     rev: Signal<u64>,
     cx: Scope<TerminalEvent>,
+    list: ElementRef,
     sink: ElementRef,
     read_only: Prop<bool>,
     pending_focus: Rc<Cell<bool>>,
@@ -348,10 +349,17 @@ impl Term {
         self.sink.blur();
     }
 
+    fn scroll_to_end(&self) {
+        self.list.scroll_to_end(false);
+    }
+
     // A read-only view still answers the program's queries through send().
     fn typed(&self, data: &str) {
         if !self.read_only.get_untracked() {
             self.input_rev.update(|r| *r += 1);
+            if !data.is_empty() {
+                self.scroll_to_end();
+            }
             self.send(data);
         }
     }
@@ -453,6 +461,9 @@ impl Term {
         // Sent as it changes, the program echoes it: not drawn as well.
         self.composition
             .set((c.composing && !live).then(|| c.text.clone()));
+        if !self.read_only.get_untracked() && c.composing && !c.text.is_empty() {
+            self.scroll_to_end();
+        }
         let typed = {
             let mut sink = self.sink_text.borrow_mut();
             sink.live = live;
@@ -611,6 +622,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         owner: Owner::current(),
         rev: signal(0),
         cx,
+        list: element_ref(),
         sink: element_ref(),
         read_only: props.read_only,
         pending_focus: Rc::default(),
@@ -659,6 +671,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     let rows = list(count, move |at| {
         row(row_term.clone(), props, font, cell_width, lh, at)
     })
+    .element_ref(&term.list)
     .alignment(ListAlignment::Bottom)
     .estimated_item_size(lh.get_untracked());
 

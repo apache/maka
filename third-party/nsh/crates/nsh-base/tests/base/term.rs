@@ -932,3 +932,200 @@ fn external_emulator_screen_size_places_cursor_and_input_on_actual_rows() {
         "cursor must sit on row1 even when line_count < layout rows: {cursor:?} {row1:?}"
     );
 }
+
+#[test]
+fn typing_or_pasting_while_scrolled_up_returns_to_bottom_and_resumes_following() {
+    #[component]
+    fn ScrollOnInput() -> impl IntoElement {
+        let field = component_ref::<Terminal>();
+        let api = move || field.api::<TerminalApi>().unwrap();
+        let area = element_ref();
+        let focused = signal(false);
+        area.on_focus_in(move || focused.set(true));
+        area.on_focus_out(move || focused.set(false));
+        let sized = signal(false);
+        let next = signal(0usize);
+        let read_only = signal(false);
+        let sent = signal(String::new());
+        let button = |id: &'static str| view().test_id(id).size(px(20.0));
+        view()
+            .child(
+                view()
+                    .element_ref(&area)
+                    .test_id("box")
+                    .w(px(400.0))
+                    .h(px(90.0))
+                    .child(
+                        terminal()
+                            .component_ref(&field)
+                            .accessibility_label("Shell")
+                            .read_only(move || read_only.get())
+                            .on_data(move |data: &SharedString| sent.update(|s| s.push_str(data)))
+                            .on_resize(move |_: &TerminalEvent| sized.set(true))
+                            .flex_1(),
+                    ),
+            )
+            .child(button("seed").on_press(move || {
+                api().write((0..30).map(|i| format!("line{i}\r\n")).collect());
+            }))
+            .child(button("append").on_press(move || {
+                let n = next.get_untracked();
+                next.set(n + 1);
+                api().write(format!("next{n}\r\n"));
+            }))
+            .child(button("query").on_press(move || api().write_bytes(b"\x1b[6n")))
+            .child(button("focus").on_press(move || api().focus()))
+            .child(button("toggle").on_press(move || read_only.update(|v| *v = !*v)))
+            .child(text(move || {
+                format!(
+                    "Ready {} {}",
+                    if sized.get() { "sized" } else { "pending" },
+                    if focused.get() {
+                        "focused"
+                    } else {
+                        "unfocused"
+                    }
+                )
+            }))
+            .child(text(move || {
+                format!("Sent [{}]", sent.get().replace('\x1b', "<ESC>"))
+            }))
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<ScrollOnInput>());
+    config.viewport = Size::new(px(650.0), px(600.0));
+    config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+    config.environment.os = nsh_core::platform::Os::Linux;
+    let mut app = Headless::start(config).unwrap();
+    // Wait for the initial 24 -> 5 row resize and focus to settle before
+    // seeding scrollback, so the opening shrink does not race with the first write.
+    app.wait_for("text:Ready sized unfocused").unwrap();
+    app.press("id:focus").unwrap();
+    app.wait_for("text:Ready sized focused").unwrap();
+    app.press("id:seed").unwrap();
+
+    let visible = |row: &'static str| {
+        move |screen: &nsh_testing::Screen| {
+            screen
+                .layout(row)
+                .unwrap()
+                .is_some_and(|layout| (0.0..90.0).contains(&layout.bounds.origin.y.0))
+        }
+    };
+    app.wait_until("at bottom", Duration::from_secs(10), visible("text:line29"))
+        .unwrap();
+
+    // Scroll up into history: output, query replies, and focusing must not yank back.
+    app.wheel("id:box", point(px(0.0), px(-180.0))).unwrap();
+    app.wait_until(
+        "scrolled up",
+        Duration::from_secs(10),
+        visible("text:line20"),
+    )
+    .unwrap();
+    assert!(!visible("text:line29")(app.screen()));
+
+    app.press("id:append").unwrap();
+    app.press("id:query").unwrap();
+    app.press("id:focus").unwrap();
+    app.wait_for("text:Sent [<ESC>[5;1R]").unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert!(visible("text:line20")(app.screen()));
+    assert!(!visible("text:next0")(app.screen()));
+
+    // Pressing Enter while scrolled up jumps to the bottom and resumes following.
+    app.press_key("enter").unwrap();
+    app.wait_until(
+        "enter jumps to bottom",
+        Duration::from_secs(10),
+        visible("text:next0"),
+    )
+    .unwrap();
+    app.press("id:append").unwrap();
+    app.wait_until(
+        "follows after enter",
+        Duration::from_secs(10),
+        visible("text:next1"),
+    )
+    .unwrap();
+
+    // Typing a character while scrolled up jumps back to the bottom.
+    app.wheel("id:box", point(px(0.0), px(-180.0))).unwrap();
+    app.wait_until(
+        "scrolled up again",
+        Duration::from_secs(10),
+        visible("text:line20"),
+    )
+    .unwrap();
+    app.type_text("label:Shell", "ls").unwrap();
+    app.wait_until(
+        "typing jumps to bottom",
+        Duration::from_secs(10),
+        visible("text:next1"),
+    )
+    .unwrap();
+
+    // Pasting while scrolled up jumps back to the bottom.
+    app.wheel("id:box", point(px(0.0), px(-180.0))).unwrap();
+    app.wait_until(
+        "scrolled up for paste",
+        Duration::from_secs(10),
+        visible("text:line20"),
+    )
+    .unwrap();
+    let mut paste = PasteEvent::default();
+    paste.text = "echo hi".into();
+    app.paste("label:Shell", &paste).unwrap();
+    app.wait_until(
+        "paste jumps to bottom",
+        Duration::from_secs(10),
+        visible("text:next1"),
+    )
+    .unwrap();
+
+    // Starting IME composition while scrolled up jumps back to the bottom.
+    app.wheel("id:box", point(px(0.0), px(-180.0))).unwrap();
+    app.wait_until(
+        "scrolled up for ime",
+        Duration::from_secs(10),
+        visible("text:line20"),
+    )
+    .unwrap();
+    let input_id = app.screen().id("label:Shell").unwrap();
+    app.engine().control().dispatch_event(
+        input_id,
+        EventKind::CompositionChange,
+        EventPayload::Map(vec![
+            ("composing", nsh_core::PayloadValue::Bool(true)),
+            ("text", nsh_core::PayloadValue::Str("ni".into())),
+        ]),
+    );
+    app.wait_until(
+        "ime jumps to bottom",
+        Duration::from_secs(10),
+        visible("text:next1"),
+    )
+    .unwrap();
+    app.engine().control().dispatch_event(
+        input_id,
+        EventKind::CompositionChange,
+        EventPayload::Map(vec![
+            ("composing", nsh_core::PayloadValue::Bool(false)),
+            ("text", nsh_core::PayloadValue::Str(String::new())),
+        ]),
+    );
+
+    // Read-only mode ignores input and stays at the scrolled position.
+    app.wheel("id:box", point(px(0.0), px(-180.0))).unwrap();
+    app.wait_until(
+        "scrolled up for read-only",
+        Duration::from_secs(10),
+        visible("text:line20"),
+    )
+    .unwrap();
+    app.press("id:toggle").unwrap();
+    app.press_key("enter").unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert!(visible("text:line20")(app.screen()));
+    assert!(!visible("text:next1")(app.screen()));
+}
