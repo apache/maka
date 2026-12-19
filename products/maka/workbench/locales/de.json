@@ -1137,6 +1137,7 @@
   "Discovery updates disconnected": "Statusaktualisierungen getrennt. Aktualisieren Sie zum Neuverbinden.",
   "Discovery web tools": "Web-Werkzeuge",
   "Discovery workspace scope": "Arbeitsbereichszugriff: {access}.",
+  "Discovery: {title}": "Proaktive Entdeckung: {title}",
   "Dismiss": "Schließen",
   "Dismiss Goal": "Ziel ausblenden",
   "Dismiss action feedback": "Aktions-Feedback schließen",

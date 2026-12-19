@@ -175,7 +175,9 @@ export function stableRowId(
 }
 
 export function activityMessage(origin: MessageOrigin | null | undefined): boolean {
-  return origin?.kind === 'automation' || senderSession(origin) !== null;
+  return (
+    origin?.kind === 'automation' || origin?.kind === 'discovery' || senderSession(origin) !== null
+  );
 }
 
 /** Expanded rows can come from a newer read than the surrounding window. */

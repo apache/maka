@@ -1137,6 +1137,7 @@
   "Discovery updates disconnected": "Status updates disconnected. Refresh to reconnect.",
   "Discovery web tools": "Web tools",
   "Discovery workspace scope": "Workspace access: {access}.",
+  "Discovery: {title}": "Discovery: {title}",
   "Dismiss": "Dismiss",
   "Dismiss Goal": "Dismiss Goal",
   "Dismiss action feedback": "Dismiss action feedback",

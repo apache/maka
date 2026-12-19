@@ -428,6 +428,21 @@ mount(() => {
           userScroll={() => {}}
           toolMaxHeight={() => 500}
         />
+        <MessageRow
+          item={() => ({
+            key: 'discovery-opening',
+            field: 'body',
+            role: 'user',
+            origin: { kind: 'discovery', taskId: 'check-releases', title: 'Check releases' },
+            text: `Check authorized sources. ${'Instructions for the investigation. '.repeat(8)}\n{"opening":"Earlier releases"}`,
+          })}
+          sessionId="worker"
+          through={() => 10}
+          previewImage={() => {}}
+          openLink={async () => {}}
+          userScroll={() => {}}
+          toolMaxHeight={() => 500}
+        />
       </HostProvider>
       <Text>{`Opened ${opened()}`}</Text>
       <Text>{`Action ${calls()}`}</Text>
