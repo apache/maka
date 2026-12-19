@@ -301,6 +301,23 @@ test('truncateMarkdownBytes keeps newest entries, Full Changelog, valid UTF-8, a
   assert.equal(Buffer.from(paraCut, 'utf8').toString('utf8'), paraCut);
 });
 
+test('truncation keeps the notice and changelog outside an oversized first code block', () => {
+  const footer = '**Full Changelog**: https://github.com/apache/maka/compare/v1...v2';
+  const body = '更新'.repeat(100);
+  for (const fence of ['~~~', '```']) {
+    const block = [fence + 'sh', body, fence].join('\n');
+    const notes = ['### Highlights', '', block, '', footer].join('\n');
+    assert.equal(truncateMarkdownBytes(notes, 180), DEFAULT_TRUNCATION_NOTICE + '\n\n' + footer);
+    assert.equal(formatLocalizedHighlights(block, 'zh-CN', 180), DEFAULT_TRUNCATION_NOTICE);
+    assert.equal(truncateMarkdownBytes(fence + 'x'.repeat(100), 64), DEFAULT_TRUNCATION_NOTICE);
+  }
+});
+
+test('truncation rolls back to the original fence even with a language example inside', () => {
+  const notes = ['- Keep me', '~~~md', 'example', '~~~js', 'x'.repeat(200), '~~~'].join('\n');
+  assert.equal(truncateMarkdownBytes(notes, 100), '- Keep me\n\n' + DEFAULT_TRUNCATION_NOTICE);
+});
+
 test('degrades gracefully on API failure / silent noise / compare statuses, while CLI rejects invalid flags', async () => {
   const shaA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   const shaB = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';

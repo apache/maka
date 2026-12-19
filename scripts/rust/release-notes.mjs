@@ -406,26 +406,22 @@ export function truncateMarkdownBytes(markdown, maxBytes = DEFAULT_MAX_HIGHLIGHT
   const kept = [];
   let used = 0;
   let activeFence = null;
+  let fenceStart = 0;
   for (const line of lines) {
+    if (!activeFence) {
+      activeFence = parseFenceOpen(line.trim());
+      if (activeFence) fenceStart = kept.length;
+    }
     const nextBytes = (kept.length > 0 ? 1 : 0) + Buffer.byteLength(line, 'utf8');
     if (used + nextBytes > budget) break;
+    if (activeFence && kept.length > fenceStart && isFenceClose(line.trim(), activeFence)) {
+      activeFence = null;
+    }
     kept.push(line);
     used += nextBytes;
-    const t = line.trim();
-    if (activeFence) {
-      if (isFenceClose(t, activeFence)) activeFence = null;
-    } else {
-      activeFence = parseFenceOpen(t);
-    }
   }
 
-  if (activeFence) {
-    while (kept.length > 0) {
-      const popped = kept.pop().trim();
-      const opened = parseFenceOpen(popped);
-      if (opened && opened.char === activeFence.char && opened.len === activeFence.len) break;
-    }
-  }
+  if (activeFence) kept.length = fenceStart;
   while (kept.length > 0) {
     const last = kept[kept.length - 1].trim();
     if (!last || /^#{1,6}\s+/.test(last)) kept.pop();
@@ -436,6 +432,8 @@ export function truncateMarkdownBytes(markdown, maxBytes = DEFAULT_MAX_HIGHLIGHT
     return kept.join('\n').trimEnd() + suffix;
   }
 
+  // Slicing the original input would restore the incomplete block we just dropped.
+  if (activeFence) return suffix.trim();
   let sliced = '';
   let bytes = 0;
   for (const ch of trimmed) {
