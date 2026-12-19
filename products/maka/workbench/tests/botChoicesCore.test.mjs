@@ -322,6 +322,77 @@ function createMockBotHost(initialMessages) {
   };
 }
 
+test('a single outbox update survives a failed page read without duplicating earlier replies', async (t) => {
+  const first = { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' };
+  const second = { ...first, sequence: 2, messageId: 'm2', text: 'B' };
+  const mock = createMockBotHost([first]);
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {},
+    async () => {},
+  );
+  t.after(() => core.close());
+  await new Promise(setImmediate);
+  assert.deepEqual(core.forTurn('t'), [first]);
+  const query = mock.host.query;
+  mock.host.query = async (endpoint, method, input) => {
+    if (input.limit !== 0) {
+      mock.host.query = query;
+      throw new Error('connection interrupted');
+    }
+    return query(endpoint, method, input);
+  };
+  mock.setStoredMessages([first, second]);
+  mock.emit();
+  await new Promise(setImmediate);
+  assert.deepEqual(core.forTurn('t'), [first, second]);
+});
+
+test('a failed subscription can recover and load existing replies without a new event', async (t) => {
+  const reply = { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' };
+  const mock = createMockBotHost([reply]);
+  const subscribe = mock.host.subscribe;
+  mock.host.subscribe = async () => {
+    mock.host.subscribe = subscribe;
+    throw new Error('connection interrupted');
+  };
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {},
+    async () => {},
+  );
+  t.after(() => core.close());
+  await new Promise(setImmediate);
+  assert.deepEqual(core.forTurn('t'), [reply]);
+});
+
+test('closing during read backoff leaves the transcript untouched', async () => {
+  const mock = createMockBotHost([
+    { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' },
+  ]);
+  const query = mock.host.query;
+  mock.host.query = async () => {
+    mock.host.query = query;
+    throw new Error('connection interrupted');
+  };
+  const pause = Promise.withResolvers();
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {},
+    () => pause.promise,
+    () => 'bot-1',
+  );
+  await new Promise(setImmediate);
+  core.close();
+  pause.resolve();
+  await new Promise(setImmediate);
+  assert.equal(core.latest(), null);
+  assert.equal(mock.getPageQueries(), 0);
+});
+
 test('botTranscriptCore applies coalesced multi-card ring buffer updates without full page rescan', async () => {
   const card2 = { ...singlePrompt, id: 'D2', resolution: null };
   const card3 = { ...multiPrompt, id: 'qa_targets', resolution: null };
