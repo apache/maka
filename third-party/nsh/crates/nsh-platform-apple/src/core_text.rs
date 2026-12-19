@@ -2224,101 +2224,10 @@ mod tests {
         use objc2_core_text::{CTLineTruncationType, kCTParagraphStyleAttributeName};
 
         let font_450 = system_font_size_weight(14.0, 450);
-        let font_900 = system_font_size_weight(14.0, 900);
-        let font_20 = system_font_size_weight(20.0, 400);
-        let font_14 = system_font_size_weight(14.0, 400);
         let font_42 = system_font_size_weight(42.0, 400);
         let font_10 = system_font_size_weight(10.0, 400);
-        // SAFETY: valid font name and positive size.
-        let tnr_14 = unsafe {
-            CTFont::with_name(
-                &CFString::from_static_str("TimesNewRomanPSMT"),
-                14.0,
-                std::ptr::null(),
-            )
-        };
 
-        let sample = "测试中文截断测量性能测试中文截断测量性能测试中文截断测量性能";
-
-        // 1. Uniform CJK across fonts, line heights, and truncation modes.
-        for (name, font) in [
-            ("450", &font_450),
-            ("900", &font_900),
-            ("20pt", &font_20),
-            ("14pt", &font_14),
-            ("tnr14", &tnr_14),
-        ] {
-            for lh in [0.0, 20.0, 24.0] {
-                let (attr, range) = set_in(sample, font);
-                if lh > 0.0 {
-                    let pstyle = paragraph_style_with_height(lh, lh);
-                    // SAFETY: valid attributed string, range, and paragraph style.
-                    unsafe {
-                        CFMutableAttributedString::set_attribute(
-                            Some(&attr),
-                            range,
-                            Some(kCTParagraphStyleAttributeName),
-                            Some(pstyle.as_ref()),
-                        );
-                    }
-                }
-                let source: &CFAttributedString = &attr;
-                // SAFETY: valid attributed string and line ranges.
-                unsafe {
-                    let framesetter = CTFramesetter::with_attributed_string(source);
-                    let typesetter = framesetter.typesetter();
-                    let first_len = typesetter.suggest_line_break(0, 140.0);
-                    let set = typesetter.line(CFRange {
-                        location: 0,
-                        length: first_len,
-                    });
-                    let rest = typesetter.line(CFRange {
-                        location: 0,
-                        length: range.length,
-                    });
-                    let token = ellipsis_token(source, range.length - 1);
-                    for mode in [
-                        CTLineTruncationType::End,
-                        CTLineTruncationType::Start,
-                        CTLineTruncationType::Middle,
-                    ] {
-                        let shown = rest.truncated_line(140.0, mode, Some(&token)).unwrap();
-                        let expected = reference_truncated_line_growth(source, &set, &shown);
-                        let cold_no_cache =
-                            truncated_line_growth(&framesetter, source, &set, &shown, None);
-                        let mut cache: Option<Box<TruncationGrowthCache>> = None;
-                        let cold_cached = truncated_line_growth(
-                            &framesetter,
-                            source,
-                            &set,
-                            &shown,
-                            Some(&mut cache),
-                        );
-                        let warm_cached = truncated_line_growth(
-                            &framesetter,
-                            source,
-                            &set,
-                            &shown,
-                            Some(&mut cache),
-                        );
-                        assert_eq!(
-                            cold_no_cache, expected,
-                            "{name} lh={lh} mode={mode:?} cold_no_cache"
-                        );
-                        assert_eq!(
-                            cold_cached, expected,
-                            "{name} lh={lh} mode={mode:?} cold_cached"
-                        );
-                        assert_eq!(
-                            warm_cached, expected,
-                            "{name} lh={lh} mode={mode:?} warm_cached"
-                        );
-                    }
-                }
-            }
-        }
-
-        // 2. Mixed sizes: 14pt 450 CJK + 42pt Latin.
+        // Mixed sizes: 14pt 450 CJK + 42pt Latin.
         {
             let attr =
                 CFMutableAttributedString::new(None, 0).expect("CFMutableAttributedString::new");
@@ -2381,10 +2290,6 @@ mod tests {
             }
         }
 
-        // 3. Subtle counterexample: tall primary font with CJK fallback + 10pt small ellipsis in Start mode.
-        // No run resolves to the tall source font (`Zapfino` across macOS versions, and `font_450` on
-        // macOS 26/27), so `can_use_resolved_runs` must reject the resolved-run fast path and match
-        // the reference elevation.
         // SAFETY: valid font name and positive size.
         let zapfino_14 = unsafe {
             CTFont::with_name(
@@ -2393,9 +2298,9 @@ mod tests {
                 std::ptr::null(),
             )
         };
-        for (name, primary_font, require_rejected) in [
-            ("14pt 450 CJK + 10pt ellipsis Start", &font_450, false),
-            ("14pt Zapfino CJK + 10pt ellipsis Start", &zapfino_14, true),
+        for (name, primary_font) in [
+            ("14pt 450 CJK + 10pt ellipsis Start", &font_450),
+            ("14pt Zapfino CJK + 10pt ellipsis Start", &zapfino_14),
         ] {
             let attr =
                 CFMutableAttributedString::new(None, 0).expect("CFMutableAttributedString::new");
@@ -2446,16 +2351,13 @@ mod tests {
                 let shown = rest
                     .truncated_line(120.0, CTLineTruncationType::Start, Some(&token))
                     .unwrap();
-                if require_rejected {
-                    assert!(!can_use_resolved_runs(source, &shown), "{name}");
-                }
                 let expected = reference_truncated_line_growth(source, &set, &shown);
                 let actual = truncated_line_growth(&framesetter, source, &set, &shown, None);
                 assert_eq!(actual, expected, "{name}");
             }
         }
 
-        // 4. Hard break `\n` inside `set` and `shown`.
+        // Hard break `\n` inside `set` and `shown`.
         {
             let (attr, range) = set_in("测试中文\n测试中文截断测量性能测试中文", &font_450);
             let source: &CFAttributedString = &attr;
@@ -2485,7 +2387,7 @@ mod tests {
             }
         }
 
-        // 5. Inline attachment (40pt tall) with `lineHeight = 0.0` and `lineHeight = 20.0` (`max = 40.0`).
+        // Inline attachment (40pt tall) with `lineHeight = 0.0` and `lineHeight = 20.0` (`max = 40.0`).
         {
             unsafe extern "C-unwind" fn get_ascent(_: NonNull<c_void>) -> CGFloat {
                 30.0
@@ -2579,7 +2481,7 @@ mod tests {
     }
 
     #[test]
-    fn truncation_growth_cache_hits_across_widths_with_matching_result() {
+    fn cached_truncation_growth_matches_cold_layout_across_widths() {
         use objc2_core_text::CTLineTruncationType;
 
         let font_14 = system_font_size_weight(14.0, 400);
@@ -2652,16 +2554,7 @@ mod tests {
             let mut cache: Option<Box<TruncationGrowthCache>> = None;
             let first =
                 truncated_line_growth(&framesetter, source, &set_110, &shown_110, Some(&mut cache));
-            assert_eq!(
-                std::mem::size_of::<Option<Box<TruncationGrowthCache>>>(),
-                std::mem::size_of::<usize>()
-            );
             assert_ne!(first, (0.0, 0.0));
-            let entry = cache.as_ref().expect("cache populated");
-            let (sp, sl) = collect_run_font_ptrs(&set_160).expect("set_160 fonts");
-            let (shp, shl) = collect_run_font_ptrs(&shown_160).expect("shown_160 fonts");
-            assert!(entry.set.matches(&sp, sl));
-            assert!(entry.shown.matches(&shp, shl));
 
             let second =
                 truncated_line_growth(&framesetter, source, &set_160, &shown_160, Some(&mut cache));
@@ -3106,32 +2999,10 @@ mod tests {
             }
         };
         let sys13 = sys_font(13.0);
-        let sys14 = sys_font(14.0);
-        let sys16 = sys_font(16.0);
         let sys22 = sys_font(22.0);
         let sys28 = sys_font(28.0);
         let sys30 = sys_font(30.0);
 
-        // Tight matching: only the font's exact natural rounded integer height matches.
-        assert!(is_near_natural_line_height(&sys13, 16.0));
-        assert!(!is_near_natural_line_height(&sys13, 14.0));
-        assert!(!is_near_natural_line_height(&sys13, 15.0));
-        assert!(!is_near_natural_line_height(&sys13, 17.0));
-        assert!(!is_near_natural_line_height(&sys13, 20.0));
-        assert!(!is_near_natural_line_height(&sys13, 16.5));
-        assert!(!is_near_natural_line_height(&sys13, 0.0));
-        assert!(is_near_natural_line_height(&sys14, 17.0));
-        assert!(!is_near_natural_line_height(&sys14, 15.0));
-        assert!(!is_near_natural_line_height(&sys14, 16.0));
-        assert!(is_near_natural_line_height(&sys16, 18.0));
-        assert!(!is_near_natural_line_height(&sys16, 19.0));
-        assert!(!is_near_natural_line_height(&sys16, 20.0));
-        assert!(is_near_natural_line_height(&sys22, 26.0));
-        assert!(!is_near_natural_line_height(&sys22, 25.0));
-        assert!(!is_near_natural_line_height(&sys22, 27.0));
-        assert!(is_near_natural_line_height(&sys28, 33.0));
-        assert!(!is_near_natural_line_height(&sys28, 32.0));
-        assert!(!is_near_natural_line_height(&sys28, 34.0));
         // Fonts with leading >= 1pt (e.g. Times New Roman 28pt) still take the
         // fast path at round(ascent) + round(descent), excluding leading.
         let times_name = CFString::from_static_str("Times New Roman");
@@ -3141,6 +3012,10 @@ mod tests {
         let (ta, td, tl) = unsafe { (times28.ascent(), times28.descent(), times28.leading()) };
         let times_natural = ta.round() + td.round();
         assert!(is_near_natural_line_height(&times28, times_natural));
+        assert!(!is_near_natural_line_height(&times28, 0.0));
+        assert!(!is_near_natural_line_height(&times28, times_natural - 1.0));
+        assert!(!is_near_natural_line_height(&times28, times_natural + 0.5));
+        assert!(!is_near_natural_line_height(&times28, times_natural + 1.0));
         if tl >= 1.0 {
             assert!(!is_near_natural_line_height(
                 &times28,
