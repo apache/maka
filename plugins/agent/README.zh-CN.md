@@ -64,7 +64,7 @@
 
 一次调查从启动到执行清理和报告交接期间占用同一个执行位。worker 调用 `DiscoveryComplete` 静默结算或将发现交给 Bot，由 Bot 决定是否通知用户。计划、回执和共享调查记忆复用调度器存储，恢复时沿用原 Run 和回执。用户可以通过引用将反馈关联到原调查记录。
 
-参见[产品指南](../../products/maka/README.zh-CN.md#主动发现)、[调度契约](api/src/contract/scheduler.rs)和 [Host 测试](native/src/owner/driver/tests/model_recovery/discovery.rs)。
+参见[产品指南](../../products/maka/README.zh-CN.md#主动发现)、[调度契约](api/src/contract/scheduler.rs)和 [Host 实现](native/src/owner/discovery.rs)。
 
 ## Agent 角色（Agent Roles）
 
