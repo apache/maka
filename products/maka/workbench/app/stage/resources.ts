@@ -62,6 +62,7 @@ import type { ViewerImage } from '../ImageViewer';
 import { registerMediaOpener, type MediaPreview } from '../viewers/MediaViewer';
 import { selectionLeaveDialog } from '../viewers/SelectionAsk';
 import { tr } from '../locale';
+import { parseStageUriTarget } from './launchpadCore';
 import {
   type CodeDefinitionResult as AgentCodeDefinitionResult,
   type CodeHoverResult as AgentCodeHoverResult,
@@ -164,6 +165,7 @@ export function createResources(
     sessions(): readonly string[];
     blocked(): boolean;
     directory(sessionId: string): string | undefined;
+    hideWorkspaceTools?(sessionId: string): boolean;
     prompt?(
       sessionId: string,
       input: {
@@ -648,15 +650,14 @@ export function createResources(
   const openStageUriInScope = (uri: string, targetScope: StageScope): boolean => {
     const rt = options.runtime;
     if (!rt) return false;
-    const trimmed = uri.trim();
-    const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed);
-    if (!match) return false;
-    const contribution = rt.stageForScheme(match[1].toLowerCase());
+    const parsed = parseStageUriTarget(uri);
+    if (!parsed) return false;
+    const contribution = rt.stageForScheme(parsed.scheme);
     if (!contribution || contribution.declaration.kind !== 'stage') return false;
-    const tabKey = contribution.declaration.singleton ? contribution.id : trimmed;
+    const tabKey = contribution.declaration.singleton ? contribution.id : parsed.uri;
     return openPluginStageInScope(contribution, targetScope, {
       tabKey,
-      params: { uri: trimmed },
+      params: { uri: parsed.uri },
       sessionId: targetScope.kind === 'session' ? targetScope.sessionId : null,
     });
   };
@@ -664,13 +665,12 @@ export function createResources(
   const openStageUri = (uri: string, sessionId?: string | null): boolean => {
     const rt = options.runtime;
     if (!rt) return false;
-    const trimmed = uri.trim();
-    const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed);
-    if (!match) return false;
-    const contribution = rt.stageForScheme(match[1].toLowerCase());
+    const parsed = parseStageUriTarget(uri);
+    if (!parsed) return false;
+    const contribution = rt.stageForScheme(parsed.scheme);
     if (!contribution || contribution.declaration.kind !== 'stage') return false;
-    const tabKey = contribution.declaration.singleton ? contribution.id : trimmed;
-    return openPluginStage(contribution, { tabKey, params: { uri: trimmed }, sessionId });
+    const tabKey = contribution.declaration.singleton ? contribution.id : parsed.uri;
+    return openPluginStage(contribution, { tabKey, params: { uri: parsed.uri }, sessionId });
   };
 
   const openFileRaw = (
@@ -1589,6 +1589,8 @@ export function createResources(
         }));
     },
     runtime: options.runtime ?? null,
+    hideWorkspaceTools: (sessionId: string | null) =>
+      sessionId !== null && (options.hideWorkspaceTools?.(sessionId) ?? false),
     stageContributions: () => options.runtime?.stages() ?? [],
     openPluginStage,
     openPluginStageInScope,

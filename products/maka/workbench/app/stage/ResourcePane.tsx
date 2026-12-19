@@ -772,6 +772,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
       <If when={resources.active() === 'launchpad'}>
         <StageLaunchpad
           sessionId={sessionId}
+          hideWorkspaceTools={resources.hideWorkspaceTools(sessionId)}
           reviewStore={resources.reviewStore}
           openTerminals={showTerminals('terminals')}
           openAgentTerminals={showTerminals('agent-terminals')}

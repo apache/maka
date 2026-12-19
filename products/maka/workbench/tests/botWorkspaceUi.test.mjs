@@ -25,6 +25,12 @@ import {
   shouldShowCurrentWorkspaceScope,
 } from '../../../../plugins/agent/conversations/ui/botWorkspaceUi.ts';
 import { sendReceiptFailure } from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
+import {
+  filterLaunchpadStages,
+  isLaunchpadWorkspaceAllowed,
+  parseStageUriTarget,
+  WORKSPACE_FILES_PACKAGE_ID,
+} from '../app/stage/launchpadCore.ts';
 
 test('Bot header hides workspace label and files button/menu while keeping desktop stage toggle', () => {
   const openFiles = () => {};
@@ -178,4 +184,87 @@ test('workspace_unavailable send failure instructs Bot users to check home or re
   const regularFailure = sendReceiptFailure(receipt, { isBot: false });
   assert.equal(regularFailure?.retryable, true);
   assert.equal(regularFailure?.detail.key, 'Not sent. Choose a workspace, then retry.');
+});
+
+test('StageLaunchpad hides workspace/files/changes/terminals for Bot sessions while preserving plugin Stages', () => {
+  assert.equal(isLaunchpadWorkspaceAllowed('bot-session-1', true), false);
+  assert.equal(isLaunchpadWorkspaceAllowed(null, false), false);
+  assert.equal(isLaunchpadWorkspaceAllowed('regular-session-1', false), true);
+  assert.equal(isLaunchpadWorkspaceAllowed('regular-session-1'), true);
+
+  const stages = [
+    {
+      id: 'files',
+      declaration: { kind: 'stage', launchpad: true, order: 10 },
+      instance: { package: { id: WORKSPACE_FILES_PACKAGE_ID } },
+    },
+    {
+      id: 'changes',
+      declaration: { kind: 'stage', launchpad: true, order: 20 },
+      instance: { package: { id: WORKSPACE_FILES_PACKAGE_ID } },
+    },
+    {
+      id: 'terminals',
+      declaration: { kind: 'stage', launchpad: true, order: 30 },
+      instance: { package: { id: WORKSPACE_FILES_PACKAGE_ID } },
+    },
+    {
+      id: 'notes',
+      declaration: { kind: 'stage', launchpad: true, order: 15 },
+      instance: { package: { id: 'maka.notes' } },
+    },
+    {
+      id: 'studio',
+      declaration: { kind: 'stage', launchpad: true, order: 40 },
+      instance: { package: { id: 'community.product-studio' } },
+    },
+    {
+      id: 'artifacts',
+      declaration: { kind: 'stage', launchpad: true, order: 50 },
+      instance: { package: { id: 'community.open-artifacts' } },
+    },
+    {
+      id: 'hidden-non-launchpad',
+      declaration: { kind: 'stage', launchpad: false, order: 5 },
+      instance: { package: { id: 'community.hidden' } },
+    },
+  ];
+
+  // Bot session (hideWorkspaceTools = true) sees only plugin Stages, never workspace-files stages.
+  const botStages = filterLaunchpadStages(
+    stages,
+    isLaunchpadWorkspaceAllowed('bot-session-1', true),
+  );
+  assert.deepEqual(
+    botStages.map((s) => s.id),
+    ['notes', 'studio', 'artifacts'],
+  );
+
+  // Regular session sees workspace-files stages + plugin Stages sorted by order.
+  const regularStages = filterLaunchpadStages(
+    stages,
+    isLaunchpadWorkspaceAllowed('regular-session-1', false),
+  );
+  assert.deepEqual(
+    regularStages.map((s) => s.id),
+    ['files', 'notes', 'changes', 'terminals', 'studio', 'artifacts'],
+  );
+});
+
+test('parseStageUriTarget trims surrounding whitespace and normalizes custom plugin Stage schemes', () => {
+  assert.deepEqual(parseStageUriTarget('  product-studio://project/alpha  '), {
+    uri: 'product-studio://project/alpha',
+    scheme: 'product-studio',
+  });
+  assert.deepEqual(parseStageUriTarget('\tNOTE://daily/2026-12-19\n'), {
+    uri: 'NOTE://daily/2026-12-19',
+    scheme: 'note',
+  });
+  assert.deepEqual(parseStageUriTarget('artifact://canvas/123'), {
+    uri: 'artifact://canvas/123',
+    scheme: 'artifact',
+  });
+  assert.equal(parseStageUriTarget('   '), null);
+  assert.equal(parseStageUriTarget('/Users/alice/report.md'), null);
+  assert.equal(parseStageUriTarget('123:invalid-scheme'), null);
 });
