@@ -166,8 +166,17 @@ import {
   secondaryTextStyle,
 } from './ui';
 
-const MAX_HEIGHT = 560;
-const MAX_LIST_HEIGHT = 360;
+import {
+  QUICK_LAUNCHER_MAX_HEIGHT,
+  QUICK_LAUNCHER_MAX_LIST_HEIGHT,
+  quickLauncherSplitRowLayout,
+  quickLauncherWindowBounds,
+  quickPreviewTextScrollStyle,
+} from './quick-launcher-layout';
+
+const MAX_HEIGHT = QUICK_LAUNCHER_MAX_HEIGHT;
+const MAX_LIST_HEIGHT = QUICK_LAUNCHER_MAX_LIST_HEIGHT;
+const LAUNCHER_WINDOW_BOUNDS = quickLauncherWindowBounds();
 const LIST_PADDING_Y = 4;
 /** Settings pages scroll inside a fixed height, so the popup does not jump with their content. */
 const SETTINGS_HEIGHT = 440;
@@ -337,6 +346,9 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
       style={{
         flex: 1,
         minWidth: 0,
+        height: '100%',
+        minHeight: 0,
+        overflow: 'hidden',
         padding: 16,
         gap: 12,
         backgroundColor: C.chrome,
@@ -366,7 +378,7 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
             </View>
           </If>
           <If when={props.value?.text}>
-            <Scroll style={{ maxHeight: props.value?.image ? 48 : '100%' }}>
+            <Scroll style={quickPreviewTextScrollStyle(Boolean(props.value?.image))}>
               <Text style={{ ...bodyTextStyle, color: C.text, userSelect: 'text' }}>
                 {props.value?.text}
               </Text>
@@ -376,6 +388,7 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
         <If when={(props.value?.fields?.length ?? 0) > 0}>
           <View
             style={{
+              flexShrink: 0,
               gap: 4,
               paddingTop: 12,
               borderTopWidth: lineWidth(),
@@ -1176,7 +1189,7 @@ export function Launcher(props: {
     props.page.set(null);
   };
   return (
-    <View style={frameStyle()}>
+    <View style={[frameStyle(), { maxHeight: MAX_HEIGHT }]}>
       <If
         when={props.page() === null}
         else={<QuickSettings quick={quick} tool={props.page()!} back={closeSettings} />}
@@ -1387,18 +1400,18 @@ export function Launcher(props: {
         </View>
         <View
           style={{
-            // A content-sized launcher must also fit the overlay above its footer.
-            minHeight: menuOpen()
-              ? Math.min(
-                  MAX_LIST_HEIGHT,
-                  Math.max(1, visibleActions().length) * menuRowStyle().minHeight +
-                    64 +
-                    visibleActions().filter(({ action }) => action.startsGroup).length * 9,
-                )
-              : 0,
+            // A content-sized launcher must also fit the overlay above its footer, while
+            // split-view previews lock to MAX_LIST_HEIGHT so long right-pane text scrolls
+            // instead of stretching the popup window.
+            ...quickLauncherSplitRowLayout({
+              hasPreview: Boolean(previewer()),
+              menuOpen: menuOpen(),
+              actionCount: visibleActions().length,
+              groupDividerCount: visibleActions().filter(({ action }) => action.startsGroup).length,
+              menuRowMinHeight: menuRowStyle().minHeight,
+            }),
             borderTopWidth: lineWidth(),
             borderTopColor: C.lineSoft,
-            flexDirection: previewer() ? 'row' : 'column',
           }}
         >
           <View style={{ width: previewer() ? 264 : '100%' }}>
@@ -2264,7 +2277,8 @@ export function QuickLauncher(
         level="aboveDock"
         transparent
         defaultPosition="center"
-        defaultSize={{ width: 680, height: 400 }}
+        defaultSize={LAUNCHER_WINDOW_BOUNDS.defaultSize}
+        maxSize={LAUNCHER_WINDOW_BOUNDS.maxSize}
         sizeToContent="height"
         // Escape stops a running reply, and every way out has to save the draft first. In a tool's
         // settings Escape goes back, and a picker the page opens must not close it.
