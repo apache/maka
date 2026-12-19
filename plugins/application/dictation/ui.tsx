@@ -17,25 +17,30 @@
  * under the License.
  */
 
-import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
-import type { JSX } from 'nsh';
-import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
+import { cleanup, signal, type JSX } from 'nsh';
+import type {
+  UiEmbeddedViewProps,
+  UiModule,
+  UiViewProps,
+} from '../../../packages/plugin-sdk/src/workbench.js';
 import {
   quickToolView,
   type QuickToolInput,
+  type SettingsPageInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
-import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
-import { DictationMicrophoneSelect } from '../../../products/maka/workbench/app/DictationMicrophoneSelect';
+import { ConnectionSettings } from '../../../products/maka/workbench/app/ConnectionSettings';
+import {
+  createDictationDraft,
+  DictationSettings,
+} from '../../../products/maka/workbench/app/DictationSettings';
 import {
   dictationPreferences as preferences,
   supportsDictation,
 } from '../../../products/maka/workbench/app/dictationPreferences';
-import {
-  SettingsBody,
-  SettingsProblem,
-  SettingsSection,
-  SettingsSwitch,
-} from '../../../products/maka/workbench/app/SettingsPage';
+import { createHost, uiHost } from '../../../products/maka/workbench/app/host';
+import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
+import { createModelSettings } from '../../../products/maka/workbench/app/settings';
+import { createSettingsOperations } from '../../../products/maka/workbench/app/settingsOperations';
 
 function Tool({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) {
   input.attach({
@@ -57,35 +62,82 @@ function Tool({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) {
   return null;
 }
 
-function Preferences() {
-  void preferences.initialize();
-  return (
-    <SettingsBody>
-      <SettingsSection note={tr('Dictation uses the model connection from General settings.')}>
-        <SettingsAnchor id="enable-dictation">
-          <SettingsSwitch
-            label={tr('Enable dictation')}
-            checked={preferences.enabled()}
-            disabled={preferences.busy()}
-            onPress={() => void preferences.save('enabled', String(!preferences.enabled()))}
-          />
-        </SettingsAnchor>
-        <SettingsAnchor id="listen-when-quick-tools-opens">
-          <SettingsSwitch
-            label={tr('Listen when Quick Tools opens')}
-            checked={preferences.listenOnOpen()}
-            disabled={!preferences.enabled() || preferences.busy()}
-            onPress={() =>
-              void preferences.save('listenOnOpen', String(!preferences.listenOnOpen()))
+function Preferences(props: UiViewProps<JSX.Element>) {
+  const input = props.input as SettingsPageInput | undefined;
+  const draft = createDictationDraft();
+  const adding = signal(false);
+  const host = createHost(uiHost);
+  const operations = createSettingsOperations(host);
+  const finishAdding = () => {
+    adding.set(false);
+    form.deactivate();
+    void preferences.refresh().catch((reason) => preferences.error.set(String(reason)));
+  };
+  const form = createModelSettings(host, operations, adding, undefined, undefined, (id) => {
+    finishAdding();
+    void preferences.selectConnection(id);
+  });
+
+  const openAddConnection = async () => {
+    adding.set(false);
+    form.reset();
+    adding.set(true);
+    await form.loadConnections();
+    if (!adding() || form.revision() === null) return;
+    form.newConnection();
+  };
+
+  const parent = input?.settings;
+  if (parent) {
+    cleanup(
+      parent.attach({
+        title: () => (adding() ? tr('Add connection') : tr('Dictation')),
+        nested: () => adding(),
+        navigation: () =>
+          adding() ? form.navigation() : draft.confirm.asking() ? 'discard' : 'dictation',
+        busy: () => operations.navigationBusy() || preferences.busy(),
+        leave: (next) => {
+          if (adding()) {
+            form.leave(() => {
+              finishAdding();
+              next();
+            });
+            return;
+          }
+          draft.confirm.leave(next);
+        },
+        back: () => {
+          if (adding()) {
+            if (
+              form.discardTarget() ||
+              form.confirmation() ||
+              form.page() === 'connection' ||
+              form.page() === 'advanced' ||
+              form.page() === 'model'
+            ) {
+              return form.back();
             }
-          />
-        </SettingsAnchor>
-        <DictationMicrophoneSelect />
-      </SettingsSection>
-      <If when={!!preferences.error()}>
-        <SettingsProblem message={preferences.error()} />
-      </If>
-    </SettingsBody>
+            form.leave(finishAdding);
+            return false;
+          }
+          return !draft.confirm.back();
+        },
+      }),
+    );
+  }
+
+  cleanup(() => {
+    draft.confirm.clear();
+    form.deactivate();
+  });
+
+  return (
+    <If
+      when={adding()}
+      else={<DictationSettings draft={draft} addConnection={() => void openAddConnection()} />}
+    >
+      <ConnectionSettings owner={form} />
+    </If>
   );
 }
 
@@ -99,7 +151,11 @@ export const activate: UiModule<JSX.Element>['activate'] = () => {
         render: (props: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) =>
           supported ? <Tool {...props} /> : null,
       },
-      preferences: { kind: 'settings', render: () => (supported ? <Preferences /> : null) },
+      preferences: {
+        kind: 'settings',
+        render: (props: UiViewProps<JSX.Element>) =>
+          supported ? <Preferences {...props} /> : null,
+      },
     },
   };
 };

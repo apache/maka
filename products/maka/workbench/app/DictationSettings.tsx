@@ -1,0 +1,410 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { effect, signal, untracked, View, type JSX } from 'nsh';
+import { BrandIcon } from './BrandIcon';
+import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
+import { dictationPreferences as dictation } from './dictationPreferences';
+import {
+  blockedReasonMessageKey,
+  hasRelevantLoopback,
+  isLoopbackDestination,
+  isTextDraftDirty,
+  savedTextDraft,
+  type DictationChoice,
+} from './dictationSettingsCore';
+import { InlineCallout } from './Feedback';
+import { tr } from './locale';
+import { SettingsAnchor } from './SettingsAnchor';
+import { createSettingsDiscard } from './settingsDiscard';
+import {
+  SettingsBody,
+  SettingsDiscard,
+  SettingsFormFooter,
+  SettingsInput,
+  SettingsProblem,
+  SettingsRow,
+  SettingsSection,
+  SettingsSelect,
+  SettingsSwitch,
+} from './SettingsPage';
+
+export function createDictationDraft() {
+  const model = signal('');
+  const language = signal('');
+  const prompt = signal('');
+  const syncedRevision = signal<number | null>(null);
+  const syncedSignature = signal('');
+  const baselineRevision = signal(0);
+
+  const saved = () => savedTextDraft(dictation.status());
+
+  const reset = () => {
+    const next = saved();
+    model.set(next.model);
+    language.set(next.language);
+    prompt.set(next.prompt);
+    const currentStatus = dictation.status();
+    baselineRevision.set(currentStatus?.revision ?? 0);
+    syncedRevision.set(currentStatus?.revision ?? null);
+    syncedSignature.set(JSON.stringify(next));
+  };
+
+  const dirty = () =>
+    isTextDraftDirty({ model: model(), language: language(), prompt: prompt() }, saved());
+
+  const confirm = createSettingsDiscard(dirty, reset);
+
+  const syncFromServer = () => {
+    const currentStatus = dictation.status();
+    if (!currentStatus) return;
+    const next = savedTextDraft(currentStatus);
+    const signature = JSON.stringify(next);
+    const prevSig = untracked(syncedSignature);
+    const prevRev = untracked(syncedRevision);
+    if (prevRev === null) {
+      model.set(next.model);
+      language.set(next.language);
+      prompt.set(next.prompt);
+      baselineRevision.set(currentStatus.revision);
+      syncedRevision.set(currentStatus.revision);
+      syncedSignature.set(signature);
+      return;
+    }
+    if (signature !== prevSig) {
+      const wasDirty = isTextDraftDirty(
+        { model: untracked(model), language: untracked(language), prompt: untracked(prompt) },
+        JSON.parse(prevSig) as { model: string; language: string; prompt: string },
+      );
+      syncedRevision.set(currentStatus.revision);
+      syncedSignature.set(signature);
+      if (!wasDirty) {
+        model.set(next.model);
+        language.set(next.language);
+        prompt.set(next.prompt);
+        baselineRevision.set(currentStatus.revision);
+      }
+    } else if (currentStatus.revision !== prevRev) {
+      syncedRevision.set(currentStatus.revision);
+      if (!untracked(dirty)) {
+        baselineRevision.set(currentStatus.revision);
+      }
+    }
+  };
+
+  const isOpenAiProtocol = () => {
+    const currentStatus = dictation.status();
+    const protocol =
+      currentStatus?.policy.target?.protocol ?? currentStatus?.resolved?.protocol ?? null;
+    return protocol === 'openai_audio_transcriptions';
+  };
+
+  const canSave = () => !dictation.busy() && dirty();
+
+  const save = async () => {
+    if (!canSave()) return;
+    const currentStatus = dictation.status();
+    const expectedRevision = baselineRevision() || (currentStatus?.revision ?? 0);
+    const outcome = await dictation.saveTextFields(
+      {
+        ...(isOpenAiProtocol() ? { model: model() } : {}),
+        language: language(),
+        prompt: prompt(),
+      },
+      expectedRevision,
+    );
+    if (outcome.kind === 'committed') {
+      reset();
+    } else if (outcome.kind === 'conflict') {
+      // Advance baselineRevision to the freshly fetched revision so the user's next
+      // explicit Save after reviewing the conflict targets the current server state.
+      baselineRevision.set(dictation.status()?.revision ?? expectedRevision);
+    }
+  };
+
+  return {
+    model,
+    language,
+    prompt,
+    dirty,
+    canSave,
+    reset,
+    save,
+    syncFromServer,
+    confirm,
+  };
+}
+
+export type DictationDraft = ReturnType<typeof createDictationDraft>;
+
+export function DictationSettings(props: {
+  draft?: DictationDraft;
+  addConnection?: () => void;
+}): JSX.Element {
+  const draft = props.draft ?? createDictationDraft();
+  const advancedOpen = signal(false);
+
+  void dictation
+    .initialize()
+    .then(() => dictation.refresh())
+    .catch((reason) => dictation.error.set(String(reason)));
+
+  effect(() => {
+    draft.syncFromServer();
+  });
+
+  const status = () => dictation.status();
+  const policy = () => dictation.policy();
+  const choices = () => dictation.choices();
+  const resolved = () => dictation.resolved();
+  const busy = () => dictation.busy();
+
+  const activeChoice = (): DictationChoice | null => {
+    const targetId = policy().target?.connectionId ?? resolved()?.connectionId ?? null;
+    if (!targetId) return null;
+    return choices().find((choice) => choice.basis.connectionId === targetId) ?? null;
+  };
+
+  const selectedConnectionId = () =>
+    policy().target?.connectionId ?? resolved()?.connectionId ?? '';
+
+  const connectionChoices = () => {
+    const list = choices().map((choice) => ({
+      value: choice.basis.connectionId,
+      title: choice.name,
+    }));
+    const pinned = resolved();
+    if (pinned && !list.some((item) => item.value === pinned.connectionId)) {
+      list.unshift({
+        value: pinned.connectionId,
+        title: pinned.name ?? tr('Removed connection'),
+      });
+    }
+    return list;
+  };
+
+  const destinationNote = (): string | undefined => {
+    const current = resolved();
+    const hostLabel = current?.endpointHost ?? activeChoice()?.endpointHost ?? null;
+    const dest = current?.audioDestination ?? activeChoice()?.audioDestination ?? null;
+    if (!hostLabel || !dest) return undefined;
+    return isLoopbackDestination(dest)
+      ? tr('Local · {host}', { host: hostLabel })
+      : tr('Cloud · {host}', { host: hostLabel });
+  };
+
+  const blockedMessage = (): string | null => {
+    const current = resolved();
+    if (!current || current.ready) return null;
+    const key = blockedReasonMessageKey(current.blockedReason);
+    return key ? tr(key) : null;
+  };
+
+  const activeProtocol = () =>
+    policy().target?.protocol ?? resolved()?.protocol ?? activeChoice()?.defaultProtocol ?? null;
+
+  const isOpenAiProtocol = () => activeProtocol() === 'openai_audio_transcriptions';
+
+  const modelPlaceholder = () => activeChoice()?.defaultModel ?? 'whisper-1';
+
+  const advancedSummary = () => {
+    const parts: string[] = [];
+    if (draft.language().trim()) parts.push(draft.language().trim());
+    if (draft.prompt().trim()) parts.push(tr('Custom prompt'));
+    return parts.length > 0 ? parts.join(' · ') : undefined;
+  };
+
+  const openAddConnection = () => {
+    const add = props.addConnection;
+    if (!add) return;
+    draft.confirm.leave(add);
+  };
+
+  const previewProvider = (): string | null =>
+    activeChoice()?.providerName ?? resolved()?.providerName ?? null;
+
+  return (
+    <>
+      <SettingsBody
+        footerShown={draft.dirty()}
+        footer={
+          <SettingsFormFooter
+            section={tr('Dictation')}
+            saveLabel={tr('Save dictation settings')}
+            canSave={draft.canSave()}
+            busy={busy()}
+            discard={draft.reset}
+            save={() => void draft.save()}
+          />
+        }
+      >
+        <SettingsSection>
+          <SettingsAnchor id="enable-dictation">
+            <SettingsSwitch
+              label={tr('Enable dictation')}
+              description={tr('Use the microphone in chats and Quick Tools.')}
+              checked={dictation.enabled()}
+              disabled={busy()}
+              onPress={() => void dictation.saveLocal('enabled', String(!dictation.enabled()))}
+            />
+          </SettingsAnchor>
+          <SettingsAnchor id="listen-when-quick-tools-opens">
+            <SettingsSwitch
+              label={tr('Listen when Quick Tools opens')}
+              checked={dictation.listenOnOpen()}
+              disabled={!dictation.enabled() || busy()}
+              onPress={() =>
+                void dictation.saveLocal('listenOnOpen', String(!dictation.listenOnOpen()))
+              }
+            />
+          </SettingsAnchor>
+          <DictationMicrophoneSelect />
+        </SettingsSection>
+
+        <If when={dictation.enabled()}>
+          <SettingsSection title={tr('Transcription')}>
+            <If when={blockedMessage() !== null}>
+              <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 4 }}>
+                <InlineCallout tone="warning" message={blockedMessage() ?? ''} />
+              </View>
+            </If>
+
+            <SettingsAnchor id="dictation-connection">
+              <If
+                when={connectionChoices().length > 0}
+                else={
+                  <If when={!!props.addConnection}>
+                    <SettingsRow
+                      label={tr('Add a connection')}
+                      description={tr('Add a supported speech-to-text connection in Models.')}
+                      opens
+                      disabled={busy()}
+                      onPress={openAddConnection}
+                    />
+                  </If>
+                }
+              >
+                <SettingsSelect
+                  label={tr('Connection')}
+                  description={destinationNote()}
+                  preview={
+                    <If when={previewProvider() !== null}>
+                      <BrandIcon id={previewProvider() ?? ''} size={16} />
+                    </If>
+                  }
+                  choicePreview={(value) => {
+                    const match = choices().find((c) => c.basis.connectionId === value);
+                    return match ? <BrandIcon id={match.providerName} size={16} /> : null;
+                  }}
+                  value={selectedConnectionId()}
+                  choices={connectionChoices()}
+                  placeholder={tr('Choose a model connection')}
+                  disabled={busy()}
+                  change={(value) => {
+                    if (value === selectedConnectionId()) return;
+                    draft.confirm.leave(() => void dictation.selectConnection(value));
+                  }}
+                />
+                <If when={!!props.addConnection}>
+                  <SettingsRow
+                    label={tr('Add a connection')}
+                    opens
+                    disabled={busy()}
+                    onPress={openAddConnection}
+                  />
+                </If>
+              </If>
+            </SettingsAnchor>
+
+            <If when={hasRelevantLoopback(status())}>
+              <SettingsAnchor id="dictation-allow-loopback">
+                <SettingsSwitch
+                  label={tr('Allow local connections')}
+                  description={tr(
+                    'Send audio directly to local services on this computer without using a proxy.',
+                  )}
+                  checked={Boolean(policy().allowLoopback)}
+                  disabled={busy()}
+                  onPress={() => void dictation.setAllowLoopback(!policy().allowLoopback)}
+                />
+              </SettingsAnchor>
+            </If>
+
+            <If when={isOpenAiProtocol()}>
+              <SettingsAnchor id="dictation-model">
+                <SettingsInput
+                  label={tr('Model')}
+                  placeholder={modelPlaceholder()}
+                  value={draft.model()}
+                  change={(value) => draft.model.set(value)}
+                  onSubmit={() => {
+                    if (draft.canSave()) void draft.save();
+                  }}
+                  disabled={busy()}
+                />
+              </SettingsAnchor>
+              <SettingsRow
+                label={tr('Advanced')}
+                description={advancedSummary()}
+                opens={!advancedOpen()}
+                onPress={() => advancedOpen.set(!advancedOpen())}
+              />
+              <If when={advancedOpen()}>
+                <SettingsInput
+                  label={tr('Language')}
+                  description={tr('Optional language code, such as en or zh.')}
+                  placeholder="en"
+                  value={draft.language()}
+                  change={(value) => draft.language.set(value)}
+                  onSubmit={() => {
+                    if (draft.canSave()) void draft.save();
+                  }}
+                  disabled={busy()}
+                />
+                <SettingsInput
+                  label={tr('Prompt')}
+                  description={tr('Optional names or terms to guide recognition.')}
+                  placeholder={tr('Names, acronyms, or domain terms')}
+                  value={draft.prompt()}
+                  change={(value) => draft.prompt.set(value)}
+                  onSubmit={() => {
+                    if (draft.canSave()) void draft.save();
+                  }}
+                  disabled={busy()}
+                />
+              </If>
+            </If>
+          </SettingsSection>
+        </If>
+
+        <If when={!!dictation.error()}>
+          <SettingsProblem message={dictation.error()} retry={() => void dictation.refresh()} />
+        </If>
+      </SettingsBody>
+
+      <If when={draft.confirm.asking()}>
+        <SettingsDiscard
+          name={tr('Dictation')}
+          onKeep={draft.confirm.keep}
+          onDiscard={draft.confirm.discard}
+        />
+      </If>
+    </>
+  );
+}

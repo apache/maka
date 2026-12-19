@@ -850,7 +850,7 @@ export function createModelSettings(
       const apiKey = hasKey(form) ? form.apiKey : '';
       const useForDictation = offersDictation() && form.useForDictation;
       if (useForDictation && !apiKey.trim() && !credential()?.configured)
-        throw new UiError('Enter a DeepSeek API key to enable dictation.');
+        throw new UiError('Enter an API key to enable dictation.');
       if (!form.name.trim()) throw new UiError('Enter a connection name.');
       const body = overlay(form.overlay);
       const config = configuration(form);

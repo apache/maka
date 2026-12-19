@@ -151,7 +151,6 @@
   "Enable the parent plugin before enabling this child.": "請先啟用父插件，再啟用此子插件。",
   "Enable the parent plugin first.": "請先啟用上層插件。",
   "Endpoint & plan": "端點與計劃",
-  "Enter a DeepSeek API key to enable dictation.": "請輸入 DeepSeek API 密鑰以啟用聽寫。",
   "Enter a complete URI, including its scheme.": "請輸入完整 URI，包括通訊協議。",
   "Enter a port from 1 to 65535.": "請輸入 1 到 65535 之間的連接端口號碼。",
   "Enter a valid search API key.": "請輸入有效的搜尋 API 密鑰。",
@@ -600,7 +599,6 @@
   "Share with co-located local peers (WSL)": "向同機本地節點（如 WSL）共享",
   "This item is already closed.": "呢個事項已經關閉。",
   "Open waiting task {title}": "開啟等待處理嘅任務 {title}",
-  "Share with co-located local peers (WSL)": "向同機本地節點（如 WSL）共享",
   "Invite another computer": "邀請另一部電腦",
   "Local or private networks only": "僅限本地網絡或私人網絡"
 }

@@ -55,9 +55,25 @@ function Fixture() {
             prompt: null,
           },
           defaultPredictionPrompt: 'Predict the next message.',
+          imageGeneration: { mode: 'auto' },
+          imageGenerationChoices: [],
+          imageGenerationResolved: null,
+          storageLifecycle: {
+            coldArchiveAfterDays: 14,
+            archiveExplicitlyArchived: true,
+            pruneStaleTracesAfterDays: 90,
+          },
+          remoteModelSharing: {
+            enabled: false,
+            allowCoLocated: true,
+            shareExternalAgents: true,
+          },
+          dictation: {
+            target: null,
+            allowLoopback: false,
+          },
         };
       }
-      if (endpoint === 'settings' && method === 'dictationConnections') return [];
       return null;
     },
     async command() {
@@ -74,13 +90,22 @@ function Fixture() {
   } as unknown as UiHost;
 
   const instance = ['settings'];
-  const contribution = {
+  const generalContribution = {
     key: 'general',
     id: 'general',
     instance: { instance, path: instance },
     declaration: {
       kind: 'settings',
-      title: { fallback: 'General', translations: { 'zh-CN': '通用', 'zh-TW': '一般' } },
+      title: { fallback: 'General', translations: { 'zh-CN': '通用' } },
+    },
+  };
+  const dictationContribution = {
+    key: 'dictation',
+    id: 'dictation',
+    instance: { instance, path: instance },
+    declaration: {
+      kind: 'settings',
+      title: { fallback: 'Dictation', translations: { 'zh-CN': '语音听写' } },
     },
   };
 
@@ -92,20 +117,20 @@ function Fixture() {
     operations: { pending: async () => [] },
     locale: () => 'en' as const,
     restored: {
-      route: { instance, id: 'general' },
+      route: { instance, id: 'dictation' },
     },
     runtime: {
       setLocale: () => {},
-      contributions: () => [contribution],
+      contributions: () => [generalContribution, dictationContribution],
       ready: () => true,
-      settings: () => [contribution],
-      settingsSearch() {
-        const entry = activated.exports?.general;
+      settings: () => [generalContribution, dictationContribution],
+      settingsSearch(target: { id: string }) {
+        const entry = activated.exports?.[target.id as 'general' | 'dictation'];
         return entry?.kind === 'settings' ? (entry.search?.() ?? []) : [];
       },
-      render: (_target: unknown, props: UiViewProps<JSX.Element>) => {
-        const entry = activated.exports?.general;
-        if (entry?.kind !== 'settings') throw new Error('Missing general settings export');
+      render: (target: { id: string }, props: UiViewProps<JSX.Element>) => {
+        const entry = activated.exports?.[target.id as 'general' | 'dictation'];
+        if (entry?.kind !== 'settings') throw new Error('Missing settings export: ' + target.id);
         return entry.render(props);
       },
     },
@@ -113,13 +138,20 @@ function Fixture() {
 
   activated = activate(context);
   const settingsView = activated.exports?.Settings;
+  const dictation = activated.exports?.dictation;
   const general = activated.exports?.general;
-  if (settingsView?.kind !== 'view' || general?.kind !== 'settings') {
+  if (
+    settingsView?.kind !== 'view' ||
+    dictation?.kind !== 'settings' ||
+    general?.kind !== 'settings'
+  ) {
     throw new Error('Missing settings contributions');
   }
 
-  const items = general.search?.() ?? [];
-  const micItem = items.find((item) => item.id === 'microphone');
+  const dictationSearchIds = (dictation.search?.() ?? []).map((item) => item.id).join(',');
+  const generalHasDictation = (general.search?.() ?? []).some(
+    (item) => item.id === 'dictation' || item.id === 'enable-dictation' || item.id === 'microphone',
+  );
   const opened = signal(true);
   const viewInput: SettingsViewInput = {
     opened,
@@ -130,8 +162,8 @@ function Fixture() {
 
   return (
     <View style={{ flex: 1 }}>
-      <Text>{`search-has-microphone:${String(Boolean(micItem))}`}</Text>
-      <Text>{`search-mic-keywords:${micItem ? micItem.keywords.join('|') : ''}`}</Text>
+      <Text>{`dictation-search-ids:${dictationSearchIds}`}</Text>
+      <Text>{`general-has-dictation:${String(generalHasDictation)}`}</Text>
       <View style={{ flex: 1 }}>
         {settingsView.render({
           input: viewInput,

@@ -44,8 +44,10 @@ import {
   dictationPreferences,
   supportsDictation,
 } from '../../../products/maka/workbench/app/dictationPreferences';
-import { SettingsSkeleton } from '../../../products/maka/workbench/app/Loading';
-import { SettingsBody, SettingsProblem } from '../../../products/maka/workbench/app/SettingsPage';
+import {
+  createDictationDraft,
+  DictationSettings,
+} from '../../../products/maka/workbench/app/DictationSettings';
 import { ConnectionSettings } from '../../../products/maka/workbench/app/ConnectionSettings';
 import { GeneralSettings } from '../../../products/maka/workbench/app/GeneralSettings';
 import { MemorySettings } from '../../../products/maka/workbench/app/MemorySettings';
@@ -496,12 +498,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               if (item.id === 'interface-scale')
                 return uiScale.supported || platform.idiom === 'terminal';
               if (item.id === 'bash-tool-shell') return platform.os === 'windows';
-              if (
-                item.id === 'dictation' ||
-                item.id === 'enable-dictation' ||
-                item.id === 'microphone'
-              )
-                return supportsDictation();
+
               if (
                 ['appearance', 'theme', 'text-size', 'text-weight', 'export-image-theme'].includes(
                   item.id,
@@ -535,17 +532,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           })),
         ],
         render: (props) => {
-          const adding = signal(false);
-          const openDictation = signal(false);
           const openPromptTemplates = signal(false);
           const createPromptTemplate = signal(0);
-          effect(() => {
-            if (!openDictation() || general.disabled()) return;
-            untracked(() => {
-              openDictation.set(false);
-              general.open({ request: general.action(), kind: 'dictation' });
-            });
-          });
           effect(() => {
             if (!openPromptTemplates() || !active('general')()) return;
             const request = general.action();
@@ -561,7 +549,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             });
           });
           effect(() => {
-            if (!openTrayMenu() || adding() || !active('general')()) return;
+            if (!openTrayMenu() || !active('general')()) return;
             const request = general.action();
             untracked(() => {
               if (request.kind === 'trayMenu') {
@@ -574,76 +562,28 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               }
             });
           });
-          const finish = () => {
-            adding.set(false);
-            form.deactivate();
-          };
-          const form = createModelSettings(host, operations, adding, undefined, undefined, (id) => {
-            finish();
-            void dictationPreferences.save('connection', id);
-          });
-          const open = async () => {
-            adding.set(false);
-            form.reset();
-            adding.set(true);
-            // Creation needs the current catalog revision before the editor opens.
-            await form.loadConnections();
-            if (!adding() || form.revision() === null) return;
-            form.newConnection();
-            await form.chooseProvider({
-              packageId: 'maka.providers',
-              entryId: 'maka.providers',
-              scope: 'profile',
-              name: 'deepseek',
-            });
-          };
-          const back = () => {
-            if (!adding()) return general.back();
-            if (
-              form.discardTarget() ||
-              form.confirmation() ||
-              form.page() === 'advanced' ||
-              form.page() === 'model'
-            )
-              return form.back();
-            form.leave(finish);
-            return false;
-          };
           return mountPage(
             'general',
             general,
             props,
             {
-              title: () =>
-                adding()
-                  ? form.page() === 'advanced'
-                    ? tr('Advanced')
-                    : tr('Add a DeepSeek connection')
-                  : general.title(),
-              titleIcon: () => (
-                <If when={adding()}>
-                  <BrandIcon id="deepseek" />
-                </If>
-              ),
+              title: () => general.title(),
               action: () =>
-                !adding() &&
-                general.editor()?.kind === 'promptTemplates' &&
-                general.facts() !== null
+                general.editor()?.kind === 'promptTemplates' && general.facts() !== null
                   ? {
                       label: tr('New template'),
                       run: () => createPromptTemplate.set(createPromptTemplate() + 1),
                     }
                   : null,
-              nested: () => adding() || general.editor() !== null,
-              navigation: () => (adding() ? form.navigation() : general.navigation()),
-              back,
+              nested: () => general.editor() !== null,
+              navigation: () => general.navigation(),
+              back: () => general.back(),
               leave: (next) => {
                 openPromptTemplates.set(false);
                 openTrayMenu.set(false);
-                return adding() ? form.leave(next) : general.leave(next);
+                return general.leave(next);
               },
               revealTarget(id) {
-                openDictation.set(id === 'enable-dictation' || id === 'microphone');
                 openPromptTemplates.set(
                   id === 'prompt-templates' || id.startsWith('prompt-template:'),
                 );
@@ -653,40 +593,66 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               returnToRoot: () => {
                 openPromptTemplates.set(false);
                 openTrayMenu.set(false);
-                if (adding()) finish();
                 if (general.editor() !== null) general.back();
               },
               backLabel: () => tr('Back from general settings'),
               busy: operations.navigationBusy,
             },
             () => (
-              <If
-                when={adding()}
-                else={
-                  <GeneralSettings
-                    owner={general}
-                    addConnection={() => void open()}
-                    reservedSlashTriggers={reservedSlashTriggers}
-                    createPromptTemplate={() => createPromptTemplate()}
-                  />
-                }
-              >
-                <If
-                  when={form.editor() !== null}
-                  else={
-                    <SettingsBody>
-                      <If
-                        when={!!operations.error()}
-                        else={<SettingsSkeleton padded={false} rows={3} />}
-                      >
-                        <SettingsProblem retry={() => void open()} />
-                      </If>
-                    </SettingsBody>
-                  }
-                >
-                  <ConnectionSettings owner={form} />
-                </If>
-              </If>
+              <GeneralSettings
+                owner={general}
+                reservedSlashTriggers={reservedSlashTriggers}
+                createPromptTemplate={() => createPromptTemplate()}
+              />
+            ),
+          );
+        },
+      },
+      dictation: {
+        kind: 'settings',
+        search: () => (supportsDictation() ? settingsItems('dictation') : []),
+        render: (props) => {
+          const draft = createDictationDraft();
+          const dictationOwner: PageOwner = {
+            activate() {
+              void dictationPreferences
+                .initialize()
+                .then(() => dictationPreferences.refresh())
+                .catch((reason) => dictationPreferences.error.set(String(reason)));
+            },
+            deactivate() {
+              draft.confirm.clear();
+            },
+            navigation: () => (draft.confirm.asking() ? 'discard' : 'dictation'),
+            back: () => !draft.confirm.back(),
+            refresh() {
+              if (!draft.dirty()) {
+                void dictationPreferences
+                  .refresh()
+                  .catch((reason) => dictationPreferences.error.set(String(reason)));
+              }
+            },
+          };
+          return mountPage(
+            'dictation',
+            dictationOwner,
+            props,
+            {
+              title: () => tr('Dictation'),
+              nested: () => false,
+              navigation: dictationOwner.navigation,
+              back: dictationOwner.back,
+              leave: (next) => draft.confirm.leave(next),
+              busy: () => operations.navigationBusy() || dictationPreferences.busy(),
+            },
+            () => (
+              <DictationSettings
+                draft={draft}
+                addConnection={() => {
+                  route.set(connectionsRoute);
+                  connections.newConnection();
+                }}
+              />
             ),
           );
         },
