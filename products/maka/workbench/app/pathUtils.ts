@@ -17,15 +17,26 @@
  * under the License.
  */
 
-/** Split a POSIX or Windows path into non-empty path segments. */
+function isPosixAbsolutePath(path: string): boolean {
+  return path.startsWith('/');
+}
+
+/**
+ * Split a POSIX or Windows path into non-empty path segments.
+ * POSIX absolute paths (`/...`) only split on `/` so literal backslashes in
+ * Unix directory names (such as `reports\draft`) stay intact.
+ */
 export function splitPathSegments(path: string): string[] {
-  return path.split(/[\\/]+/).filter(Boolean);
+  return path.split(isPosixAbsolutePath(path) ? /\/+/ : /[\\/]+/).filter(Boolean);
 }
 
 /** Return the final path segment for POSIX, Windows drive, or UNC paths. */
 export function pathBasename(path: string): string {
-  const trimmed = path.replace(/[\\/]+$/, '');
+  const posix = isPosixAbsolutePath(path);
+  const trimmed = path.replace(posix ? /\/+$/ : /[\\/]+$/, '');
   if (!trimmed) return path;
-  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  const idx = posix
+    ? trimmed.lastIndexOf('/')
+    : Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
   return idx >= 0 && idx < trimmed.length - 1 ? trimmed.slice(idx + 1) : trimmed;
 }

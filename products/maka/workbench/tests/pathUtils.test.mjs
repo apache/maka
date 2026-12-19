@@ -25,6 +25,11 @@ import { workspaceDifferenceLabel } from '../app/sessionFamilyState.ts';
 
 test('splitPathSegments splits POSIX, Windows drive, UNC, and mixed separators', () => {
   assert.deepEqual(splitPathSegments('/Users/alice/maka/'), ['Users', 'alice', 'maka']);
+  assert.deepEqual(splitPathSegments('/home/alice/reports\\draft/'), [
+    'home',
+    'alice',
+    'reports\\draft',
+  ]);
   assert.deepEqual(splitPathSegments('C:\\Users\\Alice\\maka\\'), ['C:', 'Users', 'Alice', 'maka']);
   assert.deepEqual(splitPathSegments('\\\\server\\share\\repo'), ['server', 'share', 'repo']);
   assert.deepEqual(splitPathSegments('C:\\Users/Alice\\maka'), ['C:', 'Users', 'Alice', 'maka']);
@@ -36,6 +41,8 @@ test('splitPathSegments splits POSIX, Windows drive, UNC, and mixed separators',
 test('pathBasename extracts leaf names across POSIX, Windows drive, and UNC paths', () => {
   assert.equal(pathBasename('/Users/alice/maka'), 'maka');
   assert.equal(pathBasename('/Users/alice/maka/'), 'maka');
+  assert.equal(pathBasename('/home/alice/reports\\draft'), 'reports\\draft');
+  assert.equal(pathBasename('/home/alice/reports\\draft/'), 'reports\\draft');
   assert.equal(pathBasename('C:\\Users\\Alice\\maka'), 'maka');
   assert.equal(pathBasename('C:\\Users\\Alice\\maka\\'), 'maka');
   assert.equal(pathBasename('\\\\server\\share\\maka'), 'maka');
@@ -49,6 +56,7 @@ test('workspaceLabel handles Windows drive and UNC paths without showing full ra
   assert.equal(workspaceLabel('C:\\Users\\Alice\\demo\\'), 'demo');
   assert.equal(workspaceLabel('\\\\server\\share\\demo'), 'demo');
   assert.equal(workspaceLabel('/Users/alice/demo/'), 'demo');
+  assert.equal(workspaceLabel('/home/alice/reports\\draft'), 'reports\\draft');
   assert.equal(workspaceLabel('/'), '/');
   assert.equal(workspaceLabel(null), '');
   assert.equal(workspaceLabel(undefined), '');
@@ -76,6 +84,14 @@ test('workspaceDifferenceLabel detects .worktrees and leaf names on Windows and 
   assert.equal(
     workspaceDifferenceLabel('/Users/alice/repo/.worktrees/feat-1', '/Users/alice/repo'),
     'wt/feat-1',
+  );
+  assert.equal(
+    workspaceDifferenceLabel('/home/alice/reports\\draft', '/home/alice/main'),
+    'reports\\draft',
+  );
+  assert.equal(
+    workspaceDifferenceLabel('/home/alice/repo/.worktrees/reports\\draft', '/home/alice/repo'),
+    'wt/reports\\draft',
   );
   assert.equal(workspaceDifferenceLabel('C:\\Users\\Alice\\repo', 'C:\\Users\\Alice\\repo'), '');
 });
