@@ -346,13 +346,14 @@ impl Recall {
             )?);
         }
         let facts = self.facts(call, query, source_session).await;
+        let searched_every_session = found.gaps.is_empty();
         let mut gaps = found.gaps;
         gaps.extend(facts.gaps);
         Ok(search::ResultSet {
             facts: facts.facts,
             next_facts_after: facts.next,
             passages,
-            searched_every_session: gaps.is_empty(),
+            searched_every_session,
             gaps,
         })
     }
