@@ -715,11 +715,16 @@ impl RoomClient {
     }
 }
 
-pub struct View {
-    io: PeerStream,
+pub struct View<R = PeerStream> {
+    io: R,
     first: Option<Watermark>,
 }
-impl View {
+impl<R: tokio::io::AsyncRead + Unpin> View<R> {
+    #[cfg(test)]
+    pub(super) fn from_reader(io: R, first: Option<Watermark>) -> Self {
+        Self { io, first }
+    }
+
     pub async fn next(&mut self) -> Result<Watermark> {
         if let Some(first) = self.first.take() {
             return Ok(first);

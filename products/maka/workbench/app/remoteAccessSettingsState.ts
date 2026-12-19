@@ -320,12 +320,7 @@ export function createRemoteAccessSettings() {
       bindIp: config.bindIp ?? '',
       extraHosts: [...combinedExtraHosts].join(', '),
       tlsMode,
-      quicPort:
-        config.quicPort != null
-          ? String(config.quicPort)
-          : config.enabled
-            ? ''
-            : DEFAULT_RELAY_QUIC_PORT,
+      quicPort: config.quicPort != null ? String(config.quicPort) : '',
       tlsCertPath: config.tlsCertPath ?? '',
       tlsKeyPath: config.tlsKeyPath ?? '',
       webEnabled: config.webEnabled,
@@ -487,7 +482,6 @@ export function createRemoteAccessSettings() {
     }
   };
   const portError = (relay: RelayDraft) =>
-    !isPlainHttpUrl(relay.url) &&
     relay.quicPort.trim() !== '' &&
     (!/^\d+$/.test(relay.quicPort.trim()) ||
       Number(relay.quicPort) < 1 ||
@@ -614,7 +608,7 @@ export function createRemoteAccessSettings() {
           return {
             endpoint: {
               url: relay.url.trim(),
-              quicPort: !plainHttp && relay.quicPort.trim() ? Number(relay.quicPort) : null,
+              quicPort: relay.quicPort.trim() ? Number(relay.quicPort) : null,
               certSha256: !plainHttp ? relay.certSha256.trim() || null : null,
             },
             caDerPath: !plainHttp ? relay.caDerPath.trim() || null : null,
@@ -757,6 +751,7 @@ export function createRemoteAccessSettings() {
         joinInviteLink.set('');
         joinUrl.set('');
         joinPin.set('');
+        joinDisplayName.set(null);
         joinAllowInsecureHttp.set(false);
       } catch (cause) {
         if (run === generation) joinError.set(String(cause));

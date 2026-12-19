@@ -34,15 +34,13 @@ pub struct RoomLinkMetrics {
 }
 
 pub fn room_link_metrics(conn: &RoomConnection) -> Option<RoomLinkMetrics> {
-    let paths = conn.paths();
-    let path = paths
+    conn.paths()
         .iter()
         .find(|path| path.is_selected())
-        .or_else(|| paths.iter().next())?;
-    Some(RoomLinkMetrics {
-        direct: path.is_ip(),
-        rtt_ms: u64::try_from(path.rtt().as_millis()).unwrap_or(u64::MAX),
-    })
+        .map(|path| RoomLinkMetrics {
+            direct: path.is_ip(),
+            rtt_ms: u64::try_from(path.rtt().as_millis()).unwrap_or(u64::MAX),
+        })
 }
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;

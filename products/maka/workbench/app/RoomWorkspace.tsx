@@ -2150,7 +2150,7 @@ export function RoomTimeline(props: {
           ? new Error('client subscription cancelled')
           : new Error(tr('Live updates ended.'));
       if ('kind' in first && first.kind !== 'room') throw new Error(tr('Live updates ended.'));
-      if (guest && 'link' in first) guestLink.set(first.link ?? null);
+      if (guest) guestLink.set(('link' in first ? first.link : null) ?? null);
       const reconcileWatch = (update: { through: number; revision: number }) =>
         applyRoomWatchUpdate(watchState, update, {
           hasAfterCursor: () => after() !== null,
@@ -2246,8 +2246,8 @@ export function RoomTimeline(props: {
             : new Error(tr('Live updates ended.'));
         immediateRetry = true;
         if (!('kind' in update) || update.kind === 'room') {
-          if (guest && 'link' in update) {
-            guestLink.set(update.link ?? null);
+          if (guest) {
+            guestLink.set(('link' in update ? update.link : null) ?? null);
             if (update.through === watchState.through && update.revision === watchState.revision) {
               continue;
             }

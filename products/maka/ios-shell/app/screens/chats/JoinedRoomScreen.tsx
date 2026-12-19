@@ -21,13 +21,16 @@ import {
   cleanup,
   computed,
   effect,
+  fontScale,
   keyboardFrame,
   lifecycle,
   List,
   safeAreaInsets,
   signal,
+  Text,
   token,
   View,
+  windowSize,
   type ListRef,
 } from 'nsh';
 import { Input, NavPage } from 'nsh/base';
@@ -118,7 +121,7 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
         revision?: number;
         link?: { kind: 'direct' | 'relay'; rttMs: number } | null;
       };
-      if (watermark && 'link' in watermark) link.set(watermark.link ?? null);
+      link.set(watermark?.link ?? null);
       if (
         lastWatermark &&
         watermark?.through === lastWatermark.through &&
@@ -205,15 +208,50 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
     const path = current.kind === 'direct' ? tr('Direct') : tr('Relay');
     return `${path} · ${formatRoomLatency(current.rttMs)}`;
   };
+  const fitsTitleStatus = () =>
+    windowSize().height >= windowSize().width &&
+    (type.headline.lineHeight + type.caption.lineHeight) * fontScale() <= spacing.rowMinHeight;
   const nativeHeader = computed(() => ({
     headerRightItems: [
-      ...(linkLabel() ? [{ key: 'link', label: linkLabel()!, onPress: openInfo }] : []),
       { key: 'info', symbol: 'info.circle', label: tr('Room info'), onPress: openInfo },
     ],
   }));
   return (
     <NavPage
       title={title}
+      headerTitle={
+        fitsTitleStatus() && linkLabel() ? (
+          <View
+            accessible
+            role="header"
+            accessibilityLabel={`${title} · ${linkLabel()}`}
+            style={{ flexShrink: 1, minWidth: 0 }}
+          >
+            <Text
+              style={{
+                ...type.headline,
+                color: token('glass-foreground'),
+                textAlign: 'center',
+                numberOfLines: 1,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {title}
+            </Text>
+            <Text
+              style={{
+                ...type.caption,
+                color: token('glass-muted'),
+                textAlign: 'center',
+                numberOfLines: 1,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {linkLabel()}
+            </Text>
+          </View>
+        ) : undefined
+      }
       hidesBottomBarWhenPushed
       style={{ flex: 1 }}
       ios={nativeHeader()}
@@ -222,12 +260,7 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
           title={title}
           onBack={props.back}
           trailing={
-            <ActionButton
-              title={linkLabel() ?? tr('Room info')}
-              variant="quiet"
-              compact
-              onPress={openInfo}
-            />
+            <ActionButton title={tr('Room info')} variant="quiet" compact onPress={openInfo} />
           }
         />
       }

@@ -454,16 +454,13 @@ export function JoinedRoomInfoSheet(props: {
             divider={Boolean(props.link?.() || state()?.topic)}
           />
           <If when={props.link?.()}>
-            {(current) => {
-              const path = current().kind === 'direct' ? tr('Direct') : tr('Relay');
-              return (
-                <GroupRow
-                  title={tr('Connection')}
-                  subtitle={`${path} · ${formatRoomLatency(current().rttMs)}`}
-                  divider={Boolean(state()?.topic)}
-                />
-              );
-            }}
+            {(current) => (
+              <GroupRow
+                title={tr('Connection')}
+                subtitle={`${current().kind === 'direct' ? tr('Direct') : tr('Relay')} · ${formatRoomLatency(current().rttMs)}`}
+                divider={Boolean(state()?.topic)}
+              />
+            )}
           </If>
           <If when={state()?.topic}>
             <GroupRow title={tr('Room topic')} subtitle={state()!.topic} />

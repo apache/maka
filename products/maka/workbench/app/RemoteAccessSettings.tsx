@@ -458,15 +458,15 @@ function PublicRelay({ owner, address }: Props & { address(node: InputRef): void
               </SettingsAnchor>
             </If>
             <If when={advanced()}>
+              <SettingsInput
+                label={tr('QUIC UDP port')}
+                placeholder={tr('Disabled (leave blank)')}
+                value={relay().quicPort}
+                disabled={disabled()}
+                error={owner.portError(relay()) ? tr('Enter a port from 1 to 65535.') : undefined}
+                change={(quicPort) => owner.editRelay(relay().id, { quicPort })}
+              />
               <If when={!isPlainHttpUrl(relay().url)}>
-                <SettingsInput
-                  label={tr('QUIC UDP port')}
-                  placeholder={tr('Disabled (leave blank)')}
-                  value={relay().quicPort}
-                  disabled={disabled()}
-                  error={owner.portError(relay()) ? tr('Enter a port from 1 to 65535.') : undefined}
-                  change={(quicPort) => owner.editRelay(relay().id, { quicPort })}
-                />
                 <SettingsInput
                   label={tr('Certificate SHA-256 (optional)')}
                   placeholder={tr('Optional · 64 hex characters')}
