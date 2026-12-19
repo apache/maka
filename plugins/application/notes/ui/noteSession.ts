@@ -315,6 +315,8 @@ export interface LoadedDoc {
     readonly promise: Promise<InflightSaveOutcome>;
   } | null;
   pendingExternalLoad: symbol | null;
+  watchReadSeq: number;
+  pendingWatch: { readonly seq: number; readonly revision: string } | null;
   stopWatch: () => void;
 }
 
@@ -419,6 +421,7 @@ export function createNotesDocSession(options: {
     readonly docToken: symbol;
     readonly text: string;
     readonly version: string;
+    readonly watchSeq?: number;
   } | null = null;
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -459,10 +462,31 @@ export function createNotesDocSession(options: {
     }, autosaveDelayMs);
   };
 
-  const applyExternalUpdate = (doc: LoadedDoc, nextText: string, nextVersion: string) => {
+  const applyExternalUpdate = (
+    doc: LoadedDoc,
+    nextText: string,
+    nextVersion: string,
+    watchSeq?: number,
+  ) => {
     if (!alive || current !== doc) return;
+    if (nextVersion === doc.version) {
+      doc.pendingExternalLoad = null;
+      if (
+        pendingExternal &&
+        pendingExternal.docToken === doc.token &&
+        pendingExternal.version === nextVersion
+      ) {
+        pendingExternal = null;
+      }
+      return;
+    }
     if (composing) {
-      pendingExternal = { docToken: doc.token, text: nextText, version: nextVersion };
+      pendingExternal = {
+        docToken: doc.token,
+        text: nextText,
+        version: nextVersion,
+        ...(watchSeq !== undefined ? { watchSeq } : {}),
+      };
       return;
     }
     const localMd = serializeCurrentMarkdown(doc);
@@ -580,6 +604,7 @@ export function createNotesDocSession(options: {
     const savingHasBom = doc.hasBom;
     const text = serializeCurrentMarkdown(doc);
     const expectedVersion = doc.version;
+    const saveStartWatchSeq = doc.watchReadSeq;
     const savingDocKey = doc.docKey;
     const vault = backend.vault();
     let resolveInflight!: (outcome: InflightSaveOutcome) => void;
@@ -618,6 +643,24 @@ export function createNotesDocSession(options: {
         vault.clear(doc.docKey, savingVersion);
         doc.version = result.version;
         doc.diskText = result.diskText;
+        if (
+          doc.pendingWatch &&
+          (doc.pendingWatch.seq <= saveStartWatchSeq ||
+            doc.pendingWatch.revision === result.version)
+        ) {
+          doc.watchReadSeq += 1;
+          doc.pendingWatch = null;
+        }
+        if (
+          pendingExternal &&
+          pendingExternal.docToken === doc.token &&
+          (pendingExternal.version === result.version ||
+            pendingExternal.version === expectedVersion ||
+            (pendingExternal.watchSeq !== undefined &&
+              pendingExternal.watchSeq <= saveStartWatchSeq))
+        ) {
+          pendingExternal = null;
+        }
         doc.diskBodyDocJson = savingRaw ? null : savingDocJson;
         if (doc.hasBom === savingHasBom) {
           doc.hasBom = result.diskText.startsWith('\uFEFF');
@@ -775,6 +818,8 @@ export function createNotesDocSession(options: {
       error: docError,
       inflightSave: null,
       pendingExternalLoad: null,
+      watchReadSeq: 0,
+      pendingWatch: null,
       stopWatch: () => undefined,
     };
 
@@ -842,9 +887,23 @@ export function createNotesDocSession(options: {
   };
 
   const openPersonal = async (id?: string): Promise<boolean> => {
-    if (!(await flushSave())) return false;
     if (!alive) return false;
     const explicitId = id?.trim() || undefined;
+    if (
+      explicitId &&
+      opening === null &&
+      current &&
+      current.target.kind === 'personal' &&
+      current.target.id === explicitId
+    ) {
+      if (openError !== null) {
+        openError = null;
+        emit();
+      }
+      return true;
+    }
+    if (!(await flushSave())) return false;
+    if (!alive) return false;
     const initialTargetId = explicitId ?? backend.firstPersonalId();
     const attempt: { readonly token: symbol; target: DocTarget | null } = {
       token: Symbol('open'),
@@ -967,16 +1026,27 @@ export function createNotesDocSession(options: {
     const doc = current;
     if (!alive || !doc || doc.target.kind !== 'personal' || doc.target.id !== id) return;
     if (revision === doc.version) {
+      doc.watchReadSeq += 1;
+      doc.pendingWatch = null;
       doc.pendingExternalLoad = null;
+      if (pendingExternal && pendingExternal.docToken === doc.token) {
+        pendingExternal = null;
+      }
       return;
     }
+    const readSeq = ++doc.watchReadSeq;
+    doc.pendingWatch = { seq: readSeq, revision };
     void backend.readPersonal(id).then((fresh) => {
-      if (!alive || current !== doc || !fresh) return;
+      if (!alive || current !== doc || doc.watchReadSeq !== readSeq) return;
+      if (doc.pendingWatch?.seq === readSeq) {
+        doc.pendingWatch = null;
+      }
+      if (!fresh) return;
       if (fresh.revision === doc.version) {
         doc.pendingExternalLoad = null;
         return;
       }
-      applyExternalUpdate(doc, fresh.content, fresh.revision);
+      applyExternalUpdate(doc, fresh.content, fresh.revision, readSeq);
     });
   };
 
@@ -1002,6 +1072,8 @@ export function createNotesDocSession(options: {
       scheduleSave();
     }
     emit();
+    doc.watchReadSeq += 1;
+    doc.pendingWatch = null;
     // Never advance doc.version without reading the moved body; if a patch preceded
     // the move, fetch the new revision from toId so clean-reload or conflict runs.
     if (revision !== doc.version) {
@@ -1282,7 +1354,9 @@ export function createNotesDocSession(options: {
     if (!active && pendingExternal && current && pendingExternal.docToken === current.token) {
       const pending = pendingExternal;
       pendingExternal = null;
-      applyExternalUpdate(current, pending.text, pending.version);
+      if (pending.version !== current.version) {
+        applyExternalUpdate(current, pending.text, pending.version, pending.watchSeq);
+      }
     }
   };
 
