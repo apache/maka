@@ -20,12 +20,17 @@
 import { effect, signal, untracked, View, type JSX } from 'nsh';
 import { BrandIcon } from './BrandIcon';
 import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
-import { dictationPreferences as dictation } from './dictationPreferences';
+import {
+  dictationPreferences as dictation,
+  type DiscreteCommitOutcome,
+} from './dictationPreferences';
 import {
   blockedReasonMessageKey,
   hasRelevantLoopback,
   isLoopbackDestination,
   isTextDraftDirty,
+  nextBaselineAfterLocalDiscreteCommit,
+  resolveExpectedTextRevision,
   savedTextDraft,
   type DictationChoice,
 } from './dictationSettingsCore';
@@ -51,7 +56,7 @@ export function createDictationDraft() {
   const prompt = signal('');
   const syncedRevision = signal<number | null>(null);
   const syncedSignature = signal('');
-  const baselineRevision = signal(0);
+  const baselineRevision = signal<number | null>(null);
 
   const saved = () => savedTextDraft(dictation.status());
 
@@ -61,7 +66,7 @@ export function createDictationDraft() {
     language.set(next.language);
     prompt.set(next.prompt);
     const currentStatus = dictation.status();
-    baselineRevision.set(currentStatus?.revision ?? 0);
+    baselineRevision.set(currentStatus?.revision ?? null);
     syncedRevision.set(currentStatus?.revision ?? null);
     syncedSignature.set(JSON.stringify(next));
   };
@@ -117,10 +122,26 @@ export function createDictationDraft() {
 
   const canSave = () => !dictation.busy() && dirty();
 
+  const adoptLocalDiscreteCommit = (outcome: DiscreteCommitOutcome | null) => {
+    if (!outcome) return;
+    const nextBaseline = nextBaselineAfterLocalDiscreteCommit({
+      baselineRevision: untracked(baselineRevision),
+      previousRevision: outcome.previousRevision,
+      committedRevision: outcome.committedRevision,
+      hadConflict: outcome.hadConflict,
+      previousTextSignature: untracked(syncedSignature),
+      committedTextSignature: JSON.stringify(savedTextDraft(outcome.status)),
+    });
+    baselineRevision.set(nextBaseline);
+  };
+
   const save = async () => {
     if (!canSave()) return;
     const currentStatus = dictation.status();
-    const expectedRevision = baselineRevision() || (currentStatus?.revision ?? 0);
+    const expectedRevision = resolveExpectedTextRevision(
+      baselineRevision(),
+      currentStatus?.revision,
+    );
     const outcome = await dictation.saveTextFields(
       {
         ...(isOpenAiProtocol() ? { model: model() } : {}),
@@ -147,6 +168,7 @@ export function createDictationDraft() {
     reset,
     save,
     syncFromServer,
+    adoptLocalDiscreteCommit,
     confirm,
   };
 }
@@ -341,7 +363,11 @@ export function DictationSettings(props: {
                   )}
                   checked={Boolean(policy().allowLoopback)}
                   disabled={busy()}
-                  onPress={() => void dictation.setAllowLoopback(!policy().allowLoopback)}
+                  onPress={() =>
+                    void dictation
+                      .setAllowLoopback(!policy().allowLoopback)
+                      .then((outcome) => draft.adoptLocalDiscreteCommit(outcome))
+                  }
                 />
               </SettingsAnchor>
             </If>

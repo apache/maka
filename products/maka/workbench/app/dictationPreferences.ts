@@ -45,6 +45,13 @@ export const supportsDictation = () =>
 type LocalPreference = 'enabled' | 'listenOnOpen' | 'microphone';
 export type TextSaveOutcome = { kind: 'committed' } | { kind: 'conflict' } | { kind: 'rejected' };
 
+export type DiscreteCommitOutcome = {
+  previousRevision: number;
+  committedRevision: number;
+  hadConflict: boolean;
+  status: DictationStatus;
+};
+
 const symbol = Symbol.for('maka.dictation.preferences');
 
 function preferences() {
@@ -131,36 +138,45 @@ function preferences() {
    */
   const patchDiscreteField = async (
     computePatch: (latest: DictationStatus) => DictationPolicyPatch | null,
-  ) => {
+  ): Promise<DiscreteCommitOutcome | null> => {
     if (busy()) throw new Error(tr('Dictation settings are being saved.'));
     busy.set(true);
     try {
       await initialize();
       let latest = status() ?? (await fetchStatus());
+      let hadConflict = false;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const patch = computePatch(latest);
         if (!patch) {
           status.set(latest);
           error.set('');
-          return;
+          return null;
         }
+        const previousRevision = latest.revision;
         const nextPolicy = applyDictationPolicyPatch(latest.policy, patch);
-        const result = await commitPolicy(latest.revision, nextPolicy);
+        const result = await commitPolicy(previousRevision, nextPolicy);
         if (result.kind === 'committed') {
           const refreshed = await fetchStatus();
           status.set(refreshed);
           error.set('');
-          return;
+          return {
+            previousRevision,
+            committedRevision: result.revision,
+            hadConflict: hadConflict || refreshed.revision !== result.revision,
+            status: refreshed,
+          };
         }
         if (result.kind === 'revision_conflict') {
+          hadConflict = true;
           latest = await fetchStatus();
           status.set(latest);
           continue;
         }
         error.set(tr('Could not save dictation settings.'));
-        return;
+        return null;
       }
       error.set(tr('Dictation settings were updated elsewhere. Try again.'));
+      return null;
     } catch (reason) {
       error.set(String(reason));
       throw reason;
@@ -275,10 +291,16 @@ function preferences() {
     refresh,
     saveLocal: (field: LocalPreference, value: string) =>
       saveLocal(field, value).catch((e) => error.set(String(e))),
-    selectConnection: (connectionId: string) =>
-      selectConnection(connectionId).catch((e) => error.set(String(e))),
-    setAllowLoopback: (allowed: boolean) =>
-      setAllowLoopback(allowed).catch((e) => error.set(String(e))),
+    selectConnection: (connectionId: string): Promise<DiscreteCommitOutcome | null> =>
+      selectConnection(connectionId).catch((e) => {
+        error.set(String(e));
+        return null;
+      }),
+    setAllowLoopback: (allowed: boolean): Promise<DiscreteCommitOutcome | null> =>
+      setAllowLoopback(allowed).catch((e) => {
+        error.set(String(e));
+        return null;
+      }),
     saveTextFields,
     enableForConnection,
     async recordingConnection(): Promise<ConnectionVersionBasis | undefined> {

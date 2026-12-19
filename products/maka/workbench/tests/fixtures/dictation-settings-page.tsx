@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { host } from 'maka/host';
 import { mount, signal, Text, View, type JSX } from 'nsh';
 import type {
   UiContext,
@@ -36,7 +37,10 @@ function Fixture() {
   const application = {
     pendingSettings: async () => [],
     refresh: async () => {},
-    async query(endpoint: string, method: string) {
+    async query(endpoint: string, method: string, input?: unknown) {
+      if (endpoint === 'settings' && (method === 'connections' || method === 'providers')) {
+        return host.query(endpoint, method, input ?? {});
+      }
       if (endpoint === 'settings' && method === 'assistantPreferences') {
         return {
           revision: 1,
@@ -108,6 +112,15 @@ function Fixture() {
       title: { fallback: 'Dictation', translations: { 'zh-CN': '语音听写' } },
     },
   };
+  const connectionsContribution = {
+    key: 'connections',
+    id: 'connections',
+    instance: { instance, path: instance },
+    declaration: {
+      kind: 'settings',
+      title: { fallback: 'Models', translations: { 'zh-CN': '模型' } },
+    },
+  };
 
   let activated: ReturnType<typeof activate>;
   const context = {
@@ -121,15 +134,15 @@ function Fixture() {
     },
     runtime: {
       setLocale: () => {},
-      contributions: () => [generalContribution, dictationContribution],
+      contributions: () => [generalContribution, dictationContribution, connectionsContribution],
       ready: () => true,
-      settings: () => [generalContribution, dictationContribution],
+      settings: () => [generalContribution, dictationContribution, connectionsContribution],
       settingsSearch(target: { id: string }) {
-        const entry = activated.exports?.[target.id as 'general' | 'dictation'];
+        const entry = activated.exports?.[target.id as 'general' | 'dictation' | 'connections'];
         return entry?.kind === 'settings' ? (entry.search?.() ?? []) : [];
       },
       render: (target: { id: string }, props: UiViewProps<JSX.Element>) => {
-        const entry = activated.exports?.[target.id as 'general' | 'dictation'];
+        const entry = activated.exports?.[target.id as 'general' | 'dictation' | 'connections'];
         if (entry?.kind !== 'settings') throw new Error('Missing settings export: ' + target.id);
         return entry.render(props);
       },

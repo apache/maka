@@ -211,6 +211,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     },
   );
   const openTrayMenu = signal(false);
+  const openNewConnection = signal(false);
   const general = createGeneralSettings(
     host,
     operations,
@@ -279,6 +280,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       imageGeneration.activate();
     },
     deactivate() {
+      openNewConnection.set(false);
       connections.deactivate();
       externalAgents.deactivate();
       decisionModel.deactivate();
@@ -649,8 +651,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               <DictationSettings
                 draft={draft}
                 addConnection={() => {
+                  openNewConnection.set(true);
                   route.set(connectionsRoute);
-                  connections.newConnection();
                 }}
               />
             ),
@@ -675,7 +677,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 connections.newConnection();
             });
           });
-          return mountPage(
+          const view = mountPage(
             'connections',
             modelsOwner,
             props,
@@ -759,6 +761,24 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               />
             ),
           );
+          effect(() => {
+            if (!openNewConnection() || connections.loading()) return;
+            untracked(() => {
+              if (connections.revision() === null) {
+                if (connections.connectionsFailed()) {
+                  openNewConnection.set(false);
+                  return;
+                }
+                void connections.loadConnections();
+                return;
+              }
+              openNewConnection.set(false);
+              if (sameValue(route(), connectionsRoute)) {
+                connections.newConnection();
+              }
+            });
+          });
+          return view;
         },
       },
       memory: {

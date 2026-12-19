@@ -197,6 +197,38 @@ export function isTextDraftDirty(draft: DictationTextDraft, saved: DictationText
 }
 
 /**
+ * Resolves the expected revision for a text-field commit without treating
+ * revision 0 as falsy.
+ */
+export function resolveExpectedTextRevision(
+  baselineRevision: number | null,
+  statusRevision: number | null | undefined,
+): number {
+  return baselineRevision ?? statusRevision ?? 0;
+}
+
+/**
+ * Advances a dirty text draft's baseline revision after a same-page discrete
+ * commit (e.g. toggling Allow local connections) ONLY when:
+ * - the discrete commit succeeded without hitting a concurrent revision_conflict,
+ * - the baseline was still aligned with the pre-commit revision, and
+ * - server-side text fields remained unchanged.
+ */
+export function nextBaselineAfterLocalDiscreteCommit(args: {
+  baselineRevision: number | null;
+  previousRevision: number;
+  committedRevision: number;
+  hadConflict: boolean;
+  previousTextSignature: string;
+  committedTextSignature: string;
+}): number | null {
+  if (args.hadConflict) return args.baselineRevision;
+  if (args.baselineRevision !== args.previousRevision) return args.baselineRevision;
+  if (args.committedTextSignature !== args.previousTextSignature) return args.baselineRevision;
+  return args.committedRevision;
+}
+
+/**
  * Authoritative fail-closed recording decision derived solely from backend
  * settings.dictationStatus. Never falls back to another cloud connection when
  * an explicit policy.target is blocked or unavailable.

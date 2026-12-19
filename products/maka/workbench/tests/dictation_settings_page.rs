@@ -38,6 +38,8 @@ struct DictationHostState {
     target_model: Option<String>,
     language: Option<String>,
     prompt: Option<String>,
+    query_log: Vec<String>,
+    seen_expected_revisions: Vec<Option<u64>>,
 }
 
 #[nsh_core::element::class]
@@ -78,6 +80,34 @@ impl DictationTestHost {
     }
 
     pub fn query(&self, endpoint: String, method: String, _input: Value) -> Result<Value, String> {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.query_log.push(format!("{endpoint}.{method}"));
+        }
+        if endpoint == "settings" && method == "connections" {
+            return Ok(json!({
+                "kind": "page",
+                "revision": 7,
+                "connections": [],
+                "defaultTarget": null,
+                "next": null
+            }));
+        }
+        if endpoint == "settings" && method == "providers" {
+            return Ok(json!({
+                "providers": [{
+                    "customEndpoint": false,
+                    "identity": {
+                        "name": "openai",
+                        "namespace": "builtin",
+                        "version": "1.0.0"
+                    },
+                    "label": "OpenAI",
+                    "authentication": [{ "label": "API Key", "interactive": false }]
+                }],
+                "next": null
+            }));
+        }
         if endpoint == "settings" && method == "dictationStatus" {
             let state = self.state.lock().unwrap();
             let loopback_ready = state.allow_loopback;
@@ -176,6 +206,27 @@ impl DictationTestHost {
     ) -> Result<Value, String> {
         if endpoint == "settings" && method == "updateAssistantPreferences" {
             let mut state = self.state.lock().unwrap();
+            let expected_revision = input.get("expectedRevision").and_then(Value::as_u64);
+            state.seen_expected_revisions.push(expected_revision);
+            if expected_revision != Some(state.revision) {
+                return Ok(json!({
+                    "reply": {
+                        "receipt": {
+                            "kind": "recorded",
+                            "outcome": {
+                                "kind": "returned",
+                                "result": {
+                                    "kind": "success",
+                                    "value": {
+                                        "kind": "revision_conflict",
+                                        "currentRevision": state.revision
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
             let value = &input["mutation"]["value"];
             state.allow_loopback = value
                 .get("allowLoopback")
@@ -272,6 +323,7 @@ fn cloud_only_dictation_hides_loopback_toggle_and_protocol_row() {
         target_model: None,
         language: None,
         prompt: None,
+        ..Default::default()
     }));
     let mut app = dictation_settings_app(Arc::clone(&state));
     app.wait_for("text:Enable dictation").unwrap();
@@ -312,6 +364,7 @@ fn loopback_progressive_disclosure_fail_closed_and_sticky_footer_discard() {
         target_model: Some("whisper-large-v3-turbo".into()),
         language: None,
         prompt: None,
+        ..Default::default()
     }));
     let mut app = dictation_settings_app(Arc::clone(&state));
     app.wait_for("text:Enable dictation").unwrap();
@@ -330,7 +383,15 @@ fn loopback_progressive_disclosure_fail_closed_and_sticky_footer_discard() {
     app.wait_for("text:Language").unwrap();
     assert!(app.shows("Prompt"));
 
-    // Authorizing local connections commits DictationPolicy and clears the warning.
+    // Sticky footer stays hidden until a text field becomes dirty.
+    assert!(!app.shows("Discard changes"));
+
+    // Edit Model FIRST while dirty, then toggle Allow local connections on the same page.
+    app.type_text("label:Model", "-custom").unwrap();
+    app.wait_for("text:Discard changes").unwrap();
+    assert!(app.shows("Save"));
+
+    // Toggling Allow local connections commits rev 1 -> 2 and advances local draft baseline.
     app.press("role:switch[Allow local connections]").unwrap();
     app.wait_for_gone(
         r#"text:Turn on "Allow local connections" to use this endpoint."#,
@@ -338,14 +399,7 @@ fn loopback_progressive_disclosure_fail_closed_and_sticky_footer_discard() {
     )
     .unwrap();
     assert!(state.lock().unwrap().allow_loopback);
-
-    // Sticky footer stays hidden until a text field becomes dirty.
-    assert!(!app.shows("Discard changes"));
-
-    // Editing Model reveals the sticky SettingsFormFooter.
-    app.type_text("label:Model", "-custom").unwrap();
-    app.wait_for("text:Discard changes").unwrap();
-    assert!(app.shows("Save"));
+    assert_eq!(state.lock().unwrap().revision, 2);
 
     // Navigating away while dirty opens the standard SettingsDiscard confirmation dialog.
     app.press("role:button[Settings section General]").unwrap();
@@ -361,12 +415,91 @@ fn loopback_progressive_disclosure_fail_closed_and_sticky_footer_discard() {
     .unwrap();
     assert!(app.shows("Discard changes"));
 
-    // Pressing Save in the sticky footer commits the edited model and hides the footer.
+    // Pressing Save commits Model cleanly without false revision_conflict (expectedRevision = 2 -> 3).
     app.press("role:button[Save dictation settings]").unwrap();
     app.wait_for_gone("text:Discard changes", std::time::Duration::from_secs(3))
         .unwrap();
+    let final_state = state.lock().unwrap();
     assert_eq!(
-        state.lock().unwrap().target_model.as_deref(),
+        final_state.target_model.as_deref(),
         Some("whisper-large-v3-turbo-custom")
+    );
+    assert_eq!(final_state.revision, 3);
+    assert_eq!(final_state.seen_expected_revisions, vec![Some(1), Some(2)]);
+}
+
+#[test]
+fn revision_zero_baseline_still_detects_concurrent_conflict() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        revision: 0,
+        include_loopback_choice: true,
+        allow_loopback: true,
+        target_connection_id: "conn-local".into(),
+        target_protocol: "openai_audio_transcriptions".into(),
+        target_model: Some("whisper-1".into()),
+        language: None,
+        prompt: None,
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Local · 127.0.0.1:8000").unwrap();
+
+    // Edit Model while server is at revision 0.
+    app.type_text("label:Model", "-v0").unwrap();
+    app.wait_for("text:Discard changes").unwrap();
+
+    // Simulate a concurrent write from another window advancing server revision 0 -> 1.
+    state.lock().unwrap().revision = 1;
+
+    // Saving must send expectedRevision = 0 (not treat 0 as falsy), trigger revision_conflict,
+    // preserve the dirty draft, and surface the conflict notice.
+    app.press("role:button[Save dictation settings]").unwrap();
+    app.wait_for(
+        "text:Dictation settings were updated elsewhere. Review your changes and save again.",
+    )
+    .unwrap();
+    assert!(app.shows("Discard changes"));
+    let final_state = state.lock().unwrap();
+    assert_eq!(final_state.seen_expected_revisions, vec![Some(0)]);
+    assert_eq!(final_state.target_model.as_deref(), Some("whisper-1"));
+}
+
+#[test]
+fn add_connection_from_dictation_loads_catalog_revision_before_opening_providers() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        revision: 1,
+        include_loopback_choice: false,
+        allow_loopback: false,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        target_model: None,
+        language: None,
+        prompt: None,
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Add a connection").unwrap();
+
+    // User has never visited Models yet; clicking Add a connection must load settings.connections
+    // first so connections.revision() is populated before entering the provider picker.
+    app.press("text:Add a connection").unwrap();
+    app.wait_for("text:OpenAI").unwrap();
+
+    let log = state.lock().unwrap().query_log.clone();
+    let conn_idx = log
+        .iter()
+        .position(|entry| entry == "settings.connections")
+        .expect("settings.connections must be queried to populate catalog revision");
+    let prov_idx = log
+        .iter()
+        .position(|entry| entry == "settings.providers")
+        .expect("settings.providers must be queried after opening new connection");
+    assert!(
+        conn_idx < prov_idx,
+        "expected settings.connections before settings.providers, got: {log:?}"
     );
 }

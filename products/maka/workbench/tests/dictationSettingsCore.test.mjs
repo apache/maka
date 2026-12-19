@@ -25,6 +25,8 @@ import {
   buildConnectionTarget,
   hasRelevantLoopback,
   isTextDraftDirty,
+  nextBaselineAfterLocalDiscreteCommit,
+  resolveExpectedTextRevision,
   resolveRecordingTarget,
   savedTextDraft,
 } from '../app/dictationSettingsCore.ts';
@@ -287,4 +289,64 @@ test('savedTextDraft and isTextDraftDirty normalize whitespace cleanly', () => {
     false,
   );
   assert.equal(isTextDraftDirty({ ...saved, model: 'whisper-1' }, saved), true);
+});
+
+test('resolveExpectedTextRevision preserves revision 0 instead of falling back to newer status', () => {
+  assert.equal(resolveExpectedTextRevision(0, 1), 0);
+  assert.equal(resolveExpectedTextRevision(0, 5), 0);
+  assert.equal(resolveExpectedTextRevision(null, 3), 3);
+  assert.equal(resolveExpectedTextRevision(null, 0), 0);
+  assert.equal(resolveExpectedTextRevision(null, undefined), 0);
+});
+
+test('nextBaselineAfterLocalDiscreteCommit advances only for unconflicted aligned same-page commits', () => {
+  const sig = JSON.stringify({ model: 'whisper-1', language: '', prompt: '' });
+  // Same-page toggle from rev 0 -> 1 advances baseline to 1.
+  assert.equal(
+    nextBaselineAfterLocalDiscreteCommit({
+      baselineRevision: 0,
+      previousRevision: 0,
+      committedRevision: 1,
+      hadConflict: false,
+      previousTextSignature: sig,
+      committedTextSignature: sig,
+    }),
+    1,
+  );
+  // Concurrent conflict during discrete toggle keeps old baseline so Save catches it.
+  assert.equal(
+    nextBaselineAfterLocalDiscreteCommit({
+      baselineRevision: 1,
+      previousRevision: 2,
+      committedRevision: 3,
+      hadConflict: true,
+      previousTextSignature: sig,
+      committedTextSignature: sig,
+    }),
+    1,
+  );
+  // Baseline already behind pre-commit revision keeps old baseline.
+  assert.equal(
+    nextBaselineAfterLocalDiscreteCommit({
+      baselineRevision: 1,
+      previousRevision: 2,
+      committedRevision: 3,
+      hadConflict: false,
+      previousTextSignature: sig,
+      committedTextSignature: sig,
+    }),
+    1,
+  );
+  // Server text fields changed -> keep old baseline.
+  assert.equal(
+    nextBaselineAfterLocalDiscreteCommit({
+      baselineRevision: 1,
+      previousRevision: 1,
+      committedRevision: 2,
+      hadConflict: false,
+      previousTextSignature: sig,
+      committedTextSignature: JSON.stringify({ model: 'other', language: '', prompt: '' }),
+    }),
+    1,
+  );
 });
