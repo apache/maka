@@ -658,6 +658,7 @@ export type AgentCompactOutput_AgentCompactRejection =
   | 'archived'
   | 'backend_unavailable'
   | 'workspace_changed';
+export type AgentCreateRoomInviteInput_AgentRoomInviteMode = 'collaborate' | 'chat_only';
 export type AgentDeleteGitHubTokenOutput_AgentGitHubTokenSource =
   | 'manual'
   | 'env'
@@ -863,6 +864,20 @@ export type AgentDeliverRootOperationInput_AgentRoomAuthor =
       kind: 'remote';
       rootId: string;
       sessionId: string;
+    }
+  | {
+      kind: 'remote_human';
+      rootId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+      displayName: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
+      displayName: string;
     };
 export type AgentDeliverRootOperationInput_CompletionDestination =
   | {
@@ -1157,6 +1172,7 @@ export type AgentHostPermissionsOutput_HostPermissionState =
   | 'missing'
   | 'effective'
   | 'pendingHost';
+export type AgentJoinedRoomsOutput_AgentRoomInviteMode = 'collaborate' | 'chat_only';
 export type AgentListRootSessionsInput_AgentSessionKind = 'agent' | 'room';
 export type AgentListRootSessionsInput_AgentSessionToolScope = ('all' | 'archived') | 'children';
 export type AgentListRootSessionsInput_AgentSessionActivity = 'idle' | 'working' | 'waiting';
@@ -1573,6 +1589,7 @@ export type AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceConsistency =
   | 'unverified';
 export type AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
+export type AgentPreviewRoomInviteOutput_AgentRoomInviteMode = 'collaborate' | 'chat_only';
 /**
  * A workspace file, Host-local external file, or session attachment selected for read-only preview.
  */
@@ -2491,6 +2508,7 @@ export type AgentRolesOutput_RoleAvailability =
       kind: 'invalidFile';
       message: string;
     };
+export type AgentRoomInvitesOutput_AgentRoomInviteMode = 'collaborate' | 'chat_only';
 export type AgentRoomManageInput_AgentRoomManageAction =
   | {
       kind: 'set_topic';
@@ -2554,6 +2572,20 @@ export type AgentRoomSearchOutput_AgentRoomAuthor =
       kind: 'remote';
       rootId: string;
       sessionId: string;
+    }
+  | {
+      kind: 'remote_human';
+      rootId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+      displayName: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
+      displayName: string;
     };
 export type AgentRoomSearchOutput_RunId = string;
 export type AgentRoomSearchOutput_AttachmentKind =
@@ -2588,6 +2620,14 @@ export type AgentRoomSearchOutput_AgentRoomActor =
   | {
       kind: 'session';
       sessionId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
     };
 /**
  * Derived execution outcome for a Room mention delivery.
@@ -3018,6 +3058,24 @@ export type AgentSessionListOutput_AgentWorkspaceAccess =
   | 'danger_full_access';
 export type AgentSessionManageInput_AgentSessionManageAction =
   | {
+      kind: 'create_room_invite';
+      mode: AgentSessionManageInput_AgentRoomInviteMode;
+      maxUses: number;
+      expiresAtMs: number;
+    }
+  | {
+      kind: 'revoke_room_invite';
+      inviteId: string;
+    }
+  | {
+      kind: 'leave_room';
+    }
+  | {
+      kind: 'join_room';
+      uri: string;
+      name: string;
+    }
+  | {
       kind: 'update';
       title?: string | null;
       labels?: string[] | null;
@@ -3089,6 +3147,7 @@ export type AgentSessionManageInput_AgentSessionManageAction =
       kind: 'room_delete';
       messageId: string;
     };
+export type AgentSessionManageInput_AgentRoomInviteMode = 'collaborate' | 'chat_only';
 export type AgentSessionManageInput_AgentQueueAction =
   | {
       kind: 'retract';
@@ -3379,6 +3438,20 @@ export type AgentSessionManageOutput_AgentRoomAuthor =
       kind: 'remote';
       rootId: string;
       sessionId: string;
+    }
+  | {
+      kind: 'remote_human';
+      rootId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+      displayName: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
+      displayName: string;
     };
 export type AgentSessionManageOutput_AttachmentKind =
   | 'image'
@@ -3412,6 +3485,14 @@ export type AgentSessionManageOutput_AgentRoomActor =
   | {
       kind: 'session';
       sessionId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
     };
 /**
  * Derived execution outcome for a Room mention delivery.
@@ -3878,6 +3959,20 @@ export type AgentSessionReadOutput_AgentRoomAuthor =
       kind: 'remote';
       rootId: string;
       sessionId: string;
+    }
+  | {
+      kind: 'remote_human';
+      rootId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+      displayName: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
+      displayName: string;
     };
 export type AgentSessionReadOutput_RoomDelivery =
   | {
@@ -3956,6 +4051,14 @@ export type AgentSessionReadOutput_AgentRoomActor =
   | {
       kind: 'session';
       sessionId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
     };
 export type AgentSessionSendInput_AgentSendDelivery = 'steer' | 'queue';
 export type AgentSessionSendInput_AgentSessionNotifyMode = 'notify_caller' | 'none';
@@ -5103,6 +5206,20 @@ export interface ServiceMethods {
       input: Runtime.AgentCreate;
       output: Runtime.AgentCreated;
     };
+    createRoomInvite: {
+      mode: 'mutation';
+      input: {
+        sessionId: string;
+        mode: AgentCreateRoomInviteInput_AgentRoomInviteMode;
+        maxUses: number;
+        expiresAtMs: number;
+      };
+      output: {
+        inviteId: string;
+        uri: string;
+        directOnly: boolean;
+      };
+    };
     declineProjectMcp: {
       mode: 'mutation';
       input: {
@@ -5645,6 +5762,32 @@ export interface ServiceMethods {
       input: Runtime.AgentInteractionRead;
       output: Runtime.InteractionRecord;
     };
+    joinRoom: {
+      mode: 'mutation';
+      input: {
+        uri: string;
+        name: string;
+        sessionId?: string | null;
+      };
+      output: {
+        sessionId: string;
+        membershipId: string;
+      };
+    };
+    joinedRooms: {
+      mode: 'query';
+      input: {};
+      output: {
+        rooms: AgentJoinedRoomsOutput_AgentJoinedRoomSummary[];
+      };
+    };
+    leaveRoom: {
+      mode: 'mutation';
+      input: {
+        sessionId: string;
+      };
+      output: boolean;
+    };
     list: {
       mode: 'query';
       input: Runtime.AgentList;
@@ -6053,6 +6196,23 @@ export interface ServiceMethods {
         rootSessionId: string;
         subtreeDigest: string;
         sessions: AgentPreviewHistoryCheckpointOutput_AgentHistoryCheckpointSession[];
+      };
+    };
+    previewRoomInvite: {
+      mode: 'query';
+      input: {
+        uri: string;
+      };
+      output: {
+        title: string;
+        hostName: string;
+        homeRootId: string;
+        roomId: string;
+        mode: AgentPreviewRoomInviteOutput_AgentRoomInviteMode;
+        expiresAtMs: number;
+        directOnly: boolean;
+        membershipId?: string | null;
+        sessionId?: string | null;
       };
     };
     previewSpreadsheet: {
@@ -6554,6 +6714,14 @@ export interface ServiceMethods {
         path: string;
       };
     };
+    revokeRoomInvite: {
+      mode: 'mutation';
+      input: {
+        sessionId: string;
+        inviteId: string;
+      };
+      output: boolean;
+    };
     role: {
       mode: 'query';
       input: {
@@ -6574,6 +6742,16 @@ export interface ServiceMethods {
         revision: number;
         roles: AgentRolesOutput_RoleSummary[];
         writableLocations: AgentRolesOutput_RoleLocation[];
+      };
+    };
+    roomInvites: {
+      mode: 'query';
+      input: {
+        sessionId: string;
+      };
+      output: {
+        invites: AgentRoomInvitesOutput_AgentActiveRoomInvite[];
+        directOnly: boolean;
       };
     };
     roomManage: {
@@ -6610,6 +6788,16 @@ export interface ServiceMethods {
             kind: 'message_updated';
             message: Runtime.AgentRoomMessage;
           };
+    };
+    roomPost: {
+      mode: 'mutation';
+      input: {
+        sessionId: string;
+        text: string;
+        mentions?: string[];
+        replyTo?: string | null;
+      };
+      output: Runtime.AgentSendResult;
     };
     roomSearch: {
       mode: 'query';
@@ -6889,10 +7077,29 @@ export interface ServiceMethods {
     sessionManage: {
       mode: 'mutation';
       input: {
-        sessionId: string;
+        /**
+         * Required except for join_room, which defaults to the caller.
+         */
+        sessionId?: string | null;
         action: AgentSessionManageInput_AgentSessionManageAction;
       };
       output:
+        | {
+            kind: 'room_invite_created';
+            inviteId: string;
+            uri: string;
+          }
+        | {
+            kind: 'room_invite_revoked';
+          }
+        | {
+            kind: 'room_joined';
+            sessionId: string;
+            membershipId: string;
+          }
+        | {
+            kind: 'room_left';
+          }
         | {
             kind: 'updated';
             session: AgentSessionManageOutput_AgentSessionSummary;
@@ -7329,6 +7536,16 @@ export interface ServiceMethods {
         revision: number;
         roles: AgentWatchRolesOutput_RoleSummary[];
         writableLocations: AgentWatchRolesOutput_RoleLocation[];
+      };
+    };
+    watchRoom: {
+      mode: 'subscription';
+      input: {
+        sessionId: string;
+      };
+      output: {
+        through: number;
+        revision: number;
       };
     };
     watchSchedules: {
@@ -10109,6 +10326,17 @@ export interface AgentHostPermissionsOutput_HostGrantState {
   grant: AgentHostPermissionsOutput_SystemPermissionGrant;
   state: AgentHostPermissionsOutput_HostPermissionState;
 }
+export interface AgentJoinedRoomsOutput_AgentJoinedRoomSummary {
+  sessionId: string;
+  membershipId: string;
+  title: string;
+  hostName: string;
+  homeRootId: string;
+  roomId: string;
+  mode: AgentJoinedRoomsOutput_AgentRoomInviteMode;
+  name: string;
+  localSessionId?: string | null;
+}
 export interface AgentListRootSessionsOutput_AgentSessionSummary {
   hostCapabilities?: AgentListRootSessionsOutput_HostCapabilities;
   id: string;
@@ -10831,6 +11059,13 @@ export interface AgentRolesOutput_RoleBackendDisplay {
   thinkingLevel?: string | null;
   serviceTier?: string | null;
   backend?: AgentRolesOutput_AgentBackendPreference | null;
+}
+export interface AgentRoomInvitesOutput_AgentActiveRoomInvite {
+  inviteId: string;
+  mode: AgentRoomInvitesOutput_AgentRoomInviteMode;
+  maxUses: number;
+  uses: number;
+  expiresAtMs: number;
 }
 export interface AgentRoomSearchOutput_AgentRoomSearchMatch {
   message: AgentRoomSearchOutput_AgentRoomMessage;

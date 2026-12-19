@@ -93,7 +93,6 @@ export interface HostStateSnapshot {
   } | null;
   hosts: SavedHostItem[];
   connections: Record<string, HostConnectionState>;
-  pendingPairUri?: string;
 }
 
 export interface InvalidName {
@@ -104,7 +103,9 @@ export interface InvalidName {
 
 type NameEditOutcome = { kind: 'saved'; snapshot: HostStateSnapshot } | InvalidName;
 
-export interface BootstrapSnapshot extends HostStateSnapshot {}
+export interface BootstrapSnapshot extends HostStateSnapshot {
+  pendingUri?: string;
+}
 
 export interface ParsedTicketInfo {
   pairingId: number;

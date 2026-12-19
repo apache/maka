@@ -33,7 +33,7 @@ use maka_host_runtime::application::{
 use maka_packages::Package;
 use maka_remote_pairing::{DeviceIdentity, RelayEndpoint, SignedPairingTicket};
 use maka_remote_transport::{
-    PeerEndpoint, Relay,
+    HOST_ALPN, PeerEndpoint, Relay,
     host::HostPeerTransport,
     server::{RelayServer, RelayTls},
 };
@@ -164,6 +164,260 @@ async fn read_logs(client: &Client) {
     let page: maka_host_runtime::logs::HostLogPage =
         serde_json::from_value(result.unwrap()).unwrap();
     assert_eq!(page, maka_host_runtime::logs::HostLogPage::Missing);
+}
+
+#[tokio::test]
+async fn direct_udp_dispatches_independent_alpns_on_one_host() {
+    const ECHO: &[u8] = b"test/echo";
+    timeout(DEADLINE, async {
+        let (_dir, host) = logs_host().await;
+        let transport = HostPeerTransport::bind(&host, &[], false)
+            .await
+            .unwrap()
+            .with_alpn(ECHO, |connection| async move {
+                let (mut send, mut recv) = connection.accept_bi().await?;
+                assert_eq!(recv.read_to_end(4).await?, b"ping");
+                send.write_all(b"pong").await?;
+                send.finish()?;
+                send.stopped().await?;
+                Ok(())
+            })
+            .unwrap();
+        let addr = transport.dialer().addr();
+        assert!(addr.ip_addrs().next().is_some());
+        assert!(addr.relay_urls().next().is_none());
+        let (sender, mut ingress) = HostPeerTransport::ingress();
+        let cancel = CancellationToken::new();
+        let (observed, mut admitted) = mpsc::unbounded_channel();
+        let server = tokio::spawn(transport.serve(sender, cancel.clone(), move |id, _| {
+            observed.send(id.clone()).unwrap();
+        }));
+        let device = DeviceIdentity::generate().unwrap();
+        let client = PeerEndpoint::bind_direct(&device, vec![]).await.unwrap();
+        let echo = client.connect_addr(addr.clone(), ECHO).await.unwrap();
+        let (mut send, mut recv) = echo.open_bi().await.unwrap();
+        send.write_all(b"ping").await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(recv.read_to_end(4).await.unwrap(), b"pong");
+        assert!(matches!(
+            admitted.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let host_conn = client.connect_addr(addr, HOST_ALPN).await.unwrap();
+        assert_eq!(
+            admitted.recv().await.unwrap().as_str(),
+            device.public_key().to_string()
+        );
+        let (mut tx, _rx) = host_conn.open_bi().await.unwrap();
+        tx.write_all(b"host").await.unwrap();
+        let mut stream = ingress.recv().await.unwrap().stream;
+        let mut data = [0; 4];
+        stream.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"host");
+        cancel.cancel();
+        server.await.unwrap().unwrap();
+        client.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cold_server_control_over_an_independent_relay_preserves_public_admission() {
+    use maka_remote_transport::{TlsTrust, maka_server::*};
+    timeout(DEADLINE, async {
+        let state = tempfile::tempdir().unwrap();
+        let (relay, route, _) = https_relay().await;
+        let configured = || Relay::new(&route, None, Some(TOKEN.into())).unwrap();
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let options = || MakaServerConfig {
+            state_dir: state.path().join("server"),
+            relay_http: Some(addr),
+            relay_https: None,
+            quic: None,
+            api_http: Some(addr),
+            api_https: None,
+            advertise_host: Some("private.invalid".into()),
+            extra_advertise_hosts: vec![],
+            credentials: None,
+            publish_pin: false,
+            relay_auth_token: None,
+            admin_token: None,
+            notify_webhook: None,
+            limits: Default::default(),
+            web_origins: vec!["https://example.com".into()],
+            web_limits: Default::default(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            updates: ServerUpdates::Development,
+            web_ui: None,
+            allow_insecure_http: true,
+        };
+        let (server, ready) = MakaServer::bind_with_control_relays(options(), &[configured()])
+            .await
+            .unwrap();
+        let server_peer_id = ready.control_peer_id.unwrap();
+        let target = || ServerRelayTarget {
+            server_peer_id: server_peer_id.clone(),
+            relays: vec![configured()],
+            relay_only: true,
+        };
+        let api = MakaServerClient::via_relay(target()).await.unwrap();
+        let health = api.health().await.unwrap();
+        assert!(health.ok);
+        assert_eq!(health.relay_urls, [route.clone()]);
+        assert_eq!(ready.control_relay_urls, health.relay_urls);
+        let transport = ServerApiRelayTransport::bind(target()).await.unwrap();
+        let http = transport.request_client().unwrap();
+        let local_origin = format!("http://{}", ready.api_http_addr.unwrap());
+        let spoofed = http
+            .get(format!("{local_origin}/api/v1/health"))
+            .header(reqwest::header::HOST, "localhost");
+        let projected: Health = transport
+            .send(spoofed, DEADLINE)
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(projected.relay_urls, health.relay_urls);
+        let invite = |role| InviteRequest {
+            role,
+            label: None,
+            ttl_secs: 60,
+            max_uses: 1,
+            control: false,
+        };
+        let unauthenticated = http
+            .post(format!("{local_origin}/api/v1/invites"))
+            .header(reqwest::header::HOST, "localhost")
+            .json(&invite(InviteRole::Host));
+        assert_eq!(
+            transport
+                .send(unauthenticated, DEADLINE)
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        let host = DeviceIdentity::generate().unwrap();
+        let root: RegisteredRootId = "a".repeat(64).parse().unwrap();
+        let host_invite = server
+            .inviter()
+            .create_invite(invite(InviteRole::Host))
+            .await
+            .unwrap();
+        let joined = api
+            .join_host(&host_invite.token, &host, root.clone(), "Studio".into())
+            .await
+            .unwrap();
+        assert_eq!(joined.relay_urls, health.relay_urls);
+        let heartbeat = api
+            .heartbeat(
+                &joined.host_token,
+                &HeartbeatRequest {
+                    relay_urls: joined.relay_urls,
+                    capabilities: vec!["native-peer".into()],
+                    since_revision: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(heartbeat.relay_urls, health.relay_urls);
+        let mut control = api.web_host_control(&joined.host_token).await.unwrap();
+        let member = DeviceIdentity::generate().unwrap();
+        let device_invite = server
+            .inviter()
+            .create_invite(invite(InviteRole::Device))
+            .await
+            .unwrap();
+        let device = api
+            .join_device(&device_invite.token, &member, "Remote".into())
+            .await
+            .unwrap();
+        let token = &device.device_token;
+        let snapshot = api.directory(token).await.unwrap();
+        assert_eq!(snapshot.hosts[0].display_name, "Studio");
+        assert_eq!(snapshot.hosts[0].relay_urls, health.relay_urls);
+        let denied = api
+            .invite(token, &invite(InviteRole::Host))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(denied.downcast_ref::<ApiError>().unwrap().status, 403);
+        let admin = ready.admin_token.unwrap();
+        let local = MakaServerClient::new(&local_origin, TlsTrust::System).unwrap();
+        let http_snapshot = local.directory(token).await.unwrap();
+        assert_eq!(http_snapshot.hosts[0].relay_urls, health.relay_urls);
+        let (_, http_health) = race_reachable_server_client_with_relay(
+            std::slice::from_ref(&local_origin),
+            &TlsTrust::System,
+            true,
+            Some(ServerRelayTarget {
+                server_peer_id: "invalid-peer-id".into(),
+                relays: vec![],
+                relay_only: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(http_health.ok);
+        local
+            .publish_config(
+                &admin,
+                &PublishConfig {
+                    expected_revision: 0,
+                    config: SharedConfig::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let (config, projects) =
+            tokio::try_join!(api.latest_config(token, None), api.mirror_projects(token)).unwrap();
+        assert_eq!(config.unwrap().revision, 1);
+        assert_eq!(projects.coverage[0].root_id, root);
+        assert!(api.latest_config(token, Some(1)).await.unwrap().is_none());
+        assert!(api.revoke_host(&admin, root.clone()).await.unwrap().revoked);
+        assert_eq!(control.read(&mut [0]).await.unwrap(), 0);
+        let retry = server
+            .inviter()
+            .create_invite(invite(InviteRole::Host))
+            .await
+            .unwrap();
+        let denied = api
+            .join_host(&retry.token, &host, root.clone(), "Studio".into())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(denied.downcast_ref::<ApiError>().unwrap().status, 403);
+        server
+            .join_local_host(&host, root, "Studio".into())
+            .await
+            .unwrap();
+        server.shutdown().await.unwrap();
+        let (server, restarted) = MakaServer::bind_with_control_relays(options(), &[configured()])
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted.control_peer_id.as_deref(),
+            Some(server_peer_id.as_str())
+        );
+        let (remote, _) = race_reachable_server_client_with_relay(
+            &[ready.server_url],
+            &TlsTrust::System,
+            true,
+            Some(target()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            remote.directory(token).await.unwrap().hosts[0].display_name,
+            "Studio"
+        );
+        server.shutdown().await.unwrap();
+        relay.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

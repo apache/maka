@@ -371,6 +371,7 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
         scopeable: true,
         detail: unread()?.preview,
         unread: unread() !== null,
+        recommendedAt: unread()?.at,
         trailing: unread() ? messageTime(unread()!.at) : undefined,
         run: () => void askBot(''),
       },

@@ -1,0 +1,587 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::*;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub struct ActiveInvite {
+    pub id: String,
+    pub mode: String,
+    pub max_uses: u32,
+    pub uses: u32,
+    pub expires_at: u64,
+}
+
+pub struct Invite {
+    pub id: String,
+    pub room: String,
+    pub hash: [u8; 32],
+    pub label: String,
+    pub mode: String,
+    pub max_uses: u32,
+    pub expires_at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentHint {
+    pub session_id: String,
+    pub title: String,
+}
+
+pub struct Redemption {
+    pub peer: String,
+    pub join_id: String,
+    pub name: String,
+    pub agent: Option<AgentHint>,
+}
+
+pub(super) struct Member {
+    pub room: String,
+    pub name: String,
+    pub title: String,
+    pub agent: Option<String>,
+    pub chat_only: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Watermark {
+    pub through: u64,
+    pub revision: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberEvent {
+    Title(String),
+    Revoked,
+    Wake {
+        op_id: Uuid,
+        message_id: String,
+        hop: u8,
+    },
+}
+
+fn shared_title(db: &Connection, owner: &str, room: &str) -> Result<String, StoreError> {
+    db.query_row("SELECT coalesce(s.configuration->>'title',s.id)
+         FROM agent_rooms r JOIN session_control s ON s.id=r.session
+         WHERE r.owner=? AND r.session=? AND s.archived=0
+           AND coalesce(s.configuration->>'incognito',0)=0
+           AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)", params![owner, room], |row| row.get(0))
+        .optional()?
+        .ok_or(StoreError::SessionNotFound)
+}
+
+fn membership_archived(
+    db: &Connection,
+    owner: &str,
+    peer: &str,
+    membership: &str,
+) -> Result<bool, StoreError> {
+    Ok(db
+        .query_row(
+            "SELECT 1
+             FROM agent_room_memberships m
+             JOIN agent_rooms r ON r.owner=m.owner AND r.session=m.room
+             JOIN session_control s ON s.id=r.session
+             WHERE m.owner=? AND m.peer_id=? AND m.membership_id=? AND m.status='active'
+               AND s.archived=1
+               AND coalesce(s.configuration->>'incognito',0)=0
+               AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)",
+            params![owner, peer, membership],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+pub(super) fn authorize(
+    db: &Connection,
+    owner: &str,
+    peer: &str,
+    membership: &str,
+) -> Result<Member, StoreError> {
+    let (room, name, agent, chat_only): (String, String, Option<String>, bool) = db
+        .query_row(
+            "SELECT room,human_display_name,CASE WHEN mode='collaborate' THEN agent_title END,mode='chat_only' FROM agent_room_memberships
+         WHERE owner=? AND peer_id=? AND membership_id=? AND status='active'",
+            params![owner, peer, membership],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?
+        .ok_or(StoreError::SessionNotFound)?;
+    let title = shared_title(db, owner, &room)?;
+    Ok(Member {
+        room,
+        name,
+        title,
+        agent,
+        chat_only,
+    })
+}
+
+pub(super) struct Read<F>(pub(super) F);
+impl<T: Send + 'static, F> Query for Read<F>
+where
+    F: FnOnce(&Connection) -> Result<T, StoreError> + Send + 'static,
+{
+    type Output = T;
+    fn execute(self, db: &Connection) -> Result<T, StoreError> {
+        (self.0)(db)
+    }
+}
+
+struct Write<F>(F);
+impl<T: Send + 'static, F> Statement for Write<F>
+where
+    F: Fn(&Connection) -> Result<Prepared<T>, StoreError> + Send + 'static,
+{
+    type Value = T;
+    type Output = T;
+    fn execute(&self, db: &Connection) -> Result<Prepared<T>, StoreError> {
+        (self.0)(db)
+    }
+    fn committed(value: T) -> T {
+        value
+    }
+    fn isolated_rejection(error: &StoreError) -> bool {
+        isolated_rejection(error)
+    }
+}
+
+fn change<T>(value: T, room: Option<String>) -> Prepared<T> {
+    Prepared {
+        value,
+        changed: true,
+        notification: Notification::METADATA.with_sessions(room),
+    }
+}
+
+impl RoomStore {
+    pub async fn shared_title(&self, room: &str) -> Result<String, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let room = room.to_owned();
+        self.data
+            .query(Read(move |db: &Connection| shared_title(db, &owner, &room)))
+            .await
+    }
+
+    pub async fn active_invites(&self, room: String) -> Result<Vec<ActiveInvite>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        self.data
+            .query(Read(move |db: &Connection| {
+                shared_title(db, &owner, &room)?;
+                let mut stmt = db.prepare_cached(
+                    "SELECT invite_id,mode,max_uses,uses,expires_at FROM agent_room_invites
+                 WHERE owner=? AND room=? AND revoked_at IS NULL
+                   AND expires_at>unixepoch('subsec')*1000 AND uses<max_uses
+                 ORDER BY created_at DESC,invite_id",
+                )?;
+                Ok(stmt
+                    .query_map(params![owner, room], |row| {
+                        Ok(ActiveInvite {
+                            id: row.get(0)?,
+                            mode: row.get(1)?,
+                            max_uses: row.get(2)?,
+                            uses: row.get(3)?,
+                            expires_at: row.get(4)?,
+                        })
+                    })?
+                    .collect::<Result<_, _>>()?)
+            }))
+            .await
+    }
+
+    pub async fn issue_invite(&self, invite: Invite) -> Result<(), StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let op = Write(move |db: &Connection| {
+            shared_title(db, &owner, &invite.room)?;
+            db.execute(
+                "INSERT INTO agent_room_invites(invite_id,owner,room,secret_hash,label,mode,max_uses,expires_at,created_at)
+                        VALUES(?,?,?,?,?,?,?,?,cast(unixepoch('subsec')*1000 AS INTEGER))",
+                params![
+                    invite.id,
+                    owner,
+                    invite.room,
+                    invite.hash,
+                    invite.label,
+                    invite.mode,
+                    invite.max_uses,
+                    integer(invite.expires_at)?
+                ],
+            )?;
+            Ok(change((), None))
+        });
+        self.data.write(op).await
+    }
+
+    pub async fn revoke_invite(&self, id: String, room: Option<String>) -> Result<(), StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let op = Write(move |db: &Connection| {
+            if db.execute(
+                "UPDATE agent_room_invites SET revoked_at=cast(unixepoch('subsec')*1000 AS INTEGER)
+                       WHERE owner=?1 AND invite_id=?2 AND revoked_at IS NULL AND (?3 IS NULL OR room=?3)",
+                params![owner, id,room],
+            )? == 0
+            {
+                return Err(StoreError::SessionNotFound);
+            }
+            Ok(change((), None))
+        });
+        self.data.write(op).await
+    }
+
+    pub async fn preview_invite(&self, id: String, hash: [u8; 32]) -> Result<String, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let op = Read(move |db: &Connection| {
+            let room: String = db
+                .query_row("SELECT room FROM agent_room_invites WHERE owner=? AND invite_id=? AND secret_hash=?
+                   AND revoked_at IS NULL AND expires_at>unixepoch('subsec')*1000 AND uses<max_uses", params![owner, id, hash], |r| r.get(0))
+                .optional()?
+                .ok_or(StoreError::SessionNotFound)?;
+            shared_title(db, &owner, &room)
+        });
+        self.data.query(op).await
+    }
+
+    pub async fn redeem(
+        &self,
+        id: String,
+        hash: [u8; 32],
+        guest: Redemption,
+    ) -> Result<String, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let membership = Uuid::new_v4().to_string();
+        let op = Write(move |db: &Connection| {
+            let room: String = db
+                .query_row("SELECT room FROM agent_room_invites WHERE owner=? AND invite_id=? AND secret_hash=?", params![owner, id, hash], |r| r.get(0))
+                .optional()?
+                .ok_or(StoreError::SessionNotFound)?;
+            let title = shared_title(db, &owner, &room)?;
+            if let Some((previous, valid)) = db
+                .query_row(
+                    "SELECT membership_id, status='active' AND invite_id=? FROM agent_room_memberships
+                 WHERE owner=? AND room=? AND peer_id=? AND join_id=?",
+                    params![id, owner, room, guest.peer, guest.join_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+                )
+                .optional()?
+            {
+                if !valid {
+                    return Err(StoreError::SessionNotFound);
+                }
+                return Ok(Prepared {
+                    value: previous,
+                    changed: false,
+                    notification: Notification::NONE,
+                });
+            }
+            if db.execute("UPDATE agent_room_invites SET uses=uses+1 WHERE invite_id=?
+                    AND revoked_at IS NULL AND expires_at>unixepoch('subsec')*1000 AND uses<max_uses", [&id])? == 0 {
+                return Err(StoreError::SessionNotFound);
+            }
+            db.execute(
+                "INSERT INTO agent_room_memberships(membership_id,owner,room,peer_id,join_id,invite_id,human_display_name,agent_session_hint,agent_title,mode,status,created_at)
+                    SELECT ?,owner,room,?,?,invite_id,?,?,?,mode,'active',cast(unixepoch('subsec')*1000 AS INTEGER)
+                    FROM agent_room_invites WHERE invite_id=?",
+                params![
+                    membership,
+                    guest.peer,
+                    guest.join_id,
+                    guest.name,
+                    guest.agent.as_ref().map(|a| &a.session_id),
+                    guest.agent.as_ref().map(|a| &a.title),
+                    id
+                ],
+            )?;
+            db.execute("INSERT INTO agent_room_membership_outbox(membership_id,kind,payload) VALUES(?,'title',?)", params![membership, title])?;
+            bump(db, &owner, &room)?;
+            Ok(change(membership.clone(), Some(room)))
+        });
+        self.data.write(op).await
+    }
+
+    pub async fn revoke_member(&self, id: &str, peer: Option<String>) -> Result<(), StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let id = id.to_owned();
+        let op = Write(move |db: &Connection| {
+            let (room, active): (String, bool) = db
+                .query_row("SELECT room,status='active' FROM agent_room_memberships WHERE owner=?1 AND membership_id=?2 AND (?3 IS NULL OR peer_id=?3)", params![owner, id, peer], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?
+                .ok_or(StoreError::SessionNotFound)?;
+            if !active {
+                return Ok(Prepared {
+                    value: (),
+                    changed: false,
+                    notification: Notification::NONE,
+                });
+            }
+            revoke_active(db, &owner, &room, &id, peer.is_none())?;
+            Ok(change((), Some(room)))
+        });
+        self.data.write(op).await
+    }
+
+    pub async fn membership(&self, peer: &str, id: &str) -> Result<Membership, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let peer = peer.to_owned();
+        let id = id.to_owned();
+        let op = Read(move |db: &Connection| {
+            let room = db
+                .query_row("SELECT room FROM agent_room_memberships WHERE owner=? AND peer_id=? AND membership_id=?", params![owner, peer, id], |r| r.get(0))
+                .optional()?
+                .ok_or(StoreError::SessionNotFound)?;
+            Ok(Membership {
+                owner,
+                peer,
+                id,
+                room,
+            })
+        });
+        self.data.query(op).await
+    }
+}
+
+pub(super) fn revoke_active(
+    db: &Connection,
+    owner: &str,
+    room: &str,
+    id: &str,
+    notify: bool,
+) -> Result<bool, StoreError> {
+    if db.execute(
+        "UPDATE agent_room_memberships SET status='revoked',revoked_at=cast(unixepoch('subsec')*1000 AS INTEGER)
+         WHERE membership_id=? AND owner=? AND room=? AND status='active'",
+        params![id, owner, room],
+    )? == 0 {
+        return Ok(false);
+    }
+    db.execute("UPDATE agent_room_membership_outbox SET status='cancelled',payload=NULL WHERE membership_id=? AND status='pending' AND terminal IS NULL", [id])?;
+    if notify {
+        db.execute(
+            "INSERT INTO agent_room_membership_outbox(membership_id,kind) VALUES(?,'revoked')",
+            [id],
+        )?;
+    }
+    bump(db, owner, room)?;
+    Ok(true)
+}
+
+fn bump(db: &Connection, owner: &str, room: &str) -> Result<(), StoreError> {
+    db.execute(
+        "UPDATE agent_rooms SET revision=revision+1 WHERE owner=? AND session=?",
+        params![owner, room],
+    )?;
+    Ok(())
+}
+
+#[derive(Clone)]
+pub struct Membership {
+    owner: String,
+    peer: String,
+    id: String,
+    pub room: String,
+}
+
+impl Membership {
+    pub async fn is_revoked(&self, data: &DataWriter) -> Result<bool, StoreError> {
+        let m = self.clone();
+        data.query(Read(move |db: &Connection| {
+            match authorize(db, &m.owner, &m.peer, &m.id) {
+                Ok(_) => Ok(false),
+                Err(StoreError::SessionNotFound)
+                    if membership_archived(db, &m.owner, &m.peer, &m.id)? =>
+                {
+                    Ok(false)
+                }
+                Err(StoreError::SessionNotFound) => Ok(true),
+                Err(error) => Err(error),
+            }
+        }))
+        .await
+    }
+
+    pub fn verify_post(&self, db: &Connection, mentions: &[String]) -> Result<(), StoreError> {
+        authorize(db, &self.owner, &self.peer, &self.id)?;
+        if !mentions.is_empty() {
+            let members = super::projection::roster(db, &self.owner, &self.room)?;
+            if !mentions
+                .iter()
+                .all(|id| members.iter().any(|(member, _)| member == id))
+            {
+                return Err(invalid("Mention target left the room"));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn watermark(&self, data: &DataWriter) -> Result<Watermark, StoreError> {
+        let m = self.clone();
+        data.query(Read(move |db: &Connection| {
+            authorize(db, &m.owner, &m.peer, &m.id)?;
+            let revision = db.query_row(
+                "SELECT revision FROM agent_rooms WHERE owner=? AND session=?",
+                params![m.owner, m.room],
+                |r| r.get(0),
+            )?;
+            Ok(Watermark {
+                through: tail(db, &m.owner, &m.room)?,
+                revision,
+            })
+        }))
+        .await
+    }
+
+    pub async fn watch_attachment(
+        &self,
+        data: &DataWriter,
+        message: &str,
+        attachment: &str,
+    ) -> Result<(), StoreError> {
+        let mut changes = data.subscribe_session(&self.room)?;
+        loop {
+            let m = self.clone();
+            let message = message.to_owned();
+            let attachment = attachment.to_owned();
+            data.query(Read(move |db: &Connection| {
+                authorize(db, &m.owner, &m.peer, &m.id)?;
+                super::projection::visible_attachment(db, &m.owner, &m.room, &message, &attachment)
+                    .map(|_| ())
+            }))
+            .await?;
+            changes.changed().await?;
+        }
+    }
+
+    pub async fn pending(
+        &self,
+        data: &DataWriter,
+    ) -> Result<Option<(i64, MemberEvent)>, StoreError> {
+        let m = self.clone();
+        let op = Read(move |db: &Connection| {
+            let mut stmt = db.prepare_cached(
+                "SELECT id,kind,payload,op_id,hop FROM agent_room_membership_outbox
+                WHERE membership_id=? AND status='pending' AND acknowledged=0 AND terminal IS NULL ORDER BY id LIMIT 1",
+            )?;
+            let mut rows = stmt.query([&m.id])?;
+            if let Some(row) = rows.next()? {
+                let id = row.get(0)?;
+                let kind: String = row.get(1)?;
+                if kind != "revoked" {
+                    match authorize(db, &m.owner, &m.peer, &m.id) {
+                        Ok(_) => {}
+                        Err(StoreError::SessionNotFound)
+                            if membership_archived(db, &m.owner, &m.peer, &m.id)? =>
+                        {
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                let event = match kind.as_str() {
+                    "revoked" => MemberEvent::Revoked,
+                    "title" => MemberEvent::Title(row.get(2)?),
+                    "wake" => MemberEvent::Wake {
+                        message_id: row.get(2)?,
+                        op_id: Uuid::parse_str(&row.get::<_, String>(3)?)
+                            .map_err(|_| invalid("Invalid wake"))?,
+                        hop: row.get(4)?,
+                    },
+                    _ => return Err(invalid("Unsupported Room event")),
+                };
+                Ok(Some((id, event)))
+            } else {
+                match authorize(db, &m.owner, &m.peer, &m.id) {
+                    Ok(_) => Ok(None),
+                    Err(StoreError::SessionNotFound)
+                        if membership_archived(db, &m.owner, &m.peer, &m.id)? =>
+                    {
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        });
+        data.query(op).await
+    }
+
+    pub async fn complete(
+        &self,
+        data: &DataWriter,
+        op_id: Uuid,
+        terminal: Terminal,
+    ) -> Result<(), StoreError> {
+        let m = self.clone();
+        let op = op_id.to_string();
+        let outcome = serde_json::to_string(&terminal)?;
+        data.write(Write(move |db: &Connection| {
+            authorize(db, &m.owner, &m.peer, &m.id)?;
+            let changed = db.execute(
+                "UPDATE agent_room_membership_outbox SET terminal=?, acknowledged=1
+                 WHERE membership_id=? AND op_id=? AND terminal IS NULL AND status='pending'",
+                params![outcome, m.id, op],
+            )?;
+            if changed == 0 {
+                db.query_row(
+                    "SELECT 1 FROM agent_room_membership_outbox
+                     WHERE membership_id=? AND op_id=? AND (terminal=? OR status='cancelled')",
+                    params![m.id, op, outcome],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .ok_or(StoreError::SessionNotFound)?;
+                return Ok(Prepared {
+                    value: (),
+                    changed: false,
+                    notification: Notification::NONE,
+                });
+            }
+            bump(db, &m.owner, &m.room)?;
+            Ok(change((), Some(m.room.clone())))
+        }))
+        .await
+    }
+
+    pub async fn ack(&self, data: &DataWriter, event: i64) -> Result<(), StoreError> {
+        let m = self.clone();
+        let op = Write(move |db: &Connection| {
+            if db.execute(
+                "UPDATE agent_room_membership_outbox SET acknowledged=1
+                 WHERE membership_id=? AND id=? AND kind='wake' AND status='pending' AND acknowledged=0",
+                params![m.id, event],
+            )? != 0 {
+                bump(db, &m.owner, &m.room)?;
+                return Ok(change((), Some(m.room.clone())));
+            }
+            let changed = db.execute(
+                "DELETE FROM agent_room_membership_outbox WHERE membership_id=? AND id=? AND kind!='wake'",
+                params![m.id, event],
+            )? != 0;
+            Ok(Prepared {
+                value: (),
+                changed,
+                notification: Notification::NONE,
+            })
+        });
+        data.write(op).await
+    }
+}

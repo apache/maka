@@ -252,8 +252,9 @@ import {
   type ActiveWorker,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
 import { BotWorkerPills } from '../../../../products/maka/workbench/app/BotWorkerPills';
-import { BotActionQueueShelf } from '../../../../products/maka/workbench/app/ComposerDetails';
+import { BotChoiceViewportStrip } from '../../../../products/maka/workbench/app/ComposerDetails';
 import {
+  botChoiceItemKey,
   createBotChoiceDispatcher,
   type BotOpenChoiceLike,
 } from '../../../../products/maka/workbench/app/botChoicesCore';
@@ -2066,10 +2067,15 @@ export function createConversationUi(
   const localWaitingBotWorkersCount = computed(
     () => allActiveBotWorkers().filter((worker) => worker.activity === 'waiting').length,
   );
-  // Waiting workers surface in BotActionQueueShelf so they are not duplicated in BotWorkerPills.
-  const pillBotWorkers = computed(() =>
-    activeBotWorkers().filter((worker) => worker.activity !== 'waiting'),
-  );
+  const locallySettledChoices = signal<ReadonlySet<string>>(new Set());
+  const markBotChoiceSettled = (targetSessionId: string, sequence: number, choiceId: string) => {
+    const key = `${targetSessionId}:${botChoiceItemKey(sequence, choiceId)}`;
+    const prev = untracked(locallySettledChoices);
+    if (prev.has(key)) return;
+    const next = new Set(prev);
+    next.add(key);
+    locallySettledChoices.set(next);
+  };
   const botChoiceActions = createBotChoiceDispatcher((method, payload) =>
     host.control(method, payload),
   );
@@ -3126,10 +3132,36 @@ export function createConversationUi(
   const navigationFleet = signal<WorkspaceBrowserProps['fleet']>(undefined);
   const effectiveFleet = () =>
     navigationFleet() ?? (shell()?.fleet as WorkspaceBrowserProps['fleet']);
-  const botOpenChoices = computed<readonly BotOpenChoiceLike[]>(() => {
+  const rawBotOpenChoices = computed<readonly BotOpenChoiceLike[]>(() => {
     const fromHead = notificationBotHead()?.openChoices;
-    if (fromHead) return fromHead;
-    return effectiveFleet()?.catalog.botStates().get(host.rootId)?.openChoices ?? [];
+    return fromHead ?? effectiveFleet()?.catalog.botStates().get(host.rootId)?.openChoices ?? [];
+  });
+  effect(() => {
+    const botId = botSession();
+    const raw = rawBotOpenChoices();
+    const settled = untracked(locallySettledChoices);
+    if (settled.size === 0) return;
+    const activeKeys = new Set(
+      botId
+        ? raw.map((item) => `${botId}:${botChoiceItemKey(item.sequence, item.choices.id)}`)
+        : [],
+    );
+    let pruned = false;
+    const next = new Set<string>();
+    for (const key of settled) {
+      if (activeKeys.has(key)) next.add(key);
+      else pruned = true;
+    }
+    if (pruned) locallySettledChoices.set(next);
+  });
+  const botOpenChoices = computed<readonly BotOpenChoiceLike[]>(() => {
+    const raw = rawBotOpenChoices();
+    const settled = locallySettledChoices();
+    const botId = botSession();
+    if (settled.size === 0 || !botId) return raw;
+    return raw.filter(
+      (item) => !settled.has(`${botId}:${botChoiceItemKey(item.sequence, item.choices.id)}`),
+    );
   });
   const activeBotOpenChoices = computed<readonly BotOpenChoiceLike[]>(() => {
     const botId = botSession();
@@ -4531,6 +4563,10 @@ export function createConversationUi(
                     connectionLost={connectionLost}
                     botSession={botSession}
                     botChoiceActions={botChoiceActions}
+                    botOpenChoices={() => (id() === botSession() ? botOpenChoices() : [])}
+                    onBotChoiceSettled={(sequence, choiceId) =>
+                      markBotChoiceSettled(id(), sequence, choiceId)
+                    }
                     visible={() => selected() === id() && paneVisible() && !automationsOpen()}
                     foreground={foreground}
                     control={control}
@@ -4752,7 +4788,7 @@ export function createConversationUi(
                   aboveTray={
                     <View style={{ alignSelf: 'stretch' }}>
                       <BotWorkerPills
-                        workers={pillBotWorkers}
+                        workers={activeBotWorkers}
                         pinnedTemplates={pinnedBotTemplates}
                         onActivatePinnedTemplate={activatePinnedPrompt}
                         canSendPinnedTemplate={canSendPinnedPrompt}
@@ -4766,13 +4802,17 @@ export function createConversationUi(
                         }
                         onDragOverTarget={(label) => draggedWorkerLabel.set(label)}
                       />
-                      <BotActionQueueShelf
-                        sessionId={() => (isBotSession() ? (botSession() ?? null) : null)}
+                      <BotChoiceViewportStrip
                         openChoices={activeBotOpenChoices}
-                        waitingWorkers={activeBotWorkers}
-                        onSubmitChoice={botChoiceActions.submit}
-                        onDismissChoice={botChoiceActions.dismiss}
-                        onOpenWorker={(worker) => openBotWorker(worker.id)}
+                        visibility={() =>
+                          isBotSession() ? (handle()?.botChoiceVisibility?.() ?? null) : null
+                        }
+                        lastFocusedKey={() =>
+                          isBotSession() ? (handle()?.lastFocusedBotChoiceKey?.() ?? null) : null
+                        }
+                        onJumpChoice={(choice) => {
+                          void handle()?.jumpToBotChoice?.(choice);
+                        }}
                       />
                     </View>
                   }

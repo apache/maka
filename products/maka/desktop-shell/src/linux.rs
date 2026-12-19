@@ -92,10 +92,12 @@ fn run_deferred(
             startup_exit_tx,
         );
     glib::set_prgname(Some(APP_ID));
-    let app = gtk::Application::builder()
-        .application_id(APP_ID)
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
+    let app = build_gtk_application();
+    let active_view: Rc<RefCell<Option<AppView>>> = Rc::new(RefCell::new(None));
+    let pending_uri: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(invitation_arg()));
+    wire_open_handler(&app, &active_view, &pending_uri);
+    let view_slot = Rc::clone(&active_view);
+    let uri_slot = Rc::clone(&pending_uri);
     let pending = RefCell::new(Some((
         startup_config,
         startup_host,
@@ -239,6 +241,10 @@ fn run_deferred(
             let current = ConnectedView::new((endpoint, epoch), shell.attach(config));
             placement.restore(&window);
             view.load_with_config(current.config.clone());
+            *view_slot.borrow_mut() = Some(view.clone());
+            if let Some(uri) = uri_slot.borrow_mut().take() {
+                view.open_url(&uri);
+            }
             let quit = Rc::new(Quit {
                 residency: Cell::new(Residency::Running),
                 placement,
@@ -263,7 +269,7 @@ fn run_deferred(
         });
         window.present();
     });
-    let result = app.run_with_args::<&str>(&[]);
+    let result = run_gtk_application(&app);
     let _ = quit_tx.send(true);
     crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     if let Some(updater) = updater_slot.borrow_mut().take() {
@@ -286,6 +292,63 @@ fn run_deferred(
     } else {
         Err("the GTK window failed".into())
     }
+}
+
+fn invitation_arg() -> Option<String> {
+    std::env::args_os().skip(1).find_map(|arg| {
+        let uri = arg.to_str()?;
+        uri.starts_with("maka://room-invite/v1?")
+            .then(|| uri.to_owned())
+    })
+}
+
+fn build_gtk_application() -> gtk::Application {
+    let flags = if std::env::var_os("MAKA_HOST_ROOT").is_some() {
+        gio::ApplicationFlags::NON_UNIQUE | gio::ApplicationFlags::HANDLES_OPEN
+    } else {
+        gio::ApplicationFlags::HANDLES_OPEN
+    };
+    gtk::Application::builder()
+        .application_id(APP_ID)
+        .flags(flags)
+        .build()
+}
+
+fn wire_open_handler(
+    app: &gtk::Application,
+    active_view: &Rc<RefCell<Option<AppView>>>,
+    pending_uri: &Rc<RefCell<Option<String>>>,
+) {
+    let view_slot = Rc::clone(active_view);
+    let uri_slot = Rc::clone(pending_uri);
+    app.connect_open(move |app, files, _| {
+        let uri = files.iter().find_map(|file| {
+            let uri = file.uri();
+            uri.as_str()
+                .starts_with("maka://room-invite/v1?")
+                .then(|| uri.to_string())
+        });
+        if let Some(uri) = uri {
+            if let Some(view) = view_slot.borrow().as_ref() {
+                view.open_url(&uri);
+            } else {
+                *uri_slot.borrow_mut() = Some(uri);
+            }
+        }
+        if let Some(window) = app.active_window() {
+            window.present();
+        } else {
+            app.activate();
+        }
+    });
+}
+
+fn run_gtk_application(app: &gtk::Application) -> glib::ExitCode {
+    let mut args = vec!["maka-desktop-shell".to_owned()];
+    if let Some(uri) = invitation_arg() {
+        args.push(uri);
+    }
+    app.run_with_args(&args)
 }
 
 fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Result<(), String> {
@@ -318,10 +381,12 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
     let updater_exit = std::sync::Arc::clone(&updater);
     let shell = shell.with_updater(updater);
     glib::set_prgname(Some(APP_ID));
-    let app = gtk::Application::builder()
-        .application_id(APP_ID)
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
+    let app = build_gtk_application();
+    let active_view: Rc<RefCell<Option<AppView>>> = Rc::new(RefCell::new(None));
+    let pending_uri: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(invitation_arg()));
+    wire_open_handler(&app, &active_view, &pending_uri);
+    let view_slot = Rc::clone(&active_view);
+    let uri_slot = Rc::clone(&pending_uri);
     let start = RefCell::new(Some((config, placement, endpoint, epoch, root, requests)));
     let closing = detach.clone();
     let updating_exit = updating_rx.clone();
@@ -349,6 +414,10 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
         window.set_child(Some(&view.widget()));
         placement.restore(&window);
         view.load_with_config(current.config.clone());
+        *view_slot.borrow_mut() = Some(view.clone());
+        if let Some(uri) = uri_slot.borrow_mut().take() {
+            view.open_url(&uri);
+        }
         let focus = active.clone();
         window.connect_is_active_notify(move |window| {
             focus.send_replace(window.is_active());
@@ -378,7 +447,7 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
         );
         window.present();
     });
-    let result = app.run_with_args::<&str>(&[]);
+    let result = run_gtk_application(&app);
     crate::leases::clear_all(crate::leases::RevokeReason::ShellShutdown);
     updater_exit.wait_for_in_flight_swap();
     // Run host::quit only after GTK exits and any in-flight update swap settles,

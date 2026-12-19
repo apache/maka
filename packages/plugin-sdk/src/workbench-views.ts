@@ -221,6 +221,8 @@ export interface QuickEntry {
   readonly image?: (() => string | undefined) | undefined;
   readonly detail?: string | undefined;
   readonly unread?: boolean | undefined;
+  /** A fresh event (such as an unread message) to put ahead of usage-based recommendations, newest first. */
+  readonly recommendedAt?: number | undefined;
   readonly trailing?: string | undefined;
   /** Searched; the first is shown beside the entry. */
   readonly keywords: readonly string[];

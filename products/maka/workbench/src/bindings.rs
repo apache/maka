@@ -63,7 +63,7 @@ use maka_plugin_core::operation::OperationResult;
 use nsh_core::prelude::*;
 use nsh_core::{JsonValue, element::System};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     sync::{Arc, LazyLock, Mutex as StdMutex, OnceLock},
 };
@@ -73,6 +73,32 @@ use uuid::Uuid;
 
 const AGENT: &str = "agent";
 const EDITOR: &str = "composer";
+
+pub struct StartupLinks(Arc<StdMutex<VecDeque<String>>>);
+
+impl StartupLinks {
+    // NSH delivers launch URLs to the progress engine, which the Workbench replaces.
+    pub fn capture(config: &mut nsh_engine::EngineConfig) -> Self {
+        let pending = Arc::new(StdMutex::new(VecDeque::new()));
+        let links = Arc::clone(&pending);
+        let mut registry = Registry::new();
+        registry.setup(move || {
+            let links = Arc::clone(&links);
+            drop(spawn(async move {
+                loop {
+                    let url = next_url_scheme_open().await;
+                    let mut links = links.lock().unwrap();
+                    if links.len() == nsh_core::url_scheme::MAX_PENDING {
+                        links.pop_front();
+                    }
+                    links.push_back(url);
+                }
+            }));
+        });
+        config.ui_sets.push(registry);
+        Self(pending)
+    }
+}
 
 fn absolute_local_path(path: String) -> Result<String, String> {
     if std::path::Path::new(&path).is_absolute() {
@@ -920,17 +946,6 @@ impl ApplicationHost {
         .await
     }
 
-    pub async fn fleet_server_status(this: Instance<Self>) -> Result<JsonValue, String> {
-        let owner = roots::fleet_owner(&this)?;
-        drop(this);
-        // Pure read-only status query: never mints invites or mutates server state during polling.
-        execute(owner.clone(), async move {
-            serde_json::to_value(owner.fleet.server_status().await?)
-                .map_err(|error| error.to_string())
-        })
-        .await
-    }
-
     pub async fn server_update(
         this: Instance<Self>,
         instance_id: String,
@@ -1311,10 +1326,6 @@ impl ApplicationHost {
         .await
     }
 
-    pub async fn builtin_server_status(this: Instance<Self>) -> Result<JsonValue, String> {
-        remote_access::control(this, remote_access::Action::BuiltinServerStatus).await
-    }
-
     pub async fn update_builtin_server(
         this: Instance<Self>,
         config: JsonValue,
@@ -1329,15 +1340,12 @@ impl ApplicationHost {
         remote_access::builtin_server_invite(this, request).await
     }
 
-    pub async fn join_maka_server(
-        this: Instance<Self>,
-        input: JsonValue,
-    ) -> Result<JsonValue, String> {
+    pub async fn join_maka_server(this: Instance<Self>, input: JsonValue) -> Result<(), String> {
         remote_access::join_maka_server(this, input).await
     }
 
-    pub async fn leave_maka_server(this: Instance<Self>) -> Result<(), String> {
-        remote_access::leave_maka_server(this).await
+    pub async fn leave_maka_server(this: Instance<Self>, role: String) -> Result<(), String> {
+        remote_access::leave_maka_server(this, role).await
     }
 
     pub async fn community_plugins(
@@ -1815,6 +1823,13 @@ impl ApplicationHost {
     #[getter]
     pub fn root_id(&self) -> String {
         self.owner.client().source().state_domain.clone()
+    }
+
+    pub fn take_startup_links(&self) -> Vec<String> {
+        let Some(links) = engine_context::<StartupLinks>() else {
+            return Vec::new();
+        };
+        std::mem::take(&mut *links.0.lock().unwrap()).into()
     }
 
     /// The optional session initially requested by the launcher.

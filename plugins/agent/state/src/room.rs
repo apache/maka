@@ -17,6 +17,10 @@
  * under the License.
  */
 
+pub mod guest;
+pub mod invite;
+pub mod projection;
+
 use crate::store::invalid;
 use maka_agent_facts::{
     durable::{RunOwner, Terminal, UnixMillis},
@@ -81,6 +85,7 @@ impl RoomStore {
         PostStatement {
             owner: self.owner.clone(),
             post,
+            hop: 0,
         }
     }
 
@@ -341,6 +346,14 @@ impl Statement for CreateRoom {
 pub struct PostStatement {
     owner: RunOwner,
     post: Post,
+    hop: u8,
+}
+
+impl PostStatement {
+    pub fn with_hop(mut self, hop: u8) -> Self {
+        self.hop = hop;
+        self
+    }
 }
 
 impl Statement for PostStatement {
@@ -376,7 +389,53 @@ impl Statement for PostStatement {
             pinned: false,
             delivery_states: Vec::new(),
         };
-        if let Some(existing) = get_raw(c, &owner, &session, &message.id)? {
+        let existing = get_raw(c, &owner, &session, &message.id)?;
+        for target in &message.mentions {
+            let Some(member) = target.strip_prefix("guest_agent_") else {
+                continue;
+            };
+            if message.deliveries.iter().any(|d| d.session_id() == target) {
+                continue;
+            }
+            if let Some(previous) = existing
+                .as_ref()
+                .and_then(|post| post.deliveries.iter().find(|d| d.session_id() == target))
+            {
+                message.deliveries.push(previous.clone());
+                continue;
+            }
+            let op = uuid::Uuid::new_v4().to_string();
+            let author_chat_only = match &message.author {
+                RoomAuthor::GuestHuman { membership_id, .. } => c
+                    .query_row(
+                        "SELECT mode='chat_only' FROM agent_room_memberships WHERE membership_id=?",
+                        [membership_id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false),
+                _ => false,
+            };
+            let own = matches!(&message.author, RoomAuthor::GuestAgent {membership_id,..} if membership_id==member);
+            let eligible = !author_chat_only && !own && c.execute(
+                "INSERT INTO agent_room_membership_outbox(membership_id,kind,payload,op_id,hop)
+                SELECT membership_id,'wake',?1,?2,?3 FROM agent_room_memberships
+                WHERE membership_id=?4 AND owner=?5 AND room=?6 AND status='active' AND mode='collaborate' AND agent_title IS NOT NULL",
+                params![message.id, op, self.hop, member, owner, session],
+            )? != 0;
+            message.deliveries.push(if eligible {
+                RoomDelivery::Accepted {
+                    session_id: target.clone(),
+                    message_id: op,
+                }
+            } else {
+                RoomDelivery::Rejected {
+                    session_id: target.clone(),
+                    reason: "agent_room_member_unavailable".into(),
+                }
+            });
+        }
+        if let Some(existing) = existing {
             message.sequence = existing.sequence;
             message.at = existing.at;
             if message != existing {
@@ -418,7 +477,9 @@ impl Statement for PostStatement {
             auto_members.push(&execution.session_id);
         }
         for delivery in &message.deliveries {
-            if let RoomDelivery::Accepted { session_id, .. } = delivery {
+            if let RoomDelivery::Accepted { session_id, .. } = delivery
+                && !session_id.starts_with("guest_agent_")
+            {
                 auto_members.push(session_id);
             }
         }
@@ -632,11 +693,15 @@ impl Statement for RemoveMembersStatement {
         ensure_room_writable(c, &owner, &self.session)?;
         let mut removed = Vec::new();
         for member in &self.member_sessions {
-            if c.execute(
-                "DELETE FROM agent_room_members WHERE owner=? AND session=? AND member_session=?",
-                params![owner, &self.session, member],
-            )? > 0
-            {
+            let changed = if let Some(id) = member.strip_prefix("guest_human_") {
+                invite::revoke_active(c, &owner, &self.session, id, true)?
+            } else {
+                c.execute(
+                    "DELETE FROM agent_room_members WHERE owner=? AND session=? AND member_session=?",
+                    params![owner, &self.session, member],
+                )? > 0
+            };
+            if changed {
                 removed.push(member.clone());
             }
         }
@@ -804,7 +869,7 @@ impl Statement for EditMessageStatement {
         }
         if !can_mutate_message(&existing.author, &self.actor) {
             return Err(invalid(
-                "Only the author or a human user may edit this Room message",
+                "Only the author or the Room owner may edit this Room message",
             ));
         }
         if self.text.trim().is_empty()
@@ -872,7 +937,7 @@ impl Statement for DeleteMessageStatement {
         };
         if !can_mutate_message(&existing.author, &self.actor) {
             return Err(invalid(
-                "Only the author or a human user may delete this Room message",
+                "Only the author or the Room owner may delete this Room message",
             ));
         }
         if existing.deleted_at.is_some() {
@@ -933,7 +998,19 @@ fn can_mutate_message(author: &RoomAuthor, actor: &RoomActor) -> bool {
         (RoomAuthor::Session { execution }, RoomActor::Session { session_id }) => {
             execution.session_id == *session_id
         }
-        (RoomAuthor::Human | RoomAuthor::Remote { .. }, RoomActor::Session { .. }) => false,
+        (
+            RoomAuthor::GuestHuman { membership_id, .. },
+            RoomActor::GuestHuman {
+                membership_id: actor_id,
+            },
+        )
+        | (
+            RoomAuthor::GuestAgent { membership_id, .. },
+            RoomActor::GuestAgent {
+                membership_id: actor_id,
+            },
+        ) => membership_id == actor_id,
+        _ => false,
     }
 }
 
@@ -1486,6 +1563,28 @@ fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMe
             added_at: Some(unsigned(row.get(2)?)?),
         });
     }
+    let mut guests = c.prepare_cached(
+        "SELECT membership_id,human_display_name,CASE WHEN mode='collaborate' THEN agent_title END,created_at
+         FROM agent_room_memberships WHERE owner=? AND room=? AND status='active'
+         ORDER BY created_at,membership_id",
+    )?;
+    let mut rows = guests.query(params![owner, session])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let at = Some(unsigned(row.get(3)?)?);
+        members.push(RoomMember::projected(
+            format!("guest_human_{id}"),
+            row.get(1)?,
+            at,
+        ));
+        if let Some(title) = row.get(2)? {
+            members.push(RoomMember::projected(
+                format!("guest_agent_{id}"),
+                title,
+                at,
+            ));
+        }
+    }
     Ok(members)
 }
 
@@ -1698,7 +1797,7 @@ fn enrich_messages(
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })? {
             let (actor_key, emoji) = row?;
-            let actor = RoomActor::from_storage_key(&actor_key);
+            let actor = RoomActor::from_storage_key(&actor_key).map_err(invalid)?;
             if let Some(&idx) = reaction_index.get(&emoji) {
                 reactions[idx].actors.push(actor);
             } else {
@@ -1808,6 +1907,70 @@ fn enrich_messages(
                     session_id: target_session,
                     message_id: delivered_message_id,
                 } => {
+                    if let Some(member) = target_session.strip_prefix("guest_agent_") {
+                        let session_id = target_session.clone();
+                        let message_id = delivered_message_id.clone();
+                        let Some((ack, cancelled, outcome, reply)): Option<(
+                            bool,
+                            bool,
+                            Option<String>,
+                            Option<String>,
+                        )> = c
+                            .prepare_cached(
+                                "SELECT acknowledged,status='cancelled',terminal,
+                                    (SELECT message FROM agent_room_messages WHERE owner=?1 AND session=?2 AND reply_to=?3 AND deleted_at IS NULL
+                                        AND body_json->>'$.author.kind'='guest_agent' AND body_json->>'$.author.membershipId'=?4 ORDER BY sequence LIMIT 1)
+                                 FROM agent_room_membership_outbox WHERE membership_id=?4 AND op_id=?5",
+                            )?
+                            .query_row(
+                                params![owner, session, msg.id, member, message_id],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                            )
+                            .optional()?
+                        else {
+                            states.push(RoomDeliveryState::Stopped {
+                                session_id,
+                                message_id,
+                            });
+                            continue;
+                        };
+                        states.push(if let Some(reply_message_id) = reply {
+                            RoomDeliveryState::Replied {
+                                session_id,
+                                message_id,
+                                reply_message_id,
+                            }
+                        } else {
+                            match outcome.as_deref().map(serde_json::from_str).transpose()? {
+                                Some(Terminal::Completed) => RoomDeliveryState::Silent {
+                                    session_id,
+                                    message_id,
+                                },
+                                Some(Terminal::Failed) => RoomDeliveryState::Failed {
+                                    session_id,
+                                    message_id,
+                                    reason: None,
+                                },
+                                Some(Terminal::Cancelled) => RoomDeliveryState::Stopped {
+                                    session_id,
+                                    message_id,
+                                },
+                                None if cancelled => RoomDeliveryState::Stopped {
+                                    session_id,
+                                    message_id,
+                                },
+                                None if ack => RoomDeliveryState::Working {
+                                    session_id,
+                                    message_id,
+                                },
+                                None => RoomDeliveryState::Queued {
+                                    session_id,
+                                    message_id,
+                                },
+                            }
+                        });
+                        continue;
+                    }
                     if let Some(reply_id) = reply_stmt
                         .query_row(params![owner, session, seq, msg.id, target_session], |r| {
                             r.get::<_, String>(0)

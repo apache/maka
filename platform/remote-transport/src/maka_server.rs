@@ -23,14 +23,15 @@ mod directory;
 mod mirror;
 mod wire;
 
+pub use crate::{SERVER_API_ALPN, ServerApiRelayTransport, ServerRelayTarget};
 pub use client::{
     ApiError, MakaServerClient, dedupe_server_urls, device_join_request,
-    race_reachable_server_client,
+    race_reachable_server_client, race_reachable_server_client_with_relay,
 };
 pub use wire::*;
 
 use crate::{
-    Result,
+    PeerEndpoint, Relay, Result,
     peer::validate_bearer,
     server::{RelayServer, RelayTls},
 };
@@ -163,6 +164,10 @@ pub struct ServerReady {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub server_urls: Vec<String>,
     pub relay_urls: Vec<RelayEndpoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_peer_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub control_relay_urls: Vec<RelayEndpoint>,
     /// The generated admin credential, delivered once for a new state directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admin_token: Option<String>,
@@ -197,6 +202,13 @@ pub struct MakaServer {
 
 impl MakaServer {
     pub async fn bind(options: MakaServerConfig) -> Result<(Self, ServerReady)> {
+        Self::bind_with_control_relays(options, &[]).await
+    }
+
+    pub async fn bind_with_control_relays(
+        options: MakaServerConfig,
+        control_relays: &[Relay],
+    ) -> Result<(Self, ServerReady)> {
         let api_connections = options.limits.api_connections.get();
         let webhook_queue = options.limits.webhook_queue.get();
         if api_connections > Semaphore::MAX_PERMITS || webhook_queue > Semaphore::MAX_PERMITS {
@@ -334,19 +346,45 @@ impl MakaServer {
                 maka_event_log::root::prepare_directory(&options.state_dir)
             })
             .await??;
+            let control = if control_relays.is_empty() {
+                None
+            } else {
+                let path = state_dir.join("server-control.ed25519");
+                let identity =
+                    tokio::task::spawn_blocking(move || DeviceIdentity::load_or_create(&path))
+                        .await??;
+                let peer = PeerEndpoint::bind_alpn(
+                    &identity,
+                    control_relays,
+                    true,
+                    vec![SERVER_API_ALPN.to_vec()],
+                )
+                .await?;
+                let registered = if matches!(options.updates, ServerUpdates::Builtin) {
+                    control_relays
+                        .iter()
+                        .filter(|relay| relay.is_publicly_dialable())
+                        .map(|relay| relay.public.clone())
+                        .collect()
+                } else {
+                    peer.wait_for_relay().await?
+                };
+                Some((peer, registered))
+            };
             let (store, worker, admin_token) =
                 directory::Store::open(&state_dir, options.admin_token).await?;
             // Replay any crash-interrupted directory->mirror storage mutations before serving traffic.
             store.mirror.replay_pending_ops(&store).await?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
                 relay_urls,
+                control,
                 store,
                 worker,
                 admin_token,
             ))
         }
         .await;
-        let (relay_urls, store, directory_worker, admin_token) = match initialized {
+        let (relay_urls, control, store, directory_worker, admin_token) = match initialized {
             Ok(initialized) => initialized,
             Err(error) => {
                 if let Err(shutdown) = relay.shutdown().await {
@@ -420,6 +458,11 @@ impl MakaServer {
             server_url: server_url.clone(),
             server_urls: server_urls.clone(),
             relay_urls: relay_urls.clone(),
+            control_peer_id: control.as_ref().map(|(peer, _)| peer.local_key.to_string()),
+            control_relay_urls: control
+                .as_ref()
+                .map(|(_, registered)| registered.clone())
+                .unwrap_or_default(),
             admin_token,
             web_url: options.web_ui.as_ref().map(|_| server_url.clone()),
         };
@@ -528,13 +571,38 @@ impl MakaServer {
                     server_urls,
                     cert_sha256: pin.filter(|_| api_https_addr.is_some()).cloned(),
                     relay_urls,
+                    control_relay_urls: ready.control_relay_urls.clone(),
+                    profile: control.as_ref().map(|(peer, _)| api::ControlProfile {
+                        peer_id: peer.local_key.to_string(),
+                        endpoint: peer.endpoint.clone(),
+                        open_relays: control_relays
+                            .iter()
+                            .filter(|relay| relay.is_publicly_dialable())
+                            .cloned()
+                            .collect(),
+                        fallback: Vec::new(),
+                    }),
                     local_relay_url,
                     co_located_relay,
                     own_relay_routes,
-                    relay_auth_token: options.relay_auth_token,
+                    relay_auth_token: if control_relays.is_empty() {
+                        options.relay_auth_token
+                    } else {
+                        None
+                    },
                 }
             }),
         });
+        if let Some((peer, _)) = control {
+            let router = api::router((*api).clone(), true, api::ListenerScope::External);
+            tasks.spawn(serve_control(
+                peer,
+                router,
+                stop.clone(),
+                api_connections,
+                api.web.is_some(),
+            ));
+        }
         if let Some(listener) = http {
             let allow_web_http = api.public.web_ui.is_some() || options.allow_insecure_http;
             let scope = if api_http_addr.is_some_and(|addr| addr.ip().is_loopback())
@@ -746,6 +814,68 @@ async fn serve(
     };
     connections.shutdown().await;
     result
+}
+
+async fn serve_control(
+    peer: PeerEndpoint,
+    router: Router,
+    stop: CancellationToken,
+    limit: usize,
+    upgrades: bool,
+) -> Result<()> {
+    let permits = Arc::new(Semaphore::new(limit));
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => break,
+            Some(result) = connections.join_next() => result?,
+            incoming = peer.accept() => {
+                let Some(incoming) = incoming else { break };
+                if connections.len() >= limit {
+                    incoming.refuse();
+                    continue;
+                }
+                connections.spawn(serve_control_connection(incoming, router.clone(), permits.clone(), upgrades));
+            }
+        }
+    }
+    connections.shutdown().await;
+    peer.close().await;
+    Ok(())
+}
+
+async fn serve_control_connection(
+    incoming: iroh::endpoint::Incoming,
+    router: Router,
+    permits: Arc<Semaphore>,
+    upgrades: bool,
+) {
+    let conn = match incoming.await {
+        Ok(conn) => conn,
+        Err(error) => {
+            tracing::debug!(%error, "Maka Server control handshake failed");
+            return;
+        }
+    };
+    let mut streams = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(result) = streams.join_next() => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "Maka Server API stream task failed");
+                }
+            }
+            stream = conn.accept_bi() => {
+                let Ok((send, recv)) = stream else { break };
+                let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
+                let router = router.clone();
+                streams.spawn(async move {
+                    let _permit = permit;
+                    serve_http(tokio::io::join(recv, send), router, upgrades).await;
+                });
+            }
+        }
+    }
 }
 
 async fn serve_http(

@@ -40,6 +40,7 @@ import { isCopyableLinkUrl, openInlineLinkContextMenu } from './LinkContextMenu'
 import { MarkdownBody } from './MarkdownBody';
 import { hasOpenModalSurface } from './ModalDialog';
 import { RichInput } from './RichInput';
+import { isInvitationOnly } from './RoomInviteCard';
 import { UserMessageBody } from './UserMessageBody';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import {
@@ -53,7 +54,7 @@ import { MessageSelectCheckbox, type MessageMultiSelectHandle } from './MessageS
 import { createMessageSelection } from './messageSelection';
 import { isQuickQaSelectionAvailable } from './quickQaAvailability';
 import { quickQaSelection } from './quickQaSelection';
-import { RoomDeliveryStrip } from './RoomPanels';
+import { RoomDeliveryStrip, roomAuthorName } from './RoomPanels';
 import {
   defaultDoubleClickReaction,
   quickReactionChoices,
@@ -65,7 +66,8 @@ import { messageDateTime, messageTime } from './localDayClock';
 import { tr } from './locale';
 import {
   formatRoomPreviewText,
-  roomAuthorSession,
+  isOwnRoomMessage,
+  roomAuthorMember,
   roomAvatarColor,
   roomAvatarInitial,
   roomInlineSegments,
@@ -95,6 +97,7 @@ import {
 } from './ui';
 
 export function RoomMessageRow(props: {
+  guest?: { membershipId: string };
   sessionId: string;
   through(): number;
   message(): AgentRoomMessage;
@@ -182,12 +185,23 @@ export function RoomMessageRow(props: {
     highlight.stop();
   });
 
-  const isHuman = () => props.message().author.kind === 'human';
+  const own = () => isOwnRoomMessage(props.message(), props.guest?.membershipId);
+  const isHuman = () => {
+    const kind = props.message().author.kind;
+    return kind === 'human' || kind === 'guest_human' || kind === 'remote_human';
+  };
   const isDeleted = () => Boolean(props.message().deletedAt);
   const inlineSegments = computed(() =>
     isHuman() ? roomInlineSegments(props.message().content.text) : null,
   );
-  const authorId = () => roomAuthorSession(props.message());
+  const authorId = () => roomAuthorMember(props.message(), Boolean(props.guest));
+  const authorName = () => roomAuthorName(props.message(), props.name, Boolean(props.guest));
+  const reactionName = (key: string) =>
+    props.name(key.replace(/^(guest_agent|guest_human):/, '$1_'));
+  const openAuthor = () => {
+    const id = authorId();
+    if (id) props.onOpenAgent(id);
+  };
 
   effect(() => {
     if (isDeleted() || props.isEditing()) selection.clear();
@@ -216,6 +230,7 @@ export function RoomMessageRow(props: {
 
   const handleDoubleClick = (event: { clickCount?: number }) => {
     if (
+      props.guest ||
       event.clickCount !== 2 ||
       isDeleted() ||
       props.isEditing() ||
@@ -235,7 +250,7 @@ export function RoomMessageRow(props: {
         onPress={() => props.onJump(props.message().replyTo!)}
         style={{
           borderLeftWidth: 2,
-          borderLeftColor: isHuman() ? C.accent + '88' : C.line,
+          borderLeftColor: own() ? C.accent + '88' : C.line,
           paddingLeft: 8,
           paddingVertical: 2,
           borderRadius: radius(4),
@@ -437,7 +452,7 @@ export function RoomMessageRow(props: {
         <HistoryAttachments
           sessionId={props.sessionId}
           through={props.through()}
-          roomMessageId={props.message().id}
+          roomMessageId={props.guest ? undefined : props.message().id}
           attachments={props.message().content.attachments}
           preview={props.onPreviewImage}
           openAttachment={props.onOpenAttachment}
@@ -468,7 +483,7 @@ export function RoomMessageRow(props: {
 
   const contextMenuContent = () => (
     <>
-      <If when={!isDeleted()}>
+      <If when={!props.guest && !isDeleted()}>
         <View
           style={{
             flexDirection: 'row',
@@ -537,17 +552,19 @@ export function RoomMessageRow(props: {
         <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Reply to message')}</Text>
       </MenuItem>
       <If when={!isDeleted()}>
-        <MenuItem
-          accessibilityLabel={props.message().pinned ? tr('Unpin message') : tr('Pin message')}
-          onSelect={() => props.onTogglePin(props.message().id, !props.message().pinned)}
-          style={{ ...menuRowStyle(), minWidth: 168 }}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
-        >
-          <Text style={{ ...captionTextStyle, color: C.text }}>
-            {props.message().pinned ? tr('Unpin message') : tr('Pin message')}
-          </Text>
-        </MenuItem>
+        <If when={!props.guest}>
+          <MenuItem
+            accessibilityLabel={props.message().pinned ? tr('Unpin message') : tr('Pin message')}
+            onSelect={() => props.onTogglePin(props.message().id, !props.message().pinned)}
+            style={{ ...menuRowStyle(), minWidth: 168 }}
+            hoverStyle={menuRowHoverStyle()}
+            focusStyle={menuRowHoverStyle()}
+          >
+            <Text style={{ ...captionTextStyle, color: C.text }}>
+              {props.message().pinned ? tr('Unpin message') : tr('Pin message')}
+            </Text>
+          </MenuItem>
+        </If>
         <If when={Boolean(props.message().content.text)}>
           <MenuItem
             accessibilityLabel={tr('Copy message')}
@@ -562,24 +579,26 @@ export function RoomMessageRow(props: {
         <If when={canExport()}>
           <MessageExportSubmenu minWidth={168} exporter={exporter} />
         </If>
-        <MenuItem
-          accessibilityLabel={tr('Edit message')}
-          onSelect={() => props.onStartEdit(props.message())}
-          style={{ ...menuRowStyle(), minWidth: 168 }}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
-        >
-          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Edit message')}</Text>
-        </MenuItem>
-        <MenuItem
-          accessibilityLabel={tr('Delete message')}
-          onSelect={() => props.onDelete(props.message().id)}
-          style={{ ...menuRowStyle(), minWidth: 168 }}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
-        >
-          <Text style={{ ...captionTextStyle, color: C.danger }}>{tr('Delete message')}</Text>
-        </MenuItem>
+        <If when={!props.guest}>
+          <MenuItem
+            accessibilityLabel={tr('Edit message')}
+            onSelect={() => props.onStartEdit(props.message())}
+            style={{ ...menuRowStyle(), minWidth: 168 }}
+            hoverStyle={menuRowHoverStyle()}
+            focusStyle={menuRowHoverStyle()}
+          >
+            <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Edit message')}</Text>
+          </MenuItem>
+          <MenuItem
+            accessibilityLabel={tr('Delete message')}
+            onSelect={() => props.onDelete(props.message().id)}
+            style={{ ...menuRowStyle(), minWidth: 168 }}
+            hoverStyle={menuRowHoverStyle()}
+            focusStyle={menuRowHoverStyle()}
+          >
+            <Text style={{ ...captionTextStyle, color: C.danger }}>{tr('Delete message')}</Text>
+          </MenuItem>
+        </If>
       </If>
     </>
   );
@@ -668,6 +687,7 @@ export function RoomMessageRow(props: {
 
                 <If
                   when={
+                    !props.guest &&
                     !isDeleted() &&
                     !props.isEditing() &&
                     !props.sending &&
@@ -681,10 +701,10 @@ export function RoomMessageRow(props: {
                     onReply={() => props.onReply(props.message())}
                     align="right"
                     timestampLabel={() =>
-                      !isHuman() && props.isContinuation() ? messageTime(props.message().at) : null
+                      !own() && props.isContinuation() ? messageTime(props.message().at) : null
                     }
                     timestampTooltip={() =>
-                      !isHuman() && props.isContinuation()
+                      !own() && props.isContinuation()
                         ? messageDateTime(props.message().at)
                         : undefined
                     }
@@ -692,20 +712,21 @@ export function RoomMessageRow(props: {
                 </If>
 
                 <If
-                  when={isHuman()}
+                  when={own()}
                   else={
                     /* Agent voice: left-aligned avatar + full-width Markdown */
                     <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 10 }}>
                       <If when={!props.isContinuation()} else={<View style={{ width: 30 }} />}>
                         <Button
-                          accessibilityLabel={props.name(authorId()!)}
-                          tooltip={textTooltip(() => props.name(authorId()!))}
-                          onPress={() => authorId() && props.onOpenAgent(authorId()!)}
+                          accessibilityLabel={authorName()}
+                          tooltip={textTooltip(() => authorName())}
+                          disabled={!authorId()}
+                          onPress={openAuthor}
                           style={{
                             width: 30,
                             height: 30,
                             borderRadius: 15,
-                            backgroundColor: roomAvatarColor(authorId()!),
+                            backgroundColor: roomAvatarColor(authorId() ?? authorName()),
                             borderWidth: isInspected() ? 2 : 0,
                             borderColor: isInspected() ? C.accent : 'transparent',
                             alignItems: 'center',
@@ -723,7 +744,7 @@ export function RoomMessageRow(props: {
                               color: '#FFFFFF',
                             }}
                           >
-                            {roomAvatarInitial(props.name(authorId()!))}
+                            {roomAvatarInitial(authorName())}
                           </Text>
                         </Button>
                       </If>
@@ -739,8 +760,9 @@ export function RoomMessageRow(props: {
                             }}
                           >
                             <Button
-                              accessibilityLabel={props.name(authorId()!)}
-                              onPress={() => authorId() && props.onOpenAgent(authorId()!)}
+                              accessibilityLabel={authorName()}
+                              disabled={!authorId()}
+                              onPress={openAuthor}
                               hoverStyle={{ opacity: 0.8 }}
                               activeStyle={{ opacity: 0.65 }}
                             >
@@ -751,7 +773,7 @@ export function RoomMessageRow(props: {
                                   color: isInspected() ? C.accentText : C.text,
                                 }}
                               >
-                                {props.name(authorId()!)}
+                                {authorName()}
                               </Text>
                             </Button>
                             <Text
@@ -821,12 +843,12 @@ export function RoomMessageRow(props: {
                           </View>
                         </If>
 
-                        <If when={!isDeleted()}>
+                        <If when={!props.guest && !isDeleted()}>
                           <RoomReactionStrip
                             reactions={() => props.message().reactions ?? []}
                             burstFor={props.burstFor}
                             onBurstDone={props.onBurstDone}
-                            name={props.name}
+                            name={reactionName}
                             align="left"
                             onToggle={(emoji) => props.onReact(props.message().id, emoji)}
                             onOpenAgent={props.onOpenAgent}
@@ -863,7 +885,11 @@ export function RoomMessageRow(props: {
                     >
                       <View
                         style={{
-                          width: humanCardNeedsFixedWidth() ? '78%' : undefined,
+                          width: humanCardNeedsFixedWidth()
+                            ? !props.isEditing() && isInvitationOnly(props.message().content.text)
+                              ? 350
+                              : '78%'
+                            : undefined,
                           maxWidth: '78%',
                           paddingLeft: props.isEditing() ? 16 : 15,
                           paddingRight: props.isEditing()
@@ -959,12 +985,12 @@ export function RoomMessageRow(props: {
                       <View style={{ width: '78%' }}>{editActions()}</View>
                     </If>
 
-                    <If when={!isDeleted()}>
+                    <If when={!props.guest && !isDeleted()}>
                       <RoomReactionStrip
                         reactions={() => props.message().reactions ?? []}
                         burstFor={props.burstFor}
                         onBurstDone={props.onBurstDone}
-                        name={props.name}
+                        name={reactionName}
                         align="right"
                         onToggle={(emoji) => props.onReact(props.message().id, emoji)}
                         onOpenAgent={props.onOpenAgent}

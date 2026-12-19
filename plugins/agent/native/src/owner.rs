@@ -49,6 +49,7 @@ mod driver_executor_inputs;
 mod driver_executor_publication;
 mod driver_external_effects;
 mod external_recovery;
+pub(crate) mod joined_rooms;
 mod rooms;
 mod send;
 pub(crate) mod session_tools;
@@ -308,6 +309,7 @@ impl std::fmt::Display for AdmissionError {
 pub(crate) struct Owner {
     model_reader_process: maka_process::lifetime::ProcessIdentity,
     pub store: Arc<RootStore>,
+    network: Option<Arc<dyn joined_rooms::RoomNetwork>>,
     root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
     pub(crate) remote_inference: Arc<crate::remote_inference::RemoteInference>,
     pub(crate) helper: std::path::PathBuf,
@@ -843,6 +845,7 @@ impl Owner {
             scheduler,
             recall,
             store: persistence.store().clone(),
+            network: resources.rooms,
             root_router: context.root_router(),
             remote_inference,
             model_reader_process,

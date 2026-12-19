@@ -121,6 +121,8 @@ import {
 } from './QuickTools';
 import {
   createFrontmostTracker,
+  entryRecommendedAt,
+  entryTrailing,
   hasLegacyLibraryItemUsage,
   homeRecommendations,
   LEGACY_LIBRARY_ITEMS_KEY,
@@ -648,10 +650,14 @@ export function Launcher(props: {
         detail: entry.detail,
         image: entry.image,
         unread: entry.unread,
-        // As Raycast does: the kind of row, after its shortcut.
-        trailing: choice?.shortcut
-          ? `${keymap.label(choice.shortcut)}   ${tr('Command')}`
-          : (entry.trailing ?? tr('Command')),
+        recommendedAt: entryRecommendedAt(entry),
+        // As Raycast does: the kind of row, after its shortcut, without hiding an unread timestamp.
+        trailing: entryTrailing({
+          unread: entry.unread,
+          trailing: entry.trailing,
+          shortcutLabel: choice?.shortcut ? keymap.label(choice.shortcut) : undefined,
+          commandLabel: tr('Command'),
+        }),
         action: tr('Open'),
         tool,
         run() {
@@ -727,7 +733,6 @@ export function Launcher(props: {
       ...entries().map((row) => ({
         ...row,
         remembered: true,
-        recommendedAt: undefined as number | undefined,
       })),
     ];
     return recommended(pool, usage, props.context?.()).map((row) => {

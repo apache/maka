@@ -962,5 +962,22 @@
   "Notifications": "通知",
   "Turn completed": "回合已完成",
   "Turn failed": "回合失败",
-  "You may not receive notifications when Maka is in the background or disconnected.": "Maka 在后台或断开连接时，你可能收不到通知。"
+  "You may not receive notifications when Maka is in the background or disconnected.": "Maka 在后台或断开连接时，你可能收不到通知。",
+  "Join Room": "加入房间",
+  "Join from": "从哪台电脑加入",
+  "Only this Room is shared.": "仅共享此房间。",
+  "Chat only": "仅聊天",
+  "Collaboration": "协作",
+  "Private network only": "仅限内网",
+  "Connect a computer to join a Room.": "请先连接一台电脑再加入房间。",
+  "Joined Rooms": "已加入的房间",
+  "Invite other computers": "邀请其他电脑",
+  "Create and copy link": "生成并复制链接",
+  "Single use · 24 hours": "单次使用 · 24 小时有效",
+  "Disable link": "停用链接",
+  "Leave {name}?": "退出「{name}」？",
+  "Leave Room": "退出房间",
+  "Room owner": "房主",
+  "Guest agent": "访客助手",
+  "Guest": "访客"
 }

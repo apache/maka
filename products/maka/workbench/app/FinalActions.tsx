@@ -162,8 +162,7 @@ export function FinalActions(props: {
   const askBeside = (passage: string | null, pageBounds?: Bounds) => {
     if (!canAskBeside()) return;
     if (
-      props.side?.ask(props.row(), passage?.trim() ? passage : null, pageBounds?.origin.y) !==
-      false
+      props.side?.ask(props.row(), passage?.trim() ? passage : null, pageBounds?.origin.y) !== false
     ) {
       props.selection?.clear();
     }

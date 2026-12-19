@@ -80,6 +80,11 @@ const CONTROL_METHODS: &[&str] = &[
     "respondBotChoice",
     "dismissBotChoice",
     "roomManage",
+    "createRoomInvite",
+    "revokeRoomInvite",
+    "joinRoom",
+    "leaveRoom",
+    "roomPost",
     "stop",
     "respond",
     "requestSystemPermission",
@@ -978,7 +983,7 @@ impl Client {
         // Some controls are scoped to the Host, rather than a Session.
         let session_id = if matches!(
             method,
-            "create" | "openBot" | "schedule" | "project" | "changeSessionGroup"
+            "create" | "openBot" | "joinRoom" | "schedule" | "project" | "changeSessionGroup"
         ) {
             None
         } else {

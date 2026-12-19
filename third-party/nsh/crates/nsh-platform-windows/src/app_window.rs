@@ -1434,6 +1434,9 @@ pub(crate) fn handle(
             Some(Some(LRESULT(0)))
         }
         WM_DPICHANGED => {
+            // Refresh display scales before `SetWindowPos` emits synchronous
+            // `WM_WINDOWPOSCHANGED` so logical bounds use the new DPI.
+            crate::window_state::displays_changed(surface);
             // In full screen it keeps covering its monitor.
             if !crate::window::is_full_screen(hwnd) && !crate::window_state::placing(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
@@ -1456,6 +1459,8 @@ pub(crate) fn handle(
             }
             crate::chrome::dpi_changed(surface, hwnd);
             crate::window_icons::dpi_changed(hwnd);
+            // Re-emit window state in case `SetWindowPos` was skipped (full screen or placing).
+            state_changed(surface, id);
             Some(Some(LRESULT(0)))
         }
         crate::window::WM_NSH_SHOW => {
@@ -1509,6 +1514,7 @@ pub(crate) fn handle(
         m if m >= WM_APP => {
             if m == crate::notifications::taskbar_button_created() {
                 crate::notifications::reapply_badge(surface, hwnd);
+                crate::shell::button_created(hwnd);
             }
             Some(None)
         }

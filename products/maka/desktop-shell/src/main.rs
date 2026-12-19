@@ -457,7 +457,8 @@ fn direct_root_arg(args: &[std::ffi::OsString]) -> Option<Option<PathBuf>> {
                 return None;
             }
         } else if arg.to_str().is_some_and(|s| {
-            s.eq_ignore_ascii_case("-ToastActivated")
+            s.starts_with("maka://room-invite/v1?")
+                || s.eq_ignore_ascii_case("-ToastActivated")
                 || s.eq_ignore_ascii_case("-Embedding")
                 || s.eq_ignore_ascii_case("/Embedding")
         }) {

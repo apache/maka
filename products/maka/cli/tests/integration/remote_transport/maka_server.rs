@@ -228,7 +228,7 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
 
         loop {
             let directory = client.directory(admin).await.unwrap();
-            if directory.hosts.iter().all(|host| host.online) {
+            if directory.hosts.iter().all(|host| host.online && !host.relay_urls.is_empty()) {
                 break;
             }
             sleep(Duration::from_millis(100)).await;
@@ -836,6 +836,7 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
             api_https: Some(addr),
             credentials: Some(tls),
             publish_pin: true,
+            relay_auth_token: Some("only-on-a".into()),
             ..local_options(temp.path())
         })
         .await
@@ -903,8 +904,10 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
         assert_eq!((after.pid, after.epoch), (before.pid, before.epoch));
         let live_peer = joined["peerId"].as_str().unwrap();
 
-        let retired = DeviceIdentity::generate().unwrap();
-        let retired_root: RegisteredRootId = "21".repeat(32).parse().unwrap();
+        let remote_root = Sandbox::new().await.unwrap();
+        let target = super::super::peer_access::open_host(&remote_root).await;
+        let retired = target.device_identity();
+        let retired_root: RegisteredRootId = target.root_id().parse().unwrap();
         let retired_peer = retired.public_key().to_string();
         let invite = client
             .invite(admin, &invite_request(InviteRole::Host))
@@ -913,7 +916,7 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
         let retired_membership = client
             .join_host(
                 &invite.token,
-                &retired,
+                retired,
                 retired_root.clone(),
                 "Retired".into(),
             )
@@ -965,8 +968,8 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
             .await
             .unwrap();
 
-        let route = Relay::new(&ready.relay_urls[0], None, None).unwrap();
-        let retired_endpoint = PeerEndpoint::bind(&retired, std::slice::from_ref(&route), true)
+        let route = Relay::new(&ready.relay_urls[0], None, Some("only-on-a".into())).unwrap();
+        let retired_endpoint = PeerEndpoint::bind(retired, std::slice::from_ref(&route), true)
             .await
             .unwrap();
         let device_endpoint = PeerEndpoint::bind(&device, &[route], true).await.unwrap();
@@ -974,7 +977,143 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
         wait_for_grant(&socket, local.epoch(), &device.public_key().to_string()).await;
         let device_connection = connect(&device_endpoint, live_peer).await;
 
-        // The running Host starts the peer transport only after applying its first heartbeat.
+        use iroh_relay::server::{Access,AccessControl,ClientRequest,RelayConfig,Server,ServerConfig};
+        use maka_host_runtime::application::host::remote_access::{RemoteAccessUpdate,RemoteRelayUpdate,RelayAuthUpdate,DirectoryRole,PathSource};
+        use maka_remote_transport::host::HostPeerTransport;
+        #[derive(Debug)]
+        struct Anonymous;
+        impl AccessControl for Anonymous {
+            async fn on_connect(&self,request:&ClientRequest)->Access{
+                if request.auth_token().is_some() { Access::Deny{reason:Some("unexpected token".into())} } else {Access::Allow}
+            }
+        }
+        let mut relay = RelayConfig::new(([127,0,0,1],0));
+        relay.access = std::sync::Arc::new(Anonymous);
+        let mut config = ServerConfig::default();
+        config.relay = Some(relay);
+        let public=Server::spawn(config).await.unwrap();
+        let b=maka_remote_pairing::RelayEndpoint{url:format!("http://{}/",public.http_addr().unwrap()),cert_sha256:None,quic_port:None};
+        let update = |enabled|RemoteAccessUpdate{enabled,relay_only:true,relays:vec![RemoteRelayUpdate{endpoint:b.clone(),ca_der_path:None,auth:RelayAuthUpdate::Keep}]};
+        Client::update_remote_access(&socket,local.epoch(),update(true)).await.unwrap();
+        loop {
+            let directory = client.directory(admin).await.unwrap();
+            let entry=directory.hosts.iter().find(|h|h.peer_id.as_str()==live_peer).unwrap();
+            if entry.relay_urls.contains(&b) {
+                assert_eq!(entry.relay_urls,[ready.relay_urls[0].clone(),b.clone()]);
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        let status=Client::remote_access_status(&socket,local.epoch(),None).await.unwrap();
+        assert_eq!(status.directory_role,DirectoryRole::Joined);
+        assert!(!status.cli_overrides.relays);
+        assert_eq!(status.pairing_paths,[PathSource::ManualPublic]);
+        let route_b = [Relay::new(&b,None,None).unwrap()];
+        let transport=HostPeerTransport::bind(&target,&route_b,true).await.unwrap();
+        transport.wait_for_relay().await.unwrap();
+        let (send,mut incoming)=HostPeerTransport::ingress();
+        let cancel=tokio_util::sync::CancellationToken::new();
+        let serving=tokio::spawn(transport.serve(send,cancel.clone(),|_,_|{}));
+        client.heartbeat(&retired_membership.host_token,&HeartbeatRequest{relay_urls:vec![b.clone()],capabilities:heartbeat.capabilities.clone(),since_revision:None}).await.unwrap();
+        let mobile_id = DeviceIdentity::generate().unwrap();
+        let invitation = client.invite(admin,&invite_request(InviteRole::Device)).await.unwrap();
+        client.join_device(&invitation.token,&mobile_id,"mobile".into()).await.unwrap();
+        wait_for_grant(&socket,local.epoch(),&mobile_id.public_key().to_string()).await;
+        let mobile=PeerEndpoint::bind(&mobile_id,&route_b,true).await.unwrap();
+        let mobile_connection=connect(&mobile,live_peer).await;
+        tokio::select! {
+            stream = incoming.recv() => assert_eq!(stream.unwrap().peer_id.as_str(),live_peer),
+            result = agent_call(&local,"sessionCreate",json!({"kind":"room","title":"via B","targetRoot":retired_root,"workspace":{"kind":"directory","path":sandbox.workspace}})) => panic!("B-only Host did not receive the call: {result:?}"),
+        }
+        cancel.cancel();
+        serving.await.unwrap().unwrap();
+        client.revoke(admin,mobile_id.public_key().to_string().try_into().unwrap()).await.unwrap();
+        mobile_connection.closed().await;
+        assert!(mobile_connection.access_revoked());
+        let denied=mobile.connect(&parse_peer_id(live_peer).unwrap()).await.unwrap();
+        assert!(denied.connect_client().await.is_err());
+        mobile.close().await;
+        public.shutdown().await.unwrap();
+        // When Joined reuses the Server's own relay in PublicRelay, personal pairing must work on that shared transport.
+        let shared_route = ready.relay_urls[0].clone();
+        Client::update_remote_access(
+            &socket,
+            local.epoch(),
+            RemoteAccessUpdate {
+                enabled: true,
+                relay_only: true,
+                relays: vec![RemoteRelayUpdate {
+                    endpoint: shared_route.clone(),
+                    ca_der_path: None,
+                    auth: RelayAuthUpdate::Keep,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        for _ in 0..80 {
+            let st = Client::remote_access_status(&socket, local.epoch(), None)
+                .await
+                .unwrap();
+            if st.pairing_paths == [PathSource::ServerDefault] {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        let shared_status = Client::remote_access_status(&socket, local.epoch(), None)
+            .await
+            .unwrap();
+        assert_eq!(shared_status.pairing_paths, [PathSource::ServerDefault]);
+        let pair_invite = Client::prepare_peer_pairing(
+            &socket,
+            local.epoch(),
+            maka_host_runtime::application::host::PeerPairingOptions {
+                host_name: "Joined Shared".into(),
+                label: Some("Personal Phone".into()),
+                ttl_secs: Some(60),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pair_invite.relays, [shared_route.clone()]);
+        let pair_ticket =
+            maka_remote_pairing::SignedPairingTicket::parse_and_verify_uri(&pair_invite.uri, 0)
+                .unwrap();
+        let personal_id = DeviceIdentity::generate().unwrap();
+        let shared_relay = [Relay::new(&shared_route, None, Some("only-on-a".into())).unwrap()];
+        let personal_ep = PeerEndpoint::bind(&personal_id, &shared_relay, true)
+            .await
+            .unwrap();
+        let personal_conn = personal_ep.connect_ticket(&pair_ticket).await.unwrap();
+        let expected_sas = personal_conn.export_sas().unwrap();
+        let mut observed_sas = None;
+        for _ in 0..80 {
+            let st = Client::remote_access_status(&socket, local.epoch(), None)
+                .await
+                .unwrap();
+            if let Some(notice) = st.sas {
+                observed_sas = Some(notice);
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        let notice = observed_sas.expect("shared-relay pairing must publish Host SAS notice");
+        assert_eq!(notice.peer_id, personal_id.public_key().to_string());
+        assert_eq!(notice.sas, expected_sas);
+        personal_conn
+            .redeem_pairing(&pair_ticket, Some("Personal Phone".into()))
+            .await
+            .unwrap();
+        let after_redeem = Client::remote_access_status(&socket, local.epoch(), None)
+            .await
+            .unwrap();
+        assert!(
+            after_redeem.sas.is_none(),
+            "SAS notice must clear after shared-relay pairing redemption"
+        );
+        personal_ep.close().await;
+        Client::update_remote_access(&socket,local.epoch(),update(false)).await.unwrap();
+
         let local_membership: Value = serde_json::from_slice(
             &tokio::fs::read(sandbox.root.join("maka-server.json"))
                 .await
@@ -1469,7 +1608,7 @@ async fn server_up_can_enroll_and_serve_a_colocated_host() {
 }
 
 #[tokio::test]
-async fn live_host_join_rejects_a_host_started_with_relay_override() {
+async fn live_host_join_shares_the_same_cli_relay() {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     timeout(Duration::from_secs(60), async {
@@ -1542,27 +1681,26 @@ async fn live_host_join_rejects_a_host_started_with_relay_override() {
             "--root",
         ])
         .arg(&sandbox.root);
-        let result = join.output().await.unwrap();
-        assert!(
-            !result.status.success(),
-            "live join should fail when Host is started with --relay: stdout={} stderr={}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
+        let joined = output(join).await;
+        let socket = Path::new(started["socketPath"].as_str().unwrap());
+        let epoch = started["hostEpoch"].as_str().unwrap().parse().unwrap();
+        loop {
+            let status = Client::remote_access_status(socket, epoch, None)
+                .await
+                .unwrap();
+            if status.server_devices.is_some() && !status.connected_relays.is_empty() {
+                assert_eq!(status.connected_relays, [relay_url.as_str()]);
+                assert!(status.cli_overrides.relays);
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            client.directory(admin).await.unwrap().hosts[0]
+                .peer_id
+                .as_str(),
+            joined["peerId"]
         );
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(
-            stderr.contains("controlled by the Host command line"),
-            "{stderr}"
-        );
-        assert!(
-            !sandbox.root.join("maka-server.json").exists(),
-            "rejected live join must not persist membership"
-        );
-        assert!(
-            client.directory(admin).await.unwrap().hosts.is_empty(),
-            "rejected live join must not enroll the Host or burn the invite"
-        );
-
         stop(child).await;
         server.shutdown().await.unwrap();
         assert!(fixture.cleanup());
@@ -1570,7 +1708,7 @@ async fn live_host_join_rejects_a_host_started_with_relay_override() {
         temp.close().unwrap();
     })
     .await
-    .expect("relay-override live join rejection test timed out");
+    .expect("live join with --relay timed out");
 }
 
 #[tokio::test]

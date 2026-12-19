@@ -99,7 +99,8 @@
     "modality_video": "Video",
     "prompt_modality_partial": "Ihr aktuelles Modell unterstützt nativ {supported}, aber nicht {unsupported}.",
     "prompt_modality_text_only": "Ihr aktuelles Modell unterstützt nur Text (keine nativen Bilder, kein Audio, Video oder PDF).",
-    "worker_wake": "Der letzte Lauf (Aufruf {invocation}) der delegierten Unterhaltung „{title}“ ({worker}) {outcome, select, completed {wurde abgeschlossen} failed {ist fehlgeschlagen} other {wurde gestoppt}}. Ihre letzte Nachricht und – im Fehlerfall – der Grund sind unten angehängt, sofern vorhanden. Entscheiden Sie anhand dieser Angaben, ob Sie den Benutzer informieren oder weitere Arbeit vergeben; lesen Sie die Unterhaltung nur dann mit den Lese-Tools für Unterhaltungen, wenn Sie mehr benötigen."
+    "worker_wake": "Der letzte Lauf (Aufruf {invocation}) der delegierten Unterhaltung „{title}“ ({worker}) {outcome, select, completed {wurde abgeschlossen} failed {ist fehlgeschlagen} other {wurde gestoppt}}. Ihre letzte Nachricht und – im Fehlerfall – der Grund sind unten angehängt, sofern vorhanden. Entscheiden Sie anhand dieser Angaben, ob Sie den Benutzer informieren oder weitere Arbeit vergeben; lesen Sie die Unterhaltung nur dann mit den Lese-Tools für Unterhaltungen, wenn Sie mehr benötigen.",
+    "room_reply": "Wenn ein Raum dich weckt, antworte dort über SessionSend mit der Nachrichten-ID in replyTo. SendUser erreicht nur den persönlichen Nutzer."
   },
   "discovery": {
     "investigation_focused": "Führen Sie eine autorisierte Untersuchung mit Fokus auf folgende Richtung durch:",

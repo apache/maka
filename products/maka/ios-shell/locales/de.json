@@ -962,5 +962,22 @@
   "Notifications": "Mitteilungen",
   "Turn completed": "Runde abgeschlossen",
   "Turn failed": "Runde fehlgeschlagen",
-  "You may not receive notifications when Maka is in the background or disconnected.": "Wenn Maka im Hintergrund läuft oder die Verbindung getrennt ist, erhältst du möglicherweise keine Mitteilungen."
+  "You may not receive notifications when Maka is in the background or disconnected.": "Wenn Maka im Hintergrund läuft oder die Verbindung getrennt ist, erhältst du möglicherweise keine Mitteilungen.",
+  "Join Room": "Raum beitreten",
+  "Join from": "Beitreten über",
+  "Only this Room is shared.": "Nur dieser Raum wird geteilt.",
+  "Chat only": "Nur Chat",
+  "Collaboration": "Zusammenarbeit",
+  "Private network only": "Nur privates Netzwerk",
+  "Connect a computer to join a Room.": "Verbinde einen Computer, um einem Raum beizutreten.",
+  "Joined Rooms": "Beigetretene Räume",
+  "Invite other computers": "Andere Computer einladen",
+  "Create and copy link": "Link erstellen und kopieren",
+  "Single use · 24 hours": "Einmalig · 24 Stunden",
+  "Disable link": "Link deaktivieren",
+  "Leave {name}?": "{name} verlassen?",
+  "Leave Room": "Raum verlassen",
+  "Room owner": "Rauminhaber",
+  "Guest agent": "Gastagent",
+  "Guest": "Gast"
 }

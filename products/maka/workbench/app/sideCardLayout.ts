@@ -43,11 +43,7 @@ export const canDockBrowserWidth = (availableWidth: number, withPreview = false,
     (withPreview && canDockPreviewWidth(availableWidth, gap) ? PREVIEW_MIN + gap : 0);
 
 /** Side conversations that fit beside the selected one at the panels' minimum widths. */
-export const sidePaneRoomWidth = (
-  availableWidth: number,
-  browser: boolean,
-  preview: boolean,
-) =>
+export const sidePaneRoomWidth = (availableWidth: number, browser: boolean, preview: boolean) =>
   Math.max(
     0,
     Math.floor(
@@ -106,9 +102,7 @@ export function computeFloatingSideCardFrame(
   );
   const minHeight = Math.max(0, input.minHeight ?? SIDE_CARD_MIN_HEIGHT);
   const containerHeight =
-    Number.isFinite(input.containerHeight) && input.containerHeight > 0
-      ? input.containerHeight
-      : 0;
+    Number.isFinite(input.containerHeight) && input.containerHeight > 0 ? input.containerHeight : 0;
   const containerTop = Number.isFinite(input.containerTop) ? input.containerTop! : 0;
 
   if (containerHeight <= 0) {

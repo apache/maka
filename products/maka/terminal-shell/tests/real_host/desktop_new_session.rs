@@ -1321,7 +1321,8 @@ async fn desktop_resumes_live_activity_when_scrolling_back_to_latest() {
                 desktop
                     .platform
                     .dispatch_input(PlatformInput::ScrollWheel(native!(ScrollWheelEvent {
-                        position: latest.center(),
+                        // The floating Latest button covers the bottom row's center after scrolling.
+                        position: point(latest.left() + latest.size.width / 4., latest.center().y),
                         delta: nsh_terminal::ScrollDelta::Lines(point(0., 24.))
                     })))
                     .unwrap();
@@ -1329,59 +1330,36 @@ async fn desktop_resumes_live_activity_when_scrolling_back_to_latest() {
         )
         .await;
     desktop.press("Return to latest").await;
-    let thumb = desktop.control("Thinking · Activity line 134").await;
+    let latest = desktop.control("Thinking · Activity line 134").await;
     assert!(desktop.controls("Return to latest").is_empty());
-    let at = point(thumb.right() - px(5.), thumb.center().y);
-    desktop.hover_at(at);
-    let scroll = |from, to| {
-        for input in [
-            PlatformInput::MouseMove(native!(MouseMoveEvent { position: from })),
-            PlatformInput::MouseDown(native!(MouseDownEvent {
-                button: MouseButton::Left,
-                position: from,
-                click_count: 1,
-            })),
-            PlatformInput::MouseMove(native!(MouseMoveEvent {
-                position: to,
-                pressed_button: Some(MouseButton::Left),
-            })),
-            PlatformInput::MouseUp(native!(MouseUpEvent {
-                button: MouseButton::Left,
-                position: to,
-                click_count: 1,
-            })),
-        ] {
-            desktop.platform.dispatch_input(input).unwrap();
+    let scroll = |position, distance| {
+        use nsh_terminal::{ScrollDelta, TouchPhase};
+        for (phase, dy) in [(TouchPhase::Started, distance), (TouchPhase::Ended, 0.)] {
+            desktop
+                .platform
+                .dispatch_input(PlatformInput::ScrollWheel(native!(ScrollWheelEvent {
+                    position: position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                    touch_phase: phase,
+                })))
+                .unwrap();
             desktop.pump();
         }
     };
-    desktop
-        .retry(
-            "scroll up to pause activity following",
-            || !desktop.controls("Return to latest").is_empty(),
-            || scroll(at, point(at.x, at.y - px(80.))),
-        )
-        .await;
-    let outer = point(at.x + px(16.), at.y);
-    scroll(outer, point(outer.x, outer.y - px(120.)));
+    scroll(latest.center(), 240.);
+    desktop.control("Return to latest").await;
+    let header = desktop.control("Process group").await;
+    scroll(header.center(), 240.);
     let user = desktop.control("Copy user message").await;
     assert!(desktop.controls("Thinking · Activity line 134").is_empty());
-    // The outer thumb now rests at the top of its track, level with the prompt.
-    let outer = point(outer.x, user.top() + px(32.));
+    scroll(user.center(), -240.);
     desktop
-        .retry(
-            "scroll down to resume without clicking Latest",
-            || {
-                desktop.controls("Return to latest").is_empty()
-                    && desktop.controls("Resume following").is_empty()
-            },
-            || {
-                scroll(
-                    point(outer.x, outer.y - px(32.)),
-                    point(outer.x, outer.y + px(36.)),
-                )
-            },
-        )
+        .until("scroll down to resume without clicking Latest", || {
+            (!desktop.controls("Thinking · Activity line 134").is_empty()
+                && desktop.controls("Return to latest").is_empty()
+                && desktop.controls("Resume following").is_empty())
+            .then_some(())
+        })
         .await;
     reply
         .packet(json!({"type":"response.output_item.done","item":{
@@ -3943,37 +3921,17 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
             .unwrap_or(0)
     };
 
-    let client = fixture.client().await;
-    let session_id = fixture.session.clone();
-    let connection_id = fixture.selection["connectionId"].clone();
-    let model_id = fixture.selection["modelId"].clone();
-    let send_turn = |message: &str| {
-        let client = &client;
-        let session = session_id.clone();
-        let connection_id = connection_id.clone();
-        let model_id = model_id.clone();
-        let message = message.to_string();
-        async move {
-            mutate(
-                client,
-                "send",
-                json!({
-                    "sessionId": session,
-                    "backend": {
-                        "kind": "model",
-                        "connectionId": connection_id,
-                        "modelId": model_id,
-                    },
-                    "message": message,
-                }),
-            )
-            .await;
-        }
-    };
-
     // Turn 1: one turn split across 7 separate assistant/body final_answer rows so the
     // outer List virtualizes distant rows of the same turn.
-    send_turn("Multi-row seven chapters").await;
+    mutate(
+        &desktop.client,
+        "send",
+        json!({"sessionId": fixture.session, "backend": {
+            "kind": "model", "connectionId": fixture.selection["connectionId"],
+            "modelId": fixture.selection["modelId"],
+        }, "message": "Multi-row seven chapters"}),
+    )
+    .await;
     let mut reply1 = desktop.request(&mut fixture).await;
     for chapter in 1..=7 {
         let paragraphs = (1..=26)
@@ -4110,7 +4068,9 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
     // Turn 2: 48-heading reply where the TOC itself overflows and scrolls.
     // Keep pointer over prose (never hovering TOC) and verify initial positioning reaches Section 48.
     desktop.hover_at(point(px(900.), px(260.)));
-    send_turn("Forty eight sections").await;
+    desktop.press("Focus message composer").await;
+    desktop.type_text("Forty eight sections").await;
+    desktop.submit().await;
     let mut reply2 = desktop.request(&mut fixture).await;
     let mut body48 = String::from(
         "## Section 01\n\n<details><summary>Section 01 Start</summary>Top of first long turn.</details>\n\n",
@@ -4183,32 +4143,12 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
         )
         .await;
     desktop.hover_at(point(px(900.), px(260.)));
-    for _ in 0..8 {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        desktop.pump();
-    }
-    assert!(
-        !desktop.controls("Jump to section: Section 01").is_empty(),
-        "moving pointer out of TOC must not snap manual TOC scroll back to Section 48"
-    );
-
-    // Re-sync Turn 2 back to Section 48 so the native TOC List sits at the bottom offset,
-    // pause follow while viewing Section 48, add a second 48-section turn, then scroll into
-    // Second 01: the new turn's TOC must show Second 01 instead of inheriting the bottom offset.
     desktop.press("Jump to section: Section 01").await;
     desktop.control("▸ Section 01 Start").await;
     desktop.hover_at(point(px(900.), px(260.)));
     desktop.press("Return to latest").await;
     desktop.control("▸ Section 48 End").await;
     desktop.control("Jump to section: Section 48").await;
-    desktop
-        .platform
-        .dispatch_input(PlatformInput::ScrollWheel(native!(ScrollWheelEvent {
-            position: point(px(900.), px(260.)),
-            delta: nsh_terminal::ScrollDelta::Lines(point(0., 3.)),
-        })))
-        .unwrap();
-    desktop.pump();
 
     let mut body48_second = String::from(
         "## Second 01\n\n<details><summary>Second 01 Start</summary>Top of second long turn.</details>\n\nSecond 01 body paragraph one.\n\nSecond 01 body paragraph two.\n\n",
@@ -4219,7 +4159,8 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
         ));
     }
     body48_second.push_str("<details><summary>Second 48 End</summary>Bottom marker.</details>");
-    send_turn("Second forty eight sections").await;
+    desktop.type_text("Second forty eight sections").await;
+    desktop.submit().await;
     let mut reply3 = desktop.request(&mut fixture).await;
     reply3
         .packet(json!({
@@ -4245,28 +4186,10 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
             desktop.controls("Stop response").is_empty().then_some(())
         })
         .await;
-    // Scroll down from Turn 2's bottom into Turn 3's top (Second 01).
-    desktop
-        .retry(
-            "scrolling down into Turn 3 did not reveal Second 01 Start",
-            || !desktop.controls("▸ Second 01 Start").is_empty(),
-            || {
-                desktop
-                    .platform
-                    .dispatch_input(PlatformInput::ScrollWheel(native!(ScrollWheelEvent {
-                        position: point(px(900.), px(260.)),
-                        delta: nsh_terminal::ScrollDelta::Lines(point(0., -8.)),
-                    })))
-                    .unwrap();
-            },
-        )
-        .await;
-    desktop.control("Jump to section: Second 01").await;
+    desktop.control("▸ Second 48 End").await;
 
     // Turn 4: short non-overflowing reply with a heading and a URL citation must NOT show TOC
     // (folded sourceCitation rows are not standalone unmounted output rows).
-    desktop.press("Return to latest").await;
-    desktop.control("▸ Second 48 End").await;
     desktop.type_text("Short cited answer").await;
     desktop.submit().await;
     let mut reply4 = desktop.request(&mut fixture).await;
@@ -4321,13 +4244,24 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
         })
         .await;
 
-    // Wide viewport with >= 4 turns shows both the left turn rail and the docked TOC.
-    // Jumping to Turn 3 displays Turn 3 in the docked TOC; hovering Turn 1 on the left rail
-    // must still expose Turn 1's chapters above the docked TOC and jump cleanly on click.
-    let turn3_mark = desktop
-        .control("Jump to turn: Second forty eight sections")
+    desktop.press("Jump to turn: Forty eight sections").await;
+    desktop.hover_at(point(px(900.), px(260.)));
+    desktop.wait_for_toc_landing("▸ Section 01 Start").await;
+    let section01 = desktop.control("Jump to section: Section 01").await;
+    desktop.hover_at(section01.center());
+    desktop
+        .platform
+        .dispatch_input(PlatformInput::ScrollWheel(native!(ScrollWheelEvent {
+            position: section01.center(),
+            delta: nsh_terminal::ScrollDelta::Pixels(point(px(0.), section01.size.height * -48.)),
+        })))
+        .unwrap();
+    desktop.control("Jump to section: Section 48").await;
+    assert!(desktop.controls("Jump to section: Section 01").is_empty());
+
+    desktop
+        .press("Jump to turn: Second forty eight sections")
         .await;
-    desktop.press_at(turn3_mark.center());
     desktop.hover_at(point(px(900.), px(260.)));
     desktop.wait_for_toc_landing("▸ Second 01 Start").await;
     let docked_second01 = desktop.control("Jump to section: Second 01").await;

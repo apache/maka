@@ -280,13 +280,19 @@ import {
   loadScopedCatalog,
 } from '../../../../products/maka/workbench/app/scopedCatalog';
 import {
+  botChoiceEntryKey,
+  botChoiceItemKey,
+  computeChoiceScrollOffset,
   createBotChoiceDispatcher,
+  isChoiceCardRectVisible,
   type BotChoiceDispatcher,
   type BotChoiceDismissInput,
   type BotChoiceDismissResultLike,
   type BotChoiceResolutionLike,
   type BotChoiceRespondInput,
   type BotChoiceRespondResultLike,
+  type BotChoiceVisibilitySnapshot,
+  type BotOpenChoiceLike,
 } from '../../../../products/maka/workbench/app/botChoicesCore';
 import { BotNote, BotReply, BotWorking } from '../../../../products/maka/workbench/app/BotReply';
 import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetails';
@@ -523,6 +529,12 @@ export type ConversationHandle = Omit<
   title(): string | null;
   /** Latest user/assistant messages for the fullscreen floating mini-preview. */
   recentMessages?(): readonly { id: string; role: 'user' | 'assistant'; text: string }[];
+  /** Current viewport visibility snapshot for Bot choice cards. */
+  botChoiceVisibility?(): BotChoiceVisibilitySnapshot;
+  /** Key of the last choice card navigated to via card/strip controls. */
+  lastFocusedBotChoiceKey?(): string | null;
+  /** Smoothly scrolls (and loads older history if needed) to an open Bot choice card. */
+  jumpToBotChoice?(choice: BotOpenChoiceLike): Promise<void>;
 };
 // What the user can do about each reason the Host declined to continue.
 const continuationRejected: Record<AgentContinuationRejection, MessageKey> = {
@@ -546,6 +558,8 @@ type ConversationProps = {
   /** The Bot Session when the application knows it; `null` for none; `undefined` if unknown. */
   botSession?(): string | null | undefined;
   botChoiceActions?: BotChoiceDispatcher;
+  botOpenChoices?(): readonly BotOpenChoiceLike[];
+  onBotChoiceSettled?(sequence: number, choiceId: string): void;
   fork(action: Extract<SessionAction, { kind: 'fork' }>): Promise<void>;
   changeSession?(action: SessionAction): Promise<void>;
   sessionActionBusy?(): boolean;
@@ -962,6 +976,7 @@ export function Conversation(props: ConversationProps) {
       },
       turnId,
     );
+    props.onBotChoiceSettled?.(sequence, choiceId);
   };
   // A Bot that was replaced is a Bot only as an archived record of what it told the user.
   // Restored, it is an ordinary conversation again: it holds no SendUser, so its own
@@ -5627,6 +5642,7 @@ export function Conversation(props: ConversationProps) {
     if (!alive || owner !== sessionId || reading() === mode) return;
     const anchor = visibleTurn();
     pendingTrajectoryAnchor = null;
+    cancelPendingChoiceJump();
     cancelPendingRestore();
     cancelNavigation();
     batch(() => {
@@ -6723,6 +6739,364 @@ export function Conversation(props: ConversationProps) {
     }
   };
 
+  const botOpenChoices = computed<readonly BotOpenChoiceLike[]>(
+    () => props.botOpenChoices?.() ?? [],
+  );
+  const highlightedChoiceKey = signal<string | null>(null);
+  const lastFocusedChoiceKey = signal<string | null>(null);
+  let choiceHighlightTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(choiceHighlightTimer));
+  const flashChoiceCard = (key: string) => {
+    clearTimeout(choiceHighlightTimer);
+    highlightedChoiceKey.set(key);
+    choiceHighlightTimer = setTimeout(() => {
+      if (alive && highlightedChoiceKey() === key) highlightedChoiceKey.set(null);
+    }, 1400);
+  };
+
+  const choiceCardNodes = new Map<string, ViewRef>();
+  const choiceCardNodesVersion = signal(0);
+  const choiceScrollTick = signal(0);
+  const measuredChoiceVisibility = signal<ReadonlyMap<string, boolean>>(new Map());
+  let choiceMeasureSeq = 0;
+  let choiceMeasureTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastChoiceMeasureAt = 0;
+  let choiceJumpSeq = 0;
+  let pendingChoiceCardRefine: { readonly cardKey: string; readonly seq: number } | null = null;
+  let choiceRefineTimer: ReturnType<typeof setTimeout> | undefined;
+  let pendingChatChoiceJump: {
+    readonly entryKey: string;
+    readonly cardKey: string;
+    readonly seq: number;
+  } | null = null;
+  let pendingChatChoiceJumpTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => {
+    clearTimeout(choiceMeasureTimer);
+    clearTimeout(choiceRefineTimer);
+    clearTimeout(pendingChatChoiceJumpTimer);
+  });
+
+  const cancelPendingChoiceJump = () => {
+    pendingChoiceCardRefine = null;
+    pendingChatChoiceJump = null;
+    clearTimeout(choiceRefineTimer);
+    clearTimeout(pendingChatChoiceJumpTimer);
+  };
+
+  const measureAndScrollChoiceCard = async (
+    cardNode: ViewRef,
+    cardKey: string,
+    seq: number,
+    fallbackIndex: number | null,
+  ) => {
+    if (!alive || seq !== choiceJumpSeq || !list || platform.idiom === 'terminal') return;
+    const [viewportBounds, cardBounds] = await Promise.all([
+      list.measure().catch(() => null),
+      cardNode.measure().catch(() => null),
+    ]);
+    if (!alive || seq !== choiceJumpSeq || !list) return;
+    const offset =
+      viewportBounds && cardBounds
+        ? computeChoiceScrollOffset({
+            currentOffset: historyOffset,
+            maxOffset: historyLayoutMeasured ? historyMaxOffset : null,
+            viewportTop: viewportBounds.pagePosition.y,
+            viewportHeight: viewportBounds.bounds.size.height,
+            cardTop: cardBounds.pagePosition.y,
+          })
+        : null;
+    if (offset !== null) {
+      const alreadyVisible =
+        fallbackIndex === null &&
+        viewportBounds !== null &&
+        cardBounds !== null &&
+        isChoiceCardRectVisible(
+          { top: cardBounds.pagePosition.y, height: cardBounds.bounds.size.height },
+          { top: viewportBounds.pagePosition.y, height: viewportBounds.bounds.size.height },
+        );
+      if (!alreadyVisible || Math.abs(offset - historyOffset) > 8) {
+        historyScrollInput = 'idle';
+        list.scrollToOffset({ offset, animated: !reduceMotion() });
+      }
+      flashChoiceCard(cardKey);
+      scheduleChoiceVisibilityMeasure();
+      return;
+    }
+    if (fallbackIndex !== null && fallbackIndex >= 0) {
+      historyScrollInput = 'idle';
+      list.scrollToIndex({
+        index: fallbackIndex,
+        viewPosition: 0.25,
+        viewOffset: 12,
+        animated: !reduceMotion(),
+      });
+      flashChoiceCard(cardKey);
+      scheduleChoiceVisibilityMeasure();
+    }
+  };
+
+  const registerChoiceCardRef = (key: string, node: ViewRef | null, previous?: ViewRef | null) => {
+    if (node) {
+      choiceCardNodes.set(key, node);
+      if (
+        pendingChoiceCardRefine !== null &&
+        pendingChoiceCardRefine.cardKey === key &&
+        pendingChoiceCardRefine.seq === choiceJumpSeq
+      ) {
+        const refine = pendingChoiceCardRefine;
+        pendingChoiceCardRefine = null;
+        clearTimeout(choiceRefineTimer);
+        choiceRefineTimer = setTimeout(() => {
+          void measureAndScrollChoiceCard(node, refine.cardKey, refine.seq, null);
+        }, 40);
+      }
+    } else if (!previous || choiceCardNodes.get(key) === previous) {
+      choiceCardNodes.delete(key);
+    }
+    choiceCardNodesVersion.set(untracked(choiceCardNodesVersion) + 1);
+  };
+
+  const runChoiceVisibilityMeasure = () => {
+    if (!alive || !list || platform.idiom === 'terminal') return;
+    if (untracked(reading) !== 'chat') {
+      if (untracked(measuredChoiceVisibility).size > 0) {
+        measuredChoiceVisibility.set(new Map());
+      }
+      return;
+    }
+    const open = untracked(botOpenChoices).filter((item) => !item.choices.resolution);
+    if (open.length === 0) {
+      if (untracked(measuredChoiceVisibility).size > 0) {
+        measuredChoiceVisibility.set(new Map());
+      }
+      return;
+    }
+    const visible = untracked(visibleRows);
+    const targets: Array<{ key: string; node: ViewRef }> = [];
+    for (const item of open) {
+      const turnId = item.turnId?.trim();
+      if (!turnId || !visible.has(botChoiceEntryKey(turnId))) continue;
+      const key = botChoiceItemKey(item.sequence, item.choices.id);
+      const node = choiceCardNodes.get(key);
+      if (node) targets.push({ key, node });
+    }
+    if (targets.length === 0) {
+      if (untracked(measuredChoiceVisibility).size > 0) {
+        measuredChoiceVisibility.set(new Map());
+      }
+      return;
+    }
+    const seq = ++choiceMeasureSeq;
+    lastChoiceMeasureAt = Date.now();
+    void Promise.all([
+      list.measure().catch(() => null),
+      ...targets.map((target) => target.node.measure().catch(() => null)),
+    ]).then(([viewportBounds, ...cardBounds]) => {
+      if (!alive || seq !== choiceMeasureSeq || !viewportBounds) return;
+      const viewportRect = {
+        top: viewportBounds.pagePosition.y,
+        height: viewportBounds.bounds.size.height,
+      };
+      const next = new Map<string, boolean>();
+      for (let i = 0; i < targets.length; i += 1) {
+        const bounds = cardBounds[i];
+        if (!bounds) continue;
+        next.set(
+          targets[i]!.key,
+          isChoiceCardRectVisible(
+            { top: bounds.pagePosition.y, height: bounds.bounds.size.height },
+            viewportRect,
+          ),
+        );
+      }
+      const prev = untracked(measuredChoiceVisibility);
+      let changed = prev.size !== next.size;
+      if (!changed) {
+        for (const [k, v] of next) {
+          if (prev.get(k) !== v) {
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (changed) measuredChoiceVisibility.set(next);
+    });
+  };
+
+  const scheduleChoiceVisibilityMeasure = () => {
+    if (!alive || platform.idiom === 'terminal') return;
+    const elapsed = Date.now() - lastChoiceMeasureAt;
+    clearTimeout(choiceMeasureTimer);
+    if (elapsed >= 80) {
+      runChoiceVisibilityMeasure();
+      // Follow up once more after layout/scroll settles so rapid wheel inertia lands cleanly.
+      choiceMeasureTimer = setTimeout(runChoiceVisibilityMeasure, 96);
+    } else {
+      choiceMeasureTimer = setTimeout(runChoiceVisibilityMeasure, 80 - elapsed);
+    }
+  };
+
+  effect(() => {
+    botOpenChoices();
+    visibleRows();
+    readingSize();
+    reading();
+    choiceCardNodesVersion();
+    choiceScrollTick();
+    scheduleChoiceVisibilityMeasure();
+  });
+
+  const loadedEntryKeySet = computed<ReadonlySet<string>>(() => new Set(displayKeys()));
+  const botChoiceVisibility = computed<BotChoiceVisibilitySnapshot>(() => ({
+    inChatView: reading() === 'chat',
+    loadedEntryKeys: loadedEntryKeySet(),
+    visibleRowKeys: visibleRows(),
+    measuredCardVisibility: platform.idiom === 'terminal' ? undefined : measuredChoiceVisibility(),
+  }));
+
+  const scrollToLoadedChoice = (entryKey: string, cardKey: string, seq: number): boolean => {
+    const index = displayKeys().indexOf(entryKey);
+    if (index < 0 || !list) return false;
+    historyScrollInput = 'idle';
+    batch(() => {
+      historyFollowPaused.set(true);
+      innerReader.set(null);
+    });
+    if (platform.idiom !== 'terminal') {
+      const cardNode = choiceCardNodes.get(cardKey);
+      if (cardNode) {
+        pendingChoiceCardRefine = null;
+        void measureAndScrollChoiceCard(cardNode, cardKey, seq, index);
+        flashChoiceCard(cardKey);
+        return true;
+      }
+      pendingChoiceCardRefine = { cardKey, seq };
+    }
+    list.scrollToIndex({
+      index,
+      viewPosition: 0.25,
+      viewOffset: platform.idiom === 'terminal' ? 0 : 12,
+      animated: !reduceMotion(),
+    });
+    flashChoiceCard(cardKey);
+    scheduleChoiceVisibilityMeasure();
+    return true;
+  };
+
+  const flushPendingChatChoiceJump = () => {
+    if (pendingChatChoiceJump === null || reading() !== 'chat') return;
+    const pending = pendingChatChoiceJump;
+    pendingChatChoiceJump = null;
+    clearTimeout(pendingChatChoiceJumpTimer);
+    if (!alive || pending.seq !== choiceJumpSeq) return;
+    scrollToLoadedChoice(pending.entryKey, pending.cardKey, pending.seq);
+  };
+
+  const jumpToBotChoice = async (choice: BotOpenChoiceLike): Promise<void> => {
+    if (!alive) return;
+    const cardKey = botChoiceItemKey(choice.sequence, choice.choices.id);
+    lastFocusedChoiceKey.set(cardKey);
+    const seq = ++choiceJumpSeq;
+    const isCurrent = () => alive && seq === choiceJumpSeq;
+    cancelPendingChoiceJump();
+    cancelPendingRestore();
+    cancelNavigation();
+    turnToc.cancelPendingJump();
+    const switchingFromTrajectory = reading() !== 'chat';
+    if (switchingFromTrajectory) reading.set('chat');
+
+    const turnId = choice.turnId?.trim();
+    if (!turnId) return;
+    const entryKey = botChoiceEntryKey(turnId);
+
+    if (displayKeys().includes(entryKey)) {
+      if (switchingFromTrajectory) {
+        pendingChatChoiceJump = { entryKey, cardKey, seq };
+        clearTimeout(pendingChatChoiceJumpTimer);
+        pendingChatChoiceJumpTimer = setTimeout(flushPendingChatChoiceJump, 32);
+        return;
+      }
+      if (scrollToLoadedChoice(entryKey, cardKey, seq)) return;
+    }
+
+    const navItem = navigationItems().find((item) => item.turnKey === turnId);
+    if (navItem) {
+      await navigateTurn(navItem, 'select', undefined, entryKey).catch(report);
+      if (!isCurrent()) return;
+      if (!scrollToLoadedChoice(entryKey, cardKey, seq)) {
+        scrollToTurn(turnId);
+        flashChoiceCard(cardKey);
+      }
+      return;
+    }
+
+    const turnFallback = turnFallbackPositions.get(turnId);
+    if (turnFallback) {
+      const target: HistoryNavigation = {
+        kind: 'message',
+        anchor: {
+          messageId: '',
+          position: turnFallback.position,
+          through: turnFallback.through,
+        },
+      };
+      const destination = {
+        position: {
+          kind: 'row' as const,
+          position: turnFallback.position,
+          field: turnFallback.field,
+        },
+        explicit: true,
+        failed: false,
+      };
+      historyDestination = destination;
+      navigation.set(target);
+      try {
+        const opened = await resetHistory(
+          { kind: 'row', position: turnFallback.position, field: turnFallback.field },
+          turnFallback.through,
+          (page) => {
+            if (!page.chunks.some((chunk) => historyTurnKey(chunk) === turnId))
+              throw new UiError('This turn is no longer available.');
+          },
+          () => navigation() === target && isCurrent(),
+          'conversation',
+        );
+        if (!opened || !isCurrent() || navigation() !== target) return;
+        if (!scrollToLoadedChoice(entryKey, cardKey, seq)) {
+          scrollToTurn(turnId);
+          flashChoiceCard(cardKey);
+        }
+      } catch (reason) {
+        if (historyDestination === destination) destination.failed = true;
+        if (isCurrent() && navigation() === target) report(reason);
+      } finally {
+        if (navigation() === target) navigation.set(null);
+      }
+      return;
+    }
+
+    const maxPages = 24;
+    for (let i = 0; i < maxPages && isCurrent(); i += 1) {
+      if (!historyWindow()?.before) break;
+      const loaded = await loadOlder();
+      if (!loaded || !isCurrent()) break;
+      if (scrollToLoadedChoice(entryKey, cardKey, seq)) return;
+    }
+    for (let i = 0; i < maxPages && isCurrent(); i += 1) {
+      if (!historyWindow()?.after) break;
+      const loaded = await loadNewer();
+      if (!loaded || !isCurrent()) break;
+      if (scrollToLoadedChoice(entryKey, cardKey, seq)) return;
+    }
+    if (!isCurrent()) return;
+    toast.show({
+      id: 'bot-choice.jump-unavailable',
+      tone: 'info',
+      message: tr('Original message is not yet loaded.'),
+    });
+  };
+
   const selectedSourceKey = signal<string | null>(null);
   const inspectorSources = () => {
     const key = selectedSourceKey();
@@ -6903,6 +7277,9 @@ export function Conversation(props: ConversationProps) {
   });
   const ownHandle: ConversationHandle = {
     navigateAdjacentTurn,
+    botChoiceVisibility,
+    lastFocusedBotChoiceKey: lastFocusedChoiceKey,
+    jumpToBotChoice,
     inspectorInset: () =>
       inspectorOpen() && inspectorSideBySide() && !ownHandle.empty() ? inspectorWidth : 0,
     sessionId,
@@ -8071,6 +8448,12 @@ export function Conversation(props: ConversationProps) {
                         return result;
                       }
                 }
+                openChoices={formerBot() ? undefined : botOpenChoices}
+                highlightedChoiceKey={formerBot() ? undefined : highlightedChoiceKey}
+                onNavigateChoice={
+                  formerBot() ? undefined : (target) => void jumpToBotChoice(target)
+                }
+                registerChoiceCardRef={formerBot() ? undefined : registerChoiceCardRef}
                 previewImage={props.previewImage}
                 openAttachment={props.openAttachment}
                 openLink={openLink}
@@ -8665,6 +9048,7 @@ export function Conversation(props: ConversationProps) {
                   pendingTrajectoryAnchor = null;
                   if (index >= 0) list?.scrollToIndex({ index, viewPosition: 0, animated: false });
                 }
+                flushPendingChatChoiceJump();
                 changedReadExposure();
                 turnToc.onViewportChange();
               }}
@@ -8672,6 +9056,7 @@ export function Conversation(props: ConversationProps) {
               loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
               onLoadMoreAtStart={prefetchOlder}
               onScrollDragStart={({ offset }) => {
+                cancelPendingChoiceJump();
                 cancelPendingRestore();
                 stopRevealing();
                 turnToc.cancelPendingJump();
@@ -8687,6 +9072,7 @@ export function Conversation(props: ConversationProps) {
                 void captureScrollPosition();
               }}
               onScrollIntent={(event) => {
+                cancelPendingChoiceJump();
                 cancelPendingRestore();
                 stopRevealing();
                 turnToc.cancelPendingJump();
@@ -8762,6 +9148,9 @@ export function Conversation(props: ConversationProps) {
                 historyAbove.set(offset > 1);
                 historyBelow.set(distance > 1);
                 historyAwayFromEnd.set(distance > historyFollowThreshold);
+                if (untracked(botOpenChoices).length > 0) {
+                  choiceScrollTick.set(untracked(choiceScrollTick) + 1);
+                }
                 if (movement !== 0 && historyScrollInput === 'pending') historyScrollInput = 'idle';
                 if (scrolled && movement < 0) {
                   deferOlderUntilScroll = false;

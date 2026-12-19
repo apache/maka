@@ -49,7 +49,6 @@ use maka_config::access::PeerGrant;
 pub use maka_config::access::{HostPeerAccess, PeerAccessSync, PeerId};
 use maka_event_log::root_store::RootStore;
 use maka_plugin_core::deployment::DeploymentRef;
-use maka_remote_pairing::RelayEndpoint;
 pub use maka_remote_pairing::default_host_name;
 use protocol::{Connected, Opening, Request, Response, SessionControl};
 use sha2::Digest;
@@ -143,7 +142,6 @@ pub struct Host {
     root_streams: Arc<RootStreamRegistry>,
     local_peers: Arc<local_peers::LocalPeerRouter>,
     access_gate: tokio::sync::Mutex<()>,
-    native_relays: Mutex<Vec<RelayEndpoint>>,
     remote_access: remote_access::Runtime,
     revoked_peers: broadcast::Sender<PeerId>,
     epoch: Uuid,
@@ -409,7 +407,6 @@ impl Host {
                 root_streams,
                 local_peers,
                 access_gate: tokio::sync::Mutex::new(()),
-                native_relays: Mutex::new(Vec::new()),
                 remote_access: remote_access::Runtime::default(),
                 // Keep room for a burst of peer revocations without disconnecting
                 // healthy peers. Subscribers still fail closed if they fall behind.
