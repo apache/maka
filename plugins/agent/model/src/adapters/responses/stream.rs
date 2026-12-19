@@ -564,11 +564,18 @@ async fn read_response(
 }
 
 fn headers(request: &ModelRequest) -> Result<BTreeMap<String, String>, ModelError> {
+    build_headers(&request.provider.auth, &request.provider.headers)
+}
+
+fn build_headers(
+    auth: &ProviderAuth,
+    custom: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, ModelError> {
     let mut headers = BTreeMap::from([
         ("content-type".into(), "application/json".into()),
         ("accept".into(), "text/event-stream".into()),
     ]);
-    match &request.provider.auth {
+    match auth {
         ProviderAuth::ApiKey(token) => {
             headers.insert("authorization".into(), format!("Bearer {token}"));
         }
@@ -584,7 +591,13 @@ fn headers(request: &ModelRequest) -> Result<BTreeMap<String, String>, ModelErro
             }
         }
     }
-    for (key, value) in &request.provider.headers {
+    if custom
+        .keys()
+        .any(|key| key.eq_ignore_ascii_case(super::super::request::COMMANDCODE_SESSION_ID_HEADER))
+    {
+        headers.remove(super::super::request::COMMANDCODE_SESSION_ID_HEADER);
+    }
+    for (key, value) in custom {
         let key = key.to_ascii_lowercase();
         if headers.get(&key).is_some_and(|existing| existing != value) {
             return Err(ModelError::Adapter(format!(
@@ -648,4 +661,48 @@ fn header<'a>(head: &'a http::Head, name: &str) -> Option<&'a str> {
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .and_then(|(_, value)| std::str::from_utf8(value).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::request::COMMANDCODE_SESSION_ID_HEADER;
+
+    #[test]
+    fn custom_commandcode_session_id_overrides_generated_header_in_responses_headers() {
+        let auth = ProviderAuth::RequestHeaders(BTreeMap::from([
+            ("authorization".into(), "Bearer sk-cc-test".into()),
+            (COMMANDCODE_SESSION_ID_HEADER.into(), "generated-id".into()),
+        ]));
+        let merged = build_headers(
+            &auth,
+            &BTreeMap::from([("CommandCode-Session-Id".into(), "custom-cc-session".into())]),
+        )
+        .unwrap();
+        assert_eq!(
+            merged
+                .get(COMMANDCODE_SESSION_ID_HEADER)
+                .map(String::as_str),
+            Some("custom-cc-session")
+        );
+        assert_eq!(
+            merged.get("authorization").map(String::as_str),
+            Some("Bearer sk-cc-test")
+        );
+
+        let duplicate_custom = build_headers(
+            &auth,
+            &BTreeMap::from([
+                ("CommandCode-Session-Id".into(), "custom-a".into()),
+                ("commandcode-session-id".into(), "custom-b".into()),
+            ]),
+        );
+        assert!(duplicate_custom.is_err());
+
+        let auth_conflict = build_headers(
+            &auth,
+            &BTreeMap::from([("Authorization".into(), "Bearer sk-other".into())]),
+        );
+        assert!(auth_conflict.is_err());
+    }
 }

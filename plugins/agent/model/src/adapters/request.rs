@@ -291,7 +291,7 @@ pub(super) async fn prepare(request: Request) -> Result<Prepared, ModelError> {
             "Authentication header conflicts with a protocol header",
         )?,
     }
-    merge_headers(
+    merge_custom_headers(
         &mut headers,
         request.provider.headers,
         "Custom request header conflicts with a generated header",
@@ -311,6 +311,23 @@ pub(super) async fn prepare(request: Request) -> Result<Prepared, ModelError> {
         anthropic_source,
     })
 }
+
+pub(super) const COMMANDCODE_SESSION_ID_HEADER: &str = "commandcode-session-id";
+
+fn merge_custom_headers(
+    target: &mut BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
+    message: &str,
+) -> Result<(), ModelError> {
+    if headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case(COMMANDCODE_SESSION_ID_HEADER))
+    {
+        target.remove(COMMANDCODE_SESSION_ID_HEADER);
+    }
+    merge_headers(target, headers, message)
+}
+
 fn merge_headers(
     target: &mut BTreeMap<String, String>,
     headers: BTreeMap<String, String>,
@@ -324,4 +341,64 @@ fn merge_headers(
         target.insert(normalized, value);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_commandcode_session_id_overrides_generated_header_without_relaxing_conflicts() {
+        let mut headers = BTreeMap::from([
+            ("content-type".into(), "application/json".into()),
+            ("authorization".into(), "Bearer sk-cc-test".into()),
+            (COMMANDCODE_SESSION_ID_HEADER.into(), "generated-id".into()),
+        ]);
+
+        merge_custom_headers(
+            &mut headers,
+            BTreeMap::from([
+                ("CommandCode-Session-Id".into(), "custom-cc-session".into()),
+                ("X-Custom".into(), "1".into()),
+            ]),
+            "Custom request header conflicts with a generated header",
+        )
+        .unwrap();
+        assert_eq!(
+            headers
+                .get(COMMANDCODE_SESSION_ID_HEADER)
+                .map(String::as_str),
+            Some("custom-cc-session")
+        );
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Bearer sk-cc-test")
+        );
+        assert_eq!(headers.get("x-custom").map(String::as_str), Some("1"));
+
+        // Conflicting duplicate custom session-id headers still fail.
+        let mut dup =
+            BTreeMap::from([(COMMANDCODE_SESSION_ID_HEADER.into(), "generated-id".into())]);
+        let dup_err = merge_custom_headers(
+            &mut dup,
+            BTreeMap::from([
+                ("CommandCode-Session-Id".into(), "custom-a".into()),
+                ("commandcode-session-id".into(), "custom-b".into()),
+            ]),
+            "Custom request header conflicts with a generated header",
+        );
+        assert!(dup_err.is_err());
+
+        // Conflicting generated auth header still fails.
+        let mut auth = BTreeMap::from([
+            ("authorization".into(), "Bearer sk-cc-test".into()),
+            (COMMANDCODE_SESSION_ID_HEADER.into(), "generated-id".into()),
+        ]);
+        let auth_err = merge_custom_headers(
+            &mut auth,
+            BTreeMap::from([("Authorization".into(), "Bearer sk-other".into())]),
+            "Custom request header conflicts with a generated header",
+        );
+        assert!(auth_err.is_err());
+    }
 }
