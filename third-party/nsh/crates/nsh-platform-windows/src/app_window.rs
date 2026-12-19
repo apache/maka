@@ -1459,6 +1459,7 @@ pub(crate) fn handle(
             }
             crate::chrome::dpi_changed(surface, hwnd);
             crate::window_icons::dpi_changed(hwnd);
+            crate::native::dpi_changed(surface, hwnd);
             // Re-emit window state in case `SetWindowPos` was skipped (full screen or placing).
             state_changed(surface, id);
             Some(Some(LRESULT(0)))
