@@ -24,6 +24,36 @@ import { compileCli } from './build-cli.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
+const helpFlags = new Set(['--help', '-h', '--version', '-V']);
+// Options that consume the next argument. Parsing stops at the first
+// positional argument, which selects a subcommand.
+const valueOptions = new Set(['--root', '--session', '--timeout-ms']);
+
+/**
+ * macOS routes the interactive terminal entry through `maka-desktop-shell`.
+ * Build it for `desktop` on every platform and for the interactive terminal
+ * entry on macOS, while keeping `--help` and `--version` free of native work.
+ */
+export function needsDesktopShell(argv, platform = process.platform) {
+  if (argv.includes('desktop')) return true;
+  if (platform !== 'darwin') return false;
+  let index = 0;
+  while (index < argv.length) {
+    const argument = argv[index];
+    if (helpFlags.has(argument)) return false;
+    if (valueOptions.has(argument)) {
+      index += 2;
+      continue;
+    }
+    if (argument.startsWith('-')) {
+      index += 1;
+      continue;
+    }
+    return argument === 'terminal-shell';
+  }
+  return true;
+}
+
 /** Select development build capabilities before Cargo resolves native dependencies. */
 export async function runCli(
   argv,
@@ -34,7 +64,7 @@ export async function runCli(
     platform,
     osRelease,
     repositoryRoot,
-    desktop: argv.includes('desktop'),
+    desktop: needsDesktopShell(argv, platform),
   });
   if (build.code !== 0 || build.signal) return { code: build.code, signal: build.signal };
   return await new Promise((resolveRun, reject) => {
