@@ -51,6 +51,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 const CONFIG_FILE: &str = "maka-server-builtin.json";
+const DEFAULT_BUILTIN_QUIC_PORT: u16 = 7842;
 pub(super) const STATE_SUBDIR: &str = "maka-server";
 const ADMIN_TOKEN_FILE: &str = "builtin-admin.token";
 
@@ -250,7 +251,10 @@ pub(super) async fn load_config(root: &Path) -> Result<BuiltinServerConfig, Host
             }
             Ok(config)
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BuiltinServerConfig::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BuiltinServerConfig {
+            quic_port: Some(DEFAULT_BUILTIN_QUIC_PORT),
+            ..BuiltinServerConfig::default()
+        }),
         Err(error) => Err(error.into()),
     }
 }
@@ -1169,5 +1173,27 @@ mod tests {
         let entries = resolve_host_entries(&config, bind_ip, true, &[]);
         let hosts: Vec<&str> = entries.iter().map(|(h, _)| h.as_str()).collect();
         assert_eq!(hosts, vec!["proxy.maka.example"]);
+    }
+
+    #[tokio::test]
+    async fn load_config_defaults_quic_port_only_when_missing_on_disk() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let fresh = load_config(dir.path()).await.unwrap();
+        assert!(!fresh.enabled);
+        assert_eq!(fresh.quic_port, Some(DEFAULT_BUILTIN_QUIC_PORT));
+
+        let stopped_without_quic = BuiltinServerConfig {
+            enabled: false,
+            quic_port: None,
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.path().join(CONFIG_FILE),
+            serde_json::to_vec(&stopped_without_quic).unwrap(),
+        )
+        .unwrap();
+        let reloaded = load_config(dir.path()).await.unwrap();
+        assert!(!reloaded.enabled);
+        assert_eq!(reloaded.quic_port, None);
     }
 }

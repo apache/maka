@@ -4780,5 +4780,14 @@
   "Cleared": "已清除",
   "Cursor": "游標",
   "Schedule last run {time}": "上次執行 {time}",
-  "Consecutive errors: {count}": "連續失敗：{count} 次"
+  "Consecutive errors: {count}": "連續失敗：{count} 次",
+  "Connection": "連線",
+  "Hosted by {name}": "由 {name} 託管",
+  "Disabled (leave blank)": "已停用（留空）",
+  "Optional · 64 hex characters": "選填 · 64 位十六進位字元",
+  "Default: system CA": "預設：系統 CA",
+  "Default: {name}": "預設：{name}",
+  "Paste invitation link or code": "貼上邀請連結或邀請碼",
+  "e.g. {example}": "例如 {example}",
+  "Optional · e.g. {example}": "選填 · 例如 {example}"
 }

@@ -23,7 +23,8 @@ use futures_util::{
     stream::{self, BoxStream},
 };
 use maka_agent_api::contract::{
-    InviteMode, RoomInviteCreated, RoomInvitePreview, RoomJoined, RoomWatermark,
+    InviteMode, RoomInviteCreated, RoomInvitePreview, RoomJoined, RoomLink, RoomLinkKind,
+    RoomWatermark,
 };
 use maka_agent_native::RoomJoinSource;
 use maka_agent_state::room::guest::{
@@ -36,6 +37,154 @@ use std::sync::{OnceLock, RwLock, Weak};
 use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
 use tokio::sync::OnceCell;
 use tokio_util::task::AbortOnDropHandle;
+
+fn selected_room_link(conn: &RoomConnection) -> Option<RoomLink> {
+    let metrics = room_link_metrics(conn)?;
+    Some(RoomLink {
+        kind: if metrics.direct {
+            RoomLinkKind::Direct
+        } else {
+            RoomLinkKind::Relay
+        },
+        rtt_ms: metrics.rtt_ms,
+    })
+}
+
+async fn next_view_watermark<R: tokio::io::AsyncRead + Unpin>(
+    mut view: View<R>,
+) -> (View<R>, Result<Watermark>) {
+    let result = view.next().await;
+    (view, result)
+}
+
+async fn pump_room_watch<R, P, F>(
+    view: View<R>,
+    paths: P,
+    mut sample_link: F,
+    refresh: Duration,
+    tx: tokio::sync::mpsc::Sender<StdResult<RoomWatermark, String>>,
+) where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    P: futures_util::Stream<Item = ()>,
+    F: FnMut() -> Option<RoomLink>,
+{
+    use futures_util::StreamExt as _;
+    let (view, first) = next_view_watermark(view).await;
+    let Watermark {
+        mut through,
+        mut revision,
+    } = match first {
+        Ok(wm) => wm,
+        Err(error) => {
+            let _ = tx.send(Err(error.to_string())).await;
+            return;
+        }
+    };
+    let mut last_link = sample_link();
+    if tx
+        .send(Ok(RoomWatermark {
+            through,
+            revision,
+            link: last_link,
+        }))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    tokio::pin!(paths);
+    let mut paths_open = paths.next().await.is_some();
+    let mut tick = tokio::time::interval(refresh);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+
+    // Keep the in-flight frame read pinned across tick/path wakeups because room_recv reads
+    // a 4-byte length prefix followed by the body and is not cancel-safe.
+    let mut next_wm = Box::pin(next_view_watermark(view));
+    loop {
+        tokio::select! {
+            (view, next) = &mut next_wm => {
+                match next {
+                    Ok(wm) => {
+                        through = wm.through;
+                        revision = wm.revision;
+                        last_link = sample_link();
+                        if tx
+                            .send(Ok(RoomWatermark {
+                                through,
+                                revision,
+                                link: last_link,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        next_wm = Box::pin(next_view_watermark(view));
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Err(error.to_string())).await;
+                        return;
+                    }
+                }
+            }
+            path_event = paths.next(), if paths_open => {
+                if path_event.is_none() {
+                    paths_open = false;
+                    let link = sample_link();
+                    if link != last_link {
+                        last_link = link;
+                        if tx
+                            .send(Ok(RoomWatermark {
+                                through,
+                                revision,
+                                link,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                let link = sample_link();
+                if link != last_link {
+                    last_link = link;
+                    if tx
+                        .send(Ok(RoomWatermark {
+                            through,
+                            revision,
+                            link,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            _ = tick.tick(), if paths_open => {
+                let link = sample_link();
+                if link != last_link {
+                    last_link = link;
+                    if tx
+                        .send(Ok(RoomWatermark {
+                            through,
+                            revision,
+                            link,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
 
 struct Link {
     routes: RoomRoutes,
@@ -488,19 +637,33 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         Box::pin(async move { self.preview_invite(uri).await.map_err(|e| e.to_string()) })
     }
     fn watch<'a>(&'a self, id: &'a str) -> BoxStream<'a, StdResult<RoomWatermark, String>> {
-        Box::pin(stream::try_unfold(None, move |view| async move {
-            let mut view = match view {
-                Some(view) => view,
-                None => self
-                    .connection(id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .subscribe(id)
-                    .await
-                    .map_err(|e| e.to_string())?,
+        use futures_util::StreamExt as _;
+        const LINK_REFRESH: Duration = Duration::from_secs(5);
+        let guest = self.clone();
+        let membership = id.to_owned();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let client = match guest.connection(&membership).await {
+                Ok(client) => client,
+                Err(error) => {
+                    let _ = tx.send(Err(error.to_string())).await;
+                    return;
+                }
             };
-            let Watermark { through, revision } = view.next().await.map_err(|e| e.to_string())?;
-            Ok(Some((RoomWatermark { through, revision }, Some(view))))
+            let view = match client.subscribe(&membership).await {
+                Ok(view) => view,
+                Err(error) => {
+                    let _ = tx.send(Err(error.to_string())).await;
+                    return;
+                }
+            };
+            let conn = client.0;
+            let paths = conn.paths_stream().map(|_| ());
+            let sample = || selected_room_link(&conn);
+            pump_room_watch(view, paths, sample, LINK_REFRESH, tx).await;
+        }));
+        Box::pin(stream::unfold((rx, task), |(mut rx, task)| async move {
+            rx.recv().await.map(|item| (item, (rx, task)))
         }))
     }
     fn request<'a>(
@@ -630,5 +793,112 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
                 direct_only: ticket.routes.relays.is_empty(),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::AsyncWriteExt as _;
+
+    #[tokio::test]
+    async fn watch_stream_preserves_fragmented_frames_across_link_ticks_and_clears_link() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let view = View::from_reader(
+            reader,
+            Some(Watermark {
+                through: 1,
+                revision: 1,
+            }),
+        );
+        let (path_tx, path_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        path_tx.send(()).unwrap();
+        let paths = stream::unfold(path_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+
+        let rtt = Arc::new(AtomicU64::new(40));
+        let rtt_reader = rtt.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let pump = tokio::spawn(pump_room_watch(
+            view,
+            paths,
+            move || match rtt_reader.load(Ordering::Relaxed) {
+                0 => None,
+                ms if ms <= 10 => Some(RoomLink {
+                    kind: RoomLinkKind::Direct,
+                    rtt_ms: ms,
+                }),
+                ms => Some(RoomLink {
+                    kind: RoomLinkKind::Relay,
+                    rtt_ms: ms,
+                }),
+            },
+            Duration::from_millis(5),
+            tx,
+        ));
+
+        let initial = rx.recv().await.unwrap().unwrap();
+        assert_eq!(initial.through, 1);
+        assert_eq!(
+            initial.link,
+            Some(RoomLink {
+                kind: RoomLinkKind::Relay,
+                rtt_ms: 40
+            })
+        );
+
+        // Dribble a complete Room frame byte-by-byte across multiple 5ms link ticks and a
+        // Relay -> Direct path flip to prove the pinned frame reader is never cancelled mid-frame.
+        let payload = serde_json::to_vec(&Watermark {
+            through: 2,
+            revision: 3,
+        })
+        .unwrap();
+        let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&payload);
+        let mid = frame.len() / 2;
+        writer.write_all(&frame[..mid]).await.unwrap();
+        writer.flush().await.unwrap();
+
+        rtt.store(8, Ordering::Relaxed);
+        path_tx.send(()).unwrap();
+        let flipped = rx.recv().await.unwrap().unwrap();
+        assert_eq!(flipped.through, 1);
+        assert_eq!(
+            flipped.link,
+            Some(RoomLink {
+                kind: RoomLinkKind::Direct,
+                rtt_ms: 8
+            })
+        );
+
+        // Let several ticks pass while the second half of the frame is still pending.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        writer.write_all(&frame[mid..]).await.unwrap();
+        writer.flush().await.unwrap();
+
+        let next = rx.recv().await.unwrap().unwrap();
+        assert_eq!(next.through, 2);
+        assert_eq!(next.revision, 3);
+        assert_eq!(
+            next.link,
+            Some(RoomLink {
+                kind: RoomLinkKind::Direct,
+                rtt_ms: 8
+            })
+        );
+
+        // Clearing the selected path + closing paths_stream emits link = None cleanly.
+        rtt.store(0, Ordering::Relaxed);
+        drop(path_tx);
+        let cleared = rx.recv().await.unwrap().unwrap();
+        assert_eq!(cleared.through, 2);
+        assert_eq!(cleared.link, None);
+
+        drop(writer);
+        let _ = rx.recv().await;
+        pump.await.unwrap();
     }
 }

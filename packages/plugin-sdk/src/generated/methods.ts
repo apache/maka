@@ -4294,6 +4294,7 @@ export type AgentWatchRolesOutput_RoleAvailability =
       kind: 'invalidFile';
       message: string;
     };
+export type AgentWatchRoomOutput_AgentRoomLinkKind = 'direct' | 'relay';
 export type AgentWatchSessionMetadataOutput_AgentSessionKind = 'agent' | 'room';
 export type ToolProviderCallToolOutput_ImageDetail = 'auto' | 'low' | 'high' | 'original';
 /**
@@ -7576,6 +7577,7 @@ export interface ServiceMethods {
       output: {
         through: number;
         revision: number;
+        link?: AgentWatchRoomOutput_AgentRoomLink | null;
       };
     };
     watchSchedules: {
@@ -12073,6 +12075,10 @@ export interface AgentWatchRolesOutput_RoleBackendDisplay {
   thinkingLevel?: string | null;
   serviceTier?: string | null;
   backend?: AgentWatchRolesOutput_AgentBackendPreference | null;
+}
+export interface AgentWatchRoomOutput_AgentRoomLink {
+  kind: AgentWatchRoomOutput_AgentRoomLinkKind;
+  rttMs: number;
 }
 export interface AgentWatchSessionGroupsOutput_AgentSessionGroup {
   id: string;

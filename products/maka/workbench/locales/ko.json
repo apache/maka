@@ -4780,5 +4780,14 @@
   "Cleared": "지워짐",
   "Cursor": "커서",
   "Schedule last run {time}": "마지막 실행: {time}",
-  "Consecutive errors: {count}": "연속 오류: {count}회"
+  "Consecutive errors: {count}": "연속 오류: {count}회",
+  "Connection": "연결",
+  "Hosted by {name}": "{name}에서 호스팅",
+  "Disabled (leave blank)": "사용 안 함(비워 두기)",
+  "Optional · 64 hex characters": "선택 · 64자 16진수",
+  "Default: system CA": "기본값: 시스템 CA",
+  "Default: {name}": "기본값: {name}",
+  "Paste invitation link or code": "초대 링크 또는 코드 붙여넣기",
+  "e.g. {example}": "예: {example}",
+  "Optional · e.g. {example}": "선택 · 예: {example}"
 }

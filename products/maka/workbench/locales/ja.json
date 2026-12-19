@@ -4780,5 +4780,14 @@
   "Cleared": "クリア済み",
   "Cursor": "カーソル",
   "Schedule last run {time}": "前回実行 {time}",
-  "Consecutive errors: {count}": "連続エラー: {count}"
+  "Consecutive errors: {count}": "連続エラー: {count}",
+  "Connection": "接続",
+  "Hosted by {name}": "{name} がホスト",
+  "Disabled (leave blank)": "無効（空欄）",
+  "Optional · 64 hex characters": "任意 · 64文字の16進数",
+  "Default: system CA": "デフォルト: システム CA",
+  "Default: {name}": "デフォルト: {name}",
+  "Paste invitation link or code": "招待リンクまたはコードを貼り付け",
+  "e.g. {example}": "例: {example}",
+  "Optional · e.g. {example}": "任意 · 例: {example}"
 }

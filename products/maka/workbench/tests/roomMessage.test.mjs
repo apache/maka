@@ -23,6 +23,7 @@ import { buildPdfQuote } from '../app/stageFileQuote.ts';
 import {
   extractInlineMentionIds,
   extractInlineRoleMentions,
+  formatRoomLatency,
   formatInlineMention,
   formatInlineRoleMention,
   formatRoomQuote,
@@ -158,4 +159,11 @@ test('PDF filenames and excerpts cannot add Room recipients', () => {
   const message = block + '\n\n[@Chosen](maka://session/s3)';
   assert.deepEqual(extractInlineMentionIds(message), ['s3']);
   assert.deepEqual(extractInlineRoleMentions(message), []);
+});
+
+test('formatRoomLatency formats sub-millisecond and rounded millisecond RTTs cleanly', () => {
+  assert.equal(formatRoomLatency(0), '<1 ms');
+  assert.equal(formatRoomLatency(0.4), '<1 ms');
+  assert.equal(formatRoomLatency(0.6), '1 ms');
+  assert.equal(formatRoomLatency(42), '42 ms');
 });
