@@ -40,7 +40,7 @@ export function resolveConversationHeaderWorkspace<Files, FilesOpener, Stage>(
       workspace: undefined,
       files: undefined,
       filesOpener: undefined,
-      stage: undefined,
+      stage: input.isTerminal ? undefined : input.stage,
     };
   }
   return {

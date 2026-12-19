@@ -26,7 +26,7 @@ import {
 } from '../../../../plugins/agent/conversations/ui/botWorkspaceUi.ts';
 import { sendReceiptFailure } from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
 
-test('Bot header hides workspace label, files button/menu, and stage toggle', () => {
+test('Bot header hides workspace label and files button/menu while keeping desktop stage toggle', () => {
   const openFiles = () => {};
   const opener = () => {};
   const stage = { open: false, toggle: () => {} };
@@ -35,6 +35,44 @@ test('Bot header hides workspace label, files button/menu, and stage toggle', ()
     resolveConversationHeaderWorkspace({
       isBotHeader: true,
       isTerminal: false,
+      empty: false,
+      workspace: '/Users/alice',
+      files: openFiles,
+      filesOpener: opener,
+      stage,
+    }),
+    {
+      workspace: undefined,
+      files: undefined,
+      filesOpener: undefined,
+      stage,
+    },
+  );
+
+  // Bot is a permanent session; keep desktop Stage toggle available even when empty.
+  assert.deepEqual(
+    resolveConversationHeaderWorkspace({
+      isBotHeader: true,
+      isTerminal: false,
+      empty: true,
+      workspace: '/Users/alice',
+      files: openFiles,
+      filesOpener: opener,
+      stage,
+    }),
+    {
+      workspace: undefined,
+      files: undefined,
+      filesOpener: undefined,
+      stage,
+    },
+  );
+
+  // Terminal TUI still hides Stage toggle for Bot.
+  assert.deepEqual(
+    resolveConversationHeaderWorkspace({
+      isBotHeader: true,
+      isTerminal: true,
       empty: false,
       workspace: '/Users/alice',
       files: openFiles,

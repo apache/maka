@@ -648,14 +648,15 @@ export function createResources(
   const openStageUriInScope = (uri: string, targetScope: StageScope): boolean => {
     const rt = options.runtime;
     if (!rt) return false;
-    const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri);
+    const trimmed = uri.trim();
+    const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed);
     if (!match) return false;
     const contribution = rt.stageForScheme(match[1].toLowerCase());
     if (!contribution || contribution.declaration.kind !== 'stage') return false;
-    const tabKey = contribution.declaration.singleton ? contribution.id : uri;
+    const tabKey = contribution.declaration.singleton ? contribution.id : trimmed;
     return openPluginStageInScope(contribution, targetScope, {
       tabKey,
-      params: { uri },
+      params: { uri: trimmed },
       sessionId: targetScope.kind === 'session' ? targetScope.sessionId : null,
     });
   };
@@ -663,12 +664,13 @@ export function createResources(
   const openStageUri = (uri: string, sessionId?: string | null): boolean => {
     const rt = options.runtime;
     if (!rt) return false;
-    const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri);
+    const trimmed = uri.trim();
+    const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed);
     if (!match) return false;
     const contribution = rt.stageForScheme(match[1].toLowerCase());
     if (!contribution || contribution.declaration.kind !== 'stage') return false;
-    const tabKey = contribution.declaration.singleton ? contribution.id : uri;
-    return openPluginStage(contribution, { tabKey, params: { uri }, sessionId });
+    const tabKey = contribution.declaration.singleton ? contribution.id : trimmed;
+    return openPluginStage(contribution, { tabKey, params: { uri: trimmed }, sessionId });
   };
 
   const openFileRaw = (
