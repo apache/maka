@@ -584,7 +584,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commandcode_verify_attaches_session_id_and_rejects_conflicting_custom_header() {
+    async fn commandcode_verify_attaches_session_id_and_preserves_custom_session_id_header() {
         let commandcode = definition("commandcode");
         let connection = Connection {
             id: "commandcode-conn".into(),
@@ -623,8 +623,8 @@ mod tests {
                 .unwrap();
         }
 
-        // Custom CommandCode-Session-Id conflicts with the provider-managed header just like runtime.
-        let conflict = commandcode
+        // A saved custom CommandCode-Session-Id continues to work and overrides the generated probe id.
+        commandcode
             .verify(
                 Verification {
                     connection: connection.clone(),
@@ -639,8 +639,45 @@ mod tests {
                 },
                 context(),
             )
+            .await
+            .unwrap();
+
+        // Conflicting duplicate custom keys and conflicting auth headers are still rejected.
+        let duplicate_custom = commandcode
+            .verify(
+                Verification {
+                    connection: connection.clone(),
+                    credential: credential.clone(),
+                    request_headers: BTreeMap::from([
+                        ("CommandCode-Session-Id".into(), "custom-a".into()),
+                        ("commandcode-session-id".into(), "custom-b".into()),
+                    ]),
+                    model: ModelInfo::new("openai/gpt-5"),
+                    overrides: None,
+                    request_body_overlay: None,
+                },
+                context(),
+            )
             .await;
-        assert!(matches!(conflict, Err(Error::Invalid(_))));
+        assert!(matches!(duplicate_custom, Err(Error::Invalid(_))));
+
+        let auth_conflict = commandcode
+            .verify(
+                Verification {
+                    connection: connection.clone(),
+                    credential: credential.clone(),
+                    request_headers: BTreeMap::from([(
+                        "Authorization".into(),
+                        "Bearer sk-other".into(),
+                    )]),
+                    model: ModelInfo::new("openai/gpt-5"),
+                    overrides: None,
+                    request_body_overlay: None,
+                },
+                context(),
+            )
+            .await;
+        assert!(matches!(auth_conflict, Err(Error::Invalid(_))));
 
         // Other providers do not receive a commandcode-session-id header during verify.
         let openai = definition("openai");
@@ -667,7 +704,7 @@ mod tests {
             .unwrap();
 
         let requests = transport.requests.lock().unwrap();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
 
         let first_id = requests[0]
             .headers
@@ -685,8 +722,24 @@ mod tests {
         assert!(first_id.bytes().all(|b| (0x20..=0x7e).contains(&b)));
         assert_ne!(first_id, second_id);
 
+        let custom_id = requests[2]
+            .headers
+            .iter()
+            .find(|(k, _)| k == "commandcode-session-id")
+            .map(|(_, v)| v.as_str())
+            .expect("custom CommandCode-Session-Id must be preserved");
+        assert_eq!(custom_id, "custom-cc-session");
+        assert_eq!(
+            requests[2]
+                .headers
+                .iter()
+                .find(|(k, _)| k == "authorization")
+                .map(|(_, v)| v.as_str()),
+            Some("Bearer sk-cc-test")
+        );
+
         assert!(
-            !requests[2]
+            !requests[3]
                 .headers
                 .iter()
                 .any(|(k, _)| k == "commandcode-session-id")

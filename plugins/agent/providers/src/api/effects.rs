@@ -61,7 +61,10 @@ pub(super) async fn verify(
         ProviderKind::Anthropic => HeaderAuth::Anthropic,
         _ => HeaderAuth::Bearer,
     };
-    let credentials = if provider.id == "commandcode" {
+    let has_custom_session_id = request.request_headers.keys().any(|name| {
+        name.eq_ignore_ascii_case(super::authentication::COMMANDCODE_SESSION_ID_HEADER)
+    });
+    let credentials = if provider.id == "commandcode" && !has_custom_session_id {
         let probe_session = commandcode_verify_session_id(&request.connection.id);
         super::authentication::authorize_commandcode(
             provider.facts.auth_kind,
