@@ -88500,6 +88500,25 @@ export const contracts: {
               remoteModelSharing: {
                 $ref: '#/$defs/RemoteModelSharingPolicy',
               },
+              dictation: {
+                $ref: '#/$defs/DictationPolicy',
+              },
+              dictationChoices: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsDictationChoice',
+                },
+              },
+              dictationResolved: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/SettingsDictationResolved',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
             },
             additionalProperties: false,
             required: [
@@ -88523,6 +88542,9 @@ export const contracts: {
               'imageGenerationResolved',
               'storageLifecycle',
               'remoteModelSharing',
+              'dictation',
+              'dictationChoices',
+              'dictationResolved',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -88815,6 +88837,243 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['enabled', 'allowCoLocated', 'shareExternalAgents'],
+              },
+              DictationPolicy: {
+                type: 'object',
+                properties: {
+                  target: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/DictationTarget',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  allowLoopback: {
+                    type: 'boolean',
+                  },
+                  language: {
+                    type: ['string', 'null'],
+                  },
+                  prompt: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              DictationTarget: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'connection',
+                      },
+                      connectionId: {
+                        type: 'string',
+                      },
+                      protocol: {
+                        $ref: '#/$defs/DictationProtocol',
+                      },
+                      model: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'protocol'],
+                  },
+                ],
+              },
+              DictationProtocol: {
+                type: 'string',
+                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+              },
+              SettingsDictationChoice: {
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                  },
+                  providerName: {
+                    type: 'string',
+                  },
+                  basis: {
+                    $ref: '#/$defs/ConnectionVersionBasis',
+                  },
+                  supportedProtocols: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/DictationProtocol',
+                    },
+                  },
+                  defaultProtocol: {
+                    $ref: '#/$defs/DictationProtocol',
+                  },
+                  defaultModel: {
+                    type: ['string', 'null'],
+                  },
+                  backendKind: {
+                    $ref: '#/$defs/DictationBackendKind',
+                  },
+                  executionSite: {
+                    $ref: '#/$defs/DictationExecutionSite',
+                  },
+                  audioDestination: {
+                    $ref: '#/$defs/DictationAudioDestination',
+                  },
+                  recognitionMode: {
+                    $ref: '#/$defs/DictationRecognitionMode',
+                  },
+                  isLoopback: {
+                    type: 'boolean',
+                  },
+                  endpointHost: {
+                    type: ['string', 'null'],
+                  },
+                  hasCredential: {
+                    type: 'boolean',
+                  },
+                  apiKeyRequired: {
+                    type: 'boolean',
+                  },
+                  ready: {
+                    type: 'boolean',
+                  },
+                  blockedReason: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'name',
+                  'providerName',
+                  'basis',
+                  'supportedProtocols',
+                  'defaultProtocol',
+                  'defaultModel',
+                  'backendKind',
+                  'executionSite',
+                  'audioDestination',
+                  'recognitionMode',
+                  'isLoopback',
+                  'endpointHost',
+                  'hasCredential',
+                  'apiKeyRequired',
+                  'ready',
+                  'blockedReason',
+                ],
+              },
+              ConnectionVersionBasis: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['connectionId', 'revision'],
+              },
+              DictationBackendKind: {
+                type: 'string',
+                enum: ['connection'],
+              },
+              DictationExecutionSite: {
+                type: 'string',
+                enum: ['settings_host'],
+              },
+              DictationAudioDestination: {
+                type: 'string',
+                enum: ['host_loopback', 'remote_endpoint'],
+              },
+              DictationRecognitionMode: {
+                type: 'string',
+                enum: ['batch'],
+              },
+              SettingsDictationResolved: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: ['string', 'null'],
+                  },
+                  providerName: {
+                    type: ['string', 'null'],
+                  },
+                  basis: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ConnectionVersionBasis',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  protocol: {
+                    $ref: '#/$defs/DictationProtocol',
+                  },
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  backendKind: {
+                    $ref: '#/$defs/DictationBackendKind',
+                  },
+                  executionSite: {
+                    $ref: '#/$defs/DictationExecutionSite',
+                  },
+                  audioDestination: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/DictationAudioDestination',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  recognitionMode: {
+                    $ref: '#/$defs/DictationRecognitionMode',
+                  },
+                  isLoopback: {
+                    type: 'boolean',
+                  },
+                  endpointHost: {
+                    type: ['string', 'null'],
+                  },
+                  ready: {
+                    type: 'boolean',
+                  },
+                  blockedReason: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'connectionId',
+                  'name',
+                  'providerName',
+                  'basis',
+                  'protocol',
+                  'model',
+                  'backendKind',
+                  'executionSite',
+                  'audioDestination',
+                  'recognitionMode',
+                  'isLoopback',
+                  'endpointHost',
+                  'ready',
+                  'blockedReason',
+                ],
               },
             },
           },
@@ -94717,7 +94976,26 @@ export const contracts: {
               },
               audio: {
                 type: 'string',
-                maxLength: 5400000,
+                maxLength: 34952536,
+              },
+              protocol: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/DictationProtocol',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              model: {
+                type: ['string', 'null'],
+              },
+              language: {
+                type: ['string', 'null'],
+              },
+              prompt: {
+                type: ['string', 'null'],
               },
             },
             additionalProperties: false,
@@ -94737,6 +95015,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['connectionId', 'revision'],
+              },
+              DictationProtocol: {
+                type: 'string',
+                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
               },
             },
           },
@@ -95426,6 +95708,20 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'value'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'dictation',
+                      },
+                      value: {
+                        $ref: '#/$defs/DictationPolicy',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'value'],
+                  },
                 ],
               },
               MessagePredictionSettings: {
@@ -95685,6 +95981,59 @@ export const contracts: {
                   },
                 },
                 additionalProperties: false,
+              },
+              DictationPolicy: {
+                type: 'object',
+                properties: {
+                  target: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/DictationTarget',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  allowLoopback: {
+                    type: 'boolean',
+                  },
+                  language: {
+                    type: ['string', 'null'],
+                  },
+                  prompt: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              DictationTarget: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'connection',
+                      },
+                      connectionId: {
+                        type: 'string',
+                      },
+                      protocol: {
+                        $ref: '#/$defs/DictationProtocol',
+                      },
+                      model: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'protocol'],
+                  },
+                ],
+              },
+              DictationProtocol: {
+                type: 'string',
+                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
               },
             },
           },
@@ -98315,6 +98664,25 @@ export const contracts: {
               remoteModelSharing: {
                 $ref: '#/$defs/RemoteModelSharingPolicy',
               },
+              dictation: {
+                $ref: '#/$defs/DictationPolicy',
+              },
+              dictationChoices: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsDictationChoice',
+                },
+              },
+              dictationResolved: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/SettingsDictationResolved',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
             },
             additionalProperties: false,
             required: [
@@ -98338,6 +98706,9 @@ export const contracts: {
               'imageGenerationResolved',
               'storageLifecycle',
               'remoteModelSharing',
+              'dictation',
+              'dictationChoices',
+              'dictationResolved',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -98630,6 +99001,243 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['enabled', 'allowCoLocated', 'shareExternalAgents'],
+              },
+              DictationPolicy: {
+                type: 'object',
+                properties: {
+                  target: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/DictationTarget',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  allowLoopback: {
+                    type: 'boolean',
+                  },
+                  language: {
+                    type: ['string', 'null'],
+                  },
+                  prompt: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              DictationTarget: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'connection',
+                      },
+                      connectionId: {
+                        type: 'string',
+                      },
+                      protocol: {
+                        $ref: '#/$defs/DictationProtocol',
+                      },
+                      model: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'protocol'],
+                  },
+                ],
+              },
+              DictationProtocol: {
+                type: 'string',
+                enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+              },
+              SettingsDictationChoice: {
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                  },
+                  providerName: {
+                    type: 'string',
+                  },
+                  basis: {
+                    $ref: '#/$defs/ConnectionVersionBasis',
+                  },
+                  supportedProtocols: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/DictationProtocol',
+                    },
+                  },
+                  defaultProtocol: {
+                    $ref: '#/$defs/DictationProtocol',
+                  },
+                  defaultModel: {
+                    type: ['string', 'null'],
+                  },
+                  backendKind: {
+                    $ref: '#/$defs/DictationBackendKind',
+                  },
+                  executionSite: {
+                    $ref: '#/$defs/DictationExecutionSite',
+                  },
+                  audioDestination: {
+                    $ref: '#/$defs/DictationAudioDestination',
+                  },
+                  recognitionMode: {
+                    $ref: '#/$defs/DictationRecognitionMode',
+                  },
+                  isLoopback: {
+                    type: 'boolean',
+                  },
+                  endpointHost: {
+                    type: ['string', 'null'],
+                  },
+                  hasCredential: {
+                    type: 'boolean',
+                  },
+                  apiKeyRequired: {
+                    type: 'boolean',
+                  },
+                  ready: {
+                    type: 'boolean',
+                  },
+                  blockedReason: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'name',
+                  'providerName',
+                  'basis',
+                  'supportedProtocols',
+                  'defaultProtocol',
+                  'defaultModel',
+                  'backendKind',
+                  'executionSite',
+                  'audioDestination',
+                  'recognitionMode',
+                  'isLoopback',
+                  'endpointHost',
+                  'hasCredential',
+                  'apiKeyRequired',
+                  'ready',
+                  'blockedReason',
+                ],
+              },
+              ConnectionVersionBasis: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['connectionId', 'revision'],
+              },
+              DictationBackendKind: {
+                type: 'string',
+                enum: ['connection'],
+              },
+              DictationExecutionSite: {
+                type: 'string',
+                enum: ['settings_host'],
+              },
+              DictationAudioDestination: {
+                type: 'string',
+                enum: ['host_loopback', 'remote_endpoint'],
+              },
+              DictationRecognitionMode: {
+                type: 'string',
+                enum: ['batch'],
+              },
+              SettingsDictationResolved: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: ['string', 'null'],
+                  },
+                  providerName: {
+                    type: ['string', 'null'],
+                  },
+                  basis: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ConnectionVersionBasis',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  protocol: {
+                    $ref: '#/$defs/DictationProtocol',
+                  },
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  backendKind: {
+                    $ref: '#/$defs/DictationBackendKind',
+                  },
+                  executionSite: {
+                    $ref: '#/$defs/DictationExecutionSite',
+                  },
+                  audioDestination: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/DictationAudioDestination',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  recognitionMode: {
+                    $ref: '#/$defs/DictationRecognitionMode',
+                  },
+                  isLoopback: {
+                    type: 'boolean',
+                  },
+                  endpointHost: {
+                    type: ['string', 'null'],
+                  },
+                  ready: {
+                    type: 'boolean',
+                  },
+                  blockedReason: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'connectionId',
+                  'name',
+                  'providerName',
+                  'basis',
+                  'protocol',
+                  'model',
+                  'backendKind',
+                  'executionSite',
+                  'audioDestination',
+                  'recognitionMode',
+                  'isLoopback',
+                  'endpointHost',
+                  'ready',
+                  'blockedReason',
+                ],
               },
             },
           },

@@ -1947,6 +1947,17 @@ export type ImageGenerationPolicy =
       connectionId: string;
       modelId: string;
     };
+export type DictationTarget = {
+  kind: 'connection';
+  connectionId: string;
+  protocol: DictationProtocol;
+  model?: string | null;
+};
+export type DictationProtocol = 'deepseek_tools_asr' | 'openai_audio_transcriptions';
+export type DictationBackendKind = 'connection';
+export type DictationExecutionSite = 'settings_host';
+export type DictationAudioDestination = 'host_loopback' | 'remote_endpoint';
+export type DictationRecognitionMode = 'batch';
 export type ProxyProtocol = 'http' | 'https' | 'socks5';
 export type CredentialLocator =
   | {
@@ -2043,6 +2054,10 @@ export type SettingsPreferencesMutation =
   | {
       kind: 'remote_model_sharing';
       value: RemoteModelSharingPolicy;
+    }
+  | {
+      kind: 'dictation';
+      value: DictationPolicy;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -7553,6 +7568,9 @@ export interface SettingsAssistantPreferences {
   imageGenerationResolved?: SettingsImageGenerationChoice | null;
   storageLifecycle: StorageLifecyclePolicy;
   remoteModelSharing: RemoteModelSharingPolicy;
+  dictation: DictationPolicy;
+  dictationChoices: SettingsDictationChoice[];
+  dictationResolved?: SettingsDictationResolved | null;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -7600,6 +7618,50 @@ export interface RemoteModelSharingPolicy {
   enabled?: boolean;
   allowCoLocated?: boolean;
   shareExternalAgents?: boolean;
+}
+export interface DictationPolicy {
+  target?: DictationTarget | null;
+  allowLoopback?: boolean;
+  language?: string | null;
+  prompt?: string | null;
+}
+export interface SettingsDictationChoice {
+  name: string;
+  providerName: string;
+  basis: ConnectionVersionBasis;
+  supportedProtocols: DictationProtocol[];
+  defaultProtocol: DictationProtocol;
+  defaultModel?: string | null;
+  backendKind: DictationBackendKind;
+  executionSite: DictationExecutionSite;
+  audioDestination: DictationAudioDestination;
+  recognitionMode: DictationRecognitionMode;
+  isLoopback: boolean;
+  endpointHost?: string | null;
+  hasCredential: boolean;
+  apiKeyRequired: boolean;
+  ready: boolean;
+  blockedReason?: string | null;
+}
+export interface ConnectionVersionBasis {
+  connectionId: string;
+  revision: number;
+}
+export interface SettingsDictationResolved {
+  connectionId: string;
+  name?: string | null;
+  providerName?: string | null;
+  basis?: ConnectionVersionBasis | null;
+  protocol: DictationProtocol;
+  model?: string | null;
+  backendKind: DictationBackendKind;
+  executionSite: DictationExecutionSite;
+  audioDestination?: DictationAudioDestination | null;
+  recognitionMode: DictationRecognitionMode;
+  isLoopback: boolean;
+  endpointHost?: string | null;
+  ready: boolean;
+  blockedReason?: string | null;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;
@@ -7756,10 +7818,6 @@ export interface SettingsUpdateModelSettings {
   modelId: string;
   tools: SettingsModelToolPreferences;
   limits: SettingsModelLimits;
-}
-export interface ConnectionVersionBasis {
-  connectionId: string;
-  revision: number;
 }
 export interface SettingsConnectionSummary {
   /**

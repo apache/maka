@@ -37,8 +37,16 @@ pub struct DictationConnection {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DictationInput {
     pub connection: ConnectionVersionBasis,
-    #[schemars(length(max = 5400000))]
+    #[schemars(length(max = 34952536))]
     pub audio: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<maka_agent_facts::configuration::policy::DictationProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
