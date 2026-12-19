@@ -103,6 +103,17 @@ pub(crate) fn ui_sets() -> Vec<nsh_core::element::Registry> {
         })
 }
 
+/// What this host offers the signed packages it runs: the host profile
+/// ([`nsh_engine::host_profile()`]) of the UI sets its engines serve
+/// ([`set_ui_sets`]). A launcher choosing a package
+/// (`nsh_engine::updates::launch`) or verifying one
+/// (`nsh_engine::load_package`) passes it, so a package needing a Rust
+/// nshm or a runtime part this build lacks is refused before it runs.
+#[cfg(feature = "js")]
+pub fn host_profile() -> nsh_engine::package::HostProfile {
+    nsh_engine::host_profile(&ui_sets())
+}
+
 /// What [`run_app`] runs.
 #[derive(Debug)]
 #[allow(
@@ -268,6 +279,13 @@ pub struct AppOptions {
     /// it (the development host's `--background`); the test agent's input
     /// goes to the window directly. False by default.
     pub background: bool,
+    /// Runs [`run_app`]'s app with nothing of it on the screen: its windows
+    /// and what the system opens for it (message boxes, menus, file dialogs)
+    /// are drawn and answer input as shown ones do, but DWM keeps them off
+    /// the screen, the taskbar and Alt+Tab. Implies [`Self::background`].
+    /// `nsh test --target windows --headless` sets it (the development
+    /// host's `--headless`). False by default.
+    pub headless: bool,
 }
 
 impl Default for AppOptions {
@@ -299,6 +317,7 @@ impl Default for AppOptions {
             login_item: false,
             host: nsh_engine::HostChannel::default(),
             background: false,
+            headless: false,
         }
     }
 }
@@ -537,7 +556,7 @@ impl AppView {
             cache: options.cache.clone(),
             storage: options.storage.clone(),
             clock: Default::default(),
-            context: self.root_context(),
+            context: nsh_engine::desktop_context(self.surface.standalone.get()),
             pinned: Default::default(),
             clipboard: None,
             host: options.host.clone(),
@@ -635,6 +654,33 @@ impl AppView {
         self.surface.native.components().register(name, factory);
     }
 
+    /// The embedding app's appearance, which stands in for the system's:
+    /// [`Appearance::Light`] or [`Appearance::Dark`] (the host's own light
+    /// or dark mode), or [`Appearance::System`] to follow the system's
+    /// again, at once and for every app loaded later. An appearance the app
+    /// sets itself (`nsh.json` `"appearance"`, `setColorScheme`) still wins,
+    /// as it does over the system's.
+    pub fn set_appearance(&self, appearance: Appearance) {
+        self.surface.host_dark.set(match appearance {
+            Appearance::Light => Some(false),
+            Appearance::Dark => Some(true),
+            Appearance::System => None,
+        });
+        crate::system::host_environment_changed(&self.surface);
+    }
+
+    /// Development: loads the app from a `nsh dev` server (`ws://host:port/ws`)
+    /// and loads it again on every rebuild (in place when it can: hot
+    /// updates), with the dev server's assets, and build and runtime errors
+    /// shown over the app (Ctrl+R or F5 loads the latest build again). Its
+    /// logs reach the developer's terminal once the embedding app installed
+    /// [`crate::dev::init_logging`]. Connecting again replaces the session;
+    /// dropping the view ends it.
+    #[cfg(feature = "dev")]
+    pub fn connect_dev_server(self: &Rc<Self>, url: impl Into<String>) {
+        crate::dev::start(self, url.into());
+    }
+
     /// The embedding app's locale, which stands in for the user's: what
     /// `Intl` formats for by default and what `locale()` (`nsh/device`) and
     /// Rust components' `locale()` read, at once and for every app loaded
@@ -667,6 +713,24 @@ impl AppView {
     pub fn set_font_weight_offset(&self, offset: Option<i16>) {
         let mut host = self.surface.host_environment.get();
         host.font_weight_offset = offset;
+        self.surface.host_environment.set(host);
+        crate::system::host_environment_changed(&self.surface);
+    }
+
+    /// Draws the app `scale` times as large as the platform's points (1.0,
+    /// the default: as large), as an app's interface zoom does: text,
+    /// spacing, sizes, radii, borders, shadows, images and icons grow
+    /// together, on whole device pixels. The app keeps laying out in its
+    /// own points, in a window `scale` times smaller: `windowSize()` and
+    /// breakpoints follow, as a browser's do under its zoom, and with
+    /// [`AppView::set_font_scale`] text grows by both. Held to 0.5–3; a
+    /// value that is not finite and positive is 1.0. Views keep their
+    /// state, focus and scroll positions; it applies at once and to every
+    /// app loaded later. System UI (menus, alerts, pickers) keeps the
+    /// system's size.
+    pub fn set_ui_scale(&self, scale: f32) {
+        let mut host = self.surface.host_environment.get();
+        host.ui_scale = Some(scale);
         self.surface.host_environment.set(host);
         crate::system::host_environment_changed(&self.surface);
     }
@@ -947,8 +1011,11 @@ fn run_on_this_thread(
     on_active: Option<ActivationHandler>,
 ) -> std::process::ExitCode {
     STANDALONE.set(true);
-    if options.background {
+    if options.background || options.headless {
         crate::window::run_in_background();
+    }
+    if options.headless {
+        crate::headless::enable();
     }
     // SAFETY: process setup before any window exists: per-monitor DPI
     // (points stay sharp on every monitor) and an OLE apartment for the
@@ -1021,6 +1088,11 @@ fn run_on_this_thread(
         }
     };
     view.surface.standalone.set(true);
+    {
+        let mut env = view.surface.environment.get();
+        env.media_session = true;
+        view.surface.environment.set(env);
+    }
     crate::linking::launch(view.surface());
     *view.surface.on_activation.borrow_mut() = on_active;
     RUNNING_VIEW.with(|running| *running.borrow_mut() = Rc::downgrade(&view));
@@ -1155,9 +1227,13 @@ pub fn debug_output(text: &str) {
     unsafe { OutputDebugStringW(&HSTRING::from(text)) };
 }
 
-/// Shows `message` in an error box (a windowed program has no console).
+/// Shows `message` in an error box (a windowed program has no console). A
+/// headless app only logs it: nobody would see the box it waits in.
 pub fn fatal_error(message: &str) {
     log::error!("{message}");
+    if crate::headless::is_enabled() {
+        return;
+    }
     // SAFETY: valid strings; no owner window.
     unsafe {
         MessageBoxW(
@@ -1185,6 +1261,37 @@ mod tests {
                 GetWindowLongPtrW(hwnd, GWL_STYLE) as u32,
                 GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
             )
+        }
+    }
+
+    /// The embedding app's appearance stands in for the system's, and the
+    /// app's own still wins over it.
+    #[test]
+    fn host_appearance_stands_in_for_the_system_under_the_apps_own() {
+        use nsh_core::platform::ColorScheme;
+        let view = AppView::new(None, AppOptions::default()).unwrap();
+        let surface = view.surface().clone();
+        let scheme = || surface.environment.get().color_scheme;
+        view.set_appearance(Appearance::Dark);
+        assert_eq!(scheme(), ColorScheme::Dark);
+        view.set_appearance(Appearance::Light);
+        assert_eq!(scheme(), ColorScheme::Light);
+        // The app's own appearance wins over the host's.
+        crate::system::set_appearance(&surface, Appearance::Dark);
+        assert_eq!(scheme(), ColorScheme::Dark);
+        view.set_appearance(Appearance::Light);
+        assert_eq!(scheme(), ColorScheme::Dark);
+        // Under "system" the host's again.
+        crate::system::set_appearance(&surface, Appearance::System);
+        assert_eq!(scheme(), ColorScheme::Light);
+        view.set_appearance(Appearance::Dark);
+        assert_eq!(scheme(), ColorScheme::Dark);
+        assert_eq!(surface.host_dark.get(), Some(true));
+        view.set_appearance(Appearance::System);
+        assert_eq!(surface.host_dark.get(), None);
+        // SAFETY: the view's own window.
+        unsafe {
+            let _ = DestroyWindow(view.hwnd());
         }
     }
 

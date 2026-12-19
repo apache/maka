@@ -483,12 +483,7 @@ impl Painter<'_> {
                     (1..255).contains(&(own.0 & 255)) && !holds_text(self.tree, view)
                 }
         });
-        let Some(view) = self
-            .tree
-            .views
-            .get_mut(id as usize)
-            .and_then(Option::as_mut)
-        else {
+        let Some(view) = self.tree.views.get_mut(id as usize).map(Box::as_mut) else {
             return;
         };
         let opacity = opacity
@@ -744,6 +739,7 @@ impl Painter<'_> {
             .scroll
             .as_ref()
             .map_or_else(Point::default, |scroll| scroll.origin());
+        view.geometry_index = self.geometry.len();
         self.geometry.push(Geometry {
             id,
             bounds,
@@ -1723,11 +1719,11 @@ fn is_braille(c: char) -> bool {
 }
 
 fn focus_pane(tree: &Mounter) -> Option<NodeId> {
-    let focused = tree.views.iter().position(|view| {
-        view.as_ref()
-            .is_some_and(|view| view.states & state::FOCUSED != 0)
-    })?;
-    let mut at = tree.get(focused as NodeId)?.parent;
+    let (_, focused) = tree
+        .views
+        .iter()
+        .find(|(_, view)| view.states & state::FOCUSED != 0)?;
+    let mut at = focused.parent;
     while let Some(id) = at {
         let view = tree.get(id)?;
         let lined = view

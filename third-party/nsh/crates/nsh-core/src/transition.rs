@@ -22,6 +22,12 @@
 //! typesets it again. iOS, whose other transitions are Core Animation's,
 //! steps the same [`TextColor`] on a display link of its own.
 //!
+//! A shared element's move (`MountItem::FrameContent`) also says how the
+//! view's children follow the frame while it moves: clipped to it
+//! ([`Live::clips_content`]), and maybe scaled to it
+//! ([`Live::content_scale`]), which the backend applies where it clips and
+//! places the children.
+//!
 //! Appearing / disappearing views and keyframes do not touch the style:
 //! they multiply the opacity ([`Live::opacity`]) and add a transform to the
 //! style's ([`Live::extra`]), which the backend applies in its own matrix
@@ -33,8 +39,8 @@ use std::sync::Arc;
 
 use crate::{
     AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Effects, Filter, Gradient,
-    KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, Points, Transform,
-    TransformKind, Transition, TransitionProps, ViewStyle,
+    KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, Points,
+    SharedResize, Transform, TransformKind, Transition, TransitionProps, ViewStyle,
     animation::first_frame_stall,
     geometry::{Percentage, Point, Radians, Size, deg},
 };
@@ -275,7 +281,38 @@ impl Live {
             from,
             to,
             timing: Timing::layout(&t),
+            content: None,
         });
+    }
+
+    /// The frame move just started ([`Live::move_frame`]) is a shared
+    /// element's (`MountItem::FrameContent`): until it ends, the view's
+    /// children are clipped to its moving bounds ([`Live::clips_content`]),
+    /// and with [`SharedResize::Scale`] drawn scaled from `size`, the size
+    /// they are laid out at, to them ([`Live::content_scale`]). Nothing
+    /// without a frame move.
+    pub fn follow_content(&mut self, resize: SharedResize, size: Size<Points>) {
+        if let Some(track) = &mut self.frame {
+            track.content = Some((resize, size));
+        }
+    }
+
+    /// True while a shared element's move clips the view's children to its
+    /// bounds, whatever its `overflow` says ([`Live::follow_content`]).
+    pub fn clips_content(&self) -> bool {
+        self.frame.as_ref().is_some_and(|t| t.content.is_some())
+    }
+
+    /// While a shared element's move scales the view's children
+    /// ([`SharedResize::Scale`]): their scale and where their top left
+    /// corner goes in the view, at its frame size `size` (the current one),
+    /// as [`SharedResize::scale_to`] places them. Applied after their own
+    /// place and transforms, before the view's.
+    pub fn content_scale(&self, size: Size<Points>) -> Option<(f32, Point<Points>)> {
+        match self.frame.as_ref()?.content? {
+            (SharedResize::Scale, content) => SharedResize::scale_to(content, size),
+            _ => None,
+        }
     }
 
     /// Stops a running style transition.
@@ -886,6 +923,9 @@ struct FrameTrack {
     from: Bounds<Points>,
     to: Bounds<Points>,
     timing: Timing,
+    /// A shared element's move: how its content follows the frame, and
+    /// the size it is laid out at ([`Live::follow_content`]).
+    content: Option<(SharedResize, Size<Points>)>,
 }
 
 struct StyleTrack {
@@ -1036,6 +1076,32 @@ fn pure_2d_translation(t: &Transform) -> Option<(f32, f32)> {
     Some((tx, ty))
 }
 
+/// Interpolates `TransformKind::Perspective` in reciprocal space (`-1 / d` is
+/// linear), which is what CSS Transforms 2's matrix interpolation gives for
+/// `perspective()` (§14, §13.1.2), with `none` / `0.0` at `1 / d = 0`.
+/// Interpolating `d` linearly from `0.0` produces `d = to * t`, shrinking the
+/// camera distance toward zero at the start or end of a transition and
+/// exploding or inverting 3D projections.
+fn lerp_perspective(a: f32, b: f32, t: f32) -> f32 {
+    if a == b || t == 0.0 {
+        return a;
+    }
+    if t == 1.0 {
+        return b;
+    }
+    let finite = |v: f32| if v > 0.0 && v.is_finite() { v } else { 0.0 };
+    let (a, b) = (finite(a), finite(b));
+    let pa = if a > 0.0 { 1.0 / f64::from(a) } else { 0.0 };
+    let pb = if b > 0.0 { 1.0 / f64::from(b) } else { 0.0 };
+    let p = pa + (pb - pa) * f64::from(t);
+    if p > 0.0 {
+        let d = (1.0 / p) as f32;
+        if d.is_finite() { d } else { 0.0 }
+    } else {
+        0.0
+    }
+}
+
 /// Interpolates transform lists entry by entry when their kinds match (an
 /// empty list stands for the identity of the other); `None` when they
 /// cannot be interpolated and the new list applies at once.
@@ -1050,7 +1116,12 @@ fn lerp_transform(a: &Transform, b: &Transform, t: f32) -> Option<Transform> {
     for (i, op) in kinds.iter().enumerate() {
         let va = ao.get(i).map_or(op.kind.identity(), |o| o.value);
         let vb = bo.get(i).map_or(op.kind.identity(), |o| o.value);
-        out.push(op.kind, lerp(va, vb, t));
+        let v = if op.kind == TransformKind::Perspective {
+            lerp_perspective(va, vb, t)
+        } else {
+            lerp(va, vb, t)
+        };
+        out.push(op.kind, v);
     }
     Some(out)
 }
@@ -1301,6 +1372,58 @@ mod tests {
             .set("transitionTimingFunction", crate::StyleValue::Str("linear"))
             .unwrap();
         Box::new(style.view)
+    }
+
+    #[test]
+    fn a_shared_move_clips_and_scales_its_content_until_it_settles() {
+        let from = Bounds::new(
+            point(Points(0.0), Points(0.0)),
+            size(Points(120.0), Points(80.0)),
+        );
+        let to = Bounds::new(
+            point(Points(200.0), Points(0.0)),
+            size(Points(340.0), Points(400.0)),
+        );
+        let mut live = Live::default();
+        // Without a frame move it does nothing.
+        live.follow_content(SharedResize::Scale, to.size);
+        assert!(!live.clips_content());
+        live.move_frame(from, to, LayoutTransition::new(LayoutCurve::Linear, 100.0));
+        assert!(
+            !live.clips_content(),
+            "a plain layout animation does not clip"
+        );
+        live.follow_content(SharedResize::Scale, to.size);
+        assert!(live.clips_content());
+        let (mut frame, mut style) = (from, Box::default());
+        live.step(0.0, &mut frame, &mut style);
+        live.step(50.0, &mut frame, &mut style);
+        // Halfway: 230 × 240, the content (340 × 400) scaled to its width
+        // and centered.
+        assert_eq!(frame.size, size(Points(230.0), Points(240.0)));
+        let (k, at) = live.content_scale(frame.size).unwrap();
+        assert!(close(k, 230.0 / 340.0));
+        assert!(close(at.x.0, 0.0));
+        assert!(close(at.y.0, (240.0 - 400.0 * k) / 2.0));
+        assert!(live.step(100.0, &mut frame, &mut style).finished);
+        assert_eq!(frame, to);
+        assert!(!live.clips_content(), "the content shows as its style says");
+        assert_eq!(live.content_scale(frame.size), None);
+    }
+
+    #[test]
+    fn a_clipping_shared_move_does_not_scale() {
+        let (mut live, from) = glide(100.0);
+        live.follow_content(SharedResize::Clip, from.size);
+        assert!(live.clips_content());
+        assert_eq!(live.content_scale(size(Points(50.0), Points(50.0))), None);
+        // A move without content replaces it.
+        live.move_frame(
+            from,
+            from,
+            LayoutTransition::new(LayoutCurve::Linear, 100.0),
+        );
+        assert!(!live.clips_content());
     }
 
     #[test]
@@ -1959,6 +2082,137 @@ mod tests {
         let mut c = Transform::IDENTITY;
         c.push(TransformKind::Rotate, 90.0);
         assert!(lerp_transform(&a, &c, 0.5).is_none());
+    }
+
+    #[test]
+    fn perspective_interpolates_reciprocally() {
+        let mut persp = Transform::IDENTITY;
+        persp.push(TransformKind::Perspective, 800.0);
+        persp.push(TransformKind::RotateY, 45.0);
+
+        // From identity (`d = ∞`, represented by 0.0): `a[11] = -1/d` ramps
+        // linearly from `0` to `-1/800` instead of shrinking `d` toward 0.
+        let at_0 = lerp_transform(&Transform::IDENTITY, &persp, 0.0).unwrap();
+        assert_eq!(at_0.ops()[0].value, 0.0);
+
+        let at_early = lerp_transform(&Transform::IDENTITY, &persp, 0.01).unwrap();
+        assert!(
+            (at_early.ops()[0].value - 80_000.0).abs() < 1.0,
+            "expected d = 800 / 0.01 = 80000, got {}",
+            at_early.ops()[0].value
+        );
+        let m_early = crate::Matrix::of(
+            TransformKind::Perspective,
+            f64::from(at_early.ops()[0].value),
+        );
+        assert!(
+            (m_early.0[11] - (-0.01_f64 / 800.0)).abs() < 1e-7,
+            "a[11] must be -0.01/800, got {}",
+            m_early.0[11]
+        );
+
+        let at_half = lerp_transform(&Transform::IDENTITY, &persp, 0.5).unwrap();
+        assert!(
+            close(at_half.ops()[0].value, 1600.0),
+            "expected d = 1600, got {}",
+            at_half.ops()[0].value
+        );
+
+        let at_1 = lerp_transform(&Transform::IDENTITY, &persp, 1.0).unwrap();
+        assert_eq!(at_1.ops()[0].value, 800.0);
+
+        // Two finite perspectives interpolate in 1/d: lerp(1/400, 1/1200, 0.5) = 1/600.
+        let mut p400 = Transform::IDENTITY;
+        p400.push(TransformKind::Perspective, 400.0);
+        let mut p1200 = Transform::IDENTITY;
+        p1200.push(TransformKind::Perspective, 1200.0);
+        let mid = lerp_transform(&p400, &p1200, 0.5).unwrap();
+        assert!(
+            (mid.ops()[0].value - 600.0).abs() < 1e-3,
+            "expected d = 600, got {}",
+            mid.ops()[0].value
+        );
+
+        // Equal finite perspectives preserve exact value without round-trip drift.
+        let mut p49 = Transform::IDENTITY;
+        p49.push(TransformKind::Perspective, 49.0);
+        assert_eq!(
+            lerp_transform(&p49, &p49, 0.37).unwrap().ops()[0].value,
+            49.0
+        );
+    }
+
+    #[test]
+    fn perspective_lerp_clamps_undershoot_and_overflow() {
+        let mut persp = Transform::IDENTITY;
+        persp.push(TransformKind::Perspective, 800.0);
+        let mut p400 = Transform::IDENTITY;
+        p400.push(TransformKind::Perspective, 400.0);
+
+        // Spring undershoot past identity clamps at 0.0 (identity), never negative.
+        let undershoot = lerp_transform(&Transform::IDENTITY, &persp, -0.05).unwrap();
+        assert_eq!(undershoot.ops()[0].value, 0.0);
+        let overshoot_past_none = lerp_transform(&p400, &Transform::IDENTITY, 1.2).unwrap();
+        assert_eq!(overshoot_past_none.ops()[0].value, 0.0);
+
+        // Spring overshoot past target stays smooth and finite.
+        let overshoot = lerp_transform(&Transform::IDENTITY, &persp, 1.1).unwrap();
+        assert!((overshoot.ops()[0].value - (800.0 / 1.1)).abs() < 1e-3);
+
+        // Subnormal t whose reciprocal overflows f32 falls back to identity (0.0), never inf.
+        let tiny = lerp_transform(&Transform::IDENTITY, &persp, 1e-38).unwrap();
+        assert!(tiny.ops()[0].value.is_finite() && tiny.ops()[0].value == 0.0);
+    }
+
+    #[test]
+    fn perspective_live_transition_ramps_projective_term_monotonically() {
+        // End-to-end Live transition (e.g. a child under `perspective-normal`
+        // transitioning from flat IDENTITY to composed parent perspective + rotateY):
+        // projective term `a[11] = -1/d` must ramp monotonically from 0 to -1/500.
+        let mut tilted_transform = Transform::IDENTITY;
+        for (kind, value) in [
+            (TransformKind::TranslateX, -40.0),
+            (TransformKind::TranslateY, -20.0),
+            (TransformKind::Perspective, 500.0),
+            (TransformKind::TranslateX, 40.0),
+            (TransformKind::TranslateY, 20.0),
+            (TransformKind::RotateY, 45.0),
+        ] {
+            tilted_transform.push(kind, value);
+        }
+        let make_style = |transform: Transform| ViewStyle {
+            transform,
+            transition: Some(Transition {
+                properties: TransitionProps(TransitionProps::TRANSFORM),
+                duration: 200.0,
+                delay: 0.0,
+                easing: [0.0, 0.0, 1.0, 1.0],
+                spring: None,
+            }),
+            ..ViewStyle::default()
+        };
+        let old = make_style(Transform::IDENTITY);
+        let mut style = Box::new(make_style(tilted_transform));
+        let mut live = Live::default();
+        live.restyle(restyle(&old, &mut style, false).expect("transform transitions"));
+        let mut frame = Bounds::default();
+        let mut prev_a11 = 0.0_f64;
+        for step_ms in [0.0, 2.0, 20.0, 100.0, 180.0, 200.0] {
+            live.step(step_ms, &mut frame, &mut style);
+            let p_op = style
+                .transform
+                .ops()
+                .iter()
+                .find(|op| op.kind == TransformKind::Perspective)
+                .expect("perspective op");
+            let a11 = crate::Matrix::of(TransformKind::Perspective, f64::from(p_op.value)).0[11];
+            assert!(
+                a11 <= prev_a11 + 1e-9 && a11 >= -1.0 / 500.0 - 1e-6,
+                "a[11] at {step_ms}ms must ramp monotonically in [-0.002, 0], got {a11} (prev {prev_a11})"
+            );
+            prev_a11 = a11;
+        }
+        assert!((prev_a11 - (-1.0 / 500.0)).abs() < 1e-6);
     }
 
     #[test]

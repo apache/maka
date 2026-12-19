@@ -42,6 +42,12 @@ pub struct ButtonProps {
     /// What it is for screen readers (default `"button"`: a link, a tab, a
     /// menu item, ...).
     pub role: Prop<Option<AccessibilityRole>>,
+    /// The app's state for screen readers, as a view's
+    /// `accessibilityState`: a toggle button's `pressed`, a radio's
+    /// `checked`. `selected`, `busy` and `hasPopup` are on when either the
+    /// prop or this says so; `expanded` given as a prop wins over this.
+    #[prop(default)]
+    pub accessibility_state: Prop<AccessibilityState>,
     /// How far outside its bounds presses still count, as a view's
     /// `hitSlop`: one number for every side, or the sides named (each left
     /// out 0). A small target (an icon) takes presses a finger lands near
@@ -82,12 +88,18 @@ pub fn Button(props: ButtonProps, cx: Scope<ButtonEvent>) -> impl IntoElement {
         .role(move || props.role.get().unwrap_or(AccessibilityRole::Button))
         .optional_label(props.accessibility_label)
         .optional_hint(props.accessibility_hint)
-        .accessibility_state(move || AccessibilityState {
-            selected: props.selected.get(),
-            busy: props.busy.get(),
-            expanded: props.expanded.get(),
-            has_popup: props.has_popup.get(),
-            ..AccessibilityState::default()
+        // The app's own state (a toggle button's `pressed`, a radio's
+        // `checked`) is kept beside the props': binding the props' alone
+        // dropped it whenever one of them changed.
+        .accessibility_state(move || {
+            let app = props.accessibility_state.get();
+            AccessibilityState {
+                selected: props.selected.get() || app.selected,
+                busy: props.busy.get() || app.busy,
+                expanded: props.expanded.get().or(app.expanded),
+                has_popup: props.has_popup.get() || app.has_popup,
+                ..app
+            }
         })
         .selected_style(props.selected_style)
         .hit_slop(props.hit_slop)

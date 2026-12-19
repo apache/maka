@@ -1,11 +1,9 @@
 //! The system's file dialogs and file manager for local paths: the open
-//! and save dialogs ([`OpenDialog`], [`SaveDialog`]; shown with
-//! [`crate::element::pick_paths`] and [`crate::element::pick_save_path`]),
-//! opening a file or folder in its default app, showing it in the file
-//! manager and moving it to the trash ([`crate::element::open_path`],
-//! [`crate::element::reveal_path`], [`crate::element::move_to_trash`]), as
-//! GPUI's `prompt_for_paths`, `prompt_for_new_path`, `open_with_system` and
-//! `reveal_path` are.
+//! and save dialogs ([`FileDialog`]; [`OpenDialog`] and [`SaveDialog`] are
+//! the requests it sends the platform), opening a file or folder in its default app, showing
+//! it in the file manager and moving it to the trash
+//! ([`crate::element::open_path`], [`crate::element::reveal_path`],
+//! [`crate::element::move_to_trash`]).
 //!
 //! Each request is a [`Command::FileRequest`](crate::Command::FileRequest)
 //! on the root with a [`FileRequest`]; the platform carries it out
@@ -27,10 +25,10 @@
 //! Unsupported requests (including all requests on the web) answer with
 //! an error.
 //!
-//! These services are Rust's only: no module of the runtime exposes them to
-//! an app's JS, so only native code (an app's own crate, `nsh-base`) asks,
-//! which reaches the filesystem anyway, and no capability gates them. The
-//! dialogs only give what the user chose.
+//! The dialogs and local-path operations are exposed to TSX on
+//! `nsh/desktop` (`FileDialog`, `openPath`, `revealPath`, `moveToTrash`)
+//! behind the app's capabilities. Rust code starts one with
+//! [`crate::prelude::file_dialog`] directly, without capability gates.
 
 use std::path::{Path, PathBuf};
 
@@ -45,9 +43,6 @@ pub enum OpenDialogKind {
     Files,
     /// Folders.
     Folders,
-    /// Files and folders alike, where the platform's dialog can (macOS);
-    /// files elsewhere.
-    FilesAndFolders,
 }
 
 /// A group of file types a dialog offers, shown by its name: `Markdown`
@@ -78,11 +73,19 @@ impl FileFilter {
     }
 
     /// Whether `path`'s extension is one of the filter's, for platforms
-    /// whose dialogs cannot filter (GPUI's).
+    /// whose dialogs cannot filter (GPUI's). An extension may hold dots
+    /// (`"tar.gz"`), so it is matched against the end of the file name,
+    /// after at least one character of the name.
     pub fn matches(&self, path: &Path) -> bool {
-        path.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| self.extensions.iter().any(|x| x.eq_ignore_ascii_case(e)))
+        let Some(name) = path.file_name().map(|n| n.as_encoded_bytes()) else {
+            return false;
+        };
+        self.extensions.iter().any(|x| {
+            let x = x.as_bytes();
+            name.len() > x.len() + 1
+                && name[name.len() - x.len() - 1] == b'.'
+                && name[name.len() - x.len()..].eq_ignore_ascii_case(x)
+        })
     }
 }
 
@@ -91,17 +94,146 @@ pub fn passes(filters: &[FileFilter], path: &Path) -> bool {
     filters.is_empty() || filters.iter().any(|f| f.matches(path))
 }
 
-/// The open dialog ([`crate::element::pick_paths`]):
+/// The system's file and folder dialogs (`open_file`, `open_files`,
+/// `open_folder`, `open_folders`, `save_file`), modeled after `rfd`'s
+/// `AsyncFileDialog` and GTK 4's `GtkFileDialog`:
 ///
 /// ```ignore
-/// let picked = pick_paths(
-///     OpenDialog::files()
-///         .multiple(true)
-///         .filter(FileFilter::new("Markdown", ["md", "markdown"]))
-///         .button_label("Open"),
-/// )
-/// .await;
+/// let folder = file_dialog()
+///     .title("Open Workspace")
+///     .button_label("Open")
+///     .open_folder()
+///     .await?;
+///
+/// let files = file_dialog()
+///     .filter(FileFilter::new("Markdown", ["md", "markdown"]))
+///     .open_files()
+///     .await?;
+///
+/// let save_to = file_dialog()
+///     .file_name("Report.md")
+///     .filter(FileFilter::new("Markdown", ["md"]))
+///     .save_file()
+///     .await?;
 /// ```
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct FileDialog {
+    /// The dialog's title; `None`: the system's. macOS shows none on a
+    /// dialog attached to the window: give a [`Self::button_label`] too.
+    pub title: Option<String>,
+    /// The label of the button that confirms (`"Open"`, `"Export"`);
+    /// `None`: the system's.
+    pub button_label: Option<String>,
+    /// The folder the dialog starts in; `None`: the system's choice.
+    pub directory: Option<PathBuf>,
+    /// The file name suggested for a save dialog (`"Untitled.md"`).
+    pub file_name: Option<String>,
+    /// The file types offered, the first chosen; none: any file. Ignored
+    /// when picking folders.
+    pub filters: Vec<FileFilter>,
+}
+
+impl FileDialog {
+    /// A file dialog with the system's defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The dialog's title.
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// The label of the button that confirms.
+    pub fn button_label(mut self, label: impl Into<String>) -> Self {
+        self.button_label = Some(label.into());
+        self
+    }
+
+    /// The folder the dialog starts in.
+    pub fn directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.directory = Some(directory.into());
+        self
+    }
+
+    /// The file name suggested for a save dialog.
+    pub fn file_name(mut self, name: impl Into<String>) -> Self {
+        self.file_name = Some(name.into());
+        self
+    }
+
+    /// Offers the file types of `filter`, after those given before.
+    pub fn filter(mut self, filter: FileFilter) -> Self {
+        push_filter(&mut self.filters, filter);
+        self
+    }
+
+    /// Offers the file types of `filters`, after those given before.
+    pub fn filters(mut self, filters: impl IntoIterator<Item = FileFilter>) -> Self {
+        for filter in filters {
+            push_filter(&mut self.filters, filter);
+        }
+        self
+    }
+
+    /// Shows the open dialog to pick one file (`None` when cancelled).
+    pub fn open_file(self) -> crate::element::Answer<Result<Option<PathBuf>, String>> {
+        crate::element::open_dialog_single(self.into_open_dialog(OpenDialogKind::Files, false))
+    }
+
+    /// Shows the open dialog to pick one or more files (empty when cancelled).
+    pub fn open_files(self) -> crate::element::Answer<Result<Vec<PathBuf>, String>> {
+        crate::element::open_dialog_multiple(self.into_open_dialog(OpenDialogKind::Files, true))
+    }
+
+    /// Shows the open dialog to pick one folder (`None` when cancelled).
+    pub fn open_folder(self) -> crate::element::Answer<Result<Option<PathBuf>, String>> {
+        crate::element::open_dialog_single(self.into_open_dialog(OpenDialogKind::Folders, false))
+    }
+
+    /// Shows the open dialog to pick one or more folders (empty when cancelled).
+    pub fn open_folders(self) -> crate::element::Answer<Result<Vec<PathBuf>, String>> {
+        crate::element::open_dialog_multiple(self.into_open_dialog(OpenDialogKind::Folders, true))
+    }
+
+    /// Shows the save dialog to choose a destination file path (`None` when
+    /// cancelled). The file is not created.
+    pub fn save_file(self) -> crate::element::Answer<Result<Option<PathBuf>, String>> {
+        crate::element::save_dialog(self.into_save_dialog())
+    }
+
+    /// The [`OpenDialog`] request this dialog builds.
+    pub(crate) fn into_open_dialog(self, kind: OpenDialogKind, multiple: bool) -> OpenDialog {
+        OpenDialog {
+            kind,
+            multiple,
+            filters: if kind == OpenDialogKind::Folders {
+                Vec::new()
+            } else {
+                self.filters
+            },
+            title: self.title,
+            button_label: self.button_label,
+            directory: self.directory,
+        }
+    }
+
+    /// The [`SaveDialog`] request this dialog builds.
+    pub(crate) fn into_save_dialog(self) -> SaveDialog {
+        SaveDialog {
+            file_name: self.file_name,
+            filters: self.filters,
+            title: self.title,
+            button_label: self.button_label,
+            directory: self.directory,
+        }
+    }
+}
+
+/// The open dialog request a platform carries out, built by [`FileDialog`]
+/// (its `open_*` methods); backends read its fields.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct OpenDialog {
@@ -122,81 +254,8 @@ pub struct OpenDialog {
     pub directory: Option<PathBuf>,
 }
 
-impl OpenDialog {
-    /// A dialog picking a file.
-    pub fn files() -> Self {
-        Self::default()
-    }
-
-    /// A dialog picking a folder.
-    pub fn folders() -> Self {
-        Self::of(OpenDialogKind::Folders)
-    }
-
-    /// A dialog picking a file or a folder where the platform can (macOS),
-    /// a file elsewhere.
-    pub fn files_and_folders() -> Self {
-        Self::of(OpenDialogKind::FilesAndFolders)
-    }
-
-    fn of(kind: OpenDialogKind) -> Self {
-        OpenDialog {
-            kind,
-            ..Self::default()
-        }
-    }
-
-    /// Whether the user may pick several.
-    pub fn multiple(mut self, multiple: bool) -> Self {
-        self.multiple = multiple;
-        self
-    }
-
-    /// Offers the file types of `filter`, after those given before.
-    pub fn filter(mut self, filter: FileFilter) -> Self {
-        push_filter(&mut self.filters, filter);
-        self
-    }
-
-    /// The dialog's title.
-    pub fn title(mut self, title: impl Into<String>) -> Self {
-        self.title = Some(title.into());
-        self
-    }
-
-    /// The label of the button that confirms.
-    pub fn button_label(mut self, label: impl Into<String>) -> Self {
-        self.button_label = Some(label.into());
-        self
-    }
-
-    /// The folder the dialog starts in.
-    pub fn directory(mut self, directory: impl Into<PathBuf>) -> Self {
-        self.directory = Some(directory.into());
-        self
-    }
-
-    /// Whether the user picks folders (with files or not).
-    pub fn picks_folders(&self) -> bool {
-        self.kind != OpenDialogKind::Files
-    }
-
-    /// Whether the user picks files (with folders or not).
-    pub fn picks_files(&self) -> bool {
-        self.kind != OpenDialogKind::Folders
-    }
-}
-
-/// The save dialog ([`crate::element::pick_save_path`]):
-///
-/// ```ignore
-/// let path = pick_save_path(
-///     SaveDialog::new()
-///         .file_name("Untitled.md")
-///         .filter(FileFilter::new("Markdown", ["md"])),
-/// )
-/// .await;
-/// ```
+/// The save dialog request a platform carries out, built by
+/// [`FileDialog::save_file`]; backends read its fields.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct SaveDialog {
@@ -211,43 +270,6 @@ pub struct SaveDialog {
     pub button_label: Option<String>,
     /// The folder the dialog starts in; `None`: the system's choice.
     pub directory: Option<PathBuf>,
-}
-
-impl SaveDialog {
-    /// A save dialog with the system's defaults.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The file name suggested.
-    pub fn file_name(mut self, name: impl Into<String>) -> Self {
-        self.file_name = Some(name.into());
-        self
-    }
-
-    /// Offers the file types of `filter`, after those given before.
-    pub fn filter(mut self, filter: FileFilter) -> Self {
-        push_filter(&mut self.filters, filter);
-        self
-    }
-
-    /// The dialog's title.
-    pub fn title(mut self, title: impl Into<String>) -> Self {
-        self.title = Some(title.into());
-        self
-    }
-
-    /// The label of the button that confirms.
-    pub fn button_label(mut self, label: impl Into<String>) -> Self {
-        self.button_label = Some(label.into());
-        self
-    }
-
-    /// The folder the dialog starts in.
-    pub fn directory(mut self, directory: impl Into<PathBuf>) -> Self {
-        self.directory = Some(directory.into());
-        self
-    }
 }
 
 /// The file extensions of all `filters`, each once, for platforms whose
@@ -345,7 +367,7 @@ mod tests {
         assert!(filter.matches(Path::new("/a/B.Markdown")));
         assert!(!filter.matches(Path::new("/a/b.rs")));
 
-        let dialog = OpenDialog::files()
+        let dialog = FileDialog::new()
             .filter(filter)
             .filter(FileFilter::new("Nothing", [".", ""]))
             .filter(FileFilter::new("Text", ["TXT", "log"]));
@@ -364,10 +386,39 @@ mod tests {
     }
 
     #[test]
-    fn open_dialog_kinds() {
-        assert!(OpenDialog::files().picks_files() && !OpenDialog::files().picks_folders());
-        assert!(!OpenDialog::folders().picks_files() && OpenDialog::folders().picks_folders());
-        let both = OpenDialog::files_and_folders();
-        assert!(both.picks_files() && both.picks_folders());
+    fn extensions_with_dots_match_the_end_of_the_name() {
+        let filter = FileFilter::new("Archive", ["*.tar.gz", "zip"]);
+        assert_eq!(filter.extensions, ["tar.gz", "zip"]);
+        assert!(filter.matches(Path::new("/a/backup.tar.gz")));
+        assert!(filter.matches(Path::new("/a/BACKUP.TAR.GZ")));
+        assert!(filter.matches(Path::new("/a/x.zip")));
+        assert!(!filter.matches(Path::new("/a/backup.gz")));
+        assert!(!filter.matches(Path::new("/a/footar.gz")));
+        // A name that is only the extension has no stem.
+        assert!(!filter.matches(Path::new("/a/.zip")));
+        assert!(!filter.matches(Path::new("/a/zip")));
+    }
+
+    #[test]
+    fn folder_dialogs_offer_no_filters() {
+        let dialog = FileDialog::new()
+            .title("Open Workspace")
+            .filter(FileFilter::new("Markdown", ["md"]));
+        let files = dialog.clone().into_open_dialog(OpenDialogKind::Files, true);
+        assert_eq!(
+            (files.kind, files.multiple, files.filters.len()),
+            (OpenDialogKind::Files, true, 1)
+        );
+        let folders = dialog
+            .clone()
+            .into_open_dialog(OpenDialogKind::Folders, false);
+        assert_eq!(folders.kind, OpenDialogKind::Folders);
+        assert!(folders.filters.is_empty() && !folders.multiple);
+        assert_eq!(folders.title.as_deref(), Some("Open Workspace"));
+        let save = dialog.file_name("Report.md").into_save_dialog();
+        assert_eq!(
+            (save.file_name.as_deref(), save.filters.len()),
+            (Some("Report.md"), 1)
+        );
     }
 }

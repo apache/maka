@@ -1,7 +1,7 @@
 ---
 title: 性能报告
 description: NSH 应用的实测数据：NSH 基线中的提交与帧开销，与原生 AppKit 窗口对比的启动、内存和体积，macOS 与 Linux 的引擎基准，gallery 在 Linux、macOS、Windows 和 iOS 上逐页的帧率、CPU 和内存，以及它在 Android 上的帧、启动时间和内存，并附复现方法。
-order: 62.5
+order: 60
 group: tools
 ---
 

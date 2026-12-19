@@ -320,18 +320,11 @@ impl Model {
     /// The UTF-16 offset in the shown text (`secure`: one bullet per
     /// character) of text offset `at`.
     pub fn to_display(&self, at: usize, secure: bool) -> u32 {
-        let units = |s: &str| {
-            if secure {
-                s.chars().count()
-            } else {
-                utf16_len(s)
-            }
-        };
-        let mut u = units(&self.text[..at.min(self.text.len())]);
+        let mut u = display_units(&self.text[..at.min(self.text.len())], secure);
         if let Some(c) = &self.composition
             && at > self.caret
         {
-            u += units(&c.text);
+            u += display_units(&c.text, secure);
         }
         u as u32
     }
@@ -345,11 +338,7 @@ impl Model {
         };
         let mut u = u as usize;
         if let Some((at, text)) = comp {
-            let len = if secure {
-                text.chars().count()
-            } else {
-                utf16_len(text)
-            };
+            let len = display_units(text, secure);
             if u >= at as usize + len {
                 u -= len;
             } else if u > at as usize {
@@ -371,9 +360,22 @@ impl Model {
     pub fn display_caret(&self, secure: bool) -> u32 {
         let base = self.to_display(self.caret, secure);
         match &self.composition {
-            Some(c) => base + utf16_len(&c.text[..c.cursor.min(c.text.len())]) as u32,
+            Some(c) => {
+                let prefix = &c.text[..floor(&c.text, c.cursor)];
+                base + display_units(prefix, secure) as u32
+            }
             None => base,
         }
+    }
+}
+
+/// Length of `s` in shown units (`secure`: one bullet per character,
+/// otherwise UTF-16 code units).
+fn display_units(s: &str, secure: bool) -> usize {
+    if secure {
+        s.chars().count()
+    } else {
+        utf16_len(s)
     }
 }
 
@@ -922,6 +924,62 @@ mod tests {
         assert_eq!(m.to_display(5, true), 2);
         assert_eq!(m.text_at(2, true), 5);
         assert_eq!(m.text_at(9, true), 6);
+    }
+
+    #[test]
+    fn secure_composition_caret_counts_characters() {
+        let mut m = model("a😀b");
+        m.move_to(1, false);
+        m.composition = Some(Composition {
+            text: "😀x".into(),
+            cursor: 4,
+            target: None,
+        });
+        assert_eq!(m.display_caret(true), 2);
+        assert_eq!(m.display_caret(false), 3);
+
+        // Caret after a non-BMP character in the model text and at the end of
+        // the composition.
+        m.move_to(5, false);
+        m.composition = Some(Composition {
+            text: "😀x".into(),
+            cursor: 5,
+            target: None,
+        });
+        assert_eq!(m.display_caret(true), 4);
+        assert_eq!(m.display_caret(false), 6);
+    }
+
+    #[test]
+    fn composition_caret_aligns_and_clamps_cursor() {
+        let mut m = model("a😀b");
+        m.move_to(1, false);
+        // Cursor inside a multi-byte character floors to its start boundary.
+        m.composition = Some(Composition {
+            text: "😀x".into(),
+            cursor: 2,
+            target: None,
+        });
+        assert_eq!(m.display_caret(true), 1);
+        assert_eq!(m.display_caret(false), 1);
+
+        // Cursor inside a trailing multi-byte character keeps the preceding prefix.
+        m.composition = Some(Composition {
+            text: "😀🎉".into(),
+            cursor: 6,
+            target: None,
+        });
+        assert_eq!(m.display_caret(true), 2);
+        assert_eq!(m.display_caret(false), 3);
+
+        // Out-of-bounds cursor clamps to the end of the composition.
+        m.composition = Some(Composition {
+            text: "😀x".into(),
+            cursor: 99,
+            target: None,
+        });
+        assert_eq!(m.display_caret(true), 3);
+        assert_eq!(m.display_caret(false), 4);
     }
 
     #[test]

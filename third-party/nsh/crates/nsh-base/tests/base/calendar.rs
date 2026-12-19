@@ -42,6 +42,8 @@ struct HarnessProps {
     weekends_disabled: bool,
     /// Controlled, the app sets `value` to a range's start too.
     holds_start: bool,
+    /// Controlled, `on_change` records the pick without updating `value`.
+    reject_change: bool,
     /// The years the year view pages through, else the default.
     years: Option<YearRange>,
     /// The month to show at first without a value, else today's.
@@ -57,6 +59,7 @@ fn props() -> HarnessProps {
         first_day: 0,
         weekends_disabled: false,
         holds_start: false,
+        reject_change: false,
         years: None,
         month: None,
     }
@@ -113,6 +116,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let started = signal(Vec::<String>::new());
     let controlled = props.controlled;
     let holds_start = props.holds_start;
+    let reject_change = props.reject_change;
     let mut el = calendar()
         .range(props.range)
         .number_of_months(props.months)
@@ -123,7 +127,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .render_item(|e: &CalendarEntry| text(item(e)))
         .on_change(move |v: &Date| {
             log.update(|l| l.push(show(v)));
-            if controlled {
+            if controlled && !reject_change {
                 value.set(*v);
             }
         })
@@ -1578,4 +1582,122 @@ fn shrinking_number_of_months_keeps_focus_on_a_kept_month() {
     app.press_key("right").unwrap();
     see(&mut app, "M11/2026");
     see(&mut app, "11-1^");
+}
+
+#[test]
+fn degenerate_year_ranges_fall_back_to_the_default_year_view() {
+    for years in [
+        YearRange::default(),
+        YearRange::new(2025, 2025),
+        YearRange::new(2030, 2020),
+        YearRange::new(i32::MIN, i32::MIN),
+    ] {
+        let mut app = start(HarnessProps {
+            value: d(2026, 10, 30).into(),
+            years: Some(years),
+            ..props()
+        });
+        app.press("text:Y2026").unwrap();
+        // Falls back to the default 100-year span around today (1976..2076),
+        // showing the 20-year page 2016..=2035 containing 2026.
+        see(&mut app, "y2026*");
+        see(&mut app, "y2016");
+        see(&mut app, "y2035");
+        // Previous, the toggles, Next, then the years on the shown one.
+        for _ in 0..5 {
+            app.press_key("tab").unwrap();
+        }
+        see(&mut app, "y2026*^");
+        app.press_key("end").unwrap();
+        see(&mut app, "y2030^");
+        app.press_key("home").unwrap();
+        see(&mut app, "y2026*^");
+        app.press_key("pagedown").unwrap();
+        see(&mut app, "y2046^");
+        app.press_key("end").unwrap();
+        see(&mut app, "y2050^");
+        app.press_key("enter").unwrap();
+        see(&mut app, "M10/2050");
+        see(&mut app, "10-1^");
+    }
+}
+
+#[test]
+fn a_controlled_calendar_stays_on_its_value_when_on_change_rejects_a_pick() {
+    let mut app = start(HarnessProps {
+        value: d(2026, 10, 14).into(),
+        controlled: true,
+        reject_change: true,
+        ..props()
+    });
+    see(&mut app, "M10/2026");
+    see(&mut app, "10-14*");
+
+    // Picking another day in the same month reports the attempt but leaves the
+    // controlled value selected when the app does not update `value`.
+    app.press("label:2026-10-20").unwrap();
+    assert_eq!(log(&app), "2026-10-20");
+    see(&mut app, "10-14*");
+    see(&mut app, "10-20");
+
+    // Picking an outside day from the previous month neither selects it nor
+    // jumps the shown month when `onChange` rejects the change.
+    app.press("label:2026-09-30").unwrap();
+    assert_eq!(log(&app), "2026-10-20 2026-09-30");
+    see(&mut app, "M10/2026");
+    see(&mut app, "10-14*");
+}
+
+#[test]
+fn a_controlled_range_calendar_reverts_when_on_change_rejects_a_completed_range() {
+    let mut app = start(HarnessProps {
+        value: (d(2026, 10, 5), d(2026, 10, 7)).into(),
+        controlled: true,
+        range: true,
+        reject_change: true,
+        ..props()
+    });
+    see(&mut app, "10-5*[");
+    see(&mut app, "10-6*~");
+    see(&mut app, "10-7*]");
+
+    // Starting a new range shows the half range locally and reports onChangeStart.
+    app.press("label:2026-10-20").unwrap();
+    assert_eq!(started(&app), "2026-10-20..-");
+    see(&mut app, "10-20*");
+    see(&mut app, "10-6");
+
+    // Completing the range reports onChange; when the app rejects it, the grid
+    // reverts to the controlled range instead of sticking on the rejected one.
+    app.press("label:2026-10-23").unwrap();
+    assert_eq!(log(&app), "2026-10-20..2026-10-23");
+    see(&mut app, "10-5*[");
+    see(&mut app, "10-6*~");
+    see(&mut app, "10-7*]");
+    see(&mut app, "10-20");
+    see(&mut app, "10-23");
+}
+
+#[test]
+fn repicking_the_committed_date_from_an_outside_cell_turns_to_its_month() {
+    for controlled in [false, true] {
+        let mut app = start(HarnessProps {
+            value: d(2026, 9, 30).into(),
+            controlled,
+            ..props()
+        });
+        see(&mut app, "M9/2026");
+        see(&mut app, "9-30*");
+
+        // October 2026 shows 2026-09-30 as a leading outside day.
+        app.press("label:Next month").unwrap();
+        see(&mut app, "M10/2026");
+
+        // Re-picking the already-committed date from that outside cell still
+        // turns back to its month even though `value` did not change.
+        app.press("label:2026-09-30").unwrap();
+        see(&mut app, "M9/2026");
+        see(&mut app, "9-30*");
+        assert_eq!(log(&app), "2026-09-30");
+    }
 }

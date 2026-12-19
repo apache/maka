@@ -302,29 +302,49 @@ pub(super) fn visual_slices(pieces: &[Part], start: usize, runs: &[VisualRun]) -
     out
 }
 
-/// The visual slices of a clamped line. Its shown text takes the paragraph's
-/// runs, cut at the retained characters; the synthetic ellipsis stands at the
-/// paragraph direction's visual end.
+/// Resolve each retained edge at its original position in the paragraph.
+/// The marker separates them in the paragraph's direction.
 pub(super) fn clamped_visual_slices(
     pieces: &[Part],
     start: usize,
     runs: &[VisualRun],
     rtl: bool,
 ) -> Vec<VisualSlice> {
-    let Some((ellipsis, shown)) = pieces.split_last() else {
-        return Vec::new();
-    };
-    debug_assert!(ellipsis.ellipsis);
-    let mut out = visual_slices(shown, start, runs);
+    let marker = pieces
+        .iter()
+        .rposition(|p| p.ellipsis)
+        .expect("clamped line");
+    let prefix = &pieces[..marker];
+    let suffix = &pieces[marker + 1..];
+    let mut out = visual_slices(prefix, start, runs);
     let slice = VisualSlice {
-        piece: shown.len(),
-        bytes: 0..ellipsis.text.len(),
+        piece: marker,
+        bytes: 0..pieces[marker].text.len(),
         level: if rtl { Level::rtl() } else { Level::ltr() },
     };
     if rtl {
         out.insert(0, slice);
     } else {
         out.push(slice);
+    }
+    if !suffix.is_empty() {
+        let end = runs.iter().map(|r| r.bytes.end).max().unwrap_or(start);
+        let bytes: usize = suffix
+            .iter()
+            .map(|p| match p.kind {
+                AtomKind::Attachment(..) => super::OBJECT.len_utf8(),
+                _ => p.text.len(),
+            })
+            .sum();
+        let mut tail = visual_slices(suffix, end.saturating_sub(bytes), runs);
+        for part in &mut tail {
+            part.piece += marker + 1;
+        }
+        if rtl {
+            tail.extend(out);
+            return tail;
+        }
+        out.extend(tail);
     }
     out
 }

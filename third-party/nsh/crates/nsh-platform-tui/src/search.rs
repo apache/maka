@@ -101,9 +101,8 @@ impl Minibuffer {
             .tree
             .views
             .iter()
-            .enumerate()
             .filter_map(|(index, view)| {
-                let scroll = view.as_ref()?.scroll.as_ref()?;
+                let scroll = view.scroll.as_ref()?;
                 Some((index as NodeId, Point::new(scroll.x, scroll.y)))
             })
             .collect();

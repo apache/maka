@@ -10,8 +10,8 @@ use std::{
 
 use nsh_base::{
     DataTableApi, DataTableCell, DataTableCellPosition, DataTableCellRange, DataTableColumn,
-    DataTableColumnGroup, DataTableRows, DataTableSelection, DataTableSort, DataTableSortDirection,
-    data_table, resize_handle,
+    DataTableColumnGroup, DataTableColumnMove, DataTableRows, DataTableSelection, DataTableSort,
+    DataTableSortDirection, data_table, resize_handle,
 };
 use nsh_core::{
     Command, Cursor, MountItem, NodeId, Size,
@@ -19,7 +19,7 @@ use nsh_core::{
     prelude::*,
 };
 use nsh_engine::EngineConfig;
-use nsh_testing::Headless;
+use nsh_testing::{Headless, TouchAction, TouchPointer};
 
 fn start<C: Component<Props = ()>>() -> Headless {
     let config = EngineConfig {
@@ -797,6 +797,46 @@ fn a_range_made_up_and_left_copies_from_its_top_left_cell() {
     app.wait_for("Chosen cell Some(1),Some(2)").unwrap();
 }
 
+/// A row-selectable table over a field the app's own keys reach once the
+/// table lets go of them.
+#[component]
+fn PressOutside() -> impl IntoElement {
+    view()
+        .child(
+            data_table()
+                .h(px(120.0))
+                .row_selectable(true)
+                .columns(vec![column("symbol"), column("last")])
+                .data(
+                    DataTableRows::new(2)
+                        .texts("symbol", ["AAPL", "MSFT"])
+                        .texts("last", ["231.5", "412.0"]),
+                ),
+        )
+        .child(
+            view()
+                .focusable(true)
+                .on_press(|| {})
+                .child(text("Outside")),
+        )
+}
+
+#[test]
+fn a_press_outside_takes_the_copy_shortcut_from_the_table() {
+    let mut app = start::<PressOutside>();
+    // A press on a row takes the platform focus, so the copy shortcut is
+    // the table's.
+    app.press("text:AAPL").unwrap();
+    app.press_key("mod+c").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("AAPL\t231.5"));
+    // A press elsewhere blurs the table: the shortcut is no longer its
+    // (#6664).
+    app.set_clipboard(None);
+    app.press("text:Outside").unwrap();
+    app.press_key("mod+c").unwrap();
+    assert_eq!(app.screen().clipboard(), None);
+}
+
 /// [`Quotes`] whose cells are chosen, the chosen cell and where the focus
 /// is written under it, then a view Tab stops at.
 #[component]
@@ -1197,6 +1237,51 @@ fn enter_activates_the_focused_row() {
     app.press_key("down").unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("Activated 1").unwrap();
+}
+
+#[component]
+fn ResizedTable() -> impl IntoElement {
+    let total = signal(2_000_000_u32);
+    on_key("f5", move |_| total.set(3_000_000));
+    on_key("f6", move |_| total.set(500));
+    view()
+        .child(
+            data_table()
+                .test_id("table")
+                .h(px(240.0))
+                .row_height(px(28.0))
+                .row_count(move || Some(total.get()))
+                .columns(vec![column("name")])
+                .data(DataTableRows::new(128).texts("name", (0..128).map(|i| i.to_string())))
+                .render_cell(|cell: &DataTableCell| {
+                    view().test_id(&format!("row-{}", cell.row)).size_full()
+                }),
+        )
+        .child(text(move || format!("Rows {}", total.get())))
+}
+
+#[test]
+fn desktop_keeps_a_partial_row_when_the_row_count_changes() {
+    let mut app = on(
+        EngineConfig::new(nsh_testing::windowed_root::<ResizedTable>()),
+        Idiom::Desktop,
+    );
+    app.scroll("id:table", px(71.0)).unwrap();
+    let y = |app: &Headless| {
+        app.screen()
+            .layout("id:row-50")
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .y
+    };
+    let before = y(&app);
+    for (key, total) in [("f5", 3_000_000), ("f6", 500)] {
+        app.press_key(key).unwrap();
+        app.wait_for(&format!("Rows {total}")).unwrap();
+        assert_eq!(y(&app), before);
+    }
 }
 
 /// A huge table whose visible row is reported without loading row data.
@@ -2072,4 +2157,475 @@ fn the_hit_layer_shows_the_cursor_of_the_custom_cell_under_the_pointer() {
     app.hover("id:out").unwrap();
     app.settle();
     assert!(hands(&cursors).is_empty());
+}
+
+/// A 4-column movable and resizable table whose columns can change via keys
+/// while a pointer drag or resize is in progress.
+#[component]
+fn DynamicColumnOps() -> impl IntoElement {
+    let mode = signal(0_u8);
+    let moves = signal(0_u32);
+    let resizes = signal(0_u32);
+    let snapshot = signal(String::from("init"));
+    let table = component_ref::<nsh_base::DataTable>();
+
+    let read = move || {
+        if let Some(api) = table.api::<DataTableApi>() {
+            let headers = api.dump(None, None).headers;
+            let widths: Vec<f32> = api.column_widths().iter().map(|w| w.0).collect();
+            snapshot.set(format!("{headers:?} {widths:?}"));
+        }
+    };
+
+    on_key("f7", move |_| mode.set(0));
+    on_key("f8", move |_| mode.set(1));
+    on_key("f10", move |_| mode.set(2));
+    on_key("f12", move |_| mode.set(3));
+    on_key("f9", move |_| read());
+
+    let sized = |key: &str, width: f32, hidden: bool| {
+        let mut c = column(key);
+        c.width = Some(px(width));
+        c.hidden = hidden;
+        if key == "change" {
+            c.fit_padding = Some(px(250.0));
+            c.max_width = Some(px(200.0));
+        }
+        c
+    };
+
+    let columns = move || match mode.get() {
+        1 => vec![
+            sized("symbol", 100.0, true),
+            sized("last", 110.0, true),
+            sized("change", 130.0, false),
+            sized("open", 140.0, false),
+        ],
+        2 => vec![sized("symbol", 100.0, false), sized("last", 110.0, false)],
+        3 => vec![sized("symbol", 100.0, false), sized("change", 130.0, false)],
+        _ => vec![
+            sized("symbol", 100.0, false),
+            sized("last", 110.0, false),
+            sized("change", 130.0, false),
+            sized("open", 140.0, false),
+        ],
+    };
+
+    let rows = DataTableRows::new(1)
+        .texts("symbol", ["AAPL"])
+        .numbers("last", [231.5])
+        .numbers("change", [1.2])
+        .bools("open", [true]);
+
+    view()
+        .child(catch_error(
+            move || {
+                data_table()
+                    .component_ref(&table)
+                    .h(px(140.0))
+                    .row_header(false)
+                    .movable_columns(true)
+                    .resizable_columns(true)
+                    .columns(columns)
+                    .data(rows.clone())
+                    .on_column_move(move |_: &DataTableColumnMove| moves.update(|n| *n += 1))
+                    .on_column_resize(move |_: &nsh_base::DataTableEvent| {
+                        resizes.update(|n| *n += 1)
+                    })
+            },
+            |err, _| text(format!("PANIC: {err}")),
+        ))
+        .child(text(move || {
+            format!(
+                "Mode {} moves {} resizes {} snap {}",
+                mode.get(),
+                moves.get(),
+                resizes.get(),
+                snapshot.get()
+            )
+        }))
+}
+
+fn has_move_indicator(app: &Headless) -> bool {
+    app.screen()
+        .layout_nodes()
+        .iter()
+        .any(|n| (n.bounds.size.width.0 - 2.0).abs() < 0.01 && n.bounds.size.height.0 >= 20.0)
+}
+
+#[test]
+fn hiding_columns_during_column_drag_cancels_drag_without_panicking() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        DynamicColumnOps,
+    >()));
+    app.wait_for("open").unwrap();
+
+    // Drag the 4th header (`open`, def 3, display 3) past MOVE_SLOP, then hide
+    // the first two columns so only 2 visible columns remain while `open`
+    // keeps def 3 and stays mounted as the live touch responder.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "text:open".into(),
+                position: Some(point(px(20.0), px(10.0))),
+            },
+            TouchAction::Move {
+                position: point(px(0.0), px(10.0)),
+            },
+            TouchAction::Move {
+                position: point(px(-80.0), px(10.0)),
+            },
+        ],
+    )])
+    .unwrap();
+    assert!(
+        has_move_indicator(&app),
+        "drop indicator shows while dragging"
+    );
+
+    app.press_key("f8").unwrap();
+    app.wait_for("Mode 1 moves 0 resizes 0 snap init").unwrap();
+
+    // Continuing to move and releasing must not panic on the stale display
+    // index, must not emit `ColumnMove`, and must leave the remaining columns
+    // intact.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Move {
+                position: point(px(-120.0), px(10.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    assert!(!has_move_indicator(&app));
+    app.press_key("f9").unwrap();
+    app.wait_for(
+        "Mode 1 moves 0 resizes 0 snap [\"change\", \"open\"] [100.0, 110.0, 130.0, 140.0]",
+    )
+    .unwrap();
+}
+
+#[test]
+fn shrinking_columns_during_column_drag_cancels_the_drag() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        DynamicColumnOps,
+    >()));
+    app.wait_for("open").unwrap();
+
+    // 1. Drag the 4th header (`open`), then shrink columns from 4 to 2 (`symbol`, `last`).
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "text:open".into(),
+                position: Some(point(px(20.0), px(10.0))),
+            },
+            TouchAction::Move {
+                position: point(px(0.0), px(10.0)),
+            },
+            TouchAction::Move {
+                position: point(px(-80.0), px(10.0)),
+            },
+        ],
+    )])
+    .unwrap();
+    assert!(
+        has_move_indicator(&app),
+        "drop indicator shows while dragging"
+    );
+
+    app.press_key("f10").unwrap();
+    app.wait_for("Mode 2 moves 0 resizes 0 snap init").unwrap();
+    assert!(
+        !has_move_indicator(&app),
+        "shrinking columns cancels the drag and hides the drop indicator"
+    );
+
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Move {
+                position: point(px(-120.0), px(10.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Mode 2 moves 0 resizes 0 snap [\"symbol\", \"last\"] [100.0, 110.0]")
+        .unwrap();
+
+    // 2. Restore 4 columns, drag the 2nd header (`last`, def 1), then replace
+    //    columns with `[symbol, change]` so def 1 now belongs to `change`.
+    app.press_key("f7").unwrap();
+    app.wait_for("Mode 0 moves 0 resizes 0 snap [\"symbol\", \"last\"] [100.0, 110.0]")
+        .unwrap();
+    app.touch(&[TouchPointer::new(
+        2,
+        vec![
+            TouchAction::Down {
+                target: "text:last".into(),
+                position: Some(point(px(20.0), px(10.0))),
+            },
+            TouchAction::Move {
+                position: point(px(0.0), px(10.0)),
+            },
+            TouchAction::Move {
+                position: point(px(-80.0), px(10.0)),
+            },
+        ],
+    )])
+    .unwrap();
+    assert!(has_move_indicator(&app));
+
+    app.press_key("f12").unwrap();
+    app.wait_for("Mode 3 moves 0 resizes 0 snap [\"symbol\", \"last\"] [100.0, 110.0]")
+        .unwrap();
+    assert!(!has_move_indicator(&app));
+
+    app.touch(&[TouchPointer::new(
+        2,
+        vec![
+            TouchAction::Move {
+                position: point(px(-100.0), px(10.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Mode 3 moves 0 resizes 0 snap [\"symbol\", \"change\"] [100.0, 130.0]")
+        .unwrap();
+}
+
+#[test]
+fn shrinking_columns_during_column_resize_cancels_resize_and_tap() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        DynamicColumnOps,
+    >()));
+    app.wait_for("id:resize:open").unwrap();
+
+    // 1. Start resizing the 4th column (`open`), then shrink columns from 4 to 2.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "id:resize:open".into(),
+                position: Some(point(px(0.0), px(10.0))),
+            },
+            TouchAction::Move {
+                position: point(px(20.0), px(10.0)),
+            },
+        ],
+    )])
+    .unwrap();
+    app.wait_for("Mode 0 moves 0 resizes 1 snap init").unwrap();
+
+    app.press_key("f10").unwrap();
+    app.wait_for("Mode 2 moves 0 resizes 1 snap init").unwrap();
+
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Move {
+                position: point(px(60.0), px(10.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Mode 2 moves 0 resizes 1 snap [\"symbol\", \"last\"] [100.0, 110.0]")
+        .unwrap();
+
+    // 2. Restore 4 columns, resize the 2nd column (`last`, def 1, width 110),
+    //    then replace columns with `[symbol, change]` so def 1 is now `change`
+    //    (width 130). Continuing the drag must not corrupt `change`'s width.
+    app.press_key("f7").unwrap();
+    app.wait_for("Mode 0 moves 0 resizes 1 snap [\"symbol\", \"last\"] [100.0, 110.0]")
+        .unwrap();
+    app.touch(&[TouchPointer::new(
+        2,
+        vec![
+            TouchAction::Down {
+                target: "id:resize:last".into(),
+                position: Some(point(px(0.0), px(10.0))),
+            },
+            TouchAction::Move {
+                position: point(px(10.0), px(10.0)),
+            },
+        ],
+    )])
+    .unwrap();
+    app.wait_for("Mode 0 moves 0 resizes 2 snap [\"symbol\", \"last\"] [100.0, 110.0]")
+        .unwrap();
+
+    app.press_key("f12").unwrap();
+    app.wait_for("Mode 3 moves 0 resizes 2 snap [\"symbol\", \"last\"] [100.0, 110.0]")
+        .unwrap();
+
+    app.touch(&[TouchPointer::new(
+        2,
+        vec![
+            TouchAction::Move {
+                position: point(px(40.0), px(10.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Mode 3 moves 0 resizes 2 snap [\"symbol\", \"change\"] [100.0, 130.0]")
+        .unwrap();
+
+    // 3. A single tap on `last`'s resize handle followed immediately by
+    //    changing columns so `change` occupies def 1 must not combine with a
+    //    single tap on `change`'s handle into a double-press fit.
+    app.press_key("f7").unwrap();
+    app.wait_for("Mode 0 moves 0 resizes 2 snap [\"symbol\", \"change\"] [100.0, 130.0]")
+        .unwrap();
+    app.touch(&[TouchPointer::new(
+        3,
+        vec![
+            TouchAction::Down {
+                target: "id:resize:last".into(),
+                position: Some(point(px(0.0), px(10.0))),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+
+    app.press_key("f12").unwrap();
+    app.wait_for("Mode 3 moves 0 resizes 2 snap [\"symbol\", \"change\"] [100.0, 130.0]")
+        .unwrap();
+
+    app.touch(&[TouchPointer::new(
+        4,
+        vec![
+            TouchAction::Down {
+                target: "id:resize:last".into(),
+                position: Some(point(px(0.0), px(10.0))),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Mode 3 moves 0 resizes 2 snap [\"symbol\", \"change\"] [100.0, 130.0]")
+        .unwrap();
+}
+
+/// A table exposing its `menu_target()` across column changes.
+#[component]
+fn DynamicContextMenuTarget() -> impl IntoElement {
+    let mode = signal(0_u8);
+    let cell_select = signal(true);
+    let target = signal(String::from("init"));
+    let table = component_ref::<nsh_base::DataTable>();
+
+    let read = move || {
+        if let Some(api) = table.api::<DataTableApi>() {
+            let formatted = match api.menu_target() {
+                Some(t) => format!("Some({:?},{:?})", t.row, t.column),
+                None => String::from("None"),
+            };
+            target.set(formatted);
+        }
+    };
+
+    on_key("f7", move |_| mode.set(0));
+    on_key("f8", move |_| mode.set(1));
+    on_key("f10", move |_| mode.set(2));
+    on_key("f12", move |_| mode.set(3));
+    on_key("f6", move |_| cell_select.set(false));
+    on_key("f9", move |_| read());
+
+    let columns = move || match mode.get() {
+        1 => vec![column("last"), column("change"), column("open")],
+        2 => {
+            let mut open = column("open");
+            open.hidden = true;
+            vec![column("last"), column("change"), open]
+        }
+        3 => vec![column("symbol"), column("last")],
+        _ => vec![
+            column("symbol"),
+            column("last"),
+            column("change"),
+            column("open"),
+        ],
+    };
+
+    let rows = DataTableRows::new(1)
+        .texts("symbol", ["AAPL"])
+        .numbers("last", [231.5])
+        .numbers("change", [1.2])
+        .bools("open", [true]);
+
+    view()
+        .child(catch_error(
+            move || {
+                data_table()
+                    .component_ref(&table)
+                    .h(px(140.0))
+                    .row_header(false)
+                    .cell_selectable(move || cell_select.get())
+                    .columns(columns)
+                    .data(rows.clone())
+            },
+            |err, _| text(format!("PANIC: {err}")),
+        ))
+        .child(text(move || {
+            format!("Mode {} target {}", mode.get(), target.get())
+        }))
+}
+
+#[test]
+fn changing_columns_remaps_or_clears_context_menu_target() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        DynamicContextMenuTarget,
+    >()));
+    app.wait_for("true").unwrap();
+
+    // Right-click the 4th column (`open`, def 3) cell.
+    app.right_click("text:true").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Mode 0 target Some(Some(0),Some(3))").unwrap();
+
+    // Remove the 1st column so `open` shifts from def 3 to def 2.
+    app.press_key("f8").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Mode 1 target Some(Some(0),Some(2))").unwrap();
+
+    // Hide `open`: the menu target clears.
+    app.press_key("f10").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Mode 2 target None").unwrap();
+
+    // Restore 4 columns, right-click `open` again, then shrink to 2 columns.
+    app.press_key("f7").unwrap();
+    app.wait_for("true").unwrap();
+    app.right_click("text:true").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Mode 0 target Some(Some(0),Some(3))").unwrap();
+
+    app.press_key("f12").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Mode 3 target None").unwrap();
+
+    // Row-only context menu targets survive column changes.
+    app.press_key("f7").unwrap();
+    app.press_key("f6").unwrap();
+    app.wait_for("AAPL").unwrap();
+    app.right_click("text:AAPL").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Mode 0 target Some(Some(0),None)").unwrap();
+
+    app.press_key("f12").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Mode 3 target Some(Some(0),None)").unwrap();
 }

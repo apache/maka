@@ -1073,6 +1073,11 @@ impl WebItem {
             let _ = controller.SetIsVisible(false);
             if let Ok(settings) = webview.Settings() {
                 let _ = settings.SetIsStatusBarEnabled(false);
+                // DevTools (F12, Ctrl+Shift+I, the context menu's Inspect)
+                // open in development hosts only, never in packaged apps:
+                // WebView2 has them on unless told, here before the first
+                // navigation.
+                let _ = settings.SetAreDevToolsEnabled(cfg!(feature = "dev"));
                 if let Ok(settings) = settings.cast::<ICoreWebView2Settings2>() {
                     let mut agent = PWSTR::null();
                     if settings.UserAgent(&mut agent).is_ok() {

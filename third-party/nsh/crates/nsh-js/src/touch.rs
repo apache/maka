@@ -103,7 +103,7 @@ pub(crate) const TOUCH_PROPS: [(&str, &str, &str); 20] = [
         "onResponderGrant",
         decl!("(e: GestureResponderEvent) => boolean | void"),
         decl!(
-            "This view is the responder now. Return true to keep native scroll views from taking the touches."
+            "This view is the responder now. Return true to keep native scroll views and pans around it (a sheet's swipe to close) from taking the touches."
         ),
     ),
     (
@@ -164,8 +164,6 @@ pub(crate) struct Touches {
     /// How many grants there were: tells a responder from one granted
     /// after it (by a dispatch that a handler re-entered), even the same view.
     grants: Cell<u32>,
-    /// The responder keeps native scroll views from taking the touches.
-    blocks: Cell<bool>,
     /// `PanResponder` gesture state ids.
     pan_states: Cell<u32>,
     /// The gesture since the first finger went down, for the negotiation.
@@ -517,19 +515,16 @@ fn grant(
     t.grants.set(t.grants.get().wrapping_add(1));
     *granted = current_grant(t);
     let block = asks(cx, id, index("onResponderGrant"), &mut [e])?;
-    if block {
-        command(cx, id, Command::SetJsResponder { block: true })?;
-    } else if t.blocks.get() {
-        command(cx, 1, Command::ClearJsResponder)?;
+    // A nested dispatch may already have released or replaced this grant.
+    if current_grant(t) == *granted {
+        command(cx, id, Command::SetJsResponder { block })?;
     }
-    t.blocks.set(block);
     Ok(())
 }
 
 fn release(cx: *mut JsContext) -> Result<(), JsValue> {
     let t = touches(cx);
-    t.responder.set(None);
-    if t.blocks.replace(false) {
+    if t.responder.take().is_some() {
         command(cx, 1, Command::ClearJsResponder)?;
     }
     Ok(())
@@ -1282,7 +1277,7 @@ export interface PanResponderCallbacks {
   onPanResponderRelease?: PanHandler;
   onPanResponderTerminate?: PanHandler;
   onPanResponderTerminationRequest?: PanHandler<boolean>;
-  /** Keep native scroll views from taking the touches (default true). */
+  /** Keep native scroll views and pans around it from taking the touches (default true). */
   onShouldBlockNativeResponder?: PanHandler<boolean>;
 }
 

@@ -197,7 +197,7 @@ pub(crate) fn key_down(surface: &Surface, event: &NSEvent) -> bool {
     if !crate::input::modifiers(event.modifierFlags()).holds_shortcut() {
         surface.control(|c| c.set_input_modality(InputModality::Keyboard));
     }
-    let mut key = key_event(event, Phase::Down);
+    let mut key = key_event(surface, event, Phase::Down);
     key.is_composing = composing(surface, event);
     let captured = captures(surface, &view, event);
     // A typing key under a `captureKeys="text"` rule moves into its input
@@ -337,7 +337,7 @@ pub(crate) fn key_up(surface: &Surface, event: &NSEvent) -> bool {
     if !listens(surface, &view) || seen(surface, event) {
         return false;
     }
-    let mut key = key_event(event, Phase::Up);
+    let mut key = key_event(surface, event, Phase::Up);
     key.is_composing = composing(surface, event);
     let captured = captures(surface, &view, event);
     key.default_prevented = captured;
@@ -395,7 +395,7 @@ pub(crate) fn flags_changed(surface: &Surface, event: &NSEvent) {
     key.key = SharedString::new_static(name);
     key.code = SharedString::new_static(dom_code(event.keyCode()));
     key.modifiers = crate::input::modifiers(event.modifierFlags());
-    key.timestamp = crate::input::event_time(event);
+    key.timestamp = crate::input::event_time(surface, event);
     key.default_prevented = captures(surface, &view, event);
     key.is_composing = composing(surface, event);
     let kind = if down {
@@ -632,7 +632,7 @@ enum Phase {
 /// character the layout gives it), and `""` for a code this backend has
 /// no name for. It is never derived from the typed character.
 /// `timestamp` is the event's, in milliseconds, as touches' are.
-fn key_event(event: &NSEvent, phase: Phase) -> KeyEvent {
+fn key_event(surface: &Surface, event: &NSEvent, phase: Phase) -> KeyEvent {
     let down = matches!(phase, Phase::Down);
     let modifiers = crate::input::modifiers(event.modifierFlags());
     let mut key = KeyEvent::default();
@@ -640,7 +640,7 @@ fn key_event(event: &NSEvent, phase: Phase) -> KeyEvent {
     key.code = SharedString::new_static(dom_code(event.keyCode()));
     key.modifiers = modifiers;
     key.repeat = down && event.isARepeat();
-    key.timestamp = crate::input::event_time(event);
+    key.timestamp = crate::input::event_time(surface, event);
     key
 }
 
@@ -1016,8 +1016,11 @@ mod tests {
             1.0,
         )
         .expect("a mouse event");
-        assert_eq!(key_event(&key, Phase::Down).timestamp, 12_500.0);
-        assert_eq!(crate::input::event_time(&mouse), 12_500.0);
+        // SAFETY: a detached hierarchy with no windows, on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface = Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
+        assert_eq!(key_event(&surface, &key, Phase::Down).timestamp, 12_500.0);
+        assert_eq!(crate::input::event_time(&surface, &mouse), 12_500.0);
     }
 
     /// `captureKeys="text"` (#2933): which keys move into the input.

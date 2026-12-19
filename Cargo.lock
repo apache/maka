@@ -2208,7 +2208,7 @@ dependencies = [
  "jsonschema 0.46.10",
  "keyring",
  "libc",
- "quickjs-jit",
+ "quickjs-jit 0.14.2",
  "regex",
  "regorus",
  "serde",
@@ -9508,7 +9508,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-base"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "chrono",
  "html5ever 0.27.0",
@@ -9540,7 +9540,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-bundler"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "dunce",
@@ -9570,7 +9570,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -9610,7 +9610,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-engine"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "crossbeam-channel",
  "env_filter",
@@ -9632,7 +9632,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-extra"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -9658,7 +9658,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-i18n"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "jiff-tzdb 1.0.0",
  "rust-i18n-support",
@@ -9667,7 +9667,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-js"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -9677,7 +9677,7 @@ dependencies = [
  "nsh-core",
  "nsh-i18n",
  "percent-encoding",
- "quickjs-jit",
+ "quickjs-jit 0.15.1",
  "quickjs-jit-stdlib",
  "rustc-hash 2.1.3",
  "rustls",
@@ -9692,7 +9692,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-macros"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "imagesize",
  "proc-macro2",
@@ -9704,7 +9704,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-package"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -9713,11 +9713,12 @@ dependencies = [
  "serde_json",
  "sha2 0.11.2",
  "thiserror 2.0.21",
+ "zstd 0.14.5",
 ]
 
 [[package]]
 name = "nsh-platform-android"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "jni 0.21.1",
  "libc",
@@ -9734,7 +9735,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-apple"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "block2 0.6.2",
  "cc",
@@ -9759,7 +9760,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-ios"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -9786,7 +9787,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-linux"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "crossbeam-channel",
  "gdk4-x11",
@@ -9806,7 +9807,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-macos"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "block2 0.6.2",
  "crossbeam-channel",
@@ -9836,7 +9837,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-tui"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
  "crossbeam-channel",
@@ -9854,7 +9855,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-windows"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "crossbeam-channel",
  "image",
@@ -9893,7 +9894,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-terminal"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -9905,7 +9906,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-testing"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "crossbeam-channel",
  "log",
@@ -9918,11 +9919,12 @@ dependencies = [
 
 [[package]]
 name = "nsh-updater"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "flate2",
+ "log",
  "nsh-package",
  "semver",
  "serde",
@@ -12156,7 +12158,16 @@ version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f5f4423709e8709eb3ee02d23b30fba4cc6f3ab0ee90c3fc08edfb968b3c8b73"
 dependencies = [
- "quickjs-jit-core",
+ "quickjs-jit-core 0.14.2",
+]
+
+[[package]]
+name = "quickjs-jit"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8785d02f2ad7be9e60ce9173f3c2cc2cafc0701ec1e1b6e163c162a6ac017d8f"
+dependencies = [
+ "quickjs-jit-core 0.15.1",
  "quickjs-jit-macro",
 ]
 
@@ -12166,33 +12177,44 @@ version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3dbd3a4da98e06d0bbc0f65a4719155b7923461194c3b26860b87e1568aff09"
 dependencies = [
+ "hashbrown 0.17.1",
+ "quickjs-jit-sys 0.14.2",
+ "relative-path",
+]
+
+[[package]]
+name = "quickjs-jit-core"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4eb3bc0c08791bfd723850497123eba0e35e5a1b02a7898e142f79ec81a27844"
+dependencies = [
  "async-lock",
  "half",
  "hashbrown 0.17.1",
- "quickjs-jit-sys",
+ "quickjs-jit-sys 0.15.1",
  "relative-path",
 ]
 
 [[package]]
 name = "quickjs-jit-macro"
-version = "0.14.2"
+version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e8f4ad21cdeaceb5e65e5b8ae8a3695a4a1b4e368a5dc65709da27d03110bbb"
+checksum = "5f058958b28e5fe93519166ccc79034dfbfd03e7738410986ede2883d5d5261c"
 dependencies = [
  "convert_case 0.12.0",
  "indexmap 2.14.2",
  "proc-macro-crate",
  "proc-macro2",
- "quickjs-jit-core",
+ "quickjs-jit-core 0.15.1",
  "quote",
  "syn 3.0.10",
 ]
 
 [[package]]
 name = "quickjs-jit-stdlib"
-version = "0.14.2"
+version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3ad9800d6824112e3d1032078c8e8bcabc47870bbedc858ef6b6fae12de3070"
+checksum = "6ec90d0a44033a52b2a39407815640ec878d05cfd4e8685cdd0686a3324490a4"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -12228,7 +12250,7 @@ dependencies = [
  "pbkdf2",
  "phf 0.14.0",
  "pkcs8",
- "quickjs-jit",
+ "quickjs-jit 0.15.1",
  "rand 0.10.3",
  "rsa",
  "ryu",
@@ -12252,6 +12274,15 @@ name = "quickjs-jit-sys"
 version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "44983d24261238e3db9f543729c1ec806dc199f7dd360560699498608ff7cfb8"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "quickjs-jit-sys"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31081cf82deb04073a9655bbc60e062e51adf7b1e3d737fab14119e0694d1687"
 dependencies = [
  "bindgen 0.72.1",
  "cc",
@@ -15297,9 +15328,9 @@ dependencies = [
 
 [[package]]
 name = "taffy"
-version = "0.16.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cae92eb1b204bfd239b5c463e1bd2c3ce4913d2d3abfb5c64f5cfee9d65e5c68"
+checksum = "53d148f24fdaab91dc43a46c92c0f7e5723ed36d5a6b1f3c7bda93203420a574"
 dependencies = [
  "serde",
  "slotmap",

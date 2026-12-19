@@ -21,7 +21,7 @@ use objc2::{
     runtime::{AnyClass, AnyObject, ProtocolObject},
     sel,
 };
-use objc2_core_foundation::{CGRect, CGSize};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSArray, NSCurrentLocaleDidChangeNotification, NSNotification, NSNotificationCenter, NSNumber,
     NSObject, NSObjectProtocol, NSOperationQueue, NSSet, NSSystemTimeZoneDidChangeNotification,
@@ -669,6 +669,9 @@ impl RootView {
             notifications: true,
             // AVAudioEngine and AVPlayer.
             audio: true,
+            // Now Playing info and remote commands: standalone apps only, so
+            // an embedded view never claims its host app's media session.
+            media_session: crate::app::RootController::for_surface(self).is_some(),
             web_evaluate: true,
             // Download decisions and cancellations reach the web view
             // (`nsh_platform_apple::web_download`).
@@ -993,7 +996,7 @@ impl RootView {
                     self.bounds(),
                     frame,
                     duration,
-                    self.keyboardLayoutGuide().layoutFrame(),
+                    self.keyboard_guide(),
                     self.safeAreaInsets().bottom,
                 )
             })
@@ -1042,7 +1045,7 @@ impl RootView {
         let settled = keyboard.settle(|| {
             docked_guide_inset(
                 self.bounds(),
-                self.keyboardLayoutGuide().layoutFrame(),
+                self.keyboard_guide(),
                 self.safeAreaInsets().bottom,
             )
         });
@@ -1059,6 +1062,16 @@ impl RootView {
             },
         );
         true
+    }
+
+    /// Where the docked keyboard's layout guide is, in the surface's bounds,
+    /// as the bounds and the keyboard's frame are. Auto Layout places the
+    /// guide without the bounds' origin, which the mounter moves to pan the
+    /// surface's content clear of the keyboard (`set_pan`): compared with
+    /// the panned bounds as it is, the guide would cover the pan's height
+    /// more, and each pan would ask for a larger one.
+    fn keyboard_guide(&self) -> CGRect {
+        guide_in_bounds(self.keyboardLayoutGuide().layoutFrame(), self.bounds())
     }
 
     fn publish_keyboard(&self, keyboard: Keyboard, motion: crate::mount::KeyboardMotion) {
@@ -1131,6 +1144,7 @@ impl RootView {
             App::Rust(_) => Policy::default().access(),
         });
         let mounter: SharedMounter = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
+        crate::system::observe_shaders(&mounter);
         #[allow(unused_mut)]
         let mut config = EngineConfig {
             app,
@@ -1594,8 +1608,9 @@ fn preferred_languages() -> nsh_engine::Languages {
 /// The user's locale settings (`localeSettings()`): the preferred
 /// languages, the time zone, and Settings' time format (the hours of
 /// `NSDateFormatter`'s format for the `j` template, which 24-hour time
-/// changes), `NSCalendar`'s first weekday, `NSLocale`'s measurement system
-/// and the locale identifier's temperature unit override.
+/// changes), its short date style (`nsh_platform_apple::locale`),
+/// `NSCalendar`'s first weekday, `NSLocale`'s measurement system and the
+/// locale identifier's temperature unit override.
 fn locale_settings() -> nsh_engine::LocaleSettings {
     use nsh_engine::{HourCycle, MeasurementSystem, Weekday};
     use objc2_foundation::{
@@ -1610,6 +1625,9 @@ fn locale_settings() -> nsh_engine::LocaleSettings {
         NSDateFormatter::dateFormatFromTemplate_options_locale(ns_string!("j"), 0, Some(&locale));
     if let Some(cycle) = hours.and_then(|format| HourCycle::of_pattern(&format.to_string())) {
         preferences.hour_cycle = cycle;
+    }
+    if let Some(pattern) = nsh_platform_apple::locale::short_date_pattern(&locale) {
+        preferences.short_date_pattern = pattern;
     }
     // From 1 for Sunday to 7 for Saturday.
     let first = match NSCalendar::currentCalendar().firstWeekday() {
@@ -1702,6 +1720,18 @@ fn keyboard_inset(
     }
 }
 
+/// `guide`, laid out by Auto Layout (which ignores the bounds' origin), in
+/// the coordinates of `bounds`.
+fn guide_in_bounds(guide: CGRect, bounds: CGRect) -> CGRect {
+    CGRect::new(
+        CGPoint::new(
+            guide.origin.x + bounds.origin.x,
+            guide.origin.y + bounds.origin.y,
+        ),
+        guide.size,
+    )
+}
+
 fn docked_guide_inset(bounds: CGRect, guide: CGRect, safe_bottom: f64) -> f32 {
     if guide.size.height > safe_bottom {
         bottom_overlap(bounds, guide)
@@ -1722,6 +1752,7 @@ fn bottom_overlap(bounds: CGRect, frame: CGRect) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use objc2_core_foundation::CGPoint;
 
     use super::*;
@@ -1806,6 +1837,19 @@ mod tests {
         assert_eq!(resize(shown, rect(0.0, 0.0, 874.0, 342.0)).inset(), 212.0);
         assert_eq!(resize(shown, rect(874.0, 0.0, 874.0, 342.0)).inset(), 0.0);
         assert_eq!(resize(shown, rect(0.0, 160.0, 874.0, 160.0)).inset(), 160.0);
+    }
+
+    #[test]
+    fn panning_the_surface_keeps_the_docked_inset() {
+        // An iPhone 17 Pro in portrait whose content the mounter moved up
+        // by 37 points to clear an input: the guide stays where Auto Layout
+        // put it, at the unmoved keyboard's top.
+        let guide = rect(0.0, 515.0, 402.0, 359.0);
+        for pan in [0.0, 37.0, 296.0] {
+            let bounds = rect(0.0, pan, 402.0, 874.0);
+            let docked = docked_guide_inset(bounds, guide_in_bounds(guide, bounds), 34.0);
+            assert_eq!(docked, 359.0, "panned by {pan}");
+        }
     }
 
     #[test]

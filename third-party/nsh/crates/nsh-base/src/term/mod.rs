@@ -640,8 +640,10 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         effect(move || {
             if term.read_only.get() {
                 term.blur();
-                term.focused.set(false);
-                term.composition.set(None);
+                untracked(|| {
+                    term.focused.set(false);
+                    term.composition.set(None);
+                });
                 *term.sink_text.borrow_mut() = SinkText::default();
             }
         });
@@ -851,7 +853,7 @@ fn cursor_view(
 ) -> impl IntoElement {
     let blink_on = signal(true);
     effect(move || {
-        blink_on.set(true);
+        untracked(|| blink_on.set(true));
         if !focused.get() || !props.cursor_blink.get() || reduce_motion() || cursor.get().is_none()
         {
             return;
@@ -982,7 +984,7 @@ fn segments(line: &TerminalLine, cell: f32, mut advance: impl FnMut(&str) -> f32
     out.into_iter().map(|(_, _, segment)| segment).collect()
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// Graphemes' advances by font, as the platform's text engine measures
     /// them.
     static ADVANCES: RefCell<HashMap<(String, String), f32>> = RefCell::new(HashMap::new());

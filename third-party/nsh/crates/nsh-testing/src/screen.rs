@@ -48,18 +48,22 @@ fn char_starts(text: &str, want: &TextMatch) -> Vec<u32> {
     ranges.into_iter().map(|at| utf16_at(text, at)).collect()
 }
 
-/// The ids the model gives a canvas's nodes ([`nsh_core::canvas::CanvasNode`]),
-/// counting down from the top of the id space, where the core and JS
-/// never reach.
+/// The ids the model gives the views it makes itself (a canvas's nodes,
+/// [`nsh_core::canvas::CanvasNode`]; a system bar's titles), counting down
+/// from the top of the id space, where the core and JS never reach.
 const FIRST_CANVAS_NODE: NodeId = NodeId::MAX;
 
 /// Whether view `v` shows a text `want` matches: its own, or an input's
-/// (what it holds, or while empty its placeholder).
+/// (what it holds, or while empty its placeholder). An input whose text
+/// color is transparent shows none of what it holds: a component's
+/// invisible keyboard input (a `RichEditor`'s, an `OtpInput`'s) holds the
+/// keyboard's recent text while the component draws its content itself.
 fn shows_text(v: &View, want: &TextMatch) -> bool {
     v.text.as_deref().is_some_and(|t| want.matches(t))
         || v.span.as_ref().is_some_and(|s| want.matches(&s.text))
         || v.input.as_ref().is_some_and(|i| {
-            want.matches(&i.text) || (i.text.is_empty() && want.matches(&i.config.placeholder))
+            (!i.config.style.color.is_transparent() && want.matches(&i.text))
+                || (i.text.is_empty() && want.matches(&i.config.placeholder))
         })
 }
 
@@ -214,7 +218,7 @@ pub struct Screen {
     /// The screen colors asked for (`pick_screen_color`), to answer.
     screen_colors: Vec<u32>,
     /// The requests on local paths that reached the platform
-    /// (`pick_paths`, `open_path`, ...), in order.
+    /// (`FileDialog`, `open_path`, ...), in order.
     file_requests: Vec<nsh_core::file_dialog::FileRequest>,
     /// Those to answer.
     file_answers: Vec<(u32, nsh_core::file_dialog::FileRequest)>,
@@ -262,7 +266,8 @@ pub struct Screen {
     /// minimized): its views are not found, those of the windows of the
     /// app's own are.
     main_hidden: bool,
-    /// The id the next canvas node gets.
+    /// The id the next view the model makes gets (a canvas node, a system
+    /// bar's title).
     next_canvas_node: NodeId,
     /// The bar the platform draws over its stacks' screens (iOS, Android),
     /// whose header items the model places as it does; `None` where NSH
@@ -275,6 +280,9 @@ pub struct Screen {
     native_header: Option<bool>,
     /// The header items of each screen, from its options.
     headers: HashMap<NodeId, ScreenHeader>,
+    /// Under a system bar: the text the bar shows as each screen's title
+    /// (its `title`, without a title item), a view of the model's own.
+    system_titles: HashMap<NodeId, NodeId>,
     /// Without a system bar: the `header` item of each screen, from its
     /// options. The platforms show that item alone, so its leading,
     /// trailing and title items are not on screen ([`Screen::unplaced`]).
@@ -380,6 +388,10 @@ struct View {
     /// A selectable view (a `View` with `selectable`): its texts share
     /// one selection.
     selectable_view: bool,
+    /// A text that continues the text before it (`continuesText`: a
+    /// soft-wrapped line's later parts): a copy joins them with nothing
+    /// between.
+    continues_text: bool,
     /// The interaction states it tracks (`TrackStates`: pressed, hovered).
     tracked: u16,
     /// The interaction states it is in (of those it tracks).
@@ -437,6 +449,10 @@ struct View {
     canvas_node: bool,
     /// The registered native component the view hosts (`native()`).
     native: Option<NativeComponent>,
+    /// The commands the view's native component received since it mounted
+    /// (`app.nativeCommands`).
+    #[cfg(any(test, feature = "js"))]
+    native_commands: Vec<NativeCommand>,
 }
 
 /// A registered native component a view hosts, as the app last set it
@@ -447,6 +463,15 @@ pub struct NativeComponent {
     pub name: Arc<str>,
     /// Its props, by name.
     pub props: BTreeMap<Arc<str>, nsh_core::JsonValue>,
+}
+
+/// A command a registered native component was sent (`ref.command`), for
+/// `app.nativeCommands`.
+#[cfg(any(test, feature = "js"))]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NativeCommand {
+    pub(crate) name: Arc<str>,
+    pub(crate) args: nsh_core::JsonValue,
 }
 
 /// A view's style as the app set it ([`Screen::view_style`]).
@@ -669,9 +694,56 @@ pub(crate) struct Input {
     /// Whether it was configured: only its first configuration asks for
     /// the focus.
     configured: bool,
-    /// Its whole text is selected (`selectTextOnFocus` focused it): the
-    /// next edit replaces it. Otherwise the caret is at the end.
-    pub(crate) selected_all: bool,
+    /// What is selected in its text, as a byte range (empty: a caret),
+    /// from Select All, `selectTextOnFocus` or the app's `setSelection`:
+    /// the next edit replaces it. `None`: the caret is at the end.
+    pub(crate) selection: Option<std::ops::Range<usize>>,
+}
+
+impl Input {
+    /// Selects its whole text.
+    pub(crate) fn select_all(&mut self) {
+        self.selection = Some(0..self.text.len());
+    }
+
+    /// Selects UTF-16 offsets `start..end` of its text, as the platforms'
+    /// fields take `setSelection` (reversed ends are put in order, past the
+    /// end clamps to it).
+    pub(crate) fn select_utf16(&mut self, start: u32, end: u32) {
+        let (start, end) = (start.min(end), start.max(end));
+        let byte = |at: u32| {
+            let mut units = 0u32;
+            for (i, c) in self.text.char_indices() {
+                if units >= at {
+                    return i;
+                }
+                units += c.len_utf16() as u32;
+            }
+            self.text.len()
+        };
+        self.selection = Some(byte(start)..byte(end));
+    }
+
+    /// The range the next edit replaces: the selection, or the caret at
+    /// the end.
+    pub(crate) fn edit_range(&self) -> std::ops::Range<usize> {
+        self.selection
+            .clone()
+            .filter(|r| r.end <= self.text.len())
+            .unwrap_or(self.text.len()..self.text.len())
+    }
+
+    /// Replaces `range` of its text with `with`, leaving the caret after it.
+    pub(crate) fn replace(&mut self, range: std::ops::Range<usize>, with: &str) {
+        self.text.replace_range(range.clone(), with);
+        let caret = range.start + with.len();
+        self.selection = (caret < self.text.len()).then_some(caret..caret);
+    }
+
+    /// The caret (or the selection's end) in UTF-16 units.
+    pub(crate) fn caret_utf16(&self) -> usize {
+        self.text[..self.edit_range().end].encode_utf16().count()
+    }
 }
 
 /// Where a scroll view is, as its platform view keeps it.
@@ -815,6 +887,7 @@ impl Screen {
                 self.taken_out(*id);
                 self.drop_spans(*id);
                 self.canvas(*id, &[]);
+                self.system_title(*id, None);
                 self.detach(*id);
                 self.nodes.remove(id);
                 self.children.remove(id);
@@ -834,12 +907,21 @@ impl Screen {
             },
             MountItem::ScreenConfig { id, config } => {
                 self.nodes.entry(*id).or_default().prevent_back = config.prevent_back;
+                // The bar shows the `title` itself where no title item
+                // stands in for it (`headerTitle`).
+                let system_title = self.system_title(
+                    *id,
+                    config
+                        .title
+                        .as_deref()
+                        .filter(|_| config.title_view.is_none()),
+                );
                 self.headers.insert(
                     *id,
                     ScreenHeader {
                         left: config.left,
                         right: config.right,
-                        title: config.title_view,
+                        title: config.title_view.or(system_title),
                         header_view: config.header_view,
                         header_visible: config.header_visible,
                         height: config.header_height,
@@ -911,6 +993,7 @@ impl Screen {
                 view.described_by = props.accessibility.described_by;
                 view.long_press_delay = props.long_press_delay;
                 view.selectable_view = props.selectable_view;
+                view.continues_text = props.continues_text;
                 view.pan_activation = props.pan_activation;
                 view.pointer_events = props.pointer_events;
                 view.screen_order = props.screen_order;
@@ -976,7 +1059,7 @@ impl Screen {
                 {
                     // A new value puts the caret at its end.
                     if input.text != *text {
-                        input.selected_all = false;
+                        input.selection = None;
                     }
                     input.text = text.clone();
                     input.valued_while_composing |= input.composition.is_some();
@@ -1017,6 +1100,17 @@ impl Screen {
             MountItem::Command { id, command } => {
                 self.command(*id, command);
                 self.commands.push((*id, command.clone()));
+                #[cfg(any(test, feature = "js"))]
+                if let Command::Native { name, args } = command
+                    && self.in_window(*id)
+                    && let Some(view) = self.nodes.get_mut(id)
+                    && view.native.is_some()
+                {
+                    view.native_commands.push(NativeCommand {
+                        name: name.clone(),
+                        args: args.clone(),
+                    });
+                }
             }
             _ => {}
         }
@@ -1061,6 +1155,46 @@ impl Screen {
             .or_default()
             .extend(ids.iter().copied());
         self.canvas_nodes.insert(id, ids);
+    }
+
+    /// The text a system bar shows as screen `id`'s title: `title` under a
+    /// system bar (iOS, Android), as a view of the model's own the bar
+    /// places ([`Screen::place_header`]); none without a bar or a title.
+    /// iOS's navigation bar marks its title a header; Android's toolbar
+    /// shows it as plain text.
+    fn system_title(&mut self, id: NodeId, title: Option<&str>) -> Option<NodeId> {
+        let (Some(bar), Some(title)) = (self.system_bar, title) else {
+            if let Some(old) = self.system_titles.remove(&id) {
+                self.detach(old);
+                self.nodes.remove(&old);
+            }
+            return None;
+        };
+        let node = match self.system_titles.get(&id) {
+            Some(node) => *node,
+            None => {
+                if self.next_canvas_node == 0 {
+                    self.next_canvas_node = FIRST_CANVAS_NODE;
+                }
+                let node = self.next_canvas_node;
+                self.next_canvas_node -= 1;
+                // First among the screen's views: the bar comes before the
+                // content in reading order, and under it.
+                self.children.entry(id).or_default().insert(0, node);
+                self.system_titles.insert(id, node);
+                node
+            }
+        };
+        let view = self.nodes.entry(node).or_default();
+        view.kind = Some(ViewKind::Text);
+        view.parent = Some(id);
+        view.text = Some(title.to_owned());
+        view.role = if bar.toolbar {
+            AccessibilityRole::None
+        } else {
+            AccessibilityRole::Header
+        };
+        Some(node)
     }
 
     /// What a platform view does with `command`, as far as the model
@@ -1132,7 +1266,9 @@ impl Screen {
                 self.js_grants.push(*block);
             }
             Command::ClearJsResponder => self.js_block = false,
-            Command::Focus if self.input(id).is_some() && !self.in_disabled_view(id) => {
+            Command::Focus | Command::FocusInPlace
+                if self.input(id).is_some() && !self.in_disabled_view(id) =>
+            {
                 self.focused = Some(id)
             }
             Command::Blur if id == ROOT || self.focused == Some(id) => self.focused = None,
@@ -1238,55 +1374,63 @@ impl Screen {
         let selector = Selector::parse(selector)?;
         let scope = selector.scope().map(|s| self.resolve(&s));
         let last = selector.parts.last().expect("a selector has a part");
-        let mut hits = Vec::new();
-        for id in self.by_layer() {
-            if scope
-                .as_ref()
-                .is_some_and(|scope| !scope.iter().any(|s| *s == id || self.is_inside(id, *s)))
-            {
-                continue;
-            }
-            let Some(text) = self.nodes.get(&id).and_then(|v| v.attributed.as_ref()) else {
-                continue;
-            };
-            let ranges = match &last.matcher {
-                Matcher::TestId(want) => text
-                    .test_ids
-                    .iter()
-                    .filter(|t| &*t.test_id == want)
-                    .map(|t| (t.start < t.end).then_some(t.start))
-                    .collect(),
-                // Hidden characters (`visibility: "hidden"`) are not seen.
-                Matcher::Text(want) => char_starts(&text.text, want)
-                    .into_iter()
-                    .filter(|&at| !text.hidden_at(at))
-                    .map(Some)
-                    .collect(),
-                Matcher::Any(want) => {
-                    let ids: Vec<Option<u32>> = text
-                        .test_ids
+        let texts: Vec<(NodeId, &nsh_core::AttributedText)> = self
+            .by_layer()
+            .into_iter()
+            .filter(|&id| {
+                scope
+                    .as_ref()
+                    .is_none_or(|scope| scope.iter().any(|s| *s == id || self.is_inside(id, *s)))
+            })
+            .filter_map(|id| {
+                self.nodes
+                    .get(&id)
+                    .and_then(|v| v.attributed.as_deref())
+                    .map(|text| (id, text))
+            })
+            .collect();
+        let test_id_hits = |want: &str| -> Vec<(NodeId, Option<u32>)> {
+            texts
+                .iter()
+                .flat_map(|&(id, text)| {
+                    text.test_ids
                         .iter()
-                        .filter(|t| &*t.test_id == want)
-                        .map(|t| (t.start < t.end).then_some(t.start))
-                        .collect();
-                    if ids.is_empty() {
-                        char_starts(&text.text, &TextMatch::Exact(want.trim().to_owned()))
-                            .into_iter()
-                            .filter(|&at| !text.hidden_at(at))
-                            .map(Some)
-                            .collect()
-                    } else {
-                        ids
-                    }
+                        .filter(move |t| &*t.test_id == want)
+                        .map(move |t| (id, (t.start < t.end).then_some(t.start)))
+                })
+                .collect()
+        };
+        // Hidden characters (`visibility: "hidden"`) are not seen.
+        let text_hits = |want: &TextMatch| -> Vec<(NodeId, Option<u32>)> {
+            texts
+                .iter()
+                .flat_map(|&(id, text)| {
+                    char_starts(&text.text, want)
+                        .into_iter()
+                        .filter(move |&at| !text.hidden_at(at))
+                        .map(move |start| (id, Some(start)))
+                })
+                .collect()
+        };
+        let mut hits = match &last.matcher {
+            Matcher::TestId(want) => test_id_hits(want),
+            Matcher::Text(want) => text_hits(want),
+            // Match `testID` across every scoped text view before falling back to text,
+            // mirroring `Screen::resolve`.
+            Matcher::Any(want) => {
+                let ids = test_id_hits(want);
+                if ids.is_empty() {
+                    text_hits(&TextMatch::Exact(want.trim().to_owned()))
+                } else {
+                    ids
                 }
-                Matcher::Label(_) | Matcher::Role { .. } | Matcher::View(_) => {
-                    return Err(format!(
-                        "`{selector}`: a span is named by `id:<testID>` or `text:<text>`"
-                    ));
-                }
-            };
-            hits.extend(ranges.into_iter().map(|start| (id, start)));
-        }
+            }
+            Matcher::Label(_) | Matcher::Role { .. } | Matcher::View(_) => {
+                return Err(format!(
+                    "`{selector}`: a span is named by `id:<testID>` or `text:<text>`"
+                ));
+            }
+        };
         if let Some(n) = last.nth {
             hits = hits.get(n).copied().into_iter().collect();
         }
@@ -1364,6 +1508,21 @@ impl Screen {
             return Ok(None);
         };
         Ok(self.nodes.get(&id).and_then(|v| v.native.clone()))
+    }
+
+    /// The commands the registered native component the view `selector`
+    /// names was sent (`ref.command`) since it mounted, in order. `None`
+    /// when no view matches; an error when several do or the view hosts
+    /// none.
+    #[cfg(any(test, feature = "js"))]
+    pub(crate) fn native_commands(
+        &self,
+        selector: &str,
+    ) -> Result<Option<Vec<NativeCommand>>, String> {
+        let Some(id) = self.native_view(selector)? else {
+            return Ok(None);
+        };
+        Ok(self.nodes.get(&id).map(|v| v.native_commands.clone()))
     }
 
     /// The view `selector` names, which hosts a native component.
@@ -1529,6 +1688,20 @@ impl Screen {
         if let Some(key) = self.key_focus.filter(|&v| self.within(v, id)) {
             self.key_focus = None;
             self.clear_state(key, nsh_core::tailwind::state::FOCUSED);
+        }
+        #[cfg(any(test, feature = "js"))]
+        if self.children.contains_key(&id) {
+            let mut stack = vec![id];
+            while let Some(node) = stack.pop() {
+                if let Some(view) = self.nodes.get_mut(&node) {
+                    view.native_commands.clear();
+                }
+                if let Some(children) = self.children.get(&node) {
+                    stack.extend(children.iter().copied());
+                }
+            }
+        } else if let Some(view) = self.nodes.get_mut(&id) {
+            view.native_commands.clear();
         }
     }
 
@@ -1895,7 +2068,9 @@ impl Screen {
     /// middle of its row: the leading one at its start (after the back
     /// button on Android, instead of it on iOS, as the core budgets the
     /// title's room), the trailing one at its end, the title centered on
-    /// iOS between them, and on Android right after the leading ones.
+    /// iOS between them, and on Android right after the leading ones. The
+    /// bar's own title ([`Screen::system_title`]) takes the room the title
+    /// has: the model measures no text, and the bar fits it there.
     fn place_header(&mut self, bar: SystemBar, screen: NodeId) {
         /// iOS's bar: its inset at either end and after an item, its back
         /// button (inset included) and one of its buttons (the core's
@@ -1924,9 +2099,20 @@ impl Screen {
             let id = id?;
             Some((id, self.nodes.get(&id)?.frame.size))
         };
-        let (left, title, right) = (size(header.left), size(header.title), size(header.right));
+        let system_title = self
+            .system_titles
+            .get(&screen)
+            .copied()
+            .filter(|t| header.title == Some(*t));
+        let (left, right) = (size(header.left), size(header.right));
+        let title = if system_title.is_some() {
+            None
+        } else {
+            size(header.title)
+        };
         let mut places = Vec::with_capacity(3);
-        if bar.toolbar {
+        // The bar's own title: where it starts, and its room's width.
+        let room = if bar.toolbar {
             let mut leading = if back { START_AFTER_UP } else { START };
             if let Some((id, size)) = left {
                 places.push((id, leading, size));
@@ -1935,9 +2121,15 @@ impl Screen {
             if let Some((id, size)) = title {
                 places.push((id, leading, size));
             }
-            if let Some((id, size)) = right {
-                places.push((id, width - END - size.width.0, size));
-            }
+            let trailing = match right {
+                Some((id, size)) => {
+                    let x = width - END - size.width.0;
+                    places.push((id, x, size));
+                    x
+                }
+                None => width - END,
+            };
+            (leading, trailing - leading)
         } else {
             let leading = match left {
                 Some((id, size)) => {
@@ -1962,7 +2154,14 @@ impl Screen {
                 let x = ((width - w) / 2.0).min(trailing - w).max(leading);
                 places.push((id, x, size));
             }
-        }
+            if header.large_title {
+                // A large title has the row under the bar's, inset at both
+                // ends.
+                (INSET, width - 2.0 * INSET)
+            } else {
+                (leading, trailing - leading)
+            }
+        };
         // The bar's row: the top of the header, below the system UI (a
         // large title's row is under it). A hidden header has no height:
         // its row is above the screen.
@@ -1977,6 +2176,20 @@ impl Screen {
                 let y = top + (bar.heights.0.0 - size.height.0) / 2.0;
                 item.frame.origin = Point::new(Points(x), Points(y));
             }
+        }
+        if let Some(id) = system_title
+            && let Some(item) = self.nodes.get_mut(&id)
+        {
+            let (x, w) = room;
+            let (y, h) = if header.large_title && !bar.toolbar {
+                (top + bar.heights.0.0, bar.heights.1.0 - bar.heights.0.0)
+            } else {
+                (top, bar.heights.0.0)
+            };
+            item.frame = Bounds::new(
+                Point::new(Points(x), Points(y)),
+                Size::new(Points(w.max(0.0)), Points(h)),
+            );
         }
     }
 
@@ -2359,7 +2572,7 @@ impl Screen {
     }
 
     /// The requests on local paths that reached the platform, in order
-    /// (`pick_paths`, `pick_save_path`, `open_path`, `reveal_path`,
+    /// (`FileDialog`, `open_path`, `reveal_path`,
     /// `move_to_trash`; only once the environment has
     /// [`nsh_core::platform::Environment::file_requests`]).
     pub fn file_requests(&self) -> &[nsh_core::file_dialog::FileRequest] {
@@ -2658,6 +2871,12 @@ impl Screen {
             at = view.parent;
         }
         false
+    }
+
+    /// Whether the text view `id` continues the text before it
+    /// (`continuesText`).
+    pub(crate) fn continues_text(&self, id: NodeId) -> bool {
+        self.nodes.get(&id).is_some_and(|v| v.continues_text)
     }
 
     /// The texts of selectable view `area` that take part in its selection,
@@ -3769,6 +3988,29 @@ impl Screen {
         targets
     }
 
+    /// Whether a desktop or web host shows its own native context menu on `id`
+    /// (an input field or a selectable view) instead of emitting `onAuxClick`.
+    pub(crate) fn native_context_menu_consumes(&self, id: NodeId) -> bool {
+        self.up_to(id, |v| v.input.is_some() || v.selectable_view)
+            .is_some()
+    }
+
+    /// The views that hear a non-primary mouse click on `id`: it and every
+    /// enabled view around it listening to `onAuxClick`, inside out.
+    pub(crate) fn aux_click_targets(&self, mut id: NodeId) -> Vec<NodeId> {
+        let mut targets = Vec::new();
+        while let Some(view) = self.nodes.get(&id) {
+            if view.events.contains(EventKind::AuxClick) {
+                targets.push(id);
+            }
+            let Some(parent) = view.parent else {
+                break;
+            };
+            id = parent;
+        }
+        targets
+    }
+
     /// The app's keyboard shortcuts (`nsh/keymap`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn keymap(&self) -> Option<&nsh_core::keymap::Keymap> {
@@ -4373,6 +4615,90 @@ pub(crate) fn protocol_layout(l: ViewLayout) -> nsh_dev::protocol::ViewLayout {
     out.hidden = l.hidden;
     out.clipped = l.clipped;
     out
+}
+
+/// A [`ViewKind`] as `app.layoutTree` and the test protocol name it.
+#[cfg(any(feature = "agent", feature = "js"))]
+pub(crate) fn view_kind_name(kind: ViewKind) -> &'static str {
+    match kind {
+        ViewKind::View => "view",
+        ViewKind::Text => "text",
+        ViewKind::Image => "image",
+        ViewKind::Scroll => "scroll",
+        ViewKind::Input => "input",
+        ViewKind::Stack => "stack",
+        ViewKind::Screen => "screen",
+        ViewKind::Modal => "modal",
+        ViewKind::HeaderItem => "headerItem",
+        ViewKind::InputAccessory => "inputAccessory",
+        ViewKind::Canvas => "canvas",
+        ViewKind::WebView => "webView",
+        ViewKind::Native => "native",
+        ViewKind::Video => "video",
+    }
+}
+
+/// Parses a [`ViewKind`] name from the test protocol.
+#[cfg(feature = "js")]
+fn view_kind_from_name(name: &str) -> Result<ViewKind, String> {
+    match name {
+        "view" => Ok(ViewKind::View),
+        "text" => Ok(ViewKind::Text),
+        "image" => Ok(ViewKind::Image),
+        "scroll" => Ok(ViewKind::Scroll),
+        "input" => Ok(ViewKind::Input),
+        "stack" => Ok(ViewKind::Stack),
+        "screen" => Ok(ViewKind::Screen),
+        "modal" => Ok(ViewKind::Modal),
+        "headerItem" => Ok(ViewKind::HeaderItem),
+        "inputAccessory" => Ok(ViewKind::InputAccessory),
+        "canvas" => Ok(ViewKind::Canvas),
+        "webView" => Ok(ViewKind::WebView),
+        "native" => Ok(ViewKind::Native),
+        "video" => Ok(ViewKind::Video),
+        other => Err(format!("unknown view kind {other:?}")),
+    }
+}
+
+/// A [`LayoutNode`] as the test protocol carries it.
+#[cfg(feature = "agent")]
+pub(crate) fn protocol_layout_node(n: LayoutNode) -> nsh_dev::protocol::LayoutNode {
+    let mut out = nsh_dev::protocol::LayoutNode::default();
+    out.id = n.id;
+    out.kind = view_kind_name(n.kind).to_owned();
+    out.test_id = n.test_id.as_deref().map(str::to_owned);
+    out.parent = n.parent;
+    out.x = n.bounds.origin.x.0;
+    out.y = n.bounds.origin.y.0;
+    out.width = n.bounds.size.width.0;
+    out.height = n.bounds.size.height.0;
+    out.hidden = n.hidden;
+    out.clips = n.clips;
+    out.scroll = n.scroll.is_some();
+    out
+}
+
+/// Restores a [`LayoutNode`] from the test protocol.
+#[cfg(feature = "js")]
+pub(crate) fn from_protocol_layout_node(
+    n: nsh_dev::protocol::LayoutNode,
+) -> Result<LayoutNode, String> {
+    let kind = view_kind_from_name(&n.kind)?;
+    Ok(LayoutNode {
+        id: n.id,
+        kind,
+        test_id: n.test_id.map(Arc::from),
+        parent: n.parent,
+        bounds: Bounds::new(
+            Point::new(Points(n.x), Points(n.y)),
+            Size::new(Points(n.width), Points(n.height)),
+        ),
+        hidden: n.hidden,
+        clips: n.clips,
+        corners: [Points::ZERO; 4],
+        scroll: n.scroll.then(LayoutScroll::default),
+        text: None,
+    })
 }
 
 /// An [`AccessibilityNode`] as the test protocol carries it.
@@ -4991,6 +5317,117 @@ mod tests {
         }
     }
 
+    fn component(id: NodeId, name: &str) -> MountItem {
+        MountItem::Component {
+            id,
+            name: Arc::from(name),
+        }
+    }
+
+    fn native(id: NodeId, name: &str, args: nsh_core::JsonValue) -> MountItem {
+        MountItem::Command {
+            id,
+            command: Command::Native {
+                name: Arc::from(name),
+                args,
+            },
+        }
+    }
+
+    #[test]
+    fn native_commands_are_read_idempotently_and_dropped_on_removal() {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Native),
+            frame(2, 0.0, 0.0, 10.0, 10.0),
+            insert(1, 2),
+            component(2, "acme.toggle"),
+            native(2, "pulse", nsh_core::JsonValue::Null),
+            native(2, "seek", nsh_core::JsonValue::from(3)),
+            // A second native component keeps its own command log.
+            create(3, ViewKind::Native),
+            frame(3, 20.0, 0.0, 10.0, 10.0),
+            insert(1, 3),
+            component(3, "acme.toggle"),
+            native(3, "reset", nsh_core::JsonValue::Null),
+            // A view that hosts no native component keeps none, though the
+            // core sends it commands too.
+            create(4, ViewKind::View),
+            frame(4, 40.0, 0.0, 10.0, 10.0),
+            insert(1, 4),
+            native(4, "pulse", nsh_core::JsonValue::Null),
+        ]));
+        let expected = [
+            NativeCommand {
+                name: Arc::from("pulse"),
+                args: nsh_core::JsonValue::Null,
+            },
+            NativeCommand {
+                name: Arc::from("seek"),
+                args: nsh_core::JsonValue::from(3),
+            },
+        ];
+        assert_eq!(screen.native_commands("view:2").unwrap().unwrap(), expected);
+        assert_eq!(screen.native_commands("view:2").unwrap().unwrap(), expected);
+        assert_eq!(
+            screen.native_commands("view:3").unwrap().unwrap(),
+            [NativeCommand {
+                name: Arc::from("reset"),
+                args: nsh_core::JsonValue::Null,
+            }]
+        );
+        assert!(screen.native_commands("view:40").unwrap().is_none());
+        assert_eq!(
+            screen.native_commands("view:4").unwrap_err(),
+            "`view:4` is not a native component: name the view of a `native()` element"
+        );
+
+        // Removing a parent subtree discards descendant commands, and
+        // commands sent to a detached view are not recorded.
+        screen.apply(&batch(vec![
+            create(10, ViewKind::View),
+            create(11, ViewKind::Native),
+            frame(10, 0.0, 20.0, 20.0, 20.0),
+            frame(11, 0.0, 0.0, 10.0, 10.0),
+            insert(1, 10),
+            insert(10, 11),
+            component(11, "acme.toggle"),
+            native(11, "pulse", nsh_core::JsonValue::Null),
+        ]));
+        assert_eq!(screen.native_commands("view:11").unwrap().unwrap().len(), 1);
+        screen.apply(&batch(vec![
+            MountItem::Remove { id: 10 },
+            native(11, "stale", nsh_core::JsonValue::Null),
+        ]));
+        assert!(screen.native_commands("view:11").unwrap().is_none());
+        // Even if re-inserted before Delete, no pre-removal or detached commands remain.
+        screen.apply(&batch(vec![insert(1, 10)]));
+        assert!(
+            screen
+                .native_commands("view:11")
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Deleting or recreating a view under a reused NodeId leaves no stale commands.
+        screen.apply(&batch(vec![native(2, "pulse", nsh_core::JsonValue::Null)]));
+        screen.apply(&batch(vec![MountItem::Delete { id: 2 }]));
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Native),
+            frame(2, 0.0, 0.0, 10.0, 10.0),
+            insert(1, 2),
+            component(2, "acme.toggle"),
+        ]));
+        assert!(
+            screen
+                .native_commands("view:2")
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn a_multiline_input_taller_in_text_than_its_box_keeps_its_caret_in_view() {
         let mut screen = Screen::default();
@@ -5023,6 +5460,36 @@ mod tests {
         // One line: where it is.
         screen.input_mut(2).unwrap().text = "a".into();
         assert_eq!(screen.input_caret(2).unwrap().origin.y.0, 6.0);
+    }
+
+    #[test]
+    fn text_matches_what_an_input_holds_only_while_it_draws_it() {
+        let mut screen = Screen::default();
+        // A field, and a component's invisible keyboard input (a
+        // `RichEditor`'s) that holds the same recent typing.
+        let mut sink = nsh_core::InputConfig::default();
+        sink.style.color = nsh_core::Color(0);
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Input),
+            frame(2, 0.0, 0.0, 60.0, 20.0),
+            MountItem::Input {
+                id: 2,
+                config: Box::default(),
+            },
+            insert(1, 2),
+            create(3, ViewKind::Input),
+            frame(3, 0.0, 30.0, 1.0, 16.0),
+            MountItem::Input {
+                id: 3,
+                config: Box::new(sink),
+            },
+            insert(1, 3),
+        ]));
+        for id in [2, 3] {
+            screen.input_mut(id).unwrap().text = "Last line".into();
+        }
+        assert_eq!(screen.count("text:Last line"), Ok(1));
+        assert_eq!(screen.id("text:Last line"), Ok(2));
     }
 
     #[test]
@@ -5194,6 +5661,56 @@ mod tests {
         // Popped: the screen under it is the one laid out.
         screen.apply(&batch(vec![MountItem::Remove { id: 8 }]));
         assert_eq!(ids(&screen), [2, 4, 6]);
+    }
+
+    #[cfg(all(feature = "agent", feature = "js"))]
+    #[test]
+    fn protocol_layout_node_round_trips_every_view_kind() {
+        let all_kinds = [
+            ViewKind::View,
+            ViewKind::Text,
+            ViewKind::Image,
+            ViewKind::Scroll,
+            ViewKind::Input,
+            ViewKind::Stack,
+            ViewKind::Screen,
+            ViewKind::Modal,
+            ViewKind::HeaderItem,
+            ViewKind::InputAccessory,
+            ViewKind::Canvas,
+            ViewKind::WebView,
+            ViewKind::Native,
+            ViewKind::Video,
+        ];
+        for (i, kind) in all_kinds.into_iter().enumerate() {
+            let node = LayoutNode {
+                id: i as NodeId + 2,
+                kind,
+                test_id: Some(Arc::from(format!("n-{i}"))),
+                parent: ROOT,
+                bounds: Bounds::new(
+                    Point::new(Points(1.5), Points(-2.25)),
+                    Size::new(Points(100.5), Points(40.25)),
+                ),
+                hidden: i % 2 == 0,
+                clips: i % 3 == 0,
+                scroll: (kind == ViewKind::Scroll).then(LayoutScroll::default),
+                ..LayoutNode::default()
+            };
+            let wire = protocol_layout_node(node.clone());
+            let back = from_protocol_layout_node(wire).unwrap();
+            assert_eq!(back.id, node.id);
+            assert_eq!(back.kind, node.kind);
+            assert_eq!(back.test_id, node.test_id);
+            assert_eq!(back.parent, node.parent);
+            assert_eq!(back.bounds, node.bounds);
+            assert_eq!(back.hidden, node.hidden);
+            assert_eq!(back.clips, node.clips);
+            assert_eq!(back.scroll.is_some(), node.scroll.is_some());
+        }
+        let mut unknown = nsh_dev::protocol::LayoutNode::default();
+        unknown.kind = "mystery".into();
+        assert!(from_protocol_layout_node(unknown).is_err());
     }
 
     fn input_config(id: NodeId, auto_focus: bool) -> MountItem {

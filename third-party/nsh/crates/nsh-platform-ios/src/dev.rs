@@ -201,6 +201,9 @@ struct DevUi {
     target: Option<Retained<DismissTarget>>,
     /// The overlay's Copy button and the text it copies.
     copy: Option<(Retained<UILabel>, String)>,
+    /// Whether the view's channel handles the test agent's calls
+    /// ([`crate::agent::handle_test_calls`]).
+    test_calls: bool,
 }
 
 define_class!(
@@ -340,6 +343,26 @@ fn handle(view: &Rc<Inner>, ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
                 Ok(bundle) => bundle,
                 Err(err) => return show_error(ui, container, "Invalid capabilities", &err, true),
             };
+            // The test agent's calls, for the apps that declare them: the
+            // platform's own UIKit tests. The first bundle of the session
+            // that declares them configures the view's channel, which
+            // cannot be undone: a later bundle that no longer declares
+            // them (a hot reload under `nsh test --attach`) takes the
+            // handler out, but the channel stays configured for the rest
+            // of the session.
+            let declares = bundle.policy.declared.as_ref().is_some_and(|c| {
+                c.host
+                    .iter()
+                    .any(|name| name.starts_with(crate::agent::TEST_CALLS))
+            });
+            let handled = ui.borrow().test_calls;
+            if view.tested() && declares {
+                crate::agent::handle_test_calls(view);
+                ui.borrow_mut().test_calls = true;
+            } else if handled {
+                crate::agent::drop_test_calls(view);
+                ui.borrow_mut().test_calls = false;
+            }
             let limits = match Limits::development(limits.as_deref()) {
                 Ok(limits) => limits,
                 Err(err) => return show_error(ui, container, "Invalid limits", &err, true),

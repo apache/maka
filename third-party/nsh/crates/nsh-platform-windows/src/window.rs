@@ -22,7 +22,7 @@ use std::{
     rc::{Rc, Weak},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -826,8 +826,9 @@ pub(crate) fn set_foreground(hwnd: HWND) {
         return;
     }
     if let Some(surface) = surface_of(hwnd) {
-        let window = app_window_root(hwnd).unwrap_or(ROOT_ID);
-        crate::text_input::window_focus(&surface, window, true);
+        let _root = app_window_root(hwnd).and_then(|id| crate::app_window::enter(&surface, id));
+        crate::text_input::window_focus(&surface, true);
+        crate::keyboard::window_activated(&surface, false);
     }
     for h in old.into_iter().chain([hwnd]) {
         let Some(surface) = surface_of(h) else {
@@ -850,20 +851,19 @@ pub(crate) fn set_foreground(hwnd: HWND) {
 }
 
 /// Window `hwnd` hides or goes: in a background app, when it was the
-/// window that would have the keyboard, the main window `main` becomes it
-/// while it shows, as the system gives the keyboard to the next window.
-fn lost_key(hwnd: HWND, main: HWND) {
+/// window that would have the keyboard, another visible focusable window
+/// of `surface` becomes it (falling back to the main window while it
+/// shows), as the system gives the keyboard to the next window.
+fn lost_key(surface: &Rc<Surface>, hwnd: HWND) {
     if !in_background() || BACKGROUND_KEY.get() != Some(hwnd) {
         return;
     }
     BACKGROUND_KEY.set(None);
-    // SAFETY: plain queries; a handle that is no window answers false.
-    if main != hwnd && unsafe { IsWindow(Some(main)).as_bool() && IsWindowVisible(main).as_bool() }
-    {
-        set_foreground(main);
-    } else if let Some(surface) = surface_of(hwnd) {
+    if let Some(next) = crate::app_window::activation_target_except(surface, surface.hwnd(), hwnd) {
+        set_foreground(next);
+    } else {
         let window = app_window_root(hwnd).unwrap_or(ROOT_ID);
-        crate::text_input::window_focus(&surface, window, false);
+        crate::text_input::window_focus_for(surface, window, false);
     }
 }
 
@@ -1187,8 +1187,9 @@ unsafe extern "system" fn dispatch_proc(
 /// Keeps the window out of DWM's composition (cloaked) while its first
 /// background is prepared. A window shown without this is composited and
 /// animated with its default light client surface before the app paints.
+/// A headless app's windows stay so ([`crate::headless`]).
 pub(crate) fn set_cloaked(hwnd: HWND, cloaked: bool) {
-    let value: i32 = cloaked.into();
+    let value: i32 = (cloaked || crate::headless::is_enabled()).into();
     // SAFETY: a BOOL-sized attribute value.
     let _ = unsafe {
         DwmSetWindowAttribute(
@@ -1225,18 +1226,26 @@ pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) -> bool {
         .is_ok();
         let changed = set && (!known || (current != 0) != dark);
         if changed && known && IsWindowVisible(hwnd).as_bool() {
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            frame_changed(hwnd);
         }
         changed
     }
+}
+
+/// Has DWM redraw the frame of `hwnd` (`SWP_FRAMECHANGED`).
+pub(crate) fn frame_changed(hwnd: HWND) {
+    // SAFETY: a plain call on a live window.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
 }
 
 /// Runs the message loop until the last top-level window closes.
@@ -1509,7 +1518,7 @@ unsafe extern "system" fn window_proc(
         && (msg == WM_DESTROY || (msg == WM_SHOWWINDOW && wparam.0 == 0))
         && let Some(surface) = &surface
     {
-        lost_key(hwnd, surface.hwnd());
+        lost_key(surface, hwnd);
     }
     if let Some(surface) = surface {
         let result = handle(&surface, &data, hwnd, msg, wparam, lparam);
@@ -1950,6 +1959,26 @@ fn handle(
             surface.retry_timer_fired();
             return Some(LRESULT(0));
         }
+        WM_PARENTNOTIFY
+            if !surface.testing()
+                && matches!(
+                    wparam.0 as u32 & 0xffff,
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+                ) =>
+        {
+            // Windows notifies each ancestor in its own client pixels.
+            // Leave the original click to the child.
+            let at = POINT {
+                x: lo(lparam.0),
+                y: hi(lparam.0),
+            };
+            if let Some(id) = crate::native::component_at(surface, hwnd, at)
+                && !agent_holds(wparam.0 as u32 & 0xffff)
+            {
+                let (x, y) = point(lparam);
+                crate::input::press_on_native(surface, id, x, y);
+            }
+        }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONDBLCLK
         | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK => {
             if from_touch() {
@@ -1965,7 +1994,11 @@ fn handle(
             let (x, y) = point(lparam);
             // The window takes the keyboard when clicked (an embedded
             // child window does not get it by itself), unless a web view
-            // is clicked: it takes the keyboard itself.
+            // is clicked (it takes the keyboard itself) or the window is
+            // not focusable: `SetFocus` would activate it, which its
+            // `WM_MOUSEACTIVATE` answer refused, and take the keyboard
+            // from the window that has it, as a submenu would from its
+            // menu.
             if !crate::input::raw_at(surface, x, y) {
                 take_keyboard(hwnd);
             }
@@ -2088,10 +2121,14 @@ fn handle(
         }
         WM_ACTIVATE => surface.activation_changed(activation_active(wparam)),
         WM_SETFOCUS if surface.terminal_active.get().is_none() => {
-            crate::text_input::window_focus(surface, data.window.unwrap_or(ROOT_ID), true)
+            crate::text_input::window_focus(surface, true);
+            let prev = HWND(wparam.0 as *mut _);
+            // SAFETY: plain query on windows of this thread.
+            let from_child = !prev.is_invalid() && unsafe { IsChild(hwnd, prev).as_bool() };
+            crate::keyboard::window_activated(surface, from_child);
         }
         WM_KILLFOCUS if surface.terminal_active.get().is_none() => {
-            crate::text_input::window_focus(surface, data.window.unwrap_or(ROOT_ID), false)
+            crate::text_input::window_focus(surface, false);
         }
         WM_GETOBJECT => return crate::access::get_object(surface, ROOT_ID, hwnd, wparam, lparam),
         // `WM_TIMECHANGE`: the time zone changed (`localeSettings()`).
@@ -2269,6 +2306,7 @@ fn window_api(
             if !active {
                 // The press on a drag region it held will see no release.
                 crate::chrome::press_lost(surface, hwnd);
+                crate::input::window_deactivated(surface, data.window.unwrap_or(ROOT_ID));
             }
             match data.window {
                 Some(id) => {
@@ -2421,6 +2459,32 @@ fn touch_or_pen(
     );
     if matches!(kind, PointerKind::Up | PointerKind::Cancel) {
         crate::input::set_pen_sample(id + 2, None);
+    }
+    // Handled pointer messages never reach `DefWindowProc`, so a pen gets
+    // no `WM_SETCURSOR`: the resize arrow it showed over the frame would
+    // stay (#6362). Set the cursor of the view under the pen, as
+    // `WM_SETCURSOR` does for the mouse, only over the client area (a
+    // custom title bar's caption keeps the system's cursor).
+    if info.pointerType.0 == 3 && kind != PointerKind::Cancel {
+        let screen = info.ptPixelLocation;
+        // SAFETY: the window's own hit test, with plain values.
+        let hit = unsafe {
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                None,
+                Some(LPARAM(
+                    ((screen.y as u16 as isize) << 16) | screen.x as u16 as isize,
+                )),
+            )
+        };
+        if hit.0 as u32 == HTCLIENT {
+            set_cursor(crate::input::cursor(
+                surface,
+                p.x as f32 / scale,
+                p.y as f32 / scale,
+            ));
+        }
     }
     Some(LRESULT(0))
 }
@@ -3122,15 +3186,63 @@ struct TickerShared {
     hwnd: isize,
     /// Frames are wanted.
     running: AtomicBool,
+    /// Earliest composition to post, in nanoseconds since the ticker
+    /// started. Zero lets the next composition through.
+    not_before: AtomicU64,
+    epoch: std::time::Instant,
     /// A tick is posted and not handled yet.
     pending: AtomicBool,
     /// The ticker is dropped: the thread ends.
     quit: AtomicBool,
 }
 
+impl TickerShared {
+    fn due(&self) -> bool {
+        let at = self.not_before.load(Ordering::Acquire);
+        at == 0 || self.epoch.elapsed().as_nanos() >= u128::from(at)
+    }
+}
+
+/// An animation's next slot on the ticker's clock, in seconds.
+#[derive(Clone, Copy)]
+struct Cadence {
+    hz: f32,
+    next: f64,
+}
+
+impl Cadence {
+    /// Carry fractional slots across display frames (e.g. 24 Hz on 60 Hz).
+    /// A stall or rate change starts a new period, without catch-up frames.
+    fn advance(previous: Option<Self>, hz: f32, now: f64) -> Self {
+        let period = 1.0 / f64::from(hz);
+        let base = match previous {
+            // Another animation ended before this slot. Keep the slot
+            // for the animations still running at the same rate.
+            Some(slot) if slot.hz == hz && nanos(now) < nanos(slot.next) => return slot,
+            Some(slot) if slot.hz == hz && now - slot.next < period => slot.next,
+            _ => now,
+        };
+        Self {
+            hz,
+            next: base + period,
+        }
+    }
+
+    /// Never sample early: a stepped easing would repeat the previous
+    /// step. Only an earlier finite deadline needs an extra frame.
+    fn not_before(self, deadline: Option<f64>) -> u64 {
+        nanos(deadline.map_or(self.next, |end| self.next.min(end)))
+    }
+}
+
+/// Compare fractional animation slots and the ticker at the same precision.
+fn nanos(seconds: f64) -> u64 {
+    (seconds * 1e9).round() as u64
+}
+
 /// Paces animation frames to the compositor: while running, a thread waits
-/// for each composition (`DwmFlush`) and posts [`WM_NSH_TICK`] unless the
-/// last one is still in the queue. While nothing composes (`DwmFlush`
+/// for each composition (`DwmFlush`) and posts [`WM_NSH_TICK`] when a frame
+/// is due and none is pending. While nothing composes (`DwmFlush`
 /// fails: a locked or remote session) no frames are shown, so none are
 /// ticked: the thread asks again every [`COMPOSITION_RETRY`], and the
 /// surface keeps the times its animations end with a timer meanwhile
@@ -3138,6 +3250,8 @@ struct TickerShared {
 /// left.
 pub(crate) struct Ticker {
     shared: Arc<TickerShared>,
+    /// The UI thread sets the next slot before releasing the pending tick.
+    cadence: Cell<Option<Cadence>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -3150,6 +3264,8 @@ impl Ticker {
         let shared = Arc::new(TickerShared {
             hwnd: hwnd.0 as isize,
             running: AtomicBool::new(true),
+            not_before: AtomicU64::new(0),
+            epoch: std::time::Instant::now(),
             pending: AtomicBool::new(false),
             quit: AtomicBool::new(false),
         });
@@ -3171,31 +3287,59 @@ impl Ticker {
                         std::thread::park_timeout(COMPOSITION_RETRY);
                         continue;
                     }
-                    if !s.pending.swap(true, Ordering::AcqRel) {
-                        // SAFETY: posting is thread-safe.
-                        let posted = unsafe {
-                            PostMessageW(
-                                Some(HWND(s.hwnd as *mut _)),
-                                WM_NSH_TICK,
-                                WPARAM(0),
-                                LPARAM(0),
-                            )
-                        };
-                        if posted.is_err() {
-                            break;
-                        }
+                    // Read the limit after the UI thread released the last
+                    // tick. Keep waiting on DWM even at a low rate: new input
+                    // can ask for the very next composition.
+                    if s.pending.load(Ordering::Acquire) || !s.due() {
+                        continue;
+                    }
+                    s.pending.store(true, Ordering::Release);
+                    // SAFETY: posting is thread-safe.
+                    let posted = unsafe {
+                        PostMessageW(
+                            Some(HWND(s.hwnd as *mut _)),
+                            WM_NSH_TICK,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                    };
+                    if posted.is_err() {
+                        break;
                     }
                 }
             })
             .ok()?;
         Some(Ticker {
             shared,
+            cadence: Cell::new(None),
             thread: Some(thread),
         })
     }
 
-    /// The posted tick was handled.
-    pub(crate) fn ticked(&self) {
+    /// New frame demand must not wait behind a slow animation.
+    pub(crate) fn uncap(&self) {
+        if self.cadence.take().is_some() {
+            self.shared.not_before.store(0, Ordering::Release);
+        }
+    }
+
+    /// Whether the test driver's fallback may give a frame without DWM.
+    pub(crate) fn due(&self) -> bool {
+        self.shared.due()
+    }
+
+    /// The posted tick was handled. A finite animation may need its last
+    /// frame before the next slot, even at a very low rate.
+    pub(crate) fn ticked(&self, limit: Option<(f32, Option<f64>)>) {
+        if let Some((hz, remaining)) = limit {
+            let now = self.shared.epoch.elapsed().as_secs_f64();
+            let slot = Cadence::advance(self.cadence.get(), hz, now);
+            self.cadence.set(Some(slot));
+            let at = slot.not_before(remaining.map(|left| now + left));
+            self.shared.not_before.store(at, Ordering::Release);
+        } else {
+            self.uncap();
+        }
         self.shared.pending.store(false, Ordering::Release);
     }
 
@@ -3219,6 +3363,7 @@ impl Ticker {
 
     /// No frames are wanted until [`Ticker::resume`].
     pub(crate) fn pause(&self) {
+        self.uncap();
         self.shared.pending.store(false, Ordering::Release);
         self.shared.running.store(false, Ordering::Release);
     }
@@ -3274,6 +3419,32 @@ fn activation_active(wparam: WPARAM) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_slots_keep_the_requested_average_without_catching_up() {
+        for display in [60_i32, 120, 144] {
+            for hz in [10, 24, 30, 60, 144, 240] {
+                let mut slot: Option<Cadence> = None;
+                let mut ticks = 0;
+                for i in 0..display * 10 {
+                    let now = f64::from(i) / f64::from(display);
+                    if slot.is_none_or(|s| nanos(now) >= s.not_before(None)) {
+                        slot = Some(Cadence::advance(slot, hz as f32, now));
+                        ticks += 1;
+                    }
+                }
+                assert!(
+                    (ticks - 10 * hz.min(display)).abs() <= 1,
+                    "{display} Hz at {hz}: {ticks}"
+                );
+            }
+        }
+        let slot = Cadence::advance(None, 10.0, 0.9);
+        assert_eq!(slot.not_before(Some(0.95)), 950_000_000);
+        assert_eq!(Cadence::advance(Some(slot), 10.0, 0.95).next, 1.0);
+        assert_eq!(Cadence::advance(Some(slot), 10.0, 2.0).next, 2.1);
+        assert_eq!(Cadence::advance(Some(slot), 20.0, 0.95).next, 1.0);
+    }
 
     fn apply(surface: &Rc<Surface>, items: &[nsh_core::MountItem]) {
         for item in items {
@@ -3681,6 +3852,53 @@ mod tests {
         assert!(!char_queued(hwnd), "neither captured key made a character");
         // SAFETY: the test's own window.
         unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    #[test]
+    fn bindings_use_the_character_of_the_window_that_received_the_key() {
+        use nsh_core::keymap::{KeyBinding, Keymap, Keystroke, When};
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let a = crate::app_window::tests::open_test_window(surface, 7, None);
+        let b = crate::app_window::tests::open_test_window(surface, 8, None);
+        let binding = KeyBinding::new(
+            1,
+            Keystroke::parse_with("a", false).unwrap(),
+            When::Always,
+            false,
+        )
+        .in_window(7);
+        for table in [
+            Keymap::new(vec![binding]),
+            Keymap::new(vec![]).with_typed(vec![binding]),
+        ] {
+            crate::keymap::set(surface, Arc::new(table));
+            // SAFETY: both windows belong to this thread.
+            let _ = unsafe { SetFocus(Some(a)) };
+            drain_messages(a);
+            drain_messages(b);
+            post_key(a, 0x41, 0x1E);
+            let down = next_message(a).unwrap();
+            assert_eq!(down.message, WM_KEYDOWN);
+            // SAFETY: the message and both windows belong to this test thread.
+            unsafe {
+                let _ = TranslateMessage(&down);
+                assert!(char_queued(a));
+                let _ = SetFocus(Some(b));
+                assert_eq!(GetFocus(), b);
+                // B's character cannot fire A's typed binding or be removed by it.
+                PostMessageW(Some(b), WM_CHAR, WPARAM(13), LPARAM(1)).unwrap();
+                DispatchMessageW(&down);
+            }
+            assert!(!char_queued(a), "A's binding consumes its character");
+            assert!(char_queued(b), "B keeps its character");
+            drain_char(b);
+        }
+        crate::app_window::close_all(surface);
+        // SAFETY: this test's own host.
+        unsafe { DestroyWindow(app.hwnd()).unwrap() };
     }
 
     /// A private, untranslated captured key down consumed by an app

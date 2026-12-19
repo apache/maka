@@ -1,4 +1,4 @@
-//! `NshView`: the UIView behind `<view>` and `<image>` (and, through
+//! Native view subclasses. `NshView` backs `<view>` and `<image>` (and, through
 //! [`crate::text_view::TextView`], `<text>`). It implements what plain
 //! UIViews cannot: `pointerEvents`, `hitSlop` and accessibility computed
 //! from the app's properties.
@@ -11,16 +11,20 @@ use std::{
 use block2::RcBlock;
 use nsh_core::{
     Accessibility, AccessibilityCurrent, AccessibilityRole, Checked, ClipInset, EventKind,
-    EventMask, EventPayload, NodeId, PayloadValue, PointerEvents, Points, ViewProps,
+    EventMask, EventPayload, FadingEdge, NodeId, PayloadValue, PointerEvents, Points, ViewProps,
     keymap::Keystroke,
+    scroll::{EdgeFade, fading_edges},
 };
 use nsh_engine::EngineControl;
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Retained, Weak},
+    runtime::AnyObject,
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSObject, NSSet, NSString};
+use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::CGColor;
+use objc2_foundation::{NSArray, NSNumber, NSObject, NSSet, NSString, ns_string};
+use objc2_quartz_core::{CABasicAnimation, CAGradientLayer, CALayer};
 use objc2_ui_kit::{
     NSLayoutConstraint, UIAccessibilityContainerType, UIAccessibilityCustomAction,
     UIAccessibilityTraitAdjustable, UIAccessibilityTraitButton, UIAccessibilityTraitHeader,
@@ -30,10 +34,481 @@ use objc2_ui_kit::{
     UIAccessibilityTraitSummaryElement, UIAccessibilityTraitUpdatesFrequently,
     UIAccessibilityTraits, UIEvent, UIFocusAnimationCoordinator, UIFocusUpdateContext,
     UIGestureRecognizer, UIGestureRecognizerState, UIKeyCommand, UIPress, UIPressesEvent,
-    UIResponder, UITapGestureRecognizer, UITouch, UIView,
+    UIResponder, UIScrollView, UITapGestureRecognizer, UITouch, UIView,
 };
 
 use crate::target::EventTarget;
+
+#[derive(Default)]
+struct NshScrollViewIvars {
+    /// Outer scroll mask currently owned by [`crate::visual::Visual`].
+    mask: RefCell<Option<Weak<CALayer>>>,
+    /// Its fading edges (`fadingEdgeLength`), while it has any
+    /// ([`set_fade`]).
+    fade: RefCell<Option<Fade>>,
+}
+
+/// A scroll view's fading edges: a gradient masking the view that holds
+/// its content, over the viewport. A mask on the scroll view's own layer
+/// would fade everything in it, UIKit's indicators (subviews among the
+/// content) and the built-in bar (a child pinned to the viewport) too, so
+/// the content moves into a [`FadeView`] of its own, below them, which
+/// the mask covers; a zoomable view's content is in its zoom view
+/// already, which is masked instead. Nothing is laid out again: the
+/// holder sits at the content's origin, so the children keep their
+/// frames, and a scroll moves the mask alone ([`NshScrollView::sync_fade`]).
+struct Fade {
+    /// The lengths in the scroll view's own space: a mirrored view's
+    /// `scaleX = -1` shows its left as the right.
+    edge: FadingEdge,
+    horizontal: bool,
+    /// The view the mask is on: the holder, or the zoom view.
+    target: Retained<UIView>,
+    /// `target` is a [`FadeView`] of ours, which goes when the fade does.
+    holder: bool,
+    /// The mask, made once an edge first fades.
+    mask: Option<Retained<CAGradientLayer>>,
+    /// The stops it shows ([`fade_stops`]); `None` while no edge fades,
+    /// when it is off its view.
+    stops: Option<[(f32, f32); 4]>,
+    /// The axis its stops were laid along.
+    laid: Option<bool>,
+}
+
+define_class!(
+    /// Holds a fading scroll view's content ([`Fade`]): a plain view at
+    /// the content's origin that touches pass through, to its children or
+    /// to the scroll view.
+    #[unsafe(super(UIView, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "NshFadeView"]
+    struct FadeView;
+
+    impl FadeView {
+        // Children may lie anywhere in the content: the holder's own size
+        // does not bound them.
+        #[unsafe(method(pointInside:withEvent:))]
+        fn point_inside(&self, _point: CGPoint, _event: Option<&UIEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(hitTest:withEvent:))]
+        fn hit_test(&self, point: CGPoint, event: Option<&UIEvent>) -> Option<Retained<UIView>> {
+            // SAFETY: calling UIView's implementation.
+            let hit: Option<Retained<UIView>> =
+                unsafe { msg_send![super(self), hitTest: point, withEvent: event] };
+            hit.filter(|v| !std::ptr::eq::<UIView>(&**v, &**self))
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(UIScrollView, UIView, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = NshScrollViewIvars]
+    struct NshScrollView;
+
+    impl NshScrollView {
+        #[unsafe(method_id(initWithFrame:))]
+        fn init_with_frame(this: objc2::rc::Allocated<Self>, frame: CGRect) -> Retained<Self> {
+            let this = this.set_ivars(NshScrollViewIvars::default());
+            // SAFETY: UIScrollView's designated initializer.
+            unsafe { msg_send![super(this), initWithFrame: frame] }
+        }
+
+        #[unsafe(method(setBounds:))]
+        fn set_bounds(&self, bounds: CGRect) {
+            // SAFETY: calling UIScrollView's implementation.
+            let _: () = unsafe { msg_send![super(self), setBounds: bounds] };
+            self.sync_mask();
+            self.sync_fade();
+        }
+
+        #[unsafe(method(setContentSize:))]
+        fn set_content_size(&self, size: CGSize) {
+            // SAFETY: calling UIScrollView's implementation.
+            let _: () = unsafe { msg_send![super(self), setContentSize: size] };
+            self.sync_fade();
+        }
+
+        #[unsafe(method(adjustedContentInsetDidChange))]
+        fn adjusted_content_inset_did_change(&self) {
+            // SAFETY: calling UIScrollView's implementation, as UIKit asks.
+            let _: () = unsafe { msg_send![super(self), adjustedContentInsetDidChange] };
+            self.sync_fade();
+        }
+    }
+);
+
+impl NshScrollView {
+    fn owns_mask(&self, layer: &CALayer) -> bool {
+        self.ivars()
+            .mask
+            .borrow()
+            .as_ref()
+            .and_then(Weak::load)
+            .is_some_and(|ours| Retained::as_ptr(&ours) == std::ptr::from_ref(layer))
+    }
+
+    /// Keeps NSH's top-left-anchored outer scroll mask aligned with the scroll
+    /// view's viewport origin, mirroring any running `bounds.origin` animation
+    /// (such as UIKit keyboard avoidance) onto `mask.position`.
+    fn sync_mask(&self) {
+        let Some(mask) = self.layer().mask() else {
+            return;
+        };
+        if !self.owns_mask(&mask) {
+            return;
+        }
+        crate::decor::quiet(|| mask.setPosition(self.bounds().origin));
+        self.follow_origin(&mask);
+    }
+
+    /// Mirrors a running `bounds.origin` animation (UIKit's keyboard
+    /// avoidance) onto `mask.position`, a layer pinned to the viewport in
+    /// the content's space.
+    fn follow_origin(&self, mask: &CALayer) {
+        let pos_key = ns_string!("position");
+        // SAFETY: plain Core Animation getter.
+        let anim = unsafe { self.layer().animationForKey(ns_string!("bounds.origin")) };
+        if let Some(anim) = anim.and_then(|a| a.downcast::<CABasicAnimation>().ok()) {
+            // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+            let pos: Retained<CABasicAnimation> = unsafe { msg_send![&*anim, copy] };
+            pos.setKeyPath(Some(pos_key));
+            pos.setDelegate(None);
+            mask.addAnimation_forKey(&pos, Some(pos_key));
+        } else {
+            mask.removeAnimationForKey(pos_key);
+        }
+    }
+
+    /// Fades the content at the edges of the viewport, to the offset, the
+    /// viewport, the content and its insets: the mask's stops change only
+    /// when the fades do, and it moves with the viewport (a layer property;
+    /// nothing is laid out). A view without fading edges returns at once,
+    /// and one whose fades show nothing (its content fits) has no mask.
+    fn sync_fade(&self) {
+        // UIKit may move the offset while `set_fade` holds it: it syncs
+        // once done.
+        let Ok(mut slot) = self.ivars().fade.try_borrow_mut() else {
+            return;
+        };
+        let Some(f) = slot.as_mut() else {
+            return;
+        };
+        let bounds = self.bounds();
+        let size = self.contentSize();
+        let inset = self.adjustedContentInset();
+        // UIKit's offsets run from minus the leading inset.
+        let (viewport, total, offset) = if f.horizontal {
+            (
+                bounds.size.width,
+                size.width + inset.left + inset.right,
+                bounds.origin.x + inset.left,
+            )
+        } else {
+            (
+                bounds.size.height,
+                size.height + inset.top + inset.bottom,
+                bounds.origin.y + inset.top,
+            )
+        };
+        let (start, end) = fading_edges(
+            f.edge,
+            Points(viewport as f32),
+            Points(total as f32),
+            Points(offset as f32),
+        );
+        let stops = fade_stops(start, end, viewport as f32);
+        let layer = f.target.layer();
+        let Some(stops) = stops else {
+            f.stops = None;
+            if let Some(mask) = &f.mask
+                && is_mask_of(&layer, mask)
+            {
+                // SAFETY: clearing the holder's mask, ours.
+                crate::decor::quiet(|| unsafe { layer.setMask(None) });
+            }
+            return;
+        };
+        let mask = f
+            .mask
+            .get_or_insert_with(|| {
+                let mask = CAGradientLayer::new();
+                // Pinned by its top left, as the outer scroll mask is.
+                mask.setAnchorPoint(CGPoint::ZERO);
+                mask.setStartPoint(CGPoint::ZERO);
+                mask
+            })
+            .clone();
+        let laid = (f.laid != Some(f.horizontal)).then_some(f.horizontal);
+        let restop = f.stops != Some(stops) || laid.is_some();
+        f.stops = Some(stops);
+        f.laid = Some(f.horizontal);
+        // The viewport in the masked view's space: the content's for the
+        // holder, the unzoomed content's for a zoom view.
+        let me: &UIView = self;
+        let viewport = f.target.convertRect_fromView(bounds, Some(me));
+        let follows = f.holder;
+        drop(slot);
+        crate::decor::quiet(|| {
+            if let Some(horizontal) = laid {
+                mask.setEndPoint(if horizontal {
+                    CGPoint::new(1.0, 0.0)
+                } else {
+                    CGPoint::new(0.0, 1.0)
+                });
+            }
+            if restop {
+                set_fade_stops(&mask, &stops);
+            }
+            let size = CGRect::new(CGPoint::ZERO, viewport.size);
+            if mask.bounds() != size {
+                mask.setBounds(size);
+            }
+            if mask.position() != viewport.origin {
+                mask.setPosition(viewport.origin);
+            }
+            if !is_mask_of(&layer, &mask) {
+                // SAFETY: the masked view's layer owns the mask, which has
+                // no superlayer of its own.
+                unsafe { layer.setMask(Some(&mask)) };
+            }
+        });
+        if follows {
+            self.follow_origin(&mask);
+        }
+    }
+}
+
+/// Whether `mask` is `layer`'s mask.
+fn is_mask_of(layer: &CALayer, mask: &CALayer) -> bool {
+    layer.mask().is_some_and(|m| std::ptr::eq(&*m, mask))
+}
+
+/// The stops of a fading-edge mask over a viewport `viewport` points long:
+/// the content's opacity and where along the axis (0 at the start, 1 at
+/// the end), from the edge's opacity to full `length` in. `None` when
+/// neither edge fades: the mask comes off.
+fn fade_stops(start: EdgeFade, end: EdgeFade, viewport: f32) -> Option<[(f32, f32); 4]> {
+    if viewport <= 0.0 || !(start.is_visible() || end.is_visible()) {
+        return None;
+    }
+    let along = |length: Points| (length.0 / viewport).clamp(0.0, 0.5);
+    Some([
+        (start.edge_opacity(), 0.0),
+        (1.0, along(start.length)),
+        (1.0, 1.0 - along(end.length)),
+        (end.edge_opacity(), 1.0),
+    ])
+}
+
+/// Gives `mask` the opacities and locations of `stops`.
+fn set_fade_stops(mask: &CAGradientLayer, stops: &[(f32, f32); 4]) {
+    let colors: Vec<Retained<AnyObject>> = stops
+        .iter()
+        .map(|&(alpha, _)| {
+            let color = CGColor::new_srgb(0.0, 0.0, 0.0, alpha as f64);
+            // SAFETY: a CGColor, which `colors` takes; CF objects are
+            // Objective-C objects.
+            unsafe {
+                Retained::from_raw(CFRetained::into_raw(color).as_ptr().cast()).expect("color")
+            }
+        })
+        .collect();
+    let locations: Vec<Retained<NSNumber>> = stops
+        .iter()
+        .map(|&(_, at)| NSNumber::new_f64(at as f64))
+        .collect();
+    // SAFETY: an array of CGColors, as `colors` documents.
+    unsafe { mask.setColors(Some(&NSArray::from_retained_slice(&colors))) };
+    mask.setLocations(Some(&NSArray::from_retained_slice(&locations)));
+}
+
+/// Gives scroll view `view` fading edges `edge` along its axis
+/// (`horizontal`; `mirrored` when it is shown right to left), or takes them
+/// away. Its content (the node children of `container`, where children go,
+/// but the bars in `pinned`) moves into a holder masked over the viewport,
+/// or the zoom view of a zoomable view (`zoom`) is masked; the bars and
+/// UIKit's indicators stay above, unfaded. A view whose edges are all zero
+/// has no holder and no mask.
+pub(crate) fn set_fade(
+    view: &UIView,
+    edge: FadingEdge,
+    horizontal: bool,
+    mirrored: bool,
+    zoom: Option<&UIView>,
+    container: &UIView,
+    pinned: &[Retained<UIView>],
+) {
+    let Some(scroll) = view.downcast_ref::<NshScrollView>() else {
+        return;
+    };
+    let old = scroll.ivars().fade.borrow_mut().take();
+    if edge.is_none() {
+        if let Some(old) = old {
+            unfade(old);
+        }
+        return;
+    }
+    // The holder stays while it can: moving the children is not free.
+    let keep = old.as_ref().is_some_and(|f| match zoom {
+        Some(zoom) => std::ptr::eq::<UIView>(&*f.target, zoom),
+        None => {
+            f.holder
+                && f.target
+                    .superview()
+                    .is_some_and(|s| std::ptr::eq::<UIView>(&*s, container))
+        }
+    });
+    let mut fade = match old {
+        Some(f) if keep => f,
+        old => {
+            // One on a view it no longer fits (the view began or stopped
+            // zooming, its children went elsewhere) goes first.
+            if let Some(old) = old {
+                unfade(old);
+            }
+            let target = match zoom {
+                Some(zoom) => zoom.retain(),
+                None => {
+                    let holder: Retained<FadeView> =
+                        // SAFETY: a plain view initializer.
+                        unsafe { msg_send![FadeView::alloc(view.mtm()), init] };
+                    let holder = Retained::into_super(holder);
+                    // Below everything: the node children move in, and
+                    // UIKit's views (indicators, refresh control) stay where
+                    // they were around them.
+                    container.insertSubview_atIndex(&holder, 0);
+                    holder
+                }
+            };
+            Fade {
+                edge,
+                horizontal,
+                holder: zoom.is_none(),
+                target,
+                mask: None,
+                stops: None,
+                laid: None,
+            }
+        }
+    };
+    // In its own space: a mirrored view shows its left at the right.
+    fade.edge = if mirrored && horizontal {
+        FadingEdge {
+            start: edge.end,
+            end: edge.start,
+        }
+    } else {
+        edge
+    };
+    fade.horizontal = horizontal;
+    if fade.holder {
+        gather(&fade.target, container, pinned);
+    }
+    *scroll.ivars().fade.borrow_mut() = Some(fade);
+    scroll.sync_fade();
+}
+
+/// Moves the node children of `container` into `holder`, in their order,
+/// and the bars of `pinned` out of it, above it.
+fn gather(holder: &UIView, container: &UIView, pinned: &[Retained<UIView>]) {
+    let is_pinned = |v: &UIView| pinned.iter().any(|p| std::ptr::eq::<UIView>(&**p, v));
+    for child in holder.subviews().iter() {
+        if is_pinned(&child) {
+            container.insertSubview_aboveSubview(&child, holder);
+        }
+    }
+    // Node views are tagged with their id; UIKit's own views are not.
+    for child in container.subviews().iter() {
+        if child.tag() > 0 && !is_pinned(&child) && !std::ptr::eq::<UIView>(&*child, holder) {
+            holder.addSubview(&child);
+        }
+    }
+}
+
+/// Takes a fade away: its mask off the view it is on, and a holder's
+/// children back where it was, in their order.
+fn unfade(fade: Fade) {
+    let layer = fade.target.layer();
+    if let Some(mask) = &fade.mask
+        && is_mask_of(&layer, mask)
+    {
+        // SAFETY: clearing the view's mask, ours.
+        crate::decor::quiet(|| unsafe { layer.setMask(None) });
+    }
+    if !fade.holder {
+        return;
+    }
+    if let Some(parent) = fade.target.superview() {
+        for child in fade.target.subviews().iter() {
+            parent.insertSubview_belowSubview(&child, &fade.target);
+        }
+    }
+    fade.target.removeFromSuperview();
+}
+
+/// The view holding the content of fading scroll view `view`, which its
+/// children go into ([`set_fade`]).
+pub(crate) fn fade_holder(view: &UIView) -> Option<Retained<UIView>> {
+    let scroll = view.downcast_ref::<NshScrollView>()?;
+    let fade = scroll.ivars().fade.borrow();
+    fade.as_ref().filter(|f| f.holder).map(|f| f.target.clone())
+}
+
+/// Takes the fading edges of scroll view `view` away for now: its zoom
+/// view is about to come or go, taking the content along
+/// (`crate::zoom::set_zoomable`). [`set_fade`] gives them back.
+pub(crate) fn pause_fade(view: &UIView) {
+    if let Some(scroll) = view.downcast_ref::<NshScrollView>()
+        && let Some(old) = scroll.ivars().fade.borrow_mut().take()
+    {
+        unfade(old);
+    }
+}
+
+/// Whether scroll view `view` has fading edges.
+pub(crate) fn fades(view: &UIView) -> bool {
+    view.downcast_ref::<NshScrollView>()
+        .is_some_and(|scroll| scroll.ivars().fade.borrow().is_some())
+}
+
+pub(crate) fn scroll_view(mtm: MainThreadMarker) -> Retained<UIScrollView> {
+    // SAFETY: calls `NshScrollView::init_with_frame`.
+    let scroll: Retained<NshScrollView> =
+        unsafe { msg_send![NshScrollView::alloc(mtm), initWithFrame: CGRect::ZERO] };
+    Retained::into_super(scroll)
+}
+
+pub(crate) fn set_scroll_mask(view: &UIView, mask: Option<&CALayer>) {
+    if let Some(scroll) = view.downcast_ref::<NshScrollView>() {
+        let prev = scroll
+            .ivars()
+            .mask
+            .replace(mask.map(Weak::new))
+            .and_then(|w| w.load());
+        if let Some(prev) = prev
+            && mask.is_none_or(|m| Retained::as_ptr(&prev) != std::ptr::from_ref(m))
+        {
+            prev.removeAnimationForKey(ns_string!("position"));
+        }
+        if mask.is_some() {
+            scroll.sync_mask();
+        }
+    }
+}
+
+pub(crate) fn sync_scroll_mask(view: &UIView) {
+    if let Some(scroll) = view.downcast_ref::<NshScrollView>() {
+        scroll.sync_mask();
+    }
+}
+
+pub(crate) fn owns_scroll_mask(view: &UIView, layer: &CALayer) -> bool {
+    view.downcast_ref::<NshScrollView>()
+        .is_some_and(|scroll| scroll.owns_mask(layer))
+}
 
 #[derive(Default)]
 pub(crate) struct NshViewIvars {
@@ -260,7 +735,9 @@ define_class!(
         fn resign_first_responder(&self) -> bool {
             // SAFETY: calling the superclass implementation.
             let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
-            if resigned {
+            // A component's view handing the focus to its component's own
+            // views keeps NSH's focus.
+            if resigned && !crate::component::handing_in(self.id()) {
                 self.focus_changed(false);
                 if let Some(target) = self.keyboard_target() {
                     // On the next turn the root takes the keys back only if
@@ -1343,5 +1820,128 @@ mod tests {
             container_type(&labelled(AccessibilityRole::Button)),
             UIAccessibilityContainerType::None
         );
+    }
+
+    /// Fading edges fade the content alone, by the core's fades, as it
+    /// scrolls: UIKit's indicators and a built-in bar stay whole, and the
+    /// content goes back where it was when the fade does.
+    #[test]
+    fn fading_edges_fade_the_content_alone() {
+        use nsh_platform_apple::canvas_image::bitmap_context;
+        use objc2_core_graphics::CGBitmapContextGetData;
+        use objc2_ui_kit::UIColor;
+
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let viewport = CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 100.0));
+        let host = UIView::initWithFrame(UIView::alloc(mtm), viewport);
+        let scroll = scroll_view(mtm);
+        host.addSubview(&scroll);
+        scroll.setFrame(viewport);
+        scroll.setContentSize(CGSize::new(100.0, 400.0));
+        let black = |frame: CGRect, tag: isize| {
+            let v = UIView::initWithFrame(UIView::alloc(mtm), frame);
+            v.setBackgroundColor(Some(&UIColor::blackColor()));
+            v.setTag(tag);
+            scroll.addSubview(&v);
+            v
+        };
+        let content = black(CGRect::new(CGPoint::ZERO, scroll.contentSize()), 1);
+        // A bar pinned to the viewport (at the offset it is shown at) and
+        // a stand-in for UIKit's indicator, which is no node view.
+        let bar = black(
+            CGRect::new(CGPoint::new(90.0, 0.0), CGSize::new(10.0, 100.0)),
+            2,
+        );
+        let indicator = black(
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(4.0, 100.0)),
+            0,
+        );
+        let sample = || {
+            let cx = bitmap_context(100, 100).unwrap();
+            host.layer().renderInContext(&cx);
+            // SAFETY: the live bitmap has 100 tightly packed rows of BGRA.
+            let pixels = unsafe {
+                std::slice::from_raw_parts(
+                    CGBitmapContextGetData(Some(&cx)).cast::<u8>(),
+                    100 * 100 * 4,
+                )
+            };
+            let alpha = |x: usize, y: usize| pixels[4 * ((99 - y) * 100 + x) + 3];
+            // Content at the top, middle and bottom; the bar and the
+            // indicator at the bottom.
+            [
+                alpha(50, 1),
+                alpha(50, 50),
+                alpha(50, 98),
+                alpha(95, 98),
+                alpha(2, 98),
+            ]
+        };
+        let pinned = [bar.clone()];
+        set_fade(
+            &scroll,
+            FadingEdge::both(Points(20.0)),
+            false,
+            false,
+            None,
+            &scroll,
+            &pinned,
+        );
+        let holder = fade_holder(&scroll).expect("a holder");
+        assert!(content.superview().is_some_and(|s| s == holder));
+        let in_scroll = |v: &UIView| {
+            v.superview()
+                .is_some_and(|s| std::ptr::eq::<UIView>(&*s, &**scroll))
+        };
+        assert!(in_scroll(&bar) && in_scroll(&indicator));
+        // At the top: the bottom alone fades.
+        let [top, middle, bottom, bar_alpha, indicator_alpha] = sample();
+        assert_eq!(
+            (top, middle, bar_alpha, indicator_alpha),
+            (255, 255, 255, 255)
+        );
+        assert!(bottom < 64, "{bottom}");
+        // Scrolled to the middle, the bar and indicator moved along: both
+        // edges fade.
+        scroll.setContentOffset(CGPoint::new(0.0, 150.0));
+        for v in [&bar, &indicator] {
+            let mut frame = v.frame();
+            frame.origin.y = 150.0;
+            v.setFrame(frame);
+        }
+        let [top, middle, bottom, bar_alpha, indicator_alpha] = sample();
+        assert!(top < 64 && bottom < 64, "{top} {bottom}");
+        assert_eq!((middle, bar_alpha, indicator_alpha), (255, 255, 255));
+        // Gone: the content is back in the scroll view, whole.
+        set_fade(
+            &scroll,
+            FadingEdge::default(),
+            false,
+            false,
+            None,
+            &scroll,
+            &pinned,
+        );
+        assert!(fade_holder(&scroll).is_none());
+        assert!(in_scroll(&content));
+        assert_eq!(sample(), [255; 5]);
+    }
+
+    /// The mask's stops: from the edge's opacity to full `length` in, and
+    /// none where no edge fades.
+    #[test]
+    fn fade_stops_run_from_each_edge() {
+        let fade = FadingEdge {
+            start: Points(10.0),
+            end: Points(40.0),
+        };
+        let (start, end) = fading_edges(fade, Points(200.0), Points(400.0), Points(5.0));
+        assert_eq!(
+            fade_stops(start, end, 200.0),
+            Some([(0.5, 0.0), (1.0, 0.05), (1.0, 0.8), (0.0, 1.0)])
+        );
+        let (start, end) = fading_edges(fade, Points(200.0), Points(150.0), Points(0.0));
+        assert_eq!(fade_stops(start, end, 200.0), None);
     }
 }

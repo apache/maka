@@ -23,6 +23,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     ffi::{CStr, c_int, c_void},
     ptr,
     rc::Rc,
@@ -95,6 +96,8 @@ pub(crate) struct Dom {
     /// How many dialog nodes are alive: a removal looks for their
     /// `onDismiss` handlers only when some are.
     dialogs: Cell<usize>,
+    /// Pages with a reactive transition, in the stacks of this surface.
+    page_animations: RefCell<BTreeMap<NodeId, PageAnimation>>,
     /// Whether the user's language is written right to left.
     env_rtl: Cell<bool>,
     /// The tags (bits by `Tag as u32`; 63: the root) text was put in
@@ -425,6 +428,7 @@ impl Dom {
             dismissed: RefCell::new(Vec::new()),
             departing: RefCell::new(Vec::new()),
             dialogs: Cell::new(0),
+            page_animations: RefCell::new(BTreeMap::new()),
             lazy_rows: Cell::new(false),
             pending_rows: RefCell::new(FxHashMap::default()),
             declared_windows: Cell::new(0),
@@ -950,6 +954,7 @@ unsafe extern "C" fn screen_gone(
     let mut id = 0f64;
     // SAFETY: new_node supplied the screen id as the sole data value.
     unsafe { qjs::JS_ToFloat64(cx, &mut id, *data) };
+    dom(cx).page_animations.borrow_mut().remove(&(id as NodeId));
     crate::desktop::clear_screen(cx, id as NodeId);
     UNDEFINED
 }
@@ -1115,14 +1120,68 @@ pub(crate) fn node_tag(cx: *mut JsContext, v: JsValue) -> Option<Tag> {
     }
 }
 
+struct PageAnimation {
+    /// Identity only. The page's native pop callback keeps the entry alive.
+    entry: usize,
+    /// Weak handle to the memo owned by this page.
+    memo: (u32, u32),
+}
+
+pub(crate) fn bind_page_animation(cx: *mut JsContext, node: JsValue, read: JsValue) {
+    use nsh_core::reactive::{Equals, memo};
+    let id = node_id(cx, node).expect("a screen");
+    let slot = memo(
+        reactive::Js::new(cx),
+        read,
+        UNDEFINED,
+        Equals::Default,
+        false,
+    );
+    // SAFETY: a short borrow of the graph.
+    let generation = unsafe { reactive::graph(cx) }.generation(slot);
+    dom(cx).page_animations.borrow_mut().insert(
+        id,
+        PageAnimation {
+            entry: 0,
+            memo: (slot, generation),
+        },
+    );
+}
+
+/// Bring only this entry's animation up to date. A stack state can be
+/// shown more than once. A getter can run JS, so hold no borrow over it.
+pub(crate) fn update_pop_animation(cx: *mut JsContext, entry: JsValue) {
+    let (first, others) = {
+        let bindings = dom(cx).page_animations.borrow();
+        let mut memos = bindings
+            .values()
+            .filter(|a| a.entry == ptr_of(entry))
+            .map(|a| a.memo);
+        (memos.next(), memos.collect::<Vec<_>>())
+    };
+    for memo in first.into_iter().chain(others) {
+        let slot = reactive::live_owner(cx, memo);
+        if slot != reactive::NONE_OWNER {
+            let value = reactive::untracked_with(cx, || {
+                nsh_core::reactive::read(reactive::Js::new(cx), slot)
+            });
+            // SAFETY: the memo returned a dup.
+            unsafe { qjs::JS_FreeValue(cx, value) };
+        }
+    }
+}
+
 /// Sets screen `v`'s callback for a native pop to `f` (borrowed).
-pub(crate) fn set_popped(cx: *mut JsContext, v: JsValue, f: JsValue) {
+pub(crate) fn set_popped(cx: *mut JsContext, v: JsValue, f: JsValue, entry: JsValue) {
     let p = node_ptr(cx, v);
     if p.is_null() {
         return;
     }
     // SAFETY: live node data; the node owns a dup; the old one is freed.
     unsafe {
+        if let Some(a) = dom(cx).page_animations.borrow_mut().get_mut(&(*p).id) {
+            a.entry = ptr_of(entry);
+        }
         let old = std::mem::replace(&mut (*p).popped, qjs::JS_DupValue(cx, f));
         qjs::JS_FreeValue(cx, old);
     }
@@ -2116,6 +2175,8 @@ fn packs(name: &str, tag: Tag) -> bool {
             | "contentStyle"
             | "contentClass"
             | "tooltip"
+            | "dragPreview"
+            | "canDrop"
             | "selectionMenu"
             | "headerLeftItems"
             | "headerRightItems"
@@ -2381,7 +2442,9 @@ fn set_prop(
             };
             return set_prop(cx, content, name, value, prev);
         }
-        "tooltip" if followed(cx, name, value) => return bind_prop_with(cx, node, name, value),
+        "tooltip" | "dragPreview" if followed(cx, name, value) => {
+            return bind_prop_with(cx, node, name, value);
+        }
         _ => {}
     }
     if name == "selectionMenu" {
@@ -2446,7 +2509,8 @@ fn set_prop(
         };
     }
     // Native animation nodes these props use (a shader's `uniforms`
-    // hold them inside), and a `tooltip`'s element, stay alive with the view.
+    // hold them inside), and a `tooltip`'s or `dragPreview`'s element, stay
+    // alive with the view.
     if let Some(&key) = [
         "pan",
         "pinch",
@@ -2456,6 +2520,7 @@ fn set_prop(
         "stickyHeaderOffset",
         "uniforms",
         "tooltip",
+        "dragPreview",
     ]
     .iter()
     .find(|k| **k == name)
@@ -2510,13 +2575,15 @@ fn set_prop(
 }
 
 /// Whether `set_prop` follows `value` (borrowed) of prop `name` with a
-/// bound prop of its own: a `tooltip` given by a function (in a development
-/// bundle a component's element is its hot proxy's memo). That binding goes
+/// bound prop of its own: a `tooltip` or `dragPreview` given by a function
+/// (in a development bundle a component's element is its hot proxy's memo). That binding goes
 /// when the computation that set the prop runs again, so such a value is
 /// set again on every run, even unchanged.
 fn followed(cx: *mut JsContext, name: &str, value: JsValue) -> bool {
     // SAFETY: an inline check of a borrowed value.
-    name == "tooltip" && unsafe { qjs::JS_IsFunction(cx, value) } && node_ptr(cx, value).is_null()
+    matches!(name, "tooltip" | "dragPreview")
+        && unsafe { qjs::JS_IsFunction(cx, value) }
+        && node_ptr(cx, value).is_null()
 }
 
 /// Sets the handler of `event` on node `p` to `value` (borrowed; not a
@@ -2893,18 +2960,26 @@ unsafe extern "C" fn bind_prop_run(
     }
 }
 
-/// `spread(node, props)`: every prop of `props` (an object, possibly with
-/// getters), followed.
+/// `spread(node, props, skip?)`: every prop of `props` (an object, possibly
+/// with getters), followed; but those `skip` (an object) has as keys, which
+/// attributes written after the spread set (the compiler passes them).
 unsafe extern "C" fn spread(
     cx: *mut JsContext,
     _this: JsValue,
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1)];
-    // SAFETY: the function keeps dups of `data`.
-    let func =
-        unsafe { qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 0, 2, data.as_mut_ptr()) };
+    let skip = arg(argc, argv, 2);
+    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1), skip];
+    // SAFETY: the function keeps dups of `data`; [`spread_run`] reads the
+    // third value only with magic 1.
+    let func = unsafe {
+        if qjs::JS_IsObject(skip) {
+            qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 1, 3, data.as_mut_ptr())
+        } else {
+            qjs::JS_NewCFunctionData(cx, Some(spread_run), 1, 0, 2, data.as_mut_ptr())
+        }
+    };
     let r = reactive::render_effect(cx, func);
     unsafe { qjs::JS_FreeValue(cx, r) };
     reactive::finish_value(cx, UNDEFINED)
@@ -6444,6 +6519,134 @@ unsafe extern "C" fn boundary_reset(
     reactive::finish_value(cx, UNDEFINED)
 }
 
+// --- Loading boundaries ---------------------------------------------------------------
+
+/// `Loading({ fallback, children })`: its children, or its fallback while a
+/// resource made under them loads its first value.
+///
+/// A signal counts the first loads the boundary waits for: the children
+/// render at once in a memo whose context names it
+/// (`reactive::loading_key`), so a resource made under them adds itself
+/// (`resource::hold_boundary`) and goes when its first load ends or it is
+/// disposed. A second memo shows the fallback while the count is above 0,
+/// then the children; once shown they stay (it stops reading the count).
+pub(crate) unsafe extern "C" fn loading(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let count = reactive::new_signal(cx, qjs::JS_NewFloat64(0.0));
+    let props = arg(argc, argv, 0);
+    let mut data = [count, props];
+    // SAFETY: the functions keep dups of their data; ours are freed.
+    unsafe {
+        let func = qjs::JS_NewCFunctionData(cx, Some(loading_view), 0, 0, 2, data.as_mut_ptr());
+        if qjs::JS_IsException(func) {
+            qjs::JS_FreeValue(cx, count);
+            return func;
+        }
+        let view = reactive::memo(cx, func, false);
+        let shown = qjs::JS_NewObject(cx);
+        let mut rdata = [count, props, view, shown];
+        let func = qjs::JS_NewCFunctionData(cx, Some(loading_run), 0, 0, 4, rdata.as_mut_ptr());
+        for v in [count, view, shown] {
+            qjs::JS_FreeValue(cx, v);
+        }
+        if qjs::JS_IsException(func) {
+            return func;
+        }
+        let out = reactive::memo(cx, func, false);
+        reactive::finish_value(cx, out)
+    }
+}
+
+/// The memo of a `Loading`'s children: names the boundary's count in its
+/// context, then renders them (untracked).
+unsafe extern "C" fn loading_view(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: two data values (`loading`); values got are owned.
+    let (count, props) = unsafe { (*data, *data.add(1)) };
+    reactive::provide(cx, reactive::loading_key(cx), count);
+    reactive::untracked_with(cx, || unsafe {
+        let children = qjs::JS_GetPropertyStr(cx, props, c"children".as_ptr());
+        if qjs::JS_IsException(children) {
+            return children;
+        }
+        if qjs::JS_IsFunction(cx, children) && node_ptr(cx, children).is_null() {
+            return item_memo(cx, children);
+        }
+        match memoize_run(cx, children) {
+            Some(memos) => {
+                qjs::JS_FreeValue(cx, children);
+                memos
+            }
+            None => children,
+        }
+    })
+}
+
+/// A run of a `Loading`'s memo: the fallback while first loads run, else
+/// the children's memo (for good, once shown).
+unsafe extern "C" fn loading_run(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: four data values (`loading`); values got are owned.
+    let (count, props, view, shown) = unsafe { (*data, *data.add(1), *data.add(2), *data.add(3)) };
+    unsafe {
+        let done = qjs::JS_GetPropertyStr(cx, shown, c"done".as_ptr());
+        let done_already = qjs::JS_ToBool(cx, done) > 0;
+        qjs::JS_FreeValue(cx, done);
+        if !done_already {
+            let n = qjs::JS_Call(cx, count, UNDEFINED, 0, ptr::null_mut());
+            if qjs::JS_IsException(n) {
+                return n;
+            }
+            let mut waiting = 0.0;
+            qjs::JS_ToFloat64(cx, &mut waiting, n);
+            qjs::JS_FreeValue(cx, n);
+            if waiting > 0.0 {
+                // Made once: a count going from 2 to 1 keeps the fallback.
+                let made = qjs::JS_GetPropertyStr(cx, shown, c"made".as_ptr());
+                let made_already = qjs::JS_ToBool(cx, made) > 0;
+                qjs::JS_FreeValue(cx, made);
+                if made_already {
+                    return qjs::JS_GetPropertyStr(cx, shown, c"fallback".as_ptr());
+                }
+                let made = reactive::untracked_with(cx, || {
+                    let fallback = qjs::JS_GetPropertyStr(cx, props, c"fallback".as_ptr());
+                    if !qjs::JS_IsFunction(cx, fallback) || !node_ptr(cx, fallback).is_null() {
+                        return fallback;
+                    }
+                    let r = qjs::JS_Call(cx, fallback, UNDEFINED, 0, ptr::null_mut());
+                    qjs::JS_FreeValue(cx, fallback);
+                    r
+                });
+                if qjs::JS_IsException(made) {
+                    return made;
+                }
+                qjs::JS_SetPropertyStr(cx, shown, c"fallback".as_ptr(), qjs::JS_DupValue(cx, made));
+                qjs::JS_SetPropertyStr(cx, shown, c"made".as_ptr(), qjs::JS_TRUE);
+                return made;
+            }
+            qjs::JS_SetPropertyStr(cx, shown, c"done".as_ptr(), qjs::JS_TRUE);
+        }
+        // The children's own memo: it updates what it shows.
+        qjs::JS_DupValue(cx, view)
+    }
+}
+
 /// The globals of the renderer: `If` and `Each`, the control flow tags no
 /// app imports.
 pub(crate) fn install_globals(cx: *mut JsContext) {
@@ -6587,12 +6790,184 @@ native! {
     }
 }
 
+/// WHATWG URL path percent-encode set plus `%` and path separators, so literal
+/// filesystem characters (` `, `#`, `?`, `%`, non-ASCII) survive a `file:` URL
+/// -> `fileURLToPath` round trip intact.
+const FILE_PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'/')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'\\')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');
+
+fn encode_segment(segment: &str) -> percent_encoding::PercentEncode<'_> {
+    percent_encoding::utf8_percent_encode(segment, FILE_PATH_SEGMENT)
+}
+
+fn encode_relative_path(path: &str) -> String {
+    path.split('/')
+        .map(|seg| match seg {
+            "" | "." | ".." => std::borrow::Cow::Borrowed(seg),
+            _ => std::borrow::Cow::Owned(encode_segment(seg).to_string()),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Normalizes path segments separated by `/` (and `\` for Windows paths),
+/// collapsing `.`, `..`, and empty interior segments while preserving a
+/// trailing separator when present.
+fn normalize_path_segments(rest: &str, windows: bool) -> Vec<&str> {
+    let trailing_sep = rest.ends_with('/') || (windows && rest.ends_with('\\'));
+    let mut out = Vec::new();
+    for part in rest.split(|c| c == '/' || (windows && c == '\\')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            seg => out.push(seg),
+        }
+    }
+    if trailing_sep {
+        out.push("");
+    }
+    out
+}
+
+/// Converts an absolute POSIX (`/…`), Windows drive (`C:/…`, `C:\…`,
+/// `\\?\C:\…`, `//?/C:/…`), or Windows UNC (`//host/share/…`,
+/// `\\host\share\…`, `\\?\UNC\host\share\…`, `//?/UNC/host/share/…`)
+/// filesystem path into a `file:` URL. Returns `None` for relative paths.
+fn absolute_file_url(path: &str) -> Option<url::Url> {
+    use std::fmt::Write as _;
+
+    if let Some(rest) = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix("//?/"))
+    {
+        if let Some(unc) = rest
+            .get(..4)
+            .filter(|p| p.eq_ignore_ascii_case("unc\\") || p.eq_ignore_ascii_case("unc/"))
+            .map(|_| &rest[4..])
+        {
+            return unc_file_url(unc);
+        }
+        return windows_drive_file_url(rest);
+    }
+
+    if let Some(url) = windows_drive_file_url(path) {
+        return Some(url);
+    }
+
+    if let Some(rest) = path.strip_prefix(r"\\").or_else(|| path.strip_prefix("//"))
+        && let Some(url) = unc_file_url(rest)
+    {
+        return Some(url);
+    }
+
+    if let Some(rest) = path.strip_prefix('/') {
+        let segments = normalize_path_segments(rest, false);
+        let mut raw = String::from("file://");
+        if segments.is_empty() {
+            raw.push('/');
+        } else {
+            for seg in segments {
+                let _ = write!(raw, "/{}", encode_segment(seg));
+            }
+        }
+        return url::Url::parse(&raw).ok();
+    }
+
+    None
+}
+
+fn windows_drive_file_url(path: &str) -> Option<url::Url> {
+    use std::fmt::Write as _;
+
+    let bytes = path.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'/' | b'\\')
+    {
+        return None;
+    }
+    let drive = bytes[0] as char;
+    let segments = normalize_path_segments(&path[3..], true);
+    let mut raw = format!("file:///{drive}:");
+    if segments.is_empty() {
+        raw.push('/');
+    } else {
+        for seg in segments {
+            let _ = write!(raw, "/{}", encode_segment(seg));
+        }
+    }
+    url::Url::parse(&raw).ok()
+}
+
+fn unc_file_url(rest: &str) -> Option<url::Url> {
+    use std::fmt::Write as _;
+
+    let sep = rest.find(['/', '\\'])?;
+    let host = &rest[..sep];
+    if host.is_empty() {
+        return None;
+    }
+    let after_host = &rest[sep + 1..];
+    let (share, tail) = match after_host.find(['/', '\\']) {
+        Some(i) => (&after_host[..i], Some(&after_host[i + 1..])),
+        None => (after_host, None),
+    };
+    if share.is_empty() {
+        return None;
+    }
+    let mut base = url::Url::parse("file:///").ok()?;
+    base.set_host(Some(host)).ok()?;
+    let mut raw = base.as_str().trim_end_matches('/').to_owned();
+    let _ = write!(raw, "/{}", encode_segment(share));
+    if let Some(tail) = tail {
+        let segments = normalize_path_segments(tail, true);
+        if segments.is_empty() {
+            raw.push('/');
+        } else {
+            for seg in segments {
+                let _ = write!(raw, "/{}", encode_segment(seg));
+            }
+        }
+    }
+    url::Url::parse(&raw).ok()
+}
+
+/// Resolves a module path passed to `metaUrl(path)` against `base`.
+/// On native hosts (`native == true`), absolute filesystem paths become
+/// `file:` URLs directly instead of being joined onto `base` (which would
+/// misparse Windows drive letters like `D:/...` as URL schemes or prepend
+/// `asset:/` on POSIX).
+fn resolve_meta_url(path: &str, base: Option<&url::Url>, native: bool) -> String {
+    if native && let Some(url) = absolute_file_url(path) {
+        return url.into();
+    }
+    let encoded = encode_relative_path(path);
+    base.and_then(|base| base.join(&encoded).ok())
+        .map_or_else(|| format!("asset:/{encoded}"), String::from)
+}
+
 /// `metaUrl(path)`: what `import.meta.url` of the app's module `path`
-/// (relative to the app's directory) compiles to. The app's directory
-/// is a `file:` URL where the host has one (`${pluginDir}`: a local or
-/// packaged desktop app), else the page's URL (the web), else `asset:/`,
-/// whose relative URLs the app's assets resolve (packaged mobile apps,
-/// devices on the dev server).
+/// (relative to the app's directory, or an absolute filesystem path for a
+/// module outside it) compiles to. Absolute filesystem paths become `file:`
+/// URLs on native hosts; relative paths resolve against `${pluginDir}` as a
+/// `file:` URL where the host has one (a local or packaged desktop app, or
+/// `nsh test`), else the page's URL (the web), else `asset:/`, whose relative
+/// URLs the app's assets resolve (packaged mobile apps, devices on the dev
+/// server).
 unsafe extern "C" fn meta_url(
     cx: *mut JsContext,
     _this: JsValue,
@@ -6616,9 +6991,7 @@ unsafe extern "C" fn meta_url(
     let base = located
         .or_else(|| crate::web::web(cx).base_url.clone())
         .or_else(|| url::Url::parse("asset:/").ok());
-    let url = base
-        .and_then(|base| base.join(&path).ok())
-        .map_or_else(|| format!("asset:/{path}"), String::from);
+    let url = resolve_meta_url(&path, base.as_ref(), !cfg!(target_arch = "wasm32"));
     match crate::web::js::string(cx, &url) {
         Ok(v) => v.take(),
         Err(_) => qjs::JS_EXCEPTION,
@@ -6758,6 +7131,88 @@ mod tests {
                 StatusBarSetting::from(StatusBarStyle::Light).hidden(true)
             )]
         );
+    }
+
+    /// `<Loading>` shows its fallback while a resource under it (nested
+    /// boundaries: the nearest one) loads its first value, its children
+    /// once every first load ended, and keeps them on a refetch; a pending
+    /// resource that goes lets its boundary go.
+    #[test]
+    fn loading_shows_its_fallback_until_first_loads_end() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { mount, resource, signal, Loading } from "nsh";
+            import { element, insert, text, component, cond } from "nsh:rt";
+            const loads = {};
+            const later = (name) => resource(() => new Promise((resolve) => { loads[name] = resolve; }));
+            globalThis.loads = loads;
+            globalThis.innerShown = signal(true);
+            const Card = (name) => {
+                const r = later(name);
+                globalThis[name] = r;
+                const t = element("text");
+                insert(t, () => `${name}:${r() ?? ""}`);
+                return t;
+            };
+            mount(() => {
+                const v = element("view");
+                insert(v, component(Loading, {
+                    fallback: () => text("outer loading"),
+                    get children() {
+                        const box = element("view");
+                        insert(box, Card("a"));
+                        insert(box, component(Loading, {
+                            fallback: text("inner loading"),
+                            get children() {
+                                return cond(() => innerShown(), () => Card("b"));
+                            },
+                        }));
+                        return box;
+                    },
+                }));
+                return v;
+            });
+            "#,
+        )
+        .unwrap();
+        let shown = |host: &Host| ops(host, false);
+        // Both boundaries show their fallback; the children (view 4, with
+        // `a`'s text 6 and `b`'s text 12) are built, not inserted.
+        assert_eq!(
+            shown(&host),
+            [
+                "create 2 View",
+                "create 4 View",
+                "create 6 Text",
+                "text 8 \"a:\"",
+                "insert 8 into 6",
+                "insert 6 into 4",
+                "text 10 \"inner loading\"",
+                "create 12 Text",
+                "text 14 \"b:\"",
+                "insert 14 into 12",
+                "insert 10 into 4",
+                "text 16 \"outer loading\"",
+                "insert 16 into 2",
+                "insert 2 into 1",
+            ]
+        );
+        // `a` loads: the outer boundary shows its children; `b` waits on
+        // the inner one only.
+        host.eval_source(r#"loads.a("1");"#).unwrap();
+        assert_eq!(
+            shown(&host),
+            ["set text 8 \"a:1\"", "remove 16 from 2", "insert 4 into 2"]
+        );
+        // `b` goes while pending: the inner boundary stops waiting.
+        host.eval_source("innerShown.set(false);").unwrap();
+        assert_eq!(shown(&host), ["remove 10 from 4"]);
+        // A refetch shows no fallback again.
+        host.eval_source("a.refetch();").unwrap();
+        assert!(shown(&host).is_empty());
+        host.eval_source(r#"loads.a("2");"#).unwrap();
+        assert_eq!(shown(&host), ["set text 8 \"a:2\""]);
     }
 
     /// The ops since the last call, one line each (`Release` and the root's
@@ -7969,6 +8424,37 @@ mod tests {
         );
     }
 
+    /// A `tooltip` that is no element shows nothing. Text, given as it is
+    /// or by a function, and numbers also warn: the type lets them through.
+    /// The falsy values `cond && <Tooltip>…</Tooltip>` gives while `cond`
+    /// is falsy stay quiet.
+    #[test]
+    fn a_tooltip_that_is_no_element_shows_nothing_and_text_warns() {
+        const WARNING: &str = "`tooltip` takes an element: text goes in a `Tooltip` of `nsh/base`";
+        for (value, warns) in [
+            (r#""Save""#, true),
+            (r#"() => "Save""#, true),
+            ("42", true),
+            ("false", false),
+            (r#""""#, false),
+            ("0", false),
+            ("null", false),
+            ("undefined", false),
+        ] {
+            let host = Host::new().unwrap();
+            host.eval_source(&format!(
+                r#"
+                import {{ element, prop }} from "nsh:rt";
+                prop(element("view"), "tooltip", {value});
+                "#
+            ))
+            .unwrap();
+            let set = tooltips(&host);
+            assert!(set.iter().all(|t| t == "None"), "{value}: {set:?}");
+            assert_eq!(host.warned(WARNING), warns, "{value}");
+        }
+    }
+
     /// The tooltips the ops since the last call set.
     fn tooltips(host: &Host) -> Vec<String> {
         let mut ops = Vec::new();
@@ -8203,6 +8689,42 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, [r#"Some("a")"#, r#"Some("b")"#, "None"]);
+    }
+
+    /// A prop set after a spread wins over the spread's value of it, also
+    /// once the spread ran again for another of its props: in JSX the later
+    /// attribute wins whatever order the effects run in.
+    #[test]
+    fn a_prop_after_a_spread_wins_after_the_spread_ran_alone() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, element, spread } from "nsh:rt";
+            const label = signal("");
+            const bold = signal(false);
+            const props = {
+              get testID() { return bold() ? "b" : "a"; },
+              get accessibilityLabel() { return label(); },
+            };
+            const v = element("view");
+            spread(v, props, { testID: 1 });
+            bindProp(v, "testID", () => `own ${props.testID}`);
+            label.set("x");
+            bold.set(true);
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let last = ops.into_iter().rev().find_map(|o| match o {
+            Op::SetProp {
+                prop: nsh_core::Prop::TestId(id),
+                ..
+            } => Some(id),
+            _ => None,
+        });
+        assert_eq!(last, Some(Some("own b".into())));
     }
 
     /// A bound prop reads its name once in a run that sets the value (an
@@ -9841,5 +10363,185 @@ mod tests {
             host.take_ops(&mut ops);
             println!("{label}: {ms:.2}ms ({} ops)", ops.len());
         }
+    }
+
+    #[test]
+    fn meta_url_resolves_relative_paths_against_base() {
+        let file_base = url::Url::parse("file:///D:/my%20app/").unwrap();
+        let web_base = url::Url::parse("https://example.com/app/index.html").unwrap();
+        let asset_base = url::Url::parse("asset:/").unwrap();
+
+        assert_eq!(
+            super::resolve_meta_url("App.tsx", Some(&file_base), true),
+            "file:///D:/my%20app/App.tsx"
+        );
+        assert_eq!(
+            super::resolve_meta_url("lib/my helper #1 100%.ts", Some(&file_base), true),
+            "file:///D:/my%20app/lib/my%20helper%20%231%20100%25.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url("../shared/util.ts", Some(&file_base), true),
+            "file:///D:/shared/util.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url("App.tsx", Some(&web_base), false),
+            "https://example.com/app/App.tsx"
+        );
+        assert_eq!(
+            super::resolve_meta_url("lib/helper.js", Some(&asset_base), true),
+            "asset:/lib/helper.js"
+        );
+        assert_eq!(
+            super::resolve_meta_url("lib/my helper.js", Some(&asset_base), true),
+            "asset:/lib/my%20helper.js"
+        );
+    }
+
+    #[test]
+    fn meta_url_converts_absolute_posix_paths_to_file_urls() {
+        let asset_base = url::Url::parse("asset:/").unwrap();
+        let file_base = url::Url::parse("file:///other/app/").unwrap();
+
+        assert_eq!(
+            super::resolve_meta_url(
+                "/home/alice/project/tests/foo.test.ts",
+                Some(&asset_base),
+                true,
+            ),
+            "file:///home/alice/project/tests/foo.test.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url(
+                "/home/alice/project/tests/foo.test.ts",
+                Some(&file_base),
+                true,
+            ),
+            "file:///home/alice/project/tests/foo.test.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url("/home/alice/my dir/a #1 100%.ts", Some(&asset_base), true,),
+            "file:///home/alice/my%20dir/a%20%231%20100%25.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url("/", Some(&asset_base), true),
+            "file:///"
+        );
+        assert_eq!(
+            super::resolve_meta_url("/a/b/../c/", Some(&asset_base), true),
+            "file:///a/c/"
+        );
+        assert_eq!(
+            super::resolve_meta_url("///foo/bar.ts", Some(&asset_base), true),
+            "file:///foo/bar.ts"
+        );
+    }
+
+    #[test]
+    fn meta_url_converts_windows_drive_and_unc_paths_to_file_urls() {
+        let asset_base = url::Url::parse("asset:/").unwrap();
+        let file_base = url::Url::parse("file:///C:/app/").unwrap();
+
+        assert_eq!(
+            super::resolve_meta_url("D:/foo/bar.ts", Some(&asset_base), true),
+            "file:///D:/foo/bar.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url("D:/foo/bar.ts", Some(&file_base), true),
+            "file:///D:/foo/bar.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url(r"d:\My Docs\中文 #1 100%.ts", Some(&asset_base), true),
+            "file:///d:/My%20Docs/%E4%B8%AD%E6%96%87%20%231%20100%25.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url("C:/", Some(&asset_base), true),
+            "file:///C:/"
+        );
+        assert_eq!(
+            super::resolve_meta_url("D:/a/../../b.ts", Some(&asset_base), true),
+            "file:///D:/b.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url(r"\\?\D:\foo\my file.ts", Some(&asset_base), true),
+            "file:///D:/foo/my%20file.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url("//?/D:/foo/my file.ts", Some(&asset_base), true),
+            "file:///D:/foo/my%20file.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url("//server/share/my dir/bar.ts", Some(&asset_base), true),
+            "file://server/share/my%20dir/bar.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url(r"\\server\share\my dir\bar.ts", Some(&asset_base), true),
+            "file://server/share/my%20dir/bar.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url(
+                "//?/UNC/server/share/my dir/bar.ts",
+                Some(&asset_base),
+                true
+            ),
+            "file://server/share/my%20dir/bar.ts"
+        );
+        assert_eq!(
+            super::resolve_meta_url(
+                r"\\?\UNC\server\share\my dir\bar.ts",
+                Some(&asset_base),
+                true
+            ),
+            "file://server/share/my%20dir/bar.ts"
+        );
+    }
+
+    #[test]
+    fn meta_url_non_native_stays_on_page_base() {
+        let web_base = url::Url::parse("https://example.com/app/").unwrap();
+        assert_eq!(
+            super::resolve_meta_url("/foo/bar.ts", Some(&web_base), false),
+            "https://example.com/foo/bar.ts"
+        );
+    }
+
+    #[test]
+    fn meta_url_in_vm_round_trips_through_new_url_and_file_url_to_path() {
+        let host = Host::new().unwrap();
+        let (input, expected_file, expected_sibling) = if cfg!(windows) {
+            (
+                "D:/my app/tests/foo.test.ts",
+                r"D:\my app\tests\foo.test.ts",
+                r"D:\my app\tests\sibling.ts",
+            )
+        } else {
+            (
+                "/tmp/my app/tests/foo.test.ts",
+                "/tmp/my app/tests/foo.test.ts",
+                "/tmp/my app/tests/sibling.ts",
+            )
+        };
+        let source = format!(
+            r#"
+            import {{ metaUrl }} from "nsh:rt";
+            import {{ fileURLToPath }} from "url";
+            const url = metaUrl({input});
+            if (!url.startsWith("file:///")) {{
+                throw new Error("expected file URL, got: " + url);
+            }}
+            const resolved = fileURLToPath(url);
+            if (resolved !== {expected_file}) {{
+                throw new Error("expected " + {expected_file} + ", got: " + resolved);
+            }}
+            const sibling = new URL("./sibling.ts", url);
+            const siblingPath = fileURLToPath(sibling);
+            if (siblingPath !== {expected_sibling}) {{
+                throw new Error("expected " + {expected_sibling} + ", got: " + siblingPath);
+            }}
+            "#,
+            input = serde_json::to_string(input).unwrap(),
+            expected_file = serde_json::to_string(expected_file).unwrap(),
+            expected_sibling = serde_json::to_string(expected_sibling).unwrap(),
+        );
+        host.eval_source(&source).unwrap();
     }
 }

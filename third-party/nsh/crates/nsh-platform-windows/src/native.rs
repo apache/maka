@@ -65,25 +65,30 @@ use std::{
 };
 
 use nsh_core::{
-    Bounds, Command, Cursor, EventKind, EventPayload, NativeProps, NodeId, PayloadValue, Points,
-    Size, geometry::Point,
+    Bounds, Command, Cursor, EventKind, EventPayload, FocusDirection, NativeProps, NodeId,
+    PayloadValue, Points, Size, geometry::Point,
 };
 use nsh_engine::{Access, EngineControl};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value as JsonValue;
 use windows::{
     Win32::{
-        Foundation::{HWND, RECT},
+        Foundation::{HWND, POINT, RECT},
         Graphics::{
             DirectComposition::{IDCompositionDesktopDevice, IDCompositionVisual2},
             Gdi::{
-                CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_AND, SetWindowRgn,
+                CombineRgn, CreateEllipticRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject,
+                HRGN, RGN_AND, RGN_DIFF, SetWindowRgn,
             },
         },
-        UI::WindowsAndMessaging::{
-            GWL_STYLE, GetWindowLongPtrW, HWND_TOP, SW_HIDE, SWP_NOACTIVATE, SWP_NOZORDER,
-            SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CHILD,
-            WS_CLIPSIBLINGS, WS_POPUP,
+        UI::{
+            Input::KeyboardAndMouse::{GetFocus, SetFocus},
+            WindowsAndMessaging::{
+                CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
+                GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsChild, SW_HIDE, SWP_NOACTIVATE,
+                SWP_NOZORDER, SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos,
+                ShowWindow, WS_CHILD, WS_CLIPSIBLINGS, WS_POPUP,
+            },
         },
     },
     core::Interface,
@@ -96,6 +101,22 @@ use crate::{
     surface::Surface,
     view::{Hosted, NshView},
 };
+
+/// The placement NSH applies to a component's child window. Both rectangles
+/// are in physical pixels relative to the parent window's client area.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct WindowPlacement {
+    /// The full bounds, including any part outside the visible area.
+    pub bounds: RECT,
+    /// Bounds after rectangular clipping, before rounding the corners.
+    pub visible: RECT,
+    /// The largest corner radius the host cut the window to (its own
+    /// corners or a rounded clipping ancestor's), in physical pixels.
+    pub radius: i32,
+    /// Physical pixels per point in the parent window.
+    pub scale: f32,
+}
 
 /// A native component made by a registered factory.
 ///
@@ -152,6 +173,14 @@ pub trait NativeComponent {
     /// draws, web views included.
     fn window(&self) -> Option<HWND> {
         None
+    }
+
+    /// Called after the host changes the placement of [`Self::window`].
+    /// `None` means the child is no longer drawn or is fully clipped.
+    /// The component can pause a renderer here. NSH still owns the HWND's
+    /// size and region. A final callback on destruction is not guaranteed.
+    fn window_placed(&mut self, at: Option<WindowPlacement>) {
+        let _ = at;
     }
 
     /// True for a component that brings a composition visual of its own
@@ -236,9 +265,9 @@ pub trait NativeComponent {
     /// A pointer event while the component has the pointer: a press went
     /// down where it hits (the moves and the release follow until the
     /// release, also outside its bounds), or the mouse is over where it
-    /// hits (moves, then [`PointerKind::Leave`]). Only the left button: the
-    /// others stay with its view. True when it took the event; a press it
-    /// declines goes to the views below.
+    /// hits (moves, then [`PointerKind::Leave`]). Return true on a mouse
+    /// down to capture that press, including non-primary buttons. A
+    /// declined press follows the normal view handling.
     fn pointer(&mut self, event: &Pointer) -> bool {
         let _ = event;
         false
@@ -250,6 +279,26 @@ pub trait NativeComponent {
         let _ = (x, y);
         None
     }
+
+    /// NSH's keyboard focus came to the component's view, a Tab stop when
+    /// its element is `focusable` (components are not stops by default):
+    /// Tab reached it ([`FocusDirection::Forward`]), Shift + Tab
+    /// ([`FocusDirection::Backward`]), or `ref.focus()` or a press
+    /// ([`FocusDirection::Programmatic`]). A component with a window of its
+    /// own ([`Self::window`]) gives the matching control in it the focus
+    /// (`SetFocus`), as WinUI's `NavigateFocus` does for an island, and
+    /// returns true; keys then go to that window, so the component moves
+    /// on with [`ComponentContext::focus_next`] when Tab leaves its last
+    /// control. By default it takes none: keys go to its view's handlers.
+    fn focus(&mut self, direction: FocusDirection) -> bool {
+        let _ = direction;
+        false
+    }
+
+    /// NSH's keyboard focus left the component's view. If its window still
+    /// has the focus, nsh gives it back to the window the view is in after
+    /// this returns.
+    fn blur(&mut self) {}
 }
 
 /// What a pointer did ([`Pointer::kind`]).
@@ -274,6 +323,9 @@ pub enum PointerKind {
 pub struct Pointer {
     /// What happened.
     pub kind: PointerKind,
+    /// The mouse button that changed on a down or up event. Track the
+    /// held buttons until release, clearing them all on cancellation.
+    pub button: Option<nsh_core::MouseButton>,
     /// Where (points, the component's coordinates).
     pub x: f32,
     /// Where, vertically.
@@ -298,6 +350,11 @@ impl Pointer {
                 K::Up => PointerKind::Up,
                 K::Cancel => PointerKind::Cancel,
                 K::Leave => PointerKind::Leave,
+            },
+            button: if matches!(event.kind, K::Down | K::Up) && !event.touch && !event.pen {
+                crate::input::released_button(event.button)
+            } else {
+                None
             },
             x: event.x,
             y: event.y,
@@ -376,6 +433,36 @@ impl ComponentContext {
     pub fn set_size(&self, width: f32, height: f32) {
         self.control
             .set_component_size(self.id, Size::new(Points(width), Points(height)));
+    }
+
+    /// Moves NSH's keyboard focus to the stop after the component's view,
+    /// as Tab from it would (from any thread): the component's own window
+    /// calls it when Tab leaves its last control, as a WinUI island raises
+    /// `TakeFocusRequested`. The focus wraps around to the first stop.
+    pub fn focus_next(&self) {
+        self.move_focus(false);
+    }
+
+    /// Moves NSH's keyboard focus to the stop before the component's view,
+    /// as Shift + Tab from it would: Shift + Tab left its first control.
+    pub fn focus_previous(&self) {
+        self.move_focus(true);
+    }
+
+    fn move_focus(&self, back: bool) {
+        let (key, id) = (self.surface, self.id);
+        self.ui.invoke(move || {
+            if let Some(surface) = Surface::by_key(key)
+                && let Some(view) = surface.view(id)
+            {
+                // Outside the window's own events the input root is the
+                // surface's: Tab moves among the stops of the window the
+                // view is in, as it does from a key in it.
+                let window = crate::app_window::window_of(&surface, &view);
+                let _root = crate::app_window::enter(&surface, window);
+                crate::input::tab_from(&surface, Some(&view), back);
+            }
+        });
     }
 
     /// What the component draws changed: the window draws again (from any
@@ -583,6 +670,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             view: view.downgrade(),
             component: RefCell::new(None),
             window: Cell::new(None),
+            focus_watch: Cell::new(None),
             parent: Cell::new(None),
             placement: Placement::default(),
             composes: Cell::new(false),
@@ -678,6 +766,8 @@ pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) 
         // to another window, [`ComponentItem::placed_in`]).
         let parent = crate::app_window::hwnd_showing(surface, view);
         item.window.set(Some(hwnd));
+        item.focus_watch
+            .set(crate::keyboard::FocusWatch::new(surface, view, hwnd));
         if adopt(parent, hwnd) {
             item.parent.set(Some(parent));
         }
@@ -757,9 +847,53 @@ impl Host {
     }
 }
 
+/// Find the direct child, even when a renderer nested inside it took
+/// the press. Its view may already have moved to another window before
+/// the next frame reparents the HWND.
+pub(crate) fn component_at(surface: &Surface, owner: HWND, at: POINT) -> Option<NodeId> {
+    // SAFETY: a hit test on this window without messaging the child.
+    let child = unsafe {
+        ChildWindowFromPointEx(
+            owner,
+            at,
+            CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
+        )
+    };
+    if child.is_invalid() || child == owner {
+        return None;
+    }
+    let root = surface.input_root();
+    let hosts = surface.native.hosts.try_borrow().ok()?;
+    hosts.values().find_map(|host| {
+        let item = host.component()?;
+        (item.window.get() == Some(child)
+            && item.parent.get() == Some(owner)
+            && item.view.upgrade()?.is_under(&root))
+        .then_some(item.id)
+    })
+}
+
+/// The window that receives keyboard focus back from a hosted child when a
+/// dialog or modal is presented over `window` (`ROOT_ID` for the main window,
+/// or an app window's root id), given the thread's currently focused `focus`.
+#[cfg(test)]
+fn keyboard_target(surface: &Surface, window: NodeId, focus: HWND) -> Option<HWND> {
+    let hwnd = if window == nsh_core::ROOT_ID {
+        surface.hwnd()
+    } else {
+        crate::app_window::hwnd_of(surface, window).unwrap_or_default()
+    };
+    if hwnd.is_invalid() || focus.is_invalid() || focus == hwnd {
+        return None;
+    }
+    // SAFETY: plain window-hierarchy query on live windows of this thread.
+    unsafe { IsChild(hwnd, focus).as_bool() }.then_some(hwnd)
+}
+
 /// Content that takes the keyboard (a dialog, a modal) comes over the
-/// views: a page that had the focus gives it back to the window, as a web
-/// view resigns first responder when something is presented over it.
+/// views of `window`: a hosted page or native component inside that window
+/// that had the focus gives it back to `window`'s HWND, as a web view
+/// resigns first responder when something is presented over it.
 pub(crate) fn take_keyboard(surface: &Surface, window: NodeId) {
     let hwnd = if window == nsh_core::ROOT_ID {
         surface.hwnd()
@@ -852,6 +986,7 @@ struct ComponentItem {
     component: RefCell<Option<Box<dyn NativeComponent>>>,
     /// The component's own window.
     window: Cell<Option<HWND>>,
+    focus_watch: Cell<Option<crate::keyboard::FocusWatch>>,
     /// The window it is a child of: the one its view shows in.
     parent: Cell<Option<HWND>>,
     placement: Placement,
@@ -953,6 +1088,22 @@ impl ComponentItem {
         true
     }
 
+    fn notify_placement(&self) {
+        if let Ok(mut slot) = self.component.try_borrow_mut()
+            && let Some(mut component) = slot.take()
+        {
+            drop(slot);
+            component.window_placed(self.placement.current());
+            *self.component.borrow_mut() = Some(component);
+        }
+    }
+
+    fn hide_placement(&self) {
+        if self.placement.last.take().is_some() {
+            self.notify_placement();
+        }
+    }
+
     fn mark_fallback_owner(&self, owner: HWND) {
         let mut owners = self.fallback_owners.borrow_mut();
         if !owners.contains(&owner) {
@@ -964,6 +1115,7 @@ impl ComponentItem {
         self.composed.borrow_mut().take();
         self.last_visual_origin.borrow_mut().take();
         self.fallback_owners.borrow_mut().clear();
+        drop(self.focus_watch.take());
         if let Some(hwnd) = self.window.take() {
             // SAFETY: plain calls on a window the component made; it
             // destroys it when it drops.
@@ -977,6 +1129,41 @@ impl ComponentItem {
 }
 
 impl Hosted for ComponentItem {
+    fn focus(&self, direction: FocusDirection) -> bool {
+        let Ok(mut slot) = self.component.try_borrow_mut() else {
+            return false;
+        };
+        let Some(mut component) = slot.take() else {
+            return false;
+        };
+        drop(slot);
+        let took = component.focus(direction);
+        *self.component.borrow_mut() = Some(component);
+        took
+    }
+
+    fn blur(&self) {
+        if let Ok(mut slot) = self.component.try_borrow_mut()
+            && let Some(mut component) = slot.take()
+        {
+            drop(slot);
+            component.blur();
+            *self.component.borrow_mut() = Some(component);
+        }
+        // Keys come back to the window the view is in, as when Tab leaves
+        // a web view's page: a field focused next is windowless.
+        let (Some(own), Some(parent)) = (self.window.get(), self.parent.get()) else {
+            return;
+        };
+        // SAFETY: plain calls on this thread's windows.
+        unsafe {
+            let focus = GetFocus();
+            if !focus.is_invalid() && (focus == own || IsChild(own, focus).as_bool()) {
+                let _ = SetFocus(Some(parent));
+            }
+        }
+    }
+
     fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
         let Ok(component) = self.component.try_borrow() else {
             return;
@@ -997,6 +1184,10 @@ impl Hosted for ComponentItem {
             return false;
         };
         component.as_ref().is_some_and(|c| c.hit(x, y, size))
+    }
+
+    fn accepts_aux_buttons(&self) -> bool {
+        true
     }
 
     fn pointer(&self, event: &crate::view::ItemPointer) -> bool {
@@ -1088,7 +1279,9 @@ impl Hosted for ComponentItem {
             if self.parent.get().is_some_and(|p| p != owner) {
                 return;
             }
-            self.placement.apply(&surface, owner, None, hwnd, None);
+            if self.placement.apply(&surface, owner, None, hwnd, None) {
+                self.notify_placement();
+            }
             return;
         }
         // Accept fresh positive placements ONLY from the view's current window
@@ -1110,14 +1303,18 @@ impl Hosted for ComponentItem {
                 // `adopt` hid the child before failing `SetParent`; clear
                 // cached placement so returning to the previous owner at the
                 // same rectangle still runs `SetWindowPos(..., SWP_SHOWWINDOW)`.
-                self.placement.last.set(None);
+                self.hide_placement();
                 return;
             }
             self.parent.set(Some(parent));
-            self.placement.last.set(None);
+            self.hide_placement();
         }
-        self.placement
-            .apply(&surface, owner, Some(&view), hwnd, rect);
+        if self
+            .placement
+            .apply(&surface, owner, Some(&view), hwnd, rect)
+        {
+            self.notify_placement();
+        }
     }
 
     fn placed(&self, rect: Option<RECT>) {
@@ -1224,7 +1421,7 @@ pub(crate) fn window_closing(surface: &Surface, hwnd: HWND) {
             false
         };
         item.parent.set(reparented.then_some(main));
-        item.placement.last.set(None);
+        item.hide_placement();
     }
 }
 
@@ -1253,16 +1450,33 @@ fn adopt(parent: HWND, child: HWND) -> bool {
 /// follows its view after every frame, and only moves when that changed.
 #[derive(Default)]
 struct Placement {
-    /// The window rectangle, the visible part (window pixels) and the
-    /// corner radius (pixels) applied; `None` while hidden.
-    last: Cell<Option<(RECT, RECT, i32)>>,
+    /// The window rectangle, the shape it was cut to and the owner's scale
+    /// (pixels per point); `None` while hidden.
+    last: RefCell<Option<(RECT, Shape, f32)>>,
 }
 
 impl Placement {
+    /// The placement last applied, as reported to the component.
+    fn current(&self) -> Option<WindowPlacement> {
+        let last = self.last.borrow();
+        let (bounds, shape, scale) = last.as_ref()?;
+        let radius = shape
+            .outlines
+            .iter()
+            .flat_map(|(_, radii)| radii.iter().copied())
+            .max()
+            .unwrap_or(0);
+        Some(WindowPlacement {
+            bounds: *bounds,
+            visible: shape.visible,
+            radius,
+            scale: *scale,
+        })
+    }
+
     /// Puts `hwnd` at `rect` (window pixels of `owner`, `None`: the view was
     /// not drawn), clipped to `owner`'s client area and its view's clipping
-    /// ancestors and rounded with its corners. Returns the size it has
-    /// (pixels) when shown.
+    /// ancestors and rounded with its corners. Returns whether the placement changed.
     fn apply(
         &self,
         surface: &Surface,
@@ -1270,24 +1484,25 @@ impl Placement {
         view: Option<&NshView>,
         hwnd: HWND,
         rect: Option<RECT>,
-    ) -> Option<(i32, i32)> {
+    ) -> bool {
         let shown = rect.and_then(|rect| {
             let view = view?;
-            let (visible, radius) = clip(surface, owner, view, rect)?;
-            Some((rect, visible, radius))
+            let (shape, scale) = clip(surface, owner, view, rect)?;
+            Some((rect, shape, scale))
         });
-        if shown == self.last.get() {
-            return shown.map(|(r, _, _)| (r.right - r.left, r.bottom - r.top));
+        let size = |r: &RECT| (r.right - r.left, r.bottom - r.top);
+        if shown == *self.last.borrow() {
+            return false;
         }
-        self.last.set(shown);
-        let Some((rect, visible, radius)) = shown else {
+        *self.last.borrow_mut() = shown.clone();
+        let Some((rect, shape, _)) = shown else {
             // SAFETY: a plain call on a live window.
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
-            return None;
+            return true;
         };
-        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let (w, h) = size(&rect);
         // SAFETY: plain GDI and window calls on a live window; the region
         // belongs to the window once set (and is deleted otherwise).
         unsafe {
@@ -1300,37 +1515,24 @@ impl Placement {
                 h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER,
             );
-            let whole = visible == rect && radius == 0;
-            if whole {
+            if shape.covers(rect) {
                 SetWindowRgn(hwnd, None, true);
             } else {
-                let region = if radius > 0 {
-                    CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2)
-                } else {
-                    CreateRectRgn(0, 0, w, h)
-                };
-                let cut = CreateRectRgn(
-                    visible.left - rect.left,
-                    visible.top - rect.top,
-                    visible.right - rect.left,
-                    visible.bottom - rect.top,
-                );
-                CombineRgn(Some(region), Some(region), Some(cut), RGN_AND);
-                let _ = DeleteObject(cut.into());
+                let region = shape.region(rect.left, rect.top);
                 if SetWindowRgn(hwnd, Some(region), true) == 0 {
                     let _ = DeleteObject(region.into());
                 }
             }
         }
-        Some((w, h))
+        true
     }
 }
 
-/// The part of `rect` (the view's window rectangle in `owner` pixels) its
-/// clipping ancestors and `owner`'s client bounds leave visible, and its corner
-/// radius in `owner` pixels when it clips its own content; `None` when nothing
-/// is visible.
-fn clip(surface: &Surface, owner: HWND, view: &NshView, rect: RECT) -> Option<(RECT, i32)> {
+/// The shape of `rect` (the view's window rectangle in `owner` pixels) that
+/// `owner`'s client bounds, its clipping ancestors' rounded outlines and its
+/// own rounded corners (when it clips its content) leave visible, with
+/// `owner`'s scale (pixels per point); `None` when nothing is visible.
+fn clip(surface: &Surface, owner: HWND, view: &NshView, rect: RECT) -> Option<(Shape, f32)> {
     let (scale, (sw, sh)) = if !owner.is_invalid() {
         let mut client = RECT::default();
         // SAFETY: plain client-rect query on the issuing owner window.
@@ -1359,13 +1561,14 @@ fn clip(surface: &Surface, owner: HWND, view: &NshView, rect: RECT) -> Option<(R
             bottom: sh as i32,
         },
     )?;
+    let mut outlines = Vec::new();
     let mut parent = view.parent_view();
     while let Some(p) = parent {
         let clips = p.try_state().is_some_and(|s| s.clips());
         if clips {
-            let (w, h) = {
+            let (w, h, radii) = {
                 let s = p.state();
-                (s.frame.size.width.0, s.frame.size.height.0)
+                (s.frame.size.width.0, s.frame.size.height.0, s.radii())
             };
             if let Some((x, y, bw, bh)) = p.to_window().and_then(|m| m.bounds(0.0, 0.0, w, h)) {
                 let r = RECT {
@@ -1375,18 +1578,102 @@ fn clip(surface: &Surface, owner: HWND, view: &NshView, rect: RECT) -> Option<(R
                     bottom: ((y + bh) * scale).round() as i32,
                 };
                 visible = intersect(visible, r)?;
+                outlines.push((r, corners(radii, scale)));
             }
         }
         parent = p.parent_view();
     }
-    let radius = view.try_state().map_or(0.0, |s| {
-        if s.clips() {
-            s.radii().into_iter().fold(0.0f32, f32::max)
-        } else {
-            0.0
+    if let Some(radii) = view.try_state().filter(|s| s.clips()).map(|s| s.radii()) {
+        outlines.push((rect, corners(radii, scale)));
+    }
+    outlines.retain(|(_, c)| c.iter().any(|&r| r > 0));
+    Some((Shape { visible, outlines }, scale))
+}
+
+/// Corner radii `[top left, top right, bottom right, bottom left]` in pixels.
+fn corners(radii: nsh_core::CornerRadii, scale: f32) -> [i32; 4] {
+    radii.to_array().map(|r| (r.0 * scale).round() as i32)
+}
+
+/// What part of a child window shows: a rectangle intersected with rounded
+/// outlines (its own corners, its rounded clipping ancestors), all in owner
+/// window pixels.
+#[derive(Clone, Debug, PartialEq)]
+struct Shape {
+    /// The visible rectangle (client bounds and every clipping ancestor).
+    visible: RECT,
+    /// Rounded rectangles with `[top left, top right, bottom right, bottom
+    /// left]` radii the window is also cut to; only ones with a radius.
+    outlines: Vec<(RECT, [i32; 4])>,
+}
+
+impl Shape {
+    /// True if nothing of `rect` is cut away, so no region is needed.
+    fn covers(&self, rect: RECT) -> bool {
+        self.visible == rect && self.outlines.is_empty()
+    }
+
+    /// A new GDI region of this shape, offset so `(x, y)` is its origin.
+    fn region(&self, x: i32, y: i32) -> HRGN {
+        let at = |r: RECT| RECT {
+            left: r.left - x,
+            top: r.top - y,
+            right: r.right - x,
+            bottom: r.bottom - y,
+        };
+        let v = at(self.visible);
+        // SAFETY: plain GDI calls on regions created and owned here.
+        unsafe {
+            let region = CreateRectRgn(v.left, v.top, v.right, v.bottom);
+            for &(r, radii) in &self.outlines {
+                let outline = rounded(at(r), radii);
+                CombineRgn(Some(region), Some(region), Some(outline), RGN_AND);
+                let _ = DeleteObject(outline.into());
+            }
+            region
         }
-    });
-    Some((visible, (radius * scale).round() as i32))
+    }
+}
+
+/// A new GDI region of `r` with its own radius per corner (`[top left, top
+/// right, bottom right, bottom left]`, each clamped to half the box).
+fn rounded(r: RECT, radii: [i32; 4]) -> HRGN {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let radii = radii.map(|c| c.clamp(0, (w.min(h) / 2).max(0)));
+    // SAFETY: plain GDI calls on regions created and owned here.
+    unsafe {
+        if radii.iter().all(|&c| c == radii[0]) && radii[0] > 0 {
+            // `CreateRoundRectRgn` leaves out the right and bottom edges.
+            let d = radii[0] * 2;
+            return CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, d, d);
+        }
+        let region = CreateRectRgn(r.left, r.top, r.right, r.bottom);
+        for (i, &c) in radii.iter().enumerate() {
+            if c == 0 {
+                continue;
+            }
+            // The corner's square and the circle its curve follows.
+            let (sx, sy) = match i {
+                0 => (r.left, r.top),
+                1 => (r.right - c, r.top),
+                2 => (r.right - c, r.bottom - c),
+                _ => (r.left, r.bottom - c),
+            };
+            let (cx, cy) = match i {
+                0 => (r.left, r.top),
+                1 => (r.right - 2 * c, r.top),
+                2 => (r.right - 2 * c, r.bottom - 2 * c),
+                _ => (r.left, r.bottom - 2 * c),
+            };
+            let cut = CreateRectRgn(sx, sy, sx + c, sy + c);
+            let circle = CreateEllipticRgn(cx, cy, cx + 2 * c + 1, cy + 2 * c + 1);
+            CombineRgn(Some(cut), Some(cut), Some(circle), RGN_DIFF);
+            CombineRgn(Some(region), Some(region), Some(cut), RGN_DIFF);
+            let _ = DeleteObject(cut.into());
+            let _ = DeleteObject(circle.into());
+        }
+        region
+    }
 }
 
 /// The intersection of two rectangles, `None` when empty.
@@ -1400,7 +1687,7 @@ fn intersect(a: RECT, b: RECT) -> Option<RECT> {
     (r.right > r.left && r.bottom > r.top).then_some(r)
 }
 
-/// Where a video's source is.
+/// Where a video or audio player's source is.
 #[derive(Debug, PartialEq)]
 #[cfg_attr(not(feature = "media"), allow(dead_code))]
 pub(crate) enum Location {
@@ -1424,17 +1711,14 @@ impl Location {
 /// Resolves `source` (`asset:/` URIs against `base`).
 #[cfg_attr(not(feature = "media"), allow(dead_code))]
 pub(crate) fn locate(source: &str, base: Option<&AssetBase>) -> Option<Location> {
-    if let Some(path) = source.strip_prefix("asset:/") {
-        let path = path.trim_start_matches('/');
-        return match base {
-            Some(dirs @ (AssetBase::Directory(_) | AssetBase::Directories(_))) => {
-                dirs.file(path).map(Location::Path)
-            }
-            Some(AssetBase::Http(url)) => Some(Location::Url(format!(
-                "{}/{path}",
-                url.trim_end_matches('/')
-            ))),
-            None => None,
+    if source.starts_with("asset:/") {
+        use nsh_core::image::loader;
+
+        // As for images, a query or fragment belongs to the URL, not the file name.
+        return match loader::resolve(source, base)? {
+            loader::Location::File(path) => Some(Location::Path(path)),
+            loader::Location::Url(url) => Some(Location::Url(url)),
+            _ => None,
         };
     }
     if source.contains("://") {
@@ -1515,6 +1799,100 @@ fn error(message: String) -> EventPayload {
 mod tests {
     use super::*;
 
+    fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
+        RECT {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        }
+    }
+
+    /// Whether pixel `(x, y)` is inside `shape`'s region (origin at `(ox, oy)`).
+    fn shows(shape: &Shape, ox: i32, oy: i32, x: i32, y: i32) -> bool {
+        let region = shape.region(ox, oy);
+        // SAFETY: plain GDI calls on a region owned here.
+        unsafe {
+            let inside = windows::Win32::Graphics::Gdi::PtInRegion(region, x, y).as_bool();
+            let _ = DeleteObject(region.into());
+            inside
+        }
+    }
+
+    #[test]
+    fn rounds_only_the_top_corners() {
+        // `rounded_t(12)` on the element itself: a 100x60 window at (10, 20).
+        let r = rect(10, 20, 110, 80);
+        let shape = Shape {
+            visible: r,
+            outlines: vec![(r, [12, 12, 0, 0])],
+        };
+        assert!(!shape.covers(r));
+        assert!(!shows(&shape, 10, 20, 0, 0));
+        assert!(!shows(&shape, 10, 20, 99, 0));
+        assert!(shows(&shape, 10, 20, 0, 59));
+        assert!(shows(&shape, 10, 20, 99, 59));
+        assert!(shows(&shape, 10, 20, 12, 0));
+        assert!(shows(&shape, 10, 20, 50, 30));
+    }
+
+    #[test]
+    fn follows_a_rounded_clipping_parent() {
+        // A parent at (0, 0, 200, 100) with `.overflow_hidden().rounded(12)`,
+        // and a square child filling it.
+        let r = rect(0, 0, 200, 100);
+        let shape = Shape {
+            visible: r,
+            outlines: vec![(r, [12; 4])],
+        };
+        for (x, y) in [(0, 0), (199, 0), (199, 99), (0, 99)] {
+            assert!(!shows(&shape, 0, 0, x, y), "corner {x},{y}");
+        }
+        assert!(shows(&shape, 0, 0, 100, 50));
+        assert!(shows(&shape, 0, 0, 100, 0));
+        // A child inset from the parent's corners keeps its square corners.
+        let child = rect(20, 20, 180, 80);
+        let shape = Shape {
+            visible: child,
+            outlines: vec![(r, [12; 4])],
+        };
+        assert!(shows(&shape, 20, 20, 0, 0));
+        assert!(shows(&shape, 20, 20, 159, 59));
+    }
+
+    #[test]
+    fn intersects_parent_and_own_corners() {
+        // Parent rounds only the bottom right; the child rounds its top left.
+        let r = rect(0, 0, 100, 100);
+        let shape = Shape {
+            visible: r,
+            outlines: vec![(r, [0, 0, 20, 0]), (r, [20, 0, 0, 0])],
+        };
+        assert!(!shows(&shape, 0, 0, 0, 0));
+        assert!(!shows(&shape, 0, 0, 99, 99));
+        assert!(shows(&shape, 0, 0, 99, 0));
+        assert!(shows(&shape, 0, 0, 0, 99));
+    }
+
+    #[test]
+    fn needs_no_region_when_whole_and_square() {
+        let r = rect(0, 0, 10, 10);
+        assert!(
+            Shape {
+                visible: r,
+                outlines: vec![]
+            }
+            .covers(r)
+        );
+        assert!(
+            !Shape {
+                visible: rect(0, 0, 10, 5),
+                outlines: vec![]
+            }
+            .covers(r)
+        );
+    }
+
     #[test]
     fn locates_sources() {
         let dir = AssetBase::Directory(r"C:\app\assets".into());
@@ -1539,6 +1917,30 @@ mod tests {
             Some(Location::Path(r"C:\Videos\a.mp4".into()))
         );
         assert_eq!(locate("", None), None);
+    }
+
+    #[test]
+    fn media_asset_queries_and_fragments_stay_out_of_file_names() {
+        let dir = AssetBase::Directory(r"C:\app\assets".into());
+        let http = AssetBase::Http("http://localhost:8790/assets/".into());
+        let url = |uri, base| locate(uri, Some(base)).unwrap().url();
+        assert_eq!(
+            url("asset:/clips/intro.mp4?v=2", &dir),
+            "file:///C:/app/assets/clips/intro.mp4"
+        );
+        assert_eq!(
+            url("asset:/tap.wav#start", &dir),
+            "file:///C:/app/assets/tap.wav"
+        );
+        assert_eq!(
+            url("asset:/clips/intro.mp4?v=2#start", &http),
+            "http://localhost:8790/assets/clips/intro.mp4?v=2#start"
+        );
+        // A raw Windows path can contain a literal '#'.
+        assert_eq!(
+            url(r"C:\clips\intro#2.mp4", &dir),
+            "file:///C:/clips/intro%232.mp4"
+        );
     }
 
     #[test]
@@ -1614,6 +2016,47 @@ mod tests {
         assert!(wheel.precise && !wheel.ctrl);
     }
 
+    #[test]
+    fn window_placement_reports_the_applied_clip_and_hides_once() {
+        #[derive(Default)]
+        struct Observer(Rc<RefCell<Vec<Option<WindowPlacement>>>>);
+        impl NativeComponent for Observer {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+            fn window_placed(&mut self, at: Option<WindowPlacement>) {
+                self.0.borrow_mut().push(at);
+            }
+        }
+        let observer = Observer::default();
+        let seen = observer.0.clone();
+        let item = item(Some(Box::new(observer)));
+        let at = WindowPlacement {
+            bounds: RECT {
+                right: 800,
+                bottom: 600,
+                ..Default::default()
+            },
+            visible: RECT {
+                right: 800,
+                bottom: 300,
+                ..Default::default()
+            },
+            scale: 1.5,
+            ..Default::default()
+        };
+        item.placement.last.replace(Some((
+            at.bounds,
+            Shape {
+                visible: at.visible,
+                outlines: Vec::new(),
+            },
+            at.scale,
+        )));
+        item.notify_placement();
+        item.hide_placement();
+        item.hide_placement();
+        assert_eq!(*seen.borrow(), [Some(at), None]);
+    }
+
     /// A drawn component that takes the pointer in a rectangle, records the
     /// events and shows a crosshair there.
     struct Target(Rc<RefCell<Vec<Pointer>>>);
@@ -1642,6 +2085,7 @@ mod tests {
             view: NshView::new(1, nsh_core::ViewKind::Native).downgrade(),
             component: RefCell::new(component),
             window: Cell::new(None),
+            focus_watch: Cell::new(None),
             parent: Cell::new(None),
             placement: Placement::default(),
             composes: Cell::new(false),
@@ -1700,6 +2144,90 @@ mod tests {
     }
 
     #[test]
+    fn components_can_take_middle_drags_and_distinguish_cancel() {
+        use crate::input::PointerKind as K;
+        use crate::{
+            geom::rect,
+            input::{Modifiers, PointerEvent, pointer},
+        };
+        struct Viewport(Rc<RefCell<Vec<Pointer>>>);
+        impl NativeComponent for Viewport {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+            fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> bool {
+                (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y)
+            }
+            fn pointer(&mut self, event: &Pointer) -> bool {
+                self.0.borrow_mut().push(*event);
+                event.button != Some(nsh_core::MouseButton::Right)
+            }
+        }
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 300.0, 300.0);
+        let view = NshView::new(2, nsh_core::ViewKind::Native);
+        view.state_mut().frame = rect(0.0, 0.0, 100.0, 100.0);
+        view.insert_before(&surface.root, None);
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let viewport: Rc<dyn Hosted> = Rc::new(item(Some(Box::new(Viewport(heard.clone())))));
+        view.set_native(&viewport, rect(0.0, 0.0, 100.0, 100.0));
+        assert!(!crate::input::raw_at(&surface, 12.0, 12.0));
+        assert!(!crate::input::raw_at(&surface, 150.0, 12.0));
+        let send = |kind, x, button, buttons| {
+            pointer(
+                &surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y: 12.0,
+                    button,
+                    buttons,
+                    pointer: 1,
+                    touch: false,
+                    pen: false,
+                    time: 0.0,
+                    clicks: 1,
+                    modifiers: Modifiers::default(),
+                },
+            );
+        };
+        for (end, expected) in [(K::Up, PointerKind::Up), (K::Cancel, PointerKind::Cancel)] {
+            heard.borrow_mut().clear();
+            send(K::Down, 12.0, 2, 4);
+            send(K::Move, 150.0, 2, 4);
+            send(end, 150.0, 2, 0);
+            let got = heard.borrow();
+            assert_eq!(got[0].button, Some(nsh_core::MouseButton::Middle));
+            assert_eq!((got[1].kind, got[1].x), (PointerKind::Move, 150.0));
+            assert_eq!(got[2].kind, expected);
+            drop(got);
+            let count = heard.borrow().len();
+            send(K::Move, 160.0, 2, 0);
+            assert_eq!(heard.borrow().len(), count);
+        }
+        // Declining a right press leaves subsequent moves uncaptured.
+        heard.borrow_mut().clear();
+        send(K::Down, 12.0, 1, 2);
+        send(K::Move, 160.0, 1, 2);
+        assert_eq!(heard.borrow().len(), 1);
+        send(K::Up, 160.0, 1, 0);
+        let mut middle = event(K::Down, 12.0);
+        middle.button = 2;
+        for kind in [K::Down, K::Up] {
+            middle.kind = kind;
+            assert_eq!(
+                Pointer::new(&middle).button,
+                Some(nsh_core::MouseButton::Middle)
+            );
+        }
+        for kind in [K::Move, K::Cancel, K::Leave] {
+            middle.kind = kind;
+            assert_eq!(Pointer::new(&middle).button, None);
+        }
+        middle.kind = K::Down;
+        middle.touch = true;
+        assert_eq!(Pointer::new(&middle).button, None);
+    }
+
+    #[test]
     fn components_take_no_pointer_by_default() {
         struct Plain;
         impl NativeComponent for Plain {
@@ -1716,6 +2244,37 @@ mod tests {
         let _running = busy.component.borrow_mut();
         assert!(!busy.hit(12.0, 12.0, (100.0, 100.0)));
         assert!(!busy.pointer(&event(crate::input::PointerKind::Down, 12.0)));
+    }
+
+    #[test]
+    fn components_hear_the_keyboard_focus() {
+        struct Plain;
+        impl NativeComponent for Plain {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+        }
+        /// Takes the focus and records what it heard.
+        struct Field(Rc<RefCell<Vec<Option<FocusDirection>>>>);
+        impl NativeComponent for Field {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+            fn focus(&mut self, direction: FocusDirection) -> bool {
+                self.0.borrow_mut().push(Some(direction));
+                true
+            }
+            fn blur(&mut self) {
+                self.0.borrow_mut().push(None);
+            }
+        }
+        // By default a component declines it.
+        assert!(!item(Some(Box::new(Plain))).focus(FocusDirection::Forward));
+        item(Some(Box::new(Plain))).blur();
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let it = item(Some(Box::new(Field(heard.clone()))));
+        assert!(it.focus(FocusDirection::Backward));
+        it.blur();
+        assert_eq!(*heard.borrow(), [Some(FocusDirection::Backward), None]);
+        // Not while its own code runs.
+        let _running = it.component.borrow_mut();
+        assert!(!it.focus(FocusDirection::Forward));
     }
 
     #[test]
@@ -1811,6 +2370,7 @@ mod tests {
                 draws: draws.clone(),
             }))),
             window: Cell::new(None),
+            focus_watch: Cell::new(None),
             parent: Cell::new(None),
             placement: Placement::default(),
             composes: Cell::new(true),
@@ -1883,5 +2443,150 @@ mod tests {
         // SAFETY: destroying the test's own windows.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd_b) };
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd_c) };
+    }
+
+    #[test]
+    fn a_nested_child_press_reaches_the_owning_component_once() {
+        use windows::{
+            Win32::{
+                Foundation::{LPARAM, WPARAM},
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, SendMessageW, WINDOW_EX_STYLE, WM_CREATE,
+                    WM_LBUTTONDOWN, WM_PARENTNOTIFY, WM_XBUTTONDOWN, WS_CHILD, WS_VISIBLE,
+                },
+            },
+            core::w,
+        };
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let owner = crate::app_window::tests::open_test_window(surface, 7, None);
+        crate::window::fit_content(owner, (200, 120));
+        let child = |parent, x| {
+            // SAFETY: temporary children of the test's own windows.
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_CHILD | WS_VISIBLE,
+                    x,
+                    0,
+                    40,
+                    40,
+                    Some(parent),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            }
+        };
+        let container = child(owner, 10);
+        let _renderer = child(container, 0);
+        let _unregistered = child(owner, 60);
+        let view = NshView::new(42, nsh_core::ViewKind::Native);
+        view.insert_before(&crate::app_window::root_view(surface, 7).unwrap(), None);
+        create(surface, &view);
+        let item = component_item(surface, 42).unwrap();
+        item.window.set(Some(container));
+        item.parent.set(Some(owner));
+        let press = |hwnd, event: u32, x: isize| {
+            // SAFETY: synchronous notification to this test's own window.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_PARENTNOTIFY,
+                    Some(WPARAM(event as usize)),
+                    Some(LPARAM((20 << 16) | x)),
+                );
+            }
+        };
+        let take = || crate::input::NATIVE_PRESSES.with_borrow_mut(std::mem::take);
+        let scale = crate::window::dpi(owner) as f32 / 96.0;
+        press(owner, WM_LBUTTONDOWN, 30);
+        assert_eq!(take(), [(42, 30.0 / scale, 20.0 / scale)]);
+        press(owner, WM_XBUTTONDOWN | (1 << 16), 25);
+        assert_eq!(take(), [(42, 25.0 / scale, 20.0 / scale)]);
+        press(owner, WM_CREATE, 30);
+        press(owner, WM_LBUTTONDOWN, 70);
+        press(app.hwnd(), WM_LBUTTONDOWN, 30);
+        view.unparent();
+        view.insert_before(&surface.root, None);
+        press(owner, WM_LBUTTONDOWN, 30);
+        deleted(surface, &view);
+        press(owner, WM_LBUTTONDOWN, 30);
+        assert!(take().is_empty());
+        crate::app_window::close_all(surface);
+        // SAFETY: destroy this test's own host.
+        unsafe { DestroyWindow(app.hwnd()).unwrap() };
+    }
+
+    #[test]
+    fn take_keyboard_targets_the_owning_app_window() {
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CHILD,
+            },
+            core::w,
+        };
+
+        let make_child = |parent: HWND| {
+            // SAFETY: creating a temporary child window owned by `parent` on this thread.
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_CHILD,
+                    0,
+                    0,
+                    10,
+                    10,
+                    Some(parent),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            }
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd7 = crate::app_window::tests::open_test_window(surface, 7, None);
+        let hwnd8 = crate::app_window::tests::open_test_window(surface, 8, None);
+        let host_child = make_child(surface.hwnd());
+        let child7 = make_child(hwnd7);
+        let grandchild7 = make_child(child7);
+        let child8 = make_child(hwnd8);
+
+        // App window 7 pulls focus back from both direct children and deeper
+        // descendants (such as a WebView2 host window), not from the hidden host.
+        assert_eq!(keyboard_target(surface, 7, child7), Some(hwnd7));
+        assert_eq!(keyboard_target(surface, 7, grandchild7), Some(hwnd7));
+        // Already focused on hwnd7 itself, or focused inside another window: no-op.
+        assert_eq!(keyboard_target(surface, 7, hwnd7), None);
+        assert_eq!(keyboard_target(surface, 7, child8), None);
+        assert_eq!(keyboard_target(surface, 7, host_child), None);
+        // Main window (ROOT_ID) targets surface.hwnd() only for its own children.
+        assert_eq!(
+            keyboard_target(surface, nsh_core::ROOT_ID, host_child),
+            Some(surface.hwnd())
+        );
+        assert_eq!(keyboard_target(surface, nsh_core::ROOT_ID, child7), None);
+        // Unknown or not-yet-opened window id: no-op.
+        assert_eq!(keyboard_target(surface, 999, child7), None);
+
+        // SAFETY: destroying the test's temporary child windows.
+        unsafe {
+            let _ = DestroyWindow(grandchild7);
+            let _ = DestroyWindow(child7);
+            let _ = DestroyWindow(child8);
+            let _ = DestroyWindow(host_child);
+        }
+        crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 }

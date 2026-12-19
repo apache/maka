@@ -30,6 +30,7 @@ use nsh_core::{
     animation::AnimValues,
     geometry::{AbsoluteLength, DefiniteLength, REM_SIZE},
 };
+use rustc_hash::FxHashSet;
 
 use crate::{geom::Mat4, render::DrawCx};
 
@@ -70,6 +71,11 @@ pub(crate) trait Hosted {
     /// True when the item takes the pointer at `(x, y)` (item coordinates).
     fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> bool {
         x >= 0.0 && y >= 0.0 && x < size.0 && y < size.1
+    }
+
+    /// Offer non-primary mouse presses before the view handles them.
+    fn accepts_aux_buttons(&self) -> bool {
+        false
     }
 
     /// A pointer event while the item has the pointer (it was pressed on
@@ -159,6 +165,18 @@ pub(crate) trait Hosted {
         false
     }
 
+    /// The keyboard focus came to the item's view, a stop (`focusable`), the
+    /// way `direction` says: an item with controls of its own (a native
+    /// component's child window) gives one of them the focus. True when it
+    /// did; the view holds NSH's focus either way.
+    fn focus(&self, direction: nsh_core::FocusDirection) -> bool {
+        let _ = direction;
+        false
+    }
+
+    /// The keyboard focus left the item's view.
+    fn blur(&self) {}
+
     /// True when this hosted item paints strictly within its hosted rectangle
     /// and does not manage a child HWND that needs placement clears (`placed`
     /// while out of sight): off-screen culling, partial-damage skipping, and
@@ -203,6 +221,10 @@ pub(crate) struct ViewState {
     pub(crate) fade: f32,
     /// Not drawn and not hit (screens below the top one of a stack).
     pub(crate) concealed: bool,
+    /// Place in the logical tree order (`MountItem::TreeOrder`): Tab goes
+    /// through siblings in it, not in their paint order, which `zIndex`
+    /// changes (#6276).
+    pub(crate) tree_order: usize,
     /// Scroll state (scroll views).
     pub(crate) scroll: Option<ScrollState>,
     /// Text content (text views).
@@ -245,6 +267,7 @@ impl ViewState {
             shift: (0.0, 0.0),
             fade: 1.0,
             concealed: false,
+            tree_order: usize::MAX,
             // Its children are drawn, hit and exposed through the zoom
             // ([`ViewState::child_place`]).
             scroll: matches!(kind, ViewKind::Scroll).then(|| {
@@ -293,20 +316,27 @@ impl ViewState {
 
     /// The corner radii (top left, top right, bottom right, bottom left),
     /// clamped as CSS clamps them to the box.
-    pub(crate) fn radii(&self) -> [f32; 4] {
-        let s = &self.style;
-        let corners = s.corner_radius.to_array();
-        let r: [f32; 4] = std::array::from_fn(|i| corners[i].unwrap_or(s.border_radius).0);
-        crate::geom::fit_radii(self.frame.size.width.0, self.frame.size.height.0, r)
+    pub(crate) fn radii(&self) -> nsh_core::CornerRadii {
+        self.style.radii().fit(self.frame.size)
     }
 
-    /// True if its children are clipped to its rounded bounds.
+    /// True if its children are clipped to its rounded bounds: by its
+    /// `overflow`, its kind, or a shared element's move
+    /// ([`nsh_core::transition::Live::clips_content`]).
     pub(crate) fn clips(&self) -> bool {
         self.style.overflow_hidden
             || matches!(
                 self.kind,
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
             )
+            || self.live.as_ref().is_some_and(|l| l.clips_content())
+    }
+
+    /// While a shared element's move scales its children
+    /// ([`nsh_core::transition::Live::content_scale`]): their scale and
+    /// where their top left corner goes, at its current frame.
+    pub(crate) fn content_scale(&self) -> Option<(f32, nsh_core::geometry::Point<Points>)> {
+        self.live.as_ref()?.content_scale(self.frame.size)
     }
 
     /// Its transform (static entries, overridden by animated ones) around
@@ -386,10 +416,11 @@ impl ViewState {
     pub(crate) fn child_place(&self, frame: Bounds<Points>, shift: (f32, f32)) -> Mat4 {
         let (x, y) = self.child_origin(frame, shift);
         let place = Mat4::new().translate(x, y);
-        match self.child_scale() {
+        let place = match self.child_scale() {
             1.0 => place,
             z => place.scale(z, z),
-        }
+        };
+        self.scale_content(place)
     }
 
     /// The transform from `child`'s coordinates to this view's: its place
@@ -399,6 +430,16 @@ impl ViewState {
         match child.transform() {
             Some(t) => Mat4::mul(&t, &place),
             None => place,
+        }
+    }
+
+    /// `m`, a child's place in its coordinates, then the scale a shared
+    /// element's move draws its children at ([`Self::content_scale`]):
+    /// drawing and hit testing both go through [`Self::child_place`].
+    pub(crate) fn scale_content(&self, m: Mat4) -> Mat4 {
+        match self.content_scale() {
+            Some((k, at)) => m.then(&Mat4::new().translate(at.x.0, at.y.0).scale(k, k)),
+            None => m,
         }
     }
 }
@@ -463,12 +504,25 @@ struct Node {
 thread_local! {
     /// The last change stamped on the views ([`NshView::changed`]).
     static CHANGES: Cell<u64> = const { Cell::new(0) };
+    /// Monotonic stamp bumped on every mutable view state borrow or tree link
+    /// change, used by UIA navigation caching to avoid stale sibling orders.
+    static STATE_STAMP: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The newest change stamp: a picture taken now holds every change up to
 /// it ([`NshView::changes`]).
 pub(crate) fn change_stamp() -> u64 {
     CHANGES.with(Cell::get)
+}
+
+/// The newest view-state / tree-structure stamp for read-only caches.
+pub(crate) fn state_stamp() -> u64 {
+    STATE_STAMP.with(Cell::get)
+}
+
+/// Bumps [`state_stamp`].
+pub(crate) fn bump_state_stamp() {
+    STATE_STAMP.with(|s| s.set(s.get().wrapping_add(1)));
 }
 
 /// A change stamp newer than every one before ([`NshView::changed`],
@@ -572,6 +626,7 @@ impl NshView {
     /// Its state, to change. Call [`NshView::changed`] or
     /// [`NshView::moved`] afterwards.
     pub(crate) fn state_mut(&self) -> RefMut<'_, ViewState> {
+        bump_state_stamp();
         self.0.state.borrow_mut()
     }
 
@@ -582,7 +637,9 @@ impl NshView {
 
     /// Its state to change, unless an outer UI callback still borrows it.
     pub(crate) fn try_state_mut(&self) -> Option<RefMut<'_, ViewState>> {
-        self.0.state.try_borrow_mut().ok()
+        let guard = self.0.state.try_borrow_mut().ok()?;
+        bump_state_stamp();
+        Some(guard)
     }
 
     /// Node id.
@@ -598,11 +655,13 @@ impl NshView {
     /// Makes this view a surface's root: changes anywhere in its tree call
     /// `invalidate`.
     pub(crate) fn set_invalidate(&self, invalidate: Invalidate) {
+        bump_state_stamp();
         *self.0.invalidate.borrow_mut() = Some(invalidate);
     }
 
     /// It no longer roots a surface's tree ([`Self::set_invalidate`]).
     pub(crate) fn clear_invalidate(&self) {
+        bump_state_stamp();
         self.0.invalidate.borrow_mut().take();
     }
 
@@ -968,7 +1027,8 @@ impl NshView {
     /// through them: a scroll view's, and a list's in its parent's viewport
     /// (`ViewProps::screen_order`), as they are on screen (a list's
     /// recycled cells are not in their rows' order in the tree:
-    /// [`nsh_core::scroll::reading_order`]), any other view's bottom to top.
+    /// [`nsh_core::scroll::reading_order`]), any other view's in tree order
+    /// (`ViewState::tree_order`), whatever their `zIndex`.
     pub(crate) fn with_children_in_reading_order<R>(&self, f: impl FnOnce(&[NshView]) -> R) -> R {
         let sorted = self.try_state().and_then(|s| {
             let axis = match &s.scroll {
@@ -985,7 +1045,17 @@ impl NshView {
         });
         match sorted {
             Some(kids) => f(&kids),
-            None => self.with_children(f),
+            None => self.with_children(|kids| {
+                // Paint order, which `zIndex` changes; Tab follows the
+                // tree's (#6276).
+                let order = |v: &NshView| v.try_state().map_or(usize::MAX, |s| s.tree_order);
+                if kids.windows(2).all(|w| order(&w[0]) <= order(&w[1])) {
+                    return f(kids);
+                }
+                let mut kids = kids.to_vec();
+                kids.sort_by_key(order);
+                f(&kids)
+            }),
         }
     }
 
@@ -1007,6 +1077,7 @@ impl NshView {
     /// Inserts this view into `parent`, below `before` (on top when `None`
     /// or not a child of `parent`). Detaches it from its old parent first.
     pub(crate) fn insert_before(&self, parent: &NshView, before: Option<&NshView>) {
+        bump_state_stamp();
         let old_root = self.attached_root_node();
         let new_root = parent.attached_root_node();
         let new_root_id = new_root.as_ref().map(|n| n.state.borrow().id);
@@ -1096,6 +1167,7 @@ impl NshView {
 
     /// Takes this view out of its parent.
     pub(crate) fn unparent(&self) {
+        bump_state_stamp();
         // Snapshot the subtree's old painted rectangle directly into the old
         // root's damage queue BEFORE unlinking (and before clearing `painted`),
         // so a subsequent `Insert(B)` + paint in another window cannot
@@ -1155,6 +1227,107 @@ impl NshView {
         if let Some(parent) = parent {
             parent.children.borrow_mut().retain(|c| c != self);
         }
+    }
+
+    /// Takes `children` out of `self` in a single pass ($O(N + K)$ instead of
+    /// $O(K \cdot N)$), coalescing ancestor stamping and root invalidation into
+    /// one walk up to the root.
+    pub(crate) fn unparent_children(&self, children: &[NshView]) {
+        if children.is_empty() {
+            return;
+        }
+        if children.len() == 1 {
+            if children[0].parent_view().as_ref() == Some(self) {
+                children[0].unparent();
+            }
+            return;
+        }
+        let mut removed_ids =
+            FxHashSet::with_capacity_and_hasher(children.len(), Default::default());
+        let mut attached = Vec::with_capacity(children.len());
+        for child in children {
+            if child.parent_view().as_ref() == Some(self) && removed_ids.insert(child.ptr_id()) {
+                attached.push(child);
+            }
+        }
+        if attached.is_empty() {
+            return;
+        }
+        bump_state_stamp();
+        let mut old_painted = None;
+        let mut has_natives = false;
+        for child in &attached {
+            if let Some(area) = child.painted_subtree() {
+                old_painted = Some(match old_painted {
+                    Some(acc) => union(&acc, &area),
+                    None => area,
+                });
+            }
+            if !has_natives && child.subtree_has_natives() {
+                has_natives = true;
+            }
+        }
+        let stamp = next_change_stamp();
+        let mut shader_ancestors = Vec::new();
+        let mut node = self.0.clone();
+        loop {
+            node.changes.set(stamp);
+            node.content_changes.set(stamp);
+            if let Some(area) = node.cached_painted.get() {
+                old_painted = Some(match old_painted {
+                    Some(own) => union(&own, &area),
+                    None => area,
+                });
+            }
+            if node.state.borrow().shader.is_some() {
+                shader_ancestors.push(NshView(node.clone()));
+            }
+            let parent = node.parent.borrow().upgrade();
+            match parent {
+                Some(p) => node = p,
+                None => break,
+            }
+        }
+        let invalidate = node.invalidate.borrow().clone();
+        let old_root_id = invalidate.is_some().then(|| node.state.borrow().id);
+        for child in &attached {
+            child.0.changes.set(stamp);
+            child.0.content_changes.set(stamp);
+            child.forget_painted();
+            if let Some(root_id) = old_root_id {
+                child.0.detached_from.set(Some(root_id));
+                if child.0.queued_in.get() == Some(root_id) {
+                    child.0.queued_in.set(None);
+                }
+            }
+            crate::render::clear_subtree_motion_caches(child);
+            child.0.parent.replace(Weak::new());
+        }
+        if let Some(f) = invalidate {
+            if has_natives {
+                f(InvalidateTarget::All);
+            } else if let Some(rect) = old_painted {
+                f(InvalidateTarget::DetachedRect(rect));
+            }
+            for ancestor in &shader_ancestors {
+                f(InvalidateTarget::View(ancestor));
+            }
+        }
+        self.0
+            .children
+            .borrow_mut()
+            .retain(|c| !removed_ids.contains(&c.ptr_id()));
+    }
+
+    /// Drops parent/child links and motion caches on a view that is already
+    /// detached from any live root (used by `Mounter::clear` in $O(1)$ per view).
+    pub(crate) fn clear_detached_links(&self) {
+        bump_state_stamp();
+        if self.has_motion_cache() {
+            crate::render::drop_view_motion_cache(self);
+        }
+        self.0.parent.replace(Weak::new());
+        self.0.children.borrow_mut().clear();
     }
 
     fn subtree_has_natives(&self) -> bool {
@@ -1290,5 +1463,61 @@ impl NshView {
 
     fn attached_root(&self, root: &NshView) -> bool {
         root.0.invalidate.borrow().is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unparent_children_detaches_in_one_pass_and_unions_damage() {
+        let root = NshView::new(0, ViewKind::View);
+        let parent = NshView::new(1, ViewKind::View);
+        parent.insert_before(&root, None);
+
+        let detached_rects: Rc<RefCell<Vec<WindowRect>>> = Rc::default();
+        let rects_ref = detached_rects.clone();
+        root.set_invalidate(Rc::new(move |target| {
+            if let InvalidateTarget::DetachedRect(r) = target {
+                rects_ref.borrow_mut().push(r);
+            }
+        }));
+
+        let mut kids = Vec::new();
+        for i in 0..10u32 {
+            let child = NshView::new(10 + i, ViewKind::View);
+            child.insert_before(&parent, None);
+            child.set_painted(Some(WindowRect {
+                left: (i * 10) as f32,
+                top: 0.0,
+                right: (i * 10 + 10) as f32,
+                bottom: 20.0,
+            }));
+            kids.push(child);
+        }
+        let kept = NshView::new(99, ViewKind::View);
+        kept.insert_before(&parent, None);
+        detached_rects.borrow_mut().clear();
+
+        let stamp_before = state_stamp();
+        parent.unparent_children(&kids);
+        assert_ne!(state_stamp(), stamp_before);
+
+        assert_eq!(parent.child_views(), vec![kept.clone()]);
+        for child in &kids {
+            assert!(child.parent_view().is_none());
+            assert_eq!(child.0.detached_from.get(), Some(0));
+        }
+        let rects = detached_rects.borrow();
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].left, 0.0);
+        assert_eq!(rects[0].top, 0.0);
+        assert_eq!(rects[0].right, 100.0);
+        assert_eq!(rects[0].bottom, 20.0);
+
+        let stamp_before_clear = state_stamp();
+        parent.clear_detached_links();
+        assert_ne!(state_stamp(), stamp_before_clear);
     }
 }

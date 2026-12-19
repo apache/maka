@@ -47,8 +47,8 @@
 use std::{ops::Range, sync::Arc};
 
 use crate::{
-    AttributedText,
-    geometry::{Bounds, Point, Points, point, size},
+    AttributedText, Color,
+    geometry::{Bounds, Percentage, Point, Points, point, size},
     text::escape_html,
 };
 
@@ -1225,6 +1225,44 @@ impl KeptRows {
     }
 }
 
+/// The color a selection's highlight is drawn in, from `selectionColor`
+/// (or the platform's accent where it sets none). A color with an alpha of
+/// its own, any alpha below 1, is the highlight as the app wrote it
+/// (`selection:bg-primary/20`, as CSS's `::selection` draws it); only a
+/// fully opaque one is a tint, drawn at `tint` (each platform's system
+/// highlight: about 30% on the desktops), so an accent that also colors the
+/// handles and the caret keeps the text behind it readable. The line is
+/// exact, as WebKit draws `::selection`: a threshold would turn an alpha the
+/// app chose into another. Every platform that draws the highlight itself
+/// follows this, so one color looks the same everywhere; apps do not call
+/// it.
+#[doc(hidden)]
+pub fn highlight_color(color: Color, tint: Percentage) -> Color {
+    if color.0 & 0xff == 0xff {
+        color.with_alpha(tint.0)
+    } else {
+        color
+    }
+}
+
+/// The color a selection's handles (on the phones) are drawn in, from
+/// `selectionColor` (or the platform's accent): the color made opaque.
+/// A translucent color is the highlight as written ([`highlight_color`]),
+/// but a handle is a control the finger has to find, as solid as the
+/// system's own, so `selection:bg-primary/20` gives primary handles. A
+/// transparent color stays transparent: apps set one to show no selection
+/// of the platform's (a code field that draws its own), and the handles
+/// go with the highlight. Every platform that colors the handles follows
+/// this; apps do not call it.
+#[doc(hidden)]
+pub fn handle_color(color: Color) -> Color {
+    if color.0 & 0xff == 0 {
+        color
+    } else {
+        Color(color.0 | 0xff)
+    }
+}
+
 /// How far a selection drag scrolls a scroll view per 16 ms tick (points,
 /// negative toward its start) with the pointer `at` along the view's axis
 /// (its coordinates; `extent` long), 0 away from the edges. It starts
@@ -1271,7 +1309,20 @@ fn hit(texts: &impl SelectionTexts, point: Point<Points>) -> Option<TextPosition
             point.x.clamp(frame.left(), frame.right().max(frame.left())),
             point.y.clamp(frame.top(), frame.bottom().max(frame.top())),
         );
-        clamp_position(texts, TextPosition::new(i, texts.offset_at(i, clamped)))
+        let pos = clamp_position(texts, TextPosition::new(i, texts.offset_at(i, clamped)));
+        // A text the next one continues (a long line's wrapped part) ends in
+        // the whitespace it wrapped at, which the platforms leave out of its
+        // box (it hangs past the edge, as a browser's does): past the box's
+        // end that whitespace is taken too, as on any line, so the selection
+        // runs up to the next part with nothing left out between them.
+        if point.x > frame.right() && continues(texts, i + 1) {
+            let content = texts.content(i);
+            let rest = &content[byte_offset(content, pos.offset)..];
+            if !rest.is_empty() && rest.chars().all(|c| c.is_whitespace() && c != '\n') {
+                return TextPosition::new(i, utf16_len(content));
+            }
+        }
+        pos
     };
     let end_of = |i: usize| TextPosition::new(i, utf16_len(texts.content(i)));
     let start_of = |i: usize| TextPosition::new(i, 0);
@@ -2133,8 +2184,16 @@ fn word_range(text: &str, offset: u32, tokens: bool) -> Range<u32> {
             last += 1;
         }
     }
-    let end = chars[last].0 + chars[last].1.len_utf16() as u32;
-    chars[first].0..end
+    let (start, end) = (
+        chars[first].0,
+        chars[last].0 + chars[last].1.len_utf16() as u32,
+    );
+    // A word never ends inside a cluster: an emoji with a skin tone, a flag
+    // or a joined family is one emoji, not its parts.
+    let stops = caret_stops(text);
+    let before = stops.partition_point(|&s| s <= start) - 1;
+    let after = stops.partition_point(|&s| s < end);
+    stops[before]..stops.get(after).copied().unwrap_or(end)
 }
 
 /// Punctuation that joins the words on both sides of it into one: a
@@ -2282,6 +2341,45 @@ fn clamp_position(texts: &impl SelectionTexts, pos: TextPosition) -> TextPositio
 mod tests {
     use super::*;
     use crate::geometry::{bounds, point, px, size};
+
+    #[test]
+    fn a_translucent_selection_color_is_the_highlight_as_written() {
+        let tint = crate::geometry::percentage(0.3);
+        // `selection:bg-primary/20`: the app chose the highlight's alpha.
+        assert_eq!(
+            highlight_color(Color(0x2563_eb33), tint),
+            Color(0x2563_eb33)
+        );
+        assert_eq!(
+            highlight_color(Color(0x2563_ebfe), tint),
+            Color(0x2563_ebfe)
+        );
+        // `selection:bg-transparent` hides the highlight, as in CSS.
+        assert_eq!(
+            highlight_color(Color(0x2563_eb00), tint),
+            Color(0x2563_eb00)
+        );
+        // An opaque color (an accent, the platform's default) is a tint.
+        assert_eq!(
+            highlight_color(Color(0x2563_ebff), tint),
+            Color(0x2563_eb4d)
+        );
+        assert_eq!(
+            highlight_color(Color(0x2563_ebff), crate::geometry::percentage(0.2)),
+            Color(0x2563_eb33)
+        );
+    }
+
+    /// The handles are as solid as the system's, whatever alpha the
+    /// highlight has, but stay hidden with a transparent one.
+    #[test]
+    fn a_selections_handles_are_its_color_made_opaque() {
+        assert_eq!(handle_color(Color(0x2563_eb33)), Color(0x2563_ebff));
+        assert_eq!(handle_color(Color(0x2563_eb01)), Color(0x2563_ebff));
+        assert_eq!(handle_color(Color(0x2563_ebff)), Color(0x2563_ebff));
+        // `selection:bg-transparent` (a code field drawing its own) hides them.
+        assert_eq!(handle_color(Color(0x2563_eb00)), Color(0x2563_eb00));
+    }
 
     /// [`word_step`] as it was, finding each character from its text's
     /// start: the reference the walk must agree with.
@@ -2963,6 +3061,35 @@ mod tests {
         assert_eq!(word_range("", 0, false), 0..0);
     }
 
+    #[test]
+    fn a_word_takes_a_whole_emoji_cluster() {
+        // A skin tone, a joined family, a flag and an emoji presentation
+        // are each one emoji: a double click takes all of it.
+        for emoji in [
+            "👍🏽",
+            "👨\u{200D}👩\u{200D}👧",
+            "🇺🇸",
+            "❤\u{FE0F}",
+            "#\u{FE0F}\u{20E3}",
+        ] {
+            let text = format!("a {emoji} b");
+            let len = utf16_len(emoji);
+            for skip in 0..len {
+                assert_eq!(
+                    word_range(&text, 2 + skip, false),
+                    2..2 + len,
+                    "{emoji:?} at {skip}"
+                );
+            }
+            // The end of the line takes the emoji before it whole.
+            let text = format!("a {emoji}");
+            assert_eq!(word_range(&text, 2 + len, false), 2..2 + len, "{emoji:?}");
+        }
+        // Two flags side by side stay two.
+        assert_eq!(word_range("🇺🇸🇬🇧", 0, false), 0..4);
+        assert_eq!(word_range("🇺🇸🇬🇧", 4, false), 4..8);
+    }
+
     /// The word `word_range` finds at each `at` of `text` (the first
     /// occurrence of `at`, then `skip` characters into it).
     fn word_at(text: &str, at: &str, skip: usize) -> String {
@@ -3281,6 +3408,40 @@ mod tests {
         fn continues(&self, i: usize) -> bool {
             self.1[i]
         }
+    }
+
+    /// A wrapped part that ends in the space it wrapped at: the platforms
+    /// measure it without that space (it hangs past the box), so a drag
+    /// past the box's end takes the space too, and a copy across the wrap
+    /// keeps it (#6110).
+    #[test]
+    fn a_drag_past_a_wrapped_part_takes_the_space_it_wrapped_at() {
+        // `time zone ` is 10 characters, its box 9 wide (8pt each).
+        let texts = Wrapped(
+            Fake::new(&[
+                ("time zone ", (0.0, 0.0, 72.0, 20.0)),
+                ("DEFAULT now()", (0.0, 20.0, 104.0, 20.0)),
+            ]),
+            vec![false, true],
+        );
+        let mut model = SelectionModel::new();
+        model.press(&texts, at(8.0, 5.0), 1, false);
+        model.drag(&texts, at(150.0, 5.0));
+        assert_eq!(model.focus(), Some(pos(0, 10)));
+        assert_eq!(model.ranges(&texts), vec![(0, 1..10)]);
+        assert_eq!(model.text(&texts), "ime zone ");
+        // On into the next part: the line as written.
+        model.drag(&texts, at(56.0, 25.0));
+        assert_eq!(model.text(&texts), "ime zone DEFAULT");
+        // A text no part continues keeps its box's end.
+        let alone = Wrapped(
+            Fake::new(&[("time zone ", (0.0, 0.0, 72.0, 20.0))]),
+            vec![false],
+        );
+        let mut model = SelectionModel::new();
+        model.press(&alone, at(8.0, 5.0), 1, false);
+        model.drag(&alone, at(150.0, 5.0));
+        assert_eq!(model.focus(), Some(pos(0, 9)));
     }
 
     /// `first line` alone, then `a long li` + `ne wrapped` (one line in two

@@ -1,7 +1,7 @@
 ---
 title: Fonts
 description: The system font and generic families, fallback lists, shipping .ttf, .otf, .woff and .woff2 files from a Rust crate's assets or TSX imports, registering fonts while the app runs, families with several weights and italics, and fonts in typed styles and Tailwind classes.
-order: 37
+order: 80
 group: ui
 ---
 
@@ -187,7 +187,7 @@ The theme's `font-sans` is the app's font: every text that sets no family of its
 }
 ```
 
-The first family of the list that is not a generic one is the font; a generic first family (`system-ui`, `sans-serif`) is the system font. The font can also be set on a container: the texts inside inherit it.
+The full fallback list is preserved, just like `fontFamily` ([Fallback lists](#fallback-lists)); a list that names only generic sans/serif families (`system-ui`, `sans-serif`, `serif`) leaves the font to the system. The font can also be set on a container: the texts inside inherit it.
 
 ```tsx tabs
 import { mount, View } from "nsh";

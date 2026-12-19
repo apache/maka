@@ -104,7 +104,7 @@ use windows::{
         Globalization::{
             GetLocaleInfoEx, GetUserDefaultLocaleName, GetUserDefaultUILanguage,
             GetUserPreferredUILanguages, LCIDToLocaleName, LOCALE_IFIRSTDAYOFWEEK, LOCALE_IMEASURE,
-            LOCALE_IREADINGLAYOUT, LOCALE_STIMEFORMAT, MUI_LANGUAGE_NAME,
+            LOCALE_IREADINGLAYOUT, LOCALE_SSHORTDATE, LOCALE_STIMEFORMAT, MUI_LANGUAGE_NAME,
         },
         Graphics::{
             Direct2D::{D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT},
@@ -325,12 +325,19 @@ fn settings() -> Settings {
 /// The user's locale settings (`localeSettings()`) but the time zone: the
 /// display languages (`locale` alone when Windows lists none), and the
 /// regional format's (`name`'s, with the user's changes to it) time format,
-/// first day of the week and measurement system, over the region's.
+/// short date format, first day of the week and measurement system, over
+/// the region's.
 fn locale_settings(locale: Locale, name: Option<&str>) -> LocaleSettings {
     let mut preferences = LocaleSettings::parse(name.unwrap_or_default());
     preferences.languages = preferred_languages(locale);
     if let Some(cycle) = locale_info(LOCALE_STIMEFORMAT).and_then(|f| HourCycle::of_pattern(&f)) {
         preferences.hour_cycle = cycle;
+    }
+    // A Windows date picture (`M/d/yyyy`), read as an ICU pattern.
+    if let Some(pattern) =
+        locale_info(LOCALE_SSHORTDATE).and_then(|p| nsh_engine::DatePattern::from_windows(&p))
+    {
+        preferences.short_date_pattern = pattern;
     }
     // 0 for Monday to 6 for Sunday.
     let first = locale_info(LOCALE_IFIRSTDAYOFWEEK).and_then(|d| d.trim().parse::<u8>().ok());
@@ -503,8 +510,8 @@ fn foreground_is_ours() -> bool {
     }
 }
 
-/// The embedding app set its locale or text size
-/// ([`crate::AppView::set_locale`]): the system's settings are read again,
+/// The embedding app set its appearance, locale or text size
+/// ([`crate::AppView::set_appearance`], [`crate::AppView::set_locale`]): the system's settings are read again,
 /// with the host's over them.
 pub(crate) fn host_environment_changed(surface: &Surface) {
     update(surface, settings());
@@ -513,7 +520,8 @@ pub(crate) fn host_environment_changed(surface: &Surface) {
 /// Writes `settings` and the surface's own values into its environment.
 fn update(surface: &Surface, settings: Settings) {
     let mut env: Environment = surface.environment.get();
-    let system = if settings.dark {
+    // An embedding app's appearance stands in for the system's.
+    let system = if surface.host_dark.get().unwrap_or(settings.dark) {
         ColorScheme::Dark
     } else {
         ColorScheme::Light
@@ -944,6 +952,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         Command::PerfMonitor(true) => surface.enable_fps(),
         Command::PerfMonitor(false) => surface.disable_fps(),
         Command::Notification(command) => crate::notifications::command(surface, command),
+        Command::MediaSession(command) => crate::media_session::command(surface, command),
         Command::Audio(command) => {
             let base = surface.asset_base.borrow().clone();
             surface.control(|c| {
@@ -1101,14 +1110,21 @@ pub(crate) fn clear(surface: &Surface) {
     }
 }
 
+/// The root view for `window`: the app window's root, else the main
+/// window's (the app root).
+fn window_root(surface: &Surface, window: NodeId) -> Option<NshView> {
+    if window != ROOT_ID {
+        crate::app_window::root_view(surface, window)
+    } else {
+        Some(surface.root.clone())
+    }
+}
+
 /// The root view overlay `kind` is hosted in: the window that presented
 /// it, else the main window's (the app root).
 fn overlay_root(surface: &Surface, kind: &OverlayKind) -> Option<NshView> {
     match kind {
-        OverlayKind::Dialog(d) if d.window != ROOT_ID => {
-            crate::app_window::root_view(surface, d.window)
-        }
-        _ => Some(surface.root.clone()),
+        OverlayKind::Dialog(d) => window_root(surface, d.window),
     }
 }
 
@@ -1156,9 +1172,8 @@ pub(crate) fn window_resized(surface: &Surface, id: NodeId, width: f32, height: 
 
 /// Hosts a new overlay over `surface`'s views and fades it in.
 fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
-    let OverlayKind::Dialog(dialog) = &kind;
-    // Its keys (Return, Escape) are the window's, not a page's.
-    crate::native::take_keyboard(surface, dialog.window);
+    let OverlayKind::Dialog(d) = &kind;
+    let window = d.window;
     let env = surface.environment.get();
     place(surface, &kind, env.window.width.0, env.window.height.0);
     OVERLAYS.with(|o| {
@@ -1168,6 +1183,8 @@ fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
             kind: kind.clone(),
         })
     });
+    // Its keys (Return, Escape) are the window's, not a page's.
+    crate::native::take_keyboard(surface, window);
     if env.reduce_motion {
         kind.opacity().set(1.0);
     } else {
@@ -1219,11 +1236,15 @@ fn remove_overlay(surface: &Rc<Surface>, serial: u64) {
         return;
     };
     let OverlayKind::Dialog(d) = &kind;
+    let window = d.window;
     d.closing.set(true);
     if surface.environment.get().reduce_motion {
         drop_overlay(surface, serial);
     } else {
         fade(surface, serial, 0.0, FADE_OUT, true);
+    }
+    if crate::text_input::window_active_in(surface, window) {
+        crate::keyboard::complete_activation(surface, window);
     }
 }
 
@@ -1313,6 +1334,13 @@ impl Label {
             let layout = factory
                 .CreateTextLayout(&units, &format, 100_000.0, 100_000.0)
                 .ok()?;
+            crate::text::apply_variation_selectors_for_family(
+                &layout,
+                &units,
+                None,
+                weight as u16,
+                false,
+            );
             Some(Label { layout })
         }
     }
@@ -1893,8 +1921,10 @@ impl DialogItem {
     }
 
     fn invalidate(&self) {
-        if let Some(surface) = Surface::by_key(self.key) {
-            surface.root.changed();
+        if let Some(surface) = Surface::by_key(self.key)
+            && let Some(root) = window_root(&surface, self.window)
+        {
+            root.changed();
         }
     }
 
@@ -1989,7 +2019,7 @@ impl Hosted for DialogItem {
         }
         if let (Some(footer), Some(card)) = (g.footer, g.cards.first()) {
             // The footer's band, its bottom corners the card's.
-            cx.push_clip_rounded_shapes(*card, [RADIUS; 4]);
+            cx.push_clip_rounded_shapes(*card, nsh_core::CornerRadii::all(Points(RADIUS)));
             // SAFETY: a COM call between BeginDraw and EndDraw.
             unsafe {
                 cx.dc.FillRectangle(
@@ -2281,12 +2311,8 @@ pub(crate) fn dialog_point(
     }
 }
 
-/// Whether a dialog shows over the app: it owns the keyboard, so a view
-/// under it hears no key releases either.
-pub(crate) fn dialog_shown(surface: &Surface) -> bool {
-    // The dialog is modal over the window that showed it, not the app:
-    // another window's keyboard is its own.
-    let window = surface.input_root().id();
+/// Whether a dialog shows over `window` (and is not already closing).
+pub(crate) fn dialog_shown_in(surface: &Surface, window: NodeId) -> bool {
     OVERLAYS.with(|overlays| {
         overlays.borrow().iter().any(|overlay| {
             overlay.key == surface.key()
@@ -2294,6 +2320,14 @@ pub(crate) fn dialog_shown(surface: &Surface) -> bool {
                     if d.window == window && !d.closing.get())
         })
     })
+}
+
+/// Whether a dialog shows over the app: it owns the keyboard, so a view
+/// under it hears no key releases either.
+pub(crate) fn dialog_shown(surface: &Surface) -> bool {
+    // The dialog is modal over the window that showed it, not the app:
+    // another window's keyboard is its own.
+    dialog_shown_in(surface, surface.input_root().id())
 }
 
 /// Keys while a dialog shows over the app (it is modal: every key goes to
@@ -3437,5 +3471,127 @@ mod tests {
             || false,
             || false
         ));
+    }
+
+    #[test]
+    fn dialog_in_app_window_invalidates_its_own_window_root() {
+        use nsh_core::{
+            AlertDialogRequest, DialogButton, DialogButtonStyle, ViewKind, desktop::DesktopCommand,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        surface.environment.set(env);
+
+        let window_root = NshView::new(90, ViewKind::Modal);
+        window_root.insert_before(&surface.root, None);
+        crate::app_window::command(
+            &surface,
+            window_root.id(),
+            Some(&window_root),
+            &DesktopCommand::OpenWindow(Default::default()),
+        );
+        let app_hwnd = crate::app_window::hwnd_of(&surface, window_root.id()).unwrap();
+
+        let req = AlertDialogRequest {
+            id: 1,
+            title: Some("Delete?".into()),
+            message: None,
+            buttons: vec![
+                DialogButton {
+                    text: "Cancel".into(),
+                    style: DialogButtonStyle::Cancel,
+                },
+                DialogButton {
+                    text: "Delete".into(),
+                    style: DialogButtonStyle::Destructive,
+                },
+            ],
+            cancelable: true,
+            sheet: false,
+            input: None,
+        };
+        show_dialog(&surface, window_root.id(), &req);
+
+        let win_before = window_root.changes();
+        let host_before = surface.root.changes();
+        let tab = KeyEvent {
+            vk: VK_TAB,
+            scan: 0,
+            extended: false,
+            down: true,
+            repeat: false,
+            modifiers: crate::input::Modifiers::default(),
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        {
+            let _guard = crate::app_window::enter(&surface, window_root.id());
+            assert!(key(&surface, &tab));
+        }
+        let win_after_key = window_root.changes();
+        assert!(
+            win_after_key > win_before,
+            "keyboard navigation must invalidate the dialog's own window root"
+        );
+        assert_eq!(
+            surface.root.changes(),
+            host_before,
+            "keyboard navigation must not invalidate the hidden host root"
+        );
+
+        // Pointer hover over a button also invalidates the dialog's own window root.
+        let dialog = OVERLAYS.with(|o| {
+            o.borrow()
+                .iter()
+                .rev()
+                .find_map(|o| match &o.kind {
+                    OverlayKind::Dialog(d)
+                        if o.key == surface.key() && d.window == window_root.id() =>
+                    {
+                        Some(d.clone())
+                    }
+                    _ => None,
+                })
+                .expect("app window dialog")
+        });
+        // Compute layout at a fixed surface size so `pointer()` can hit-test button 0
+        // without running a full paint pass.
+        let button0 = dialog.geometry((400.0, 300.0)).buttons[0];
+        let mut hit = ItemPointer {
+            kind: PointerKind::Move,
+            x: button0.origin.x.0 + button0.size.width.0 / 2.0,
+            y: button0.origin.y.0 + button0.size.height.0 / 2.0,
+            button: 0,
+            modifiers: crate::input::Modifiers::default(),
+            clicks: 0,
+            pointer: 1,
+            touch: false,
+            pen: false,
+        };
+        assert!(dialog.pointer(&hit));
+        let win_after_hover = window_root.changes();
+        assert!(
+            win_after_hover > win_after_key,
+            "pointer hover must invalidate the dialog's own window root"
+        );
+        hit.kind = PointerKind::Down;
+        assert!(dialog.pointer(&hit));
+        assert!(
+            window_root.changes() > win_after_hover,
+            "pointer press must invalidate the dialog's own window root"
+        );
+        assert_eq!(surface.root.changes(), host_before);
+
+        clear(&surface);
+        // SAFETY: destroys this test's own windows.
+        unsafe {
+            let _ = DestroyWindow(app_hwnd);
+            let _ = DestroyWindow(app.hwnd());
+        }
     }
 }

@@ -135,6 +135,15 @@ pub trait UpdaterHost: Send + Sync + 'static {
         let _ = (file, updates, id, roots, newer_than);
         Err("this host runs no extensions".into())
     }
+
+    /// What the app offers the packages it runs (its runtime, the Rust nshm
+    /// it links, its runtime parts), the profile its launcher checks a
+    /// package against: `checkForPackage` and `checkForExtension` offer only
+    /// a feed entry it meets. The default: this runtime, no nshm, no parts.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "updater"))]
+    fn host_profile(&self) -> nsh_updater::HostProfile {
+        nsh_updater::HostProfile::new(env!("CARGO_PKG_VERSION"))
+    }
 }
 
 /// A signed package of the app's code: its version and build
@@ -400,8 +409,10 @@ impl Updater {
     /// Replaces the installed app with the downloaded update and restarts
     /// it as `Application.restart()` does: this run quits, and the new
     /// version starts once it has exited, so the promise settles only on
-    /// failure. Rejects when nothing was downloaded, or when the app cannot
-    /// be replaced, which leaves it as it was.
+    /// failure. Rejects with `ERR_NSH_UPDATE_NOT_DOWNLOADED` if the selected
+    /// update still needs downloading, or `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`
+    /// if there is no installable update. A failed replacement leaves the
+    /// app as it was.
     pub(crate) fn install_and_restart(sys: System) -> Later<()> {
         Later::new(native::install(sys))
     }
@@ -410,9 +421,11 @@ impl Updater {
     /// quits, without starting it again: the user's next start opens the
     /// new version. The update is unpacked and checked now, as
     /// `installAndRestart` checks it, and the promise resolves once it
-    /// waits; quitting then only moves it into place. Rejects when nothing
-    /// was downloaded or the update is refused, which leaves the app as it
-    /// was. Calling it again replaces what waits, and `installAndRestart`
+    /// waits; quitting then only moves it into place. Rejects with
+    /// `ERR_NSH_UPDATE_NOT_DOWNLOADED` if the selected update still needs
+    /// downloading, or `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` if there is no
+    /// installable update. A refused update leaves the app as it was.
+    /// Calling it again replaces what waits, and `installAndRestart`
     /// installs at once instead. Only a quit of the app installs it: if the
     /// app ends otherwise (a crash, being killed), it is gone, and the next
     /// `checkForUpdate` offers the update again. When moving it into place
@@ -450,7 +463,10 @@ impl Updater {
     /// Asks the source in `nsh.json`'s `"updater"` for a newer build of the
     /// app's code: a signed package newer than the running build (the
     /// running package's, else the one the app shipped with) that this
-    /// runtime runs. With `url`, asks that manifest instead, when the
+    /// app runs: its runtime, the Rust nshm it links and the runtime parts
+    /// it was built with meet what the feed entry says the package needs
+    /// (an entry this app cannot run gives `null`, and the reason is
+    /// logged). With `url`, asks that manifest instead, when the
     /// app lets its code choose (`updater.source` or
     /// `updater.packages.source` set to `"runtime"`). Resolves with it,
     /// or `null` when there is none, the
@@ -489,10 +505,10 @@ impl Updater {
 
     /// Restarts the app into the downloaded package as
     /// `Application.restart()` does: this run quits and the app starts
-    /// again, so the promise settles only on failure. Rejects when nothing
-    /// was downloaded, and with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where
-    /// an app cannot restart itself (iOS, Android): the package runs from
-    /// the app's next start there.
+    /// again, so the promise settles only on failure. With the updater
+    /// enabled, rejects with `ERR_NSH_UPDATE_NOT_DOWNLOADED` if there is no
+    /// downloaded package. On iOS and Android, a downloaded package runs at
+    /// the next start and this call rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
     pub(crate) fn restart_to_package(sys: System) -> Later<()> {
         Later::new(native::restart_to_package(sys))
     }
@@ -1278,10 +1294,39 @@ mod native {
             .truncate(false)
             .open(&path)
             .map_err(|e| e.to_string())?;
+        try_lock_file(&file)?;
+        Ok(file)
+    }
+
+    /// Takes an exclusive, non-blocking lock on `file`. Unix calls `flock`
+    /// directly: `File::try_lock` returns `Unsupported` on Android (#6222),
+    /// though its kernel has `flock`.
+    #[cfg(unix)]
+    fn try_lock_file(file: &std::fs::File) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` owns a valid descriptor for the whole call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            Err("another download of this update is in progress".to_owned())
+        } else {
+            Err(err.to_string())
+        }
+    }
+
+    /// Takes an exclusive, non-blocking lock on `file`. A platform without
+    /// file locks downloads unguarded rather than failing every update.
+    #[cfg(not(unix))]
+    fn try_lock_file(file: &std::fs::File) -> Result<(), String> {
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(()),
             Err(std::fs::TryLockError::WouldBlock) => {
                 Err("another download of this update is in progress".to_owned())
+            }
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                Ok(())
             }
             Err(std::fs::TryLockError::Error(e)) => Err(e.to_string()),
         }
@@ -1762,7 +1807,7 @@ mod native {
                     &manifest,
                     signature.as_deref(),
                     running_build,
-                    env!("CARGO_PKG_VERSION"),
+                    &worker.host_profile(),
                 )
                 .map_err(|e| e.to_string())?;
             Ok(available.map(|mut available| {
@@ -1860,6 +1905,11 @@ mod native {
         result
     }
 
+    fn not_downloaded(download: &str) -> JsError {
+        JsError::Error(format!("nothing is downloaded: call {download} first"))
+            .with_code(codes::UPDATE_NOT_DOWNLOADED)
+    }
+
     pub(super) async fn restart_to_package(sys: System) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
@@ -1868,9 +1918,7 @@ mod native {
             .as_ref()
             .is_some_and(|dir| dir.join(UPDATES).join(NEXT).exists());
         if !downloaded {
-            return Err(JsError::Error(
-                "nothing is downloaded: call downloadPackage first".into(),
-            ));
+            return Err(not_downloaded("downloadPackage"));
         }
         restart_into_package().await
     }
@@ -1936,7 +1984,7 @@ mod native {
                     &manifest,
                     signature.as_deref(),
                     installed_build,
-                    env!("CARGO_PKG_VERSION"),
+                    &worker.host_profile(),
                 )
                 .map_err(|e| e.to_string())?;
             Ok(available.map(|mut available| {
@@ -2082,14 +2130,26 @@ mod native {
         target_os = "macos",
         windows
     ))]
+    fn downloaded_app(sys: &System) -> Result<(Rc<Pending>, PathBuf), JsError> {
+        let pending = pending(sys)?;
+        let archive = pending
+            .archive
+            .borrow()
+            .clone()
+            .ok_or_else(|| not_downloaded("downloadUpdate"))?;
+        Ok((pending, archive))
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
     pub(super) async fn install(sys: System) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
         wound_down(&found).await;
-        let pending = pending(&sys)?;
-        let archive = pending.archive.borrow().clone().ok_or_else(|| {
-            JsError::Error("nothing is downloaded: call downloadUpdate first".into())
-        })?;
+        let (pending, archive) = downloaded_app(&sys)?;
         let installation = pending.installation.clone();
         // The restart starts the app at the path the user knows: once the
         // directory or `.app` is swapped, this process' executable is the
@@ -2131,10 +2191,7 @@ mod native {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
         wound_down(&found).await;
-        let pending = pending(&sys)?;
-        let archive = pending.archive.borrow().clone().ok_or_else(|| {
-            JsError::Error("nothing is downloaded: call downloadUpdate first".into())
-        })?;
+        let (pending, archive) = downloaded_app(&sys)?;
         let installation = pending.installation.clone();
         // Keep any previously staged exit hook intact until the new stage
         // succeeds; set_at_exit below replaces and drops the superseded Staged.
@@ -2365,6 +2422,42 @@ mod native {
             windows
         ))]
         #[test]
+        fn both_install_modes_identify_an_update_that_needs_downloading() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let sys = System::default();
+            let dir = TempDir::new("not-downloaded");
+            let root = dir.path().join("app");
+            let installation =
+                nsh_updater::install::Installation::directory(&root, &root.join("App")).unwrap();
+            // A new check can keep the same version but select another
+            // archive. The new selection starts without a download.
+            *sys.locals.get::<Found>().0.borrow_mut() = Some(Rc::new(Pending {
+                host: Arc::new(Channels(Default::default())),
+                available: Available::default(),
+                dir: dir.path().join("updates"),
+                archive: RefCell::new(None),
+                installation,
+            }));
+            for error in [
+                rt.block_on(install(sys.clone())).unwrap_err(),
+                rt.block_on(install_on_quit(sys)).unwrap_err(),
+            ] {
+                assert_eq!(error.code(), Some("ERR_NSH_UPDATE_NOT_DOWNLOADED"));
+                assert_eq!(
+                    error.message(),
+                    "nothing is downloaded: call downloadUpdate first"
+                );
+            }
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
         fn failed_install_on_quit_refresh_keeps_earlier_staged_exit_hook() {
             // Run in an isolated child process so mutating process-global
             // `AT_EXIT` / `PROGRAM` cannot race with parallel `restart` tests.
@@ -2567,6 +2660,8 @@ mod native {
             installed: Vec<crate::runtime::ExtensionInfo>,
             /// `verify_extension`'s (id, newer than) calls.
             extension_verified: std::sync::Mutex<Vec<(String, u64)>>,
+            /// The profile it reports (`host_profile`).
+            profile: nsh_updater::HostProfile,
         }
 
         enum ScriptedResponse {
@@ -2597,6 +2692,7 @@ mod native {
                     urls: std::sync::Mutex::new(Vec::new()),
                     installed: Vec::new(),
                     extension_verified: std::sync::Mutex::new(Vec::new()),
+                    profile: nsh_updater::HostProfile::new(env!("CARGO_PKG_VERSION")),
                 }
             }
 
@@ -2692,6 +2788,10 @@ mod native {
                     version: "2.0.1".into(),
                     build: 5,
                 })
+            }
+
+            fn host_profile(&self) -> nsh_updater::HostProfile {
+                self.profile.clone()
             }
         }
 
@@ -3459,6 +3559,51 @@ mod native {
                     format!("{next}.sig")
                 ]
             );
+        }
+
+        #[test]
+        fn a_package_check_offers_only_what_the_host_runs() {
+            let entry = |requires: serde_json::Value| {
+                serde_json::to_vec(&serde_json::json!({
+                    "id": "dev.noop.app",
+                    "version": "1.0.1",
+                    "package": {
+                        "version": "1.0.1", "build": 2, "url": "app-2.nshpkg",
+                        "sha256": "ab", "size": 2, "minRuntime": "0.1.0",
+                        "requires": requires,
+                    },
+                }))
+                .unwrap()
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let dir = TempDir::new("package-needs");
+            let check = |manifest: Vec<u8>, profile: nsh_updater::HostProfile| {
+                let mut host = ScriptedHost::new(b"", []);
+                host.package_config = Some(
+                    format!(
+                        r#"{{"id":"dev.noop.app","version":"1.0.0","build":1,"url":"{STABLE}","publicKey":"{PUBLIC}","packages":{{"roots":["{PUBLIC}"]}}}}"#
+                    )
+                    .into_bytes(),
+                );
+                host.package_manifest = Some(manifest);
+                host.profile = profile;
+                let mut sys = System::default().with_updater(Some(Arc::new(host)));
+                sys.data_dir = Some(dir.path().to_path_buf());
+                rt.block_on(check_package(sys, None, None)).unwrap()
+            };
+            let runtime_only = nsh_updater::HostProfile::new(env!("CARGO_PKG_VERSION"));
+            let profile = runtime_only
+                .clone()
+                .link(nsh_updater::LinkedNshm::new("acme-ui", "0.3.2"));
+            let fits = entry(serde_json::json!({ "acme-ui": { "version": "0.3.0" } }));
+            let newer = entry(serde_json::json!({ "acme-ui": { "version": "0.4.0" } }));
+            assert_eq!(check(fits.clone(), profile.clone()).unwrap().build, 2.0);
+            assert!(check(newer, profile).is_none());
+            // A host that knows only its runtime links no nshm.
+            assert!(check(fits, runtime_only.clone()).is_none());
+            assert!(check(entry(serde_json::json!({})), runtime_only).is_some());
         }
 
         #[test]

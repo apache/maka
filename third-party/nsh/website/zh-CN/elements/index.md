@@ -72,7 +72,7 @@ TSX 从 `nsh` 导入，Rust 从 `nsh_core::prelude` 导入。
 
 | 元素 | Rust | 原生视图（iOS / Android） | 页面 |
 |---|---|---|---|
-| `<View>` | `view()` | UIView / ViewGroup；设置 `selectable` 后，其中的文字一起选择 | [View](./view.md)、[文字选择](./text-selection.md) |
+| `<View>` | `view()` | UIView / ViewGroup；设置 `selectable` 后，其中的文字一起选择 | [View](./view.md)、[文字选择](./text-selection.md)、[拖放](./drag-and-drop.md) |
 | `<Text>` | `text(content)` | CoreText 视图 / StaticLayout 视图 | [Text](./text.md) |
 | `<Image>` | `image(src)` | 带图片图层的视图 / 图片视图 | [Image](./image.md) |
 | `<Scroll>` | `scroll()` | UIScrollView / ScrollView | [Scroll](./scroll.md) |
@@ -256,6 +256,56 @@ view()
     }))
 ```
 
+<a id="auxiliary-clicks"></a>
+
+### 辅助按键点击
+
+`onAuxClick` 在宿主视图上监听一次完成的非主鼠标按键点击（DOM 的 `auxclick`），例如中键点击关闭标签页或在画布上绑定鼠标扩展按键：支持 macOS、Windows、Linux、GPUI 后端、终端和 Web。主按键（`"left"`）永不触发 `onAuxClick`；`onPress`、`onMouseUp` 与 `onContextMenu` 保持原有行为不变。
+
+| 属性 | Rust | 类型 | 说明 |
+|---|---|---|---|
+| `onAuxClick` | `.on_aux_click(..)` | `(e: AuxClickEvent) => void` | 非主鼠标按键在 10 点阈值内按下并松开、且按下与松开都未被既有动作接管时，在 `onMouseUp` 之后从按下与松开命中路径共享的最近存活视图由内向外触发。 |
+
+每次非主按键按下都按 `(surface, pointer, button)` 独立跟踪，多个辅助按键重叠按下与松开互不干扰。既有的上下文菜单（`onContextMenu`、macOS 的 Control-click，以及输入框、选区或链接的原生菜单）、链接的中键打开和鼠标侧键后退/前进导航保持原有优先级：只要按下或松开任一过渡被这些动作消费，就不会发出 `onAuxClick`。指针离开按下点超过 10 点后立即不可逆取消（再移回原处也不会恢复）；指针捕获丢失、窗口失活，或按下的目标视图在松开前或 `onMouseUp` 期间被移除时同样取消。
+
+序列完成时，`onAuxClick` 在 `onMouseUp` **之后**发出，从**按下命中链与松开命中链共享的最近存活视图**开始，由内向外通知未禁用的监听祖先（`disabled` 视图自身不触发，外层启用的祖先仍可收到）。例如在标签 A 上按下中键、在相邻标签 B 上（仍未超过 10 点）松开时，标签 A 与标签 B 都不会收到 `onAuxClick`，而它们共享的父级 `TabStrip` 会收到。
+
+`AuxClickEvent` 与 `MouseEvent` 一样带有 `position`（接收视图内的点坐标，已还原变换）、`pagePosition`（根视图坐标）和 `modifiers`，外加 `button`：命名按键为 `"right" | "middle" | "back" | "forward"`（不携带 `nativeButton` 字段），扩展按键为 `{ button: "other", nativeButton: number }`。Rust 中 `.on_aux_click` 接收 `&AuxClickEvent`，其 `button` 为 `AuxClickButton`（`Right`、`Middle`、`Back`、`Forward` 或 `Other(u32)`），`MouseButton` 保持原有的五个命名变体不变。
+
+| 平台 | 命名按键 | 扩展按键（`"other"` / `Other(u32)`） | 说明 |
+|---|---|---|---|
+| Web | `"middle"` (`1`)、`"right"` (`2`)、`"back"` (`3`)、`"forward"` (`4`) | `e.button >= 5`（`nativeButton: e.button`） | 取自 DOM `MouseEvent.button` / `PointerEvent.button`，包含已有按键按住时按/放另一键的 W3C 复合按键 `pointermove` 过渡；浏览器将 Control-click 报告为主按键 `0`，因此 Web 上 Control-click 不会触发 `onAuxClick`。 |
+| macOS (AppKit) | `"right"`（`RightMouse*` / 未被消费的 Control-click）、`"middle"` (`2`)、`"back"` (`3`)、`"forward"` (`4`) | `OtherMouse*` 且 `buttonNumber >= 5`（`nativeButton: buttonNumber`、`Other(n)`） | `RightMouse*` 按 `NSEventType` 判定（不依赖 `buttonNumber`）；`OtherMouse*` 读取 `NSEvent.buttonNumber`。 |
+| Linux (GTK4 / GDK4) | `"middle"` (`2`)、`"right"` (`3`)、`"back"` (`8`)、`"forward"` (`9`) | `ButtonEvent::button() >= 10`（`nativeButton: button`、`Other(n)`） | GDK 编号 `4..=7` 为 X11 滚轮方向键，予以忽略。 |
+| Windows (Win32) | `"middle"`、`"right"`、`"back"` (`XBUTTON1`)、`"forward"` (`XBUTTON2`) | 无 | Win32 鼠标消息仅定义 5 个按键。 |
+| GPUI | `"middle"`、`"right"`（含未被消费的 macOS Control-click）、`"back"`、`"forward"` | 无 | `gpui::MouseButton` 固定为 5 个按键。 |
+| 终端 (TUI) | `"middle"`、`"right"` | 无 | `crossterm` 鼠标协议仅报告 `Left`、`Middle` 和 `Right`。 |
+| iOS / Android | 不支持 | 不支持 | 首版不支持外接鼠标 `onAuxClick`，永不触发。 |
+
+```tsx tabs
+// 主按键点击切换标签页；中键点击关闭标签页。
+<View
+  onPress={() => selectTab(id)}
+  onAuxClick={(e) => {
+    if (e.button === "middle") closeTab(id);
+  }}
+>
+  <Text>{title}</Text>
+</View>
+```
+
+```rust tabs
+// 主按键点击切换标签页；中键点击关闭标签页。
+view()
+    .on_press(move || select_tab(id))
+    .on_aux_click(move |e: &AuxClickEvent| {
+        if e.button == AuxClickButton::Middle {
+            close_tab(id);
+        }
+    })
+    .child(text(title))
+```
+
 ### 滚轮
 
 `onWheel` 在鼠标滚轮或触控板在视图上滚动时触发：macOS、Windows、Linux、GPUI 后端和 Web 都支持（DOM 的 `wheel`、GPUI 的 `ScrollWheelEvent`）。指针下方视图及其外层中，最近的监听者收到它。若该视图比指针下方所有滚动视图都更近，它就接管这次滚轮：系统不再滚动、缩放或捏合，因此页面里的画布可以在 Control + 滚轮时缩放、其他时候平移。若监听者的 `panActivation` 只指定了一个方向（如 `{ activeOffsetX, failOffsetY }`，Rust 为 `PanActivation::horizontal(..)`），它只接管这个方向的滚轮和 Control + 滚轮，其他方向交给外层的滚动视图，与横向滚动视图让纵向滚轮滚动页面相同：纵向页面里的时间轴接管横向滚轮，纵向滚轮照常滚动页面。监听的滚动视图，或包着滚动视图的外层视图，只是旁观：滚动视图照常滚动。一次滚动始终留在它去的地方，与滚动视图相同：接管了它的视图会收到这次滚动剩下的部分（触控板手势及其惯性、连续滚动的滚轮），即使指针离开了它；滚动视图已经开始的滚动，也不会被中途移到指针下的监听者抢走，那个监听者只是旁观。JS 无法事后取消原生滚动（主线程不等待 JS），所以是否接管由挂载的内容决定，与 `onContextMenu` 相同。
@@ -353,7 +403,7 @@ view()
     .child(text("💾"))
 ```
 
-`Tooltip` 决定自己的外观、位置、延迟和事件，与 GPUI 的 `.tooltip(..)` 相同。提示较多的应用可以写一个自己的小组件，把文字包进它的 `Tooltip`。
+`Tooltip` 决定自己的外观、位置、延迟和事件，与 GPUI 的 `.tooltip(..)` 相同。文字本身不是元素：写成 `tooltip="保存"` 不会显示任何提示，控制台会给出一条警告。提示较多的应用可以写一个自己的小组件，把文字包进它的 `Tooltip`。
 
 ### 上下文菜单
 

@@ -33,14 +33,12 @@
 //! pushed again). Without a composition, `realize` is one test of an
 //! `Option`: the frame is the one swap chain, as before.
 
+mod corner_clip;
 mod motion_cache;
 
 use std::{cell::RefCell, rc::Rc};
 
-use nsh_core::{
-    BlendMode, Bounds, Color, Points, ViewKind,
-    geometry::{Point, Size},
-};
+use nsh_core::{BlendMode, Bounds, Color, CornerRadii, Points, Size, ViewKind};
 use rustc_hash::FxHashMap;
 use windows::{
     Win32::{
@@ -48,18 +46,17 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D_POINT_2U, D2D_RECT_F, D2D_RECT_U, D2D_SIZE_F, D2D_SIZE_U,
-                    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
-                    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
+                    D2D_POINT_2U, D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE,
+                    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
                 },
-                D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
-                D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
+                D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
                 D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1,
-                D2D1_LAYER_OPTIONS1_IGNORE_ALPHA, D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND,
-                D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_MAP_OPTIONS_READ,
-                D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1Bitmap1, ID2D1Brush,
-                ID2D1DeviceContext, ID2D1Geometry, ID2D1Image, ID2D1SolidColorBrush,
+                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                D2D1_LAYER_OPTIONS1, D2D1_LAYER_OPTIONS1_IGNORE_ALPHA,
+                D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND, D2D1_LAYER_OPTIONS1_NONE,
+                D2D1_LAYER_PARAMETERS1, D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT, ID2D1Bitmap1,
+                ID2D1Brush, ID2D1DeviceContext, ID2D1Geometry, ID2D1Image, ID2D1SolidColorBrush,
             },
             DirectWrite::IDWriteRenderingParams,
             Dxgi::{
@@ -83,7 +80,7 @@ pub(crate) use self::motion_cache::{motion_cache_bypassed_for_test, motion_cache
 use crate::{
     compose::{Composition, Placement},
     geom::Mat4,
-    gfx::{self, Gfx},
+    gfx::{self, Gfx, SwapChain},
     surface::Surface,
     view::{Hosted, NshView, ViewState},
 };
@@ -379,7 +376,7 @@ impl<'a> DrawCx<'a> {
     /// A composed item (`item`, `size` points with `radii`, at `m`) is
     /// drawn here: records where it goes, and what follows goes into the
     /// next layer.
-    fn compose(&mut self, item: &Rc<dyn Hosted>, m: Mat4, size: (f32, f32), radii: [f32; 4]) {
+    fn compose(&mut self, item: &Rc<dyn Hosted>, m: Mat4, size: (f32, f32), radii: CornerRadii) {
         let Some(at) = self.placement(m, size, radii) else {
             return;
         };
@@ -394,7 +391,7 @@ impl<'a> DrawCx<'a> {
 
     /// Where something of `size` points with `radii`, at `m`, goes in the
     /// window (pixels), or `None` when it is empty or clipped away.
-    fn placement(&self, m: Mat4, size: (f32, f32), radii: [f32; 4]) -> Option<Placement> {
+    fn placement(&self, m: Mat4, size: (f32, f32), radii: CornerRadii) -> Option<Placement> {
         let s = self.scale;
         let t = m.to_3x2();
         // The page's pixels are the view's points times the scale: the
@@ -431,7 +428,8 @@ impl<'a> DrawCx<'a> {
             matrix,
             size: size_px,
             clip,
-            radii: radii.map(|r| r * s),
+            radii: radii.to_array().map(|r| r.0 * s),
+            continuous: radii.continuous,
             alpha: self.alpha,
         })
     }
@@ -514,6 +512,20 @@ impl<'a> DrawCx<'a> {
         if let Some(split) = &mut self.split {
             split.pending = true;
         }
+    }
+
+    /// Device-pixel offset for reusable solid fills. A faded brush or a
+    /// non-translation needs the original vector path.
+    pub(crate) fn fill_phase(&self) -> Option<(f32, f32)> {
+        if self.fade != 1.0 || !self.transform.is_pure_translation() {
+            return None;
+        }
+        let phase = |v: f32| {
+            let px = v * self.scale;
+            px - px.floor()
+        };
+        let [x, y, ..] = self.transform.m[3];
+        Some((phase(x), phase(y)))
     }
 
     /// The pass's solid brush, set to `color` (faded by the view's
@@ -724,7 +736,9 @@ impl<'a> DrawCx<'a> {
                 rect,
                 world_bounds,
             });
-        } else if let Some(g) = self.rounded_geometry(crate::geom::rect(x, y, w, h), [0.0; 4]) {
+        } else if let Some(g) =
+            self.rounded_geometry(crate::geom::rect(x, y, w, h), CornerRadii::default())
+        {
             self.push_clip_geometry(&g, rect_f(x, y, w, h));
         } else {
             self.push_opacity(1.0);
@@ -733,19 +747,19 @@ impl<'a> DrawCx<'a> {
 
     /// Clips what follows to the rounded rectangle `rect` with `radii`
     /// (clockwise from the top left).
-    pub(crate) fn push_clip_rounded(&mut self, rect: Bounds<Points>, radii: [f32; 4]) {
+    pub(crate) fn push_clip_rounded(&mut self, rect: Bounds<Points>, radii: CornerRadii) {
         self.clip_rounded(rect, radii, true);
     }
 
     /// [`Self::push_clip_rounded`] for content without text
     /// ([`Self::push_clip_shapes`]).
-    pub(crate) fn push_clip_rounded_shapes(&mut self, rect: Bounds<Points>, radii: [f32; 4]) {
+    pub(crate) fn push_clip_rounded_shapes(&mut self, rect: Bounds<Points>, radii: CornerRadii) {
         self.clip_rounded(rect, radii, false);
     }
 
     /// [`Self::push_clip_rounded`], `text` as in [`Self::push_clip_shapes`].
-    fn clip_rounded(&mut self, rect: Bounds<Points>, radii: [f32; 4], text: bool) {
-        if radii.iter().all(|r| *r <= 0.0) {
+    fn clip_rounded(&mut self, rect: Bounds<Points>, radii: CornerRadii, text: bool) {
+        if radii.is_zero() {
             return self.push_clip_rect(
                 rect.origin.x.0,
                 rect.origin.y.0,
@@ -792,7 +806,7 @@ impl<'a> DrawCx<'a> {
     pub(crate) fn rounded_geometry(
         &self,
         rect: Bounds<Points>,
-        radii: [f32; 4],
+        radii: CornerRadii,
     ) -> Option<ID2D1Geometry> {
         rounded_geometry(self.gfx, rect, radii)
     }
@@ -807,15 +821,32 @@ const GEOMETRY_EVICT_PROBES: usize = 4;
 /// Deterministic non-zero xorshift32 seed for bounded cache eviction.
 const GEOMETRY_CACHE_RNG_SEED: u32 = 0x9E37_79B9;
 
+/// All coordinates are local to the view. A translated card reuses
+/// its clip and rings, even when its brushes or opacity change.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GeometryKey {
+    size: [u32; 2],
+    radii: [u32; 4],
+    continuous: bool,
+    kind: GeometryKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum GeometryKind {
+    Box { x: u32, y: u32 },
+    Border { widths: [u32; 4] },
+    Outline { width: u32, offset: u32 },
+}
+
 struct GeometryEntry {
-    key: [u32; 8],
+    key: GeometryKey,
     geometry: ID2D1Geometry,
     used: bool,
 }
 
 struct GeometryCache {
     generation: u64,
-    index: FxHashMap<[u32; 8], usize>,
+    index: FxHashMap<GeometryKey, usize>,
     entries: Vec<GeometryEntry>,
     rng: u32,
     #[cfg(test)]
@@ -852,7 +883,7 @@ impl GeometryCache {
         (x as usize) % self.entries.len()
     }
 
-    fn get(&mut self, generation: u64, key: &[u32; 8]) -> Option<ID2D1Geometry> {
+    fn get(&mut self, generation: u64, key: &GeometryKey) -> Option<ID2D1Geometry> {
         if self.generation != generation {
             self.clear_entries();
             self.generation = generation;
@@ -874,7 +905,7 @@ impl GeometryCache {
         }
     }
 
-    fn insert(&mut self, generation: u64, key: [u32; 8], geometry: ID2D1Geometry) {
+    fn insert(&mut self, generation: u64, key: GeometryKey, geometry: ID2D1Geometry) {
         if self.generation != generation {
             self.clear_entries();
             self.generation = generation;
@@ -973,59 +1004,26 @@ fn norm_bits(v: f32) -> u32 {
 
 fn build_rounded_geometry(
     gfx: &Gfx,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: [f32; 4],
+    rect: Bounds<Points>,
+    radii: CornerRadii,
 ) -> Option<ID2D1Geometry> {
-    if r[0] == r[1] && r[1] == r[2] && r[2] == r[3] {
+    if let Some(radius) = crate::decor::uniform_radius(radii) {
         let rr = D2D1_ROUNDED_RECT {
-            rect: rect_f(x, y, w, h),
-            radiusX: r[0],
-            radiusY: r[0],
+            rect: rect_f(
+                rect.origin.x.0,
+                rect.origin.y.0,
+                rect.size.width.0,
+                rect.size.height.0,
+            ),
+            radiusX: radius,
+            radiusY: radius,
         };
         // SAFETY: COM calls on the live factory.
         unsafe { gfx.factory.CreateRoundedRectangleGeometry(&rr) }
             .ok()
             .and_then(|g| g.cast().ok())
     } else {
-        // SAFETY: COM calls on live objects; the sink is closed before use.
-        unsafe {
-            let path = gfx.factory.CreatePathGeometry().ok()?;
-            let sink = path.Open().ok()?;
-            let p = |px: f32, py: f32| windows_numerics::Vector2 { X: px, Y: py };
-            let arc = |to: windows_numerics::Vector2, radius: f32| D2D1_ARC_SEGMENT {
-                point: to,
-                size: D2D_SIZE_F {
-                    width: radius,
-                    height: radius,
-                },
-                rotationAngle: 0.0,
-                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                arcSize: D2D1_ARC_SIZE_SMALL,
-            };
-            sink.BeginFigure(p(x + r[0], y), D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddLine(p(x + w - r[1], y));
-            if r[1] > 0.0 {
-                sink.AddArc(&arc(p(x + w, y + r[1]), r[1]));
-            }
-            sink.AddLine(p(x + w, y + h - r[2]));
-            if r[2] > 0.0 {
-                sink.AddArc(&arc(p(x + w - r[2], y + h), r[2]));
-            }
-            sink.AddLine(p(x + r[3], y + h));
-            if r[3] > 0.0 {
-                sink.AddArc(&arc(p(x, y + h - r[3]), r[3]));
-            }
-            sink.AddLine(p(x, y + r[0]));
-            if r[0] > 0.0 {
-                sink.AddArc(&arc(p(x + r[0], y), r[0]));
-            }
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            sink.Close().ok()?;
-            path.cast().ok()
-        }
+        crate::decor::rounded_path(&gfx.factory, rect, radii).ok()
     }
 }
 
@@ -1040,39 +1038,42 @@ pub(crate) fn draw_into_for_test(
 }
 
 /// The rounded rectangle `rect` with corner radii clockwise from the top
-/// left (fitted to the box as CSS fits them, [`crate::geom::fit_radii`]), as
+/// left (fitted to the box as CSS fits them, [`CornerRadii::fit`]), as
 /// a geometry.
 pub(crate) fn rounded_geometry(
     gfx: &Gfx,
     rect: Bounds<Points>,
-    radii: [f32; 4],
+    radii: CornerRadii,
 ) -> Option<ID2D1Geometry> {
-    let Bounds {
-        origin: Point {
-            x: Points(x),
-            y: Points(y),
-        },
-        size: Size {
-            width: Points(w),
-            height: Points(h),
-        },
-    } = rect;
-    let r = crate::geom::fit_radii(w, h, radii);
-    let key = [
-        norm_bits(x),
-        norm_bits(y),
-        norm_bits(w),
-        norm_bits(h),
-        norm_bits(r[0]),
-        norm_bits(r[1]),
-        norm_bits(r[2]),
-        norm_bits(r[3]),
-    ];
+    let radii = radii.fit(rect.size);
+    let kind = GeometryKind::Box {
+        x: norm_bits(rect.origin.x.0),
+        y: norm_bits(rect.origin.y.0),
+    };
+    cached_geometry(rect.size, radii, kind, || {
+        build_rounded_geometry(gfx, rect, radii)
+    })
+}
+
+/// The same bounded, device-scoped cache holds single outlines and rings.
+/// Build the path outside the borrow, and never cache a failed allocation.
+pub(crate) fn cached_geometry(
+    size: Size<Points>,
+    radii: CornerRadii,
+    kind: GeometryKind,
+    make: impl FnOnce() -> Option<ID2D1Geometry>,
+) -> Option<ID2D1Geometry> {
+    let key = GeometryKey {
+        size: [norm_bits(size.width.0), norm_bits(size.height.0)],
+        radii: radii.to_array().map(|r| norm_bits(r.0)),
+        continuous: radii.continuous,
+        kind,
+    };
     let generation = crate::gfx::generation();
     if let Some(cached) = ROUNDED_GEOMETRIES.with(|cell| cell.borrow_mut().get(generation, &key)) {
         return Some(cached);
     }
-    let geometry = build_rounded_geometry(gfx, x, y, w, h, r)?;
+    let geometry = make()?;
     ROUNDED_GEOMETRIES.with(|cell| {
         cell.borrow_mut().insert(generation, key, geometry.clone());
     });
@@ -1216,11 +1217,12 @@ fn draw_view_inner(
     // alpha fades all the view draws, and what overflows its box is cut.
     if let Some((brush, size)) = &mask {
         let (w, h) = (size.width.0, size.height.0);
-        let geometry = cx.rounded_geometry(crate::geom::rect(0.0, 0.0, w, h), [0.0; 4]);
+        let geometry =
+            cx.rounded_geometry(crate::geom::rect(0.0, 0.0, w, h), CornerRadii::default());
         cx.push_mask(brush, geometry, rect_f(0.0, 0.0, w, h));
     }
     if let Some((rect, radii)) = clip_path {
-        cx.push_clip_rounded(rect, radii.to_array().map(|r| r.0));
+        cx.push_clip_rounded(rect, radii);
     }
     let (alpha, fade) = (cx.alpha, cx.fade);
     cx.alpha *= opacity;
@@ -1340,7 +1342,8 @@ fn own_area(state: &ViewState) -> D2D_RECT_F {
         left: -o,
         top: -o,
         right: w + o,
-        bottom: h + o,
+        // Underlines below the line's descent reach under the frame.
+        bottom: h + o + crate::text::underline_overflow(state),
     };
     for native in &state.natives {
         let r = native.rect;
@@ -1391,7 +1394,7 @@ pub(crate) fn drawn_area(view: &NshView) -> Option<D2D_RECT_F> {
         left: -o,
         top: -o,
         right: w + o,
-        bottom: h + o,
+        bottom: h + o + crate::text::underline_overflow(&state),
     };
     // A mask cuts what overflows the box, as a clip does.
     if state.clips() || crate::decor::masked(&state) {
@@ -1480,13 +1483,25 @@ pub(super) fn draw_content_inner(
     // Most views (boxes, rows) have no content of their own: no clip for it.
     let content =
         paint_own && (state.text.is_some() || state.image.is_some() || state.canvas.is_some());
+    if clip
+        && !content
+        && state.style.continuous_corners
+        && corner_clip::draw_panel(cx, view, &state, world)
+    {
+        if paint_own && !external_frame {
+            crate::decor::draw_border(cx, &state);
+        }
+        return;
+    }
     if clip {
         // The children are clipped even when nothing of the view draws.
         cx.push_clip_rounded(crate::geom::rect(0.0, 0.0, w, h), state.radii());
     } else if content {
         // The view's own content stays inside it, as a UIKit view's drawing
         // stays in its backing store.
-        cx.push_clip_rect(0.0, 0.0, w, h);
+        // Underlines below the line's descent may reach under it.
+        let below = crate::text::underline_overflow(&state);
+        cx.push_clip_rect(0.0, 0.0, w, h + below);
     }
     if content {
         crate::text::draw(cx, &state);
@@ -1518,7 +1533,11 @@ pub(super) fn draw_content_inner(
         if native.item.composed_in(cx.owner) {
             let radii = {
                 let s = view.state();
-                if s.clips() { s.radii() } else { [0.0; 4] }
+                if s.clips() {
+                    s.radii()
+                } else {
+                    CornerRadii::default()
+                }
             };
             cx.compose(&native.item, m, (r.size.width.0, r.size.height.0), radii);
             continue;
@@ -1559,10 +1578,36 @@ pub(super) fn draw_content_inner(
 }
 
 /// Draws the children of `view` (drawn at `world`); each leaves itself
-/// out when it is out of sight ([`draw_view`]).
+/// out when it is out of sight ([`draw_view`]). A scroll view's content
+/// fades at its fading edges ([`crate::scroll::content_fade`]), its
+/// built-in bar does not: the mask is pushed around the content only,
+/// inside the view's own `maskImage` when it has one.
 fn draw_children(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
+    let fade = {
+        let state = view.state();
+        crate::scroll::content_fade(&state)
+            .map(|fade| (fade, (state.frame.size.width.0, state.frame.size.height.0)))
+    };
+    let brush = fade
+        .as_ref()
+        .and_then(|(fade, _)| crate::decor::fade_brush(cx, fade));
+    // Whether the fade's layer is open: around each run of content, closed
+    // before chrome pinned over the viewport so it draws in order, unfaded.
+    let mut fading = false;
     view.with_children(|children| {
         for child in children {
+            if let (Some(brush), Some((_, (w, h)))) = (&brush, &fade) {
+                let chrome = crate::scroll::pinned_to_viewport(&view.state(), child.id());
+                if chrome && fading {
+                    cx.set_transform(world);
+                    cx.pop();
+                    fading = false;
+                } else if !chrome && !fading {
+                    cx.set_transform(world);
+                    cx.push_mask(brush, None, rect_f(0.0, 0.0, *w, *h));
+                    fading = true;
+                }
+            }
             let place = {
                 let s = child.state();
                 // An overlay shown beyond its root view is its popup
@@ -1579,6 +1624,10 @@ fn draw_children(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
             draw_view(cx, child, world, place);
         }
     });
+    if fading {
+        cx.set_transform(world);
+        cx.pop();
+    }
 }
 
 /// Most pixels along a side of a 3D-transformed view's bitmap.
@@ -2414,6 +2463,8 @@ pub(crate) struct WindowFrame<'a> {
 /// views between the layers of its composition, its hosted items' own
 /// windows placed where their views were drawn.
 pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> FrameResult {
+    crate::shader::reveal();
+    crate::gpu_view::reveal();
     let WindowFrame {
         root,
         hwnd,
@@ -2480,6 +2531,37 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
     if !ready {
         return FrameResult::Deferred;
     }
+    let backdrops = base.is_some_and(Composition::has_backdrops);
+    let window = Some((root, size));
+    let fps = surface.fps();
+    let started = fps.as_ref().map(|_| std::time::Instant::now());
+    // A plain window that changed size draws its new frame offscreen first,
+    // while its swap chain still shows the last one: `ResizeBuffers` discards
+    // that frame at once, so drawing after it leaves the blank new buffer on
+    // screen whenever drawing and Present overrun one refresh. Between the
+    // resize and Present then only a GPU copy stands.
+    let mut prepainted: Option<ID2D1Bitmap1> = None;
+    let mut offscreen_drawn: Option<Drawn> = None;
+    let mut painted: Option<std::time::Duration> = None;
+    if resized && composition.is_none() && !backdrops {
+        match resize_target(&gfx, chain, scale, size) {
+            Ok(offscreen) => {
+                match draw_into(surface, &gfx, &offscreen, scale, false, None, None, window) {
+                    Ok(drawn) => {
+                        painted = started.map(|s| s.elapsed());
+                        offscreen_drawn = Some(drawn);
+                        prepainted = Some(offscreen);
+                    }
+                    Err(err) => {
+                        log::warn!("drawing a resized window offscreen failed: {err}");
+                    }
+                }
+            }
+            Err(err) => {
+                log::warn!("cannot make an offscreen target for a resized window: {err}");
+            }
+        }
+    }
     if let Err(err) = chain.resize(&gfx, size) {
         log::error!("cannot resize a window's swap chain: {err}");
         *swap = None;
@@ -2514,7 +2596,6 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
     };
     // What changed, in pixels (`None`: everything), as the main window's
     // ([`frame`]): a window with web views or backdrops draws whole.
-    let backdrops = base.is_some_and(Composition::has_backdrops);
     let changed = damage
         .take_for(root)
         .filter(|_| !resized && composition.is_none() && !backdrops)
@@ -2536,20 +2617,34 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
         with_backdrops(merged(rects), readers)
     });
     let areas = redraw.as_deref().map(|rects| dip_rects(rects, scale));
-    let window = Some((root, size));
-    let fps = surface.fps();
-    let started = fps.as_ref().map(|_| std::time::Instant::now());
-    let drawn = draw_into(
-        surface,
-        &gfx,
-        &target,
-        scale,
-        false,
-        composition,
-        areas.as_deref(),
-        window,
-    );
-    let painted = started.map(|s| s.elapsed());
+    let drawn = match offscreen_drawn {
+        Some(drawn) => match copy_prepainted(
+            &gfx,
+            &target,
+            prepainted
+                .as_ref()
+                .expect("prepainted frame has its target"),
+            scale,
+            size,
+        ) {
+            Ok(()) => Ok(drawn),
+            Err(err) => Err(err),
+        },
+        None => {
+            let drawn = draw_into(
+                surface,
+                &gfx,
+                &target,
+                scale,
+                false,
+                composition,
+                areas.as_deref(),
+                window,
+            );
+            painted = started.map(|s| s.elapsed());
+            drawn
+        }
+    };
     match drawn {
         Ok(drawn) => {
             if let Some(c) = composition
@@ -2626,6 +2721,71 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
                 FrameResult::Failed
             }
         }
+    }
+}
+
+/// An offscreen bitmap a resized plain window draws its new frame into before
+/// its swap chain is resized ([`window_frame`]): the window's target
+/// properties, without `CANNOT_DRAW` so the blob can be drawn from again.
+fn resize_target(
+    gfx: &Gfx,
+    chain: &SwapChain,
+    scale: f32,
+    size: (u32, u32),
+) -> windows::core::Result<ID2D1Bitmap1> {
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+        ..gfx::target_properties(scale, chain.premultiplied())
+    };
+    // SAFETY: a COM call on the live context with valid properties.
+    unsafe {
+        gfx.dc.CreateBitmap(
+            D2D_SIZE_U {
+                width: size.0.max(1),
+                height: size.1.max(1),
+            },
+            None,
+            0,
+            &props,
+        )
+    }
+}
+
+/// Copies the frame drawn offscreen at the window's `scale` into the swap
+/// chain's new back buffer `target`: the only drawing between
+/// `ResizeBuffers` and Present.
+fn copy_prepainted(
+    gfx: &Gfx,
+    target: &ID2D1Bitmap1,
+    source: &ID2D1Bitmap1,
+    scale: f32,
+    size: (u32, u32),
+) -> windows::core::Result<()> {
+    let dest = rect_f(
+        0.0,
+        0.0,
+        size.0.max(1) as f32 / scale,
+        size.1.max(1) as f32 / scale,
+    );
+    // SAFETY: COM calls between BeginDraw and EndDraw on the live context
+    // and target; the target's DPI is the window's scale, so `dest` covers
+    // its pixels exactly, and the target is unset before returning.
+    unsafe {
+        gfx.dc.SetTarget(target);
+        gfx.dc.SetDpi(96.0 * scale, 96.0 * scale);
+        gfx.dc.BeginDraw();
+        gfx.dc.SetTransform(&Matrix3x2::identity());
+        gfx.dc.DrawBitmap(
+            source,
+            Some(&dest),
+            1.0,
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            None,
+            None,
+        );
+        let ended = gfx.dc.EndDraw(None, None);
+        gfx.dc.SetTarget(None);
+        ended
     }
 }
 
@@ -2742,6 +2902,8 @@ pub(crate) enum PopupDrawn {
 /// Its views keep what their window's pass recorded of them (this pass
 /// records nothing): their window leaves them out.
 pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> PopupDrawn {
+    crate::shader::reveal();
+    crate::gpu_view::reveal();
     let PopupFrame {
         view,
         hwnd,
@@ -3110,12 +3272,13 @@ pub(crate) fn snapshot_into<'a>(
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::{BoxShadow, Edges, Effects, NodeId, TransformKind};
+    use nsh_core::{BoxShadow, Edges, Effects, NodeId, Point, TransformKind};
 
     use super::*;
     use crate::geom::rect;
 
     mod capture;
+    mod corners;
 
     thread_local! {
         /// How many views the passes on this thread drew ([`draw_content`]).
@@ -3729,6 +3892,86 @@ mod tests {
         );
         assert!(px(98)[1] > 240, "clear at the end: {:?}", px(98));
         assert_eq!(px(110), [255; 3], "the overflowing child is cut");
+    }
+
+    /// A scroll view's fading edges fade its content at the end with
+    /// content beyond it, not at the end it has reached, and leave the
+    /// built-in bar (pinned over the viewport) as it is.
+    #[test]
+    fn fading_edges_fade_the_content_and_not_the_pinned_bar() {
+        let Ok(gfx) = gfx::get() else {
+            // No Direct3D device, not even WARP.
+            return;
+        };
+        let size = (60, 100);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        surface.root.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        let scroller = view(
+            Some(&surface.root),
+            2,
+            ViewKind::Scroll,
+            rect(0.0, 0.0, 60.0, 100.0),
+        );
+        crate::scroll::config(&surface, &scroller, false, false, false, false);
+        crate::scroll::content(
+            &surface,
+            &scroller,
+            nsh_core::Size::new(Points(60.0), Points(300.0)),
+        );
+        let content = view(
+            Some(&scroller),
+            4,
+            ViewKind::View,
+            rect(0.0, 0.0, 40.0, 300.0),
+        );
+        content.state_mut().style.background_color = Color::rgba(255, 0, 0, 255);
+        let bar = view(
+            Some(&scroller),
+            6,
+            ViewKind::View,
+            rect(40.0, 0.0, 20.0, 100.0),
+        );
+        bar.state_mut().style.background_color = Color::rgba(0, 0, 255, 255);
+        let behavior = nsh_core::ScrollBehavior {
+            fading_edge: nsh_core::FadingEdge::both(Points(20.0)),
+            ..Default::default()
+        };
+        crate::scroll::behavior(&surface, &scroller, &behavior);
+        let mut pinned = nsh_core::StickyCell::default();
+        pinned.cell = 6;
+        pinned.pinned = true;
+        crate::scroll::sticky(&surface, &scroller, vec![pinned]);
+
+        let into = target(&gfx, size);
+        draw_into(&surface, &gfx, &into, 1.0, false, None, None, None).unwrap();
+        let pixels = read(&gfx, &into, size);
+        // BGRA over white: red keeps a low green channel, faded red a high one.
+        let px = |x: u32, y: u32| {
+            let i = ((y * size.0 + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        assert!(
+            px(20, 1)[1] < 16,
+            "nothing above: the top is not faded: {:?}",
+            px(20, 1)
+        );
+        assert!(
+            px(20, 50)[1] < 16,
+            "the middle is not faded: {:?}",
+            px(20, 50)
+        );
+        assert!(
+            px(20, 99)[1] > 200,
+            "content below: the bottom fades: {:?}",
+            px(20, 99)
+        );
+        assert!(
+            (64..192).contains(&px(20, 90)[1]),
+            "half way into the fade: {:?}",
+            px(20, 90)
+        );
+        assert_eq!(px(50, 99), [255, 0, 0], "the pinned bar is not faded");
     }
 
     /// Damage that meets a parent's own decoration repaints it and the
@@ -5020,6 +5263,346 @@ mod tests {
         }
     }
 
+    /// Reads the green channel of pixel `(x, y)` in a BGRA bitmap of width `w`:
+    /// with a white border or outline over a black root, 0 is background, 255 is
+    /// full coverage, and any value in between is fractional antialiasing fringe.
+    fn coverage_at(pixels: &[u8], w: u32, x: u32, y: u32) -> u8 {
+        pixels[((y * w + x) * 4 + 1) as usize]
+    }
+
+    /// Uniform solid borders snap to whole device pixels across fractional
+    /// Windows DPI scales (125%, 150%, 175%) with full coverage on every
+    /// border row/column and zero inner antialiasing fringe.
+    #[test]
+    fn uniform_border_snaps_to_whole_device_pixels() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let cases: &[(f32, f32, u32)] = &[
+            (1.0, 1.0, 1),
+            (1.0, 1.25, 1),
+            (1.0, 1.5, 1),
+            (1.0, 1.75, 1),
+            (1.0, 2.0, 2),
+            (0.5, 1.25, 1),
+            (0.5, 1.5, 1),
+            (2.0, 1.25, 2),
+            (2.0, 1.5, 3),
+            (2.0 / 1.5, 1.5, 2),
+        ];
+        for &(bw, scale, expected_px) in cases {
+            // 12, 60, and 84 multiply to exact integer pixels at every scale
+            // in `cases` (multiples of 0.25).
+            let size = ((84.0 * scale).round() as u32, (84.0 * scale).round() as u32);
+            let surface = Surface::new(Default::default());
+            surface.resized(size, scale);
+            surface.root.state_mut().style.background_color = Color::BLACK;
+            let card = view(
+                Some(&surface.root),
+                2,
+                ViewKind::View,
+                rect(12.0, 12.0, 60.0, 60.0),
+            );
+            {
+                let mut s = card.state_mut();
+                s.style.borders.widths = Edges::all(Points(bw));
+                s.style.borders.colors = [Color(0xffff_ffff); 4];
+            }
+            let into = target(&gfx, size);
+            draw_into(&surface, &gfx, &into, scale, false, None, None, None).unwrap();
+            let px = read(&gfx, &into, size);
+
+            let o = (12.0 * scale).round() as u32;
+            let len = (60.0 * scale).round() as u32;
+            let mid = o + len / 2;
+
+            // Outside all four edges is completely clear.
+            assert_eq!(
+                coverage_at(&px, size.0, mid, o - 1),
+                0,
+                "top out bw={bw} s={scale}"
+            );
+            assert_eq!(
+                coverage_at(&px, size.0, mid, o + len),
+                0,
+                "bottom out bw={bw} s={scale}"
+            );
+            assert_eq!(
+                coverage_at(&px, size.0, o - 1, mid),
+                0,
+                "left out bw={bw} s={scale}"
+            );
+            assert_eq!(
+                coverage_at(&px, size.0, o + len, mid),
+                0,
+                "right out bw={bw} s={scale}"
+            );
+
+            // Every snapped border row/column has full coverage.
+            for i in 0..expected_px {
+                assert_eq!(
+                    coverage_at(&px, size.0, mid, o + i),
+                    255,
+                    "top[{i}] bw={bw} s={scale}"
+                );
+                assert_eq!(
+                    coverage_at(&px, size.0, mid, o + len - 1 - i),
+                    255,
+                    "bottom[{i}] bw={bw} s={scale}"
+                );
+                assert_eq!(
+                    coverage_at(&px, size.0, o + i, mid),
+                    255,
+                    "left[{i}] bw={bw} s={scale}"
+                );
+                assert_eq!(
+                    coverage_at(&px, size.0, o + len - 1 - i, mid),
+                    255,
+                    "right[{i}] bw={bw} s={scale}"
+                );
+            }
+
+            // Immediately inside all four edges is completely clear (no AA fringe).
+            assert_eq!(
+                coverage_at(&px, size.0, mid, o + expected_px),
+                0,
+                "top inner fringe bw={bw} s={scale}"
+            );
+            assert_eq!(
+                coverage_at(&px, size.0, mid, o + len - 1 - expected_px),
+                0,
+                "bottom inner fringe bw={bw} s={scale}"
+            );
+            assert_eq!(
+                coverage_at(&px, size.0, o + expected_px, mid),
+                0,
+                "left inner fringe bw={bw} s={scale}"
+            );
+            assert_eq!(
+                coverage_at(&px, size.0, o + len - 1 - expected_px, mid),
+                0,
+                "right inner fringe bw={bw} s={scale}"
+            );
+        }
+    }
+
+    /// Per-side dividers, circular rounded borders, and continuous-corner
+    /// borders all snap cleanly to whole device pixels at 125% and 150%.
+    #[test]
+    fn per_side_and_rounded_borders_snap_to_whole_device_pixels() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        for scale in [1.25f32, 1.5] {
+            let size = ((84.0 * scale).round() as u32, (84.0 * scale).round() as u32);
+            let o = (12.0 * scale).round() as u32;
+            let len = (60.0 * scale).round() as u32;
+            let mid = o + len / 2;
+
+            // Single-side 1pt bottom divider (geometry ring path).
+            {
+                let surface = Surface::new(Default::default());
+                surface.resized(size, scale);
+                surface.root.state_mut().style.background_color = Color::BLACK;
+                let row = view(
+                    Some(&surface.root),
+                    2,
+                    ViewKind::View,
+                    rect(12.0, 12.0, 60.0, 60.0),
+                );
+                {
+                    let mut s = row.state_mut();
+                    s.style.borders.widths.bottom = Points(1.0);
+                    s.style.borders.colors = [Color(0xffff_ffff); 4];
+                }
+                let into = target(&gfx, size);
+                draw_into(&surface, &gfx, &into, scale, false, None, None, None).unwrap();
+                let px = read(&gfx, &into, size);
+                assert_eq!(
+                    coverage_at(&px, size.0, mid, o + len - 1),
+                    255,
+                    "divider s={scale}"
+                );
+                assert_eq!(
+                    coverage_at(&px, size.0, mid, o + len - 2),
+                    0,
+                    "divider fringe s={scale}"
+                );
+                assert_eq!(
+                    coverage_at(&px, size.0, mid, o + len),
+                    0,
+                    "divider out s={scale}"
+                );
+                assert_eq!(
+                    coverage_at(&px, size.0, mid, o),
+                    0,
+                    "divider top clear s={scale}"
+                );
+            }
+
+            // Uniform 1pt rounded border (circular `DrawRoundedRectangle` and
+            // continuous-corner ring path).
+            for continuous in [false, true] {
+                let surface = Surface::new(Default::default());
+                surface.resized(size, scale);
+                surface.root.state_mut().style.background_color = Color::BLACK;
+                let card = view(
+                    Some(&surface.root),
+                    2,
+                    ViewKind::View,
+                    rect(12.0, 12.0, 60.0, 60.0),
+                );
+                {
+                    let mut s = card.state_mut();
+                    s.style.border_radius = Points(10.0);
+                    s.style.continuous_corners = continuous;
+                    s.style.borders.widths = Edges::all(Points(1.0));
+                    s.style.borders.colors = [Color(0xffff_ffff); 4];
+                }
+                let into = target(&gfx, size);
+                draw_into(&surface, &gfx, &into, scale, false, None, None, None).unwrap();
+                let px = read(&gfx, &into, size);
+                assert_eq!(
+                    coverage_at(&px, size.0, mid, o),
+                    255,
+                    "rounded top continuous={continuous} s={scale}"
+                );
+                assert_eq!(
+                    coverage_at(&px, size.0, mid, o + 1),
+                    0,
+                    "rounded top fringe continuous={continuous} s={scale}"
+                );
+                assert_eq!(
+                    coverage_at(&px, size.0, mid, o + len - 1),
+                    255,
+                    "rounded bottom continuous={continuous} s={scale}"
+                );
+                assert_eq!(
+                    coverage_at(&px, size.0, mid, o + len - 2),
+                    0,
+                    "rounded bottom fringe continuous={continuous} s={scale}"
+                );
+            }
+        }
+    }
+
+    /// Outlines snap both width and offset to whole device pixels, keeping
+    /// zero-offset, positive-offset, and flush inset (`offset == -width`)
+    /// outlines free of subpixel fringe at 125% and 150%.
+    #[test]
+    fn outline_snaps_width_and_offset_to_whole_device_pixels() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        // (width_pt, offset_pt, scale, expected_outer_from_top_signed, expected_width_px)
+        let cases: &[(f32, f32, f32, i32, u32)] = &[
+            // 1pt outline, 0 offset -> 1px outside box edge.
+            (1.0, 0.0, 1.25, -1, 1),
+            (1.0, 0.0, 1.5, -1, 1),
+            // 1pt outline, 2pt offset -> 2px gap at 1.25x, 3px gap at 1.5x.
+            (1.0, 2.0, 1.25, -3, 1),
+            (1.0, 2.0, 1.5, -4, 1),
+            // 2pt outline, -2pt offset -> flush inset starting at box edge 0.
+            (2.0, -2.0, 1.25, 0, 2),
+            (2.0, -2.0, 1.5, 0, 3),
+        ];
+        for &(ow, off, scale, outer_dy, expected_px) in cases {
+            let size = ((84.0 * scale).round() as u32, (84.0 * scale).round() as u32);
+            let surface = Surface::new(Default::default());
+            surface.resized(size, scale);
+            surface.root.state_mut().style.background_color = Color::BLACK;
+            let card = view(
+                Some(&surface.root),
+                2,
+                ViewKind::View,
+                rect(12.0, 12.0, 60.0, 60.0),
+            );
+            {
+                let mut s = card.state_mut();
+                s.style.outline.width = Points(ow);
+                s.style.outline.offset = Points(off);
+                s.style.outline.color = Color(0xffff_ffff);
+            }
+            let into = target(&gfx, size);
+            draw_into(&surface, &gfx, &into, scale, false, None, None, None).unwrap();
+            let px = read(&gfx, &into, size);
+
+            let o = (12.0 * scale).round() as i32;
+            let len = (60.0 * scale).round() as u32;
+            let mid = (o as u32) + len / 2;
+            let start_y = (o + outer_dy) as u32;
+
+            assert_eq!(
+                coverage_at(&px, size.0, mid, start_y - 1),
+                0,
+                "outline outer fringe w={ow} off={off} s={scale}"
+            );
+            for i in 0..expected_px {
+                assert_eq!(
+                    coverage_at(&px, size.0, mid, start_y + i),
+                    255,
+                    "outline[{i}] w={ow} off={off} s={scale}"
+                );
+            }
+            assert_eq!(
+                coverage_at(&px, size.0, mid, start_y + expected_px),
+                0,
+                "outline inner fringe w={ow} off={off} s={scale}"
+            );
+        }
+    }
+
+    /// An inset shadow's padding box aligns flush with the snapped border's
+    /// inner edge at fractional scales (no gap or subpixel blend at the join).
+    #[test]
+    fn inset_shadow_aligns_flush_with_snapped_border() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        for scale in [1.25f32, 1.5] {
+            let size = ((84.0 * scale).round() as u32, (84.0 * scale).round() as u32);
+            let surface = Surface::new(Default::default());
+            surface.resized(size, scale);
+            surface.root.state_mut().style.background_color = Color::BLACK;
+            let card = view(
+                Some(&surface.root),
+                2,
+                ViewKind::View,
+                rect(12.0, 12.0, 60.0, 60.0),
+            );
+            {
+                let mut s = card.state_mut();
+                s.style.borders.widths = Edges::all(Points(1.0));
+                s.style.borders.colors = [Color(0x00ff_00ff); 4];
+                s.style.effects = Some(std::sync::Arc::new(Effects {
+                    box_shadows: vec![BoxShadow {
+                        inset: true,
+                        offset_y: Points(4.0),
+                        blur: Points::ZERO,
+                        color: Color(0xff00_00ff),
+                        ..BoxShadow::default()
+                    }],
+                    ..Effects::default()
+                }));
+            }
+            let into = target(&gfx, size);
+            draw_into(&surface, &gfx, &into, scale, false, None, None, None).unwrap();
+            let px = read(&gfx, &into, size);
+
+            let o = (12.0 * scale).round() as u32;
+            let len = (60.0 * scale).round() as u32;
+            let mid = o + len / 2;
+            let bgr = |y: u32| {
+                let i = ((y * size.0 + mid) * 4) as usize;
+                (px[i], px[i + 1], px[i + 2])
+            };
+            // Row `o` is the 1px green border; row `o + 1` is immediately
+            // full red from the inset shadow with zero green fringe or gap.
+            assert_eq!(bgr(o), (0, 255, 0), "border row s={scale}");
+            assert_eq!(bgr(o + 1), (0, 0, 255), "inset shadow row s={scale}");
+        }
+    }
+
     #[test]
     fn a_tinted_image_fills_its_frame_at_any_scale() {
         let Ok(gfx) = gfx::get() else {
@@ -5308,11 +5891,16 @@ mod tests {
         };
         clear_geometry_cache();
         let box_rect = rect(0.0, 0.0, 120.0, 40.0);
-        let a = rounded_geometry(&gfx, box_rect, [8.0; 4]).unwrap();
-        let b = rounded_geometry(&gfx, box_rect, [8.0; 4]).unwrap();
+        let a = rounded_geometry(&gfx, box_rect, CornerRadii::all(Points(8.0))).unwrap();
+        let b = rounded_geometry(&gfx, box_rect, CornerRadii::all(Points(8.0))).unwrap();
         assert_eq!(a.as_raw(), b.as_raw());
         assert_eq!(rounded_geometry_cache_len(), 1);
-        let c = rounded_geometry(&gfx, box_rect, [8.0, 4.0, 8.0, 4.0]).unwrap();
+        let c = rounded_geometry(
+            &gfx,
+            box_rect,
+            CornerRadii::circular([8.0, 4.0, 8.0, 4.0].map(Points).into()),
+        )
+        .unwrap();
         assert_ne!(a.as_raw(), c.as_raw());
         assert_eq!(rounded_geometry_cache_len(), 2);
         gfx::lost();
@@ -5327,8 +5915,13 @@ mod tests {
         let Ok(gfx) = gfx::get() else {
             return;
         };
-        let shapes: Vec<(Bounds<Points>, [f32; 4])> = (0..=MAX_GEOMETRY_CACHE)
-            .map(|i| (rect(0.0, 0.0, 80.0 + i as f32, 32.0), [8.0; 4]))
+        let shapes: Vec<(Bounds<Points>, CornerRadii)> = (0..=MAX_GEOMETRY_CACHE)
+            .map(|i| {
+                (
+                    rect(0.0, 0.0, 80.0 + i as f32, 32.0),
+                    CornerRadii::all(Points(8.0)),
+                )
+            })
             .collect();
         clear_geometry_cache();
         // Warmup round fills cache to capacity.
@@ -5357,7 +5950,7 @@ mod tests {
     /// Microbenchmark comparing the bounded rounded-rectangle `ID2D1Geometry`
     /// cache across steady-state 256 shapes, cycling 513 shapes
     /// (`MAX_GEOMETRY_CACHE + 1`), hot+cold mixed workloads, and uncached
-    /// creation for both uniform-radius and mixed-radius boxes.
+    /// creation for uniform, mixed and continuous corners.
     #[test]
     #[ignore = "microbenchmark; run with cargo test --release -p nsh-platform-windows --lib bench_rounded_geometry_cache_256_vs_513_cycle -- --ignored --nocapture"]
     fn bench_rounded_geometry_cache_256_vs_513_cycle() {
@@ -5367,30 +5960,31 @@ mod tests {
             return;
         };
 
-        let make_shapes = |count: usize, mixed: bool| -> Vec<(Bounds<Points>, [f32; 4])> {
+        let make_shapes = |count: usize, radii: CornerRadii| -> Vec<_> {
             (0..count)
                 .map(|i| {
                     let w = 80.0 + (i as f32) * 0.5;
                     let h = 28.0 + ((i % 37) as f32);
-                    let radii = if mixed {
-                        [8.0, 4.0, 12.0, 6.0]
-                    } else {
-                        [8.0; 4]
-                    };
                     (rect(0.0, 0.0, w, h), radii)
                 })
                 .collect()
         };
 
         const ROUNDS: usize = 50;
-
-        for (label, mixed) in [
-            ("uniform_radii (CreateRoundedRectangleGeometry)", false),
-            ("mixed_radii (CreatePathGeometry)", true),
+        let uniform = CornerRadii::all(Points(8.0));
+        let mixed = CornerRadii::circular([8.0, 4.0, 12.0, 6.0].map(Points).into());
+        let smooth = CornerRadii {
+            continuous: true,
+            ..uniform
+        };
+        for (label, radii) in [
+            ("uniform_radii (CreateRoundedRectangleGeometry)", uniform),
+            ("mixed_radii (CreatePathGeometry)", mixed),
+            ("continuous (CreatePathGeometry)", smooth),
         ] {
             eprintln!("\n=== Rounded Geometry Benchmark: {label} ===");
 
-            let shapes_256 = make_shapes(256, mixed);
+            let shapes_256 = make_shapes(256, radii);
             clear_geometry_cache();
             for &(b, r) in &shapes_256 {
                 black_box(rounded_geometry(&gfx, b, r).unwrap());
@@ -5413,7 +6007,7 @@ mod tests {
                 rounded_geometry_cache_len(),
             );
 
-            let shapes_513 = make_shapes(MAX_GEOMETRY_CACHE + 1, mixed);
+            let shapes_513 = make_shapes(MAX_GEOMETRY_CACHE + 1, radii);
             clear_geometry_cache();
             for &(b, r) in &shapes_513 {
                 black_box(rounded_geometry(&gfx, b, r).unwrap());
@@ -5436,7 +6030,7 @@ mod tests {
                 rounded_geometry_cache_len(),
             );
 
-            let hot_128 = make_shapes(128, mixed);
+            let hot_128 = make_shapes(128, radii);
             clear_geometry_cache();
             for &(b, r) in &hot_128 {
                 black_box(rounded_geometry(&gfx, b, r).unwrap());
@@ -5450,13 +6044,8 @@ mod tests {
                 }
                 for _ in 0..64 {
                     let b = rect(0.0, 0.0, 100.0 + (cold_id as f32) * 0.25, 32.0);
-                    let r = if mixed {
-                        [8.0, 4.0, 12.0, 6.0]
-                    } else {
-                        [8.0; 4]
-                    };
                     cold_id += 1;
-                    black_box(rounded_geometry(&gfx, b, r).unwrap());
+                    black_box(rounded_geometry(&gfx, b, radii).unwrap());
                 }
             }
             let elapsed_mix = t2.elapsed();
@@ -5473,18 +6062,7 @@ mod tests {
             let t3 = Instant::now();
             for _ in 0..ROUNDS {
                 for &(b, radii) in &shapes_513 {
-                    let r = crate::geom::fit_radii(b.size.width.0, b.size.height.0, radii);
-                    black_box(
-                        build_rounded_geometry(
-                            &gfx,
-                            b.origin.x.0,
-                            b.origin.y.0,
-                            b.size.width.0,
-                            b.size.height.0,
-                            r,
-                        )
-                        .unwrap(),
-                    );
+                    black_box(build_rounded_geometry(&gfx, b, radii.fit(b.size)).unwrap());
                 }
             }
             let elapsed_uncached = t3.elapsed();
@@ -6521,7 +7099,7 @@ mod tests {
         crate::text_input::config(&surface, &field, &cfg);
         crate::text_input::value(&field, "Hello", 1);
         crate::text_input::focus(&field);
-        crate::text_input::window_focus(&surface, nsh_core::ROOT_ID, true);
+        crate::text_input::window_focus_for(&surface, nsh_core::ROOT_ID, true);
 
         let compare_opaque = |back: &ID2D1Bitmap1, areas: &[D2D_RECT_F], label: &str| {
             draw_into(&surface, &gfx, back, 1.0, false, None, Some(areas), None).unwrap();
@@ -6590,6 +7168,54 @@ mod tests {
         assert_eq!(motion_cache_bytes_for_test(), 0);
         crate::text_input::removed(&surface, &pane);
         clear_motion_caches();
+    }
+
+    /// A field's `selectionColor` fills its selection as the other
+    /// platforms draw it: `#2563eb33` is 20% of that blue over the white
+    /// behind the field (`#d3e0fb`), not the blue made opaque.
+    #[test]
+    fn an_input_selection_is_its_color_over_the_backdrop() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let size = (240, 60);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        surface.root.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        let field = view(
+            Some(&surface.root),
+            2,
+            ViewKind::Input,
+            rect(10.0, 10.0, 200.0, 30.0),
+        );
+        crate::text_input::create(&surface, &field);
+        let mut cfg = nsh_core::InputConfig::default();
+        cfg.style.color = Color::rgba(20, 20, 20, 255);
+        cfg.selection_color = Some(Color(0x2563_eb33));
+        cfg.editable = true;
+        crate::text_input::config(&surface, &field, &cfg);
+        crate::text_input::value(&field, "WWWWWWWW", 1);
+        crate::text_input::focus(&field);
+        crate::text_input::window_focus(&surface, true);
+        crate::text_input::set_selection(&field, 0, 8);
+        let back = opaque_target(&gfx, size);
+        // The first pass lays the text out.
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        let pixels = read_opaque(&gfx, &back, size);
+        let count = |[r, g, b]: [u8; 3]| {
+            pixels
+                .chunks(4)
+                .filter(|p| p[2].abs_diff(r) <= 2 && p[1].abs_diff(g) <= 2 && p[0].abs_diff(b) <= 2)
+                .count()
+        };
+        let highlight = count([0xd3, 0xe0, 0xfb]);
+        assert!(
+            highlight > 100,
+            "the selection's 20% blue: {highlight} pixels"
+        );
+        assert_eq!(count([0x25, 0x63, 0xeb]), 0, "the blue made opaque");
+        crate::text_input::removed(&surface, &field);
     }
 
     #[test]

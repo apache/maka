@@ -35,6 +35,9 @@ import java.util.concurrent.TimeUnit;
  * <p>The intent comes from any app (the activity is exported): only {@code content://} streams of an accepted MIME
  * type are copied, to a name this class makes, never a path the sender chose, within {@link #MAX_FILES} files and
  * {@link #MAX_FILE_BYTES} bytes each.
+ *
+ * <p>Text ({@code EXTRA_TEXT} and {@code EXTRA_SUBJECT}) an app that accepts {@code text/plain} is sent reaches the
+ * app as {@code Application.on("openText")}, before the files are copied; a share with both reports both.
  */
 final class ShareReceiver {
     /** Manifest meta-data: the accepted MIME types, separated by spaces ({@code nsh package} writes it). */
@@ -74,10 +77,13 @@ final class ShareReceiver {
      * thread. Does nothing for another intent, for an app that declared no MIME types and for a launch from the
      * recent apps list (its intent was handled when it first came).
      */
-    void handle(Activity activity, Intent intent, java.util.function.Consumer<String> opened) {
+    void handle(Activity activity, Intent intent, java.util.function.Consumer<String> opened,
+            java.util.function.BiConsumer<String, String> text) {
         if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         List<String> accepted = accepted(activity);
         if (accepted.isEmpty()) return;
+        String[] shared = sharedText(intent, accepted);
+        if (shared != null && text != null) text.accept(shared[0], shared[1]);
         List<Uri> uris = streams(intent);
         if (uris.isEmpty()) return;
         // The URI permission lasts while the activity does. Check it on the
@@ -150,6 +156,28 @@ final class ShareReceiver {
             // No manifest entry of its own: nothing is accepted.
         }
         return list;
+    }
+
+    /**
+     * The text and subject of a share, or {@code null} when it has no text the app takes: only an app that accepts
+     * {@code text/plain} takes text, and only what {@link ShareText} keeps of it ({@code [text, subject]}).
+     */
+    private static String[] sharedText(Intent intent, List<String> accepted) {
+        if (!ShareText.accepts(accepted)) return null;
+        String text;
+        String subject;
+        try {
+            CharSequence extra = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+            CharSequence title = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT);
+            text = extra == null ? null : extra.toString();
+            subject = title == null ? null : title.toString();
+        } catch (RuntimeException e) {
+            // Another type under the extra, or one the sender's classes made: nothing to take.
+            return null;
+        }
+        String clean = ShareText.text(text);
+        if (clean == null) return null;
+        return new String[] {clean, ShareText.subject(subject)};
     }
 
     /** The streams of a share: {@code EXTRA_STREAM}, else the clip's items; each once, at most {@link #MAX_FILES}. */

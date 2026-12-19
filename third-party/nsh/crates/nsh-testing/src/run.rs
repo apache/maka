@@ -9,11 +9,14 @@
 //! [`Session`] of the file being run: one at a time in a process.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     io::Write,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     task::Poll,
     time::{Duration, Instant},
 };
@@ -80,6 +83,71 @@ pub enum Entry {
 /// Where batches are printed (`nsh test --trace`).
 pub type Output = Arc<Mutex<Box<dyn Write + Send>>>;
 
+/// Literal substring `--filter` patterns for matching test names.
+///
+/// An empty filter matches every test; multiple patterns match if **any**
+/// pattern is a literal substring of the test name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TestFilter {
+    patterns: Vec<String>,
+}
+
+impl TestFilter {
+    /// Creates a [`TestFilter`] from literal substring `patterns`.
+    pub fn new<S: AsRef<str>>(patterns: &[S]) -> Self {
+        Self {
+            patterns: patterns.iter().map(|p| p.as_ref().to_owned()).collect(),
+        }
+    }
+
+    /// Whether `name` matches this filter (true when no patterns are set, or
+    /// when any pattern is a literal substring of `name`).
+    pub fn matches(&self, name: &str) -> bool {
+        self.patterns.is_empty() || self.patterns.iter().any(|p| name.contains(p.as_str()))
+    }
+}
+
+/// Opaque failure counter for coordinating [`TestRun::bail`] across multiple
+/// [`run_file`] calls (for example, parallel file workers).
+#[derive(Debug, Clone)]
+pub struct BailCounter {
+    limit: usize,
+    failures: Arc<AtomicUsize>,
+}
+
+impl BailCounter {
+    /// Creates a counter that trips once `limit` failures have occurred,
+    /// starting with `initial_failures` already recorded.
+    pub fn new(limit: usize, initial_failures: usize) -> Self {
+        Self {
+            limit,
+            failures: Arc::new(AtomicUsize::new(initial_failures)),
+        }
+    }
+
+    /// Whether the failure limit has been reached.
+    pub fn is_reached(&self) -> bool {
+        self.failures.load(Ordering::Acquire) >= self.limit
+    }
+
+    /// Records one failure (for example, a file that failed to compile or
+    /// load).
+    pub fn record_failure(&self) {
+        self.failures.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Runs `file` like [`run_file`], sharing this counter's failure count and
+    /// limit across workers.
+    pub fn run_file(
+        &self,
+        run: &TestRun,
+        file: &Path,
+        report: &mut dyn FnMut(&TestResult),
+    ) -> Result<Vec<TestResult>, String> {
+        run_file_inner(run, file, Some(self), report)
+    }
+}
+
 /// How test files run: the app they test and what is shown of the run.
 #[derive(Clone)]
 pub struct TestRun {
@@ -91,8 +159,17 @@ pub struct TestRun {
     pub compile: Compile,
     /// Where the entries made for test files go (`<app>/.nsh/test`).
     pub work_dir: PathBuf,
-    /// Runs only the tests whose name contains this.
-    pub filter: Option<String>,
+    /// Runs only the tests whose name contains any of these literal substrings;
+    /// empty runs all tests.
+    pub filters: Vec<String>,
+    /// When `Some`, runs only tests whose full name is in this list (used by
+    /// `--only-failed`), in addition to [`Self::filters`].
+    pub only_tests: Option<Vec<String>>,
+    /// Stop running remaining tests once this many failures have occurred
+    /// (`--bail`).
+    pub bail: Option<usize>,
+    /// Retry failed tests up to this many additional times (`--retry`).
+    pub retry: u32,
     /// Prints each batch of the apps the tests open, under the step it came
     /// in, and logs their commits' timings.
     pub trace: Option<Output>,
@@ -223,6 +300,10 @@ impl nsh_dev::protocol::TestNetwork for HostRoutes {
     }
 }
 
+fn default_attempts() -> u32 {
+    1
+}
+
 /// How a test ended.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
@@ -236,6 +317,10 @@ pub struct TestResult {
     /// Why it failed (`None` unless its status is
     /// [`TestStatus::Failed`]).
     pub failure: Option<Failure>,
+    /// How many times the test ran (`1` normally, `> 1` when retried, `0` when
+    /// skipped or todo).
+    #[serde(default = "default_attempts")]
+    pub attempts: u32,
 }
 
 impl TestResult {
@@ -247,11 +332,16 @@ impl TestResult {
         status: TestStatus,
         failure: Option<Failure>,
     ) -> TestResult {
+        let attempts = match status {
+            TestStatus::Skipped | TestStatus::Todo => 0,
+            TestStatus::Passed | TestStatus::Failed => 1,
+        };
         TestResult {
             name: name.into(),
             elapsed,
             status,
             failure,
+            attempts,
         }
     }
 }
@@ -269,8 +359,33 @@ pub enum TestStatus {
     Todo,
 }
 
+/// Source position of a test failure, extracted from its symbolicated stack.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct FailureLocation {
+    /// Source file path (cwd-relative when inside the workspace, else absolute).
+    pub file: String,
+    /// 1-based line number.
+    pub line: u32,
+    /// 1-based column number, when present in the stack frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
+}
+
+impl FailureLocation {
+    /// Creates a failure location at `file:line` (with optional `column`).
+    pub fn new(file: impl Into<String>, line: u32, column: Option<u32>) -> Self {
+        Self {
+            file: file.into(),
+            line,
+            column,
+        }
+    }
+}
+
 /// Why a test failed.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct Failure {
     /// What was thrown.
     pub message: String,
@@ -278,6 +393,116 @@ pub struct Failure {
     pub stack: Option<String>,
     /// The texts on screen of the app it opened last, when it opened one.
     pub screen: Option<Vec<String>>,
+    /// Source-mapped file/line/column of the first non-native frame in `stack`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<FailureLocation>,
+    /// Stable error code (`ERR_NSH_TEST_*`, Node/app error `code`, etc.) when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Assertion matcher name (e.g. `"toBe"`, `"toEqual"`, `"not.toEqual"`,
+    /// `"toMatchObject"`), when the failure came from `expect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    /// Expected value representation for an `expect` failure, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    /// Actual value representation for an `expect` failure, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual: Option<String>,
+    /// First mismatching JSONPath-like path (e.g. `$.items[2].price`) for deep
+    /// equality (`toEqual`) or subset matching (`toMatchObject`) failures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl Failure {
+    /// Creates a failure with `message` and no additional structured fields.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            stack: None,
+            screen: None,
+            location: None,
+            code: None,
+            matcher: None,
+            expected: None,
+            actual: None,
+            path: None,
+        }
+    }
+}
+
+/// Extracts the first non-native source position from a JS error stack
+/// (`    at fn (file.test.tsx:12:5)` or `    at file.test.tsx:12:5`).
+pub fn extract_location(stack: &str) -> Option<FailureLocation> {
+    for line in stack.lines() {
+        let Some(rest) = line.trim().strip_prefix("at ") else {
+            continue;
+        };
+        let target = match (rest.rfind('('), rest.ends_with(')')) {
+            (Some(open), true) => &rest[open + 1..rest.len() - 1],
+            _ => rest,
+        }
+        .trim();
+        if target.is_empty()
+            || target == "native"
+            || target == "<native>"
+            || target == "<anonymous>"
+        {
+            continue;
+        }
+        if let Some(loc) = parse_frame_location(target) {
+            return Some(loc);
+        }
+    }
+    None
+}
+
+/// Parses `file:line:col` or `file:line` from the right so Windows drive
+/// letters (`C:\app\App.test.tsx:3:5`) stay intact.
+fn parse_frame_location(target: &str) -> Option<FailureLocation> {
+    let (before_last, last) = target.rsplit_once(':')?;
+    let last_num = last.parse::<u32>().ok()?;
+    if let Some((file, line_str)) = before_last.rsplit_once(':')
+        && let Ok(line) = line_str.parse::<u32>()
+        && !file.is_empty()
+        && line > 0
+    {
+        return Some(FailureLocation::new(file, line, Some(last_num)));
+    }
+    if before_last.is_empty() || before_last.len() == 1 || last_num == 0 {
+        return None;
+    }
+    Some(FailureLocation::new(before_last, last_num, None))
+}
+
+/// Structured details captured when an `expect` matcher fails on the test VM
+/// thread, matched against the thrown error message in [`run`].
+#[derive(Debug, Clone)]
+pub(crate) struct AssertionDetail {
+    pub message: String,
+    pub matcher: String,
+    pub expected: Option<String>,
+    pub actual: Option<String>,
+    pub path: Option<String>,
+}
+
+thread_local! {
+    static LAST_ASSERTION: std::cell::RefCell<Option<AssertionDetail>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Records the most recent `expect` failure details on the current VM thread.
+pub(crate) fn record_assertion(detail: AssertionDetail) {
+    LAST_ASSERTION.with(|slot| *slot.borrow_mut() = Some(detail));
+}
+
+fn take_assertion() -> Option<AssertionDetail> {
+    LAST_ASSERTION.with(|slot| slot.borrow_mut().take())
+}
+
+fn clear_assertion() {
+    LAST_ASSERTION.with(|slot| *slot.borrow_mut() = None);
 }
 
 /// Runs the tests of the test file `file` as `run` says, calling `report`
@@ -288,16 +513,38 @@ pub fn run_file(
     file: &Path,
     report: &mut dyn FnMut(&TestResult),
 ) -> Result<Vec<TestResult>, String> {
+    run_file_inner(run, file, None, report)
+}
+
+fn run_file_inner(
+    run: &TestRun,
+    file: &Path,
+    bail: Option<&BailCounter>,
+    report: &mut dyn FnMut(&TestResult),
+) -> Result<Vec<TestResult>, String> {
+    let filter = TestFilter::new(&run.filters);
+    let only_tests = run
+        .only_tests
+        .as_ref()
+        .map(|names| names.iter().cloned().collect::<HashSet<_>>());
+    let bail = bail
+        .cloned()
+        .or_else(|| run.bail.map(|limit| BailCounter::new(limit, 0)));
     let file = dunce::canonicalize(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let (bundle, source_map, asset_root) = compile_test_file(run, &file)?;
     let (events, results) = crossbeam_channel::unbounded();
     let session = Arc::new(Session {
         dir: file.parent().unwrap_or(Path::new(".")).to_path_buf(),
         run: run.clone(),
+        filter,
+        only_tests,
+        bail,
         built: Mutex::new(HashMap::new()),
         apps: Mutex::new(Vec::new()),
         clocks: Mutex::new(Vec::new()),
+        starts: Starts::default(),
         events: events.clone(),
+        running: AtomicBool::new(false),
     });
     let ended = drive(
         run,
@@ -328,6 +575,15 @@ fn drive(
 ) -> Result<Vec<TestResult>, String> {
     let mut ui_sets = run.ui_sets.clone();
     ui_sets.extend(crate::test_sets());
+    // The test file runs on this host: anchor relative `import.meta.url`
+    // paths at its app directory (`asset_root`), matching desktop runs.
+    let bundle = if bundle.system_paths.plugin_dir.is_none() {
+        let mut paths = bundle.system_paths.clone();
+        paths.plugin_dir = Some(asset_root.to_path_buf());
+        bundle.with_system_paths(paths)
+    } else {
+        bundle
+    };
     let config = EngineConfig {
         // The sets' fonts load as the engine starts; what the test file
         // imports is named from its app's directory.
@@ -360,11 +616,16 @@ fn drive(
     loop {
         match results.recv() {
             Ok(Event::Result(mut result)) => {
-                if let (Some(failure), Some(map)) = (&mut result.failure, source_map) {
-                    failure.stack = failure
-                        .stack
-                        .take()
-                        .map(|stack| nsh_engine::symbolicate(map, &stack));
+                if let Some(failure) = &mut result.failure {
+                    if let Some(map) = source_map {
+                        failure.stack = failure
+                            .stack
+                            .take()
+                            .map(|stack| nsh_engine::symbolicate(map, &stack));
+                    }
+                    if failure.location.is_none() {
+                        failure.location = failure.stack.as_deref().and_then(extract_location);
+                    }
                 }
                 report(&result);
                 out.push(result);
@@ -372,6 +633,11 @@ fn drive(
             Ok(Event::Done) => return Ok(out),
             Ok(Event::Error(error)) => match error.kind {
                 AppErrorKind::Load | AppErrorKind::Stopped => return Err(error.to_string()),
+                // The file's top level threw past an `await`: it did not
+                // load, and its tests will never run.
+                AppErrorKind::Uncaught if !session.running.load(Ordering::Relaxed) => {
+                    return Err(error.to_string());
+                }
                 _ => log::error!(target: "js", "{error}"),
             },
             Err(_) => return Err("the test file's engine stopped".into()),
@@ -706,6 +972,9 @@ pub(crate) struct Session {
     /// The test file's directory: `open`'s entries are relative to it.
     dir: PathBuf,
     run: TestRun,
+    filter: TestFilter,
+    only_tests: Option<HashSet<String>>,
+    bail: Option<BailCounter>,
     /// The apps built so far, by entry.
     built: Mutex<HashMap<PathBuf, Built>>,
     /// The apps the running test opened, in order.
@@ -715,7 +984,60 @@ pub(crate) struct Session {
     /// started, on a host `None`. What `performance.now()` reads in the
     /// test file ([`Session::performance_now`]).
     clocks: Mutex<Vec<(OpenApp, Option<AppClock>)>>,
+    /// The time platform hosts took to start.
+    starts: Starts,
     events: Sender<Event>,
+    /// The file's top level ended and its tests run: before, an
+    /// exception that escapes (a rejected top-level `await open()`) means
+    /// the file did not load, and its tests never would run (#6674).
+    running: AtomicBool,
+}
+
+/// The time spent starting platform hosts, which is not the test's: how long
+/// a simulator takes to launch an app says nothing of the app, and a start
+/// has a limit of its own ([`StartHost`]).
+#[derive(Default)]
+struct Starts(Mutex<StartTimes>);
+
+#[derive(Default)]
+struct StartTimes {
+    /// The starts under way, and since when there has been one.
+    under_way: Option<(usize, Instant)>,
+    /// The time of the ones before, each moment once.
+    past: Duration,
+}
+
+impl Starts {
+    /// Runs `start`, a host's.
+    fn time<T>(&self, start: impl FnOnce() -> T) -> T {
+        {
+            let mut times = self.times();
+            let (count, since) = times.under_way.unwrap_or((0, Instant::now()));
+            times.under_way = Some((count + 1, since));
+        }
+        let result = start();
+        let mut times = self.times();
+        if let Some((count, since)) = times.under_way {
+            times.under_way = (count > 1).then_some((count - 1, since));
+            if times.under_way.is_none() {
+                times.past += since.elapsed();
+            }
+        }
+        result
+    }
+
+    /// The time so far, the starts under way included.
+    fn total(&self) -> Duration {
+        let times = self.times();
+        times.past
+            + times
+                .under_way
+                .map_or(Duration::ZERO, |(_, since)| since.elapsed())
+    }
+
+    fn times(&self) -> std::sync::MutexGuard<'_, StartTimes> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 thread_local! {
@@ -740,6 +1062,7 @@ impl Session {
             return self.open_on_host(entry, &path, launch, start);
         }
         let entry_dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let platform = launch.platform.unwrap_or_default();
         // A bundle's assets are named from its app's directory (an entry
         // below it, `tests/SubApp.tsx`, too); a Rust root's files are its
         // crates', by name.
@@ -749,10 +1072,23 @@ impl Session {
                 source_map,
                 asset_root,
             } => {
-                let bundle = match source_map {
+                let mut bundle = match source_map {
                     Some(map) => bundle.with_source_map(map),
                     None => *bundle,
                 };
+                // Desktop platforms locate the app in its directory on disk
+                // (as `nsh run` and `nsh test --target` set `NSH_DEV_APP_DIR`);
+                // mobile and web apps keep `plugin_dir` unset so
+                // `import.meta.url` resolves against `asset:/`.
+                if matches!(
+                    platform,
+                    Platform::Macos | Platform::Windows | Platform::Linux
+                ) && bundle.system_paths.plugin_dir.is_none()
+                {
+                    let mut paths = bundle.system_paths.clone();
+                    paths.plugin_dir = Some(asset_root.clone());
+                    bundle = bundle.with_system_paths(paths);
+                }
                 (nsh_engine::App::Js(bundle), asset_root)
             }
             Built::Rust(root) => (nsh_engine::App::Rust(*root), entry_dir),
@@ -789,7 +1125,6 @@ impl Session {
         let storage = MemoryStorage::new(launch.storage.0);
         let files = set_files(&self.run.ui_sets);
         let safe_area = launch.safe_area.unwrap_or_default();
-        let platform = launch.platform.unwrap_or_default();
         // Loaded before the app starts, as the page's host is: what it
         // sends meanwhile waits for the app.
         let page_host = match &self.run.page_host {
@@ -828,6 +1163,7 @@ impl Session {
                 locale_settings: LocaleSettings::of(locale.unwrap_or(Locale::EN_US)),
                 reduce_motion: launch.reduced_motion.unwrap_or(false),
                 font_scale: launch.font_scale.unwrap_or(1.0) as f32,
+                ui_scale: launch.ui_scale.unwrap_or(1.0) as f32,
                 os: match platform {
                     Platform::Ios => Os::Ios,
                     Platform::Android => Os::Android,
@@ -940,6 +1276,7 @@ impl Session {
         // text size setting would change the layout from machine to machine.
         let attached = self.run.target.as_ref().is_some_and(|t| t.attached);
         environment.font_scale = (!attached).then(|| launch.font_scale.unwrap_or(1.0));
+        environment.ui_scale = launch.ui_scale;
         environment.safe_area = launch.safe_area.map(|safe_area| {
             [
                 safe_area.top.0,
@@ -968,6 +1305,12 @@ impl Session {
         // Its sockets and WebSockets reach the host's network only so too.
         environment.live_network = live.then_some(true);
         environment.idiom = launch_idiom(launch.platform);
+        // A size the test gave (both sides) is the size of a desktop app's
+        // first `Normal` window, overriding `<Window defaultSize>` and
+        // `nsh.json`'s `window.defaultSize`, matching headless runs. With one
+        // or neither, nothing overrides it (a missing side would otherwise
+        // come from the phone-sized default viewport).
+        environment.viewport = launch.width.zip(launch.height).map(|(w, h)| [w.0, h.0]);
         let requests = RecordingNetwork::new(inner);
         let storage: Vec<(String, String)> = launch.storage.0.into_iter().collect();
         let size = match (launch.width, launch.height) {
@@ -1002,7 +1345,10 @@ impl Session {
             environment,
             trace,
         };
-        let host = start(path, &options).map_err(|e| format!("open({entry:?}): {e}"))?;
+        let host = self
+            .starts
+            .time(|| start(path, &options))
+            .map_err(|e| format!("open({entry:?}): {e}"))?;
         let remote = Remote::new(host, step, manual_clock);
         remote.take(nsh_dev::protocol::TestStep::Ready {
             timeout_ms: WAIT.as_millis() as u64 * 2,
@@ -1102,7 +1448,16 @@ impl Session {
     }
 
     fn wants(&self, name: &str) -> bool {
-        self.run.filter.as_deref().is_none_or(|f| name.contains(f))
+        if let Some(only) = &self.only_tests
+            && !only.contains(name)
+        {
+            return false;
+        }
+        self.filter.matches(name)
+    }
+
+    fn bailed(&self) -> bool {
+        self.bail.as_ref().is_some_and(BailCounter::is_reached)
     }
 }
 
@@ -1166,6 +1521,7 @@ fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Re
             ),
             ("reducedMotion", launch.reduced_motion.is_some()),
             ("fontScale", launch.font_scale.is_some()),
+            ("uiScale", launch.ui_scale.is_some()),
             ("platform", launch.platform.is_some()),
             ("clock", launch.clock.is_some()),
             ("host.params", !launch.host.params().is_empty()),
@@ -1232,6 +1588,7 @@ pub(crate) async fn run_tests() {
     let Ok(session) = Session::current() else {
         return;
     };
+    session.running.store(true, Ordering::Relaxed);
     let suite = crate::module::take_suite();
     let run = Run {
         only: suite.has_only(),
@@ -1308,6 +1665,9 @@ impl Run {
         cx: &'a Context<'a>,
     ) -> std::pin::Pin<Box<dyn Future<Output = ()> + 'a>> {
         Box::pin(async move {
+            if self.session.bailed() {
+                return;
+            }
             let inner = cx.inside(suite);
             let runs = self.any_runs(suite, cx);
             let mark = self.session.open_apps();
@@ -1322,6 +1682,9 @@ impl Run {
                 }
             }
             for item in &suite.items {
+                if self.session.bailed() {
+                    break;
+                }
                 match item {
                     Item::Suite(child) => match &setup {
                         // Its tests fail as this block's do.
@@ -1333,7 +1696,7 @@ impl Run {
                         if self.runs(case, &inner) {
                             match &setup {
                                 Some(failure) => {
-                                    self.report(name, Duration::ZERO, Err(failure.clone()))
+                                    self.report(name, Duration::ZERO, Err(failure.clone()), 1)
                                 }
                                 None => self.case(case, name, &inner).await,
                             }
@@ -1359,6 +1722,7 @@ impl Run {
                         cx.name(&suite.name_or("afterAll")),
                         start.elapsed(),
                         Err(failure),
+                        1,
                     );
                 }
             } else {
@@ -1372,9 +1736,17 @@ impl Run {
     fn fail_all(&self, suite: &Suite, cx: &Context<'_>, failure: &Failure) {
         let cx = cx.inside(suite);
         for item in &suite.items {
+            if self.session.bailed() {
+                break;
+            }
             match item {
                 Item::Test(case) if self.runs(case, &cx) => {
-                    self.report(cx.name(&case.name), Duration::ZERO, Err(failure.clone()));
+                    self.report(
+                        cx.name(&case.name),
+                        Duration::ZERO,
+                        Err(Box::new(failure.clone())),
+                        1,
+                    );
                 }
                 Item::Test(_) => {}
                 Item::Suite(inner) => self.fail_all(inner, &cx, failure),
@@ -1383,44 +1755,69 @@ impl Run {
     }
 
     /// Runs `case` (named `name`) with the `beforeEach` and `afterEach`
-    /// hooks around it, then closes the apps they opened.
+    /// hooks around it, then closes the apps they opened, retrying up to
+    /// `self.session.run.retry` additional times on failure.
     async fn case(&self, case: &Case, name: String, cx: &Context<'_>) {
         let start = Instant::now();
-        let mark = self.session.open_apps();
-        let mut failed = None;
-        'before: for (before, _) in &cx.hooks {
-            for hook in *before {
-                if let Err(failure) = self.hook("beforeEach", hook).await {
-                    failed = Some(failure);
-                    break 'before;
+        let max_attempts = self.session.run.retry.saturating_add(1);
+        let mut attempts = 0u32;
+        let mut outcome = Ok(());
+        for attempt in 1..=max_attempts {
+            attempts = attempt;
+            let mark = self.session.open_apps();
+            let mut failed = None;
+            'before: for (before, _) in &cx.hooks {
+                for hook in *before {
+                    if let Err(failure) = self.hook("beforeEach", hook).await {
+                        failed = Some(failure);
+                        break 'before;
+                    }
                 }
             }
-        }
-        if failed.is_none()
-            && let Some(body) = &case.body
-        {
-            failed = run(body, case.timeout, "the test").await.err();
-        }
-        for (_, after) in cx.hooks.iter().rev() {
-            for hook in *after {
-                if let Err(failure) = self.hook("afterEach", hook).await {
-                    failed.get_or_insert(failure);
+            if failed.is_none()
+                && let Some(body) = &case.body
+            {
+                let result = run(body, case.timeout, "the test", &self.session.starts).await;
+                failed = if case.expected_failure {
+                    match result {
+                        Ok(()) => Some(Box::new(Failure::new(
+                            "expected test to fail, but it passed",
+                        ))),
+                        Err(failure)
+                            if failure.code.as_deref() == Some(crate::failure::TIMED_OUT) =>
+                        {
+                            Some(failure)
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    result.err()
+                };
+            }
+            for (_, after) in cx.hooks.iter().rev() {
+                for hook in *after {
+                    if let Err(failure) = self.hook("afterEach", hook).await {
+                        failed.get_or_insert(failure);
+                    }
                 }
             }
+            // The apps go before the next attempt (or next test) starts,
+            // whatever this one left running.
+            let closed = self.session.close_apps_since(mark).await;
+            outcome = match closed.failure(failed) {
+                None => Ok(()),
+                Some(failure) => Err(failure),
+            };
+            if outcome.is_ok() {
+                break;
+            }
         }
-        // The apps go before the next test starts, whatever this one left
-        // running.
-        let closed = self.session.close_apps_since(mark).await;
-        let outcome = match closed.failure(failed) {
-            None => Ok(()),
-            Some(failure) => Err(failure),
-        };
-        self.report(name, start.elapsed(), outcome);
+        self.report(name, start.elapsed(), outcome, attempts);
     }
 
     /// Runs `hook`, a `what` hook.
-    async fn hook(&self, what: &str, hook: &Hook) -> Result<(), Failure> {
-        run(&hook.body, hook.timeout, what)
+    async fn hook(&self, what: &str, hook: &Hook) -> Result<(), Box<Failure>> {
+        run(&hook.body, hook.timeout, what, &self.session.starts)
             .await
             .map_err(|mut failure| {
                 failure.message = format!("{what}: {}", failure.message);
@@ -1428,16 +1825,28 @@ impl Run {
             })
     }
 
-    fn report(&self, name: String, elapsed: Duration, outcome: Result<(), Failure>) {
+    fn report(
+        &self,
+        name: String,
+        elapsed: Duration,
+        outcome: Result<(), Box<Failure>>,
+        attempts: u32,
+    ) {
         let (status, failure) = match outcome {
             Ok(()) => (TestStatus::Passed, None),
-            Err(failure) => (TestStatus::Failed, Some(failure)),
+            Err(failure) => {
+                if let Some(bail) = &self.session.bail {
+                    bail.record_failure();
+                }
+                (TestStatus::Failed, Some(*failure))
+            }
         };
         let _ = self.session.events.send(Event::Result(TestResult {
             name,
             elapsed,
             status,
             failure,
+            attempts,
         }));
     }
 
@@ -1447,6 +1856,7 @@ impl Run {
             elapsed: Duration::ZERO,
             status,
             failure: None,
+            attempts: 0,
         }));
     }
 }
@@ -1488,36 +1898,63 @@ struct Closed {
 impl Closed {
     /// `failed`, the test's or hook's failure, given this screen; else a
     /// failure for an app that stopped.
-    fn failure(self, failed: Option<Failure>) -> Option<Failure> {
+    fn failure(self, failed: Option<Box<Failure>>) -> Option<Box<Failure>> {
         match failed {
             Some(mut failure) => {
                 failure.screen = failure.screen.or(self.screen);
                 Some(failure)
             }
-            None => self.stopped.map(|message| Failure {
-                message,
-                stack: None,
-                screen: self.screen,
+            None => self.stopped.map(|message| {
+                let mut failure = Failure::new(message);
+                failure.screen = self.screen;
+                Box::new(failure)
             }),
         }
     }
 }
 
-/// Calls `body`, `what` (the test, a hook), bounded by `timeout`; the
-/// screen of the failure is the caller's.
-async fn run(body: &Callback, timeout: Duration, what: &str) -> Result<(), Failure> {
-    match within(timeout, body.call_async_traced(())).await {
-        Some(Ok(())) => Ok(()),
-        Some(Err(thrown)) => Err(Failure {
-            message: thrown.message,
-            stack: thrown.stack,
-            screen: None,
-        }),
-        None => Err(Failure {
-            message: format!("{what} did not end in {}", shown_duration(timeout)),
-            stack: None,
-            screen: None,
-        }),
+/// Calls `body`, `what` (the test, a hook), bounded by `timeout` without the
+/// time hosts took to start meanwhile; the screen of the failure is the
+/// caller's.
+async fn run(
+    body: &Callback,
+    timeout: Duration,
+    what: &str,
+    starts: &Starts,
+) -> Result<(), Box<Failure>> {
+    clear_assertion();
+    match within(timeout, starts, body.call_async_traced(())).await {
+        Some(Ok(())) => {
+            clear_assertion();
+            Ok(())
+        }
+        Some(Err(thrown)) => {
+            let code = thrown
+                .thrown
+                .as_ref()
+                .and_then(|v| v.get("code"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .or_else(|| crate::failure::code_of(&thrown.message).map(str::to_owned));
+            let assertion = take_assertion().filter(|a| a.message == thrown.message);
+            let mut failure = Failure::new(thrown.message);
+            failure.stack = thrown.stack;
+            failure.code = code;
+            if let Some(detail) = assertion {
+                failure.matcher = Some(detail.matcher);
+                failure.expected = detail.expected;
+                failure.actual = detail.actual;
+                failure.path = detail.path;
+            }
+            Err(Box::new(failure))
+        }
+        None => {
+            clear_assertion();
+            let mut failure =
+                Failure::new(format!("{what} did not end in {}", shown_duration(timeout)));
+            failure.code = Some(crate::failure::TIMED_OUT.to_owned());
+            Err(Box::new(failure))
+        }
     }
 }
 
@@ -1531,16 +1968,25 @@ fn shown_duration(time: Duration) -> String {
     }
 }
 
-/// `future`'s output, or `None` once `time` passed.
-async fn within<T>(time: Duration, future: impl Future<Output = T>) -> Option<T> {
+/// `future`'s output, or `None` once `time` passed besides what `starts`
+/// took meanwhile.
+async fn within<T>(time: Duration, starts: &Starts, future: impl Future<Output = T>) -> Option<T> {
+    let began = Instant::now();
+    let started = starts.total();
     let mut future = std::pin::pin!(future);
-    let mut delay = std::pin::pin!(timer(time));
+    let mut delay = Box::pin(timer(time));
     std::future::poll_fn(|cx| {
         if let Poll::Ready(value) = future.as_mut().poll(cx) {
             return Poll::Ready(Some(value));
         }
-        if delay.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
+        while delay.as_mut().poll(cx).is_ready() {
+            let allowed = time + (starts.total() - started);
+            let left = allowed.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                return Poll::Ready(None);
+            }
+            // A start under way takes its time with it: look again soon.
+            delay = Box::pin(timer(left.max(Duration::from_millis(10))));
         }
         Poll::Pending
     })
@@ -1570,6 +2016,7 @@ mod tests {
             locale_settings: Default::default(),
             reduced_motion: None,
             font_scale: None,
+            ui_scale: None,
             platform: None,
             clock: None,
             host: nsh_engine::HostChannel::new(),
@@ -1860,5 +2307,169 @@ mod tests {
             dunce::canonicalize(&test_file).unwrap()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_filter_matches_literal_substrings_and_multiple_patterns() {
+        let empty = TestFilter::new::<&str>(&[]);
+        assert!(empty.matches("anything"));
+
+        // Plain literal substring.
+        let sub = TestFilter::new(&["offline"]);
+        assert!(sub.matches("is offline without the network"));
+        assert!(!sub.matches("IS OFFLINE"));
+        assert!(!sub.matches("adds a todo"));
+
+        // Slash-delimited paths must match literally, never as /regex/flags.
+        let settings = TestFilter::new(&["/settings/save"]);
+        assert!(settings.matches("route /settings/save persists"));
+        assert!(!settings.matches("settings"));
+
+        let api = TestFilter::new(&["/api/users"]);
+        assert!(api.matches("GET /api/users"));
+        assert!(!api.matches("api"));
+
+        // Regex metacharacters must match literally, never as regex syntax.
+        let dot = TestFilter::new(&["a.b"]);
+        assert!(dot.matches("case a.b"));
+        assert!(!dot.matches("axb"));
+
+        let parens = TestFilter::new(&["save (draft)"]);
+        assert!(parens.matches("can save (draft)"));
+        assert!(!parens.matches("can save draft"));
+
+        let unclosed = TestFilter::new(&["[draft"]);
+        assert!(unclosed.matches("item [draft]"));
+
+        // Multiple patterns match any (OR).
+        let multi = TestFilter::new(&["adds", "offline"]);
+        assert!(multi.matches("adds a todo"));
+        assert!(multi.matches("is offline without the network"));
+        assert!(!multi.matches("fails with what is on screen"));
+    }
+
+    #[test]
+    fn extract_location_parses_frames_and_skips_native() {
+        let stack = "\
+    at toEqual (native)
+    at <anonymous> (tests/cart.test.tsx:42:12)
+    at run (bundle.js:1:1)";
+        assert_eq!(
+            extract_location(stack),
+            Some(FailureLocation::new("tests/cart.test.tsx", 42, Some(12)))
+        );
+
+        let win = "    at fn (C:\\app\\App.test.tsx:3:5)";
+        assert_eq!(
+            extract_location(win),
+            Some(FailureLocation::new("C:\\app\\App.test.tsx", 3, Some(5)))
+        );
+
+        let bare = "    at App.test.tsx:10";
+        assert_eq!(
+            extract_location(bare),
+            Some(FailureLocation::new("App.test.tsx", 10, None))
+        );
+
+        assert_eq!(extract_location("    at <native> (native)"), None);
+        assert_eq!(extract_location("Error: boom"), None);
+    }
+
+    #[cfg(feature = "bundle")]
+    #[test]
+    fn run_file_populates_structured_failure_fields() {
+        let dir = std::env::temp_dir().join(format!("nsh-structured-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("nsh.json"), "{}").unwrap();
+        std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
+        let file = dir.join("Structured.test.ts");
+        std::fs::write(
+            &file,
+            r#"import { expect, test } from "nsh/test";
+
+test("deep equal mismatch path", () => {
+    expect({
+        items: [{ price: 10 }, { price: 20 }, { price: 30 }],
+    }).toEqual({
+        items: [{ price: 10 }, { price: 20 }, { price: 99 }],
+    });
+});
+
+test("match object nested and bracketed key path", () => {
+    expect({
+        "kebab-key": { nested: [1, 2] },
+    }).toMatchObject({
+        "kebab-key": { nested: [1, 3] },
+    });
+});
+
+test("array length mismatch path", () => {
+    expect([1, 2]).toEqual([1, 2, 3]);
+});
+
+test("negated matcher has no mismatch path", () => {
+    expect({ a: 1 }).not.toEqual({ a: 1 });
+});
+
+test("caught expect does not leak into later throw", () => {
+    try {
+        expect(1).toBe(2);
+    } catch {}
+    const err = new Error("custom error") as Error & { code?: string };
+    err.code = "ERR_NSH_TEST_CUSTOM";
+    throw err;
+});
+"#,
+        )
+        .unwrap();
+
+        let run = TestRun {
+            ui_sets: Vec::new(),
+            compile: crate::compiler(Vec::new()),
+            work_dir: dir.join(".nsh/test"),
+            filters: Vec::new(),
+            only_tests: None,
+            bail: None,
+            retry: 0,
+            trace: None,
+            host: None,
+            target: None,
+            page_host: None,
+        };
+        let results = run_file(&run, &file, &mut |_| {}).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(results.len(), 5);
+
+        let f0 = results[0].failure.as_ref().unwrap();
+        assert_eq!(f0.matcher.as_deref(), Some("toEqual"));
+        assert_eq!(f0.path.as_deref(), Some("$.items[2].price"));
+        assert!(f0.expected.is_some());
+        assert!(f0.actual.is_some());
+        let loc0 = f0.location.as_ref().expect("source-mapped location");
+        assert!(loc0.file.ends_with("Structured.test.ts"), "{loc0:?}");
+        assert!(loc0.line >= 4 && loc0.line <= 8, "{loc0:?}");
+
+        let f1 = results[1].failure.as_ref().unwrap();
+        assert_eq!(f1.matcher.as_deref(), Some("toMatchObject"));
+        assert_eq!(f1.path.as_deref(), Some("$[\"kebab-key\"].nested[1]"));
+
+        let f2 = results[2].failure.as_ref().unwrap();
+        assert_eq!(f2.matcher.as_deref(), Some("toEqual"));
+        assert_eq!(f2.path.as_deref(), Some("$[2]"));
+
+        let f3 = results[3].failure.as_ref().unwrap();
+        assert_eq!(f3.matcher.as_deref(), Some("not.toEqual"));
+        assert_eq!(f3.path, None);
+
+        let f4 = results[4].failure.as_ref().unwrap();
+        assert_eq!(f4.code.as_deref(), Some("ERR_NSH_TEST_CUSTOM"));
+        assert_eq!(f4.matcher, None);
+        assert_eq!(f4.expected, None);
+        assert_eq!(f4.actual, None);
+        assert_eq!(f4.path, None);
+        let loc4 = f4.location.as_ref().expect("error location");
+        assert!(loc4.file.ends_with("Structured.test.ts"), "{loc4:?}");
     }
 }

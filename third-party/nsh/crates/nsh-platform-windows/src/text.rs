@@ -50,12 +50,12 @@ use windows::{
                 CLSID_D2D1Shadow,
                 Common::{D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER},
                 D2D1_ANTIALIAS_MODE_ALIASED, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
-                D2D1_DASH_STYLE_CUSTOM, D2D1_DASH_STYLE_SOLID, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND, D2D1_PROPERTY_TYPE_FLOAT,
-                D2D1_PROPERTY_TYPE_VECTOR4, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION,
-                D2D1_SHADOW_PROP_COLOR, D2D1_STROKE_STYLE_PROPERTIES1,
-                D2D1_STROKE_TRANSFORM_TYPE_NORMAL, ID2D1DeviceContext, ID2D1Effect,
-                ID2D1SolidColorBrush, ID2D1StrokeStyle1,
+                D2D1_COMBINE_MODE_INTERSECT, D2D1_DASH_STYLE_CUSTOM, D2D1_DASH_STYLE_SOLID,
+                D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
+                D2D1_LINE_JOIN_ROUND, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_VECTOR4,
+                D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR,
+                D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+                ID2D1DeviceContext, ID2D1Effect, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
             },
             DirectWrite::{
                 DWRITE_BREAK_CONDITION, DWRITE_BREAK_CONDITION_NEUTRAL, DWRITE_FONT_FEATURE,
@@ -67,10 +67,10 @@ use windows::{
                 DWRITE_INLINE_OBJECT_METRICS, DWRITE_LINE_METRICS,
                 DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX, DWRITE_MEASURING_MODE,
                 DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS, DWRITE_PIXEL_GEOMETRY_FLAT,
-                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
-                DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_DEFAULT,
-                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_STRIKETHROUGH,
-                DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_READING_DIRECTION, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
+                DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_RENDERING_MODE_ALIASED,
+                DWRITE_RENDERING_MODE_DEFAULT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_TEXT_ALIGNMENT_JUSTIFIED, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
                 DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -79,8 +79,9 @@ use windows::{
                 IDWriteFactory2, IDWriteFactory5, IDWriteFont, IDWriteFontCollection,
                 IDWriteFontCollection1, IDWriteFontFace, IDWriteFontFace2, IDWriteFontFallback,
                 IDWriteFontFile, IDWriteInMemoryFontFileLoader, IDWriteInlineObject,
-                IDWriteInlineObject_Impl, IDWritePixelSnapping_Impl, IDWriteRenderingParams,
-                IDWriteRenderingParams1, IDWriteRenderingParams2, IDWriteTextFormat,
+                IDWriteInlineObject_Impl, IDWriteNumberSubstitution, IDWritePixelSnapping_Impl,
+                IDWriteRenderingParams, IDWriteRenderingParams1, IDWriteRenderingParams2,
+                IDWriteTextAnalysisSource, IDWriteTextAnalysisSource_Impl, IDWriteTextFormat,
                 IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextLayout1, IDWriteTextRenderer,
                 IDWriteTextRenderer_Impl, IDWriteTypography,
             },
@@ -117,6 +118,12 @@ const UNBOUNDED_WIDTH: f32 = 8192.0;
 /// Cap height and x height (in ems) of fonts whose tables do not say.
 const CAP_HEIGHT: f32 = 0.7;
 const X_HEIGHT: f32 = 0.5;
+
+/// Unicode variation selectors and joiners for emoji / text presentation.
+const VS_TEXT: u16 = 0xFE0E;
+const VS_EMOJI: u16 = 0xFE0F;
+const ZWJ: u16 = 0x200D;
+const COMBINING_KEYCAP: u16 = 0x20E3;
 
 /// Ascent and descent (ems) when no font can be found at all.
 const DEFAULT_METRICS: Metrics = Metrics {
@@ -470,6 +477,499 @@ fn find_matching_font(
     }
 }
 
+fn font_has_char(font: &IDWriteFont, cp: u32) -> bool {
+    // SAFETY: COM call on a live font.
+    unsafe { font.HasCharacter(cp).is_ok_and(|b| b.as_bool()) }
+}
+
+fn is_font_color(font: &IDWriteFont) -> bool {
+    // SAFETY: COM calls on a live font.
+    unsafe {
+        font.CreateFontFace()
+            .ok()
+            .and_then(|f| f.cast::<IDWriteFontFace2>().ok())
+            .is_some_and(|f| f.IsColorFont().as_bool())
+    }
+}
+
+/// Decodes the UTF-16 scalar immediately preceding `end`.
+fn decode_prev_scalar(units: &[u16], end: usize) -> Option<(usize, u32)> {
+    let last = *units.get(end.checked_sub(1)?)?;
+    if (0xDC00..=0xDFFF).contains(&last) {
+        let hi = *units.get(end.checked_sub(2)?)?;
+        if (0xD800..=0xDBFF).contains(&hi) {
+            let cp = 0x10000 + ((u32::from(hi) - 0xD800) << 10) + (u32::from(last) - 0xDC00);
+            Some((end - 2, cp))
+        } else {
+            None
+        }
+    } else if (0xD800..=0xDBFF).contains(&last) {
+        None
+    } else {
+        Some((end - 1, u32::from(last)))
+    }
+}
+
+/// Decodes the UTF-16 scalar starting at `start`, returning `(next_index, cp)`.
+fn decode_next_scalar(units: &[u16], start: usize) -> Option<(usize, u32)> {
+    let first = *units.get(start)?;
+    if (0xD800..=0xDBFF).contains(&first) {
+        let lo = *units.get(start + 1)?;
+        if (0xDC00..=0xDFFF).contains(&lo) {
+            let cp = 0x10000 + ((u32::from(first) - 0xD800) << 10) + (u32::from(lo) - 0xDC00);
+            Some((start + 2, cp))
+        } else {
+            None
+        }
+    } else if (0xDC00..=0xDFFF).contains(&first) {
+        None
+    } else {
+        Some((start + 1, u32::from(first)))
+    }
+}
+
+/// True when the cluster starting at UTF-16 offset `start` in `text`
+/// explicitly requests text presentation via `U+FE0E` (VS15).
+fn cluster_has_vs15(text: &[u16], start: u32) -> bool {
+    let Some((next, _)) = decode_next_scalar(text, start as usize) else {
+        return false;
+    };
+    text.get(next) == Some(&VS_TEXT)
+}
+
+fn is_emoji_trailing_modifier(cp: u32) -> bool {
+    matches!(
+        cp,
+        0xFE0E | 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F
+    )
+}
+
+/// Expands `[start..end)` across any adjacent ZWJ (`U+200D`) links so an
+/// emoji ligature such as `🏳️‍🌈` or `👩‍❤️‍👨` stays in one font run.
+fn expand_zwj(units: &[u16], mut start: usize, mut end: usize) -> (usize, usize) {
+    while start > 0 && units[start - 1] == ZWJ {
+        let mut cur = start - 1;
+        while let Some((prev, cp)) = decode_prev_scalar(units, cur) {
+            if is_emoji_trailing_modifier(cp) {
+                cur = prev;
+            } else {
+                break;
+            }
+        }
+        let Some((base_start, _)) = decode_prev_scalar(units, cur) else {
+            break;
+        };
+        start = base_start;
+    }
+    while end < units.len() && units[end] == ZWJ {
+        let mut cur = end + 1;
+        let Some((mut next, _)) = decode_next_scalar(units, cur) else {
+            break;
+        };
+        cur = next;
+        while let Some((after, cp)) = decode_next_scalar(units, cur) {
+            if is_emoji_trailing_modifier(cp) {
+                next = after;
+                cur = after;
+            } else {
+                break;
+            }
+        }
+        end = next;
+    }
+    (start, end)
+}
+
+/// Minimal `IDWriteTextAnalysisSource` holding one UTF-16 scalar to probe
+/// DirectWrite's system font fallback via `MapCharacters`.
+#[implement(IDWriteTextAnalysisSource)]
+struct FallbackProbe {
+    units: [u16; 2],
+    len: u32,
+}
+
+impl IDWriteTextAnalysisSource_Impl for FallbackProbe_Impl {
+    fn GetTextAtPosition(
+        &self,
+        pos: u32,
+        text: *mut *mut u16,
+        len: *mut u32,
+    ) -> windows::core::Result<()> {
+        // SAFETY: DirectWrite passes valid out pointers; `self.units` outlives
+        // the `MapCharacters` call.
+        unsafe {
+            if pos >= self.len {
+                *text = std::ptr::null_mut();
+                *len = 0;
+            } else {
+                *text = self.units.as_ptr().add(pos as usize).cast_mut();
+                *len = self.len - pos;
+            }
+        }
+        Ok(())
+    }
+
+    fn GetTextBeforePosition(
+        &self,
+        pos: u32,
+        text: *mut *mut u16,
+        len: *mut u32,
+    ) -> windows::core::Result<()> {
+        // SAFETY: DirectWrite passes valid out pointers.
+        unsafe {
+            if pos == 0 || pos > self.len {
+                *text = std::ptr::null_mut();
+                *len = 0;
+            } else {
+                *text = self.units.as_ptr().cast_mut();
+                *len = pos;
+            }
+        }
+        Ok(())
+    }
+
+    fn GetParagraphReadingDirection(&self) -> DWRITE_READING_DIRECTION {
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+    }
+
+    fn GetLocaleName(
+        &self,
+        pos: u32,
+        len: *mut u32,
+        locale: *mut *mut u16,
+    ) -> windows::core::Result<()> {
+        static EMPTY: u16 = 0;
+        // SAFETY: DirectWrite passes valid out pointers.
+        unsafe {
+            *len = self.len.saturating_sub(pos);
+            *locale = (&raw const EMPTY).cast_mut();
+        }
+        Ok(())
+    }
+
+    fn GetNumberSubstitution(
+        &self,
+        pos: u32,
+        len: *mut u32,
+        sub: windows_core::OutRef<IDWriteNumberSubstitution>,
+    ) -> windows::core::Result<()> {
+        // SAFETY: DirectWrite passes a valid out pointer.
+        unsafe {
+            *len = self.len.saturating_sub(pos);
+        }
+        let _ = sub.write(None);
+        Ok(())
+    }
+}
+
+/// System symbol and color-emoji fonts used to honor `U+FE0E` / `U+FE0F`
+/// variation selectors when DirectWrite's default fallback picks the opposite
+/// presentation.
+struct PresentationFonts {
+    system: IDWriteFontCollection,
+    system_fallback: Option<IDWriteFontFallback>,
+    /// `"Segoe UI Symbol"` (non-color), if installed.
+    symbol_family: HSTRING,
+    symbol_font: Option<IDWriteFont>,
+    /// `"Segoe UI Emoji"` (color), if installed.
+    emoji_family: HSTRING,
+    emoji_face: Option<IDWriteFontFace>,
+    /// Whether `Segoe UI Emoji` supports combining enclosing keycap (`U+20E3`).
+    emoji_has_keycap: bool,
+    /// Per-codepoint cache of whether `Segoe UI Emoji` has a COLR color glyph.
+    emoji_color_cache: FxHashMap<u32, bool>,
+    /// Per-codepoint cache of whether DirectWrite's system font fallback
+    /// resolves `cp` to a color font.
+    fallback_color_cache: FxHashMap<u32, bool>,
+}
+
+impl PresentationFonts {
+    fn new(factory: &IDWriteFactory2) -> Option<Self> {
+        let mut system = None;
+        // SAFETY: COM call with a local out value.
+        let _ = unsafe { factory.GetSystemFontCollection(&mut system, false) };
+        let system = system?;
+        // SAFETY: COM call on live factory.
+        let system_fallback = unsafe { factory.GetSystemFontFallback().ok() };
+        let symbol_font = find_matching_font(&system, "Segoe UI Symbol", 400, false)
+            .filter(|f| !is_font_color(f));
+        let emoji_font =
+            find_matching_font(&system, "Segoe UI Emoji", 400, false).filter(is_font_color);
+        let emoji_has_keycap = emoji_font
+            .as_ref()
+            .is_some_and(|f| font_has_char(f, u32::from(COMBINING_KEYCAP)));
+        let emoji_face = emoji_font.and_then(|f| {
+            // SAFETY: COM call on a live font.
+            unsafe { f.CreateFontFace().ok() }
+        });
+        Some(Self {
+            system,
+            system_fallback,
+            symbol_family: HSTRING::from("Segoe UI Symbol"),
+            symbol_font,
+            emoji_family: HSTRING::from("Segoe UI Emoji"),
+            emoji_face,
+            emoji_has_keycap,
+            emoji_color_cache: FxHashMap::default(),
+            fallback_color_cache: FxHashMap::default(),
+        })
+    }
+
+    fn system_fallback_is_color(&mut self, cp: u32) -> bool {
+        if let Some(&cached) = self.fallback_color_cache.get(&cp) {
+            return cached;
+        }
+        let is_color = self.system_fallback.as_ref().is_some_and(|fallback| {
+            let Some(ch) = char::from_u32(cp) else {
+                return false;
+            };
+            let mut units = [0u16; 2];
+            let len = ch.encode_utf16(&mut units).len() as u32;
+            let source: IDWriteTextAnalysisSource = FallbackProbe { units, len }.into();
+            let mut mapped_len = 0u32;
+            let mut mapped_font: Option<IDWriteFont> = None;
+            let mut scale = 1.0f32;
+            // SAFETY: COM call on live objects with local out values.
+            let ok = unsafe {
+                fallback
+                    .MapCharacters(
+                        &source,
+                        0,
+                        len,
+                        Some(&self.system),
+                        PCWSTR::null(),
+                        DWRITE_FONT_WEIGHT(400),
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        &mut mapped_len,
+                        &mut mapped_font,
+                        &mut scale,
+                    )
+                    .is_ok()
+            };
+            ok && mapped_font.as_ref().is_some_and(is_font_color)
+        });
+        if self.fallback_color_cache.len() >= 512 {
+            self.fallback_color_cache.clear();
+        }
+        self.fallback_color_cache.insert(cp, is_color);
+        is_color
+    }
+
+    fn emoji_has_color_glyph(&mut self, factory: &IDWriteFactory2, cp: u32) -> bool {
+        if let Some(&cached) = self.emoji_color_cache.get(&cp) {
+            return cached;
+        }
+        let has = self.emoji_face.as_ref().is_some_and(|face| {
+            let mut glyph_id = 0u16;
+            // SAFETY: COM calls on live objects with single-element locals.
+            unsafe {
+                if face.GetGlyphIndices(&cp, 1, &mut glyph_id).is_err() || glyph_id == 0 {
+                    return false;
+                }
+                let advance = 0.0f32;
+                let offset = DWRITE_GLYPH_OFFSET::default();
+                let run = DWRITE_GLYPH_RUN {
+                    // SAFETY: borrowed without a reference; does not outlive `face`.
+                    fontFace: std::mem::transmute_copy(face),
+                    fontEmSize: 16.0,
+                    glyphCount: 1,
+                    glyphIndices: &glyph_id,
+                    glyphAdvances: &advance,
+                    glyphOffsets: &offset,
+                    isSideways: false.into(),
+                    bidiLevel: 0,
+                };
+                factory
+                    .TranslateColorGlyphRun(
+                        0.0,
+                        0.0,
+                        &run,
+                        None,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                        None,
+                        0,
+                    )
+                    .is_ok()
+            }
+        });
+        if self.emoji_color_cache.len() >= 512 {
+            self.emoji_color_cache.clear();
+        }
+        self.emoji_color_cache.insert(cp, has);
+        has
+    }
+}
+
+thread_local! {
+    static PRESENTATION_FONTS: RefCell<Option<Option<PresentationFonts>>> = const { RefCell::new(None) };
+}
+
+/// Checks whether the first font in `family`'s stack (primary + explicit
+/// fallbacks) that contains `cp` is a non-color font.
+fn family_stack_has_non_color_glyph(
+    system: Option<&IDWriteFontCollection>,
+    custom: Option<&IDWriteFontCollection>,
+    ui: &str,
+    family: Option<&str>,
+    weight: u16,
+    italic: bool,
+    cp: u32,
+) -> bool {
+    let names = match family {
+        Some(f) => family_names(f, ui),
+        None => vec![ui.to_owned()],
+    };
+    let find = |name: &str| -> Option<IDWriteFont> {
+        if let Some(c) = custom
+            && let Some(font) = find_matching_font(c, name, weight, italic)
+        {
+            return Some(font);
+        }
+        find_matching_font(system?, name, weight, italic)
+    };
+    for name in &names {
+        let Some(font) = find(name).or_else(|| alias(name).and_then(find)) else {
+            continue;
+        };
+        if font_has_char(&font, cp) {
+            return !is_font_color(&font);
+        }
+    }
+    false
+}
+
+/// Applies Unicode emoji/text variation selectors (`U+FE0E` / `U+FE0F`) to a
+/// DirectWrite `IDWriteTextLayout`.
+///
+/// DirectWrite's system font fallback maps emoji-capable symbols (such as `☑`,
+/// `❤`, `☀`, `⚠`, `☺`, `✔`) to `Segoe UI Emoji` even when followed by
+/// `U+FE0E`, and keeps characters present in a UI font (such as `♥`, `▶`, `©`,
+/// `1️⃣`) in that monochrome font even when followed by `U+FE0F`.
+///
+/// Fast-paths immediately with zero allocations or COM calls when `units`
+/// contains neither selector.
+fn apply_variation_selectors(
+    layout: &IDWriteTextLayout,
+    units: &[u16],
+    uses_custom_collection: bool,
+    mut has_non_color_glyph: impl FnMut(u32, u32) -> bool,
+) {
+    if !units.iter().any(|&u| u == VS_TEXT || u == VS_EMOJI) {
+        return;
+    }
+    let factory = crate::gfx::dwrite();
+    PRESENTATION_FONTS.with_borrow_mut(|slot| {
+        let fonts = slot.get_or_insert_with(|| PresentationFonts::new(&factory));
+        let Some(fonts) = fonts.as_mut() else {
+            return;
+        };
+        let mut i = 0;
+        while i < units.len() {
+            let vs = units[i];
+            if vs != VS_TEXT && vs != VS_EMOJI {
+                i += 1;
+                continue;
+            }
+            let Some((base_start, cp)) = decode_prev_scalar(units, i) else {
+                i += 1;
+                continue;
+            };
+            let is_keycap = matches!(cp, 0x30..=0x39 | 0x23 | 0x2A)
+                && units.get(i + 1) == Some(&COMBINING_KEYCAP);
+            let cluster_end = if is_keycap { i + 2 } else { i + 1 };
+            if vs == VS_TEXT {
+                let span_covers = if is_keycap {
+                    has_non_color_glyph(base_start as u32, cp)
+                        && has_non_color_glyph(base_start as u32, u32::from(COMBINING_KEYCAP))
+                } else {
+                    has_non_color_glyph(base_start as u32, cp)
+                };
+                let fallback_is_color = !span_covers
+                    && ((is_keycap && fonts.emoji_has_keycap)
+                        || fonts.system_fallback_is_color(cp));
+                if fallback_is_color
+                    && fonts.symbol_font.as_ref().is_some_and(|sym| {
+                        font_has_char(sym, cp)
+                            && (!is_keycap || font_has_char(sym, u32::from(COMBINING_KEYCAP)))
+                    })
+                {
+                    let r = range(base_start as u32, cluster_end as u32);
+                    // SAFETY: COM calls on live layout with a valid range inside `units`.
+                    unsafe {
+                        let _ = layout.SetFontFamilyName(&fonts.symbol_family, r);
+                        if uses_custom_collection {
+                            let _ = layout.SetFontCollection(Some(&fonts.system), r);
+                        }
+                    }
+                }
+                i = cluster_end;
+            } else {
+                let has_color = (is_keycap && fonts.emoji_has_keycap)
+                    || (!is_keycap && fonts.emoji_has_color_glyph(&factory, cp));
+                // Only override the font family when DirectWrite would otherwise
+                // render this cluster in a non-color font (either the span's own
+                // font or a non-color system fallback). Skipping redundant
+                // overrides keeps DirectWrite's layout state identical for runs
+                // it already maps to `Segoe UI Emoji`.
+                let needs_override = has_color
+                    && fonts.emoji_face.is_some()
+                    && (is_keycap
+                        || has_non_color_glyph(base_start as u32, cp)
+                        || !fonts.system_fallback_is_color(cp));
+                if needs_override {
+                    let (run_start, run_end) = expand_zwj(units, base_start, cluster_end);
+                    let r = range(run_start as u32, run_end as u32);
+                    // SAFETY: COM calls on live layout with a valid range inside `units`.
+                    unsafe {
+                        let _ = layout.SetFontFamilyName(&fonts.emoji_family, r);
+                        if uses_custom_collection {
+                            let _ = layout.SetFontCollection(Some(&fonts.system), r);
+                        }
+                    }
+                    i = run_end.max(cluster_end);
+                } else {
+                    i = cluster_end;
+                }
+            }
+        }
+    });
+}
+
+/// Applies Unicode variation selectors (`U+FE0E` / `U+FE0F`) to a single-style
+/// DirectWrite layout (canvas text, input placeholders, alert labels).
+pub(crate) fn apply_variation_selectors_for_family(
+    layout: &IDWriteTextLayout,
+    units: &[u16],
+    family: Option<&str>,
+    weight: u16,
+    italic: bool,
+) {
+    if !units.iter().any(|&u| u == VS_TEXT || u == VS_EMOJI) {
+        return;
+    }
+    thread_local! {
+        static UI: Arc<str> = ui_family();
+    }
+    let ui = UI.with(Arc::clone);
+    let factory = crate::gfx::dwrite();
+    let custom = custom_collection();
+    let mut system = None;
+    // SAFETY: COM call with a local out value.
+    let _ = unsafe { factory.GetSystemFontCollection(&mut system, false) };
+    apply_variation_selectors(layout, units, custom.is_some(), |_, cp| {
+        family_stack_has_non_color_glyph(
+            system.as_ref(),
+            custom.as_ref(),
+            &ui,
+            family,
+            weight,
+            italic,
+            cp,
+        )
+    });
+}
+
 /// The metrics of the font of `collection` named `name` nearest to
 /// `weight` and `italic`, if the collection has the family.
 fn find_font(
@@ -647,6 +1147,213 @@ pub(crate) fn resolve_family(family: Option<&str>, weight: u16, italic: bool) ->
         collection: if is_custom { custom } else { None },
         fallback,
     }
+}
+
+/// The DirectWrite family name of `font` (English when it has one): the
+/// name `fontFamily` and RichEdit's DirectWrite mode use, the same for every
+/// weight of the family.
+fn dwrite_family_name(font: &IDWriteFont) -> Option<String> {
+    // SAFETY: COM calls on live objects with local out values and sized buffers.
+    unsafe {
+        let strings = font.GetFontFamily().ok()?.GetFamilyNames().ok()?;
+        if strings.GetCount() == 0 {
+            return None;
+        }
+        let mut index = 0u32;
+        let mut found = BOOL(0);
+        if strings
+            .FindLocaleName(&HSTRING::from("en-us"), &mut index, &mut found)
+            .is_err()
+            || !found.as_bool()
+        {
+            index = 0;
+        }
+        let len = strings.GetStringLength(index).ok()? as usize;
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len + 1];
+        strings.GetString(index, &mut buf).ok()?;
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+/// Text for DirectWrite's font fallback ([`fallback_faces`]): one
+/// left-to-right paragraph in one locale.
+#[implement(IDWriteTextAnalysisSource)]
+struct FallbackSource {
+    text: Vec<u16>,
+    /// NUL-terminated.
+    locale: Vec<u16>,
+}
+
+impl IDWriteTextAnalysisSource_Impl for FallbackSource_Impl {
+    fn GetTextAtPosition(
+        &self,
+        position: u32,
+        text: *mut *mut u16,
+        length: *mut u32,
+    ) -> windows::core::Result<()> {
+        let len = self.text.len() as u32;
+        // SAFETY: DirectWrite passes valid out pointers; the text outlives
+        // the analysis.
+        unsafe {
+            if position >= len {
+                *text = std::ptr::null_mut();
+                *length = 0;
+            } else {
+                *text = self.text.as_ptr().add(position as usize).cast_mut();
+                *length = len - position;
+            }
+        }
+        Ok(())
+    }
+
+    fn GetTextBeforePosition(
+        &self,
+        position: u32,
+        text: *mut *mut u16,
+        length: *mut u32,
+    ) -> windows::core::Result<()> {
+        let len = self.text.len() as u32;
+        // SAFETY: as above.
+        unsafe {
+            if position == 0 || position > len {
+                *text = std::ptr::null_mut();
+                *length = 0;
+            } else {
+                *text = self.text.as_ptr().cast_mut();
+                *length = position;
+            }
+        }
+        Ok(())
+    }
+
+    fn GetParagraphReadingDirection(&self) -> DWRITE_READING_DIRECTION {
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+    }
+
+    fn GetLocaleName(
+        &self,
+        position: u32,
+        length: *mut u32,
+        locale: *mut *mut u16,
+    ) -> windows::core::Result<()> {
+        // SAFETY: as above.
+        unsafe {
+            *length = (self.text.len() as u32).saturating_sub(position);
+            *locale = self.locale.as_ptr().cast_mut();
+        }
+        Ok(())
+    }
+
+    fn GetNumberSubstitution(
+        &self,
+        position: u32,
+        length: *mut u32,
+        _substitution: windows::core::OutRef<IDWriteNumberSubstitution>,
+    ) -> windows::core::Result<()> {
+        // SAFETY: as above; no substitution (the out value stays null).
+        unsafe { *length = (self.text.len() as u32).saturating_sub(position) };
+        Ok(())
+    }
+}
+
+/// The runs of `text` (UTF-16) the first installed family of `family`
+/// lacks, each with the family name of the font DirectWrite falls back
+/// to for it, the way Text draws them: the rest of the stack, then the
+/// system's fallback for `locale` (empty: the user's). `(start, length,
+/// face)`, adjacent runs of one face merged.
+///
+/// RichEdit (`<Input>`) takes a single face and binds Han characters to it
+/// whenever it covers a CJK character set, so a Japanese face showed boxes
+/// for Simplified Chinese characters it has no glyph for (#6452).
+pub(crate) fn fallback_faces(
+    text: &[u16],
+    family: &ResolvedFamily,
+    weight: u16,
+    italic: bool,
+    locale: &str,
+) -> Vec<(u32, u32, String)> {
+    let mut out: Vec<(u32, u32, String)> = Vec::new();
+    // Nothing to fall back for in ASCII (the common case: no COM calls).
+    if text.iter().all(|&u| u < 0x80) {
+        return out;
+    }
+    let factory = crate::gfx::dwrite();
+    // SAFETY: COM calls on live objects with local out values; the source
+    // holds its text for the calls.
+    unsafe {
+        let fallback = match &family.fallback {
+            Some(f) => f.clone(),
+            None => match factory.GetSystemFontFallback() {
+                Ok(f) => f,
+                Err(_) => return out,
+            },
+        };
+        // `MapCharacters` looks the base family up only in the collection
+        // it is given: unlike a text format's, a missing collection is not
+        // the system's, and every character then went to the fallback
+        // (ASCII included), so a field's own face lost the text it covers.
+        let collection = match &family.collection {
+            Some(c) => Some(c.clone()),
+            None => {
+                let mut system = None;
+                let _ = factory.GetSystemFontCollection(&mut system, false);
+                system
+            }
+        };
+        let mut locale_w: Vec<u16> = locale.encode_utf16().collect();
+        locale_w.push(0);
+        let source: IDWriteTextAnalysisSource = FallbackSource {
+            text: text.to_vec(),
+            locale: locale_w,
+        }
+        .into();
+        let len = text.len() as u32;
+        let primary = family.name.to_string_lossy().to_lowercase();
+        let gdi = family.gdi_name.to_lowercase();
+        let mut pos = 0u32;
+        while pos < len {
+            let mut mapped = 0u32;
+            let mut font: Option<IDWriteFont> = None;
+            let mut scale = 1.0f32;
+            if fallback
+                .MapCharacters(
+                    &source,
+                    pos,
+                    len - pos,
+                    collection.as_ref(),
+                    &family.name,
+                    DWRITE_FONT_WEIGHT(i32::from(weight)),
+                    font_style(italic),
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    &mut mapped,
+                    &mut font,
+                    &mut scale,
+                )
+                .is_err()
+                || mapped == 0
+            {
+                break;
+            }
+            if let Some(font) = font
+                && let Some(name) = dwrite_family_name(&font)
+            {
+                let lower = name.to_lowercase();
+                if lower != primary && lower != gdi {
+                    match out.last_mut() {
+                        Some((start, n, face)) if *start + *n == pos && *face == name => {
+                            *n += mapped;
+                        }
+                        _ => out.push((pos, mapped, name)),
+                    }
+                }
+            }
+            pos += mapped;
+        }
+    }
+    out
 }
 
 /// A `fontFamily` resolved to an installed (or registered) family.
@@ -1914,9 +2621,15 @@ impl DWriteTextEngine {
                 }
                 let face = self.face(style);
                 let _ = layout.SetFontFamilyName(&face.name, r);
-                if face.custom {
-                    let _ = layout.SetFontCollection(self.custom().as_ref(), r);
-                }
+                // Restate the collection for every span: the range before it
+                // may have been set in the registered fonts, and a family
+                // name is only looked up in the collection in force.
+                let collection = if face.custom {
+                    self.custom()
+                } else {
+                    self.system.clone()
+                };
+                let _ = layout.SetFontCollection(collection.as_ref(), r);
                 let _ = layout.SetFontSize(style.font_size.0.max(0.1), r);
                 let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT(i32::from(style.font_weight)), r);
                 let _ = layout.SetFontStyle(font_style(style.italic), r);
@@ -1959,6 +2672,27 @@ impl DWriteTextEngine {
             // rest of the line within what it leaves.
             for (at, object) in block.indents {
                 let _ = layout.SetInlineObject(object, range(*at, *at + 1));
+            }
+            if block.text.iter().any(|&u| u == VS_TEXT || u == VS_EMOJI) {
+                let custom = self.custom();
+                let default = ResolvedTextStyle::default();
+                apply_variation_selectors(&layout, block.text, custom.is_some(), |pos, cp| {
+                    let orig = from_cut(block.pieces, pos);
+                    let style = t
+                        .spans
+                        .get(span_at(&t.spans, orig))
+                        .map_or(&default, |s| &s.style);
+                    let fam = style.font_family.map(|f| f.name());
+                    family_stack_has_non_color_glyph(
+                        self.system.as_ref(),
+                        custom.as_ref(),
+                        &self.ui_family,
+                        fam.as_deref(),
+                        style.font_weight,
+                        style.italic,
+                        cp,
+                    )
+                });
             }
             Some(layout)
         }
@@ -2208,10 +2942,13 @@ impl DWriteTextEngine {
         let info = Arc::new(FontInfo {
             face: Shared(face.clone()),
             size,
-            underline: (
-                f32::from(m.underlinePosition) * scale,
-                f32::from(m.underlineThickness) * scale,
-            ),
+            // Where the browser puts it (`TextDecoration::auto_underline`),
+            // its top y up from the baseline: descenders crossing the line
+            // are skipped where it is drawn (`Painter::decorate`).
+            underline: {
+                let (top, thickness) = nsh_core::TextDecoration::auto_underline(size, None);
+                (-top, thickness)
+            },
             strikethrough: (
                 f32::from(m.strikethroughPosition) * scale,
                 f32::from(m.strikethroughThickness) * scale,
@@ -2229,17 +2966,27 @@ impl DWriteTextEngine {
         info
     }
 
-    /// The color layers of a run in a color font, if it has color glyphs.
-    fn color_layers(&self, raw: &RawRun) -> Option<Box<[Layer]>> {
+    /// The color layers of a slice of a run in a color font, if it has color glyphs.
+    fn color_layers_slice(
+        &self,
+        raw: &RawRun,
+        slice: std::ops::Range<usize>,
+    ) -> Option<Box<[Layer]>> {
+        let glyphs = &raw.glyphs[slice.clone()];
+        let advances = &raw.advances[slice.clone()];
+        let offsets = &raw.offsets[slice];
+        if glyphs.is_empty() {
+            return None;
+        }
         let run = DWRITE_GLYPH_RUN {
             // SAFETY: borrowed without a reference: the run does not outlive
             // `raw.face` and never releases it (`ManuallyDrop`).
             fontFace: unsafe { std::mem::transmute_copy(&raw.face) },
             fontEmSize: raw.size,
-            glyphCount: raw.glyphs.len() as u32,
-            glyphIndices: raw.glyphs.as_ptr(),
-            glyphAdvances: raw.advances.as_ptr(),
-            glyphOffsets: raw.offsets.as_ptr(),
+            glyphCount: glyphs.len() as u32,
+            glyphIndices: glyphs.as_ptr(),
+            glyphAdvances: advances.as_ptr(),
+            glyphOffsets: offsets.as_ptr(),
             isSideways: false.into(),
             bidiLevel: raw.bidi,
         };
@@ -2709,6 +3456,7 @@ impl DWriteTextEngine {
             }
             // Runs by line, with the extent of their glyphs that are not
             // trailing whitespace.
+            let has_vs_text = text.contains(&VS_TEXT);
             let mut runs: Vec<(usize, Run, Ink)> = Vec::with_capacity(recording.runs.len());
             for mut raw in recording.runs {
                 let line = line_of(raw.y);
@@ -2732,8 +3480,76 @@ impl DWriteTextEngine {
                     raw.indices.truncate(keep);
                 }
                 let font = self.font_info(&raw.face, raw.size);
+                if font.color
+                    && has_vs_text
+                    && raw.indices.iter().any(|&idx| cluster_has_vs15(text, idx))
+                {
+                    // Even when a character has no glyph in a non-color symbol
+                    // font (or the caller explicitly named a color font),
+                    // `U+FE0E` suppresses COLR color layers for its cluster so
+                    // Direct2D draws the monochrome outline in the span color.
+                    let rtl = raw.bidi % 2 == 1;
+                    let n = raw.glyphs.len();
+                    let mut pen = 0.0f32;
+                    let mut i = 0;
+                    while i < n {
+                        let vs15 = cluster_has_vs15(text, raw.indices[i]);
+                        let mut j = i + 1;
+                        while j < n && cluster_has_vs15(text, raw.indices[j]) == vs15 {
+                            j += 1;
+                        }
+                        let sub_x = if rtl { raw.x - pen } else { raw.x + pen };
+                        let mut sub_pen = 0.0f32;
+                        let mut ink: Option<(f32, f32)> = None;
+                        for (&w, &idx) in raw.advances[i..j].iter().zip(&raw.indices[i..j]) {
+                            let gx = if rtl {
+                                sub_x - sub_pen - w
+                            } else {
+                                sub_x + sub_pen
+                            };
+                            sub_pen += w;
+                            if raw.sign || idx < blank {
+                                ink = Some(
+                                    ink.map_or((gx, gx + w), |(a, b)| (a.min(gx), b.max(gx + w))),
+                                );
+                            }
+                        }
+                        pen += sub_pen;
+                        let layers = if vs15 {
+                            None
+                        } else {
+                            self.color_layers_slice(&raw, i..j)
+                        };
+                        let indices: Box<[u32]> = if drawn_map.is_empty() && from.0 == 0 {
+                            raw.indices[i..j].into()
+                        } else {
+                            raw.indices[i..j]
+                                .iter()
+                                .map(|&idx| drawn_orig(idx) + from.0)
+                                .collect()
+                        };
+                        runs.push((
+                            line,
+                            Run {
+                                font: font.clone(),
+                                x: sub_x,
+                                baseline: top + ascent,
+                                bidi: raw.bidi,
+                                glyphs: raw.glyphs[i..j].into(),
+                                advances: raw.advances[i..j].into(),
+                                offsets: raw.offsets[i..j].into(),
+                                indices,
+                                layers,
+                                sign: raw.sign,
+                            },
+                            ink,
+                        ));
+                        i = j;
+                    }
+                    continue;
+                }
                 let layers = if font.color {
-                    self.color_layers(&raw)
+                    self.color_layers_slice(&raw, 0..raw.glyphs.len())
                 } else {
                     None
                 };
@@ -3396,11 +4212,24 @@ fn build_rendering_params(monitor: HMONITOR, symmetric: bool) -> Option<IDWriteR
     }
 }
 
+/// A run's stretch of one span, whose decoration lines `paint` draws once
+/// it has the line's all.
+struct DecorationPiece<'a> {
+    span: usize,
+    style: &'a ResolvedTextStyle,
+    font: &'a FontInfo,
+    x: f32,
+    width: f32,
+    baseline: f32,
+    over: Option<Color>,
+    /// The glyphs drawn over its underline, which a solid one skips.
+    ink: Option<UnderInk<'a>>,
+}
+
 /// Device resources text drawing shares (per device).
 struct Resources {
     generation: u64,
-    /// Dashes, round dots, square dots, round caps (wavy lines).
-    dashed: ID2D1StrokeStyle1,
+    /// Round dots, square dots, round caps (wavy lines).
     dots: ID2D1StrokeStyle1,
     square_dots: ID2D1StrokeStyle1,
     round: ID2D1StrokeStyle1,
@@ -3454,7 +4283,6 @@ fn resources(gfx: &Gfx) -> Option<Rc<Resources>> {
             unsafe { recorder.CreateSolidColorBrush(&crate::render::color_f(Color::BLACK), None)? };
         Ok(Resources {
             generation,
-            dashed: stroke(D2D1_CAP_STYLE_FLAT, Some(&[3.0, 2.0]))?,
             dots: stroke(D2D1_CAP_STYLE_ROUND, Some(&[0.0, 2.0]))?,
             square_dots: stroke(D2D1_CAP_STYLE_FLAT, Some(&[1.0, 1.0]))?,
             round: stroke(D2D1_CAP_STYLE_ROUND, None)?,
@@ -3589,6 +4417,9 @@ impl Painter<'_> {
                 .get(span_at(&text.spans, index))
                 .map_or(&default, |s| &s.style)
         };
+        // A line's decorated stretches, whose lines are drawn after its
+        // glyphs.
+        let mut pieces = Vec::new();
         for line in &layout.lines {
             // Shift the whole line by one sub-pixel delta so its left edge
             // lands on a whole device pixel without disturbing spacing between
@@ -3596,12 +4427,14 @@ impl Painter<'_> {
             // or inline spans).
             let line_left = ox + line.info.x.0;
             let line_ox = ox + (self.snap_x(line_left) - line_left);
+            pieces.clear();
             for run in &layout.runs[line.runs.clone()] {
                 let baseline = self.snap_y(oy + run.baseline);
                 let rtl = run.rtl();
                 let n = run.glyphs.len();
                 if let (Some(layers), None) = (&run.layers, over) {
-                    let s = style(run.indices.first().copied().unwrap_or(0));
+                    let first = run.indices.first().copied().unwrap_or(0);
+                    let s = style(first);
                     let draw_layers = |s: &ResolvedTextStyle| {
                         for l in layers.iter() {
                             self.glyphs(
@@ -3620,14 +4453,19 @@ impl Painter<'_> {
                     let hidden = |i: usize| style(run.indices[i]).hidden;
                     if !text.has_hidden() || !(0..n).any(hidden) {
                         draw_layers(s);
-                        self.decorate(
-                            s,
-                            &run.font,
-                            line_ox + run.left(),
-                            run.width(),
-                            baseline,
-                            None,
-                        );
+                        if !s.decoration.is_none() {
+                            pieces.push(DecorationPiece {
+                                span: span_at(&text.spans, first),
+                                style: s,
+                                font: &run.font,
+                                x: line_ox + run.left(),
+                                width: run.width(),
+                                baseline,
+                                over: None,
+                                // Color glyphs (emoji) sit on the baseline.
+                                ink: None,
+                            });
+                        }
                         continue;
                     }
                     // Hidden runs draw nothing, and a color layer's glyphs (in
@@ -3656,7 +4494,18 @@ impl Painter<'_> {
                             draw_layers(s);
                             // SAFETY: as above.
                             unsafe { self.dc.PopAxisAlignedClip() };
-                            self.decorate(s, &run.font, line_ox + left, w, baseline, None);
+                            if !s.decoration.is_none() {
+                                pieces.push(DecorationPiece {
+                                    span: span_at(&text.spans, run.indices[i]),
+                                    style: s,
+                                    font: &run.font,
+                                    x: line_ox + left,
+                                    width: w,
+                                    baseline,
+                                    over: None,
+                                    ink: None,
+                                });
+                            }
                         }
                         pen += w;
                         i = j;
@@ -3693,29 +4542,65 @@ impl Painter<'_> {
                         over.unwrap_or(s.color),
                     );
                     let left = if rtl { origin - w } else { origin };
-                    self.decorate(s, &run.font, line_ox + left, w, baseline, over);
+                    if !s.decoration.is_none() {
+                        pieces.push(DecorationPiece {
+                            span,
+                            style: s,
+                            font: &run.font,
+                            x: line_ox + left,
+                            width: w,
+                            baseline,
+                            over,
+                            ink: Some(UnderInk {
+                                face: &run.font.face.0,
+                                size: run.font.size,
+                                glyphs: &run.glyphs[i..j],
+                                advances: &run.advances[i..j],
+                                offsets: &run.offsets[i..j],
+                                rtl,
+                                x: line_ox + origin,
+                            }),
+                        });
+                    }
                     pen += w;
                     i = j;
                 }
             }
+            // The pieces of one span side by side (its text in several
+            // fonts) make one line, whose dashes run on across them.
+            nsh_core::decoration_strokes(
+                &pieces,
+                |p| ((p.span, p.baseline), Points(p.x), Points(p.x + p.width)),
+                |run, left, right| {
+                    for piece in run {
+                        self.decorate(piece, (left.0, (right - left).0));
+                    }
+                },
+            );
         }
     }
 
-    /// Draws the underline / strikethrough of `width` points of text at
-    /// `(x, baseline)`.
+    /// Draws the underline / strikethrough of `piece`, part of a line
+    /// `extent` (left edge and width) its dashes are laid out over.
     ///
     /// Thicknesses, gaps and offsets are whole device pixels (at least
     /// one): a font's sub-pixel underline would otherwise blur the two
     /// lines of `double` into one, and dots and waves into a smudge.
-    fn decorate(
-        &self,
-        style: &ResolvedTextStyle,
-        font: &FontInfo,
-        x: f32,
-        width: f32,
-        baseline: f32,
-        over: Option<Color>,
-    ) {
+    ///
+    /// A solid underline sits where the browser puts it and breaks where the
+    /// ink of the glyphs drawn over it crosses it, as CoreText and browsers
+    /// draw one (`text-decoration-skip-ink: auto`): the descenders of
+    /// `g j p q y` stand in a gap instead of running through the line.
+    fn decorate(&self, piece: &DecorationPiece<'_>, extent: (f32, f32)) {
+        let &DecorationPiece {
+            style,
+            font,
+            x,
+            width,
+            baseline,
+            over,
+            ..
+        } = piece;
         let d = style.decoration;
         if !d.underline && !d.line_through || width <= 0.0 {
             return;
@@ -3726,8 +4611,11 @@ impl Painter<'_> {
         if color.is_transparent() {
             return;
         }
-        let line = |top: f32, thickness: f32| {
+        let line = |top: f32, thickness: f32, ink: Option<&UnderInk<'_>>| {
             let t = pixels(style.decoration_thickness.map_or(thickness, |t| t.0));
+            // The line's top below the baseline before snapping: the same on
+            // every line, so each glyph's ink is measured once.
+            let below = top - baseline;
             let top = self.snap_y(top);
             let mid = top + t / 2.0;
             let brush = self.color(color);
@@ -3748,8 +4636,11 @@ impl Painter<'_> {
             };
             match style.decoration_style {
                 DecorationStyle::Solid => {
-                    // SAFETY: as above.
-                    unsafe { self.dc.FillRectangle(&rect_f(x, top, width, t), brush) };
+                    let mut gaps = ink.map(|ink| ink.gaps(below, t)).unwrap_or_default();
+                    for (l, r) in nsh_core::SkipInk::pieces(x, x + width, &mut gaps) {
+                        // SAFETY: as above.
+                        unsafe { self.dc.FillRectangle(&rect_f(l, top, r - l, t), brush) };
+                    }
                 }
                 DecorationStyle::Double => {
                     // Two lines of the thickness, as far apart (as CSS),
@@ -3760,7 +4651,23 @@ impl Painter<'_> {
                         unsafe { self.dc.FillRectangle(&rect_f(x, y, width, t), brush) };
                     }
                 }
-                DecorationStyle::Dashed => stroke(&self.res.dashed),
+                DecorationStyle::Dashed => {
+                    // Whole dashes at both ends of the whole line; this
+                    // piece draws its part of them, their edges on whole
+                    // device pixels.
+                    let (left, length) = extent;
+                    let dashes = nsh_core::DecorationDashes::new(Points(length), Points(t));
+                    for (start, end) in dashes.within(Points(x - left), Points(x + width - left)) {
+                        let (start, end) = (self.snap_x(left + start.0), self.snap_x(left + end.0));
+                        if end > start {
+                            // SAFETY: as above.
+                            unsafe {
+                                self.dc
+                                    .FillRectangle(&rect_f(start, top, end - start, t), brush)
+                            };
+                        }
+                    }
+                }
                 // Round dots, a dot apart; thin dots stay square: round
                 // ones would only be antialiasing.
                 DecorationStyle::Dotted if t >= 3.0 * px => stroke(&self.res.dots),
@@ -3794,18 +4701,135 @@ impl Painter<'_> {
         if d.underline {
             let top = match style.underline_offset {
                 Some(offset) => baseline + offset.0,
-                None => baseline - font.underline.0,
+                // A thickness of its own moves the browser's position
+                // (`TextDecoration::auto_underline`).
+                None => match style.decoration_thickness {
+                    Some(t) => {
+                        baseline + nsh_core::TextDecoration::auto_underline(font.size, Some(t.0)).0
+                    }
+                    None => baseline - font.underline.0,
+                },
             };
-            line(top, font.underline.1);
+            line(top, font.underline.1, piece.ink.as_ref());
         }
         if d.line_through {
-            line(baseline - font.strikethrough.0, font.strikethrough.1);
+            line(baseline - font.strikethrough.0, font.strikethrough.1, None);
         }
     }
 }
 
+/// Glyphs an underline runs under: a stretch of a run, drawn from its pen
+/// position `x` (leftwards when `rtl`).
+struct UnderInk<'a> {
+    face: &'a IDWriteFontFace,
+    size: f32,
+    glyphs: &'a [u16],
+    advances: &'a [f32],
+    offsets: &'a [DWRITE_GLYPH_OFFSET],
+    rtl: bool,
+    x: f32,
+}
+
+/// Face, glyph, size, band top and bottom (bits).
+type InkKey = (usize, u16, u32, u32, u32);
+
+thread_local! {
+    /// Where each glyph's ink crosses an underline band, from its left
+    /// edge: outlines are only taken once per glyph, not every frame.
+    /// Bounded: animated font sizes make new keys every frame.
+    static INK: RefCell<FxHashMap<InkKey, Option<(f32, f32)>>> =
+        RefCell::new(FxHashMap::default());
+}
+
+impl UnderInk<'_> {
+    /// Where the glyphs' ink crosses a line `top` below the baseline and
+    /// `thickness` thick, widened by the clearance (`nsh_core::SkipInk`):
+    /// the gaps to leave in it, in no order.
+    fn gaps(&self, top: f32, thickness: f32) -> Vec<(f32, f32)> {
+        let band = nsh_core::SkipInk::band(top, thickness, self.size);
+        let mut gaps = Vec::new();
+        let mut pen = 0.0;
+        for (k, &glyph) in self.glyphs.iter().enumerate() {
+            let advance = self.advances.get(k).copied().unwrap_or(0.0);
+            let offset = self.offsets.get(k).map_or(0.0, |o| o.advanceOffset);
+            // The glyph's left edge: an RTL glyph is drawn leftwards of its
+            // pen position, and its offset moves it further left.
+            let left = if self.rtl {
+                self.x - pen - advance - offset
+            } else {
+                self.x + pen + offset
+            };
+            pen += advance;
+            // CJK glyphs are drawn over (`SkipInk::draws_over`).
+            if nsh_core::SkipInk::draws_over(advance, self.size) {
+                continue;
+            }
+            let key = (
+                self.face.as_raw() as usize,
+                glyph,
+                self.size.to_bits(),
+                band.top.to_bits(),
+                band.bottom.to_bits(),
+            );
+            let span = INK.with_borrow_mut(|cache| {
+                if let Some(&span) = cache.get(&key) {
+                    return span;
+                }
+                if cache.len() >= 4096 {
+                    cache.clear();
+                }
+                let span = glyph_band(self.face, self.size, glyph, &band);
+                cache.insert(key, span);
+                span
+            });
+            band.push(&mut gaps, span.map(|(l, r)| (left + l, left + r)));
+        }
+        gaps
+    }
+}
+
+/// The left and right edges (from its left edge, drawn left to right) of
+/// where `glyph`'s outline crosses `band`: the outline intersected with
+/// the band's rectangle, by Direct2D. A glyph's vertical offset (rare:
+/// marks) is not followed.
+fn glyph_band(
+    face: &IDWriteFontFace,
+    size: f32,
+    glyph: u16,
+    band: &nsh_core::SkipInk,
+) -> Option<(f32, f32)> {
+    let gfx = crate::gfx::get().ok()?;
+    // SAFETY: COM calls on live objects; each sink is closed before its
+    // geometry is read.
+    unsafe {
+        let outline = gfx.factory.CreatePathGeometry().ok()?;
+        let sink = outline.Open().ok()?;
+        face.GetGlyphRunOutline(size, &glyph, None, None, 1, false, false, &sink)
+            .ok()?;
+        sink.Close().ok()?;
+        let rect = gfx
+            .factory
+            .CreateRectangleGeometry(&rect_f(
+                -4.0 * size,
+                band.top,
+                8.0 * size,
+                band.bottom - band.top,
+            ))
+            .ok()?;
+        let crossed = gfx.factory.CreatePathGeometry().ok()?;
+        let sink = crossed.Open().ok()?;
+        outline
+            .CombineWithGeometry(&rect, D2D1_COMBINE_MODE_INTERSECT, None, 0.05, &sink)
+            .ok()?;
+        sink.Close().ok()?;
+        let bounds = crossed.GetBounds(None).ok()?;
+        (bounds.right > bounds.left).then_some((bounds.left, bounds.right))
+    }
+}
+
 /// The selection highlight's color: `selectionColor` or the system's
-/// highlight, at about 30% (as iOS tints selections).
+/// highlight, a translucent color as written and an opaque one at about
+/// 30% (`nsh_core::selection::highlight_color`).
 fn selection_tint(text: &AttributedText) -> Color {
     let base = text.selection_color.unwrap_or_else(|| {
         use windows::Win32::Graphics::Gdi::{COLOR_HIGHLIGHT, GetSysColor};
@@ -3813,7 +4837,45 @@ fn selection_tint(text: &AttributedText) -> Color {
         let c = unsafe { GetSysColor(COLOR_HIGHLIGHT) };
         Color::rgba(c as u8, (c >> 8) as u8, (c >> 16) as u8, 255)
     });
-    base.with_alpha(0.3)
+    nsh_core::selection::highlight_color(base, nsh_core::geometry::percentage(0.3))
+}
+
+/// How far below the bottom of its frame a text's underlines may reach
+/// (points; 0 without underlines), at most: a font's underline, an
+/// `underlineOffset` or a thick `decorationThickness` can pass the line's
+/// descent, and its view widens the clip of its content by this much, as
+/// a browser draws decorations outside the box (`overflow: hidden` still
+/// cuts them). Counted from the baseline, more than it can pass the frame
+/// by.
+pub(crate) fn underline_overflow(state: &ViewState) -> f32 {
+    let Some(drawn) = &state.text else { return 0.0 };
+    let underlined = || {
+        drawn
+            .text
+            .spans
+            .iter()
+            .filter(|s| s.style.decoration.underline)
+    };
+    if underlined().next().is_none() {
+        return 0.0;
+    }
+    let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
+        return 0.0;
+    };
+    // The font's line: its bottom below the baseline, a point more for the
+    // thickness rounded to pixels (more than it can pass the frame by).
+    let font = layout
+        .runs
+        .iter()
+        .map(|run| run.font.underline.1 - run.font.underline.0 + 1.0)
+        .fold(0.0, f32::max);
+    // An explicit `underlineOffset` or `decorationThickness` (as
+    // `Painter::decorate` draws them) may reach further.
+    underlined().fold(font, |most, s| {
+        let thickness = s.style.decoration_thickness.map_or(font, |t| t.0 + 1.0);
+        let offset = s.style.underline_offset.map_or(font, |o| o.0);
+        most.max(offset.max(0.0) + thickness)
+    })
 }
 
 /// Draws a text view's text.
@@ -4179,13 +5241,14 @@ pub(crate) fn window_pressed(surface: &crate::surface::Surface, x: f32, y: f32) 
     }) else {
         return;
     };
-    let inside = view
-        .to_root()
-        .and_then(|m| m.unproject(x, y))
-        .is_some_and(|(lx, ly)| {
-            let s = view.state();
-            lx >= 0.0 && ly >= 0.0 && lx < s.frame.size.width.0 && ly < s.frame.size.height.0
-        });
+    let inside = crate::navigation::in_input_scope(surface, &view)
+        && view
+            .to_root()
+            .and_then(|m| m.unproject(x, y))
+            .is_some_and(|(lx, ly)| {
+                let s = view.state();
+                lx >= 0.0 && ly >= 0.0 && lx < s.frame.size.width.0 && ly < s.frame.size.height.0
+            });
     if !inside {
         select(surface.key(), &view, None);
     }
@@ -4371,11 +5434,13 @@ fn selected_text(view: &NshView) -> Option<String> {
     Some(state.text.as_ref()?.text.copied_text(a..b)).filter(|t| !t.is_empty())
 }
 
-/// True when a text of `surface` has a selection, which [`key`] copies.
+/// True when a text of `surface`'s active window and modal scope has a
+/// selection, which [`key`] copies.
 pub(crate) fn has_selection(surface: &crate::surface::Surface) -> bool {
     SELECTED.with_borrow(|s| {
-        s.as_ref()
-            .is_some_and(|(key, v)| *key == surface.key() && v.attached())
+        s.as_ref().is_some_and(|(key, v)| {
+            *key == surface.key() && crate::navigation::in_input_scope(surface, v)
+        })
     })
 }
 
@@ -4394,7 +5459,9 @@ pub(crate) fn key(
     }
     let Some(view) = SELECTED.with_borrow(|s| {
         s.as_ref()
-            .filter(|(key, v)| *key == surface.key() && v.attached())
+            .filter(|(key, v)| {
+                *key == surface.key() && crate::navigation::in_input_scope(surface, v)
+            })
             .map(|(_, v)| v.clone())
     }) else {
         return false;
@@ -4768,6 +5835,39 @@ fn font_family_names<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6452: Simplified Chinese characters a Japanese face has no glyph
+    /// for map to the fallback, as Text draws them; the rest stays in the
+    /// field's face.
+    #[test]
+    fn fallback_faces_cover_what_the_first_face_lacks() {
+        let family = resolve_family(Some("'MS Gothic', sans-serif"), 400, false);
+        if family.gdi_name != "MS Gothic" {
+            eprintln!("MS Gothic is not installed: skipped");
+            return;
+        }
+        // 请 (U+8BF7) is not in JIS; 我 is.
+        let text: Vec<u16> = "a请b我".encode_utf16().collect();
+        let runs = fallback_faces(&text, &family, 400, false, "zh-CN");
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let (start, len, face) = &runs[0];
+        assert_eq!((*start, *len), (1, 1), "{runs:?}");
+        assert_ne!(face, "MS Gothic");
+        assert!(fallback_faces(&[0x61, 0x62], &family, 400, false, "").is_empty());
+    }
+
+    #[test]
+    fn a_translucent_selection_color_is_drawn_as_written() {
+        let tint = |color| {
+            selection_tint(&AttributedText {
+                selection_color: color,
+                ..Default::default()
+            })
+        };
+        assert_eq!(tint(Some(Color(0x2563_eb33))), Color(0x2563_eb33));
+        // An opaque color is a tint, at about 30%.
+        assert_eq!(tint(Some(Color(0x2563_ebff))), Color(0x2563_eb4d));
+    }
 
     fn text(parts: &[(&str, ResolvedTextStyle)]) -> AttributedText {
         let mut t = AttributedText::default();
@@ -5741,6 +6841,35 @@ mod tests {
         assert_eq!(face.name.to_string(), "Pacifico");
         assert!(face.custom);
         assert!(face.fallback.is_some());
+        an_inline_system_span_is_set_in_the_system_collection(&engine);
+    }
+
+    /// An inline span whose family is a system font is looked up in the
+    /// system collection, not the registered one the paragraph came from.
+    ///
+    /// Part of `registered_fonts_lay_out`, after it registers Pacifico:
+    /// registering is process-wide, so a test of its own registering the font
+    /// in parallel would change what that test measures before registering.
+    fn an_inline_system_span_is_set_in_the_system_collection(engine: &DWriteTextEngine) {
+        let family = |name: &str| ResolvedTextStyle {
+            font_family: Some(nsh_core::FontFamily::new(name)),
+            font_size: px(20.0),
+            ..Default::default()
+        };
+        let width = |t: &AttributedText| engine.measure(&engine.prepare(t), None).width.0;
+        // Consolas is monospaced: its span keeps its own advance widths only
+        // when the layout sets the system collection for the span, because a
+        // family name is looked up in the collection in force.
+        let text_w = width(&text(&[("x", family("Pacifico"))]));
+        let mono_w = width(&text(&[("mmmmmmmm", family("Consolas"))]));
+        let mixed_w = width(&text(&[
+            ("x", family("Pacifico")),
+            ("mmmmmmmm", family("Consolas")),
+        ]));
+        assert!(
+            (mixed_w - (text_w + mono_w)).abs() < 0.5,
+            "mixed {mixed_w}, parts {text_w} + {mono_w}"
+        );
     }
 
     #[test]
@@ -6615,5 +7744,642 @@ mod tests {
         })
         .join()
         .expect("isolated text selection teardown thread panicked");
+    }
+
+    fn key_down(vk: u16, ctrl: bool, shift: bool) -> crate::input::KeyEvent {
+        crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers: crate::input::Modifiers {
+                ctrl,
+                shift,
+                ..Default::default()
+            },
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        }
+    }
+
+    fn editor_with_selectable_text() -> (std::rc::Rc<crate::surface::Surface>, NshView, u32) {
+        use nsh_core::ViewKind;
+
+        let surface = crate::surface::Surface::new(Default::default());
+        surface.record_events();
+        let engine = engine();
+        let text_a = NshView::new(70, ViewKind::Text);
+        text_a.state_mut().frame = crate::geom::rect(10.0, 100.0, 300.0, 40.0);
+        let mut content = text(&[("Hello selectable world", plain(15.0))]);
+        content.selectable = Some(true);
+        let content = Arc::new(content);
+        let (size, layout) = layout_of(&engine, &content, None);
+        set(
+            &text_a,
+            &content,
+            &layout,
+            Bounds::new(nsh_core::Point::default(), size),
+        );
+        text_a.insert_before(&surface.root, None);
+
+        let field = NshView::new(41, ViewKind::Input);
+        field.insert_before(&surface.root, None);
+        crate::text_input::create(&surface, &field);
+        crate::text_input::config(&surface, &field, &Default::default());
+        crate::text_input::focus(&field);
+        (surface, text_a, content.len_utf16())
+    }
+
+    #[test]
+    fn shifted_shortcuts_still_fire_with_text_selected_around_an_editor() {
+        std::thread::spawn(|| {
+            use nsh_core::{
+                EventKind,
+                keymap::{KeyBinding, Keymap, Keystroke, When},
+            };
+
+            let (surface, view, _) = editor_with_selectable_text();
+            select(surface.key(), &view, Some((0, 5)));
+            for (vk, key) in [(0x41, "ctrl+shift+a"), (0x43, "ctrl+shift+c")] {
+                let stroke = Keystroke::parse_with(key, false).unwrap();
+                let binding = KeyBinding::new(1, stroke, When::Always, false);
+                crate::keymap::set(&surface, Arc::new(Keymap::new(vec![binding])));
+                let event = key_down(vk, true, true);
+                assert!(crate::keymap::key(&surface, &event));
+                assert!(
+                    surface
+                        .take_events()
+                        .iter()
+                        .any(|(_, kind, _)| *kind == EventKind::KeyCommand),
+                    "{key}"
+                );
+                assert_eq!(view_selection(&view).unwrap().range.get(), Some((0, 5)));
+            }
+            crate::text_input::stopped(&surface);
+        })
+        .join()
+        .expect("shifted shortcut selection thread panicked");
+    }
+
+    /// A focused field with nothing selected of its own (an Editor's
+    /// keyboard sink) leaves Copy and Select All to the text selected
+    /// around it, even when its bindings of Ctrl+C and Ctrl+A would fire
+    /// (nsh#6663); a key its bindings edit by clears that selection first.
+    #[test]
+    fn copy_and_select_all_follow_the_selection_around_a_focused_editor() {
+        std::thread::spawn(|| {
+            use nsh_core::{
+                EventKind,
+                keymap::{KeyBinding, Keymap, Keystroke, When},
+                platform::Os,
+            };
+
+            let (surface, text_a, full_len) = editor_with_selectable_text();
+
+            // The editor's bindings: Ctrl+C, Ctrl+A and Shift+Left, all the
+            // focus'.
+            let binding = |id: u32, key: &str| {
+                KeyBinding::new(
+                    id,
+                    Keystroke::parse(key, Os::Windows).unwrap(),
+                    When::Always,
+                    true,
+                )
+                .focus_keys(true)
+            };
+            crate::keymap::set(
+                &surface,
+                Arc::new(Keymap::new(vec![
+                    binding(1, "ctrl+c"),
+                    binding(2, "ctrl+a"),
+                    binding(3, "shift+left"),
+                ])),
+            );
+            let commands = |surface: &crate::surface::Surface| {
+                surface
+                    .take_events()
+                    .into_iter()
+                    .filter(|(_, kind, _)| *kind == EventKind::KeyCommand)
+                    .count()
+            };
+            let range = || view_selection(&text_a).unwrap().range.get();
+
+            // Nothing selected around the field: its bindings take the keys.
+            assert!(crate::keymap::key(&surface, &key_down(0x43, true, false)));
+            assert_eq!(commands(&surface), 1);
+
+            // Text selected around it: Ctrl+C copies it, Ctrl+A selects all
+            // of it, Ctrl+Insert copies it; no binding fires.
+            select(surface.key(), &text_a, Some((0, 5)));
+            surface.take_events();
+            assert!(crate::keymap::key(&surface, &key_down(0x43, true, false)));
+            assert_eq!(crate::system::clipboard_text().as_deref(), Some("Hello"));
+            // Ctrl+Insert, which no binding takes, goes on to the selection.
+            assert!(!crate::keymap::key(&surface, &key_down(0x2D, true, false)));
+            assert!(crate::text_input::copies_around(
+                &surface,
+                surface.input_root().id()
+            ));
+            assert!(crate::keymap::key(&surface, &key_down(0x41, true, false)));
+            assert_eq!(range(), Some((0, full_len)));
+            assert_eq!(commands(&surface), 0);
+
+            // A key the editor edits by: the selection around it goes, and
+            // the binding fires.
+            assert!(crate::keymap::key(&surface, &key_down(0x25, false, true)));
+            assert_eq!(range(), None);
+            assert_eq!(commands(&surface), 1);
+            assert!(crate::keymap::key(&surface, &key_down(0x43, true, false)));
+            assert_eq!(commands(&surface), 1);
+            crate::text_input::stopped(&surface);
+        })
+        .join()
+        .expect("editor copy selection thread panicked");
+    }
+
+    #[test]
+    fn selection_keys_and_presses_stay_scoped_to_window_and_modal() {
+        std::thread::spawn(|| {
+            use nsh_core::{ModalAnimation, ModalConfig, ViewKind};
+
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+            let _ = crate::app_window::tests::open_test_window(surface, 8, None);
+            let win7 = crate::app_window::root_view(surface, 7).unwrap();
+
+            let engine = engine();
+            let text_a = NshView::new(70, ViewKind::Text);
+            text_a.state_mut().frame = crate::geom::rect(10.0, 10.0, 120.0, 40.0);
+            let mut content = text(&[("Hello selectable world", plain(15.0))]);
+            content.selectable = Some(true);
+            let content = Arc::new(content);
+            let (size, layout) = layout_of(&engine, &content, None);
+            set(
+                &text_a,
+                &content,
+                &layout,
+                Bounds::new(nsh_core::Point::default(), size),
+            );
+            text_a.insert_before(&win7, None);
+
+            let key_down = |vk: u16, ctrl: bool| crate::input::KeyEvent {
+                vk,
+                down: true,
+                repeat: false,
+                modifiers: crate::input::Modifiers {
+                    ctrl,
+                    ..Default::default()
+                },
+                scan: 0,
+                extended: false,
+                sys: false,
+                translated: false,
+                time: None,
+            };
+            let range = || view_selection(&text_a).unwrap().range.get();
+            let full_len = content.len_utf16();
+
+            select(surface.key(), &text_a, Some((0, 5)));
+            assert_eq!(range(), Some((0, 5)));
+
+            // 1. Keys in another app window must not see, copy, expand, or clear window 7's selection.
+            {
+                let _win8 = crate::app_window::enter(surface, 8);
+                assert!(
+                    !has_selection(surface),
+                    "window 8 must not treat window 7's text selection as its own"
+                );
+                assert!(!key(surface, &key_down(0x1B, false))); // Escape
+                assert!(!key(surface, &key_down(0x41, true))); // Ctrl+A
+                assert!(!key(surface, &key_down(0x43, true))); // Ctrl+C
+                assert_eq!(range(), Some((0, 5)));
+            }
+
+            // 2. Keys inside a modal over window 7 must not act on text behind the modal.
+            let modal = NshView::new(71, ViewKind::Modal);
+            modal.state_mut().frame = crate::geom::rect(0.0, 0.0, 400.0, 300.0);
+            crate::navigation::modal_config(
+                surface,
+                &modal,
+                &ModalConfig {
+                    window: 7,
+                    animation: ModalAnimation::None,
+                    ..Default::default()
+                },
+            );
+            crate::navigation::present(surface, &modal);
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                assert!(
+                    !has_selection(surface),
+                    "selection behind an open modal must not be active for keys"
+                );
+                assert!(!key(surface, &key_down(0x1B, false)));
+                assert!(!key(surface, &key_down(0x41, true)));
+                assert!(!key(surface, &key_down(0x43, true)));
+                assert_eq!(range(), Some((0, 5)));
+
+                // Pressing on the modal at coordinates overlapping the obscured text clears it.
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(range(), None);
+
+                // A selectable text inside the modal itself still works normally.
+                let modal_text = NshView::new(72, ViewKind::Text);
+                modal_text.state_mut().frame = crate::geom::rect(10.0, 10.0, 120.0, 40.0);
+                set(
+                    &modal_text,
+                    &content,
+                    &layout,
+                    Bounds::new(nsh_core::Point::default(), size),
+                );
+                modal_text.insert_before(&modal, None);
+                select(surface.key(), &modal_text, Some((0, 5)));
+                assert!(has_selection(surface));
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(view_selection(&modal_text).unwrap().range.get(), Some((0, 5)));
+                assert!(key(surface, &key_down(0x1B, false)));
+                assert_eq!(view_selection(&modal_text).unwrap().range.get(), None);
+            }
+            crate::navigation::dismiss(surface, &modal);
+
+            // 3. Back in window 7 with no modal: inside press keeps it, overlapping press in window 8 clears it.
+            select(surface.key(), &text_a, Some((0, 5)));
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                assert!(has_selection(surface));
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(range(), Some((0, 5)));
+            }
+            {
+                let _win8 = crate::app_window::enter(surface, 8);
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(
+                    range(),
+                    None,
+                    "pressing in window 8 at overlapping root coordinates must clear window 7's selection"
+                );
+            }
+
+            // 4. In window 7, Ctrl+A expands and Escape clears as expected.
+            select(surface.key(), &text_a, Some((0, 5)));
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                assert!(key(surface, &key_down(0x41, true)));
+                assert_eq!(range(), Some((0, full_len)));
+                assert!(key(surface, &key_down(0x1B, false)));
+                assert_eq!(range(), None);
+            }
+
+            drop(app);
+        })
+        .join()
+        .expect("isolated text selection scoping thread panicked");
+    }
+
+    #[test]
+    fn variation_selector_fe0e_draws_monochrome_text() {
+        let engine = engine();
+        for s in [
+            "☑\u{FE0E}",
+            "❤\u{FE0E}",
+            "☀\u{FE0E}",
+            "⚠\u{FE0E}",
+            "☺\u{FE0E}",
+            "✔\u{FE0E}",
+            "😀\u{FE0E}",
+            "🫠\u{FE0E}",
+        ] {
+            let t = text(&[(s, plain(16.0))]);
+            let (_, layout) = layout_of(&engine, &t, None);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert!(!l.runs.is_empty(), "{s:?} produced no runs");
+            assert!(
+                l.runs.iter().all(|r| r.layers.is_none()),
+                "{s:?} should have no color layers under U+FE0E"
+            );
+        }
+
+        // Mixed VS15 + VS16 in one string must keep each glyph in its own
+        // presentation, including characters absent from Segoe UI Symbol that
+        // stay in Segoe UI Emoji and rely on per-cluster layer stripping.
+        for s in [
+            "☑\u{FE0E}☑\u{FE0F}",
+            "☑\u{FE0F}☑\u{FE0E}",
+            "🫠\u{FE0E}😀",
+            "😀🫠\u{FE0E}",
+        ] {
+            let t = text(&[(s, plain(16.0))]);
+            let (_, layout) = layout_of(&engine, &t, None);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert!(
+                l.runs.iter().any(|r| r.layers.is_none())
+                    && l.runs.iter().any(|r| r.layers.is_some()),
+                "{s:?} should produce both monochrome and color runs (got {} runs)",
+                l.runs.len()
+            );
+        }
+
+        // Pixel check: `☑\u{FE0E}` drawn in pure black on white must have dark
+        // monochrome ink and zero chromatic (purple) pixels; `☑\u{FE0F}` must
+        // render chromatic color emoji pixels.
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let Some(res) = resources(&gfx) else {
+            return;
+        };
+        let brush = unsafe {
+            gfx.dc
+                .CreateSolidColorBrush(&crate::render::color_f(Color::BLACK), None)
+        }
+        .unwrap();
+        let render_counts = |s: &str| -> (usize, usize) {
+            let t = Arc::new(text(&[(s, plain(24.0))]));
+            let (_, layout) = layout_of(&engine, &t, None);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            let props = windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
+                    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            unsafe {
+                let bmp = gfx
+                    .dc
+                    .CreateBitmap(
+                        windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                            width: 48,
+                            height: 48,
+                        },
+                        None,
+                        0,
+                        &props,
+                    )
+                    .unwrap();
+                gfx.dc.SetTarget(&bmp);
+                gfx.dc.SetDpi(96.0, 96.0);
+                gfx.dc
+                    .SetTextRenderingParams(rendering_params(HWND::default(), 1.0).as_ref());
+                gfx.dc.BeginDraw();
+                let transform = Matrix3x2::identity();
+                gfx.dc.SetTransform(&transform);
+                gfx.dc.Clear(Some(&crate::render::color_f(Color::rgba(
+                    255, 255, 255, 255,
+                ))));
+                let painter = Painter {
+                    dc: &gfx.dc,
+                    brush: &brush,
+                    res: &res,
+                    transform,
+                    scale: 1.0,
+                    px: 1.0,
+                };
+                painter.paint(&t, l, 4.0, 4.0, None);
+                gfx.dc.EndDraw(None, None).unwrap();
+                gfx.dc.SetTarget(None);
+                let read = gfx
+                    .dc
+                    .CreateBitmap(
+                        windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                            width: 48,
+                            height: 48,
+                        },
+                        None,
+                        0,
+                        &windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
+                            bitmapOptions:
+                                windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CPU_READ
+                                    | windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                            ..props
+                        },
+                    )
+                    .unwrap();
+                read.CopyFromBitmap(None, &bmp, None).unwrap();
+                let mapped = read
+                    .Map(windows::Win32::Graphics::Direct2D::D2D1_MAP_OPTIONS_READ)
+                    .unwrap();
+                let mut ink = 0usize;
+                let mut chromatic = 0usize;
+                for row in 0..48u32 {
+                    let line = std::slice::from_raw_parts(
+                        mapped.bits.add((row * mapped.pitch) as usize),
+                        48 * 4,
+                    );
+                    for px in line.as_chunks::<4>().0 {
+                        let (b, g, r) = (px[0], px[1], px[2]);
+                        if r < 245 || g < 245 || b < 245 {
+                            ink += 1;
+                        }
+                        if r.abs_diff(g) > 10 || g.abs_diff(b) > 10 || r.abs_diff(b) > 10 {
+                            chromatic += 1;
+                        }
+                    }
+                }
+                read.Unmap().unwrap();
+                (ink, chromatic)
+            }
+        };
+        let (text_ink, text_chromatic) = render_counts("☑\u{FE0E}");
+        assert!(
+            text_ink > 20,
+            "expected visible monochrome glyph for ☑\\uFE0E"
+        );
+        assert_eq!(
+            text_chromatic, 0,
+            "☑\\uFE0E drawn in black must have no chromatic pixels"
+        );
+        let (emoji_ink, emoji_chromatic) = render_counts("☑\u{FE0F}");
+        assert!(emoji_ink > 20, "expected visible emoji glyph for ☑\\uFE0F");
+        assert!(
+            emoji_chromatic > 50,
+            "☑\\uFE0F should render color emoji pixels"
+        );
+    }
+
+    #[test]
+    fn variation_selector_fe0f_selects_color_emoji_and_keeps_zwj_intact() {
+        let engine = engine();
+        for s in ["♥\u{FE0F}", "▶\u{FE0F}", "©\u{FE0F}", "1\u{FE0F}\u{20E3}"] {
+            let t = text(&[(s, plain(16.0))]);
+            let (_, layout) = layout_of(&engine, &t, None);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert!(
+                l.runs.iter().any(|r| r.layers.is_some()),
+                "{s:?} should render with color emoji layers under U+FE0F"
+            );
+        }
+        // Non-emoji characters followed by U+FE0F must not switch to a color font.
+        for s in ["a\u{FE0F}", "★\u{FE0F}", "1\u{FE0F}"] {
+            let t = text(&[(s, plain(16.0))]);
+            let (_, layout) = layout_of(&engine, &t, None);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert!(
+                l.runs.iter().all(|r| r.layers.is_none()),
+                "{s:?} has no color emoji glyph and must stay monochrome"
+            );
+        }
+        // ZWJ sequences containing U+FE0F must remain a single color glyph run
+        // without splitting at the variation selector boundary.
+        for (s, single_glyph) in [
+            ("🏳\u{FE0F}\u{200D}🌈", true),
+            ("👩\u{200D}❤\u{FE0F}\u{200D}👨", false),
+        ] {
+            let t = text(&[(s, plain(16.0))]);
+            let (_, layout) = layout_of(&engine, &t, None);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert_eq!(l.runs.len(), 1, "{s:?} should stay in one run");
+            if single_glyph {
+                assert_eq!(
+                    l.runs[0].glyphs.len(),
+                    1,
+                    "{s:?} should ligate into one glyph"
+                );
+            }
+            assert!(
+                l.runs[0].layers.is_some(),
+                "{s:?} should have color emoji layers"
+            );
+        }
+
+        // Mixed VS15 + emoji inside an RTL paragraph keeps valid non-overlapping
+        // run geometry when Layer C splits a color-font run.
+        let rtl_text = text(&[("\u{05D0} 🫠\u{FE0E}😀 \u{05D1}", plain(16.0))]);
+        let (_, rtl_layout) = layout_of(&engine, &rtl_text, None);
+        let rtl_l = rtl_layout.downcast::<WinLayout>().unwrap();
+        assert!(
+            rtl_l.runs.iter().any(|r| r.layers.is_none())
+                && rtl_l.runs.iter().any(|r| r.layers.is_some()),
+            "RTL mixed VS15/emoji should produce both monochrome and color runs"
+        );
+        assert!(
+            rtl_l.runs.iter().all(|r| r.width() > 0.0),
+            "all split runs should have positive advance width"
+        );
+    }
+
+    #[test]
+    fn variation_selector_draw_text_layout_honors_fe0e_and_fe0f() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let dwrite = crate::gfx::dwrite();
+        let draw_counts = |s: &str| -> (usize, usize) {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            unsafe {
+                let fmt = dwrite
+                    .CreateTextFormat(
+                        &HSTRING::from(&*ui_family()),
+                        None,
+                        DWRITE_FONT_WEIGHT(400),
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        24.0,
+                        &HSTRING::new(),
+                    )
+                    .unwrap();
+                let layout = dwrite.CreateTextLayout(&units, &fmt, 100.0, 100.0).unwrap();
+                apply_variation_selectors_for_family(&layout, &units, None, 400, false);
+                let props = windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
+                        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode:
+                            windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_TARGET,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                let bmp = gfx
+                    .dc
+                    .CreateBitmap(
+                        windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                            width: 48,
+                            height: 48,
+                        },
+                        None,
+                        0,
+                        &props,
+                    )
+                    .unwrap();
+                let brush = gfx
+                    .dc
+                    .CreateSolidColorBrush(&crate::render::color_f(Color::BLACK), None)
+                    .unwrap();
+                gfx.dc.SetTarget(&bmp);
+                gfx.dc.SetDpi(96.0, 96.0);
+                gfx.dc
+                    .SetTextRenderingParams(rendering_params(HWND::default(), 1.0).as_ref());
+                gfx.dc.BeginDraw();
+                gfx.dc.Clear(Some(&crate::render::color_f(Color::rgba(
+                    255, 255, 255, 255,
+                ))));
+                gfx.dc.DrawTextLayout(
+                    Vector2 { X: 4.0, Y: 4.0 },
+                    &layout,
+                    &brush,
+                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+                gfx.dc.EndDraw(None, None).unwrap();
+                gfx.dc.SetTarget(None);
+                let read = gfx
+                    .dc
+                    .CreateBitmap(
+                        windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                            width: 48,
+                            height: 48,
+                        },
+                        None,
+                        0,
+                        &windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
+                            bitmapOptions:
+                                windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CPU_READ
+                                    | windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                            ..props
+                        },
+                    )
+                    .unwrap();
+                read.CopyFromBitmap(None, &bmp, None).unwrap();
+                let mapped = read
+                    .Map(windows::Win32::Graphics::Direct2D::D2D1_MAP_OPTIONS_READ)
+                    .unwrap();
+                let mut ink = 0usize;
+                let mut chromatic = 0usize;
+                for row in 0..48u32 {
+                    let line = std::slice::from_raw_parts(
+                        mapped.bits.add((row * mapped.pitch) as usize),
+                        48 * 4,
+                    );
+                    for px in line.as_chunks::<4>().0 {
+                        let (b, g, r) = (px[0], px[1], px[2]);
+                        if r < 245 || g < 245 || b < 245 {
+                            ink += 1;
+                        }
+                        if r.abs_diff(g) > 10 || g.abs_diff(b) > 10 || r.abs_diff(b) > 10 {
+                            chromatic += 1;
+                        }
+                    }
+                }
+                read.Unmap().unwrap();
+                (ink, chromatic)
+            }
+        };
+        let (ink, chromatic) = draw_counts("☑\u{FE0E}");
+        assert!(
+            ink > 20 && chromatic == 0,
+            "☑\\uFE0E: ink={ink}, chromatic={chromatic}"
+        );
+        let (ink, chromatic) = draw_counts("♥\u{FE0F}");
+        assert!(
+            ink > 20 && chromatic > 50,
+            "♥\\uFE0F: ink={ink}, chromatic={chromatic}"
+        );
     }
 }

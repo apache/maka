@@ -146,7 +146,7 @@ final class TouchTracker {
                     // The first real handler owns its feedback, as a text's
                     // pressable span under the finger owns its press.
                     if (mounter.handlesPress(id) || onLink(v, e)) break;
-                    if (mounter.hasPressFeedback(id) && !(v instanceof Box && ((Box) v).pointerEvents == 2)) {
+                    if (mounter.hasPressFeedback(id) && pointerEvents(v) != 2) {
                         Feedback f = new Feedback();
                         f.view = v;
                         f.press = new Pressable(v, mounter, id, true);
@@ -506,10 +506,18 @@ final class TouchTracker {
         return t;
     }
 
+    /** The `pointerEvents` of node view {@code v} (`Box`'s codes), 0 (auto) for the views that have none. */
+    static int pointerEvents(View v) {
+        if (v instanceof Box) return ((Box) v).pointerEvents;
+        if (v instanceof TextBox) return ((TextBox) v).pointerEvents;
+        if (v instanceof ImageBox) return ((ImageBox) v).pointerEvents;
+        if (v instanceof InputBox) return ((InputBox) v).pointerEvents;
+        return 0;
+    }
+
     /** The innermost node view that can take a touch at ({@code x}, {@code y}) of {@code v}. */
     static View deepest(View v, float x, float y) {
-        int pointerEvents = v instanceof Box ? ((Box) v).pointerEvents
-                : v instanceof InputBox ? ((InputBox) v).pointerEvents : 0;
+        int pointerEvents = pointerEvents(v);
         if (pointerEvents == 1 || v.getVisibility() != View.VISIBLE) return null;
         if (v instanceof ViewGroup && pointerEvents != 3) {
             ViewGroup g = (ViewGroup) v;

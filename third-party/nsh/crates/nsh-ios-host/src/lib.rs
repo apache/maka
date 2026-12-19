@@ -10,7 +10,9 @@
 //!   directory).
 //!
 //! - `--data-dir <dir>` keeps the apps' data there instead of the app's
-//!   data directory (`nsh test --target ios` gives each app a fresh one).
+//!   data directory (`nsh test --target ios` gives each app a fresh one);
+//!   a relative `<dir>` is in the host's temporary directory, as on a
+//!   physical device.
 //! - `--fps` logs the performance monitor's readings once a second
 //!   (`nsh run --fps`, `nsh test --fps`).
 //!
@@ -63,7 +65,18 @@ pub fn main() {
             "--fps" => fps = true,
             // Where apps keep their data (`nsh test --target ios` gives each
             // app a fresh one); the app's data directory otherwise.
-            "--data-dir" => support_dir = args.next().map(PathBuf::from),
+            // A relative one is in the host's temporary directory: a
+            // device's host has no path of the Mac's (`nsh test` on a
+            // physical device).
+            "--data-dir" => {
+                support_dir = args.next().map(PathBuf::from).map(|dir| {
+                    if dir.is_relative() {
+                        env::temp_dir().join(dir)
+                    } else {
+                        dir
+                    }
+                })
+            }
             // Foundation reads `-Key value` pairs as user defaults.
             other if other.starts_with('-') && !other.starts_with("--") => {
                 args.next();
@@ -117,7 +130,8 @@ fn load_package(
         trust.add_root(PublicKey::from_base64(&key).map_err(|e| e.to_string())?);
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let loaded = nsh_engine::load_package(&mut trust, &bytes, &state.join("packages"))?;
+    let host = nsh_platform_ios::host_profile();
+    let loaded = nsh_engine::load_package(&mut trust, &bytes, &state.join("packages"), &host)?;
     Ok((loaded.bundle, loaded.assets))
 }
 

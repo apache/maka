@@ -356,7 +356,7 @@ fn coverage_reports_no_counted_sources_and_writes_empty_lcov() {
             .lines()
             .filter(|line| line.contains(".nsh/coverage/lcov.info"))
             .collect::<Vec<_>>(),
-        ["✓ coverage: no source files counted (.nsh/coverage/lcov.info)"]
+        ["✓ Coverage: no source files counted (.nsh/coverage/lcov.info)"]
     );
     assert!(!stderr.contains("line coverage"), "{stderr}");
     assert_eq!(fs::read(root.join(".nsh/coverage/lcov.info")).unwrap(), b"");
@@ -456,7 +456,7 @@ fn run_gpui(nsh: &Path, root: &Path, cargo: &Path, target: &Path) -> Output {
 fn assert_built(output: &Output, target: &Path) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    assert!(stderr.contains("built"), "{stderr}");
+    assert!(stderr.contains("Built"), "{stderr}");
     assert!(target.join("launched").exists(), "{stderr}");
 }
 

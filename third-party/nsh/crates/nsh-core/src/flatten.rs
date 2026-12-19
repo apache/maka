@@ -11,10 +11,15 @@
 //! inserted under another `View` (real or flat), and the batch that creates
 //! it has no item about it other than `Create`, `Insert`, `Remove`,
 //! `Delete`, `Frame`, `Overflow` and `TreeOrder`. Anything else about a flat
-//! node in a later batch (a style, events, props, a command, a move under a
-//! parent that is not a `View`) promotes it first: its view is created and
-//! put in its place, and its real descendants move under it. Promotion is
-//! one way, and moves views: a platform keeps the focus of a moved view.
+//! node in a later batch (a style, events, props, a command) promotes it at
+//! the start of that batch: its view is created and put in its place at the
+//! frames of the batch before, and its real descendants move under it. The
+//! batch's own items follow, so the frames it changes move from where the
+//! views are, as one move each: under a layout animation a view moved after
+//! its frame started animating would lose that animation. A move under a
+//! parent that is not a `View` promotes the node where the move is.
+//! Promotion is one way, and moves views: a platform keeps the focus of a
+//! moved view.
 //!
 //! Hit testing needs nothing: a flat node has no handlers, so a press falls
 //! through to the host as it did through the container. Its `Overflow` area
@@ -105,6 +110,14 @@ impl Flattener {
             .collect();
         let items = std::mem::take(&mut batch.items);
         let mut out = Vec::with_capacity(items.len());
+        // Before the batch's own items (module docs).
+        for item in &items {
+            if let Some(id) = promoted_by(item)
+                && self.is_flat(id)
+            {
+                self.promote(id, &mut out);
+            }
+        }
         for item in items {
             self.apply(item, &flat, &deleting, &mut out);
         }
@@ -239,14 +252,8 @@ impl Flattener {
                 order.retain(|id| !self.is_flat(*id));
                 out.push(MountItem::TreeOrder(order));
             }
-            other => {
-                if let Some(id) = subject(&other)
-                    && self.is_flat(id)
-                {
-                    self.promote(id, out);
-                }
-                out.push(other);
-            }
+            // A flat node it names was promoted as the batch began.
+            other => out.push(other),
         }
     }
 
@@ -482,6 +489,21 @@ impl Flattener {
     }
 }
 
+/// The node an item promotes when that node is flat: the one it is about,
+/// unless the item is one a flat node takes (module docs).
+fn promoted_by(item: &MountItem) -> Option<NodeId> {
+    match item {
+        MountItem::Create { .. }
+        | MountItem::Insert { .. }
+        | MountItem::Remove { .. }
+        | MountItem::Delete { .. }
+        | MountItem::Frame { .. }
+        | MountItem::Overflow { .. }
+        | MountItem::TreeOrder(_) => None,
+        other => subject(other),
+    }
+}
+
 /// The view an item is about, for the items that name one.
 fn subject(item: &MountItem) -> Option<NodeId> {
     use MountItem as M;
@@ -492,6 +514,7 @@ fn subject(item: &MountItem) -> Option<NodeId> {
         | M::Remove { id }
         | M::Delete { id }
         | M::Frame { id, .. }
+        | M::FrameContent { id, .. }
         | M::Overflow { id, .. }
         | M::ViewStyle { id, .. }
         | M::Text { id, .. }

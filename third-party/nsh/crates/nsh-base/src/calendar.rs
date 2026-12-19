@@ -811,9 +811,11 @@ type Step = fn(NaiveDate, u32) -> Option<NaiveDate>;
 #[derive(Clone, Copy)]
 pub(crate) struct Grid {
     config: Config,
-    /// The value shown: the app's or the own one, and a half range the
-    /// user started.
-    pub(crate) shown: Signal<Date>,
+    /// The committed value: the app's controlled value, or the calendar's own.
+    value: Memo<Date>,
+    /// An in-progress half range (`!Date::is_complete`) held locally until
+    /// completed or replaced by a change to [`Grid::value`].
+    draft: Signal<Option<Date>>,
     view: Signal<Mode>,
     /// The first shown month (its first day).
     page: Signal<NaiveDate>,
@@ -866,7 +868,8 @@ impl Grid {
     /// page to it, as `CalendarState::set_date`).
     pub(crate) fn new(config: Config, value: impl Fn() -> Date + 'static) -> Self {
         let today = today();
-        let start = untracked(&value);
+        let value = computed(value);
+        let start = value.get_untracked();
         // Read once: the month is where the calendar starts, and the
         // header's turns are the user's from then on.
         let first = start
@@ -876,7 +879,8 @@ impl Grid {
         let shown_month = first.with_day(1).unwrap_or(first);
         let grid = Self {
             config,
-            shown: signal(start),
+            value,
+            draft: signal(None),
             view: signal(Mode::Day),
             page: signal(shown_month),
             year_page: signal(0),
@@ -899,11 +903,14 @@ impl Grid {
         };
         let first = stored(true);
         effect(move || {
-            let date = value();
+            let date = value.get();
             if first.replace(false) {
                 return;
             }
-            untracked(|| grid.show(date));
+            untracked(|| {
+                grid.draft.set(None);
+                grid.turn_to(date);
+            });
         });
         grid.light_stop();
         grid.ask_js();
@@ -945,9 +952,21 @@ impl Grid {
         self.lit_of(day).get() == Some(day)
     }
 
-    /// Shows `date` as the value and turns to its month.
-    pub(crate) fn show(self, date: Date) {
-        self.shown.set(date);
+    /// The value shown on the grid (tracked): an in-progress half range, else
+    /// the committed value.
+    fn shown(self) -> Date {
+        self.draft.get().unwrap_or_else(|| self.value.get())
+    }
+
+    /// Untracked [`Grid::shown`].
+    fn shown_untracked(self) -> Date {
+        self.draft
+            .get_untracked()
+            .unwrap_or_else(|| self.value.get_untracked())
+    }
+
+    /// Turns the calendar to `date`'s month when it has one.
+    fn turn_to(self, date: Date) {
         if let Some(start) = date.start() {
             self.page.set(start.with_day(1).unwrap_or(start));
         }
@@ -957,11 +976,18 @@ impl Grid {
         self.config.number_of_months.get().max(1)
     }
 
+    /// The effective `[start, end)` year range, falling back to the default
+    /// 100-year span when unset or degenerate (`start >= end`) so callers can
+    /// rely on `start < end` and `end > i32::MIN`.
     fn years(self) -> YearRange {
-        self.config.year_range.get().unwrap_or(YearRange {
-            start: self.today.year() - 50,
-            end: self.today.year() + 50,
-        })
+        self.config
+            .year_range
+            .get()
+            .filter(|r| r.start < r.end)
+            .unwrap_or(YearRange {
+                start: self.today.year() - 50,
+                end: self.today.year() + 50,
+            })
     }
 
     /// Whether `date` cannot be picked (tracked).
@@ -1033,9 +1059,23 @@ impl Grid {
         if untracked(|| self.disabled(day)) {
             return;
         }
-        let next = self.shown.get_untracked().picked(day);
-        self.show(next);
-        changed(next);
+        let next = self.shown_untracked().picked(day);
+        if !next.is_complete() {
+            self.draft.set(Some(next));
+            self.turn_to(next);
+            changed(next);
+            return;
+        }
+        batch(|| {
+            // Re-picking the already-committed date from an outside cell leaves
+            // `value` unchanged so the value effect does not turn: turn here
+            // before `changed` can close and dispose a DatePicker popup.
+            if self.value.get_untracked() == next {
+                self.turn_to(next);
+            }
+            self.draft.set(None);
+            changed(next);
+        });
     }
 
     /// The days are on screen: their month is shown.
@@ -1058,8 +1098,8 @@ impl Grid {
             return day;
         }
         let day = self
-            .shown
-            .with(|v| v.start())
+            .shown()
+            .start()
             .filter(shown)
             .or(Some(self.today).filter(shown))
             .unwrap_or(page);
@@ -2210,7 +2250,8 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
     // changes the states of those it changed only.
     let marks = computed(move || {
         let date = date.get();
-        grid.shown.with(|v| Marks::of(v, date, || grid.reach.get()))
+        let shown = grid.shown();
+        Marks::of(&shown, date, || grid.reach.get())
     });
     let entry = computed(move || {
         let (date, page) = (date.get(), page.get());
@@ -2493,7 +2534,7 @@ mod tests {
 
     fn grid_for_stop(
         today: NaiveDate,
-        shown: Date,
+        shown: Signal<Date>,
         page: NaiveDate,
         months: Signal<u32>,
         disabled_matcher: Signal<Option<Matcher>>,
@@ -2520,7 +2561,8 @@ mod tests {
         };
         let grid = Grid {
             config,
-            shown: signal(shown),
+            value: computed(move || shown.get()),
+            draft: signal(None),
             view: signal(Mode::Day),
             page: signal(page),
             year_page: signal(0),
@@ -2549,17 +2591,12 @@ mod tests {
     fn stop_ignores_stale_cursor_outside_shown_months() {
         let runtime = Runtime::default();
         let _entered = runtime.enter();
-        let (owner, (grid, months, disabled)) = create_root(|| {
+        let (owner, (grid, shown, months, disabled)) = create_root(|| {
+            let shown = signal(d(2026, 10, 15).into());
             let months = signal(1_u32);
             let disabled = signal(None::<Matcher>);
-            let grid = grid_for_stop(
-                d(2026, 10, 28),
-                d(2026, 10, 15).into(),
-                d(2026, 10, 1),
-                months,
-                disabled,
-            );
-            (grid, months, disabled)
+            let grid = grid_for_stop(d(2026, 10, 28), shown, d(2026, 10, 1), months, disabled);
+            (grid, shown, months, disabled)
         });
         assert_eq!(grid.stop(), d(2026, 10, 15));
         assert!(grid.is_stop(d(2026, 10, 15)));
@@ -2572,7 +2609,8 @@ mod tests {
 
         // Controlled value changes to another month while `cursor` still holds
         // the old month's day: the Tab stop moves to the new month's selected day.
-        grid.show(d(2026, 12, 10).into());
+        shown.set(d(2026, 12, 10).into());
+        grid.turn_to(d(2026, 12, 10).into());
         assert_eq!(grid.stop(), d(2026, 12, 10));
         assert!(grid.is_stop(d(2026, 12, 10)));
         assert!(!grid.is_stop(d(2026, 10, 20)));
@@ -2588,7 +2626,7 @@ mod tests {
         // shown range and moves the stop back to the remaining shown month.
         disabled.set(None);
         months.set(2);
-        grid.shown.set(Date::Single(None));
+        shown.set(Date::Single(None));
         grid.page.set(d(2026, 10, 1));
         grid.cursor.set(Some(d(2026, 11, 15)));
         assert_eq!(grid.stop(), d(2026, 11, 15));
@@ -2605,17 +2643,12 @@ mod tests {
     fn stop_ignores_disabled_cursor_and_tracks_matcher_updates() {
         let runtime = Runtime::default();
         let _entered = runtime.enter();
-        let (owner, (grid, disabled)) = create_root(|| {
+        let (owner, (grid, shown, disabled)) = create_root(|| {
+            let shown = signal(d(2026, 10, 15).into());
             let months = signal(1_u32);
             let disabled = signal(None::<Matcher>);
-            let grid = grid_for_stop(
-                d(2026, 10, 28),
-                d(2026, 10, 15).into(),
-                d(2026, 10, 1),
-                months,
-                disabled,
-            );
-            (grid, disabled)
+            let grid = grid_for_stop(d(2026, 10, 28), shown, d(2026, 10, 1), months, disabled);
+            (grid, shown, disabled)
         });
         grid.cursor.set(Some(d(2026, 10, 20)));
         assert_eq!(grid.stop(), d(2026, 10, 20));
@@ -2637,7 +2670,7 @@ mod tests {
         // Disabling the focused today via a custom predicate moves the stop to
         // the next enabled day.
         disabled.set(None);
-        grid.shown.set(Date::Single(None));
+        shown.set(Date::Single(None));
         grid.cursor.set(Some(d(2026, 10, 28)));
         assert_eq!(grid.stop(), d(2026, 10, 28));
         assert!(grid.is_stop(d(2026, 10, 28)));
@@ -2656,7 +2689,7 @@ mod tests {
         let (owner, grid) = create_root(|| {
             grid_for_stop(
                 d(2026, 10, 28),
-                Date::Single(None),
+                signal(Date::Single(None)),
                 d(2026, 10, 1),
                 signal(1_u32),
                 signal(None::<Matcher>),

@@ -1,8 +1,8 @@
 ---
 title: 网页视图与视频
 description: 用 WebView 显示网页、用 Video 播放视频：来源、页面与应用之间的消息、导航、播放控制、ref 以及能力声明。
-order: 45
-group: ui
+order: 80
+group: interaction
 ---
 
 # 网页视图与视频
@@ -503,6 +503,12 @@ function Preview(props: { url: string }) {
   );
 }
 ```
+
+### 检查页面
+
+应用在开发宿主（`nsh run`、`nsh dev`）里运行时，页面可以用网页引擎的开发者工具检查：Windows 上按 F12 或用右键菜单的「检查」，macOS
+（13.3 起）和 iOS（16.4 起）用 Safari 的「开发」菜单，Linux 用右键菜单的「检查元素」，Android 用 `chrome://inspect`。打包后的应用，
+页面不能被检查，已登录页面的 cookie、存储和脚本，以及它与应用之间的桥，用户都碰不到。
 
 ### 页面的进程结束时
 

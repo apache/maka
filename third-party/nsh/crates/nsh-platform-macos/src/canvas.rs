@@ -57,7 +57,7 @@ use objc2_core_graphics::{
     CGBlendMode, CGColor, CGContext, CGGradient, CGGradientDrawingOptions, CGImage, CGLayer,
     CGLineCap, CGLineJoin, CGMutablePath, CGPath, CGTextDrawingMode,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 mod lines;
 mod offscreen;
@@ -90,6 +90,8 @@ pub(crate) struct CanvasState {
     /// The images the drawing names, by URI: `None` while loading (or
     /// when they failed to load).
     images: FxHashMap<Arc<str>, Option<CanvasBitmap>>,
+    /// Those of `images` that failed to load.
+    failed: FxHashSet<Arc<str>>,
     /// The parts of `images` that `drawImage`s with a source rectangle
     /// draw ([`ImageParts`]).
     parts: RefCell<ImageParts>,
@@ -241,7 +243,12 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
             let image = match result {
                 Ok(image) => image,
                 Err(e) => {
-                    log::warn!("canvas: {e}");
+                    log::warn!("canvas: image `{key}` failed: {e}");
+                    if let Some(c) = view.state_mut().canvas.as_mut()
+                        && c.images.contains_key(&key)
+                    {
+                        c.failed.insert(key);
+                    }
                     return;
                 }
             };
@@ -264,6 +271,16 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
     }
     // The mounter draws it, when it shows.
     view.restyle();
+}
+
+/// The bitmaps `canvas`'s drawing names that are still loading, by URI.
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn loading(canvas: &CanvasState) -> impl Iterator<Item = String> + '_ {
+    canvas
+        .images
+        .iter()
+        .filter(|(uri, image)| image.is_none() && !canvas.failed.contains(*uri))
+        .map(|(uri, _)| uri.to_string())
 }
 
 /// Animated value slots changed (`(slot, value)`, every bound slot on each
@@ -408,6 +425,7 @@ impl CanvasState {
         self.images
             .retain(|uri, _| drawing.images().any(|i| &i.uri == uri));
         let images = &self.images;
+        self.failed.retain(|uri| images.contains_key(uri));
         self.parts.get_mut().retain(|whole| {
             images
                 .values()
@@ -1973,6 +1991,16 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn loading_leaves_out_loaded_and_failed_bitmaps() {
+        let mut canvas = CanvasState::default();
+        for uri in ["asset:/loading.png", "asset:/failed.png"] {
+            canvas.images.insert(uri.into(), None);
+        }
+        canvas.failed.insert("asset:/failed.png".into());
+        assert_eq!(loading(&canvas).collect::<Vec<_>>(), ["asset:/loading.png"]);
+    }
 
     /// A sparkline as the Stocks demo draws it: a gradient fill, faded in
     /// by `destination-out`, a stroke, then a pulsing ring (slots 0 and 1).

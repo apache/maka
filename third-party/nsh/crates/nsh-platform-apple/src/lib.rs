@@ -31,6 +31,12 @@ pub mod core_text;
 #[doc(hidden)]
 pub mod generations;
 pub mod handoff;
+// Keeping every window of an AppKit app off the screen while it draws, for
+// the macOS and GPUI development hosts' `--headless`, no API of apps': hidden
+// from the docs, so it stays out of what NSH keeps compatible.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub mod headless;
 // Which images of a decoded file the macOS and iOS backends show, no API of
 // apps': hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
@@ -40,6 +46,13 @@ pub mod image_source;
 // it stays out of what NSH keeps compatible.
 #[doc(hidden)]
 pub mod layer_reach;
+// The user's short date format behind `localeSettings()`'s
+// `shortDatePattern`, read by the backends' environments, no API of apps':
+// hidden from the docs, so it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod locale;
+#[doc(hidden)]
+pub mod media_session;
 // The path monitor and the cellular data permission behind `network()`,
 // read by the backends' environments, no API of apps': hidden from the
 // docs, so it stays out of what NSH keeps compatible.

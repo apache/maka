@@ -3,9 +3,10 @@
 //! in a borderless panel of its own, a child window of the window it
 //! belongs to, as the system's menus show over the screen.
 //!
-//! The core places these overlays in the visible area of the window's
-//! screen, in its root view's coordinates ([`sync`] gives it as each batch
-//! ends and as the window moves, [`window_moved`]). The overlay's `NSView`
+//! The core places these overlays in the part of the window's screen that
+//! nothing of the system's covers at the window's level ([`overlay_area`]),
+//! in its root view's coordinates ([`sync`] gives it as each batch ends and
+//! as the window moves, [`window_moved`]). The overlay's `NSView`
 //! moves into the panel's [`PopupHost`], whose bounds start at the panel's
 //! place in the root view's coordinates, so the overlay's frame (the
 //! core's, relative to the root view) stays as it is; its logical parent
@@ -47,10 +48,11 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSBackingStoreType, NSColor, NSEvent, NSEventMask,
-    NSPanel, NSResponder, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
+    NSPanel, NSResponder, NSScreen, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowLevel, NSWindowOrderingMode, NSWindowStyleMask,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
+use objc2_core_graphics::{kCGDockWindowLevel, kCGMainMenuWindowLevel};
+use objc2_foundation::{NSEdgeInsets, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
 
 use crate::{surface::Surface, view::NshView};
 
@@ -115,6 +117,9 @@ pub(crate) fn sync(surface: &Surface) {
             && shows_beyond(&popup.view);
         if keep {
             place(&popup);
+            if NSEvent::pressedMouseButtons() == 0 {
+                sync_pointer(&popup, NSEvent::mouseLocation());
+            }
         } else {
             close(&popup);
             adoption_changed = true;
@@ -156,8 +161,8 @@ fn shows_beyond(view: &NshView) -> bool {
     s.props().beyond_root && s.props().overlay_anchor.is_some() && !s.style().hidden
 }
 
-/// Gives each root view the visible area of its window's screen, in its
-/// coordinates (none while it has no screen).
+/// Gives each root view the area of its window's screen its overlays show
+/// in ([`work_area`]), in its coordinates (none while it has no screen).
 fn tell_areas(surface: &Surface, roots: &[NshView]) {
     let mut areas = surface.popups.areas.borrow_mut();
     let ids: Vec<NodeId> = roots.iter().map(NshView::id).collect();
@@ -176,17 +181,59 @@ fn tell_areas(surface: &Surface, roots: &[NshView]) {
     }
 }
 
-/// The visible area (the menu bar and the Dock left out) of the screen
-/// `root`'s window is on, in `root`'s coordinates.
+/// The area of the screen `root`'s window is on that its overlays show in
+/// at the window's level ([`overlay_area`]), in `root`'s coordinates.
 fn work_area(root: &NshView) -> Option<Bounds<Points>> {
     let window = root.ns().window()?;
     let screen = window.screen()?;
-    let in_window = window.convertRectFromScreen(screen.visibleFrame());
+    let area = overlay_area(
+        screen.frame(),
+        screen.visibleFrame(),
+        screen.safeAreaInsets(),
+        nsh_platform_apple::headless::shown_level(window.level()),
+    );
+    let in_window = window.convertRectFromScreen(area);
     let r = root.ns().convertRect_fromView(in_window, None);
     Some(Bounds::new(
         point(Points(r.origin.x as f32), Points(r.origin.y as f32)),
         nsh_core::Size::new(Points(r.size.width as f32), Points(r.size.height as f32)),
     ))
+}
+
+/// The part of a screen of `frame` that a window at `level` shows its
+/// overlays in, in screen coordinates. The menu bar and the Dock, which the
+/// screen's `visible` frame leaves out (the menu bar at its top, the Dock
+/// at its bottom, left or right), are drawn over the windows up to their
+/// levels, so those windows' overlays stay clear of them. A window above
+/// the Dock (`aboveDock`, `screenSaver`, or a level its app gave it) is
+/// drawn over it, as an overlay of the window is: there its overlays reach
+/// the screen's edge, so a tooltip of a button over the Dock stays next to
+/// the button. Above the menu bar too, they reach the screen's top, less
+/// what the camera housing takes (`safe`, the screen's safe area).
+fn overlay_area(
+    frame: NSRect,
+    visible: NSRect,
+    safe: NSEdgeInsets,
+    level: NSWindowLevel,
+) -> NSRect {
+    let edges = |r: NSRect| {
+        let (x, y) = (r.origin.x, r.origin.y);
+        (x, y, x + r.size.width, y + r.size.height)
+    };
+    let (mut left, mut bottom, mut right, mut top) = edges(visible);
+    let (frame_left, frame_bottom, frame_right, frame_top) = edges(frame);
+    if level > kCGDockWindowLevel as NSWindowLevel {
+        left = frame_left + safe.left;
+        bottom = frame_bottom + safe.bottom;
+        right = frame_right - safe.right;
+    }
+    if level > kCGMainMenuWindowLevel as NSWindowLevel {
+        top = frame_top - safe.top;
+    }
+    NSRect::new(
+        NSPoint::new(left, bottom),
+        NSSize::new((right - left).max(0.0), (top - bottom).max(0.0)),
+    )
 }
 
 fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
@@ -253,6 +300,7 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
     OPEN.with_borrow_mut(|o| o.push(popup.clone()));
     REFOCUSING.set(focused.is_some());
     place(&popup);
+    sync_pointer(&popup, NSEvent::mouseLocation());
     // A child window stays above its parent and moves with it.
     // SAFETY: both windows are AppKit's, alive while this runs.
     unsafe {
@@ -335,12 +383,15 @@ fn close(popup: &Rc<Popup>) {
 /// it, the overlay's view into it.
 fn place(popup: &Popup) {
     let frame = popup.view.state().frame;
-    let (mx, my) = margin(&popup.view);
+    let [left, top, right, bottom] = margin(&popup.view);
     let area = NSRect::new(
-        NSPoint::new(frame.origin.x.0 as f64 - mx, frame.origin.y.0 as f64 - my),
+        NSPoint::new(
+            frame.origin.x.0 as f64 - left,
+            frame.origin.y.0 as f64 - top,
+        ),
         NSSize::new(
-            frame.size.width.0 as f64 + mx * 2.0,
-            frame.size.height.0 as f64 + my * 2.0,
+            frame.size.width.0 as f64 + left + right,
+            frame.size.height.0 as f64 + top + bottom,
         ),
     );
     let in_window = popup.root.ns().convertRect_toView(area, None);
@@ -376,21 +427,24 @@ fn is_panel(panel: &NSPanel, window: &NSWindow) -> bool {
     std::ptr::eq(panel, window)
 }
 
-/// The room around overlay `view`'s frame its panel has on each axis: what
-/// it and its views draw past that frame (their shadows and outlines: a
-/// menu's card, inside the overlay, draws the shadow), and room for motion.
-fn margin(view: &NshView) -> (f64, f64) {
+/// The room around overlay `view`'s frame its panel has on each side,
+/// `[left, top, right, bottom]`: what it and its views draw past that side
+/// (their shadows and outlines: a menu's card, inside the overlay, draws the
+/// shadow), and room for motion.
+fn margin(view: &NshView) -> [f64; 4] {
     let (w, h) = {
         let s = view.state();
         (s.frame.size.width.0, s.frame.size.height.0)
     };
-    let [left, top, right, bottom] = drawn(view);
-    let x = (-left).max(right - w).max(0.0);
-    let y = (-top).max(bottom - h).max(0.0);
-    (
-        (x as f64 + MOTION_ROOM).ceil(),
-        (y as f64 + MOTION_ROOM).ceil(),
-    )
+    sides(drawn(view), w, h)
+}
+
+/// The room past each side of a `w` × `h` frame for what draws over
+/// `drawn` (`[left, top, right, bottom]` in the frame's coordinates), and
+/// for motion.
+fn sides(drawn: [f32; 4], w: f32, h: f32) -> [f64; 4] {
+    let [left, top, right, bottom] = drawn;
+    [-left, -top, right - w, bottom - h].map(|past| (past.max(0.0) as f64 + MOTION_ROOM).ceil())
 }
 
 /// What `view` and its shown views draw, `[left, top, right, bottom]` in
@@ -521,6 +575,16 @@ pub(crate) fn panel_is_key(window: &NSWindow) -> bool {
     })
 }
 
+/// Whether one of `window`'s overlay panels is key or is taking key focus via
+/// [`make_first_responder`] (where AppKit resigns `window` before marking the
+/// panel key).
+pub(crate) fn panel_owns_key(window: &NSWindow) -> bool {
+    OPEN.with_borrow(|o| {
+        o.iter()
+            .any(|p| &*p.owner == window && (p.panel.isKeyWindow() || p.focused.get()))
+    })
+}
+
 /// The panel `panel` became the key window or stopped being it: its
 /// window's state (`focused`) follows.
 fn key_changed(panel: &NSWindow) {
@@ -546,7 +610,14 @@ fn key_changed(panel: &NSWindow) {
 /// without a view, the one holding it now), which becomes the key window
 /// when the group has the keyboard. The window the focus leaves gives its
 /// first responder up, so the view that had it hears its blur first.
+/// Native components hear the move ([`crate::native::responder_changed`]).
 pub(crate) fn make_first_responder(window: &NSWindow, responder: Option<&NSResponder>) -> bool {
+    let moved = move_first_responder(window, responder);
+    crate::native::responder_changed(window);
+    moved
+}
+
+fn move_first_responder(window: &NSWindow, responder: Option<&NSResponder>) -> bool {
     if OPEN.with_borrow(Vec::is_empty) {
         return window.makeFirstResponder(responder);
     }
@@ -670,6 +741,16 @@ fn is_press(e: &NSEvent) -> bool {
     )
 }
 
+/// Keeps `popup`'s panel click-through everywhere its overlay cannot take the
+/// pointer (its shadow/motion margin, or the entire panel for a
+/// `pointerEvents: none` overlay such as a `Tooltip`).
+fn sync_pointer(popup: &Popup, at: NSPoint) {
+    let takes = takes_pointer(popup, at);
+    if popup.panel.ignoresMouseEvents() == takes {
+        popup.panel.setIgnoresMouseEvents(!takes);
+    }
+}
+
 /// Each panel takes the pointer only over its overlay's frame. Not while a
 /// button is held: the press stays with the window it went to.
 fn follow() {
@@ -679,17 +760,16 @@ fn follow() {
     let at = NSEvent::mouseLocation();
     let open: Vec<Rc<Popup>> = OPEN.with_borrow(|o| o.clone());
     for popup in open {
-        let takes = takes_pointer(&popup, at);
-        if popup.panel.ignoresMouseEvents() == takes {
-            popup.panel.setIgnoresMouseEvents(!takes);
-        }
+        sync_pointer(&popup, at);
     }
 }
 
 /// Whether `popup`'s panel takes the pointer at `at` (screen points): over
-/// its overlay's frame, not only its shadow.
+/// its overlay's frame, not only its shadow, and only while the overlay can
+/// receive pointer events (never for `pointerEvents: none` overlays such as
+/// tooltips).
 fn takes_pointer(popup: &Popup, at: NSPoint) -> bool {
-    if popup.view.state().props().pointer_events == nsh_core::PointerEvents::None {
+    if !popup.view.can_target() {
         return false;
     }
     let p = popup
@@ -810,6 +890,16 @@ define_class!(
     unsafe impl NSObjectProtocol for PopupPanel {}
 
     impl PopupPanel {
+        /// The panel stays where [`place`] puts it. The overlay inside is
+        /// already kept in its window's overlay area ([`overlay_area`]);
+        /// only the clear room around it for shadows and motion may cross
+        /// the menu bar, and AppKit's constraint would move the whole panel,
+        /// the overlay with it, down off its anchor (#6657).
+        #[unsafe(method(constrainFrameRect:toScreen:))]
+        fn constrain_frame_rect(&self, frame: NSRect, _screen: Option<&NSScreen>) -> NSRect {
+            frame
+        }
+
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key_window(&self) -> bool {
             true
@@ -967,8 +1057,12 @@ define_class!(
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, event: &NSEvent) {
             // Over the window again, or elsewhere: the window's own
-            // tracking tells which.
-            self.forward(sel!(mouseExited:), event);
+            // tracking tells which. Click-through overlays (`pointerEvents: none`,
+            // such as tooltips) never take the pointer from the root, so AppKit's
+            // tracking-area exit must not clear the root's hover.
+            if self.can_target_overlay() {
+                self.forward(sel!(mouseExited:), event);
+            }
         }
 
         #[unsafe(method(cursorUpdate:))]
@@ -1056,6 +1150,15 @@ impl PopupHost {
         self.window().is_some_and(|w| w.ignoresMouseEvents())
     }
 
+    /// Whether this host's overlay can receive pointer events (`false` for
+    /// click-through overlays such as tooltips).
+    fn can_target_overlay(&self) -> bool {
+        OPEN.with_borrow(|o| {
+            o.iter()
+                .any(|p| std::ptr::eq(&*p.host, self) && p.view.can_target())
+        })
+    }
+
     /// What takes a press at `point` (in the panel's frame view): a hosted
     /// AppKit view of the overlay that nsh's picking lands on, else the
     /// host, which hands it to the root view.
@@ -1103,4 +1206,111 @@ pub(crate) fn clear(surface: &Surface) {
     }
     surface.popups.areas.borrow_mut().clear();
     follow_while_open();
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_app_kit::{
+        NSFloatingWindowLevel, NSNormalWindowLevel, NSScreenSaverWindowLevel, NSStatusWindowLevel,
+    };
+
+    use super::*;
+
+    /// A card's `0 12px 32px` shadow (blur reaching 1.5 × 32 = 48) leaves
+    /// its overlay by 36 above and 60 below: the panel's room above stays
+    /// 36 + motion, not the 60 below, so it crosses the menu bar less often
+    /// (#6657).
+    #[test]
+    fn a_downward_shadow_widens_the_room_below_only() {
+        let (w, h) = (200.0, 100.0);
+        let drawn = [-48.0, 12.0 - 48.0, w + 48.0, h + 12.0 + 48.0];
+        assert_eq!(sides(drawn, w, h), [60.0, 48.0, 60.0, 72.0]);
+    }
+
+    #[test]
+    fn an_overlay_drawing_nothing_past_its_frame_keeps_the_motion_room() {
+        assert_eq!(
+            sides([0.0, 0.0, 200.0, 100.0], 200.0, 100.0),
+            [MOTION_ROOM; 4]
+        );
+    }
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
+        NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+    }
+
+    fn insets(top: f64) -> NSEdgeInsets {
+        NSEdgeInsets {
+            top,
+            left: 0.0,
+            bottom: 0.0,
+            right: 0.0,
+        }
+    }
+
+    /// A 1512 × 982 screen, as its frame and its visible frame: the menu
+    /// bar's 24 points at its top and a Dock of 70 at its bottom left out.
+    fn screen() -> (NSRect, NSRect) {
+        (
+            rect(0.0, 0.0, 1512.0, 982.0),
+            rect(0.0, 70.0, 1512.0, 888.0),
+        )
+    }
+
+    #[test]
+    fn windows_up_to_the_docks_level_keep_their_overlays_clear_of_the_dock_and_the_menu_bar() {
+        for level in [
+            NSNormalWindowLevel,
+            NSFloatingWindowLevel,
+            kCGDockWindowLevel as NSWindowLevel,
+        ] {
+            let (frame, visible) = screen();
+            let area = overlay_area(frame, visible, insets(0.0), level);
+            assert_eq!(area, visible, "level {level}");
+        }
+    }
+
+    #[test]
+    fn a_window_above_the_dock_and_the_menu_bar_shows_its_overlays_on_the_whole_screen() {
+        for level in [NSStatusWindowLevel, NSScreenSaverWindowLevel, 1001] {
+            let (frame, visible) = screen();
+            let area = overlay_area(frame, visible, insets(0.0), level);
+            assert_eq!(area, frame, "level {level}");
+        }
+    }
+
+    /// The menu bar is drawn over a window between the Dock's level and its
+    /// own: the Dock's side reaches the screen's edge, the top does not.
+    #[test]
+    fn a_window_above_the_dock_only_keeps_clear_of_the_menu_bar() {
+        for level in [
+            kCGDockWindowLevel as NSWindowLevel + 1,
+            kCGMainMenuWindowLevel as NSWindowLevel,
+        ] {
+            let (frame, visible) = screen();
+            let area = overlay_area(frame, visible, insets(0.0), level);
+            assert_eq!(area, rect(0.0, 0.0, 1512.0, 958.0), "level {level}");
+        }
+    }
+
+    /// The camera housing's strip stays out of the area of a window above
+    /// the menu bar.
+    #[test]
+    fn a_notch_stays_out_of_a_window_above_the_menu_bars_area() {
+        let frame = rect(0.0, 0.0, 1512.0, 982.0);
+        let visible = rect(0.0, 70.0, 1512.0, 875.0);
+        let area = overlay_area(frame, visible, insets(37.0), NSStatusWindowLevel);
+        assert_eq!(area, rect(0.0, 0.0, 1512.0, 945.0));
+    }
+
+    /// A Dock on the left of a screen right of the main one, lower than it.
+    #[test]
+    fn a_dock_on_a_side_of_another_screen_is_left_out_only_below_its_level() {
+        let frame = rect(1512.0, -200.0, 1920.0, 1080.0);
+        let visible = rect(1576.0, -200.0, 1856.0, 1055.0);
+        let normal = overlay_area(frame, visible, insets(0.0), NSNormalWindowLevel);
+        assert_eq!(normal, visible);
+        let above = overlay_area(frame, visible, insets(0.0), NSStatusWindowLevel);
+        assert_eq!(above, frame);
+    }
 }

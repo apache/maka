@@ -481,6 +481,17 @@ final class InputBox extends FrameLayout implements Node {
         return text.toString();
     }
 
+    /**
+     * {@code type} on the field. A number type gets {@link NumberKeys} rather than TextView's own listener, which
+     * drops a decimal comma (#6271).
+     */
+    private void setInputType(int type) {
+        edit.setInputType(type);
+        if ((type & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_NUMBER) {
+            edit.setKeyListener(new NumberKeys(type, edit.getTextLocale()));
+        }
+    }
+
     void configure(float fontSizeDp, int weight, boolean italic, int color, String family, float letterSpacingDp,
                    int align, String placeholder, boolean hasPlaceholderColor, int placeholderColor,
                    boolean secure, int keyboard, int returnKey, int capitalize, boolean autoCorrect,
@@ -537,7 +548,7 @@ final class InputBox extends FrameLayout implements Node {
         // transformation (the text would show).
         edit.setSingleLine(!multiline);
         if (multiline) edit.setMaxLines(Integer.MAX_VALUE);
-        edit.setInputType(type);
+        setInputType(type);
         // After the input type: password types reset the typeface to monospace.
         edit.setTypeface(TextLayouts.typeface(family, weight, italic));
         edit.setFontFeatureSettings(fontFeatures);
@@ -579,7 +590,7 @@ final class InputBox extends FrameLayout implements Node {
                     edit.setTextIsSelectable(true);
                 } else {
                     edit.setTextIsSelectable(false);
-                    edit.setInputType(type);
+                    setInputType(type);
                     // As above: a password type set again resets the typeface.
                     edit.setTypeface(TextLayouts.typeface(family, weight, italic));
                     edit.setMovementMethod(ArrowKeyMovementMethod.getInstance());
@@ -610,7 +621,7 @@ final class InputBox extends FrameLayout implements Node {
         // TextView's own `selectAllOnFocus`: any focus (a tap, a key, `requestFocus`) selects the text; a tap that
         // focuses keeps that selection rather than placing the caret, and one on the focused field places it.
         edit.setSelectAllOnFocus(selectOnFocus);
-        edit.setHighlightColor(hasSelectionColor ? (selectionColor & 0x00ffffff) | 0x55000000 : 0x5533b5e5);
+        edit.setHighlightColor(hasSelectionColor ? TextBox.highlightColor(selectionColor) : 0x5533b5e5);
         tintHandles(hasSelectionColor ? selectionColor : null);
         boolean first = !configured;
         configured = true;
@@ -643,7 +654,7 @@ final class InputBox extends FrameLayout implements Node {
             // the others still take the color.
             if (d == null) continue;
             d = d.mutate();
-            if (color != null) d.setTint(color);
+            if (color != null) d.setTint(SelectionColors.handle(color));
             if (i == 0) edit.setTextSelectHandleLeft(d);
             else if (i == 1) edit.setTextSelectHandleRight(d);
             else edit.setTextSelectHandle(d);

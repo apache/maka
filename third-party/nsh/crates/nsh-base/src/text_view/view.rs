@@ -16,7 +16,7 @@ use nsh_core::{
         PropError, Reactive, Renderer, Ret, ScrollIntent, StyleRefinement, TsTypes, ViewableItems,
         desktop::{MenuItem, popup_menu_at},
     },
-    geometry::{Length, Percentage},
+    geometry::{Edges, Length, Percentage},
     keymap::Modifiers,
     prelude::*,
 };
@@ -111,7 +111,9 @@ pub struct TextViewProps {
     /// does) and `{ id: "copyLink" }` (copies its URL), shown over a link;
     /// `{ id: "copy" }`, the platform's Copy of the selection. Other ids are
     /// the app's, shown everywhere in the view. Every choice is reported
-    /// (`onContextMenuSelect`). A `label` replaces a built-in item's own.
+    /// (`onContextMenuSelect`). A `label` replaces a built-in item's own;
+    /// `linkSchemes` restricts an item to links with one of those schemes,
+    /// `"path"` matching paths.
     /// The default is the link's two items; `[]` leaves every right click
     /// to the platform. Whether the text outside links listens (an item
     /// that is not a link's) is read when the view is made.
@@ -298,6 +300,10 @@ pub struct TextViewMenuItem {
     /// link-only.
     #[prop(default)]
     pub link_only: bool,
+    /// Restricts this item to links with one of these URI schemes.
+    /// `"path"` matches links without a scheme, including Windows drive paths.
+    #[prop(skip_none)]
+    pub link_schemes: Option<Vec<SharedString>>,
 }
 
 impl TextViewMenuItem {
@@ -314,6 +320,7 @@ impl TextViewMenuItem {
             id: id.into(),
             label: None,
             link_only: false,
+            link_schemes: None,
         }
     }
 
@@ -333,6 +340,35 @@ impl TextViewMenuItem {
     /// Whether this item appears only when right-clicking a link.
     fn of_link(&self) -> bool {
         self.link_only || self.id == Self::OPEN_LINK || self.id == Self::COPY_LINK
+    }
+
+    fn visible_for(&self, url: Option<&str>) -> bool {
+        let Some(schemes) = &self.link_schemes else {
+            return url.is_some() || !self.of_link();
+        };
+        let Some(url) = url.map(str::trim) else {
+            return false;
+        };
+        if url.is_empty() || url.starts_with(['#', '?']) {
+            return false;
+        }
+        // `None`: a path (no scheme), matched by `"path"`.
+        let scheme = match url.split_once(':') {
+            Some((drive, tail)) if drive.len() == 1 && tail.starts_with(['/', '\\']) => None,
+            Some((name, _))
+                if name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
+            {
+                Some(name)
+            }
+            _ => None,
+        };
+        schemes.iter().any(|s| match scheme {
+            Some(scheme) => s.as_ref() != "path" && s.eq_ignore_ascii_case(scheme),
+            None => s.as_ref() == "path",
+        })
     }
 }
 
@@ -903,7 +939,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     let has_text_menu = computed(move || {
         props
             .context_menu
-            .with(|items| items.iter().any(|item| !item.of_link()))
+            .with(|items| items.iter().any(|item| item.visible_for(None)))
     });
     dynamic(move || {
         parsed.track_source();
@@ -3636,6 +3672,10 @@ impl Cx {
             })
             .into_element()
         };
+        // The button looks 24 x 24; its press area reaches the
+        // accessibility floor around it: 44 points on touch, 28 for a
+        // pointer. Slop never takes a press from a neighbor's frame.
+        let slop = px(if is_desktop() { 2.0 } else { 10.0 });
         view()
             .flex_row()
             .gap(px(4.0))
@@ -3643,6 +3683,7 @@ impl Cx {
             .h(px(24.0))
             .px(px(5.0))
             .rounded(px(6.0))
+            .hit_slop(Edges::all(slop))
             .items_center()
             .justify_center()
             .hover(|s| s.bg(theme().foreground.opacity(0.08)))
@@ -4457,31 +4498,25 @@ impl Cx {
             AccessibilityRole::ImageButton
         };
         if let Some(render) = &self.render_image {
-            // The renderer names its controls. Grouping them under the alt text hides them from screen readers.
             let el = render.render(format!("image:{key}"), InContext(image.clone(), context));
-            if let ImageFlow::Block(width) = flow {
-                return view()
-                    .w(move || width.get())
-                    .items_start()
-                    .when(is_link, |v| {
-                        v.role(role)
-                            .focusable(true)
-                            .element_ref(&target)
-                            .label(SharedString::from(image.alt.clone()))
-                            .on_press(press)
-                            .when_some(link_menu.clone(), |v, menu| v.on_context_menu(menu))
-                    })
-                    .child(el.w_full().when(!is_link, |el| {
-                        el.accessible(false)
-                            .label(SharedString::from(image.alt.clone()))
-                    }))
-                    .when_some(hint, |v, hint| v.child(hint.0))
-                    .into_element();
-            }
-            return el
-                .accessible(false)
-                .label(SharedString::from(image.alt.clone()))
-                .when_some(link_menu, |el, menu| el.on_context_menu(menu))
+            let wrapper = if is_link {
+                view()
+                    .role(role)
+                    .focusable(true)
+                    .element_ref(&target)
+                    .label(SharedString::from(image.alt.clone()))
+            } else {
+                view().__fallback_image_button(&image.alt)
+            };
+            let wrapper = match flow {
+                ImageFlow::Block(width) => wrapper.w(move || width.get()),
+                ImageFlow::Inline(_) => wrapper,
+            };
+            return wrapper
+                .on_press(press)
+                .when_some(link_menu, |v, menu| v.on_context_menu(menu))
+                .child(el)
+                .when_some(hint, |v, hint| v.child(hint.0))
                 .into_element();
         }
         // A source no image loads from (an email's `cid:` part the app
@@ -4675,9 +4710,9 @@ fn has_link_url(url: &str) -> bool {
 }
 
 /// What a right click shows of `items_prop`: over the link to `url`, every
-/// item; outside links, all but the link's. None when that is nothing, so
-/// the platform's own menu shows. Items are read untracked at click time so
-/// reactive label or selection changes never re-render the document.
+/// item visible for `url`; outside links, only non-link items. Items are read
+/// untracked at click time so reactive label or selection changes never
+/// re-render the document.
 fn context_menu_handler(
     items_prop: Prop<Vec<TextViewMenuItem>>,
     url: Option<SharedString>,
@@ -4685,18 +4720,19 @@ fn context_menu_handler(
     links: TextViewLinks,
 ) -> impl Fn(&ContextMenuEvent) + Clone + 'static {
     move |e: &ContextMenuEvent| {
-        let items: Vec<TextViewMenuItem> = items_prop
+        let items: Vec<_> = items_prop
             .get_untracked()
             .into_iter()
-            .filter(|item| url.is_some() || !item.of_link())
+            .filter(|item| item.visible_for(url.as_deref()))
+            .map(|item| (item.id, item.label))
             .collect();
         if items.is_empty() {
             return;
         }
         let menu = items
             .iter()
-            .map(|item| {
-                let id = item.id.clone();
+            .map(|(item_id, label)| {
+                let id = item_id.clone();
                 let url = url.clone();
                 let chosen = move || {
                     match (&*id, &url) {
@@ -4715,13 +4751,13 @@ fn context_menu_handler(
                         },
                     ));
                 };
-                let entry = match &*item.id {
+                let entry = match item_id.as_ref() {
                     TextViewMenuItem::OPEN_LINK => MenuItem::new("Open Link"),
                     TextViewMenuItem::COPY_LINK => MenuItem::new("Copy Link"),
                     TextViewMenuItem::COPY => MenuItem::role(MenuRole::Copy),
                     other => MenuItem::new(other),
                 };
-                let entry = match &item.label {
+                let entry = match label {
                     Some(label) => entry.label(label.to_string()),
                     None => entry,
                 };
@@ -5226,10 +5262,23 @@ impl ShownRuns {
 /// column and re-place every cell of every row. These tracks change only
 /// when the estimates do.
 fn grid_tracks(floors: &[f32], widths: &[f32]) -> SharedString {
+    if floors.is_empty() {
+        return SharedString::from("");
+    }
+    // `Part::TableGrid` draws a 1 pt left border (`border_l_1`), so its
+    // content box is 1 pt narrower than its `min_w` (`rems(floors.sum())`).
+    // Reserve that 1 pt out of the track floors (and floor to 0.01 pt
+    // instead of rounding up) so the tracks never push the grid 1 pt past
+    // its own `min_w` and spuriously overflow `Part::TableScroll`.
+    let share = 1.0 / floors.len() as f32;
     floors
         .iter()
         .zip(widths)
-        .map(|(f, w)| format!("minmax({f:.2}rem, {:.2}fr)", w.max(*f).max(1.0)))
+        .map(|(f, w)| {
+            let floor =
+                (((*f * nsh_core::geometry::REM_SIZE.0 - share).max(0.0)) * 100.0).floor() / 100.0;
+            format!("minmax({floor:.2}px, {:.2}fr)", w.max(*f).max(1.0))
+        })
         .collect::<Vec<_>>()
         .join(" ")
         .into()
@@ -5601,6 +5650,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn context_menu_link_schemes() {
+        let mut item = TextViewMenuItem::new("custom");
+        assert!(item.visible_for(None));
+        assert!(!TextViewMenuItem::new("openLink").visible_for(None));
+        assert!(TextViewMenuItem::new("copyLink").visible_for(Some("#heading")));
+        item.link_schemes = Some(vec!["path".into(), "file".into(), "app+doc".into()]);
+        assert!(!item.visible_for(None));
+        for url in [
+            "docs/a.md",
+            "src/main.rs:42",
+            "/tmp/a",
+            r"C:\a",
+            "D:/a",
+            "FILE:///a",
+            "app+doc:1",
+        ] {
+            assert!(item.visible_for(Some(url)), "{url}");
+        }
+        for url in [
+            "",
+            " #heading",
+            "?q=1",
+            "https://x",
+            "mailto:a",
+            "data:text",
+            "app+doc2:x",
+            "path:x",
+        ] {
+            assert!(!item.visible_for(Some(url)), "{url}");
+        }
+        item.link_schemes = Some(vec![]);
+        assert!(!item.visible_for(Some("docs/a.md")));
+    }
+
+    #[test]
     fn streaming_table_retains_completed_cells_and_restores_column_floors() {
         let cell =
             |text: &str| super::super::TableCell::new(vec![Inline::Text { text: text.into() }]);
@@ -5628,10 +5712,11 @@ mod tests {
 
     #[test]
     fn table_tracks_share_the_spare_width_by_estimated_content() {
-        // Flexible shares, so measuring a cell again cannot move a column.
+        // Flexible shares, so measuring a cell again cannot move a column;
+        // 1 pt is reserved across the floors for `TableGrid`'s left border.
         assert_eq!(
             grid_tracks(&[10.0, 4.0], &[24.0, 0.5]),
-            "minmax(10.00rem, 24.00fr) minmax(4.00rem, 4.00fr)"
+            "minmax(159.50px, 24.00fr) minmax(63.50px, 4.00fr)"
         );
     }
 

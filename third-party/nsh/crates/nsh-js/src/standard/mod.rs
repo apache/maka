@@ -7,6 +7,7 @@ use rquickjs::{Ctx, Error, Module, Result, Value, object::Accessor, qjs};
 mod bounds;
 mod console;
 pub(crate) mod declarations;
+mod encoding;
 mod os;
 #[cfg(any(target_arch = "wasm32", test))]
 mod path;
@@ -136,6 +137,7 @@ fn init_buffer(cx: &Ctx<'_>) -> Result<()> {
         .map(|name| own_property(cx, name))
         .collect::<Result<_>>()?;
     quickjs_jit_stdlib::buffer::init(cx)?;
+    encoding::install(cx)?;
     bounds::guard_buffer(cx)?;
     // LLRT URL helper classes are registered once; public constructors remain NSH's.
     #[cfg(not(target_arch = "wasm32"))]

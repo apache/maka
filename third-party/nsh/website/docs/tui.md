@@ -1,7 +1,7 @@
 ---
 title: TUI
 description: "Run TSX and Rust NSH apps in a terminal: the Cell layout, keyboard and mouse input, the terminal's colors, how components and popups look on the grid, detecting the terminal in app code, testing, and embedding AppView in a ratatui app."
-order: 16.5
+order: 100
 group: platforms
 ---
 
@@ -162,8 +162,9 @@ The terminal reports the mouse at Cell precision, and NSH turns each Cell into t
 - **Clicks** press what is under the pointer; double and triple clicks select a word and a line in fields and
   selectable text, and a drag after them extends by words or lines. A right click opens the context menu
   (`onContextMenu`) of the nearest view that listens for one.
-- **The wheel** scrolls the scroll view under the pointer by three rows (six columns sideways; Shift turns a vertical
-  wheel sideways), and leaves the keyboard focus where it is.
+- **The wheel** scrolls the view under the pointer by three rows or six columns without moving keyboard focus.
+  Shift turns a vertical wheel sideways. The nearest enabled `onWheel` receives the original steps and modifiers.
+  A view inside a scroll view can handle the wheel itself. A listener on or around the scroll view only observes it.
 - **Hover** tracks the pointer Cell by Cell: the view under it and its ancestors take `hover:` styles and
   `onMouseEnter` / `onMouseMove` / `onMouseLeave`, a hovered control stands on a lighter band, and tooltips and hover
   cards open on the views under it. Leaving the terminal, or the terminal losing focus, clears hover.
@@ -197,6 +198,10 @@ The app's colors are read as meanings, so an app designed for screens reads well
 - a neutral color is the terminal's foreground, and a low-contrast one (secondary text, placeholders, separators) a
   fade of it;
 - canvases, color swatches and syntax highlighting keep their own colors, at the terminal's color depth.
+
+Text colors and fills are read by different rules, so a text color and the same color as a background do not
+draw the same Cell color, and there is no way to opt a text or a fill out of the mapping. A half block (`▐`, `▌`)
+colored to continue a fill will not match it: let the fill span whole Cells instead.
 
 With 256 colors or more and a known background, fills are **surfaces**: steps of the terminal's own background mixed
 toward its foreground, so a card, a sidebar or a selected row stands on a band a shade lighter or darker than what is
@@ -239,7 +244,12 @@ the same way, its buttons `Cancel  OK` in a row (`< Cancel >  < OK >` on 16 colo
 
 **Toasts** show on the status line, the screen's bottom row, one at a time: the newest toast's content in a row, and a
 new toast takes the line from the last. Nothing stacks or animates; Escape closes the toast there, as its own buttons
-and its timeout do. A tooltip shares the line and shows there while no toast does.
+and its timeout do. Tooltips open next to their triggers.
+
+If your app has a bottom bar, add `class="flex-1 pb-[env(safe-area-inset-bottom)]"` to the root view
+(in Rust, use `view().flex_1().pb_safe_area()`). A mounted `ToastStack` reserves one row in the root's
+[safe area](../elements/safe-area.md). Keep the stack mounted between toasts so the bar stays put.
+The inset returns to zero when the last stack unmounts. Apps that draw edge to edge keep the full viewport.
 
 **Scroll views** that overflow show a one-Cell scroll bar, `│` with a `┃` thumb, on their inner edge, or on the line of
 the pane they fill. **Canvases** draw in braille dots, two across and four down per Cell, with text on whole Cells;
@@ -318,7 +328,8 @@ fn sidebar_layout() -> AnyElement {
 so code that asks for a pointer and a wide window with the idiom keeps the terminal on its own branch. Window chrome
 an app draws itself for `nsh/desktop` (a title bar of its own) is the app's content in a terminal; leave it out for
 `platform.idiom === "terminal"`. The environment reports reduced motion: navigation and layout transitions take their
-final state at once, and the app's own animations run as written. The safe area and the keyboard height are 0.
+final state at once, and the app's own animations run as written. The keyboard height is 0.
+The safe area is 0 except for the status line above. A terminal with only one row has no inset.
 
 ## Testing
 
@@ -393,7 +404,8 @@ let due = view.next_frame_deadline();
 `load` also takes a `Bundle` (`Bundle::read(path)`, a TSX app that `nsh build` wrote). `AppView::set_wake_callback`
 tells the app's loop that the view has a frame to draw, from the engine's thread; `set_focused` gives or takes the
 keyboard focus; `set_appearance` sets light or dark mode; `register_component` adds the app's own native components,
-drawn into their Cells. `AppOptions` sets the Cell size (`cells`), the terminal's colors and depth (`capabilities`),
+drawn into their Cells (an app's Rust crate registers them with `#[native_components(tui)]`:
+[Registering from the app's crate](./native-components.md#registering-from-the-apps-crate)). `AppOptions` sets the Cell size (`cells`), the terminal's colors and depth (`capabilities`),
 the limits, storage, assets and clipboard. With feature `run-app`, `run_app(&mut terminal, &mut view, poll)` is a
 ready loop for an app that gives the whole terminal to one view, as the development host does.
 
