@@ -1542,3 +1542,65 @@ test('openPersonal(sameId) short-circuits when already open and preserves unsave
   assert.equal(h.session.current?.save.kind, 'dirty');
   h.session.dispose();
 });
+
+test('openPersonal(sameId) cancels an in-flight navigation awaiting flushSave so editor stays on A', async () => {
+  // Case 1: Click B while A is saving, then click back on A before flushSave resolves.
+  const saveGate1 = deferred();
+  const h1 = makeHarness({
+    personal: [
+      ['a', { id: 'a', content: '# Note A', revision: 'rA1' }],
+      ['b', { id: 'b', content: '# Note B', revision: 'rB1' }],
+    ],
+    savePersonal: async (id, content) => {
+      await saveGate1.promise;
+      h1.personal.set(id, { id, content, revision: 'rA2' });
+      return { kind: 'saved', version: 'rA2', diskText: content };
+    },
+  });
+  await h1.session.openPersonal('a');
+  h1.editor.setBody('# Note A edited');
+  h1.session.markEditorUpdated(h1.editor.getDocJson());
+
+  const navToB = h1.session.openPersonal('b');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(await h1.session.openPersonal('a'), true);
+
+  saveGate1.resolve();
+  assert.equal(await navToB, false);
+  assert.equal(h1.session.current?.target.kind, 'personal');
+  assert.equal(h1.session.current?.target.id, 'a');
+  assert.equal(h1.editor.body, '# Note A edited');
+  h1.session.dispose();
+
+  // Case 2: Click a workspace file while A is saving, then click back on A before flushSave resolves.
+  const saveGate2 = deferred();
+  const wsTarget = {
+    sessionId: 'sess-1',
+    path: { utf8: 'README.md' },
+    parent: null,
+    title: 'README.md',
+  };
+  const h2 = makeHarness({
+    personal: [['a', { id: 'a', content: '# Note A', revision: 'rA1' }]],
+    workspace: [['workspace:sess-1:{"utf8":"README.md"}', { text: '# Readme', version: 'w1' }]],
+    savePersonal: async (id, content) => {
+      await saveGate2.promise;
+      h2.personal.set(id, { id, content, revision: 'rA2' });
+      return { kind: 'saved', version: 'rA2', diskText: content };
+    },
+  });
+  await h2.session.openPersonal('a');
+  h2.editor.setBody('# Note A edited 2');
+  h2.session.markEditorUpdated(h2.editor.getDocJson());
+
+  const navToWs = h2.session.openWorkspace(wsTarget);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(await h2.session.openPersonal('a'), true);
+
+  saveGate2.resolve();
+  assert.equal(await navToWs, false);
+  assert.equal(h2.session.current?.target.kind, 'personal');
+  assert.equal(h2.session.current?.target.id, 'a');
+  assert.equal(h2.editor.body, '# Note A edited 2');
+  h2.session.dispose();
+});
