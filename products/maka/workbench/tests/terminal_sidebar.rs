@@ -38,6 +38,14 @@ impl SidebarHost {
 }
 
 fn start(font_scale: f32) -> nsh_testing::Headless {
+    start_on(Os::MacOs, font_scale)
+}
+
+fn start_on(os: Os, font_scale: f32) -> nsh_testing::Headless {
+    start_in(os, Idiom::Desktop, font_scale)
+}
+
+fn start_in(os: Os, idiom: Idiom, font_scale: f32) -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(SidebarHost));
@@ -62,8 +70,8 @@ fn start(font_scale: f32) -> nsh_testing::Headless {
     let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig {
         viewport,
         environment: Environment {
-            os: Os::MacOs,
-            idiom: Idiom::Desktop,
+            os,
+            idiom,
             font_scale,
             ..Environment::default()
         },
@@ -732,6 +740,78 @@ fn closing_an_active_middle_shell_selects_its_right_neighbor_and_never_recycles_
     app.wait_for(&button("Shell 4")).unwrap();
     absent(&app, &button("Shell 2"));
     app.wait_for("text:Stopped: shell-2").unwrap();
+}
+
+#[test]
+fn mod_w_closes_active_stage_tab_then_collapses_pane_on_macos() {
+    let mut app = start_on(Os::MacOs, 1.0);
+    app.press("id:commands").unwrap();
+    app.wait_for("text:cargo test").unwrap();
+    app.send_host_event("open-image", "data:image/png;base64,AA==".into())
+        .unwrap();
+    app.wait_for(&button("Close Original image")).unwrap();
+
+    // Blocked host surfaces (e.g. Settings open or hidden workspace) must not intercept Cmd+W.
+    app.send_host_event("blocked", true.into()).unwrap();
+    app.press_key("cmd+w").unwrap();
+    app.wait_for(&button("Close Original image")).unwrap();
+    app.send_host_event("blocked", false.into()).unwrap();
+
+    // Close active dynamic tab first; pane stays open on Agent commands.
+    app.press_key("cmd+w").unwrap();
+    gone(&mut app, &button("Close Original image"));
+    app.wait_for("text:cargo test").unwrap();
+
+    // On macOS, Cmd+W still closes a focused Terminal section without conflicting with Ctrl+W.
+    shells(&mut app, 1);
+    app.wait_for("id:terminal-cursor").unwrap();
+    app.press_key("cmd+w").unwrap();
+    app.wait_for("text:Stopped: shell-1").unwrap();
+    gone(&mut app, &button("Close Terminal"));
+    app.wait_for("text:cargo test").unwrap();
+
+    // Closing the last remaining tab collapses the right pane.
+    app.press_key("cmd+w").unwrap();
+    gone(&mut app, &button("Close workspace preview"));
+}
+
+#[test]
+fn ctrl_w_keeps_terminal_word_delete_on_linux_and_windows_and_closes_when_unfocused() {
+    for os in [Os::Linux, Os::Windows] {
+        let mut app = start_on(os, 1.0);
+        app.press("id:commands").unwrap();
+        app.wait_for("text:cargo test").unwrap();
+        shells(&mut app, 1);
+        app.wait_for("id:terminal-cursor").unwrap();
+
+        // While Terminal has focus, Ctrl+W stays with the shell instead of closing the tab.
+        app.press_key("ctrl+w").unwrap();
+        app.wait_for("text:Word delete reached shell-1").unwrap();
+        app.wait_for(&button("Close Terminal")).unwrap();
+        absent(&app, "text:Stopped: shell-1");
+
+        // Once focus leaves Terminal, Ctrl+W closes the active tab and then collapses the pane.
+        app.press_key("ctrl+shift+space").unwrap();
+        app.press_key("ctrl+w").unwrap();
+        app.wait_for("text:Stopped: shell-1").unwrap();
+        gone(&mut app, &button("Close Terminal"));
+        app.wait_for("text:cargo test").unwrap();
+
+        app.press_key("ctrl+w").unwrap();
+        gone(&mut app, &button("Close workspace preview"));
+    }
+}
+
+#[test]
+fn ctrl_w_does_not_close_stage_tab_in_terminal_idiom() {
+    for os in [Os::Linux, Os::Windows] {
+        let mut app = start_in(os, Idiom::Terminal, 1.0);
+        app.press("id:commands").unwrap();
+        app.wait_for("text:cargo test").unwrap();
+        app.press_key("ctrl+w").unwrap();
+        app.wait_for("text:cargo test").unwrap();
+        app.wait_for(&button("Close Agent commands")).unwrap();
+    }
 }
 
 #[test]

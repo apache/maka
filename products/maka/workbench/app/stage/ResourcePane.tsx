@@ -168,6 +168,28 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
     cleanup(keymap.bind('mod+]', () => resources.goForward(), historyOptions));
   });
 
+  const canCloseActiveWithShortcut = platform.os !== 'web' && platform.idiom !== 'terminal';
+  const closeTabTooltip = (name: () => string, active: () => boolean) =>
+    textTooltip(() => {
+      const label = tr('Close {name}', { name: name() });
+      return canCloseActiveWithShortcut && active() ? shortcut(label, 'mod+w') : label;
+    }, 'bottom');
+
+  effect(() => {
+    if (
+      !canCloseActiveWithShortcut ||
+      !resources.shown() ||
+      resources.blocked() ||
+      hasOpenModalSurface(!props.docked) ||
+      resources.imageViewer() !== null ||
+      resources.overlays().length > 0
+    )
+      return;
+    // Keep default `overFocused: false` so a focused Terminal on Windows/Linux retains `Ctrl+W`
+    // via its own `for_focus` binding instead of closing the tab.
+    return keymap.bind('mod+w', () => resources.closeActive(closeTarget), { when: 'always' });
+  });
+
   effect(() => {
     if (resources.focusRequest() && firstControl) {
       resources.focusHandled();
@@ -484,6 +506,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                         </View>
                         <Button
                           accessibilityLabel={tr('Close {name}', { name: meta().label })}
+                          tooltip={closeTabTooltip(() => meta().label, selected)}
                           onPress={inputAction(resources.closeSection, {
                             sessionId,
                             section: sec(),
@@ -635,10 +658,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                           accessibilityLabel={tr('Close {name}', {
                             name: tab().title,
                           })}
-                          tooltip={textTooltip(
-                            () => tr('Close {name}', { name: tab().title }),
-                            'bottom',
-                          )}
+                          tooltip={closeTabTooltip(() => tab().title, selected)}
                           style={{
                             width: 22,
                             height: 22,

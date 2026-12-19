@@ -361,6 +361,7 @@ const host = {
               if (input.input.includes('\r'))
                 received.set(`${++keyboardEvents}: Enter reached ${ref}`);
               if (input.input.includes('\x03')) received.set(`Interrupt reached ${ref}`);
+              if (input.input.includes('\x17')) received.set(`Word delete reached ${ref}`);
             }
             for (const action of input.actions ?? []) {
               if (action.type === 'key' && action.key === 'enter')
@@ -404,14 +405,27 @@ function Fixture() {
   fixture.on('resize', (value: TerminalSize) => {
     ptySize = value;
   });
+  const blocked = signal(false);
+  fixture.on('blocked', (value: boolean) => blocked.set(value));
   keymap.bind('ctrl+c', () => received.set('Workbench interrupt'), { when: 'always' });
   const sessions = signal([sessionId]);
   const resources = createResources(host, {
     sessions,
-    blocked: () => false,
+    blocked,
     directory: () => cwd,
     report: (reason) => error.set(String(reason)),
   });
+  fixture.on('open-image', (uri: string) =>
+    resources.openImage({
+      uri,
+      width: 1,
+      height: 1,
+      source: {
+        kind: 'attachment-image',
+        read: { sessionId, source: { kind: 'artifact', id: uri }, offset: 0 },
+      },
+    }),
+  );
   return (
     <HostProvider value={host}>
       <View style={{ width: '100%', height: '100%', gap: 4 }}>
