@@ -36,8 +36,8 @@ use nsh_base::rich_editor::{
         TransactionOrigin,
     },
     view::{
-        EditorSession, NodeView, NodeViewCx, NodeViews, RichEditorEvent, RichEditorPastedFiles,
-        RichEditorStyles, rich_editor,
+        EditorSession, NodeView, NodeViewCx, NodeViews, RichEditorEvent, RichEditorFile,
+        RichEditorPastedFiles, RichEditorStyles, RichEditorUnreadFile, rich_editor,
     },
 };
 use nsh_core::{
@@ -246,7 +246,17 @@ pub(crate) enum ComposerInputEvent {
     Focus,
     Blur,
     #[args(event)]
-    PasteFiles(RichEditorPastedFiles),
+    PasteFiles(ComposerPastedFiles),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, JsObject)]
+pub(crate) struct ComposerPastedFiles {
+    pub files: Vec<RichEditorFile>,
+    pub too_large: Vec<RichEditorUnreadFile>,
+    pub uris: Vec<String>,
+    pub text: String,
+    pub html: String,
+    pub fallback_text: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, JsObject)]
@@ -370,6 +380,7 @@ impl NodeView for ReferenceView {
 struct ComposerBehavior {
     props: ComposerInputProps,
     events: Events,
+    terminal_paste_paths: bool,
 }
 
 impl PluginSpec for ComposerBehavior {
@@ -457,13 +468,18 @@ impl PluginSpec for ComposerBehavior {
         dispatch: &mut dyn FnMut(Transaction),
     ) -> bool {
         let text = model::fragment_source(&slice.content);
-        if self.props.paste_files.get_untracked()
+        if self.terminal_paste_paths
+            && self.props.paste_files.get_untracked()
             && let Some(uris) = nsh_core::platform::clipboard::files_from_text(&text)
         {
             self.events.flush_state(state);
-            let mut paste = RichEditorPastedFiles::default();
-            paste.uris = uris;
-            self.events.cx.emit(ComposerInputEvent::PasteFiles(paste));
+            self.events
+                .cx
+                .emit(ComposerInputEvent::PasteFiles(ComposerPastedFiles {
+                    uris,
+                    fallback_text: Some(text),
+                    ..Default::default()
+                }));
             return true;
         }
         let projection = model::Projection::new(state.doc());
@@ -574,10 +590,12 @@ pub(crate) fn ComposerInput(
         })),
         cx,
     };
+    let terminal_paste_paths = engine_context::<crate::TerminalPastePaths>().is_some();
     let plugins: Vec<Plugin> = vec![
         Arc::new(ComposerBehavior {
             props,
             events: events.clone(),
+            terminal_paste_paths,
         }),
         Arc::new(markdown::Formatting::new(
             props.read_only,
@@ -669,7 +687,14 @@ pub(crate) fn ComposerInput(
         .on_blur(move || cx.emit(ComposerInputEvent::Blur))
         .on_paste_files(move |event: &RichEditorPastedFiles| {
             paste_events.flush_state(&pasted.state());
-            cx.emit(ComposerInputEvent::PasteFiles(event.clone()))
+            cx.emit(ComposerInputEvent::PasteFiles(ComposerPastedFiles {
+                files: event.files.clone(),
+                too_large: event.too_large.clone(),
+                uris: event.uris.clone(),
+                text: event.text.clone(),
+                html: event.html.clone(),
+                fallback_text: None,
+            }))
         })
 }
 
