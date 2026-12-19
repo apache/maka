@@ -21,6 +21,16 @@ import type { AgentSession, WorkspacePath } from '../../../../packages/plugin-sd
 
 export type FileDirectoryHint = { prefix: string; path: WorkspacePath };
 
+/**
+ * Whether `workspacePath` belongs to a Windows filesystem Host (drive path
+ * such as `C:\...` / `C:/...` or UNC `\\server\...`). POSIX absolute paths
+ * (`/...`) return `false` regardless of the local UI client OS.
+ */
+export function isWindowsWorkspacePath(workspacePath: string | null | undefined): boolean {
+  if (!workspacePath || workspacePath.startsWith('/')) return false;
+  return /^[a-zA-Z]:[\\/]/.test(workspacePath) || workspacePath.startsWith('\\\\');
+}
+
 export function parseFileCompletionQuery(
   typed: string,
   directoryHint: FileDirectoryHint | null,

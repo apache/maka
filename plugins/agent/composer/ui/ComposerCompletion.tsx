@@ -36,6 +36,7 @@ import { matchComposerCommand } from '../../../../products/maka/workbench/app/co
 import {
   completionToken,
   fileInvocation,
+  isWindowsWorkspacePath,
   noteInvocation,
   parseFileCompletionQuery,
   referenceEdit,
@@ -182,8 +183,8 @@ export function createComposerCompletion(options: Options) {
   const stopFile = () => {
     if (fileRead) void releaseFile(fileRead).catch(() => {});
   };
-  const fileQuery = (typed: string) =>
-    parseFileCompletionQuery(typed, directoryHint, platform.os === 'windows');
+  const fileQuery = (typed: string, workspacePath: string) =>
+    parseFileCompletionQuery(typed, directoryHint, isWindowsWorkspacePath(workspacePath));
 
   const owns = (read: Read) =>
     alive &&
@@ -693,7 +694,7 @@ export function createComposerCompletion(options: Options) {
     const inputQuery = requested === null ? (token?.query ?? '') : query();
     const location =
       source === 'files' || source === 'references'
-        ? fileQuery(inputQuery)
+        ? fileQuery(inputQuery, currentOwner.workspace())
         : { query: inputQuery, directory: null };
     const read: Read = {
       serial: serial + 1,
