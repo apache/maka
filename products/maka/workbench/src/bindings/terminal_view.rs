@@ -304,6 +304,7 @@ impl TerminalController {
         if self.read_only.get_untracked() || data.is_empty() {
             return;
         }
+        self.clear_selection();
         if self.scroll_offset.get_untracked() > 0 {
             self.scroll_to_bottom();
         }
@@ -327,6 +328,7 @@ impl TerminalController {
         if cleaned.is_empty() {
             return;
         }
+        self.clear_selection();
         if self.scroll_offset.get_untracked() > 0 {
             self.scroll_to_bottom();
         }

@@ -17,10 +17,11 @@
  * under the License.
  */
 
-import { effect, keymap, signal, Text, View, type InputRef } from 'nsh';
+import { effect, keymap, platform, signal, Text, View, type InputRef } from 'nsh';
 import { Input } from 'nsh/base';
 import { Icon } from './Icon';
 import { tr } from './locale';
+import { terminalShortcut } from './terminalLayout';
 import {
   Button,
   C,
@@ -65,10 +66,11 @@ export function TerminalFindBar(props: {
   // find bar open never hijacks Escape / Shift+Enter / Cmd+F / Cmd+G in the Composer or sibling panes.
   effect(() => {
     if (!props.active() || !ownsFocus()) return;
+    const findChord = terminalShortcut('find', platform.os === 'macos');
     return keymap.bind(
       {
         escape: () => props.onClose(true),
-        'mod+f': () => {
+        [findChord]: () => {
           inputRef?.focus();
         },
         'shift+enter': () => {

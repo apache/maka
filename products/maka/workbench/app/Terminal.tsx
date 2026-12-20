@@ -48,6 +48,7 @@ import {
   fileUriToLocalPath,
   sanitizeTerminalPaste,
   shortDirName,
+  terminalShortcut,
   type NavDirection,
   type SplitDirection,
 } from './terminalLayout';
@@ -179,12 +180,15 @@ export function Terminal(props: {
       if (files.length > 0) {
         const isWin = platform.os === 'windows';
         const escaped = files
-          .map((uri) => escapeShellPath(fileUriToLocalPath(uri), isWin))
+          .map((uri) => escapeShellPath(fileUriToLocalPath(uri, isWin), isWin))
           .filter(Boolean)
           .join(' ');
         if (escaped) {
           const cleaned = sanitizeTerminalPaste(`${escaped} `);
-          if (cleaned) model.action({ type: 'paste', text: cleaned });
+          if (cleaned) {
+            view?.clearSelection();
+            model.action({ type: 'paste', text: cleaned });
+          }
           return;
         }
       }
@@ -195,19 +199,24 @@ export function Terminal(props: {
       const text = await Clipboard.readText();
       if (text) {
         const cleaned = sanitizeTerminalPaste(text);
-        if (cleaned) model.action({ type: 'paste', text: cleaned });
+        if (cleaned) {
+          view?.clearSelection();
+          model.action({ type: 'paste', text: cleaned });
+        }
         return;
       }
     } catch {
       // Fall through to image paste trigger.
     }
+    view?.clearSelection();
     model.data(platform.os === 'windows' ? '\x1bv' : '\x16');
   };
 
-  const copySelection = async () => {
+  const copySelection = async (clearAfterCopy = false) => {
     const selected = (await view?.selectedText()) ?? '';
     if (!selected) return false;
     await writeClipboardText(selected).catch(reportClipboardError);
+    if (clearAfterCopy) view?.clearSelection();
     return true;
   };
 
@@ -349,16 +358,17 @@ export function Terminal(props: {
   effect(() => {
     if (!focused() || !isActive()) return;
     const actions = props.actions;
+    const isMac = platform.os === 'macos';
     const bindings: Record<string, () => void> = {
       'ctrl+shift+space': () => view?.blur(),
-      'mod+f': () => {
+      [terminalShortcut('find', isMac)]: () => {
         openFind();
       },
-      'mod+k': () => clearTerminal(),
-      'mod+a': () => view?.selectAll(),
+      [terminalShortcut('clear', isMac)]: () => clearTerminal(),
+      [terminalShortcut('selectAll', isMac)]: () => view?.selectAll(),
       'mod+c': () => {
-        void copySelection().then((copied) => {
-          if (!copied && platform.os !== 'macos' && ready()) {
+        void copySelection(!isMac).then((copied) => {
+          if (!copied && !isMac && ready()) {
             model.data('\x03');
           }
         });
@@ -366,13 +376,21 @@ export function Terminal(props: {
       'mod+v': () => {
         void smartPaste();
       },
-      'mod+up': () => {
+      [terminalShortcut('prevPrompt', isMac)]: () => {
         view?.scrollToPrompt(true);
       },
-      'mod+down': () => {
+      [terminalShortcut('nextPrompt', isMac)]: () => {
         view?.scrollToPrompt(false);
       },
     };
+    if (!isMac) {
+      bindings[terminalShortcut('copy', false)] = () => {
+        void copySelection(true);
+      };
+      bindings[terminalShortcut('paste', false)] = () => {
+        void smartPaste();
+      };
+    }
 
     if (actions) {
       bindings['mod+='] = () => actions.zoomIn();
@@ -380,18 +398,12 @@ export function Terminal(props: {
       bindings['mod+-'] = () => actions.zoomOut();
       bindings['mod+0'] = () => actions.resetZoom();
       if (!model.agentOwned()) {
-        bindings['mod+d'] = () => actions.split('row');
-        bindings['shift+mod+d'] = () => actions.split('col');
-        bindings['mod+t'] = () => actions.newTab();
-        // On macOS Cmd+W closes only the focused pane while Ctrl+W stays readline word-delete;
-        // on Linux/Windows Ctrl+W stays in the terminal and Ctrl+Shift+W closes the pane.
-        if (platform.os === 'macos') {
-          bindings['mod+w'] = () => requestClosePane();
-        } else {
-          bindings['shift+mod+w'] = () => requestClosePane();
-        }
+        bindings[terminalShortcut('splitRight', isMac)] = () => actions.split('row');
+        bindings[terminalShortcut('splitDown', isMac)] = () => actions.split('col');
+        bindings[terminalShortcut('newTab', isMac)] = () => actions.newTab();
+        bindings[terminalShortcut('closePane', isMac)] = () => requestClosePane();
         if (actions.toggleZoom) {
-          bindings['shift+mod+enter'] = () => actions.toggleZoom?.();
+          bindings[terminalShortcut('toggleZoom', isMac)] = () => actions.toggleZoom?.();
         }
         if (actions.moveFocus) {
           bindings['alt+mod+left'] = () => actions.moveFocus?.('left');

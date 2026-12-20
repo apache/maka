@@ -93,14 +93,7 @@ impl Processes {
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(|raw| {
-                            let p = std::path::Path::new(raw);
-                            if p.is_absolute() {
-                                p.to_path_buf()
-                            } else {
-                                base.join(p)
-                            }
-                        });
+                        .map(|raw| resolve_requested_cwd(raw, &base));
                     if let Some(candidate) = requested
                         && let Ok((canonical, source, command)) =
                             captured.executor.interactive_pty_in(&candidate)
@@ -204,5 +197,57 @@ impl Processes {
             record
         };
         snapshot((*record).clone())
+    }
+}
+
+fn resolve_requested_cwd(raw: &str, base: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    let normalized = normalize_windows_shell_cwd(raw);
+    #[cfg(windows)]
+    let raw = normalized.as_deref().unwrap_or(raw);
+
+    let p = std::path::Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base.join(p)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_shell_cwd(raw: &str) -> Option<String> {
+    // MSYS2 / Git Bash emits POSIX-style drive paths like `/c/Users/dev/repo` or `/c`
+    // in OSC 7. Translate them to native Windows drive paths when running on a Windows Host.
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && (bytes.len() == 2 || bytes[2] == b'/')
+    {
+        let drive = (bytes[1] as char).to_ascii_uppercase();
+        let rest = raw.get(3..).unwrap_or("");
+        let mut out = format!("{drive}:\\");
+        if !rest.is_empty() {
+            out.push_str(&rest.replace('/', "\\"));
+        }
+        return Some(out);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_msys_drive_paths_for_windows_hosts() {
+        assert_eq!(
+            normalize_windows_shell_cwd("/c/Users/dev/maka").as_deref(),
+            Some("C:\\Users\\dev\\maka")
+        );
+        assert_eq!(normalize_windows_shell_cwd("/d").as_deref(), Some("D:\\"));
+        assert_eq!(normalize_windows_shell_cwd("/d/").as_deref(), Some("D:\\"));
+        assert_eq!(normalize_windows_shell_cwd("/tmp/maka"), None);
+        assert_eq!(normalize_windows_shell_cwd("C:\\Users\\dev\\maka"), None);
     }
 }

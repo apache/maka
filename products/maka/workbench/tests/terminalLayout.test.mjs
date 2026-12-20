@@ -22,6 +22,7 @@ import test from 'node:test';
 import {
   collectRefs,
   escapeShellPath,
+  fileUriToLocalPath,
   findNeighbor,
   formatShellLabel,
   reconcileShellTabs,
@@ -31,6 +32,7 @@ import {
   setSplitRatio,
   shortDirName,
   splitPane,
+  terminalShortcut,
 } from '../app/terminalLayout.ts';
 
 test('binary split tree splits, resizes, navigates neighbors, and collapses cleanly', () => {
@@ -150,4 +152,141 @@ test('reconcileShellTabs atomic replace does not spawn a stray tab while old exi
   assert.equal(replaced[0].root.kind, 'pane');
   assert.equal(replaced[0].root.ref, 's2');
   assert.equal(replaced[0].activeRef, 's2');
+});
+
+test('terminalShortcut preserves macOS Cmd bindings and frees Ctrl shell chords on Windows/Linux', () => {
+  assert.equal(terminalShortcut('find', true), 'mod+f');
+  assert.equal(terminalShortcut('clear', true), 'mod+k');
+  assert.equal(terminalShortcut('selectAll', true), 'mod+a');
+  assert.equal(terminalShortcut('splitRight', true), 'mod+d');
+  assert.equal(terminalShortcut('splitDown', true), 'shift+mod+d');
+  assert.equal(terminalShortcut('newTab', true), 'mod+t');
+  assert.equal(terminalShortcut('closePane', true), 'mod+w');
+
+  assert.equal(terminalShortcut('find', false), 'shift+mod+f');
+  assert.equal(terminalShortcut('clear', false), 'shift+mod+k');
+  assert.equal(terminalShortcut('selectAll', false), 'shift+mod+a');
+  assert.equal(terminalShortcut('copy', false), 'shift+mod+c');
+  assert.equal(terminalShortcut('paste', false), 'shift+mod+v');
+  assert.equal(terminalShortcut('prevPrompt', false), 'shift+mod+up');
+  assert.equal(terminalShortcut('nextPrompt', false), 'shift+mod+down');
+  assert.equal(terminalShortcut('splitRight', false), 'shift+mod+d');
+  assert.equal(terminalShortcut('splitDown', false), 'alt+shift+mod+d');
+  assert.equal(terminalShortcut('newTab', false), 'shift+mod+t');
+  assert.equal(terminalShortcut('closePane', false), 'shift+mod+w');
+  assert.equal(terminalShortcut('toggleZoom', false), 'shift+mod+enter');
+});
+
+test('formatShellLabel and shortDirName handle Windows shells, paths, and OSC titles without breaking POSIX', () => {
+  assert.equal(shortDirName('C:\\Users\\alice'), '~');
+  assert.equal(shortDirName('C:\\Users\\alice\\'), '~');
+  assert.equal(shortDirName('C:\\'), 'C:\\');
+  assert.equal(shortDirName('C:/'), 'C:\\');
+  assert.equal(shortDirName('\\\\server\\share\\repo'), 'repo');
+  assert.equal(shortDirName('/tmp/foo\\bar'), 'foo\\bar');
+
+  assert.deepEqual(
+    formatShellLabel({
+      oscTitle: 'C:\\Users\\alice\\maka',
+      cwd: 'C:\\Users\\alice\\maka',
+      command: "& 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' -NoLogo",
+    }),
+    { label: 'pwsh · maka', tooltip: 'C:\\Users\\alice\\maka' },
+  );
+  assert.deepEqual(
+    formatShellLabel({
+      oscTitle: '',
+      cwd: 'C:\\Users\\alice\\maka',
+      command: '"C:\\Program Files\\Git\\bin\\bash.exe" -l',
+    }),
+    { label: 'bash · maka', tooltip: 'C:\\Users\\alice\\maka' },
+  );
+  assert.deepEqual(
+    formatShellLabel({
+      oscTitle: '',
+      cwd: 'C:\\Users\\alice',
+      command: '%ComSpec%',
+    }),
+    { label: 'cmd · ~', tooltip: 'C:\\Users\\alice' },
+  );
+});
+
+test('fileUriToLocalPath preserves UNC shares on Windows and hostnamed POSIX URIs on macOS/Linux', () => {
+  assert.equal(
+    fileUriToLocalPath('file:///C:/Users/dev/My%20File.txt', true),
+    'C:\\Users\\dev\\My File.txt',
+  );
+  assert.equal(
+    fileUriToLocalPath('file://localhost/C:/Users/dev/a.txt', true),
+    'C:\\Users\\dev\\a.txt',
+  );
+  assert.equal(
+    fileUriToLocalPath('file://MY-PC/C:/Users/dev/a.txt', true),
+    'C:\\Users\\dev\\a.txt',
+  );
+  assert.equal(
+    fileUriToLocalPath('file://fileserver/share/My%20Docs/a.txt', true),
+    '\\\\fileserver\\share\\My Docs\\a.txt',
+  );
+  assert.equal(
+    fileUriToLocalPath('file://macbook.local/Users/dev/a.txt', false),
+    '/Users/dev/a.txt',
+  );
+  assert.equal(
+    fileUriToLocalPath('file:///Users/dev/My%20File.txt', false),
+    '/Users/dev/My File.txt',
+  );
+});
+
+test('resolveTerminalFileTarget handles Windows case-insensitivity, root clamping, UNC, and MSYS paths', () => {
+  assert.deepEqual(
+    resolveTerminalFileTarget(
+      'c:\\users\\dev\\maka\\sub\\..\\src\\main.rs',
+      'C:\\Users\\dev\\maka',
+      'C:\\Users\\dev\\maka',
+    ),
+    { kind: 'workspace', relativePath: 'src/main.rs' },
+  );
+  assert.deepEqual(
+    resolveTerminalFileTarget(
+      'src\\app\\Terminal.tsx',
+      'C:\\Users\\dev\\maka',
+      'C:\\Users\\dev\\maka',
+    ),
+    { kind: 'workspace', relativePath: 'src/app/Terminal.tsx' },
+  );
+  assert.deepEqual(
+    resolveTerminalFileTarget(
+      '../../../../outside.txt',
+      'C:\\Users\\dev\\maka',
+      'C:\\Users\\dev\\maka',
+    ),
+    { kind: 'external', absolutePath: 'C:/outside.txt' },
+  );
+  assert.deepEqual(
+    resolveTerminalFileTarget(
+      '/c/Users/dev/maka/src/main.rs',
+      '/c/Users/dev/maka',
+      'C:\\Users\\dev\\maka',
+    ),
+    { kind: 'workspace', relativePath: 'src/main.rs' },
+  );
+  assert.deepEqual(
+    resolveTerminalFileTarget('\\\\srv\\share\\sub\\..\\a.txt', 'C:\\Users\\dev', 'C:\\Users\\dev'),
+    { kind: 'external', absolutePath: '\\\\srv\\share\\a.txt' },
+  );
+  // Drive-rooted single-backslash path resolves against the current drive root, not cwd.
+  assert.deepEqual(
+    resolveTerminalFileTarget(
+      '\\Users\\dev\\maka\\src\\main.rs',
+      'C:\\Users\\dev\\maka\\sub',
+      'C:\\Users\\dev\\maka',
+    ),
+    { kind: 'workspace', relativePath: 'src/main.rs' },
+  );
+  // Remote Linux/POSIX workspace keeps /c/... and literal backslashes intact.
+  assert.deepEqual(resolveTerminalFileTarget('/c/data/a\\b.txt', '/c/data', '/c/data'), {
+    kind: 'workspace',
+    relativePath: 'a\\b.txt',
+  });
 });
