@@ -95,7 +95,7 @@ impl Fixture {
         (root, store)
     }
 
-    fn spec(&self, session: &str, turn_id: &str, input: ContentRef) -> RunSpec {
+    pub fn spec(&self, session: &str, turn_id: &str, input: ContentRef) -> RunSpec {
         let blob = self.empty.reference();
         wire(json!({
             "schemaVersion": SCHEMA_VERSION, "sessionId": session, "turnId": turn_id,

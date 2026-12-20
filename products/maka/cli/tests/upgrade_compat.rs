@@ -4316,7 +4316,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
                     c.query_row(
                         "SELECT NOT EXISTS(SELECT 1 FROM agent_recall_backfill)
-                             AND NOT EXISTS(SELECT 1 FROM agent_recall_stage_backfill)",
+                             AND NOT EXISTS(SELECT 1 FROM agent_recall_stage_backfill)
+                             AND NOT EXISTS(SELECT 1 FROM agent_recall_block_repack)",
                         [],
                         |r| r.get::<_, bool>(0),
                     ).unwrap()
@@ -5893,6 +5894,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert!(
             upgraded_migrations["runtime-rust.sqlite"].contains(&107),
             "cold startup must install Recall tool stage intervals",
+        );
+        assert!(
+            upgraded_migrations["runtime-rust.sqlite"].contains(&108),
+            "cold startup must schedule Recall sparse block repack",
         );
         assert!(
             upgraded_migrations["runtime-rust.sqlite"].contains(&98),
