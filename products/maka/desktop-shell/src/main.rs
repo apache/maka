@@ -439,9 +439,9 @@ fn consume_reopen(marker: &std::path::Path) -> Option<PathBuf> {
 }
 
 /// Parses direct-launch arguments when they only select `--root` (or pass no
-/// options / Windows COM toast activation `-ToastActivated`, `-Embedding`,
-/// `/Embedding`); returns `None` for options like `--wsl` that still forward to
-/// `maka desktop`.
+/// options, registered `maka:` deep-link URLs, or Windows COM toast activation
+/// `-ToastActivated`, `-Embedding`, `/Embedding`); returns `None` for options
+/// like `--wsl` that still forward to `maka desktop`.
 #[cfg(windows)]
 fn direct_root_arg(args: &[std::ffi::OsString]) -> Option<Option<PathBuf>> {
     let mut root = None;
@@ -457,14 +457,16 @@ fn direct_root_arg(args: &[std::ffi::OsString]) -> Option<Option<PathBuf>> {
                 return None;
             }
         } else if arg.to_str().is_some_and(|s| {
-            s.starts_with("maka://room-invite/v1?")
-                || s.eq_ignore_ascii_case("-ToastActivated")
+            s.split_once(':').is_some_and(|(scheme, rest)| {
+                scheme.eq_ignore_ascii_case("maka") && !rest.is_empty()
+            }) || s.eq_ignore_ascii_case("-ToastActivated")
                 || s.eq_ignore_ascii_case("-Embedding")
                 || s.eq_ignore_ascii_case("/Embedding")
         }) {
-            // Windows COM LocalServer32 starts the shell with `-ToastActivated`
-            // and appends `-Embedding` (or `/Embedding`) when a user clicks a
-            // toast while the desktop is closed.
+            // Windows URL protocol launches pass the registered `maka:` URI
+            // (with any ASCII scheme casing, matching NSH's `linking::matches`),
+            // and COM LocalServer32 starts the shell with `-ToastActivated` and
+            // `-Embedding` (or `/Embedding`) when clicking a toast while closed.
             continue;
         } else {
             return None;
@@ -509,6 +511,21 @@ fn direct_root_arg_handles_toast_activation_and_root_options() {
         ])),
         Some(Some(PathBuf::from(r"C:\Maka Root")))
     );
+    assert_eq!(
+        direct_root_arg(&os(&["maka://room-invite/v1?token=abc"])),
+        Some(None)
+    );
+    assert_eq!(
+        direct_root_arg(&os(&["MAKA://room-invite/v1?token=abc"])),
+        Some(None)
+    );
+    assert_eq!(
+        direct_root_arg(&os(&["Maka://open/session/123"])),
+        Some(None)
+    );
+    assert_eq!(direct_root_arg(&os(&["maka:open/session/123"])), Some(None));
+    assert_eq!(direct_root_arg(&os(&["maka:"])), None);
+    assert_eq!(direct_root_arg(&os(&["https://example.com"])), None);
     assert_eq!(direct_root_arg(&os(&["--root", ""])), None);
     assert_eq!(direct_root_arg(&os(&["--root="])), None);
     assert_eq!(direct_root_arg(&os(&["--root", "a", "--root", "b"])), None);
