@@ -74,6 +74,7 @@ const CANDIDATE_DELIMITERS: readonly CsvDelimiter[] = [',', '\t', ';'];
 const DETECT_MAX_LINES = 24;
 const DETECT_MAX_RECORDS = 10;
 const DETECT_MAX_BYTES = 32 * 1024;
+const DETECT_MAX_TAIL_BYTES = 256 * 1024;
 
 const CODE_TAB = 9;
 const CODE_LF = 10;
@@ -131,15 +132,20 @@ function readSampleChunks(source: CsvLineSource): string[] {
   return sampleChunks;
 }
 
-function countSampleRecords(sampleChunks: readonly string[], delimiter: CsvDelimiter): number[] {
+function countSampleRecords(
+  source: CsvLineSource,
+  sampleChunks: readonly string[],
+  delimiter: CsvDelimiter,
+): number[] {
   const delimiterCode = delimiter.charCodeAt(0);
+  const totalLines = Math.max(0, source.length);
   const counts: number[] = [];
   let state: ParserState = 'field_start';
   let pendingCr = false;
   let fieldCount = 0;
   let recordHasContent = false;
   let bytes = 0;
-  let byteLimitHit = false;
+  let cutMidRecord = false;
 
   const finishRecord = () => {
     if (fieldCount === 0 && !recordHasContent) return;
@@ -148,103 +154,131 @@ function countSampleRecords(sampleChunks: readonly string[], delimiter: CsvDelim
     recordHasContent = false;
   };
 
-  outer: for (let c = 0; c < sampleChunks.length; c++) {
-    const chunk = sampleChunks[c];
-    for (let i = 0; i < chunk.length; i++) {
-      const code = chunk.charCodeAt(i);
-      bytes += code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code >= 0xd800 && code <= 0xdfff ? 2 : 3;
-      if (bytes > DETECT_MAX_BYTES) {
-        byteLimitHit = true;
-        break outer;
-      }
+  // The sampled lines are shared with the parser, so lines past the window are read on demand. A
+  // record cut by the line or byte budget continues past the window, and a quoted field cannot be
+  // scored until its closing quote is seen: drop it and a long quoted header leaves the real
+  // delimiter without evidence, keep the observed fields and a truncated first data row confirms a
+  // multi-column header. Resolve the record past the budget instead, bounded by the tail allowance.
+  let chunkIndex = 0;
+  let lineIndex = sampleChunks.length;
+  let text = '';
+  let i = 0;
 
-      if (pendingCr) {
-        pendingCr = false;
-        if (code === CODE_LF) continue;
+  while (true) {
+    if (i >= text.length) {
+      if (chunkIndex < sampleChunks.length) {
+        text = sampleChunks[chunkIndex];
+        chunkIndex += 1;
+      } else if (lineIndex < totalLines) {
+        text = source.at(lineIndex).text;
+        lineIndex += 1;
+      } else {
+        break;
       }
+      i = 0;
+      if (text.length === 0) continue;
+    }
 
-      if (state === 'field_start') {
-        if (code === CODE_QUOTE) {
-          state = 'quoted';
-          recordHasContent = true;
-        } else if (code === delimiterCode) {
-          fieldCount += 1;
-          recordHasContent = true;
-        } else if (code === CODE_CR || code === CODE_LF) {
-          if (code === CODE_CR) pendingCr = true;
-          if (fieldCount > 0 || recordHasContent) {
-            fieldCount += 1;
-            finishRecord();
-            if (counts.length >= DETECT_MAX_RECORDS) break outer;
-          }
-        } else {
-          state = 'unquoted';
-          recordHasContent = true;
-        }
-      } else if (state === 'unquoted') {
-        if (code === delimiterCode) {
-          fieldCount += 1;
-          state = 'field_start';
-        } else if (code === CODE_CR || code === CODE_LF) {
-          if (code === CODE_CR) pendingCr = true;
+    const code = text.charCodeAt(i);
+    i += 1;
+    bytes += code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code >= 0xd800 && code <= 0xdfff ? 2 : 3;
+    const pastBudget = bytes > DETECT_MAX_BYTES;
+    if (pastBudget && bytes > DETECT_MAX_BYTES + DETECT_MAX_TAIL_BYTES) {
+      cutMidRecord = true;
+      break;
+    }
+
+    if (pendingCr) {
+      pendingCr = false;
+      if (code === CODE_LF) continue;
+    }
+
+    let recordDone = false;
+
+    if (state === 'field_start') {
+      if (code === CODE_QUOTE) {
+        state = 'quoted';
+        recordHasContent = true;
+      } else if (code === delimiterCode) {
+        fieldCount += 1;
+        recordHasContent = true;
+      } else if (code === CODE_CR || code === CODE_LF) {
+        if (code === CODE_CR) pendingCr = true;
+        if (fieldCount > 0 || recordHasContent) {
           fieldCount += 1;
           finishRecord();
-          state = 'field_start';
-          if (counts.length >= DETECT_MAX_RECORDS) break outer;
-        }
-      } else if (state === 'quoted') {
-        if (code === CODE_QUOTE) {
-          state = 'after_quote';
-        } else if (code === CODE_CR) {
-          pendingCr = true;
+          recordDone = true;
         }
       } else {
-        if (code === CODE_QUOTE) {
-          state = 'quoted';
-        } else if (code === delimiterCode) {
-          fieldCount += 1;
-          state = 'field_start';
-        } else if (code === CODE_CR || code === CODE_LF) {
-          if (code === CODE_CR) pendingCr = true;
-          fieldCount += 1;
-          finishRecord();
-          state = 'field_start';
-          if (counts.length >= DETECT_MAX_RECORDS) break outer;
-        } else {
-          state = 'unquoted';
-        }
+        state = 'unquoted';
+        recordHasContent = true;
+      }
+    } else if (state === 'unquoted') {
+      if (code === delimiterCode) {
+        fieldCount += 1;
+        state = 'field_start';
+      } else if (code === CODE_CR || code === CODE_LF) {
+        if (code === CODE_CR) pendingCr = true;
+        fieldCount += 1;
+        finishRecord();
+        recordDone = true;
+        state = 'field_start';
+      }
+    } else if (state === 'quoted') {
+      if (code === CODE_QUOTE) {
+        state = 'after_quote';
+      } else if (code === CODE_CR) {
+        pendingCr = true;
+      }
+    } else {
+      if (code === CODE_QUOTE) {
+        state = 'quoted';
+      } else if (code === delimiterCode) {
+        fieldCount += 1;
+        state = 'field_start';
+      } else if (code === CODE_CR || code === CODE_LF) {
+        if (code === CODE_CR) pendingCr = true;
+        fieldCount += 1;
+        finishRecord();
+        recordDone = true;
+        state = 'field_start';
+      } else {
+        state = 'unquoted';
       }
     }
+
+    if (recordDone && (pastBudget || counts.length >= DETECT_MAX_RECORDS)) break;
   }
 
-  // Drop an incomplete tail record cut off by the sampling line or byte budget unless no record
-  // has finished yet; a data tail still inside a quoted field continues past the sample and must
-  // not be counted as a short row, otherwise multi-row consistency scoring rejects the real
-  // delimiter. If the tail started inside the first record, keep its observed field count so a
-  // long quoted header still provides delimiter evidence; if a data tail started with a quoted
-  // first field and no delimiter has appeared yet, count it as one field so it cannot confirm a
-  // multi-column header.
-  if (counts.length < DETECT_MAX_RECORDS) {
-    if (state === 'quoted') {
-      if (counts.length === 0 || fieldCount === 0) {
-        fieldCount += 1;
-        finishRecord();
-      }
-    } else if (!byteLimitHit || counts.length === 0) {
-      if (state === 'unquoted' || state === 'after_quote') {
-        fieldCount += 1;
-        finishRecord();
-      } else if (state === 'field_start' && (fieldCount > 0 || recordHasContent)) {
-        fieldCount += 1;
-        finishRecord();
-      }
+  if (cutMidRecord) {
+    // A record cut by the tail allowance cannot vote on consistency. With no finished record, keep
+    // the fields observed so far as provisional header evidence; with only the header finished and
+    // a quoted first field still open, count one field so the truncated data row cannot confirm the
+    // header's column count.
+    if (counts.length === 0) {
+      fieldCount += 1;
+      finishRecord();
+    } else if (counts.length === 1 && fieldCount === 0 && state === 'quoted') {
+      fieldCount += 1;
+      finishRecord();
+    }
+  } else if (counts.length < DETECT_MAX_RECORDS) {
+    if (state === 'quoted' || state === 'unquoted' || state === 'after_quote') {
+      fieldCount += 1;
+      finishRecord();
+    } else if (state === 'field_start' && (fieldCount > 0 || recordHasContent)) {
+      fieldCount += 1;
+      finishRecord();
     }
   }
 
   return counts;
 }
 
-function detectDelimiterFromChunks(sampleChunks: readonly string[]): CsvDelimiter {
+function detectDelimiterFromChunks(
+  source: CsvLineSource,
+  sampleChunks: readonly string[],
+): CsvDelimiter {
   if (sampleChunks.length === 0) return ',';
 
   let bestDelimiter: CsvDelimiter = ',';
@@ -252,7 +286,7 @@ function detectDelimiterFromChunks(sampleChunks: readonly string[]): CsvDelimite
   let bestFirstCount = 0;
 
   for (const candidate of CANDIDATE_DELIMITERS) {
-    const counts = countSampleRecords(sampleChunks, candidate);
+    const counts = countSampleRecords(source, sampleChunks, candidate);
     if (counts.length === 0) continue;
     const first = counts[0];
     if (first < 2) continue;
@@ -281,7 +315,7 @@ function detectDelimiterFromChunks(sampleChunks: readonly string[]): CsvDelimite
 export function detectCsvDelimiter(source: CsvLineSource, fileName?: string): CsvDelimiter {
   if (isTsvFileName(fileName)) return '\t';
   if (Math.max(0, source.length) === 0) return ',';
-  return detectDelimiterFromChunks(readSampleChunks(source));
+  return detectDelimiterFromChunks(source, readSampleChunks(source));
 }
 
 export function createStringLineSource(text: string): CsvLineSource {
@@ -329,7 +363,7 @@ export function parseCsvLines(source: CsvLineSource, options?: ParseCsvOptions):
     delimiter = ',';
   } else {
     cachedChunks = readSampleChunks(source);
-    delimiter = detectDelimiterFromChunks(cachedChunks);
+    delimiter = detectDelimiterFromChunks(source, cachedChunks);
   }
 
   if (totalLines === 0) {

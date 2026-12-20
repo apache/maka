@@ -305,6 +305,35 @@ test('does not confirm a header delimiter from a truncated quoted data row', () 
   assert.equal(capped.columnCount, 1);
   assert.equal(capped.rows[0][0].length, DEFAULT_CSV_MAX_FIELD_CHARS);
   assert.ok(capped.rows[0][0].endsWith('…'));
+
+  const hugePastTail = 'x'.repeat(300 * 1024);
+  const pastTail = parseCsvText(`Owner;Notes\n"${hugePastTail}"\n`, { fileName: 'notes.csv' });
+  assert.equal(pastTail.delimiter, ',');
+  assert.deepEqual(pastTail.headers, ['Owner;Notes']);
+  assert.equal(pastTail.columnCount, 1);
+});
+
+test('keeps the header delimiter when the sampling budget cuts inside a quoted data field', () => {
+  for (const chars of [10917, 10918]) {
+    const csv = `note;id;score\n"${'界'.repeat(chars)}";1;98\nok;2;95\n`;
+    const parsed = parseCsvText(csv, { fileName: 'scores.csv' });
+    assert.equal(parsed.delimiter, ';', `delimiter for ${chars} characters`);
+    assert.deepEqual(parsed.headers, ['note', 'id', 'score']);
+    assert.equal(parsed.columnCount, 3);
+    assert.equal(parsed.rows[0][2], '98');
+    assert.equal(parsed.rows[1][1], '2');
+
+    const streamed = parseCsvLines(createStringLineSource(csv), { fileName: 'scores.csv' });
+    assert.equal(streamed.delimiter, ';', `streamed delimiter for ${chars} characters`);
+    assert.equal(streamed.columnCount, 3);
+  }
+
+  const tabParsed = parseCsvText(`note\tid\tscore\n"${'界'.repeat(10918)}"\t1\t98\nok\t2\t95\n`, {
+    fileName: 'scores.csv',
+  });
+  assert.equal(tabParsed.delimiter, '\t');
+  assert.equal(tabParsed.columnCount, 3);
+  assert.equal(tabParsed.rows[0][2], '98');
 });
 
 test('reuses sampled lines without double-materializing line 0 and caps oversized fields safely', () => {
