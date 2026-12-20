@@ -51,6 +51,29 @@ const MAX_CACHED_CONVERSATIONS: usize = 64;
 pub(crate) struct PeerCatalog {
     pub choices: Vec<ModelChoice>,
     pub discovery: protocol::Discovery,
+    pub digest: [u8; 32],
+}
+
+impl PeerCatalog {
+    pub(crate) fn new(choices: Vec<ModelChoice>, discovery: protocol::Discovery) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        let disc = match discovery {
+            protocol::Discovery::Ready => 2u8,
+            protocol::Discovery::Refreshing => 3u8,
+            protocol::Discovery::Failed => 4u8,
+        };
+        hasher.update([disc]);
+        if let Ok(bytes) = serde_json::to_vec(&choices) {
+            hasher.update(&bytes);
+        }
+        Self {
+            choices,
+            discovery,
+            digest: hasher.finalize().into(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -178,15 +201,8 @@ impl RemoteInference {
                 match rx.borrow().as_ref() {
                     None => hasher.update([1u8]),
                     Some(page) => {
-                        let disc = match page.discovery {
-                            protocol::Discovery::Ready => 2u8,
-                            protocol::Discovery::Refreshing => 3u8,
-                            protocol::Discovery::Failed => 4u8,
-                        };
-                        hasher.update([disc]);
-                        if let Ok(bytes) = serde_json::to_vec(&page.choices) {
-                            hasher.update(&bytes);
-                        }
+                        hasher.update([2u8]);
+                        hasher.update(page.digest);
                     }
                 }
             } else {
@@ -527,5 +543,47 @@ mod tests {
         let clean2 = sanitize_remote_error_message(raw2);
         assert!(!clean2.contains("internal.corp.local"), "{clean2}");
         assert!(clean2.contains("[redacted-url]"), "{clean2}");
+    }
+
+    #[test]
+    fn peer_catalog_failed_discovery_retains_native_choices_and_distinct_digest() {
+        let choice = ModelChoice {
+            host_root_id: Some("peer-b".into()),
+            host_name: Some("Host B".into()),
+            provider_id: Some("openai".into()),
+            service_tiers: vec![],
+            selection: maka_agent_facts::executor::BackendPreference::Model {
+                host_root_id: Some("peer-b".into()),
+                connection_id: "conn-b".into(),
+                model_id: "gpt-5".into(),
+                service_tier: None,
+                thinking_level: None,
+            },
+            aliases: vec![],
+            source_name: "OpenAI".into(),
+            label: "GPT-5".into(),
+            thinking_levels: vec!["high".into()],
+            default_thinking_level: None,
+        };
+        let failed_page = PeerCatalog::new(vec![choice.clone()], protocol::Discovery::Failed);
+        let ready_page = PeerCatalog::new(vec![choice], protocol::Discovery::Ready);
+        assert_ne!(failed_page.digest, ready_page.digest);
+        assert_eq!(failed_page.choices.len(), 1);
+
+        let remote = RemoteInference::new(None);
+        let (_tx, rx) = watch::channel(Some(failed_page));
+        remote.catalogs.lock().unwrap().insert("peer-b".into(), rx);
+        let cached = remote
+            .catalogs
+            .lock()
+            .unwrap()
+            .get("peer-b")
+            .cloned()
+            .expect("cached channel");
+        assert!(matches!(
+            cached.borrow().as_ref().unwrap().discovery,
+            protocol::Discovery::Failed
+        ));
+        assert_eq!(cached.borrow().as_ref().unwrap().choices.len(), 1);
     }
 }

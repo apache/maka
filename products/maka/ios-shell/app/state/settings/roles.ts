@@ -68,20 +68,29 @@ export function slugifyRoleName(name: string): string {
     .slice(0, 64);
 }
 
-export function roleBackendKey(backend: RoleBackend | null): string {
-  if (!backend) return '';
-  if (backend.kind === 'model') {
-    return `model:${backend.hostRootId ?? ''}:${backend.connection}:${backend.modelId}:${backend.serviceTier ?? ''}`;
-  }
-  return `executor:${backend.selection.hostRootId ?? ''}:${backend.selection.executor}:${backend.selection.settings.model ?? ''}:${backend.selection.settings.runtime ?? ''}`;
+function normalizedHostKey(
+  hostRootId: string | null | undefined,
+  localRootId?: string | null,
+): string {
+  if (!hostRootId) return '';
+  if (localRootId && hostRootId === localRootId) return '';
+  return hostRootId;
 }
 
-export function choiceBackendKey(choice: AgentModelChoice): string {
+export function roleBackendKey(backend: RoleBackend | null, localRootId?: string | null): string {
+  if (!backend) return '';
+  if (backend.kind === 'model') {
+    return `model:${normalizedHostKey(backend.hostRootId, localRootId)}:${backend.connection}:${backend.modelId}:${backend.serviceTier ?? ''}`;
+  }
+  return `executor:${normalizedHostKey(backend.selection.hostRootId, localRootId)}:${backend.selection.executor}:${backend.selection.settings.model ?? ''}:${backend.selection.settings.runtime ?? ''}`;
+}
+
+export function choiceBackendKey(choice: AgentModelChoice, localRootId?: string | null): string {
   const sel = choice.selection;
   if (sel.kind === 'model') {
-    return `model:${sel.hostRootId ?? choice.hostRootId ?? ''}:${sel.connectionId}:${sel.modelId}:${sel.serviceTier ?? ''}`;
+    return `model:${normalizedHostKey(sel.hostRootId ?? choice.hostRootId, localRootId)}:${sel.connectionId}:${sel.modelId}:${sel.serviceTier ?? ''}`;
   }
-  return `executor:${sel.selection.hostRootId ?? choice.hostRootId ?? ''}:${sel.selection.executor}:${sel.selection.settings.model ?? ''}:${sel.selection.settings.runtime ?? ''}`;
+  return `executor:${normalizedHostKey(sel.selection.hostRootId ?? choice.hostRootId, localRootId)}:${sel.selection.executor}:${sel.selection.settings.model ?? ''}:${sel.selection.settings.runtime ?? ''}`;
 }
 
 export function roleBackendFromChoice(choice: AgentModelChoice): RoleBackend {

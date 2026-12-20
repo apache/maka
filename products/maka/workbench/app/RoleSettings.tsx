@@ -41,6 +41,7 @@ import {
   stateLayer,
 } from './ui';
 import {
+  effectiveHostRootId,
   isValidRoleSlug,
   slugFromRoleName,
   type RoleSettingsOwner,
@@ -437,25 +438,28 @@ function RoleBackendSelect(props: { owner: RoleSettingsOwner; disabled: boolean 
     if (!backend) return false;
     const sel = choice.selection;
     if (backend.kind === 'model' && sel.kind === 'model') {
-      const expectedHost = backend.hostRootId ?? null;
-      const choiceHost = sel.hostRootId ?? choice.hostRootId ?? null;
+      const expectedHost = effectiveHostRootId(backend.hostRootId, owner.localRootId);
+      const choiceHost = effectiveHostRootId(
+        sel.hostRootId ?? choice.hostRootId,
+        owner.localRootId,
+      );
       if (choiceHost !== expectedHost) return false;
       const originalBackend = owner.editor()?.original?.summary.backend;
       const resolvedConn = owner.editor()?.original?.summary.backendDisplay?.backend;
       const expectedConn =
         originalBackend?.kind === 'model' &&
-        (originalBackend.hostRootId ?? null) === expectedHost &&
+        effectiveHostRootId(originalBackend.hostRootId, owner.localRootId) === expectedHost &&
         originalBackend.connection === backend.connection &&
         resolvedConn?.kind === 'model' &&
-        (resolvedConn.hostRootId ?? null) === expectedHost
+        effectiveHostRootId(resolvedConn.hostRootId, owner.localRootId) === expectedHost
           ? resolvedConn.connectionId
           : backend.connection;
       return sel.connectionId === expectedConn && sel.modelId === backend.modelId;
     }
     if (backend.kind === 'executor' && sel.kind === 'executor' && sel.selection) {
       return (
-        (sel.selection.hostRootId ?? choice.hostRootId ?? null) ===
-          (backend.selection.hostRootId ?? null) &&
+        effectiveHostRootId(sel.selection.hostRootId ?? choice.hostRootId, owner.localRootId) ===
+          effectiveHostRootId(backend.selection.hostRootId, owner.localRootId) &&
         sel.selection.executor === backend.selection.executor &&
         (sel.selection.settings?.runtime ?? null) ===
           (backend.selection.settings.runtime ?? null) &&

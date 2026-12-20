@@ -119,6 +119,10 @@ fn normalize_host_root_id(raw: Option<String>) -> Result<Option<String>, String>
     Ok(Some(trimmed.to_owned()))
 }
 
+fn is_builtin_external_shorthand(runtime: &str) -> bool {
+    matches!(runtime, "claude" | "codex" | "antigravity")
+}
+
 fn parse_backend_yaml(value: &Yaml) -> Result<Option<RoleBackend>, String> {
     match value {
         Yaml::Null | Yaml::BadValue => Ok(None),
@@ -182,9 +186,7 @@ fn parse_backend_yaml(value: &Yaml) -> Result<Option<RoleBackend>, String> {
                 // Support shorthand `executor: codex` (maps to external runtime) as well as explicit `executor: external` + `runtime: codex`.
                 let (executor_name, runtime_name) = if exec_raw == "external" {
                     (exec_raw, runtime)
-                } else if matches!(exec_raw.as_str(), "claude" | "codex" | "antigravity")
-                    && runtime.is_none()
-                {
+                } else if is_builtin_external_shorthand(exec_raw.as_str()) && runtime.is_none() {
                     ("external".to_owned(), Some(exec_raw))
                 } else {
                     (exec_raw, runtime)
@@ -434,6 +436,7 @@ pub(crate) fn render_role_markdown(role: &ParsedRole) -> String {
                 }
                 if selection.executor == "external"
                     && let Some(runtime) = &selection.settings.runtime
+                    && is_builtin_external_shorthand(runtime)
                 {
                     out.push_str(&format!("  executor: {}\n", yaml_scalar(runtime)));
                 } else {
@@ -984,9 +987,22 @@ impl Owner {
                     .iter()
                     .any(|alias| super::models::same_model(alias, &pref))
         };
-        let matched = match self.remote_inference.catalog(self, &peer, true) {
+        let external = matches!(pref, BackendPreference::Executor { .. });
+        let mut rx = self.remote_inference.catalog(self, &peer, false);
+        if rx.is_none() {
+            rx = self.remote_inference.catalog(self, &peer, true);
+        } else if wait_for_catalog
+            && external
+            && let Some(existing) = &rx
+            && existing.borrow().as_ref().is_some_and(|page| {
+                page.discovery == crate::remote_inference::protocol::Discovery::Failed
+                    && !page.choices.iter().any(matches_pref)
+            })
+        {
+            rx = self.remote_inference.catalog(self, &peer, true);
+        }
+        let matched = match rx {
             Some(mut rx) if wait_for_catalog => {
-                let external = matches!(pref, BackendPreference::Executor { .. });
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(4),
                     rx.wait_for(|snapshot| {
@@ -1771,7 +1787,6 @@ impl Owner {
                 field: "name".into(),
             });
         }
-        let local_root_id = self.local_root_id();
         let validated_backend = match input.backend {
             Some(RoleBackend::Model {
                 host_root_id,
@@ -1780,13 +1795,11 @@ impl Owner {
                 service_tier,
                 thinking_level,
             }) => {
-                let Ok(normalized_host) = normalize_host_root_id(host_root_id) else {
+                let Ok(host_root_id) = normalize_host_root_id(host_root_id) else {
                     return Ok(RoleResult::InvalidInput {
                         field: "backend".into(),
                     });
                 };
-                let host_root_id =
-                    normalized_host.filter(|id| local_root_id.as_deref() != Some(id.as_str()));
                 Some(RoleBackend::Model {
                     host_root_id,
                     connection,
@@ -1796,13 +1809,12 @@ impl Owner {
                 })
             }
             Some(RoleBackend::Executor { mut selection }) => {
-                let Ok(normalized_host) = normalize_host_root_id(selection.host_root_id) else {
+                let Ok(host_root_id) = normalize_host_root_id(selection.host_root_id) else {
                     return Ok(RoleResult::InvalidInput {
                         field: "backend".into(),
                     });
                 };
-                selection.host_root_id =
-                    normalized_host.filter(|id| local_root_id.as_deref() != Some(id.as_str()));
+                selection.host_root_id = host_root_id;
                 Some(RoleBackend::Executor { selection })
             }
             None => None,
@@ -1851,41 +1863,13 @@ impl Owner {
         if !Self::sandbox_allows_role_paths(scope, input.location.scope(), &required_paths) {
             return Ok(RoleResult::PermissionDenied);
         }
-        let _write_guard = self.role_write_lock.lock().await;
 
-        // Read current file state to check digest, slug collisions, and whether backend changed.
         let lookup_slug = rename_from.clone().unwrap_or_else(|| slug.clone());
         let location = input.location;
-        let check_dir = root_dir.clone();
-        let target_slug = slug.clone();
-        let old_slug = lookup_slug.clone();
-        let (existing_old, target_exists) = tokio::task::spawn_blocking(move || {
-            let files = scan_location(&check_dir, location);
-            let old = files.iter().find(|f| f.slug == old_slug).cloned();
-            let target_present = files.iter().any(|f| f.slug == target_slug);
-            (old, target_present)
-        })
-        .await
-        .map_err(|_| "role_read_failed")?;
 
-        if let Some(expected) = &input.expected_digest {
-            let Some(old) = &existing_old else {
-                return Ok(RoleResult::NotFound);
-            };
-            if &old.digest != expected {
-                return Ok(RoleResult::Conflict {
-                    actual_digest: old.digest.clone(),
-                });
-            }
-        } else if rename_from.is_none() && target_exists {
-            return Ok(RoleResult::SlugConflict);
-        }
-
-        if rename_from.as_ref().is_some_and(|old| old != &slug) && target_exists {
-            return Ok(RoleResult::SlugConflict);
-        }
-
-        // Normalize connection IDs to portable slugs when saving native model backends.
+        // Normalize connection IDs to portable slugs for local native models only;
+        // preserve host_root_id and connection ID verbatim when host_root_id is set
+        // (including self-targeting project roles edited on the sharing host).
         let catalog = self
             .configuration
             .catalog()
@@ -1917,13 +1901,24 @@ impl Owner {
             other => other,
         });
 
-        // Only enforce backend availability when creating or explicitly changing backend,
-        // so renaming or disabling a role whose backend went offline always succeeds.
-        let previous = existing_old.as_ref().and_then(|f| f.parsed.as_ref().ok());
-        let previous_backend = previous.and_then(|p| p.backend.as_ref());
-        let backend_changed =
-            existing_old.is_none() || previous_backend != normalized_backend.as_ref();
-        if backend_changed && let Some(backend) = &normalized_backend {
+        // Validate changed backend availability outside role_write_lock so remote catalog
+        // waits never stall concurrent local role writes.
+        let pre_dir = root_dir.clone();
+        let pre_old_slug = lookup_slug.clone();
+        let pre_existing_old = tokio::task::spawn_blocking(move || {
+            scan_location(&pre_dir, location)
+                .into_iter()
+                .find(|f| f.slug == pre_old_slug)
+        })
+        .await
+        .map_err(|_| "role_read_failed")?;
+        let pre_previous_backend = pre_existing_old
+            .as_ref()
+            .and_then(|f| f.parsed.as_ref().ok())
+            .and_then(|p| p.backend.as_ref());
+        let pre_backend_changed =
+            pre_existing_old.is_none() || pre_previous_backend != normalized_backend.as_ref();
+        if pre_backend_changed && let Some(backend) = &normalized_backend {
             let snapshot = self
                 .catalog
                 .snapshot
@@ -1934,6 +1929,66 @@ impl Owner {
                 .clone();
             let (avail, _) = self
                 .resolve_role_backend(backend, true, &catalog, &snapshot, true)
+                .await;
+            match avail {
+                RoleAvailability::Available => {}
+                RoleAvailability::ThinkingLevelUnavailable => {
+                    return Ok(RoleResult::ThinkingLevelUnavailable);
+                }
+                _ => return Ok(RoleResult::BackendUnavailable),
+            }
+        }
+
+        let _write_guard = self.role_write_lock.lock().await;
+
+        // Re-read file state under lock to check digest and slug collisions atomically.
+        let check_dir = root_dir.clone();
+        let target_slug = slug.clone();
+        let old_slug = lookup_slug.clone();
+        let (existing_old, target_exists) = tokio::task::spawn_blocking(move || {
+            let files = scan_location(&check_dir, location);
+            let old = files.iter().find(|f| f.slug == old_slug).cloned();
+            let target_present = files.iter().any(|f| f.slug == target_slug);
+            (old, target_present)
+        })
+        .await
+        .map_err(|_| "role_read_failed")?;
+
+        if let Some(expected) = &input.expected_digest {
+            let Some(old) = &existing_old else {
+                return Ok(RoleResult::NotFound);
+            };
+            if &old.digest != expected {
+                return Ok(RoleResult::Conflict {
+                    actual_digest: old.digest.clone(),
+                });
+            }
+        } else if rename_from.is_none() && target_exists {
+            return Ok(RoleResult::SlugConflict);
+        }
+
+        if rename_from.as_ref().is_some_and(|old| old != &slug) && target_exists {
+            return Ok(RoleResult::SlugConflict);
+        }
+
+        // If a concurrent unguarded write changed the prior backend while we were unlocked,
+        // re-check locally/cached without holding the lock across a fresh network wait.
+        let previous = existing_old.as_ref().and_then(|f| f.parsed.as_ref().ok());
+        let previous_backend = previous.and_then(|p| p.backend.as_ref());
+        if !pre_backend_changed
+            && (existing_old.is_none() || previous_backend != normalized_backend.as_ref())
+            && let Some(backend) = &normalized_backend
+        {
+            let snapshot = self
+                .catalog
+                .snapshot
+                .read()
+                .await
+                .as_ref()
+                .map_err(|_| "agent_configuration_unavailable")?
+                .clone();
+            let (avail, _) = self
+                .resolve_role_backend(backend, true, &catalog, &snapshot, false)
                 .await;
             match avail {
                 RoleAvailability::Available => {}
@@ -2354,6 +2409,41 @@ mod tests {
         assert!(rendered_exec.contains("host_root_id:"), "{rendered_exec}");
         let reparsed_exec = parse_role_markdown(&rendered_exec).expect("reparse executor role");
         assert_eq!(reparsed_exec, exec_role);
+
+        // Custom ACP runtime must serialize as explicit executor: "external" + runtime: "<id>"
+        // so reparsing does not lose the external executor identity.
+        let custom_acp_role = ParsedRole {
+            name: "Custom ACP".into(),
+            description: "Uses Host B custom ACP".into(),
+            enabled: true,
+            backend: Some(RoleBackend::Executor {
+                selection: ExecutorSelection {
+                    host_root_id: Some(remote_root.into()),
+                    executor: "external".into(),
+                    settings: ExecutorSettings {
+                        runtime: Some("my-custom-acp".into()),
+                        model: Some("custom-model".into()),
+                        thinking_level: None,
+                    },
+                },
+            }),
+            permissions: RolePermissions::Inherit,
+            host_capability_ceiling: None,
+            workspace: RoleWorkspace::Same,
+            skills: vec![],
+            instruction: "Run custom ACP.".into(),
+        };
+        let rendered_acp = render_role_markdown(&custom_acp_role);
+        assert!(
+            rendered_acp.contains("executor: \"external\""),
+            "{rendered_acp}"
+        );
+        assert!(
+            rendered_acp.contains("runtime: \"my-custom-acp\""),
+            "{rendered_acp}"
+        );
+        let reparsed_acp = parse_role_markdown(&rendered_acp).expect("reparse custom ACP role");
+        assert_eq!(reparsed_acp, custom_acp_role);
 
         let invalid = "---\nname: Bad\nbackend:\n  host_root_id: \"bad root id\"\n  connection: c\n  model: m\n---\nBody\n";
         assert!(parse_role_markdown(invalid).is_err());

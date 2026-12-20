@@ -139,7 +139,7 @@ pub(super) async fn watch_peer_catalog(
                         .chain(external)
                         .map(|c| stamp_choice(c, &peer.root_id, &peer.name))
                         .collect();
-                    catalog.send_replace(Some(PeerCatalog { choices, discovery }));
+                    catalog.send_replace(Some(PeerCatalog::new(choices, discovery)));
                     changes.send_replace(());
                 }
                 Some(ModelServerFrame::CatalogRetired) => {

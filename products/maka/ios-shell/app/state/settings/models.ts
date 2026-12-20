@@ -130,14 +130,28 @@ export function labelModelChoices(
   choices: Runtime.AgentModelChoice[],
   labels: ReadonlyMap<string, string>,
 ) {
+  const remoteLabelCounts = new Map<string, number>();
+  for (const choice of choices) {
+    if (choice.hostRootId) {
+      const key = `${choice.hostRootId}\0${choice.label}`;
+      remoteLabelCounts.set(key, (remoteLabelCounts.get(key) ?? 0) + 1);
+    }
+  }
   return choices.map((choice) => {
     const base =
       !choice.hostRootId && choice.selection.kind === 'model'
         ? modelLabel(choice.label, choice.selection.connectionId, labels)
         : choice.label;
-    return choice.hostName
-      ? { ...choice, label: `${base} · ${choice.hostName}` }
-      : { ...choice, label: base };
+    if (!choice.hostName) return { ...choice, label: base };
+    const duplicateOnHost =
+      choice.hostRootId != null &&
+      (remoteLabelCounts.get(`${choice.hostRootId}\0${choice.label}`) ?? 0) > 1;
+    return {
+      ...choice,
+      label: duplicateOnHost
+        ? `${base} · ${choice.hostName} · ${choice.sourceName}`
+        : `${base} · ${choice.hostName}`,
+    };
   });
 }
 

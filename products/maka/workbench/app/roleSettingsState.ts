@@ -149,6 +149,15 @@ export function isValidRoleSlug(raw: string): boolean {
   return s.length >= 1 && s.length <= 64 && /^[a-z0-9][a-z0-9_-]*$/.test(s);
 }
 
+export function effectiveHostRootId(
+  hostRootId: string | null | undefined,
+  localRootId?: string | null,
+): string | null {
+  if (!hostRootId) return null;
+  if (localRootId && hostRootId === localRootId) return null;
+  return hostRootId;
+}
+
 export function backendPreferenceToRoleBackend(
   backend: AgentBackendPreference | null | undefined,
 ): RoleBackend | null {
@@ -274,6 +283,7 @@ export function createRoleSettings(
   let watchHandle: { close(): Promise<void> } | null = null;
   let watchGen = 0;
   let modelWatchHandle: { close(): Promise<void> } | null = null;
+  let modelWatchGen = 0;
 
   const stopWatch = () => {
     ++watchGen;
@@ -283,6 +293,7 @@ export function createRoleSettings(
   };
 
   const stopModelWatch = () => {
+    ++modelWatchGen;
     const handle = modelWatchHandle;
     modelWatchHandle = null;
     if (handle) void handle.close().catch(() => {});
@@ -292,6 +303,8 @@ export function createRoleSettings(
     alive = false;
     active = false;
     ++generation;
+    ++modelRead;
+    ++selectedRead;
     ++skillRead;
     stopWatch();
     stopModelWatch();
@@ -413,7 +426,7 @@ export function createRoleSettings(
   }
 
   const loadModels = async (restart = true) => {
-    stopModelWatch();
+    if (restart) stopModelWatch();
     const read = ++modelRead;
     const page = restart ? null : modelPage();
     const currentQuery = query();
@@ -434,22 +447,25 @@ export function createRoleSettings(
       modelPage.set(result);
       models.set([...(restart ? [] : models()), ...result.choices]);
       if (restart && result.refreshing && typeof host.subscribe === 'function') {
+        const watchId = ++modelWatchGen;
         void host
           .subscribe('agent', 'watchModels', { query: currentQuery })
           .then((sub) => {
-            if (!alive || !active || read !== modelRead) {
+            if (!alive || !active || watchId !== modelWatchGen) {
               void sub.close().catch(() => {});
               return;
             }
             modelWatchHandle = sub;
             const pump = async () => {
               try {
-                while (alive && active && read === modelRead) {
+                while (alive && active && watchId === modelWatchGen) {
                   const update = await sub.next();
-                  if (update === null || !alive || !active || read !== modelRead) break;
+                  if (update === null || !alive || !active || watchId !== modelWatchGen) break;
                   if (update.kind !== 'ready') continue;
-                  modelPage.set(update);
-                  models.set(update.choices);
+                  if (update.revision !== modelPage()?.revision) {
+                    modelPage.set(update);
+                    models.set(update.choices);
+                  }
                   if (!update.refreshing) break;
                 }
               } catch {
@@ -479,6 +495,10 @@ export function createRoleSettings(
       selectedModel.set(null);
       return;
     }
+    const effectiveHost = effectiveHostRootId(
+      backend.kind === 'model' ? backend.hostRootId : backend.selection.hostRootId,
+      host.rootId,
+    );
     const resolvedPref: AgentBackendPreference | null =
       draft.original?.summary.backendDisplay?.backend &&
       sameValue(draft.original.summary.backend, backend)
@@ -486,13 +506,19 @@ export function createRoleSettings(
         : backend.kind === 'model'
           ? {
               kind: 'model',
-              ...(backend.hostRootId ? { hostRootId: backend.hostRootId } : {}),
+              ...(effectiveHost ? { hostRootId: effectiveHost } : {}),
               connectionId: backend.connection,
               modelId: backend.modelId,
               ...(backend.serviceTier ? { serviceTier: backend.serviceTier } : {}),
               ...(backend.thinkingLevel ? { thinkingLevel: backend.thinkingLevel } : {}),
             }
-          : { kind: 'executor', selection: backend.selection };
+          : {
+              kind: 'executor',
+              selection: {
+                ...backend.selection,
+                ...(effectiveHost ? { hostRootId: effectiveHost } : { hostRootId: null }),
+              },
+            };
     if (!resolvedPref) {
       selectedModel.set(null);
       return;
@@ -745,6 +771,7 @@ export function createRoleSettings(
   };
 
   return {
+    localRootId: host.rootId ?? null,
     rows,
     writableLocations,
     workspace: configurationWorkspace,

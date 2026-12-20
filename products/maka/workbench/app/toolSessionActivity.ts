@@ -377,7 +377,13 @@ function roleLocationLabel(value: unknown): string | undefined {
 function roleBackendLabel(backendDisplay: unknown, backend: unknown): string | undefined {
   const display = record(backendDisplay);
   if (display && typeof display.label === 'string' && display.label.trim()) {
-    return [display.label, display.sourceName, display.thinkingLevel, display.serviceTier]
+    return [
+      display.label,
+      display.hostName,
+      display.sourceName,
+      display.thinkingLevel,
+      display.serviceTier,
+    ]
       .filter((part): part is string => typeof part === 'string' && part.trim() !== '')
       .join(' · ');
   }

@@ -2456,26 +2456,22 @@ async fn agent_role_uses_remote_shared_model_and_reacts_to_revocation() {
             let _ = tokio::io::copy_bidirectional(&mut peer_a, &mut peer_b).await;
         });
 
-        let mut model_watch = watch_models(&local_a, "").await;
-        let models_a = models_when(&mut model_watch, |choices| {
-            choices
-                .iter()
-                .any(|c| c["hostRootId"] == root_b && c["selection"]["modelId"] == "host-b-role-model")
-        })
-        .await;
-        let remote_choice = models_a["choices"]
+        // Fetch Host B's own connection ID directly so Host A's remote catalog starts COLD
+        // (no prior watchModels warmup) when saveRole runs.
+        let models_b = agent_call(&local_b, "models", json!({ "kind": "start", "query": "" }))
+            .await
+            .unwrap();
+        let remote_conn_id = models_b["choices"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|c| c["hostRootId"] == root_b && c["selection"]["modelId"] == "host-b-role-model")
-            .cloned()
-            .unwrap();
-        let remote_conn_id = remote_choice["selection"]["connectionId"]
-            .as_str()
-            .unwrap()
+            .find(|c| c["selection"]["modelId"] == "host-b-role-model")
+            .and_then(|c| c["selection"]["connectionId"].as_str())
+            .expect("Host B local model choice")
             .to_owned();
 
-        // Save a role targeting Host B's shared model.
+        // 1) Cold-cache save on Host A (without pre-warming watchModels) must wait for
+        //    Host B's catalog and succeed.
         let saved = agent_call(&local_a, "saveRole", json!({
             "slug": "remote-worker",
             "location": "user:maka",
@@ -2495,6 +2491,84 @@ async fn agent_role_uses_remote_shared_model_and_reacts_to_revocation() {
         }))
         .await
         .unwrap();
+        let mut model_watch = watch_models(&local_a, "").await;
+        let models_a = models_when(&mut model_watch, |choices| {
+            choices
+                .iter()
+                .any(|c| c["hostRootId"] == root_b && c["selection"]["modelId"] == "host-b-role-model")
+        })
+        .await;
+        let remote_choice = models_a["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["hostRootId"] == root_b && c["selection"]["modelId"] == "host-b-role-model")
+            .cloned()
+            .unwrap();
+
+        // 2) Shared project role edited on Host B (self-targeting hostRootId == root_b)
+        //    must preserve host_root_id and connection ID so Host A keeps resolving it.
+        let shared_project = tempfile::tempdir().unwrap();
+        let saved_proj = agent_call(&local_a, "saveRole", json!({
+            "slug": "shared-proj",
+            "location": "project:maka",
+            "workspace": { "kind": "directory", "path": shared_project.path() },
+            "name": "Shared Project Role",
+            "description": "Created on Host A",
+            "instruction": "Shared instructions.",
+            "backend": {
+                "kind": "model",
+                "hostRootId": root_b,
+                "connection": remote_conn_id,
+                "modelId": "host-b-role-model"
+            },
+            "permissions": "inherit",
+            "workspaceMode": "same",
+            "skills": [],
+            "enabled": true
+        }))
+        .await
+        .unwrap();
+        assert_eq!(saved_proj["kind"], "saved", "{saved_proj}");
+        let proj_on_b = agent_call(&local_b, "role", json!({
+            "slug": "shared-proj",
+            "location": "project:maka",
+            "workspace": { "kind": "directory", "path": shared_project.path() }
+        }))
+        .await
+        .unwrap();
+        assert_eq!(proj_on_b["summary"]["availability"]["kind"], "available", "{proj_on_b}");
+        assert_eq!(proj_on_b["summary"]["backend"]["hostRootId"], root_b, "{proj_on_b}");
+        assert_eq!(proj_on_b["summary"]["backendDisplay"]["backend"]["hostRootId"], Value::Null, "{proj_on_b}");
+        let edited_on_b = agent_call(&local_b, "saveRole", json!({
+            "slug": "shared-proj",
+            "location": "project:maka",
+            "workspace": { "kind": "directory", "path": shared_project.path() },
+            "expectedDigest": proj_on_b["digest"],
+            "name": "Shared Project Role",
+            "description": "Edited on Host B",
+            "instruction": "Shared instructions.",
+            "backend": proj_on_b["summary"]["backend"],
+            "permissions": "inherit",
+            "workspaceMode": "same",
+            "skills": [],
+            "enabled": true
+        }))
+        .await
+        .unwrap();
+        assert_eq!(edited_on_b["kind"], "saved", "{edited_on_b}");
+        assert_eq!(edited_on_b["role"]["summary"]["backend"]["hostRootId"], root_b, "{edited_on_b}");
+        assert_eq!(edited_on_b["role"]["summary"]["backend"]["connection"], remote_conn_id, "{edited_on_b}");
+        let reread_on_a = agent_call(&local_a, "role", json!({
+            "slug": "shared-proj",
+            "location": "project:maka",
+            "workspace": { "kind": "directory", "path": shared_project.path() }
+        }))
+        .await
+        .unwrap();
+        assert_eq!(reread_on_a["summary"]["availability"]["kind"], "available", "{reread_on_a}");
+        assert_eq!(reread_on_a["summary"]["description"], "Edited on Host B", "{reread_on_a}");
+        assert_eq!(reread_on_a["summary"]["backendDisplay"]["hostName"], "Host B", "{reread_on_a}");
         assert_eq!(saved["kind"], "saved", "{saved}");
         let summary = &saved["role"]["summary"];
         assert_eq!(summary["availability"]["kind"], "available", "{summary}");

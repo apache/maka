@@ -106,6 +106,7 @@ const { createMessagePrediction, invalidatePredictionPreferences, observePredict
   await import('../app/messagePrediction.ts');
 const {
   backendPreferenceToRoleBackend,
+  effectiveHostRootId,
   recentRoleSlugs,
   rememberUsedRole,
   stageRoleNavigation,
@@ -464,6 +465,10 @@ test('roleSettingsState isolates recent roles and staged role navigation per roo
   assert.equal(takeRoleNavigation(LOCAL_ROOT), null);
   assert.deepEqual(takeRoleNavigation(REMOTE_ROOT), { kind: 'edit', slug: 'ops' });
   assert.equal(takeRoleNavigation(REMOTE_ROOT), null);
+
+  assert.equal(effectiveHostRootId(REMOTE_ROOT, LOCAL_ROOT), REMOTE_ROOT);
+  assert.equal(effectiveHostRootId(LOCAL_ROOT, LOCAL_ROOT), null);
+  assert.equal(effectiveHostRootId(null, LOCAL_ROOT), null);
 
   assert.deepEqual(
     backendPreferenceToRoleBackend({
