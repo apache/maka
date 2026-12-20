@@ -626,6 +626,11 @@ export function formatFilePath(bytes: Uint8Array): string {
   return path;
 }
 
+export function clipboardFilePath(display: string): string {
+  // An unpaired backslash marks an undecodable byte. Keep that spelling intact.
+  return /^(?:[^\\]|\\\\)*$/.test(display) ? display.replaceAll('\\\\', '\\') : display;
+}
+
 function quotedGitPath(text: string) {
   const match = /^"((?:[^"\\]|\\.)*)"/.exec(text);
   if (!match) return;

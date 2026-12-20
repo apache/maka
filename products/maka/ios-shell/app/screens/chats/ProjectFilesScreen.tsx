@@ -39,6 +39,7 @@ import { formatCount, tr } from '../../locale';
 import {
   appendFileQuote,
   appendDraftQuotes,
+  clipboardFilePath,
   formatFilePath,
   getDraft,
   quoteLimit,
@@ -339,8 +340,9 @@ export function ProjectFilesScreen(props: {
           }}
           onSelect={({ id }) => {
             if (editing() || shownPath !== row.path) return;
-            if (id === 'path') void copy(row.path, tr('Copied'));
-            else if (id === 'name') void copy(row.path.split('/').at(-1)!, tr('Copied'));
+            if (id === 'path') void copy(clipboardFilePath(row.path), tr('Copied'));
+            else if (id === 'name')
+              void copy(clipboardFilePath(row.path.split('/').at(-1)!), tr('Copied'));
           }}
           trigger={row.children}
         />

@@ -193,6 +193,15 @@ function fixture({ idle = false, delivery = () => 'unknown' } = {}) {
   return { ...mod.exports, open, sends, recover, queue, history, bridge };
 }
 
+test('copying a displayed file path preserves literal backslashes and undecodable bytes', () => {
+  const { clipboardFilePath, formatFilePath } = fixture();
+  for (const path of ['logs/a\\b.txt', 'logs/a\\\\b.txt', 'logs/\\377.txt']) {
+    assert.equal(clipboardFilePath(formatFilePath(Buffer.from(path))), path);
+  }
+  const escaped = formatFilePath(Buffer.from([92, 255]));
+  assert.equal(clipboardFilePath(escaped), escaped);
+});
+
 test('a prepared steer settles after leaving and reopening the chat', async () => {
   const f = fixture();
   const first = f.open();
