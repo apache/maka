@@ -1106,6 +1106,21 @@ pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, mut rect: RECT, 
 /// small (DWM clips it), so the pixels it reveals on growing are never the
 /// uncovered area past a small frame. Shrinking needs none of this: the old
 /// frame is simply clipped to the smaller window.
+fn client_pixels_from_outer(
+    mut outer: RECT,
+    frameless: bool,
+    frame_extents: (i32, i32, i32, i32),
+) -> (u32, u32) {
+    if !frameless {
+        let (left, top, right, bottom) = frame_extents;
+        outer.left += left;
+        outer.top += top;
+        outer.right -= right;
+        outer.bottom -= bottom;
+    }
+    rect_pixels(outer)
+}
+
 fn prepare_growth(
     surface: &Rc<Surface>,
     window: &AppWindow,
@@ -1124,18 +1139,16 @@ fn prepare_growth(
     if unsafe { IsZoomed(hwnd) }.as_bool() || crate::window::is_full_screen(hwnd) {
         return;
     }
-    let Some(mut rect) = crate::window_state::target_visible_rect(hwnd, frame) else {
+    let Some(outer) = crate::window_state::target_outer_rect_same_scale(hwnd, frame) else {
         return;
     };
     let frameless = crate::window::shell(hwnd).is_none_or(|s| s.attrs().frameless());
-    if !frameless {
-        let (left, top, right, bottom) = crate::window::frame_extents(hwnd);
-        rect.left += left;
-        rect.top += top;
-        rect.right -= right;
-        rect.bottom -= bottom;
-    }
-    let pixels = rect_pixels(rect);
+    let extents = if frameless {
+        (0, 0, 0, 0)
+    } else {
+        crate::window::frame_extents(hwnd)
+    };
+    let pixels = client_pixels_from_outer(outer, frameless, extents);
     let current = window.pixels.get();
     if pixels == current || pixels.0 < current.0 || pixels.1 < current.1 {
         return;
@@ -4805,5 +4818,39 @@ pub(crate) mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn prepare_growth_client_pixels_match_outer_minus_frame_extents_without_double_margins() {
+        // Hidden-titlebar window at 100% DPI: visible 1000x700 outset by DWM
+        // invisible margins (7, 0, 7, 7) gives outer 1014x707; subtracting
+        // frame_extents (7, 1, 7, 7) yields exact client 1000x699 (not 986x692).
+        let outer_hidden = RECT {
+            left: 100 - 7,
+            top: 50,
+            right: 1100 + 7,
+            bottom: 750 + 7,
+        };
+        assert_eq!(
+            client_pixels_from_outer(outer_hidden, false, (7, 1, 7, 7)),
+            (1000, 699)
+        );
+        // Standard framed window: visible 1000x700 outset by (7, 0, 7, 7) minus
+        // (7, 31, 7, 7) yields exact client 1000x669.
+        assert_eq!(
+            client_pixels_from_outer(outer_hidden, false, (7, 31, 7, 7)),
+            (1000, 669)
+        );
+        // Frameless window ignores frame_extents completely.
+        let outer_frameless = RECT {
+            left: 100,
+            top: 50,
+            right: 1100,
+            bottom: 750,
+        };
+        assert_eq!(
+            client_pixels_from_outer(outer_frameless, true, (7, 31, 7, 7)),
+            (1000, 700)
+        );
     }
 }

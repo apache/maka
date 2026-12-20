@@ -881,6 +881,58 @@ pub(crate) fn take_keyboard(hwnd: HWND) {
     }
 }
 
+/// Pure decision helper for [`reclaim_keyboard`]: true when Win32 focus should
+/// be reclaimed to `hwnd` without stealing foreground activation from another
+/// app, window, or same-thread sibling control in embedded mode.
+fn should_reclaim_keyboard(
+    valid_hwnd: bool,
+    background: bool,
+    focusable: bool,
+    already_focused: bool,
+    focus_is_invalid: bool,
+    in_foreground_window: bool,
+    child_has_focus: bool,
+) -> bool {
+    valid_hwnd
+        && !background
+        && focusable
+        && !already_focused
+        && ((focus_is_invalid && in_foreground_window) || child_has_focus)
+}
+
+/// Reclaims Win32 keyboard focus back to `hwnd` when focus is currently held by
+/// a child HWND (including an out-of-process embedded WebView2 where `GetFocus`
+/// on this thread returns `NULL`) inside the same active top-level window,
+/// without stealing foreground activation from another window, app, or
+/// same-thread sibling control.
+pub(crate) fn reclaim_keyboard(hwnd: HWND) {
+    let valid_hwnd = !hwnd.is_invalid();
+    let background = in_background();
+    let focusable = shell(hwnd).is_none_or(|s| s.attrs().focusable);
+    if !valid_hwnd || background || !focusable {
+        return;
+    }
+    // SAFETY: plain queries/calls on a live window of this thread.
+    unsafe {
+        let focus = GetFocus();
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let foreground = GetForegroundWindow();
+        let in_foreground_window = !root.is_invalid() && foreground == root;
+        let child_has_focus = !focus.is_invalid() && IsChild(hwnd, focus).as_bool();
+        if should_reclaim_keyboard(
+            valid_hwnd,
+            background,
+            focusable,
+            focus == hwnd,
+            focus.is_invalid(),
+            in_foreground_window,
+            child_has_focus,
+        ) {
+            let _ = SetFocus(Some(hwnd));
+        }
+    }
+}
+
 /// True when the executable has an icon of its own (resource 1, which
 /// `nsh package` writes on Windows), which the window class shows.
 pub(crate) fn has_own_icon() -> bool {
@@ -1867,6 +1919,9 @@ fn handle(
             }
         }
         WM_DPICHANGED if surface.terminal_active.get().is_none() => {
+            // Refresh cached display scales before `SetWindowPos` emits
+            // synchronous `WM_WINDOWPOSCHANGED` bounds reports.
+            crate::window_state::displays_changed(surface);
             // In full screen it keeps covering its monitor.
             if !is_full_screen(hwnd) && !crate::window_state::placing(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
@@ -1889,7 +1944,8 @@ fn handle(
             crate::tray::refresh(hwnd);
             crate::window_icons::dpi_changed(hwnd);
             crate::native::dpi_changed(surface, hwnd);
-            crate::window_state::displays_changed(surface);
+            // Re-emit main window state in case `SetWindowPos` was skipped (full screen or placing).
+            crate::window_state::report_main(surface);
         }
         WM_MOUSEMOVE => {
             if crate::chrome::press_moved(surface, hwnd, lparam) {
@@ -4601,5 +4657,41 @@ mod tests {
         app.stop();
         // SAFETY: destroys the test's own host window synchronously.
         unsafe { DestroyWindow(app.hwnd()).unwrap() };
+    }
+
+    #[test]
+    fn should_reclaim_keyboard_covers_webview_child_and_background_guards() {
+        // Out-of-process WebView2 child focused: GetFocus() returns NULL while our top-level root is foreground.
+        assert!(should_reclaim_keyboard(
+            true, false, true, false, true, true, false
+        ));
+        // In-process child HWND focused inside our window.
+        assert!(should_reclaim_keyboard(
+            true, false, true, false, false, true, true
+        ));
+        assert!(should_reclaim_keyboard(
+            true, false, true, false, false, false, true
+        ));
+        // Same-thread sibling control focused in embedded mode: do NOT steal focus.
+        assert!(!should_reclaim_keyboard(
+            true, false, true, false, false, true, false
+        ));
+        // Another application is foreground (`GetFocus()` NULL, root not foreground): do NOT steal activation.
+        assert!(!should_reclaim_keyboard(
+            true, false, true, false, true, false, false
+        ));
+        // Background mode, non-focusable, invalid HWND, or already focused: never reclaim.
+        assert!(!should_reclaim_keyboard(
+            true, true, true, false, true, true, true
+        ));
+        assert!(!should_reclaim_keyboard(
+            true, false, false, false, true, true, true
+        ));
+        assert!(!should_reclaim_keyboard(
+            false, false, true, false, true, true, true
+        ));
+        assert!(!should_reclaim_keyboard(
+            true, false, true, true, false, true, true
+        ));
     }
 }

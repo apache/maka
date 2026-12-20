@@ -515,14 +515,18 @@ pub(crate) fn set_bounds(hwnd: HWND, frame: &WindowFrame) {
 }
 
 /// Restores a visible `hwnd` out of full screen, maximized, or minimized mode
-/// into normal mode (including a minimized window with `WPF_RESTORETOMAXIMIZED`).
+/// into normal mode without activating it (including a minimized window with
+/// `WPF_RESTORETOMAXIMIZED`, which needs a second non-activating restore after
+/// leaving minimized state).
 fn restore_normal(hwnd: HWND) {
     window::set_full_screen(hwnd, false);
     // SAFETY: plain calls on a live window.
     unsafe {
         if zoomed(hwnd) || IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if zoomed(hwnd) {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
         }
     }
 }
@@ -549,9 +553,12 @@ fn place_across_dpi(hwnd: HWND, native: RECT, margins: Margins, flags: SET_WINDO
     }
 }
 
-/// The visible rectangle `hwnd` would take after `frame` (native pixels),
-/// without moving it: what [`set_bounds`] is about to apply.
-pub(crate) fn target_visible_rect(hwnd: HWND, frame: &WindowFrame) -> Option<RECT> {
+/// The outer window rectangle `hwnd` would take after `frame` (native pixels,
+/// including invisible DWM frame margins) when `frame` keeps `hwnd` on its
+/// current DPI scale; returns `None` if `frame` moves `hwnd` to a display of a
+/// different scale so `prepare_growth` leaves cross-DPI resizing to
+/// `WM_DPICHANGED`.
+pub(crate) fn target_outer_rect_same_scale(hwnd: HWND, frame: &WindowFrame) -> Option<RECT> {
     if !top_level(hwnd) {
         return None;
     }
@@ -562,7 +569,10 @@ pub(crate) fn target_visible_rect(hwnd: HWND, frame: &WindowFrame) -> Option<REC
         let current = screen_of(screens, hwnd, visible)?;
         let bounds = moved(current.bounds(visible), frame);
         let target = screens.logical_screen(bounds).unwrap_or(&current);
-        Some(target.native_bounds(bounds))
+        if (target.scale - current.scale).abs() > 1e-4 {
+            return None;
+        }
+        Some(outset(target.native_bounds(bounds), margins))
     })
 }
 
@@ -1266,5 +1276,37 @@ mod tests {
             SetThreadDpiAwarenessContext(previous);
         }
         refresh();
+    }
+
+    #[test]
+    fn restore_normal_restores_maximized_and_minimized_from_maximized_without_activating() {
+        let surface = Surface::new(Default::default());
+        let hwnd =
+            window::create(&surface, "NSH restore_normal test", (320, 240), None, false).unwrap();
+        // SAFETY: plain Win32 window state transitions on this test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            assert!(zoomed(hwnd));
+            restore_normal(hwnd);
+            assert!(!zoomed(hwnd), "maximized window must return to normal");
+            assert!(!IsIconic(hwnd).as_bool());
+
+            // Minimize from maximized (sets WPF_RESTORETOMAXIMIZED).
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            assert!(IsIconic(hwnd).as_bool());
+            restore_normal(hwnd);
+            assert!(
+                !IsIconic(hwnd).as_bool(),
+                "minimized window must leave minimized state"
+            );
+            assert!(
+                !zoomed(hwnd),
+                "minimized-from-maximized window must also leave maximized state"
+            );
+
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
