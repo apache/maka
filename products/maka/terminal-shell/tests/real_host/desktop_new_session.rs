@@ -131,7 +131,8 @@ impl Desktop {
         config.context = config
             .context
             .with(bindings.reload())
-            .with(maka_workbench::Foreground(receiver));
+            .with(maka_workbench::Foreground(receiver))
+            .with(maka_workbench::TerminalPastePaths);
         let wake = Arc::new(Notify::new());
         let notification = wake.clone();
         let frame = Arc::new(Mutex::new(None));
@@ -704,7 +705,8 @@ impl Desktop {
         config.context = config
             .context
             .with(self.bindings.reload())
-            .with(maka_workbench::Foreground(receiver));
+            .with(maka_workbench::Foreground(receiver))
+            .with(maka_workbench::TerminalPastePaths);
         config.environment.color_scheme = appearance.resolve(config.environment.color_scheme);
         self.host = config.host.clone();
         self.platform.load_with_config(config);
