@@ -103,6 +103,35 @@ test('only disk paths on local desktop get viewer and tree actions, with optiona
   assert.equal(revealOnly.openInDefaultApp, undefined);
 });
 
+test('only a local desktop image can copy its original path and version', async () => {
+  const copies = [];
+  const desktop = {
+    ...host,
+    copyWorkspaceImage: async (...args) => {
+      copies.push(args);
+    },
+  };
+  const image = { imageVersion: 'captured' };
+  const path = { bytesBase64: file.id };
+  await diskFileActions(desktop, 'desktop', 's', path, image).copyImage();
+  assert.deepEqual(copies, [['s', path, 'captured']]);
+  assert.equal(diskFileActions(desktop, 'desktop', '', path, image).copyImage, undefined);
+  assert.equal(
+    diskFileActions(desktop, 'desktop', 's', path, { imageVersion: '' }).copyImage,
+    undefined,
+  );
+  assert.equal(diskFileActions(host, 'desktop', 's', path, image).copyImage, undefined);
+  assert.equal(diskFileActions(desktop, 'desktop', 's', path).copyImage, undefined);
+  assert.equal(treeFileActions(desktop, 'desktop', () => 's', file).copyImage, undefined);
+  for (const idiom of ['terminal', 'phone', 'tablet']) {
+    assert.equal(diskFileActions(desktop, idiom, 's', path, image).copyImage, undefined);
+  }
+  const remote = { ...desktop, localFolderPicker: false };
+  const attachment = { attachment: { kind: 'artifact', id: 'a' } };
+  assert.equal(diskFileActions(remote, 'desktop', 's', path, image).copyImage, undefined);
+  assert.equal(diskFileActions(desktop, 'desktop', 's', attachment, image).copyImage, undefined);
+});
+
 test('a tree menu cannot act after deactivation or a session switch', async () => {
   let session = 'source';
   const activeSession = () => session;

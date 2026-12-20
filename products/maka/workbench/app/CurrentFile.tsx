@@ -184,6 +184,7 @@ type FileState =
 
 export type CurrentFileModel = FileActions & {
   target: WorkspaceFileTarget;
+  imageActions(imageVersion: string): FileActions;
   readOnly: boolean;
   externalPath?: string;
   selectionQuestion?: ReturnType<typeof createSelectionQuestion>;
@@ -733,6 +734,8 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     verifySelection,
     anchor,
     ...diskFileActions(host, platform.idiom, target.sessionId, target.path),
+    imageActions: (imageVersion) =>
+      diskFileActions(host, platform.idiom, target.sessionId, target.path, { imageVersion }),
     loadSpreadsheetPage: isSpreadsheet
       ? (request) =>
           host.query('agent', 'previewSpreadsheet', {
@@ -2486,10 +2489,7 @@ function FileImage(props: {
                   uri: props.view.uri,
                   ...dimensions()!,
                   title: props.model.target.title,
-                  actions: {
-                    reveal: props.model.reveal,
-                    openInDefaultApp: props.model.openInDefaultApp,
-                  },
+                  actions: props.model.imageActions(props.view.version),
                 }}
               />
             </View>

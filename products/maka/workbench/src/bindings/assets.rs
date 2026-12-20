@@ -261,19 +261,9 @@ enum AssetBytes {
 
 async fn read_asset(client: &Client, source: AssetSource) -> Result<AssetBytes, String> {
     match source {
-        AssetSource::File(source) => match super::files::read(client, &source).await? {
-            super::files::Outcome::Ready(capture)
-                if matches!(
-                    capture.content,
-                    maka_agent_api::contract::FileContent::Image { .. }
-                ) =>
-            {
-                Ok(AssetBytes::Verified(capture.bytes))
-            }
-            _ => {
-                Err("The current image changed or is unavailable; refresh the file preview".into())
-            }
-        },
+        AssetSource::File(source) => super::files::read_image(client, &source, None)
+            .await
+            .map(AssetBytes::Verified),
         AssetSource::RemoteImage(source) => {
             match super::files::read_remote_image(client, &source).await? {
                 super::files::Outcome::Ready(capture)

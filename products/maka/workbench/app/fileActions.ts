@@ -25,6 +25,7 @@ import type { FileReadPath } from './workspaceFileState';
 export type FileActions = {
   reveal?: () => Promise<void>;
   openInDefaultApp?: () => Promise<void>;
+  copyImage?: () => Promise<void>;
 };
 
 function currentOs(): string | undefined {
@@ -53,13 +54,16 @@ export function diskFileActions(
   idiom: string,
   sessionId: string,
   path: FileReadPath,
-  directory = false,
+  target: 'file' | 'directory' | { imageVersion: string } = 'file',
 ): FileActions {
   if (!sessionId || !localDesktop(host, idiom) || 'attachment' in path) return {};
   const open = host.openWorkspaceFile;
+  const copy = host.copyWorkspaceImage;
+  const version = typeof target === 'object' && target.imageVersion;
   return {
     reveal: () => host.revealWorkspaceFile(sessionId, path),
-    openInDefaultApp: !directory && open ? () => open(sessionId, path) : undefined,
+    openInDefaultApp: target !== 'directory' && open ? () => open(sessionId, path) : undefined,
+    copyImage: version && copy ? () => copy(sessionId, path, version) : undefined,
   };
 }
 
@@ -72,7 +76,13 @@ export function treeFileActions(
   const sessionId = activeSession();
   if (!sessionId || entry.disabled || entry.id.startsWith('more:')) return {};
   const bytesBase64 = entry.folder ? entry.id.replace(/^dir:/, '') : entry.id;
-  const actions = diskFileActions(host, idiom, sessionId, { bytesBase64 }, entry.folder);
+  const actions = diskFileActions(
+    host,
+    idiom,
+    sessionId,
+    { bytesBase64 },
+    entry.folder ? 'directory' : 'file',
+  );
   for (const key of ['reveal', 'openInDefaultApp'] as const) {
     const action = actions[key];
     if (action)

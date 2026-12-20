@@ -322,6 +322,14 @@ export function createHost(application: UiHost) {
         ? (sessionId: string, path: Input<'agent', 'resolveRevealTarget'>['path']) =>
             nativeHost.openWorkspaceFile(sessionId, path)
         : undefined,
+    copyWorkspaceImage:
+      typeof nativeHost.copyWorkspaceImage === 'function'
+        ? (
+            sessionId: string,
+            path: Input<'agent', 'resolveRevealTarget'>['path'],
+            version: string,
+          ) => nativeHost.copyWorkspaceImage(sessionId, path, version)
+        : undefined,
     openBrowser: (target: string) => nativeHost.openBrowser(target),
     pdfViewerUrl: hasPdfViewerUrl
       ? () => (nativeHost as unknown as { pdfViewerUrl(): Promise<string> }).pdfViewerUrl()

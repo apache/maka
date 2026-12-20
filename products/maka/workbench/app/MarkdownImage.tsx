@@ -95,7 +95,9 @@ export function MarkdownImageView(props: {
         if (captured.kind !== 'image') throw new UiError('This file is not a supported image.');
         source.set({
           uri: captured.uri,
-          actions: diskFileActions(host, platform.idiom, sessionId, selected.path),
+          actions: diskFileActions(host, platform.idiom, sessionId, selected.path, {
+            imageVersion: captured.version,
+          }),
         });
       } finally {
         await close(request);

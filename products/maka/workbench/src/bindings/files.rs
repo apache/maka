@@ -129,7 +129,11 @@ pub(super) fn path_label(path: &WorkspacePath) -> Result<String, String> {
         .collect())
 }
 
-pub(super) async fn read(client: &Client, source: &FileRead) -> Result<Outcome, String> {
+pub(super) async fn read_image(
+    client: &Client,
+    source: &FileRead,
+    max_bytes: Option<u64>,
+) -> Result<Vec<u8>, String> {
     let subscription = client
         .subscribe(
             "agent",
@@ -137,7 +141,12 @@ pub(super) async fn read(client: &Client, source: &FileRead) -> Result<Outcome, 
             serde_json::to_value(source).map_err(|_| "Invalid file selector")?,
         )
         .await?;
-    collect(&subscription, source).await
+    match collect(&subscription, source, max_bytes).await? {
+        Outcome::Ready(capture) if matches!(capture.content, FileContent::Image { .. }) => {
+            Ok(capture.bytes)
+        }
+        _ => Err("The current image changed or is unavailable; refresh the file preview".into()),
+    }
 }
 
 pub(super) async fn read_remote_image(
@@ -151,7 +160,7 @@ pub(super) async fn read_remote_image(
             serde_json::to_value(source).map_err(|_| "Invalid remote image selector")?,
         )
         .await?;
-    let result = collect_inner(&subscription, None).await;
+    let result = collect_inner(&subscription, None, None).await;
     let closed = subscription.close().await;
     closed?;
     result
@@ -160,8 +169,9 @@ pub(super) async fn read_remote_image(
 pub(super) async fn collect(
     subscription: &Subscription,
     source: &FileRead,
+    max_bytes: Option<u64>,
 ) -> Result<Outcome, String> {
-    let result = collect_inner(subscription, source.expected_version.as_deref()).await;
+    let result = collect_inner(subscription, source.expected_version.as_deref(), max_bytes).await;
     // This is the original request even on malformed/truncated streams. Dropping
     // an Arc is not cleanup, and a received End does not replace final settlement.
     let closed = subscription.close().await;
@@ -172,6 +182,7 @@ pub(super) async fn collect(
 async fn collect_inner(
     subscription: &Subscription,
     expected_version: Option<&str>,
+    max_bytes: Option<u64>,
 ) -> Result<Outcome, String> {
     let invalid = || "The current file stream could not be verified".to_owned();
     let mut capture: Option<Capture> = None;
@@ -214,6 +225,9 @@ async fn collect_inner(
                             || matches!(&content, FileContent::Image { mime_type } if !matches!(mime_type.as_str(), "image/png"|"image/jpeg"|"image/gif"|"image/webp"))
                         {
                             return Err(invalid());
+                        }
+                        if max_bytes.is_some_and(|limit| bytes > limit) {
+                            return Err("Image is too large to copy".into());
                         }
                         let mut data = Vec::new();
                         data.try_reserve_exact(usize::try_from(bytes).map_err(|_| invalid())?)
