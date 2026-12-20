@@ -680,7 +680,7 @@ pub(crate) fn encode(
                         e.float(seconds as f32);
                     }
                     Command::CaptureFrame { request, time } => {
-                        e.int(73);
+                        e.int(74);
                         e.string(request);
                         e.float(time.map_or(-1.0, |t| t as f32));
                     }

@@ -4625,5 +4625,4 @@ mod tests {
             let _ = DestroyWindow(app.hwnd());
         }
     }
-
 }

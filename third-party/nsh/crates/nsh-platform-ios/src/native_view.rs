@@ -1685,14 +1685,16 @@ mod tests {
         let before_rebind = view.commit_file_drop(&s1);
         view.set_drop_request(Some(Arc::new(nsh_core::picker::FilePickRequest::default())));
         view.set_drop_request(None);
-        assert!(view
-            .current_file_drop()
-            .is_none_or(|c| !before_rebind.same_listener(&c)));
+        assert!(
+            view.current_file_drop()
+                .is_none_or(|c| !before_rebind.same_listener(&c))
+        );
         let before_listener_removed = view.commit_file_drop(&s1);
         view.set_events(EventMask::default());
-        assert!(view
-            .current_file_drop()
-            .is_none_or(|c| !before_listener_removed.same_listener(&c)));
+        assert!(
+            view.current_file_drop()
+                .is_none_or(|c| !before_listener_removed.same_listener(&c))
+        );
     }
 
     #[test]

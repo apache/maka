@@ -27,8 +27,8 @@ The original import came from `M4n5ter/nsh`, branch
 `upstream.json` records the original import and current upstream revision.
 `files` holds SHA-256 hashes of the original source bytes; `file_sources`
 identifies each file's upstream repository and revision. Local modifications
-never replace those provenance hashes. The inventory includes upstream files
-excluded from the maintained tree. Category B SIL OFL-1.1 font binaries
+never replace those provenance hashes. The inventory records the upstream files
+present in the maintained tree. Category B SIL OFL-1.1 font binaries
 (including `katex.pack.zst`, example/test fonts, and `VariableWeightTest.java`
 with an embedded base64 font) are excluded from the ASF source tree; when the
 `math` feature is enabled on non-wasm targets, `crates/nsh-base/build.rs` packs

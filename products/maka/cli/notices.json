@@ -657,8 +657,8 @@
     "cargo:nsh-platform-apple@0.10.0 https://github.com/longbridge/nsh#ca5e3ec5a5375f62b813e8cdd7d6c81964353b03 (adapted; third-party/nsh/crates/nsh-platform-apple)": "8b2a650fb534fc2fff39cc0a6238c652f5f5b7962b2fc52cd2fb6a2290068f50",
     "cargo:nsh-platform-linux@0.10.0 https://github.com/longbridge/nsh#ff39f3a8a2796f3ceb03630dbbc7d1678e08a181 (adapted; third-party/nsh/crates/nsh-platform-linux)": "4ce9b6916b64853c4dd45887e3c22974d77bb64921241a91e089e569d555ce50",
     "cargo:nsh-platform-macos@0.10.0 https://github.com/longbridge/nsh#ff39f3a8a2796f3ceb03630dbbc7d1678e08a181 (adapted; third-party/nsh/crates/nsh-platform-macos)": "b681dac2469640df40b6082491fb1e2f3b63d354758fd59a62176ee36ec68488",
-    "cargo:nsh-platform-tui@0.10.0 https://github.com/longbridge/nsh#e5dddd00330542ae7f1d0543913ec7e40a168841 (adapted; third-party/nsh/crates/nsh-platform-tui)": "ab7fbfb257abf809acc665549573a8073394c7249409ff5072b9167d2a373a84",
-    "cargo:nsh-platform-windows@0.10.0 https://github.com/longbridge/nsh#ff39f3a8a2796f3ceb03630dbbc7d1678e08a181 (adapted; third-party/nsh/crates/nsh-platform-windows)": "124af70e04df5061f89002bd048426da693af0738679d85aafdd86de39d24ae6",
+    "cargo:nsh-platform-tui@0.10.0 https://github.com/longbridge/nsh#f8a22fdf3201f2e95e7190604a991b509adf8dcb (adapted; third-party/nsh/crates/nsh-platform-tui)": "08ac897e33d67591e9f04173fdd8dd61a6180e9cf3e3ec7b17da9f241b7a5cc1",
+    "cargo:nsh-platform-windows@0.10.0 https://github.com/longbridge/nsh#f8a22fdf3201f2e95e7190604a991b509adf8dcb (adapted; third-party/nsh/crates/nsh-platform-windows)": "342102c4f28a7ca8221b0531dec0fcffbf2fc1c45c8b3967f711a95554e3cba2",
     "cargo:nsh-updater@0.10.0 https://github.com/longbridge/nsh#ff39f3a8a2796f3ceb03630dbbc7d1678e08a181 (adapted; third-party/nsh/crates/nsh-updater)": "adc1920831348c7080224e999873e769b1f95ca2d18ccffc4be1ba0cbcb15856",
     "cargo:nu-ansi-term@0.50.3 registry+https://github.com/rust-lang/crates.io-index": "5086839706242cfb143f201ef19f31e5fd8b3ca3a342fdb4a25ab41c08e50121",
     "cargo:num_enum_derive@0.7.6 registry+https://github.com/rust-lang/crates.io-index": "65df9aa3670e5f3c5f9c7ee897dcbda5ff5ca4b79c22af537c113d67aa2b5d81",
@@ -1401,5 +1401,5 @@
     "npm:zod@4.6.7 https://registry.npmjs.org/zod/-/zod-4.6.7.tgz sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==": "8d405b2be44c8f37150acc9a7b5f1cf6103ddc26b043e56d34625b1c45d3a2ff",
     "npm:zwitch@2.0.4 https://registry.npmjs.org/zwitch/-/zwitch-2.0.4.tgz sha512-bXE4cR/kVZhKZX/RjPEflHaKVhUVl85noU3v6b8apfQEc1x4A+zBxjZ4lN8LqGd6WZ3dl98pY4o717VFmoPp+A==": "d6af4b7a0a381022132ffdda3dc6f2d83009b894cfbe9396726756a65229dc79"
   },
-  "sha256": "fe88293236fd000a03f35854e67ab4af344c790da725383c64ac2b72d7e6a7d8"
+  "sha256": "039c984b6e5c91911d84aa45115ddb4ea560e0d18b3ebaba79aedad51516b1c5"
 }

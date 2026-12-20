@@ -1433,6 +1433,15 @@ impl BlockChoices {
         signal(initial)
     }
 
+    fn has(&self, path: &str) -> bool {
+        let address = self.address(path);
+        let owners = self.document.with_untracked(|d| choice_owners(d, &address));
+        self.values
+            .borrow()
+            .get(&address)
+            .is_some_and(|choice| Some(&choice.owners) == owners.as_ref())
+    }
+
     fn set(&self, path: &str, value: bool) {
         let address = self.address(path);
         if let Some(owners) = self.document.with_untracked(|d| choice_owners(d, &address)) {
@@ -1593,6 +1602,24 @@ impl std::fmt::Debug for CodeHighlighter {
 }
 
 /// What the blocks of one run are made with: the props read.
+#[derive(Clone, Copy)]
+enum InheritedDone {
+    Static(bool),
+    Reactive(Memo<bool>),
+}
+
+impl InheritedDone {
+    fn reset_nested<E: Styled>(self, el: E) -> E {
+        match self {
+            Self::Static(false) => el,
+            Self::Static(true) => el.text_color(move || theme().foreground).no_underline(),
+            Self::Reactive(done) => el.style_when(done, |s| {
+                s.text_color(move || theme().foreground).no_underline()
+            }),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Cx {
     selectable: bool,
@@ -1620,7 +1647,7 @@ struct Cx {
     list_depth: std::cell::Cell<u8>,
     /// Inside a checked task item's content: its muted, struck-through
     /// style is inherited, so the items nested in it reset it.
-    in_done: std::cell::Cell<bool>,
+    in_done: InheritedDone,
     /// The line height of the text being made, which images in it are
     /// sized by.
     line: std::cell::Cell<f32>,
@@ -1672,7 +1699,7 @@ impl Cx {
             highlighter: use_context::<CodeHighlighter>(),
             caret_placed: Rc::default(),
             list_depth: std::cell::Cell::new(0),
-            in_done: std::cell::Cell::new(false),
+            in_done: InheritedDone::Static(false),
             line: std::cell::Cell::new(BODY_SIZE * BODY_LINE),
             link: std::cell::RefCell::new(None),
             links: props.links.get(),
@@ -2021,6 +2048,18 @@ impl Cx {
             Block::List { .. } => return self.list(block, key, tail),
             Block::Details { open, .. } => {
                 let shown = self.choices.signal(&key, open);
+                let prop_open = computed(move || match block.get() {
+                    Block::Details { open, .. } => open,
+                    _ => unreachable!(),
+                });
+                let sync_choices = self.choices.clone();
+                let sync_key = key.clone();
+                effect(move || {
+                    let open = prop_open.get();
+                    if !sync_choices.has(&sync_key) {
+                        shown.set(open);
+                    }
+                });
                 let choices = self.choices.clone();
                 let choice_key = key.clone();
                 let children = computed(move || match block.get() {
@@ -2413,7 +2452,7 @@ impl Cx {
             .child(inside);
         let mut item_cx = self.clone();
         item_cx.list_depth = std::cell::Cell::new(depth.saturating_add(1));
-        item_cx.in_done = std::cell::Cell::new(done);
+        item_cx.in_done = InheritedDone::Static(done);
         let all_static = item.children.iter().all(|b| {
             matches!(
                 b,
@@ -2473,18 +2512,13 @@ impl Cx {
             let last_memo = computed(move || last);
             item_cx.blocks(container, children_memo, item_key.to_owned(), last_memo)
         };
-        let row = view()
-            .flex_row()
-            .when(self.in_done.get(), |v| {
-                v.text_color(move || theme().foreground).no_underline()
-            })
-            .map(|v| {
-                if task {
-                    v.gap(px(8.0)).ps(px(1.5))
-                } else {
-                    v.ps(px(LIST_INDENT))
-                }
-            });
+        let row = self.in_done.reset_nested(view().flex_row()).map(|v| {
+            if task {
+                v.gap(px(8.0)).ps(px(1.5))
+            } else {
+                v.ps(px(LIST_INDENT))
+            }
+        });
         self.part(row, Part::ListItem)
             .child(before)
             .child(self.part(content, Part::ListItemContent))
@@ -2783,16 +2817,16 @@ impl Cx {
                 |(i, item): &(usize, ListItem)| (*i, item.checked.is_some()),
                 move |item, index| {
                     let key = format!("{key}.{}", item.get_untracked().0);
-                    let checked = item.get_untracked().1.checked;
-                    let task = checked.is_some();
-                    let done = checked == Some(true);
+                    let task = item.get_untracked().1.checked.is_some();
+                    let done = task.then(|| computed(move || item.get().1.checked == Some(true)));
                     let terminal = is_terminal();
                     let children = computed(move || item.get().1.children);
                     let last =
                         computed(move || tail.get() && index.get() + 1 == items.with(Vec::len));
                     let mut child_cx = cx.clone();
                     child_cx.list_depth = std::cell::Cell::new(depth.saturating_add(1));
-                    child_cx.in_done = std::cell::Cell::new(done);
+                    child_cx.in_done =
+                        done.map_or(InheritedDone::Static(false), InheritedDone::Reactive);
                     let address = task.then(|| cx.choices.address(&key));
                     let marker_cx = cx.clone();
                     let marker = dynamic(move || {
@@ -2831,32 +2865,29 @@ impl Cx {
                                     _ => ITEM_GAP,
                                 })
                             })
-                            .when(done, |v| {
-                                v.text_color(move || theme().muted_foreground)
-                                    .line_through()
-                                    .text_decoration_color(move || {
-                                        theme().muted_foreground.opacity(0.6)
-                                    })
+                            .when_some(done, |v, done| {
+                                v.style_when(done, |s| {
+                                    s.text_color(move || theme().muted_foreground)
+                                        .line_through()
+                                        .text_decoration_color(move || {
+                                            theme().muted_foreground.opacity(0.6)
+                                        })
+                                })
                             })
                             .child(inside),
                         children,
                         key,
                         last,
                     );
-                    let row = view()
-                        .flex_row()
-                        .when(cx.in_done.get(), |v| {
-                            v.text_color(move || theme().foreground).no_underline()
-                        })
-                        .map(|v| {
-                            if terminal {
-                                v
-                            } else if task {
-                                v.gap(px(8.0)).ps(px(1.5))
-                            } else {
-                                v.ps(px(LIST_INDENT))
-                            }
-                        });
+                    let row = cx.in_done.reset_nested(view().flex_row()).map(|v| {
+                        if terminal {
+                            v
+                        } else if task {
+                            v.gap(px(8.0)).ps(px(1.5))
+                        } else {
+                            v.ps(px(LIST_INDENT))
+                        }
+                    });
                     cx.part(row, Part::ListItem)
                         .child(before)
                         .child(cx.part(content, Part::ListItemContent))

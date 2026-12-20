@@ -55,7 +55,6 @@ pub(crate) struct TargetIvars {
     /// The words VoiceOver speaks for states with no trait, in the language
     /// of the app's text (`Command::TextLocale`).
     state_words: std::cell::Cell<&'static crate::state_words::StateWords>,
-
 }
 
 define_class!(
@@ -1217,7 +1216,12 @@ impl EventTarget {
     }
 
     // UIKit can add files to an existing drag without another entry.
-    fn file_drag_entered(&self, view: &crate::native_view::NshView, session: &AnyObject, count: usize) {
+    fn file_drag_entered(
+        &self,
+        view: &crate::native_view::NshView,
+        session: &AnyObject,
+        count: usize,
+    ) {
         if view.file_drag_entered(session, count) {
             let id = view.id();
             self.with_mounter(move |m| m.file_drag(id, Some(count)));

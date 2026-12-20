@@ -93,7 +93,6 @@ impl ScrollRig {
     }
 }
 
-
 #[test]
 fn plain_scroll_keeps_2d_zoom_offset_and_does_not_accumulate_pending() {
     let mut s = scroll_around_view(0.0, 30.0);
@@ -607,7 +606,6 @@ fn font_weight_offset_shifts_text_and_input_with_clamping_and_relayout() {
     assert_eq!(super::scaled(extreme, 1.0, 200).font_weight, 900);
     assert_eq!(super::scaled(extreme, 1.0, -200).font_weight, 900);
 }
-
 
 #[test]
 fn a_page_list_in_an_outer_list_anchors_once_above_and_across_the_viewport_top() {

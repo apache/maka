@@ -832,7 +832,6 @@ fn pressed(window: Option<&NSWindow>, e: &NSEvent) {
     }
 }
 
-
 pub(crate) fn resign_key_unfocused() {
     let open: Vec<Rc<Popup>> = OPEN.with_borrow(|o| o.clone());
     if open.is_empty() {

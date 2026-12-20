@@ -2122,6 +2122,81 @@ fn a_pressed_task_box_reports_its_place_in_the_document_and_the_state_asked_for(
         .unwrap();
 }
 
+#[component]
+fn ToggleableTasksAndDetails() -> impl IntoElement {
+    let markdown = signal(SharedString::from(
+        "- [ ] Ship fix\n  - [ ] Nested step\n\n<details><summary>More</summary>\n\nhidden\n</details>",
+    ));
+    let status = signal(String::from("idle"));
+    view()
+        .flex_col()
+        .child(
+            text_view()
+                .markdown(move || Some(markdown.get()))
+                .on_task_press(move |event: &TextViewTaskPressEvent| {
+                    let mut lines: Vec<String> = markdown
+                        .get_untracked()
+                        .lines()
+                        .map(str::to_owned)
+                        .collect();
+                    if let Some(line) = lines.get_mut(event.index as usize) {
+                        *line = line.replacen(
+                            if event.checked { "[ ]" } else { "[x]" },
+                            if event.checked { "[x]" } else { "[ ]" },
+                            1,
+                        );
+                    }
+                    markdown.set(lines.join("\n").into());
+                    status.set(format!("task:{}:{}", event.index, event.checked));
+                }),
+        )
+        .child(
+            view()
+                .test_id("open-details")
+                .h(px(24.0))
+                .on_press(move || {
+                    let next = markdown
+                        .get_untracked()
+                        .replace("<details>", "<details open>");
+                    markdown.set(next.into());
+                    status.set("details-opened".into());
+                }),
+        )
+        .child(text(move || status.get()))
+}
+
+#[test]
+fn toggling_plain_markdown_task_updates_body_style_and_details_open() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        ToggleableTasksAndDetails,
+    >()))
+    .unwrap();
+    app.wait_for("Ship fix").unwrap();
+    let ship_before = app.screen().span_style("text:Ship fix").unwrap();
+    let nested_before = app.screen().span_style("text:Nested step").unwrap();
+    assert!(!ship_before.decoration.line_through);
+    assert!(!nested_before.decoration.line_through);
+    assert!(!app.screen().shows("hidden"));
+
+    app.press("label:Ship fix").unwrap();
+    app.wait_for("text:task:0:true").unwrap();
+    let ship_checked = app.screen().span_style("text:Ship fix").unwrap();
+    let nested_while_checked = app.screen().span_style("text:Nested step").unwrap();
+    assert!(ship_checked.decoration.line_through);
+    assert_ne!(ship_checked.color, ship_before.color);
+    assert!(!nested_while_checked.decoration.line_through);
+    assert_eq!(nested_while_checked.color, nested_before.color);
+
+    app.press("label:Ship fix").unwrap();
+    app.wait_for("text:task:0:false").unwrap();
+    let ship_unchecked = app.screen().span_style("text:Ship fix").unwrap();
+    assert!(!ship_unchecked.decoration.line_through);
+    assert_eq!(ship_unchecked.color, ship_before.color);
+
+    app.press("id:open-details").unwrap();
+    app.wait_for("hidden").unwrap();
+}
+
 /// A numbered list with a bulleted one nested in its second item.
 #[component]
 fn NestedLists() -> impl IntoElement {

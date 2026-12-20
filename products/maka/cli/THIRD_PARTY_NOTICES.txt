@@ -28816,6 +28816,7 @@ https://raw.githubusercontent.com/longbridge/nsh/3f8ecd8b3c55ad6274c6babbf7ee55c
 https://raw.githubusercontent.com/longbridge/nsh/ca5e3ec5a5375f62b813e8cdd7d6c81964353b03/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/d0b7aff3f29c5b11fe50768da7b8a1e170b57d79/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/e5dddd00330542ae7f1d0543913ec7e40a168841/LICENSE-APACHE
+https://raw.githubusercontent.com/longbridge/nsh/f8a22fdf3201f2e95e7190604a991b509adf8dcb/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/ff39f3a8a2796f3ceb03630dbbc7d1678e08a181/LICENSE-APACHE
 
 Copyright 2026 Longbridge <https://longbridge.com>

@@ -317,7 +317,8 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
         let Some(shown) = t.as_mut() else {
             return None;
         };
-        let click_kind_changed = (shown.click == 0) != desired_item_is_menu;
+        let previous_click = std::mem::replace(&mut shown.click, tray.click);
+        let click_kind_changed = (previous_click == 0) != desired_item_is_menu;
         shown.surface = std::rc::Rc::downgrade(surface);
         shown.tooltip = tray.tooltip.clone();
         shown.label = label(tray);
