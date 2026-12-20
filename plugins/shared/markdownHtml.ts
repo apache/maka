@@ -225,6 +225,22 @@ function collectListContinuation(
   return { cont, nextIdx: idx };
 }
 
+export function splitMarkdownTableRow(row: string): string[] {
+  const line = row.trim();
+  const cells: string[] = [];
+  let start = line.startsWith('|') ? 1 : 0;
+  for (let i = start; i < line.length; i += 1) {
+    if (line[i] === '\\') {
+      i += 1;
+    } else if (line[i] === '|') {
+      cells.push(line.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (start < line.length || cells.length === 0) cells.push(line.slice(start));
+  return cells.map((cell) => cell.trim().replace(/\\\|/g, '|'));
+}
+
 export function renderMarkdownToHtml(markdown: string, options: MarkdownHtmlOptions = {}): string {
   const rootLines = markdown.replace(/\r\n/g, '\n').split('\n');
   const formatCode = options.renderCodeBlock ?? defaultCodeBlock;
@@ -339,18 +355,11 @@ export function renderMarkdownToHtml(markdown: string, options: MarkdownHtmlOpti
         i + 1 < lines.length &&
         /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1]!)
       ) {
-        const splitRow = (r: string) =>
-          r
-            .trim()
-            .replace(/^\|/, '')
-            .replace(/\|$/, '')
-            .split(/(?<!\\)\|/)
-            .map((c) => c.trim().replace(/\\\|/g, '|'));
-        const headers = splitRow(line);
+        const headers = splitMarkdownTableRow(line);
         i += 2;
         const bodyRows: string[][] = [];
         while (i < lines.length && lines[i]!.includes('|') && lines[i]!.trim().length > 0) {
-          bodyRows.push(splitRow(lines[i]!));
+          bodyRows.push(splitMarkdownTableRow(lines[i]!));
           i += 1;
         }
         const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMarkdown(h, options)}</th>`).join('')}</tr></thead>`;

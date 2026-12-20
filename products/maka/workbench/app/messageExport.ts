@@ -21,6 +21,7 @@ import {
   ASTERISK_EMPHASIS_RE,
   escHtml,
   renderMarkdownToHtml,
+  splitMarkdownTableRow,
 } from '../../../../plugins/shared/markdownHtml.ts';
 import { type BotChoicePromptLike, formatBotMessagePlainText } from './botChoicesCore.ts';
 import { exportImagePalette } from './exportImageTheme.ts';
@@ -396,12 +397,7 @@ export function markdownToPlainText(markdown: string): string {
         (/^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i - 1]!) ||
           (lines[i - 1]!.includes('|') && out.length > 0 && out[out.length - 1]!.includes('\t')));
       if (nextIsSep || prevWasTable) {
-        const cells = line
-          .trim()
-          .replace(/^\|/, '')
-          .replace(/\|$/, '')
-          .split(/(?<!\\)\|/)
-          .map((c) => stripInlineMarkdown(c.trim().replace(/\\\|/g, '|')));
+        const cells = splitMarkdownTableRow(line).map(stripInlineMarkdown);
         out.push(cells.join('\t'));
         continue;
       }
