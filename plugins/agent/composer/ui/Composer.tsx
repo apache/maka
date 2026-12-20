@@ -524,57 +524,53 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
   };
   const workspaceHidden = () => Boolean(props.hideWorkspace?.());
   const workspaceControl = () =>
-    workspaceHidden()
-      ? null
-      : props.workspacePicker || (
-          <Button
-            accessibilityLabel={tr('Choose composer workspace')}
-            tooltip={textTooltip(() => props.session()?.workspace() || tr('Choose workspace'))}
-            onPress={props.chooseWorkspace}
-            style={
-              narrowToolbar()
-                ? { ...composerIconSlot, borderRadius: radius(8) }
-                : {
-                    ...(platform.idiom === 'terminal'
-                      ? controlStyle()
-                      : composerToolbarControlStyle()),
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    maxWidth: '100%',
-                    minWidth: 0,
-                    flexShrink: 1,
-                    gap: platform.idiom === 'terminal' ? 8 : 4,
-                  }
-            }
-            hoverStyle={{
-              backgroundColor: platform.idiom === 'terminal' ? C.card : stateLayer('hover'),
-            }}
-            activeStyle={{
-              backgroundColor: platform.idiom === 'terminal' ? C.pressed : stateLayer('press'),
-            }}
+    props.workspacePicker || (
+      <Button
+        accessibilityLabel={tr('Choose composer workspace')}
+        tooltip={textTooltip(() => props.session()?.workspace() || tr('Choose workspace'))}
+        onPress={props.chooseWorkspace}
+        style={
+          narrowToolbar()
+            ? { ...composerIconSlot, borderRadius: radius(8) }
+            : {
+                ...(platform.idiom === 'terminal' ? controlStyle() : composerToolbarControlStyle()),
+                flexDirection: 'row',
+                alignItems: 'center',
+                maxWidth: '100%',
+                minWidth: 0,
+                flexShrink: 1,
+                gap: platform.idiom === 'terminal' ? 8 : 4,
+              }
+        }
+        hoverStyle={{
+          backgroundColor: platform.idiom === 'terminal' ? C.card : stateLayer('hover'),
+        }}
+        activeStyle={{
+          backgroundColor: platform.idiom === 'terminal' ? C.pressed : stateLayer('press'),
+        }}
+      >
+        <Icon
+          name="folder"
+          size={composerToolbarIconSize}
+          color={platform.idiom === 'terminal' || !narrowToolbar() ? C.secondary : C.muted}
+        />
+        <If when={!narrowToolbar()}>
+          <Text
+            style={[
+              { ...captionTextStyle, color: C.secondary, minWidth: 0, flexShrink: 1 },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
+            ]}
           >
-            <Icon
-              name="folder"
-              size={composerToolbarIconSize}
-              color={platform.idiom === 'terminal' || !narrowToolbar() ? C.secondary : C.muted}
-            />
-            <If when={!narrowToolbar()}>
-              <Text
-                style={[
-                  { ...captionTextStyle, color: C.secondary, minWidth: 0, flexShrink: 1 },
-                  { numberOfLines: 1, textOverflow: 'ellipsis' },
-                ]}
-              >
-                {workspaceLabel()}
-              </Text>
-              <Icon
-                name="down"
-                size={composerToolbarChevronSize}
-                color={platform.idiom === 'terminal' ? C.secondary : C.muted}
-              />
-            </If>
-          </Button>
-        );
+            {workspaceLabel()}
+          </Text>
+          <Icon
+            name="down"
+            size={composerToolbarChevronSize}
+            color={platform.idiom === 'terminal' ? C.secondary : C.muted}
+          />
+        </If>
+      </Button>
+    );
   const primaryButton = () => (
     <View
       role="button"
