@@ -221,6 +221,13 @@ test('plain text preserves adjacent bold text and avoids duplicating a link URL'
   );
 });
 
+test('plain text closes bold text before a link or image label', () => {
+  const url = 'https://example.org/api';
+  assert.equal(markdownToPlainText(`**Related (**[API](${url}))`), `Related (API (${url}))`);
+  assert.equal(markdownToPlainText('__See (__![logo](logo.png))'), 'See (logo)');
+  assert.equal(markdownToPlainText('**[**API**](api.md) and **CLI****'), 'API and CLI');
+});
+
 test('strong markers in a link label cannot consume the destination', () => {
   const url = 'https://example.org/__docs';
   const text = `See [__dirname and file__name: __important__](${url}).`;

@@ -332,6 +332,9 @@ function stripInlineMarkdown(raw: string): string {
   }
 
   text = text.replace(LITERAL_STRONG_MARKER_RE, literal);
+  // In **Related (**[API](docs)), dropping the link brackets first turns a closer into an opener.
+  text = text.replace(/(?<!\S)\*\*(?=\S)([^*\[\]]*\p{Ps})\*\*(?=!?\[)/gu, '$1');
+  text = text.replace(/(?<!\S)__(?=\S)([^_\[\]]*\p{Ps})__(?=!?\[)/gu, '$1');
   const literalUrl = (url: string) => url.replace(/[*_~]+/g, literal);
   text = text.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m, alt: string, url: string) => {
     const cleanAlt = alt.trim();
