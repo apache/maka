@@ -231,7 +231,11 @@ pub(super) fn word_range_at(view: View<'_>, line: usize, col: u16) -> (GridPos, 
 }
 
 fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '~' | '@' | '+' | '%')
+    ch.is_alphanumeric()
+        || matches!(
+            ch,
+            '_' | '-' | '.' | '/' | '\\' | ':' | '~' | '@' | '+' | '%'
+        )
 }
 
 pub(super) fn logical_line_range(view: View<'_>, line: usize) -> (GridPos, GridPos) {
@@ -505,6 +509,17 @@ fn find_url(text: &str, at: usize) -> Option<(usize, usize, String)> {
     best
 }
 
+fn is_paren_location_comma(text: &str, comma_idx: usize) -> bool {
+    let before = &text[..comma_idx];
+    let after = &text[comma_idx + 1..];
+    let left_digits = before.bytes().rev().take_while(u8::is_ascii_digit).count();
+    if left_digits == 0 || !before[..before.len() - left_digits].ends_with('(') {
+        return false;
+    }
+    let right_digits = after.bytes().take_while(u8::is_ascii_digit).count();
+    right_digits > 0 && after[right_digits..].starts_with(')')
+}
+
 fn find_file_path(
     text: &str,
     at: usize,
@@ -523,15 +538,16 @@ fn find_file_path(
     let mut start = at;
     while start > 0 {
         let prev = text[..start].chars().next_back()?;
-        if is_delim(prev) {
+        let prev_idx = start - prev.len_utf8();
+        if is_delim(prev) && !(prev == ',' && is_paren_location_comma(text, prev_idx)) {
             break;
         }
-        start -= prev.len_utf8();
+        start = prev_idx;
     }
     let mut end = at;
     while end < text.len() {
         let next = text[end..].chars().next()?;
-        if is_delim(next) {
+        if is_delim(next) && !(next == ',' && is_paren_location_comma(text, end)) {
             break;
         }
         end += next.len_utf8();
@@ -608,7 +624,7 @@ fn split_path_location(raw: &str) -> (&str, Option<u32>, Option<u32>) {
 }
 
 fn looks_like_file_path(path: &str) -> bool {
-    if path.len() < 2 || path.starts_with('-') {
+    if path.len() < 2 || path.starts_with('-') || path.ends_with(['/', '\\']) {
         return false;
     }
     if path
@@ -617,11 +633,13 @@ fn looks_like_file_path(path: &str) -> bool {
     {
         return false;
     }
-    let has_sep = path.contains('/') || path.contains('\\');
     if path.starts_with('/')
         || path.starts_with("./")
         || path.starts_with("../")
         || path.starts_with("~/")
+        || path.starts_with(".\\")
+        || path.starts_with("..\\")
+        || path.starts_with("~\\")
     {
         return path.len() > 2;
     }
@@ -633,10 +651,11 @@ fn looks_like_file_path(path: &str) -> bool {
     {
         return true;
     }
-    has_sep
-        && !path.ends_with('/')
-        && path
-            .split('/')
+    let body = path.strip_prefix("\\\\").unwrap_or(path);
+    let body_has_sep = body.contains('/') || body.contains('\\');
+    body_has_sep
+        && body
+            .split(['/', '\\'])
             .all(|seg| !seg.is_empty() && !seg.contains('='))
 }
 
@@ -776,5 +795,57 @@ mod tests {
         );
         s.write(&huge_id).unwrap();
         assert!(link_at(View::Live(&s), 3, 1).is_none());
+    }
+
+    #[test]
+    fn windows_paths_word_selection_and_msvc_paren_locations_work() {
+        let s = screen_with(
+            "C:\\repo\\src\\main.cpp(42,10): err C:\\Users\\dev\\Makefile \\\\srv\\share\\Makefile C:\\Users\\dev\\ src/a.ts,src/b.ts",
+            120,
+            2,
+        );
+        // Double-click inside a Windows path selects across backslashes.
+        let (a, b) = word_range_at(View::Live(&s), 0, 5);
+        assert_eq!(
+            extract_selection(
+                View::Live(&s),
+                GridSelection {
+                    anchor: a,
+                    end: b,
+                    mode: SelectionMode::Word,
+                }
+            ),
+            "C:\\repo\\src\\main.cpp"
+        );
+
+        // MSVC / MSBuild / tsc file(line,col) keeps comma inside (line,col) from any column.
+        for col in [2u16, 15, 22, 23, 25] {
+            let hit = link_at(View::Live(&s), 0, col).unwrap();
+            assert_eq!(hit.kind, TerminalLinkKind::File);
+            assert_eq!(hit.target, "C:\\repo\\src\\main.cpp");
+            assert_eq!(hit.line, Some(42));
+            assert_eq!(hit.column, Some(10));
+        }
+
+        // Extensionless Windows and UNC file paths are detected.
+        let win_makefile = link_at(View::Live(&s), 0, 42).unwrap();
+        assert_eq!(win_makefile.kind, TerminalLinkKind::File);
+        assert_eq!(win_makefile.target, "C:\\Users\\dev\\Makefile");
+
+        let unc_makefile = link_at(View::Live(&s), 0, 62).unwrap();
+        assert_eq!(unc_makefile.kind, TerminalLinkKind::File);
+        assert_eq!(unc_makefile.target, "\\\\srv\\share\\Makefile");
+
+        // Directory path with trailing backslash is not misclassified as a file.
+        assert!(link_at(View::Live(&s), 0, 82).is_none());
+
+        // Incomplete UNC path missing share segment is rejected.
+        assert!(!looks_like_file_path("\\\\onlyhost"));
+
+        // Ordinary comma-separated paths still split cleanly.
+        let first = link_at(View::Live(&s), 0, 95).unwrap();
+        assert_eq!(first.target, "src/a.ts");
+        let second = link_at(View::Live(&s), 0, 105).unwrap();
+        assert_eq!(second.target, "src/b.ts");
     }
 }

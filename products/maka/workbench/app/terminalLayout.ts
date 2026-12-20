@@ -275,26 +275,157 @@ export function reconcileShellTabs(
   return nextTabs;
 }
 
+export type TerminalShortcutAction =
+  | 'find'
+  | 'clear'
+  | 'selectAll'
+  | 'copy'
+  | 'paste'
+  | 'prevPrompt'
+  | 'nextPrompt'
+  | 'splitRight'
+  | 'splitDown'
+  | 'newTab'
+  | 'closePane'
+  | 'toggleZoom';
+
+/**
+ * Platform-appropriate keybinding chord for a terminal action.
+ * On macOS `mod` is Cmd, which never collides with Ctrl-based shell/TUI chords.
+ * On Windows/Linux `mod` is Ctrl, so shortcuts that collide with readline/TUI
+ * chords (Ctrl+A/D/F/K/T/W, Ctrl+Up/Down) move to Ctrl+Shift+...
+ */
+export function terminalShortcut(action: TerminalShortcutAction, isMac: boolean): string {
+  if (isMac) {
+    switch (action) {
+      case 'find':
+        return 'mod+f';
+      case 'clear':
+        return 'mod+k';
+      case 'selectAll':
+        return 'mod+a';
+      case 'copy':
+        return 'mod+c';
+      case 'paste':
+        return 'mod+v';
+      case 'prevPrompt':
+        return 'mod+up';
+      case 'nextPrompt':
+        return 'mod+down';
+      case 'splitRight':
+        return 'mod+d';
+      case 'splitDown':
+        return 'shift+mod+d';
+      case 'newTab':
+        return 'mod+t';
+      case 'closePane':
+        return 'mod+w';
+      case 'toggleZoom':
+        return 'shift+mod+enter';
+    }
+  }
+  switch (action) {
+    case 'find':
+      return 'shift+mod+f';
+    case 'clear':
+      return 'shift+mod+k';
+    case 'selectAll':
+      return 'shift+mod+a';
+    case 'copy':
+      return 'shift+mod+c';
+    case 'paste':
+      return 'shift+mod+v';
+    case 'prevPrompt':
+      return 'shift+mod+up';
+    case 'nextPrompt':
+      return 'shift+mod+down';
+    case 'splitRight':
+      return 'shift+mod+d';
+    case 'splitDown':
+      return 'alt+shift+mod+d';
+    case 'newTab':
+      return 'shift+mod+t';
+    case 'closePane':
+      return 'shift+mod+w';
+    case 'toggleZoom':
+      return 'shift+mod+enter';
+  }
+}
+
+function isWindowsDrivePath(path: string): boolean {
+  return /^[A-Za-z]:(?:[\\/]|$)/.test(path);
+}
+
+function isWindowsUncPath(path: string): boolean {
+  return /^\\\\[^\\]/.test(path);
+}
+
+function isWindowsStylePath(path: string | undefined | null): boolean {
+  if (!path) return false;
+  const trimmed = path.trim();
+  return isWindowsDrivePath(trimmed) || isWindowsUncPath(trimmed);
+}
+
 export function shortDirName(rawPath: string | undefined | null): string {
   if (!rawPath) return '';
-  const trimmed = rawPath.trim().replace(/[\\/]+$/, '');
+  const trimmedRaw = rawPath.trim();
+  if (!trimmedRaw) return '';
+  const isWinDrive = isWindowsDrivePath(trimmedRaw);
+  const isUnc = isWindowsUncPath(trimmedRaw);
+  if (isWinDrive || isUnc) {
+    const trimmed = trimmedRaw.replace(/[\\/]+$/, '');
+    if (/^[A-Za-z]:$/.test(trimmed)) return `${trimmed}\\`;
+    const parts = trimmed.split(/[\\/]/).filter(Boolean);
+    if (parts.length === 0) return trimmedRaw;
+    // Detect Windows user home directory like C:\Users\alice.
+    if (isWinDrive && parts.length === 3 && parts[1]!.toLowerCase() === 'users') {
+      return '~';
+    }
+    return parts[parts.length - 1] ?? trimmed;
+  }
+  if (trimmedRaw.startsWith('/') || trimmedRaw.startsWith('~')) {
+    const trimmed = trimmedRaw.replace(/\/+$/, '');
+    if (!trimmed) return '/';
+    const parts = trimmed.split('/').filter(Boolean);
+    if (parts.length === 0) return '/';
+    // Detect user home directory like /Users/alice or /home/alice.
+    if (parts.length === 2 && (parts[0] === 'Users' || parts[0] === 'home')) {
+      return '~';
+    }
+    return parts[parts.length - 1] ?? trimmed;
+  }
+  const trimmed = trimmedRaw.replace(/[\\/]+$/, '');
   if (!trimmed) return '/';
   const parts = trimmed.split(/[\\/]/).filter(Boolean);
   if (parts.length === 0) return '/';
-  // Detect user home directory like /Users/alice or /home/alice.
-  if (parts.length === 2 && (parts[0] === 'Users' || parts[0] === 'home')) {
-    return '~';
-  }
   return parts[parts.length - 1] ?? trimmed;
+}
+
+function firstShellToken(command: string): string {
+  const s = command.trim();
+  if (!s) return '';
+  const quote = s[0];
+  if (quote === '"' || quote === "'") {
+    const close = s.indexOf(quote, 1);
+    return close > 0 ? s.slice(1, close) : s.slice(1);
+  }
+  const space = s.search(/\s/);
+  return space >= 0 ? s.slice(0, space) : s;
 }
 
 function shellBaseName(command: string | undefined | null): string {
   if (!command) return 'shell';
-  const cleaned = command.replace(/^exec\s+/i, '').trim();
-  const token = cleaned.split(/\s+/)[0]?.replace(/^["']|["']$/g, '') ?? '';
+  const cleaned = command
+    .trim()
+    .replace(/^exec\s+/i, '')
+    .replace(/^&\s+/, '')
+    .trim();
+  const token = firstShellToken(cleaned);
   if (!token || token === '$SHELL') return 'zsh';
+  if (/^%comspec%$/i.test(token)) return 'cmd';
   const parts = token.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] || 'shell';
+  const base = parts[parts.length - 1] || 'shell';
+  return base.replace(/\.(exe|cmd|bat)$/i, '') || base;
 }
 
 function cleanOscTitle(rawTitle: string, dirName: string): string {
@@ -305,11 +436,16 @@ function cleanOscTitle(rawTitle: string, dirName: string): string {
   if (promptMatch) {
     const after = promptMatch[1]!.trim();
     const short = shortDirName(after);
-    if (!after || after === '~' || short === dirName) return '';
-    if (after.startsWith('/') || after.startsWith('~')) return '';
+    const isWinAfter = isWindowsStylePath(after);
+    const sameDir = isWinAfter ? short.toLowerCase() === dirName.toLowerCase() : short === dirName;
+    if (!after || after === '~' || sameDir) return '';
+    if (after.startsWith('/') || after.startsWith('~') || isWinAfter) return '';
     return short || after;
   }
   // If title is just a filesystem path matching cwd, avoid duplicating dirName.
+  if (isWindowsStylePath(t) && shortDirName(t).toLowerCase() === dirName.toLowerCase()) {
+    return '';
+  }
   if ((t.startsWith('/') || t.startsWith('~')) && shortDirName(t) === dirName) {
     return '';
   }
@@ -359,21 +495,50 @@ export function sanitizeTerminalPaste(raw: string): string {
   return out;
 }
 
-export function fileUriToLocalPath(uri: string): string {
+export function fileUriToLocalPath(uri: string, isWindows = false): string {
   if (!/^file:\/\//i.test(uri)) return uri;
   try {
     const url = new URL(uri);
     const decoded = decodeURIComponent(url.pathname);
-    if (/^\/[A-Za-z]:/.test(decoded)) return decoded.slice(1);
+    if (/^\/[A-Za-z]:/.test(decoded)) {
+      return decoded.slice(1).replaceAll('/', '\\');
+    }
+    if (isWindows && url.hostname && url.hostname.toLowerCase() !== 'localhost') {
+      return `\\\\${decodeURIComponent(url.hostname)}${decoded.replaceAll('/', '\\')}`;
+    }
     return decoded;
   } catch {
     return uri;
   }
 }
 
-function normalizePosixPath(path: string): string {
-  const abs = path.startsWith('/');
-  const segments = path.split('/');
+function msysDriveToWindows(path: string): string {
+  const m = /^\/([A-Za-z])(?:\/(.*))?$/.exec(path);
+  if (!m) return path;
+  const drive = m[1]!.toUpperCase();
+  const rest = m[2] ?? '';
+  return rest ? `${drive}:/${rest}` : `${drive}:/`;
+}
+
+function normalizePath(path: string, windowsStyle: boolean): string {
+  const slashPath = windowsStyle ? path.replace(/\\/g, '/') : path;
+  let root = '';
+  let rest = slashPath;
+
+  if (windowsStyle && /^[A-Za-z]:(?:\/|$)/.test(slashPath)) {
+    root = `${slashPath[0]!.toUpperCase()}:/`;
+    rest = slashPath.slice(2);
+  } else if (windowsStyle && /^\/\/[^/]+\/[^/]+(?:\/|$)/.test(slashPath)) {
+    const parts = slashPath.slice(2).split('/');
+    root = `//${parts[0]}/${parts[1]}/`;
+    rest = parts.slice(2).join('/');
+  } else if (slashPath.startsWith('/')) {
+    root = '/';
+    rest = slashPath.slice(1);
+  }
+
+  const abs = root.length > 0;
+  const segments = rest.split('/');
   const stack: string[] = [];
   for (const seg of segments) {
     if (!seg || seg === '.') continue;
@@ -384,7 +549,7 @@ function normalizePosixPath(path: string): string {
       stack.push(seg);
     }
   }
-  return (abs ? '/' : '') + stack.join('/');
+  return root + stack.join('/');
 }
 
 export function resolveTerminalFileTarget(
@@ -394,28 +559,56 @@ export function resolveTerminalFileTarget(
 ): { kind: 'workspace'; relativePath: string } | { kind: 'external'; absolutePath: string } | null {
   const raw = target.trim();
   if (!raw) return null;
-  const rootNorm = workspaceRoot ? normalizePosixPath(workspaceRoot.replace(/\\/g, '/')) : null;
-  const cwdNorm = cwd ? normalizePosixPath(cwd.replace(/\\/g, '/')) : rootNorm;
 
-  const isWinAbs = /^[A-Za-z]:[\\/]/.test(raw);
-  const isPosixAbs = raw.startsWith('/');
+  const isWinWorkspace = isWindowsStylePath(workspaceRoot) || isWindowsStylePath(cwd);
+  const rootNorm = workspaceRoot
+    ? normalizePath(workspaceRoot.trim(), isWinWorkspace || isWindowsStylePath(workspaceRoot))
+    : null;
+  const rawCwd = cwd?.trim() ?? '';
+  const cwdInput = isWinWorkspace ? msysDriveToWindows(rawCwd) : rawCwd;
+  const cwdNorm = cwdInput
+    ? normalizePath(cwdInput, isWinWorkspace || isWindowsStylePath(cwdInput))
+    : rootNorm;
+
+  const targetInput = isWinWorkspace ? msysDriveToWindows(raw) : raw;
+  const isWinAbs = isWindowsDrivePath(targetInput) || isWindowsUncPath(targetInput);
+  const isWinDriveRooted = isWinWorkspace && /^\\[^\\]/.test(targetInput);
+  const isPosixAbs = !isWinAbs && !isWinDriveRooted && targetInput.startsWith('/');
   let full: string;
+  let fullIsWin = isWinAbs || isWinWorkspace;
+
   if (isWinAbs) {
-    full = raw.replace(/\\/g, '/');
+    full = normalizePath(targetInput, true);
+    fullIsWin = true;
+  } else if (isWinDriveRooted) {
+    const anchor = cwdNorm ?? rootNorm;
+    const driveMatch = anchor ? /^([A-Za-z]:\/)/.exec(anchor) : null;
+    if (!driveMatch) return null;
+    full = normalizePath(`${driveMatch[1]}${targetInput.slice(1)}`, true);
+    fullIsWin = true;
   } else if (isPosixAbs) {
-    full = normalizePosixPath(raw);
+    full = normalizePath(targetInput, false);
+    fullIsWin = false;
   } else if (cwdNorm) {
-    full = normalizePosixPath(`${cwdNorm}/${raw.replace(/\\/g, '/')}`);
+    const rel = isWinWorkspace ? targetInput.replace(/\\/g, '/') : targetInput;
+    const joiner = cwdNorm.endsWith('/') ? '' : '/';
+    full = normalizePath(`${cwdNorm}${joiner}${rel}`, isWinWorkspace);
   } else {
     return null;
   }
 
   if (rootNorm) {
     const prefix = rootNorm.endsWith('/') ? rootNorm : `${rootNorm}/`;
-    if (full.startsWith(prefix)) {
+    const matches = isWinWorkspace
+      ? full.toLowerCase().startsWith(prefix.toLowerCase())
+      : full.startsWith(prefix);
+    if (matches) {
       const rel = full.slice(prefix.length);
       if (rel) return { kind: 'workspace', relativePath: rel };
     }
   }
-  return { kind: 'external', absolutePath: full };
+
+  // Convert UNC external paths back to \\server\share\... so Windows Host accepts them as absolute.
+  const externalPath = fullIsWin && full.startsWith('//') ? full.replace(/\//g, '\\') : full;
+  return { kind: 'external', absolutePath: externalPath };
 }

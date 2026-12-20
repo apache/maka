@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, inputAction, List, Scroll, signal, Text, View } from 'nsh';
+import { computed, inputAction, List, platform, Scroll, signal, Text, View } from 'nsh';
 import type { QuoteRef, ResourceUpdate } from '../../../../packages/plugin-sdk/src/index.js';
 import { appUpdater } from './appUpdater';
 import { InlineCallout, RegionEmptyError } from './Feedback';
@@ -30,6 +30,7 @@ import {
   clampRatio,
   formatShellLabel,
   paneCount,
+  terminalShortcut,
   type LayoutNode,
   type ShellTab,
 } from './terminalLayout';
@@ -214,7 +215,14 @@ export function PersonalTerminals(props: {
               <Button
                 testID="terminal-split-right"
                 accessibilityLabel={tr('Split Right')}
-                tooltip={textTooltip(() => shortcut(tr('Split Right'), 'mod+d'), 'bottom')}
+                tooltip={textTooltip(
+                  () =>
+                    shortcut(
+                      tr('Split Right'),
+                      terminalShortcut('splitRight', platform.os === 'macos'),
+                    ),
+                  'bottom',
+                )}
                 disabled={model.starting() || model.closingAll() || !model.known()}
                 onPress={() => void model.splitFocused('row')}
                 style={{
@@ -233,7 +241,14 @@ export function PersonalTerminals(props: {
               <Button
                 testID="terminal-split-down"
                 accessibilityLabel={tr('Split Down')}
-                tooltip={textTooltip(() => shortcut(tr('Split Down'), 'shift+mod+d'), 'bottom')}
+                tooltip={textTooltip(
+                  () =>
+                    shortcut(
+                      tr('Split Down'),
+                      terminalShortcut('splitDown', platform.os === 'macos'),
+                    ),
+                  'bottom',
+                )}
                 disabled={model.starting() || model.closingAll() || !model.known()}
                 onPress={() => void model.splitFocused('col')}
                 style={{
@@ -257,7 +272,10 @@ export function PersonalTerminals(props: {
                   accessibilityLabel={zoomed() ? tr('Restore Pane') : tr('Zoom Pane')}
                   tooltip={textTooltip(
                     () =>
-                      shortcut(zoomed() ? tr('Restore Pane') : tr('Zoom Pane'), 'shift+mod+enter'),
+                      shortcut(
+                        zoomed() ? tr('Restore Pane') : tr('Zoom Pane'),
+                        terminalShortcut('toggleZoom', platform.os === 'macos'),
+                      ),
                     'bottom',
                   )}
                   onPress={() => model.toggleZoom()}
@@ -615,7 +633,10 @@ function PaneLeafView(props: {
           </Text>
           <Button
             accessibilityLabel={tr('Close {name}', { name: info().label })}
-            tooltip={textTooltip(() => shortcut(tr('Close'), 'mod+w'), 'bottom')}
+            tooltip={textTooltip(
+              () => shortcut(tr('Close'), terminalShortcut('closePane', platform.os === 'macos')),
+              'bottom',
+            )}
             onPress={() => actions.closePane()}
             style={{
               width: 20,

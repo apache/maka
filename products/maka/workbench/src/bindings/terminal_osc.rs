@@ -188,6 +188,7 @@ fn parse_osc(payload: &[u8]) -> Option<OscEvent> {
     match code {
         "0" | "2" => Some(OscEvent::Title(rest.trim().to_owned())),
         "7" => parse_osc7_cwd(rest).map(OscEvent::Cwd),
+        "9" => parse_osc9_cwd(rest).map(OscEvent::Cwd),
         "8" => {
             let (_params, uri) = rest.split_once(';')?;
             let uri = uri.trim();
@@ -226,20 +227,54 @@ fn parse_osc133(rest: &str) -> Option<OscEvent> {
     }
 }
 
+fn parse_osc9_cwd(rest: &str) -> Option<String> {
+    let (subcode, path) = rest.split_once(';')?;
+    if subcode.trim() != "9" {
+        return None;
+    }
+    let trimmed = path.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim();
+    if unquoted.is_empty() {
+        return None;
+    }
+    Some(unquoted.to_owned())
+}
+
 fn parse_osc7_cwd(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let without_scheme = trimmed
-        .strip_prefix("file://")
-        .or_else(|| trimmed.strip_prefix("FILE://"))?;
-    let slash = without_scheme.find('/')?;
-    let path_part = &without_scheme[slash..];
+    let prefix = trimmed.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let without_scheme = &trimmed[7..];
+    // Handle direct Windows drive form `file://C:/...` or `file://C:\...` emitted by some
+    // Windows shells/prompts where the drive letter follows `file://` without a host segment.
+    let bytes = without_scheme.as_bytes();
+    let path_part = if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+    {
+        without_scheme
+    } else {
+        let sep = without_scheme.find(['/', '\\'])?;
+        &without_scheme[sep..]
+    };
     let decoded = percent_decode(path_part)?;
     if decoded.is_empty() {
         return None;
     }
-    // Windows drive paths in file:///C:/... have a leading slash before C:.
-    let bytes = decoded.as_bytes();
-    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+    // Windows drive paths in file:///C:/... or file://host/C:\... have a leading separator before C:.
+    let decoded_bytes = decoded.as_bytes();
+    if decoded_bytes.len() >= 3
+        && matches!(decoded_bytes[0], b'/' | b'\\')
+        && decoded_bytes[1].is_ascii_alphabetic()
+        && decoded_bytes[2] == b':'
+    {
         Some(decoded[1..].to_owned())
     } else {
         Some(decoded)
@@ -339,12 +374,22 @@ mod tests {
     fn decodes_windows_osc7_drive_path_and_rejects_javascript_osc8() {
         let events = collect(&[
             b"\x1b]7;file:///C:/Users/dev/maka\x07",
+            b"\x1b]7;File://C:/Users/dev/my%20repo\x07",
+            b"\x1b]7;file://C:\\Users\\dev\\maka\x07",
+            b"\x1b]9;9;C:\\Users\\dev\\maka\x1b\\",
+            b"\x1b]9;9;\"C:\\Users\\dev\\my repo\"\x07",
+            b"\x1b]9;4;1;50\x07",
+            b"\x1b]9;9;\x07",
             b"\x1b]8;;javascript:alert(1)\x07bad\x1b]8;;\x07",
         ]);
         assert_eq!(
             events,
             vec![
                 OscEvent::Cwd("C:/Users/dev/maka".into()),
+                OscEvent::Cwd("C:/Users/dev/my repo".into()),
+                OscEvent::Cwd("C:\\Users\\dev\\maka".into()),
+                OscEvent::Cwd("C:\\Users\\dev\\maka".into()),
+                OscEvent::Cwd("C:\\Users\\dev\\my repo".into()),
                 OscEvent::Hyperlink(None),
                 OscEvent::Hyperlink(None),
             ]
