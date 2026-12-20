@@ -124,6 +124,7 @@ import { recentMessages, type PreviewMessage } from './chatPreview';
 import { actionWidth, revealOffset, rowReveal } from './chatRowGestures';
 import { selectionStroke } from './selectionStroke';
 import {
+  animateEditing,
   ChatListSelectionBar,
   type ChatSelection,
   createChatSelection,
@@ -395,11 +396,13 @@ function rowGestures(
   let firstDown: number | undefined;
   let stroke: ReturnType<typeof selectionStroke>;
   const cancelStroke = () => {
+    if (mode() === 'starting' && selection.editing()) animateEditing();
     stroke = undefined;
     mode.set(null);
   };
   const reset = () => {
-    cancelStroke();
+    stroke = undefined;
+    mode.set(null);
     suppressPress = false;
     firstDown = undefined;
     rows.dismiss();
@@ -866,7 +869,7 @@ function SessionRow(props: {
           panActivation={{
             activeOffsetX: 12,
             failOffsetY: 8,
-            swipeX: { min: -2 * actionWidth, max: s().archived ? 0 : actionWidth, inset: 24 },
+            swipeX: { min: -2 * actionWidth, max: s().archived ? 0 : actionWidth, inset: 8 },
           }}
           onPanStart={
             panDisabled()

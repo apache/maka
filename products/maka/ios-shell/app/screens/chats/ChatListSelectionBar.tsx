@@ -66,7 +66,7 @@ import {
 
 const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 
-function animateEditing() {
+export function animateEditing() {
   if (!reduceMotion())
     LayoutAnimation.configureNext(LayoutAnimation.create(150, 'easeInEaseOut', 'opacity'));
 }
@@ -125,7 +125,7 @@ export function createChatSelection(
       }
       if (!initial.size) return false;
     }
-    animateEditing();
+    if (!keys) animateEditing();
     selected.set(initial);
     return true;
   };
