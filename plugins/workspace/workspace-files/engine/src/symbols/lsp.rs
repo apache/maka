@@ -1123,7 +1123,19 @@ fn detect_server(family: LanguageFamily) -> Option<CustomServerCommand> {
 fn executable_in_dir(dir: &Path, bin: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        for ext in [".exe", ".cmd", ".bat", ""] {
+        if Path::new(bin)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("exe")
+                    || ext.eq_ignore_ascii_case("cmd")
+                    || ext.eq_ignore_ascii_case("bat")
+            })
+        {
+            let path = dir.join(bin);
+            return path.is_file().then_some(path);
+        }
+        for ext in [".exe", ".cmd", ".bat"] {
             let path = dir.join(format!("{bin}{ext}"));
             if path.is_file() {
                 return Some(path);
@@ -1510,5 +1522,28 @@ mod tests {
             Some(PathBuf::from("/home/alice/lib.rs"))
         );
         assert_eq!(uri_to_path("file://otherhost/home/alice/lib.rs"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_executable_in_dir_skips_extensionless_posix_shims() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("typescript-language-server");
+        std::fs::write(&shim, "#!/bin/sh\nexec node cli.mjs\n").unwrap();
+        assert_eq!(
+            executable_in_dir(dir.path(), "typescript-language-server"),
+            None
+        );
+
+        let cmd = dir.path().join("typescript-language-server.cmd");
+        std::fs::write(&cmd, "@echo off\r\n").unwrap();
+        assert_eq!(
+            executable_in_dir(dir.path(), "typescript-language-server"),
+            Some(cmd.clone())
+        );
+        assert_eq!(
+            executable_in_dir(dir.path(), "typescript-language-server.cmd"),
+            Some(cmd)
+        );
     }
 }

@@ -2219,7 +2219,9 @@ function SourceEditorView(props: {
               <Text style={{ ...captionTextStyle, flex: 1, color: C.text }}>
                 {tr('Find references')}
               </Text>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>⇧F12</Text>
+              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                {keymap.label('shift+f12')}
+              </Text>
             </MenuItem>
             <MenuItem
               onSelect={() => startCommentSelection()}
