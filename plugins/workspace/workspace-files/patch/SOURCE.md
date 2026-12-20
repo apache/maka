@@ -60,6 +60,10 @@ same initial snapshot.
 Update preparation always uses upstream's line-ending preservation mode.
 Context keeps its original bytes and endings, new lines use the first existing
 ending (LF for empty sources), and an unterminated final line gains an ending.
+If an edit puts a bare CR immediately before an empty LF-terminated line,
+expand one ending to CRLF so both lines survive the next read. Prefer expanding
+an inserted ending. If both came from the source, keep the first and expand
+the blank line's ending.
 
 Preparation retains complete source, patch and result strings and parsed lines
 in memory. Multiple fuzzy passes and Unicode normalization retain upstream's

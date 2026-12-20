@@ -83,10 +83,6 @@ impl SourceFile {
     }
 
     /// Rebuilds the file from source-ordered, non-overlapping replacements.
-    ///
-    /// Unchanged lines retain their original endings, inserted lines use the
-    /// preferred ending, and every resulting line receives an ending to match
-    /// apply-patch's historical trailing-newline behavior.
     pub(super) fn apply_replacements(&mut self, replacements: &[Replacement]) {
         let mut source_lines = std::mem::take(&mut self.lines).into_iter();
         let mut new_lines = Vec::new();
@@ -100,27 +96,30 @@ impl SourceFile {
             for _ in source_lines.by_ref().take(*old_len) {}
             new_lines.extend(new_segment.iter().map(|text| SourceLine {
                 text: text.clone(),
-                ending: Some(self.preferred_ending),
+                ending: None,
             }));
             source_index = start_idx + old_len;
         }
         new_lines.extend(source_lines);
         self.lines = new_lines;
-
-        // Updates have historically added a trailing newline. This also gives
-        // an unterminated last line an ending if an insertion moved it inward.
-        for line in &mut self.lines {
-            line.ending.get_or_insert(self.preferred_ending);
-        }
     }
 
     pub(super) fn into_contents(self) -> String {
         let mut contents = String::new();
+        let mut previous_ending_was_added = false;
         for line in self.lines {
-            contents.push_str(&line.text);
-            if let Some(ending) = line.ending {
-                contents.push_str(ending.as_str());
+            let mut ending = line.ending.unwrap_or(self.preferred_ending);
+            if line.text.is_empty() && matches!(ending, LineEnding::Lf) && contents.ends_with('\r')
+            {
+                if previous_ending_was_added {
+                    contents.push('\n');
+                } else {
+                    ending = LineEnding::CrLf;
+                }
             }
+            contents.push_str(&line.text);
+            contents.push_str(ending.as_str());
+            previous_ending_was_added = line.ending.is_none();
         }
         contents
     }

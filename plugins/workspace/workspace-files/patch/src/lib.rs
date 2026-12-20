@@ -99,6 +99,8 @@ pub fn parse_patch(patch: &str) -> Result<Vec<PatchOperation>, PatchError> {
 
 /// Apply fuzzy chunks to a snapshot, preserving original context and mixed
 /// line endings. Insertions use the first source line ending (LF if absent).
+/// If adjacent CR and LF endings would merge, one expands to CRLF to keep
+/// the blank line.
 /// Like upstream, updates give an unterminated final line a line ending.
 /// Matching retains upstream's multiple search passes and nonlinear worst case.
 pub fn apply_update(source: &str, chunks: &[UpdateChunk]) -> Result<String, PatchError> {

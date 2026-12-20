@@ -63,6 +63,22 @@ fn preserves_mixed_endings_and_terminates_last_line() {
 }
 
 #[test]
+fn deleting_between_cr_and_lf_preserves_the_blank_line() {
+    let result = update("a\rdrop\n\nb\n", "@@\n-drop");
+    assert_eq!(result, "a\r\r\nb\n");
+    assert_eq!(update(&result, "@@\n-\n+kept"), "a\rkept\rb\n");
+}
+
+#[test]
+fn insertions_keep_existing_endings_around_blank_lines() {
+    assert_eq!(
+        update("a\nb\rc\n", "@@\n b\n+\n+\n+x"),
+        "a\nb\r\r\n\nx\nc\n"
+    );
+    assert_eq!(update("a\rb\n\nc\n", "@@\n b\n+x"), "a\rb\nx\r\n\nc\n");
+}
+
+#[test]
 fn eof_targets_final_occurrence_and_rejects_backtracking() {
     assert_eq!(
         update("x\ny\nx\n", "@@\n-x\n+z\n*** End of File"),
