@@ -26,6 +26,10 @@ use nsh_core::{
     prelude::px,
 };
 
+#[path = "fixtures/table_pointer.rs"]
+mod table_pointer;
+use table_pointer::{center, select_cell};
+
 #[nsh_core::element::class]
 struct CsvViewerTestHost;
 
@@ -228,24 +232,26 @@ fn csv_large_table_uses_pagination_window_and_scrolls_smoothly_in_quickjs() {
 #[test]
 fn csv_header_is_the_first_selectable_row_and_shares_the_workbook_toolbar() {
     let mut app = start_csv_viewer_app(Idiom::Desktop);
-    app.wait_for("role:cell[Region]").unwrap();
-    app.press("role:cell[Region]").unwrap();
+    let file = "role:button[Ask about this file]";
+    let floating = "role:button[Ask about sales.csv · A1]";
+    select_cell(&mut app, "label:CSV table", "text:Region");
     app.wait_for("text:Ask A1 ↵").unwrap();
+    assert_eq!(app.screen().count(floating).unwrap(), 1);
+    assert!(center(&app, floating).y > center(&app, file).y);
     app.press_key("shift+right").unwrap();
     app.press_key("shift+down").unwrap();
     app.wait_for("text:Ask A1:B2 ↵").unwrap();
-    let center = |selector| {
+    assert!(!app.screen().matches(floating).unwrap());
+    assert_eq!(
         app.screen()
-            .layout(selector)
-            .unwrap()
-            .unwrap()
-            .bounds
-            .center()
-    };
-    let source = center("role:tab[Source]");
-    let ask = center("text:Ask A1:B2 ↵");
-    let file = center("role:button[Ask about this file]");
-    let find = center("role:button[Find in file]");
+            .count("role:button[Ask about sales.csv · A1:B2]")
+            .unwrap(),
+        1
+    );
+    let source = center(&app, "role:tab[Source]");
+    let ask = center(&app, "text:Ask A1:B2 ↵");
+    let file = center(&app, file);
+    let find = center(&app, "role:button[Find in file]");
     assert!(source.x < ask.x && ask.x < file.x && file.x < find.x);
     assert_eq!(ask.y, file.y);
     app.press("text:Ask A1:B2 ↵").unwrap();

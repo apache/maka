@@ -26,6 +26,10 @@ use nsh_core::{
     prelude::px,
 };
 
+#[path = "fixtures/table_pointer.rs"]
+mod table_pointer;
+use table_pointer::{center, select_cell};
+
 #[nsh_core::element::class]
 struct SpreadsheetViewerTestHost;
 
@@ -70,6 +74,32 @@ fn start_spreadsheet_viewer_app(idiom: Idiom) -> nsh_testing::Headless {
         ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
     })
     .unwrap()
+}
+
+#[test]
+fn workbook_shows_one_selection_action_and_moves_it_to_the_toolbar() {
+    let mut app = start_spreadsheet_viewer_app(Idiom::Desktop);
+    app.wait_for("role:button[Open Truncated Paged]").unwrap();
+    app.press("role:button[Open Truncated Paged]").unwrap();
+    let file = "role:button[Ask about this file]";
+    let ask = "role:button[Ask about huge.xlsx · Data · A2]";
+    select_cell(&mut app, "label:Spreadsheet table", "text:row_2");
+    app.wait_for(ask).unwrap();
+    assert_eq!(app.screen().count(ask).unwrap(), 1);
+    assert!(center(&app, ask).y > center(&app, file).y);
+    app.wait_for("text:Ask A2 ↵").unwrap();
+    app.wheel("text:row_2", Point::new(px(0.), px(140.)))
+        .unwrap();
+    app.wait_for(ask).unwrap();
+    assert_eq!(app.screen().count(ask).unwrap(), 1);
+    assert_eq!(center(&app, ask).y, center(&app, file).y);
+    app.press(ask).unwrap();
+    app.wait_for("text:Quoted · A2 · Data · huge.xlsx").unwrap();
+    assert!(!app.screen().matches(ask).unwrap());
+    app.press("role:button[Cancel]").unwrap();
+    select_cell(&mut app, "label:Spreadsheet table", "text:row_8");
+    app.press("text:Ask A8 ↵").unwrap();
+    app.wait_for("text:Quoted · A8 · Data · huge.xlsx").unwrap();
 }
 
 #[test]

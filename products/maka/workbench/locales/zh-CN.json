@@ -4562,7 +4562,7 @@
   "Video inspection failed": "视频查看失败",
   "Local decoder": "本地解码",
   "Ask": "追问",
-  "Ask about selection": "就选中内容发问",
+  "Ask about selection": "追问选定内容",
   "Ask about this file": "就这个文件提问",
   "Discard the unsent question?": "放弃尚未提交的问题吗？",
   "Select cells again to use your unsent question.": "重新选择单元格，继续编辑未提交的问题。",
