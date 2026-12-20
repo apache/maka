@@ -1770,8 +1770,8 @@ impl ApplicationHost {
             expected_version: Some(version),
             image_only: true,
         };
-        // The system clipboard is shared. A slower first copy must not overwrite a later one.
         static COPYING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let change = image_clipboard::change_count();
         let (_permit, uri) = execute(owner.clone(), async move {
             let permit = COPYING
                 .try_acquire()
@@ -1796,6 +1796,9 @@ impl ApplicationHost {
             .map_err(|e| format!("Clipboard image worker failed: {e}"))?
         })
         .await?;
+        if change != image_clipboard::change_count() {
+            return Err("The clipboard changed while copying the image".into());
+        }
         nsh_core::element::set_clipboard_image(uri);
         Ok(())
     }

@@ -23,6 +23,22 @@ use std::io::Cursor;
 const MAX_SIDE: u32 = 16_384;
 const MAX_PIXEL_BYTES: u64 = 64 * 1024 * 1024;
 
+// The pasteboard can change while the Agent reads the file or a worker encodes it.
+pub(super) fn change_count() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(objc2_app_kit::NSPasteboard::generalPasteboard().changeCount() as u64)
+    }
+    #[cfg(windows)]
+    {
+        clipboard_win::raw::seq_num().map(|value| u64::from(value.get()))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        None
+    }
+}
+
 // Windows requires PNG. Decode the original capture, not the scaled viewer thumbnail.
 pub(super) fn png(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
