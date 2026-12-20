@@ -21,7 +21,8 @@ import {
   ASTERISK_EMPHASIS_RE,
   escHtml,
   renderMarkdownToHtml,
-  splitMarkdownTableRow,
+  MARKDOWN_TABLE_SEPARATOR_RE,
+  readMarkdownTable,
 } from '../../../../plugins/shared/markdownHtml.ts';
 import { type BotChoicePromptLike, formatBotMessagePlainText } from './botChoicesCore.ts';
 import { exportImagePalette } from './exportImageTheme.ts';
@@ -382,25 +383,13 @@ export function markdownToPlainText(markdown: string): string {
       continue;
     }
 
-    // Markdown table separator line — skip visual dashes row.
-    if (/^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line)) {
+    if (MARKDOWN_TABLE_SEPARATOR_RE.test(line)) continue;
+    const table = readMarkdownTable(lines, i);
+    if (table) {
+      out.push(table.headers.map(stripInlineMarkdown).join('\t'));
+      for (const row of table.bodyRows) out.push(row.map(stripInlineMarkdown).join('\t'));
+      i = table.nextIdx - 1;
       continue;
-    }
-
-    // Markdown table row: join cells cleanly with tabs.
-    if (line.includes('|') && /^\s*\|?.*\|.*\|?\s*$/.test(line)) {
-      const nextIsSep =
-        i + 1 < lines.length &&
-        /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1]!);
-      const prevWasTable =
-        i > 0 &&
-        (/^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i - 1]!) ||
-          (lines[i - 1]!.includes('|') && out.length > 0 && out[out.length - 1]!.includes('\t')));
-      if (nextIsSep || prevWasTable) {
-        const cells = splitMarkdownTableRow(line).map(stripInlineMarkdown);
-        out.push(cells.join('\t'));
-        continue;
-      }
     }
 
     const heading = line.match(/^ {0,3}#{1,6}\s+(.+?)(?:\s+#+)?\s*$/);

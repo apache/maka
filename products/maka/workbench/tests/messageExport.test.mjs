@@ -224,6 +224,16 @@ test('table exports distinguish escaped pipes from optional row borders', () => 
   assert.ok(html.includes('<tr><td>Or</td><td>a|b</td></tr>'));
 });
 
+test('table exports keep pipes in the following heading out of the last row', () => {
+  const table = ['Path | Count', '--- | ---', '| - item | 2 |', 'C:\\\\| 1'].join('\n');
+  const text = table + '\n## Run `pwd | cat`';
+  const messages = [exportMessageFromHistoryRow({ key: 'row-1', role: 'assistant', text })];
+  assert.equal(markdownToPlainText(text), 'Path\tCount\n- item\t2\nC:\\\t1\nRun pwd | cat');
+  assert.ok(
+    buildMessageExportHtml(messages).includes('</table>\n<h2>Run <code>pwd | cat</code></h2>'),
+  );
+});
+
 test('markdownToPlainText strips syntax while preserving code blocks and readable structure', () => {
   const input = [
     '# Heading',
