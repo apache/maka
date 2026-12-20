@@ -336,6 +336,32 @@ test('keeps the header delimiter when the sampling budget cuts inside a quoted d
   assert.equal(tabParsed.rows[0][2], '98');
 });
 
+test('stops sampling at the line window when no record is unfinished', () => {
+  const prefix = `id;score\n1;98\n${'\n'.repeat(22)}`;
+  for (const tail of ['2\n3\n4\n', '\n'.repeat(10000)]) {
+    const csv = prefix + tail;
+    const source = createStringLineSource(csv);
+    let reads = 0;
+    const delimiter = detectCsvDelimiter({
+      length: source.length,
+      at(index) {
+        reads += 1;
+        return source.at(index);
+      },
+    });
+    assert.equal(delimiter, ';', `delimiter for tail length ${tail.length}`);
+    assert.equal(reads, 24, `line reads for tail length ${tail.length}`);
+    assert.equal(parseCsvText(csv).rows[0][1], '98');
+  }
+
+  const note = Array.from({ length: 24 }, () => 'line').join('\n');
+  const crossing = `id;score\n1;"${note}"\n2;ok\n${'junk\n'.repeat(8)}`;
+  const parsed = parseCsvText(crossing, { fileName: 'scores.csv' });
+  assert.equal(parsed.delimiter, ';');
+  assert.equal(parsed.columnCount, 2);
+  assert.equal(parsed.rows[0][1], note);
+});
+
 test('reuses sampled lines without double-materializing line 0 and caps oversized fields safely', () => {
   // Exact maxFieldChars boundary is not truncated; +1 is truncated with ellipsis and reports max_field_chars.
   const exact = parseCsvText('k,v\n1,0123456789\n', { maxFieldChars: 10 });

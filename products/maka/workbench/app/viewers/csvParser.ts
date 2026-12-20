@@ -159,17 +159,22 @@ function countSampleRecords(
   // scored until its closing quote is seen: drop it and a long quoted header leaves the real
   // delimiter without evidence, keep the observed fields and a truncated first data row confirms a
   // multi-column header. Resolve the record past the budget instead, bounded by the tail allowance.
+  // The window stays closed between records so later rows never vote and no line is fetched twice.
   let chunkIndex = 0;
   let lineIndex = sampleChunks.length;
   let text = '';
   let i = 0;
+  let pastWindow = false;
+
+  const recordInProgress = () => state !== 'field_start' || fieldCount > 0 || recordHasContent;
 
   while (true) {
     if (i >= text.length) {
       if (chunkIndex < sampleChunks.length) {
         text = sampleChunks[chunkIndex];
         chunkIndex += 1;
-      } else if (lineIndex < totalLines) {
+      } else if (lineIndex < totalLines && recordInProgress()) {
+        pastWindow = true;
         text = source.at(lineIndex).text;
         lineIndex += 1;
       } else {
@@ -247,7 +252,7 @@ function countSampleRecords(
       }
     }
 
-    if (recordDone && (pastBudget || counts.length >= DETECT_MAX_RECORDS)) break;
+    if (recordDone && (pastBudget || pastWindow || counts.length >= DETECT_MAX_RECORDS)) break;
   }
 
   if (cutMidRecord) {
