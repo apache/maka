@@ -20,6 +20,8 @@
 import { mount, signal, Text, View } from 'nsh';
 import { CurrentFile, createCurrentFile } from '../../app/CurrentFile';
 import type { Host } from '../../app/host';
+import { parentPathOf } from '../../app/reviewState';
+import { bytesToBase64 } from '../../app/viewers/pdfTransport';
 import type { DocxPreviewOutput } from '../../app/viewers/DocxDocumentView';
 
 type ScenarioKey =
@@ -82,12 +84,13 @@ function makeDocxModel(
     async revealWorkspaceFile() {},
   } as unknown as Host;
 
+  const path = options?.workspace
+    ? { bytesBase64: bytesToBase64(new TextEncoder().encode(title)) }
+    : { absolute: `/tmp/${title}` };
   const target = {
     sessionId: 'session-docx',
-    path: options?.workspace
-      ? { bytesBase64: 'QWdyZWVtZW50LmRvY3g=' }
-      : { absolute: `/tmp/${title}` },
-    parent: null,
+    path,
+    parent: path.bytesBase64 ? parentPathOf(path) : null,
     title,
   };
   const model = createCurrentFile(host, target);
@@ -141,7 +144,7 @@ mount(() => {
         ].join('\n\n'),
   });
   const contract = makeDocxModel('Agreement.docx', contractPreview, { withOpenDefault: true });
-  const workspace = makeDocxModel('Agreement.docx', contractPreview, { workspace: true });
+  const workspace = makeDocxModel('Q1/Agreement.docx', contractPreview, { workspace: true });
   const inWorkspace = signal(false);
 
   const richFixture = makeDocxModel(
