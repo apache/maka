@@ -805,10 +805,7 @@ export function ChatScreen(
         : tr('Side Question');
     }
     const rawTitle = session().title;
-    const resolvedTitle =
-      isBot() && (!rawTitle || rawTitle === 'Bot' || rawTitle === 'Maka Bot' || rawTitle === 'Baka')
-        ? 'Baka'
-        : rawTitle;
+    const resolvedTitle = isBot() && !rawTitle ? 'Baka' : rawTitle;
     return side() && !showContext()
       ? tr('Side Question · {title}', { title: resolvedTitle })
       : resolvedTitle;
