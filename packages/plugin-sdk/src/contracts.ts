@@ -27128,6 +27128,10 @@ export const contracts: {
                   text: {
                     type: 'string',
                   },
+                  cwd: {
+                    type: ['string', 'null'],
+                    default: null,
+                  },
                   includeArchived: {
                     type: 'boolean',
                   },
@@ -27390,9 +27394,20 @@ export const contracts: {
                   archived: {
                     type: 'boolean',
                   },
+                  importedSessionId: {
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
-                required: ['id', 'path', 'title', 'cwd', 'updatedAt', 'archived'],
+                required: [
+                  'id',
+                  'path',
+                  'title',
+                  'cwd',
+                  'updatedAt',
+                  'archived',
+                  'importedSessionId',
+                ],
               },
               AgentImportPreview: {
                 type: 'object',

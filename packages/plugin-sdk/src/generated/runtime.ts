@@ -8696,6 +8696,7 @@ export interface AgentImportSourceRef {
 }
 export interface AgentImportQuery {
   text: string;
+  cwd?: string | null;
   includeArchived: boolean;
   cursor: string | null;
 }
@@ -8716,6 +8717,7 @@ export interface AgentImportEntry {
   cwd: string | null;
   updatedAt: number | null;
   archived: boolean;
+  importedSessionId: string | null;
 }
 export interface AgentImportPreview {
   selection: AgentImportSelection;
