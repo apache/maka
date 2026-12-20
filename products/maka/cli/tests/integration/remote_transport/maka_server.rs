@@ -2333,6 +2333,363 @@ async fn remote_native_model_serves_local_workspace_tools() {
 }
 
 #[tokio::test]
+async fn agent_role_uses_remote_shared_model_and_reacts_to_revocation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    timeout(Duration::from_secs(120), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+        let mock_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let chunk1 = json!({
+                    "id": "chatcmpl-role-1",
+                    "object": "chat.completion.chunk",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "role": "assistant", "content": "Role reply from Host B!" },
+                        "finish_reason": null
+                    }]
+                });
+                let chunk2 = json!({
+                    "id": "chatcmpl-role-1",
+                    "object": "chat.completion.chunk",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18 }
+                });
+                let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let a = Sandbox::new().await.unwrap();
+        let b = Sandbox::new().await.unwrap();
+        let executable = crate::maka_executable();
+
+        let settings_b = serde_json::to_vec(&json!({
+            "connections": [{
+                "slug": "host-b-local",
+                "name": "Host B Gateway",
+                "provider": "openai-compatible",
+                "configuration": { "baseUrl": base_url },
+                "apiKey": "sk-host-b-role-secret",
+                "enabled": true,
+                "enabledModelIds": ["host-b-role-model"],
+                "models": [{ "id": "host-b-role-model" }],
+                "modelsFetchedAt": 1_700_000_000
+            }]
+        }))
+        .unwrap();
+        let mut init_b = std::process::Command::new(&executable);
+        init_b
+            .args(["host", "init", "--root"])
+            .arg(&b.root)
+            .arg("--settings-stdin")
+            .env("HOME", &b.home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = init_b.spawn().unwrap();
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), &settings_b).unwrap();
+        drop(child.stdin.take());
+        let init_out = child.wait_with_output().unwrap();
+        assert!(init_out.status.success(), "init_b failed: {}", String::from_utf8_lossy(&init_out.stderr));
+
+        let command_a = || command_for_in(&executable, &a.home, &a.workspace, a.directory.path());
+        let command_b = || command_for_in(&executable, &b.home, &b.workspace, b.directory.path());
+        let mut first = Host::spawn_command(command_a(), &a.root).unwrap();
+        let mut second = Host::spawn_command(command_b(), &b.root).unwrap();
+        let (local_a, local_b) = tokio::join!(first.ready(), second.ready());
+        let (mut local_a, socket_a) = local_a.unwrap();
+        let (mut local_b, socket_b) = local_b.unwrap();
+        let root_a = local_a.source().state_domain.clone();
+        let root_b = local_b.source().state_domain.clone();
+
+        let ipc_a = maka_host_runtime::ipc::connect(&socket_a).await.unwrap();
+        let ipc_b = maka_host_runtime::ipc::connect(&socket_b).await.unwrap();
+        let (mut peer_a, mut peer_b) = tokio::try_join!(
+            Client::attach_local_peer(ipc_a, Some(local_a.epoch()), root_b.clone(), "Host B".into(), true),
+            Client::attach_local_peer(ipc_b, Some(local_b.epoch()), root_a.clone(), "Host A".into(), false),
+        )
+        .unwrap();
+        let pump = tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut peer_a, &mut peer_b).await;
+        });
+
+        // Fetch Host B's own connection ID directly so Host A's remote catalog starts COLD
+        // (no prior watchModels warmup) when saveRole runs.
+        let models_b = agent_call(&local_b, "models", json!({ "kind": "start", "query": "" }))
+            .await
+            .unwrap();
+        let remote_conn_id = models_b["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["selection"]["modelId"] == "host-b-role-model")
+            .and_then(|c| c["selection"]["connectionId"].as_str())
+            .expect("Host B local model choice")
+            .to_owned();
+
+        // 1) Cold-cache save on Host A (without pre-warming watchModels) must wait for
+        //    Host B's catalog and succeed.
+        let saved = agent_call(&local_a, "saveRole", json!({
+            "slug": "remote-worker",
+            "location": "user:maka",
+            "name": "Remote Worker",
+            "description": "Runs on Host B shared model",
+            "instruction": "Reply concisely.",
+            "backend": {
+                "kind": "model",
+                "hostRootId": root_b,
+                "connection": remote_conn_id,
+                "modelId": "host-b-role-model"
+            },
+            "permissions": "inherit",
+            "workspaceMode": "same",
+            "skills": [],
+            "enabled": true
+        }))
+        .await
+        .unwrap();
+        let mut model_watch = watch_models(&local_a, "").await;
+        let models_a = models_when(&mut model_watch, |choices| {
+            choices
+                .iter()
+                .any(|c| c["hostRootId"] == root_b && c["selection"]["modelId"] == "host-b-role-model")
+        })
+        .await;
+        let remote_choice = models_a["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["hostRootId"] == root_b && c["selection"]["modelId"] == "host-b-role-model")
+            .cloned()
+            .unwrap();
+
+        // 2) Shared project role edited on Host B (self-targeting hostRootId == root_b)
+        //    must preserve host_root_id and connection ID so Host A keeps resolving it.
+        let shared_project = tempfile::tempdir().unwrap();
+        let saved_proj = agent_call(&local_a, "saveRole", json!({
+            "slug": "shared-proj",
+            "location": "project:maka",
+            "workspace": { "kind": "directory", "path": shared_project.path() },
+            "name": "Shared Project Role",
+            "description": "Created on Host A",
+            "instruction": "Shared instructions.",
+            "backend": {
+                "kind": "model",
+                "hostRootId": root_b,
+                "connection": remote_conn_id,
+                "modelId": "host-b-role-model"
+            },
+            "permissions": "inherit",
+            "workspaceMode": "same",
+            "skills": [],
+            "enabled": true
+        }))
+        .await
+        .unwrap();
+        assert_eq!(saved_proj["kind"], "saved", "{saved_proj}");
+        let proj_on_b = agent_call(&local_b, "role", json!({
+            "slug": "shared-proj",
+            "location": "project:maka",
+            "workspace": { "kind": "directory", "path": shared_project.path() }
+        }))
+        .await
+        .unwrap();
+        assert_eq!(proj_on_b["summary"]["availability"]["kind"], "available", "{proj_on_b}");
+        assert_eq!(proj_on_b["summary"]["backend"]["hostRootId"], root_b, "{proj_on_b}");
+        assert_eq!(proj_on_b["summary"]["backendDisplay"]["backend"]["hostRootId"], Value::Null, "{proj_on_b}");
+        let edited_on_b = agent_call(&local_b, "saveRole", json!({
+            "slug": "shared-proj",
+            "location": "project:maka",
+            "workspace": { "kind": "directory", "path": shared_project.path() },
+            "expectedDigest": proj_on_b["digest"],
+            "name": "Shared Project Role",
+            "description": "Edited on Host B",
+            "instruction": "Shared instructions.",
+            "backend": proj_on_b["summary"]["backend"],
+            "permissions": "inherit",
+            "workspaceMode": "same",
+            "skills": [],
+            "enabled": true
+        }))
+        .await
+        .unwrap();
+        assert_eq!(edited_on_b["kind"], "saved", "{edited_on_b}");
+        assert_eq!(edited_on_b["role"]["summary"]["backend"]["hostRootId"], root_b, "{edited_on_b}");
+        assert_eq!(edited_on_b["role"]["summary"]["backend"]["connection"], remote_conn_id, "{edited_on_b}");
+        let reread_on_a = agent_call(&local_a, "role", json!({
+            "slug": "shared-proj",
+            "location": "project:maka",
+            "workspace": { "kind": "directory", "path": shared_project.path() }
+        }))
+        .await
+        .unwrap();
+        assert_eq!(reread_on_a["summary"]["availability"]["kind"], "available", "{reread_on_a}");
+        assert_eq!(reread_on_a["summary"]["description"], "Edited on Host B", "{reread_on_a}");
+        assert_eq!(reread_on_a["summary"]["backendDisplay"]["hostName"], "Host B", "{reread_on_a}");
+        assert_eq!(saved["kind"], "saved", "{saved}");
+        let summary = &saved["role"]["summary"];
+        assert_eq!(summary["availability"]["kind"], "available", "{summary}");
+        assert_eq!(summary["backendDisplay"]["hostName"], "Host B", "{summary}");
+        assert_eq!(summary["backendDisplay"]["sourceName"], "Host B Gateway", "{summary}");
+        assert_eq!(summary["backendDisplay"]["backend"]["hostRootId"], root_b, "{summary}");
+
+        // Watch roles and verify initial view contains the available remote role.
+        let mut role_watch = local_a
+            .call("agent", "watchRoles".into(), json!({}), Default::default())
+            .await
+            .unwrap();
+        role_watch.start().await.unwrap();
+        assert!(matches!(
+            role_watch.receive().await.unwrap(),
+            maka_host_runtime::application::transport::Reply::Subscribed
+        ));
+        let maka_host_runtime::application::transport::Reply::Item {
+            value: initial_roles,
+        } = role_watch.pull().await.unwrap()
+        else {
+            panic!("watchRoles ended unexpectedly");
+        };
+        let watched = initial_roles["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["slug"] == "remote-worker")
+            .unwrap();
+        assert_eq!(watched["availability"]["kind"], "available", "{watched}");
+        assert_eq!(watched["backendDisplay"]["hostName"], "Host B", "{watched}");
+
+        // Create a session using ONLY the role (no explicit backend) and execute a turn via Host B.
+        let created = agent_call(&local_a, "create", json!({
+            "title": "Role Remote Model Session",
+            "kind": "agent",
+            "labels": [],
+            "workspace": { "kind": "directory", "path": a.workspace },
+            "role": "remote-worker"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(created["kind"], "created", "{created}");
+        let session_id = created["session"]["id"].as_str().unwrap().to_owned();
+        let sent = agent_call(&local_a, "send", json!({
+            "sessionId": session_id,
+            "message": "Say hi"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(sent["kind"], "queued", "{sent}");
+
+        let waited = timeout(Duration::from_secs(15), async {
+            loop {
+                let hist = agent_call(&local_a, "history", json!({
+                    "sessionId": session_id,
+                    "position": { "kind": "tail" }
+                }))
+                .await
+                .unwrap();
+                if hist.to_string().contains("Role reply from Host B!") {
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "role turn on remote shared model timed out");
+
+        // Revoke sharing on Host B: watchRoles must live-flip remote-worker to backendUnavailable.
+        revoke_sharing(&local_b, json!({
+            "enabled": false, "allowCoLocated": false, "shareExternalAgents": true
+        }))
+        .await;
+        assert_model_revoked(&local_a, &mut model_watch, &remote_choice).await;
+
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let maka_host_runtime::application::transport::Reply::Item { value: view } =
+                    role_watch.pull().await.unwrap()
+                else {
+                    panic!("watchRoles closed before revocation update");
+                };
+                if let Some(role) = view["roles"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|r| r["slug"] == "remote-worker"))
+                    && role["availability"]["kind"] == "backendUnavailable"
+                {
+                    assert_eq!(role["backendDisplay"]["hostName"], "Host B", "{role}");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("watchRoles did not report backendUnavailable after sharing revocation");
+        role_watch.close().await.unwrap();
+
+        let rejected = agent_call(&local_a, "create", json!({
+            "title": "Should Fail After Revocation",
+            "kind": "agent",
+            "labels": [],
+            "workspace": { "kind": "directory", "path": a.workspace },
+            "role": "remote-worker"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(rejected["kind"], "rejected", "{rejected}");
+        assert_eq!(rejected["reason"], "role_backend_unavailable", "{rejected}");
+
+        pump.abort();
+        mock_server.abort();
+        first.quit(&mut local_a).await.unwrap();
+        second.quit(&mut local_b).await.unwrap();
+        a.directory.close().unwrap();
+        b.directory.close().unwrap();
+    })
+    .await
+    .expect("remote role E2E test timed out");
+}
+
+#[tokio::test]
 async fn remote_external_agent_uses_local_maka_mcp_server() {
     timeout(Duration::from_secs(90), async {
         let node = String::from_utf8(

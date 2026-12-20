@@ -323,7 +323,9 @@ export function buildRoomMentionChoices(options: {
       location: role.location,
       title: role.name,
       description: role.description ?? null,
-      backendLabel: role.backendDisplay?.label ?? null,
+      backendLabel: role.backendDisplay
+        ? [role.backendDisplay.label, role.backendDisplay.hostName].filter(Boolean).join(' · ')
+        : null,
       permissions: role.permissions,
       workspace: role.workspace,
     });
