@@ -85,11 +85,12 @@ fn inline_document(mime: Option<&str>) -> bool {
                 | "application/json"
                 | "application/javascript"
                 | "application/ecmascript"
-                | "application/rss+xml"
-                | "application/atom+xml"
-                | "multipart/related"
-        ) || mime.ends_with("+xml")
-            || mime.ends_with("+json")
+        ) || matches!(
+            mime.split_once('/'),
+            Some(("application" | "text", sub))
+                if (sub.ends_with("+xml") && sub.len() > 4)
+                    || (sub.ends_with("+json") && sub.len() > 5)
+        )
     })
 }
 
@@ -257,7 +258,15 @@ mod tests {
             Some(Disposition::Download(_))
         ));
 
-        for binary in ["application/octet-stream", "application/zip", "text/csv"] {
+        for binary in [
+            "application/octet-stream",
+            "application/zip",
+            "text/csv",
+            "multipart/related",
+            "application/+xml",
+            "application/+json",
+            "foo/bar+xml",
+        ] {
             let res = classify(
                 &paused(200, json!([{"name": "Content-Type", "value": binary}])),
                 false,

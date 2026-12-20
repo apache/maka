@@ -603,6 +603,9 @@ impl Browsers {
             cancellation,
             language,
         } = call;
+        if matches!(reference, TabReference::Mention { .. }) {
+            return Err(failed("tab mentions require a connected client provider"));
+        }
         let mut matches = Vec::new();
         for provider in self.providers(browser)? {
             let (generation, tabs) = provider.inventory().await?;
@@ -610,9 +613,7 @@ impl Browsers {
                 let selected = match &reference {
                     TabReference::Id(id) => tab_matches(&provider, &tab, id),
                     TabReference::Url { url } => &tab.url == url,
-                    TabReference::Mention { .. } => {
-                        return Err(failed("tab mentions require a connected client provider"));
-                    }
+                    TabReference::Mention { .. } => unreachable!(),
                 };
                 if selected {
                     matches.push((provider.clone(), generation.clone(), tab, false));
