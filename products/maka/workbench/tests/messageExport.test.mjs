@@ -201,6 +201,22 @@ test('formatMessagesAsMarkdown and formatMessagesAsPlainText handle single and m
   assert.equal(formatMessagesAsPlainText([]), '');
 });
 
+test('exports preserve operators and identifiers alongside strong emphasis', () => {
+  const text = 'x ** 2 + y ** 2 = **r²** and 文件__name__2 = __key__';
+  const messages = [exportMessageFromHistoryRow({ key: 'row-1', role: 'assistant', text })];
+  assert.equal(markdownToPlainText(text), 'x ** 2 + y ** 2 = r² and 文件__name__2 = key');
+  const html = buildMessageExportHtml(messages).replaceAll('&#42;', '*').replaceAll('&#95;', '_');
+  assert.ok(
+    html.includes('x ** 2 + y ** 2 = <strong>r²</strong> and 文件__name__2 = <strong>key</strong>'),
+  );
+});
+
+test('plain text preserves adjacent bold text and avoids duplicating a link URL', () => {
+  const url = 'https://example.org/file__name__id';
+  assert.equal(markdownToPlainText('__Work__[bench](local.md)'), 'Workbench');
+  assert.equal(markdownToPlainText(`[${url}](${url})`), url);
+});
+
 test('exports preserve spaced asterisks alongside emphasis', () => {
   const text = 'Volume: 2 * 3 * 4 = *24*';
   const messages = [exportMessageFromHistoryRow({ key: 'row-1', role: 'assistant', text })];

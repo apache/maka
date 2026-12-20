@@ -73,10 +73,14 @@ export function sanitizeExportImgSrc(
   return null;
 }
 
+export const LITERAL_STRONG_MARKER_RE =
+  /(?<!\S)(?:\*\*|__)(?!\S)|(?<=[\p{L}\p{M}\p{N}])__(?=[\p{L}\p{M}\p{N}])/gu;
 export const ASTERISK_EMPHASIS_RE = /(?<!\*)\*(?![*\s])(.+?)(?<![*\s])\*(?!\*)/g;
 
 export function formatTextEmphases(raw: string): string {
-  let out = escHtml(raw);
+  let out = escHtml(raw).replace(LITERAL_STRONG_MARKER_RE, (marker) =>
+    marker === '**' ? '&#42;&#42;' : '&#95;&#95;',
+  );
   out = out.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
   out = out.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/__(.+?)__/g, '<strong>$1</strong>');

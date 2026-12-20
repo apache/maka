@@ -19,6 +19,7 @@
 
 import {
   ASTERISK_EMPHASIS_RE,
+  LITERAL_STRONG_MARKER_RE,
   escHtml,
   renderMarkdownToHtml,
 } from '../../../../plugins/shared/markdownHtml.ts';
@@ -326,6 +327,11 @@ function stripInlineMarkdown(raw: string): string {
     i += 1;
   }
 
+  const literalMarkers: Record<string, string> = {};
+  text = text.replace(
+    LITERAL_STRONG_MARKER_RE,
+    (marker) => (literalMarkers[marker] ??= stash(marker)),
+  );
   text = text.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m, alt: string, url: string) => {
     const cleanAlt = alt.trim();
     if (cleanAlt) return cleanAlt;
