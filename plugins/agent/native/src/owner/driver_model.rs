@@ -4431,7 +4431,7 @@ impl DriverModel {
         attempt: ModelAttemptId,
         phase: maka_agent_facts::model::retry_transport::RetryTransportPhase,
     ) -> Result<(), RunError> {
-        use maka_agent_facts::model::retry_transport::{FallbackAvailability, RetryTransportPhase};
+        use maka_agent_facts::model::retry_transport::RetryTransportPhase;
         if view.run != self.execution.run_id || view.spec.session_id != self.execution.session_id {
             return Err(RunError::InvalidInput(
                 "transport selection belongs to another execution".into(),
@@ -4454,7 +4454,7 @@ impl DriverModel {
             }
             if phase == RetryTransportPhase::Fallback
                 && view.retry_phase != phase
-                && conversation.fallback_availability() != FallbackAvailability::WarmIdlePrimary
+                && !conversation.fallback_availability().can_fallback()
             {
                 return Err(unsupported("canonical-fallback-transport-unavailable"));
             }
