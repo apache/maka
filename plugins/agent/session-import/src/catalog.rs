@@ -304,22 +304,96 @@ fn normalize_text(value: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     value.nfc().collect::<String>().trim().to_lowercase()
 }
+fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
+    let Some(rest) = path.strip_prefix("//?/") else {
+        return std::borrow::Cow::Borrowed(path);
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":/" {
+        return std::borrow::Cow::Borrowed(rest);
+    }
+    if rest.len() >= 4 && bytes[..3].eq_ignore_ascii_case(b"UNC") && bytes[3] == b'/' {
+        let tail = &rest[4..];
+        let mut parts = tail.split('/');
+        if parts
+            .next()
+            .is_some_and(|server| !server.is_empty() && !matches!(server, "?" | "."))
+            && parts.next().is_some_and(|share| !share.is_empty())
+        {
+            return std::borrow::Cow::Owned(format!("//{tail}"));
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
 fn normalize_path(value: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let folded = value.nfc().collect::<String>().replace('\\', "/");
-    let path = folded.trim_end_matches('/');
-    let path = if path.is_empty() && !folded.is_empty() {
+    let stripped = strip_windows_verbatim_prefix(&folded);
+    let path = stripped.trim_end_matches('/');
+    let path = if path.is_empty() && !stripped.is_empty() {
         "/"
     } else {
         path
     };
-    if folded.as_bytes().get(1..3) == Some(b":/") && folded.as_bytes()[0].is_ascii_alphabetic() {
+    let is_windows_drive = stripped.as_bytes().get(1..3) == Some(b":/")
+        && stripped.as_bytes()[0].is_ascii_alphabetic();
+    let is_windows_unc = stripped.starts_with("//") && !stripped.starts_with("///") && {
+        let mut parts = stripped[2..].split('/');
+        parts
+            .next()
+            .is_some_and(|server| !server.is_empty() && !matches!(server, "?" | "."))
+            && parts.next().is_some_and(|share| !share.is_empty())
+    };
+    if is_windows_drive {
         if path.len() == 2 {
             format!("{}/", path.to_lowercase())
         } else {
             path.to_lowercase()
         }
+    } else if is_windows_unc {
+        path.to_lowercase()
     } else {
         path.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_path;
+
+    #[test]
+    fn normalize_path_strips_windows_verbatim_prefixes_and_folds_drive_and_unc_case() {
+        assert_eq!(
+            normalize_path(r"\\?\C:\Users\Alice\Repo\"),
+            normalize_path(r"C:\Users\Alice\Repo")
+        );
+        assert_eq!(
+            normalize_path(r"\\?\C:\Users\Alice\Repo"),
+            "c:/users/alice/repo"
+        );
+        assert_eq!(normalize_path(r"\\?\C:\"), "c:/");
+        assert_eq!(normalize_path(r"C:\"), "c:/");
+        assert_eq!(
+            normalize_path(r"\\?\UNC\Server\Share\Repo\"),
+            normalize_path(r"\\server\share\repo")
+        );
+        assert_eq!(
+            normalize_path(r"\\?\unc\Server\Share\Repo"),
+            "//server/share/repo"
+        );
+        assert_eq!(
+            normalize_path(r"\\?\Volume{1234}\Repo"),
+            "//?/Volume{1234}/Repo"
+        );
+        assert_eq!(
+            normalize_path(r"\\?\UNC\.\Share\Repo"),
+            "//?/UNC/./Share/Repo"
+        );
+        assert_eq!(
+            normalize_path(r"\\?\UNC\?\Share\Repo"),
+            "//?/UNC/?/Share/Repo"
+        );
+        assert_eq!(normalize_path("/Users/Alice/Repo/"), "/Users/Alice/Repo");
+        assert_eq!(normalize_path("/"), "/");
     }
 }
