@@ -673,7 +673,8 @@ function serializeTable(node: RichDocNode): string {
       (cell.content ?? [])
         .map((p) => serializeInline(p.content))
         .join(' ')
-        .replace(/\\?\|/g, '\\|')
+        // Inline code bypasses text escaping. A pair of backslashes still leaves a pipe unescaped.
+        .replace(/(?<!\\)(?:\\\\)*\|/g, '\\$&')
         .trim(),
     ),
   );
