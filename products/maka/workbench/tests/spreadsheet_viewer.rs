@@ -124,10 +124,8 @@ fn workbook_ask_distinguishes_directory_hints_from_actual_changes() {
     app.press("text:EMEA").unwrap();
     app.press_key("enter").unwrap();
     app.press("role:button[Add to draft]").unwrap();
-    app.wait_for(
-        r#"text:insert Compare quarterly.xlsx · Sales · A3 · Preview values / 3 ["EMEA"]"#,
-    )
-    .unwrap();
+    app.wait_for(r#"text:insert Compare Sales · A3 · Preview values / 3 ["EMEA"]"#)
+        .unwrap();
 }
 
 #[test]
@@ -148,10 +146,8 @@ fn editing_during_a_version_check_requires_a_new_submit() {
     app.wait_for("text:Compare regions").unwrap();
     app.press("role:button[Send]").unwrap();
     app.wait_for("text:checks:2").unwrap();
-    app.wait_for(
-        r#"text:send Compare regions quarterly.xlsx · Sales · A2 · Preview values / 2 ["APAC"]"#,
-    )
-    .unwrap();
+    app.wait_for(r#"text:send Compare regions Sales · A2 · Preview values / 2 ["APAC"]"#)
+        .unwrap();
 }
 
 #[test]
@@ -220,7 +216,7 @@ fn workbook_selection_captures_cells_before_focus_moves_and_requires_explicit_de
     app.wait_for("text:Compare").unwrap();
     app.press("role:button[Toggle rejection]").unwrap();
     app.press("role:button[Send]").unwrap();
-    app.wait_for(r#"text:send Compare quarterly.xlsx · Sales · A2:B3 · Preview values / 2 ["APAC","128500"] / 3 ["EMEA","94200"]"#).unwrap();
+    app.wait_for(r#"text:send Compare Sales · A2:B3 · Preview values / 2 ["APAC","128500"] / 3 ["EMEA","94200"]"#).unwrap();
     app.wait_for_gone("role:button[Show excerpt]", timeout)
         .unwrap();
 }
@@ -284,10 +280,8 @@ fn workbook_keyboard_ask_preserves_text_until_discard_and_room_only_inserts() {
     app.press("role:button[Keep editing]").unwrap();
     app.wait_for("text:Explain").unwrap();
     app.press("role:button[Add to Room draft]").unwrap();
-    app.wait_for(
-        r#"text:insert Explain quarterly.xlsx · Sales · A2 · Preview values / 2 ["APAC"]"#,
-    )
-    .unwrap();
+    app.wait_for(r#"text:insert Explain Sales · A2 · Preview values / 2 ["APAC"]"#)
+        .unwrap();
     app.press("role:button[Summary]").unwrap();
     app.wait_for("text:Grand Total").unwrap();
     app.wait_for_gone("role:button[Add to Room draft]", timeout)
@@ -456,10 +450,8 @@ fn workbook_redocking_keeps_the_frozen_sheet_and_question() {
     app.wait_for("text:Docked").unwrap();
     app.wait_for("text:Check").unwrap();
     app.press("role:button[Add to draft]").unwrap();
-    app.wait_for(
-        r#"text:insert Check quarterly.xlsx · Summary · A2 · Preview values / 2 ["Grand Total"]"#,
-    )
-    .unwrap();
+    app.wait_for(r#"text:insert Check Summary · A2 · Preview values / 2 ["Grand Total"]"#)
+        .unwrap();
 }
 
 #[test]
@@ -502,5 +494,5 @@ fn a_failed_row_fetch_preserves_the_frozen_workbook_excerpt() {
         .unwrap();
     app.wait_for("role:button[Show excerpt]").unwrap();
     app.press("role:button[Add to draft]").unwrap();
-    app.wait_for(r#"text:insert Explain huge.xlsx · Data · A1 · Preview values · Some cells may be shortened. / 1 ["row_1"]"#).unwrap();
+    app.wait_for(r#"text:insert Explain Data · A1 · Preview values · Some cells may be shortened. / 1 ["row_1"]"#).unwrap();
 }
