@@ -169,6 +169,8 @@ function countSampleRecords(
   const recordInProgress = () => state !== 'field_start' || fieldCount > 0 || recordHasContent;
 
   while (true) {
+    if (bytes >= DETECT_MAX_BYTES && !recordInProgress()) break;
+
     if (i >= text.length) {
       if (chunkIndex < sampleChunks.length) {
         text = sampleChunks[chunkIndex];

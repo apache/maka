@@ -362,6 +362,19 @@ test('stops sampling at the line window when no record is unfinished', () => {
   assert.equal(parsed.rows[0][1], note);
 });
 
+test('ends the byte window between records at exactly 32 KiB for ASCII and multibyte text', () => {
+  const note = 'x'.repeat(16375);
+  const prefix = `note;score\n${note};98\n${note}\n3\n`;
+  for (const block of [prefix, prefix.replace('xxx', '界')]) {
+    assert.equal(new TextEncoder().encode(block).length, 32768);
+    const parsed = parseCsvText(`${block}4\n`, { fileName: 'scores.csv' });
+    assert.equal(parsed.delimiter, ';');
+    assert.equal(parsed.columnCount, 2);
+    assert.equal(parsed.rows[0][1], '98');
+    assert.equal(parsed.truncated, null);
+  }
+});
+
 test('reuses sampled lines without double-materializing line 0 and caps oversized fields safely', () => {
   // Exact maxFieldChars boundary is not truncated; +1 is truncated with ellipsis and reports max_field_chars.
   const exact = parseCsvText('k,v\n1,0123456789\n', { maxFieldChars: 10 });
