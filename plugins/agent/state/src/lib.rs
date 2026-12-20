@@ -657,6 +657,12 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         include_str!("../migrations/0105_recall_transcript_visibility.sql"),
     )
     .with_data(recall::index::migrate_transcript_visibility),
+    maka_event_log::migration::Migration::sql(
+        106,
+        "index Recall conversations and words by message",
+        include_str!("../migrations/0106_recall_message_index.sql"),
+    )
+    .with_data(recall::backfill::initialize),
 ];
 
 fn v87_session_is_quiescent(

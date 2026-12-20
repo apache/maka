@@ -39,11 +39,14 @@ mod find;
 pub(crate) use find::{
     FindWork, find_index, landmark_ranks, landmarks_count_index, landmarks_selected_index,
 };
+pub(crate) mod backfill;
+pub use backfill::backfill_step;
 pub(crate) mod blocks;
 pub(crate) mod index;
 pub(crate) mod migrate_v58;
 pub(crate) mod migrate_v89;
 pub(crate) mod query;
+mod scan;
 pub(crate) use query::{checked_source_cut, checked_source_range};
 pub(crate) mod terms;
 pub use find::{Find, FindPage, Found, Landmark};
@@ -138,8 +141,15 @@ pub struct SearchQuery {
     pub limit: Option<usize>,
     /// Restrict hits to transcript-visible rows and resolve their display anchors.
     pub transcript_only: bool,
+    pub tool_before: Option<u64>,
 }
 impl SearchQuery {
+    fn small_window(&self) -> bool {
+        self.since
+            .zip(self.until)
+            .is_some_and(|(a, b)| b - a <= 3_600_000)
+    }
+
     fn normalize(&mut self) -> Result<(), StoreError> {
         if self.terms.is_empty()
             || self.limit == Some(0)
@@ -179,6 +189,7 @@ pub struct Hit {
 pub struct Batch {
     pub titles: Vec<Record>,
     pub hits: Vec<Hit>,
+    pub next_tool_before: Option<u64>,
     pub gaps: Vec<String>,
 }
 pub struct Context {

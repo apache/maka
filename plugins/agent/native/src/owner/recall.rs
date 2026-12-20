@@ -130,6 +130,7 @@ impl Recall {
             until: query.until,
             exclude,
             transcript_only,
+            tool_before: query.tool_before,
         };
         let stop = call.cancellation.child_token();
         let _guard = stop.clone().drop_guard();
@@ -145,6 +146,7 @@ impl Recall {
                 Err(error) => indexed::Batch {
                     titles: vec![],
                     hits: vec![],
+                    next_tool_before: None,
                     gaps: vec![format!("Conversation history unavailable: {error}")],
                 },
             };
@@ -246,96 +248,130 @@ impl Recall {
         const PAGE: usize = 16;
         let call = context.scope();
         query.validate()?;
-        let found = self
-            .batch(call, &query, 0, 0, true)
-            .await
-            .map_err(|e| e.to_string())?;
+        let streaming = query.limit.is_none();
         let mut facts = self.facts(call, &query, None).await;
-        let mut gaps = found.gaps;
-        gaps.append(&mut facts.gaps);
-        let mut titles = found.titles.into_iter();
-        let mut hits = found.hits.into_iter();
         let scoped = query.session_id.is_some();
         let stop = call.cancellation.child_token();
         let _guard = stop.clone().drop_guard();
+        let mut gaps = std::mem::take(&mut facts.gaps);
+        let mut sent_titles = std::collections::HashSet::new();
+        let mut sent_turns = std::collections::HashSet::new();
+        if streaming {
+            query.limit = Some(PAGE);
+        }
         loop {
-            self.check(call).await.map_err(|e| e.to_string())?;
-            let records = titles.by_ref().take(PAGE).collect::<Vec<_>>();
-            let anchors = hits.by_ref().take(PAGE).collect::<Vec<_>>();
-            let last = titles.len() == 0 && hits.len() == 0;
-            let source = self.data_source.clone();
-            let cancel = stop.clone();
-            let (page_titles, passages, errors) = self
-                .worker(call, async move {
-                    tokio::task::spawn_blocking(move || {
-                        let mut errors = Vec::new();
-                        let mut summary =
-                            |record| match crate::service::summary_for(&source, record) {
-                                Ok(value) => Ok(Some(value)),
-                                Err(reason) if scoped => Err(failed(reason)),
-                                Err(reason) => {
-                                    errors.push(reason);
-                                    Ok(None)
-                                }
-                            };
-                        let mut page_titles = Vec::with_capacity(records.len());
-                        for record in records {
-                            if let Some(title) = summary(record)? {
-                                page_titles.push(title);
-                            }
-                        }
-                        let mut passages = Vec::with_capacity(anchors.len());
-                        for hit in anchors {
-                            let Some(session) = summary(hit.session)? else {
-                                continue;
-                            };
-                            let (excerpt, highlights) = preview::excerpt(
-                                &hit.anchor.body,
-                                hit.first_match_folded_byte,
-                                &hit.matched_terms,
-                                &cancel,
-                            )
-                            .map_err(failed)?;
-                            passages.push(RecallPassage {
-                                session,
-                                anchor_position: Self::address(&hit.anchor),
-                                anchor_message_id: hit.anchor.message_id,
-                                through: hit.cut.through_sequence,
-                                excerpt,
-                                highlights,
-                                matched_terms: hit.matched_terms,
-                            });
-                        }
-                        Ok::<_, ToolError>((page_titles, passages, errors))
-                    })
-                    .await
-                    .map_err(failed)?
-                })
+            let mut found = self
+                .batch(call, &query, 0, 0, true)
                 .await
                 .map_err(|e| e.to_string())?;
-            gaps.extend(errors);
-            if !last && page_titles.is_empty() && passages.is_empty() {
-                continue;
+            gaps.append(&mut found.gaps);
+            let preview = streaming && query.limit == Some(PAGE);
+            let more = streaming
+                && (found.next_tool_before.is_some()
+                    || (preview && (found.titles.len() == PAGE || found.hits.len() == PAGE)));
+            if streaming {
+                found
+                    .titles
+                    .retain(|r| sent_titles.insert(r.metadata.id.clone()));
+                found.hits.retain(|h| {
+                    sent_turns.insert((h.session.metadata.id.clone(), h.anchor.turn_id.clone()))
+                });
             }
-            self.check(call).await.map_err(|e| e.to_string())?;
-            let page = RecallPage {
-                facts: std::mem::take(&mut facts.facts),
-                next_facts_after: facts.next.take(),
-                titles: page_titles,
-                passages,
-                complete: last && gaps.is_empty(),
-                gaps: if last {
-                    std::mem::take(&mut gaps)
-                } else {
-                    Vec::new()
-                },
-            };
-            if last {
-                return Ok(page);
+            let mut titles = found.titles.into_iter();
+            let mut hits = found.hits.into_iter();
+            loop {
+                self.check(call).await.map_err(|e| e.to_string())?;
+                let records = titles.by_ref().take(PAGE).collect::<Vec<_>>();
+                let anchors = hits.by_ref().take(PAGE).collect::<Vec<_>>();
+                let exhausted = titles.len() == 0 && hits.len() == 0;
+                let last = exhausted && !more;
+                let source = self.data_source.clone();
+                let cancel = stop.clone();
+                let (page_titles, passages, errors) = self
+                    .worker(call, async move {
+                        tokio::task::spawn_blocking(move || {
+                            let mut errors = Vec::new();
+                            let mut summary =
+                                |record| match crate::service::summary_for(&source, record) {
+                                    Ok(value) => Ok(Some(value)),
+                                    Err(reason) if scoped => Err(failed(reason)),
+                                    Err(reason) => {
+                                        errors.push(reason);
+                                        Ok(None)
+                                    }
+                                };
+                            let mut page_titles = Vec::with_capacity(records.len());
+                            for record in records {
+                                if let Some(title) = summary(record)? {
+                                    page_titles.push(title);
+                                }
+                            }
+                            let mut passages = Vec::with_capacity(anchors.len());
+                            for hit in anchors {
+                                let Some(session) = summary(hit.session)? else {
+                                    continue;
+                                };
+                                let (excerpt, highlights) = preview::excerpt(
+                                    &hit.anchor.body,
+                                    hit.first_match_folded_byte,
+                                    &hit.matched_terms,
+                                    &cancel,
+                                )
+                                .map_err(failed)?;
+                                passages.push(RecallPassage {
+                                    session,
+                                    anchor_position: Self::address(&hit.anchor),
+                                    anchor_message_id: hit.anchor.message_id,
+                                    through: hit.cut.through_sequence,
+                                    excerpt,
+                                    highlights,
+                                    matched_terms: hit.matched_terms,
+                                });
+                            }
+                            Ok::<_, ToolError>((page_titles, passages, errors))
+                        })
+                        .await
+                        .map_err(failed)?
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                gaps.extend(errors);
+                if !last && page_titles.is_empty() && passages.is_empty() {
+                    if exhausted {
+                        break;
+                    }
+                    continue;
+                }
+                self.check(call).await.map_err(|e| e.to_string())?;
+                let page = RecallPage {
+                    facts: std::mem::take(&mut facts.facts),
+                    next_facts_after: facts.next.take(),
+                    next_tool_before: found.next_tool_before.filter(|_| last && !streaming),
+                    titles: page_titles,
+                    passages,
+                    complete: last && gaps.is_empty() && found.next_tool_before.is_none(),
+                    gaps: if last {
+                        std::mem::take(&mut gaps)
+                    } else {
+                        Vec::new()
+                    },
+                };
+                if last {
+                    return Ok(page);
+                }
+                context
+                    .emit(serde_json::to_value(page).map_err(|e| e.to_string())?)
+                    .await?;
+                if exhausted {
+                    break;
+                }
             }
-            context
-                .emit(serde_json::to_value(page).map_err(|e| e.to_string())?)
-                .await?;
+            // The preview discarded non-winning turns. Drain the entire first window once
+            // before moving the exclusive tool cursor, or those turns would disappear.
+            if !preview {
+                query.tool_before = found.next_tool_before;
+            }
+            query.limit = Some(usize::MAX);
         }
     }
     async fn search_result(
@@ -384,8 +420,9 @@ impl Recall {
         Ok(search::ResultSet {
             facts: facts.facts,
             next_facts_after: facts.next,
+            next_tool_before: found.next_tool_before,
             passages,
-            searched_every_session: gaps.is_empty(),
+            searched_every_session: gaps.is_empty() && found.next_tool_before.is_none(),
             gaps,
         })
     }
@@ -434,6 +471,7 @@ impl Recall {
         Ok(search::ResultSet {
             facts: vec![],
             next_facts_after: None,
+            next_tool_before: None,
             passages: vec![passage(
                 context.session,
                 address,

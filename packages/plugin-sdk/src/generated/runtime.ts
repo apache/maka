@@ -8549,6 +8549,10 @@ export interface RecallQuery {
    */
   facts_after?: number | null;
   /**
+   * Continue the older tool-message scan at the returned exclusive row boundary.
+   */
+  tool_before?: number | null;
+  /**
    * An explicit caller-selected result budget; omission retains all matching results.
    */
   limit?: number | null;
@@ -8559,6 +8563,7 @@ export interface RecallQuery {
 export interface AgentRecallPage {
   facts: RecallFact[];
   nextFactsAfter?: number | null;
+  nextToolBefore?: number | null;
   titles: AgentSession[];
   passages: AgentRecallPassage[];
   complete: boolean;
