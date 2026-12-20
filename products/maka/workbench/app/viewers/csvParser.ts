@@ -218,15 +218,26 @@ function countSampleRecords(sampleChunks: readonly string[], delimiter: CsvDelim
   }
 
   // Drop an incomplete tail record cut off by the sampling line or byte budget unless no record
-  // has finished yet; a tail still inside a quoted field continues past the sample and must not be
-  // counted as a short row, otherwise multi-row consistency scoring rejects the real delimiter.
-  if (counts.length < DETECT_MAX_RECORDS && (!byteLimitHit || counts.length === 0)) {
-    if (state === 'unquoted' || state === 'after_quote') {
-      fieldCount += 1;
-      finishRecord();
-    } else if (state === 'field_start' && (fieldCount > 0 || recordHasContent)) {
-      fieldCount += 1;
-      finishRecord();
+  // has finished yet; a data tail still inside a quoted field continues past the sample and must
+  // not be counted as a short row, otherwise multi-row consistency scoring rejects the real
+  // delimiter. If the tail started inside the first record, keep its observed field count so a
+  // long quoted header still provides delimiter evidence; if a data tail started with a quoted
+  // first field and no delimiter has appeared yet, count it as one field so it cannot confirm a
+  // multi-column header.
+  if (counts.length < DETECT_MAX_RECORDS) {
+    if (state === 'quoted') {
+      if (counts.length === 0 || fieldCount === 0) {
+        fieldCount += 1;
+        finishRecord();
+      }
+    } else if (!byteLimitHit || counts.length === 0) {
+      if (state === 'unquoted' || state === 'after_quote') {
+        fieldCount += 1;
+        finishRecord();
+      } else if (state === 'field_start' && (fieldCount > 0 || recordHasContent)) {
+        fieldCount += 1;
+        finishRecord();
+      }
     }
   }
 

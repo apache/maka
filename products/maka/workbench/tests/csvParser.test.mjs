@@ -264,6 +264,49 @@ test('detects delimiter when a quoted field extends past the 24-line sample', ()
   assert.equal(tabParsed.rows[0][2], '98');
 });
 
+test('detects delimiter when a quoted header extends past the sampling limits', () => {
+  const headerNote = Array.from({ length: 25 }, (_, i) => `header line ${i}`).join('\n');
+  const parsed = parseCsvText(`id;"${headerNote}";score\n1;note;98\n2;ok;95\n`, {
+    fileName: 'scores.csv',
+  });
+  assert.equal(parsed.delimiter, ';');
+  assert.deepEqual(parsed.headers, ['id', headerNote, 'score']);
+  assert.deepEqual(parsed.rows, [
+    ['1', 'note', '98'],
+    ['2', 'ok', '95'],
+  ]);
+  assert.equal(parsed.columnCount, 3);
+
+  const wideHeader = 'h'.repeat(33 * 1024);
+  const capped = parseCsvText(`id;"${wideHeader}";score\n1;note;98\n2;ok;95\n`, {
+    fileName: 'scores.csv',
+  });
+  assert.equal(capped.delimiter, ';');
+  assert.equal(capped.headers[0], 'id');
+  assert.equal(capped.headers[2], 'score');
+  assert.deepEqual(capped.rows, [
+    ['1', 'note', '98'],
+    ['2', 'ok', '95'],
+  ]);
+});
+
+test('does not confirm a header delimiter from a truncated quoted data row', () => {
+  const value = Array.from({ length: 25 }, (_, i) => `line ${i}`).join('\n');
+  const parsed = parseCsvText(`Owner;Notes\n"${value}"\n`, { fileName: 'notes.csv' });
+  assert.equal(parsed.delimiter, ',');
+  assert.deepEqual(parsed.headers, ['Owner;Notes']);
+  assert.deepEqual(parsed.rows, [[value]]);
+  assert.equal(parsed.columnCount, 1);
+
+  const hugeValue = 'x'.repeat(33 * 1024);
+  const capped = parseCsvText(`Owner;Notes\n"${hugeValue}"\n`, { fileName: 'notes.csv' });
+  assert.equal(capped.delimiter, ',');
+  assert.deepEqual(capped.headers, ['Owner;Notes']);
+  assert.equal(capped.columnCount, 1);
+  assert.equal(capped.rows[0][0].length, DEFAULT_CSV_MAX_FIELD_CHARS);
+  assert.ok(capped.rows[0][0].endsWith('…'));
+});
+
 test('reuses sampled lines without double-materializing line 0 and caps oversized fields safely', () => {
   // Exact maxFieldChars boundary is not truncated; +1 is truncated with ellipsis and reports max_field_chars.
   const exact = parseCsvText('k,v\n1,0123456789\n', { maxFieldChars: 10 });
