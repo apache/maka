@@ -130,11 +130,15 @@ export function labelModelChoices(
   choices: Runtime.AgentModelChoice[],
   labels: ReadonlyMap<string, string>,
 ) {
-  return choices.map((choice) =>
-    choice.selection.kind === 'model'
-      ? { ...choice, label: modelLabel(choice.label, choice.selection.connectionId, labels) }
-      : choice,
-  );
+  return choices.map((choice) => {
+    const base =
+      !choice.hostRootId && choice.selection.kind === 'model'
+        ? modelLabel(choice.label, choice.selection.connectionId, labels)
+        : choice.label;
+    return choice.hostName
+      ? { ...choice, label: `${base} · ${choice.hostName}` }
+      : { ...choice, label: base };
+  });
 }
 
 export async function providerCatalog(rpc: SettingsRpc) {

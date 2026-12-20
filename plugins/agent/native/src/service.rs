@@ -609,12 +609,14 @@ impl Handler for Agent {
                     .store
                     .subscribe_control_changes()
                     .map_err(|_| "roles_observation_closed")?;
+                let mut remote_changes = owner.remote_inference.catalog_changes();
                 let mut last_fp: Option<String> = None;
                 let mut poll = tokio::time::interval(std::time::Duration::from_millis(3000));
                 poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     changes.borrow_and_update();
                     control_changes.borrow_and_update();
+                    remote_changes.borrow_and_update();
                     let fp = owner.roles_fingerprint(&input, context.scope()).await?;
                     if last_fp.as_deref() != Some(fp.as_str()) {
                         let view = owner.roles(input.clone(), context.scope()).await?;
@@ -630,6 +632,9 @@ impl Handler for Agent {
                             result.map_err(|_| "roles_observation_closed")?;
                         }
                         result = control_changes.changed() => {
+                            result.map_err(|_| "roles_observation_closed")?;
+                        }
+                        result = remote_changes.changed() => {
                             result.map_err(|_| "roles_observation_closed")?;
                         }
                         _ = poll.tick() => {}

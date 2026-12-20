@@ -104,9 +104,13 @@ const { currentLocale, setLocaleAuthorityRoot } = await import('../app/locale.ts
 const { createGeneralSettings } = await import('../app/generalSettingsState.ts');
 const { createMessagePrediction, invalidatePredictionPreferences, observePredictionPreferences } =
   await import('../app/messagePrediction.ts');
-const { recentRoleSlugs, rememberUsedRole, stageRoleNavigation, takeRoleNavigation } = await import(
-  '../app/roleSettingsState.ts'
-);
+const {
+  backendPreferenceToRoleBackend,
+  recentRoleSlugs,
+  rememberUsedRole,
+  stageRoleNavigation,
+  takeRoleNavigation,
+} = await import('../app/roleSettingsState.ts');
 const { resolveScopedCreateBackend } = await import('../app/modelSelection.ts');
 
 function flush() {
@@ -460,6 +464,43 @@ test('roleSettingsState isolates recent roles and staged role navigation per roo
   assert.equal(takeRoleNavigation(LOCAL_ROOT), null);
   assert.deepEqual(takeRoleNavigation(REMOTE_ROOT), { kind: 'edit', slug: 'ops' });
   assert.equal(takeRoleNavigation(REMOTE_ROOT), null);
+
+  assert.deepEqual(
+    backendPreferenceToRoleBackend({
+      kind: 'model',
+      hostRootId: REMOTE_ROOT,
+      connectionId: 'conn-remote',
+      modelId: 'gpt-5',
+      serviceTier: 'fast',
+      thinkingLevel: 'high',
+    }),
+    {
+      kind: 'model',
+      hostRootId: REMOTE_ROOT,
+      connection: 'conn-remote',
+      modelId: 'gpt-5',
+      serviceTier: 'fast',
+      thinkingLevel: 'high',
+    },
+  );
+  assert.deepEqual(
+    backendPreferenceToRoleBackend({
+      kind: 'executor',
+      selection: {
+        hostRootId: REMOTE_ROOT,
+        executor: 'external',
+        settings: { runtime: 'codex', model: 'gpt-5.4', thinkingLevel: 'high' },
+      },
+    }),
+    {
+      kind: 'executor',
+      selection: {
+        hostRootId: REMOTE_ROOT,
+        executor: 'external',
+        settings: { runtime: 'codex', model: 'gpt-5.4', thinkingLevel: 'high' },
+      },
+    },
+  );
 });
 
 test('resolveScopedCreateBackend prefers validated recentModel, normalizes stale tiers, and falls back to defaultTarget', async () => {

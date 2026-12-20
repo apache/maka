@@ -71,33 +71,37 @@ export function slugifyRoleName(name: string): string {
 export function roleBackendKey(backend: RoleBackend | null): string {
   if (!backend) return '';
   if (backend.kind === 'model') {
-    return `model:${backend.connection}:${backend.modelId}:${backend.serviceTier ?? ''}`;
+    return `model:${backend.hostRootId ?? ''}:${backend.connection}:${backend.modelId}:${backend.serviceTier ?? ''}`;
   }
-  return `executor:${backend.selection.executor}:${backend.selection.settings.model ?? ''}:${backend.selection.settings.runtime ?? ''}`;
+  return `executor:${backend.selection.hostRootId ?? ''}:${backend.selection.executor}:${backend.selection.settings.model ?? ''}:${backend.selection.settings.runtime ?? ''}`;
 }
 
 export function choiceBackendKey(choice: AgentModelChoice): string {
   const sel = choice.selection;
   if (sel.kind === 'model') {
-    return `model:${sel.connectionId}:${sel.modelId}:${sel.serviceTier ?? ''}`;
+    return `model:${sel.hostRootId ?? choice.hostRootId ?? ''}:${sel.connectionId}:${sel.modelId}:${sel.serviceTier ?? ''}`;
   }
-  return `executor:${sel.selection.executor}:${sel.selection.settings.model ?? ''}:${sel.selection.settings.runtime ?? ''}`;
+  return `executor:${sel.selection.hostRootId ?? choice.hostRootId ?? ''}:${sel.selection.executor}:${sel.selection.settings.model ?? ''}:${sel.selection.settings.runtime ?? ''}`;
 }
 
 export function roleBackendFromChoice(choice: AgentModelChoice): RoleBackend {
   const sel = choice.selection;
   if (sel.kind === 'model') {
+    const hostRootId = sel.hostRootId ?? choice.hostRootId ?? null;
     return {
       kind: 'model',
+      ...(hostRootId ? { hostRootId } : {}),
       connection: sel.connectionId,
       modelId: sel.modelId,
       serviceTier: sel.serviceTier ?? null,
       thinkingLevel: null,
     };
   }
+  const hostRootId = sel.selection.hostRootId ?? choice.hostRootId ?? null;
   return {
     kind: 'executor',
     selection: {
+      ...(hostRootId ? { hostRootId } : {}),
       executor: sel.selection.executor,
       settings: {
         ...sel.selection.settings,
@@ -123,7 +127,7 @@ export function withRoleBackendThinking(
   return {
     kind: 'executor',
     selection: {
-      executor: backend.selection.executor,
+      ...backend.selection,
       settings: {
         ...backend.selection.settings,
         thinkingLevel: level,
@@ -141,6 +145,7 @@ export function backendPreferenceMatchesRole(
   if (pref.kind !== target.kind) return false;
   if (pref.kind === 'model' && target.kind === 'model') {
     return (
+      (pref.hostRootId ?? null) === (target.hostRootId ?? null) &&
       pref.connectionId === target.connectionId &&
       pref.modelId === target.modelId &&
       (pref.serviceTier ?? null) === (target.serviceTier ?? null)
@@ -148,6 +153,7 @@ export function backendPreferenceMatchesRole(
   }
   if (pref.kind === 'executor' && target.kind === 'executor') {
     return (
+      (pref.selection.hostRootId ?? null) === (target.selection.hostRootId ?? null) &&
       pref.selection.executor === target.selection.executor &&
       (pref.selection.settings.model ?? null) === (target.selection.settings.model ?? null) &&
       (pref.selection.settings.runtime ?? null) === (target.selection.settings.runtime ?? null)

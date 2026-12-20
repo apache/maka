@@ -1437,9 +1437,12 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connection: {
                         description:
-                          'Connection slug (preferred for portability) or connection ID.',
+                          'Connection slug (preferred for local portability) or connection ID.',
                         type: 'string',
                       },
                       modelId: {
@@ -1736,9 +1739,12 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connection: {
                         description:
-                          'Connection slug (preferred for portability) or connection ID.',
+                          'Connection slug (preferred for local portability) or connection ID.',
                         type: 'string',
                       },
                       modelId: {
@@ -1836,6 +1842,9 @@ export const contracts: {
                   },
                   sourceName: {
                     type: 'string',
+                  },
+                  hostName: {
+                    type: ['string', 'null'],
                   },
                   thinkingLevel: {
                     type: ['string', 'null'],
@@ -12225,9 +12234,12 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connection: {
                         description:
-                          'Connection slug (preferred for portability) or connection ID.',
+                          'Connection slug (preferred for local portability) or connection ID.',
                         type: 'string',
                       },
                       modelId: {
@@ -12325,6 +12337,9 @@ export const contracts: {
                   },
                   sourceName: {
                     type: 'string',
+                  },
+                  hostName: {
+                    type: ['string', 'null'],
                   },
                   thinkingLevel: {
                     type: ['string', 'null'],
@@ -50974,9 +50989,12 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connection: {
                         description:
-                          'Connection slug (preferred for portability) or connection ID.',
+                          'Connection slug (preferred for local portability) or connection ID.',
                         type: 'string',
                       },
                       modelId: {
@@ -51074,6 +51092,9 @@ export const contracts: {
                   },
                   sourceName: {
                     type: 'string',
+                  },
+                  hostName: {
+                    type: ['string', 'null'],
                   },
                   thinkingLevel: {
                     type: ['string', 'null'],
@@ -51482,9 +51503,12 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connection: {
                         description:
-                          'Connection slug (preferred for portability) or connection ID.',
+                          'Connection slug (preferred for local portability) or connection ID.',
                         type: 'string',
                       },
                       modelId: {
@@ -51582,6 +51606,9 @@ export const contracts: {
                   },
                   sourceName: {
                     type: 'string',
+                  },
+                  hostName: {
+                    type: ['string', 'null'],
                   },
                   thinkingLevel: {
                     type: ['string', 'null'],
@@ -54865,9 +54892,12 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connection: {
                         description:
-                          'Connection slug (preferred for portability) or connection ID.',
+                          'Connection slug (preferred for local portability) or connection ID.',
                         type: 'string',
                       },
                       modelId: {
@@ -55247,9 +55277,12 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connection: {
                         description:
-                          'Connection slug (preferred for portability) or connection ID.',
+                          'Connection slug (preferred for local portability) or connection ID.',
                         type: 'string',
                       },
                       modelId: {
@@ -55347,6 +55380,9 @@ export const contracts: {
                   },
                   sourceName: {
                     type: 'string',
+                  },
+                  hostName: {
+                    type: ['string', 'null'],
                   },
                   thinkingLevel: {
                     type: ['string', 'null'],
@@ -75271,9 +75307,12 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connection: {
                         description:
-                          'Connection slug (preferred for portability) or connection ID.',
+                          'Connection slug (preferred for local portability) or connection ID.',
                         type: 'string',
                       },
                       modelId: {
@@ -75371,6 +75410,9 @@ export const contracts: {
                   },
                   sourceName: {
                     type: 'string',
+                  },
+                  hostName: {
+                    type: ['string', 'null'],
                   },
                   thinkingLevel: {
                     type: ['string', 'null'],

@@ -92,7 +92,12 @@ function roleBackendLabel(role: RoleSummary): string {
   const thinking = role.backendDisplay.thinkingLevel
     ? thinkingLevelLabel(role.backendDisplay.thinkingLevel)
     : null;
-  return [role.backendDisplay.label, role.backendDisplay.sourceName, thinking]
+  return [
+    role.backendDisplay.label,
+    role.backendDisplay.hostName,
+    role.backendDisplay.sourceName,
+    thinking,
+  ]
     .filter(Boolean)
     .join(' · ');
 }
@@ -513,26 +518,38 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
     const key = roleBackendKey(backend);
     const direct = choices().find((choice) => choiceBackendKey(choice) === key);
     if (direct) return direct;
+    const originalBackend = original()?.summary.backend;
     const resolved = original()?.summary.backendDisplay?.backend;
     if (
       backend.kind === 'model' &&
+      originalBackend?.kind === 'model' &&
+      (originalBackend.hostRootId ?? null) === (backend.hostRootId ?? null) &&
+      originalBackend.connection === backend.connection &&
       resolved?.kind === 'model' &&
+      (resolved.hostRootId ?? null) === (backend.hostRootId ?? null) &&
       resolved.modelId === backend.modelId
     ) {
-      const resolvedKey = `model:${resolved.connectionId}:${resolved.modelId}:${resolved.serviceTier ?? ''}`;
+      const resolvedKey = `model:${resolved.hostRootId ?? ''}:${resolved.connectionId}:${resolved.modelId}:${resolved.serviceTier ?? ''}`;
       return choices().find((choice) => choiceBackendKey(choice) === resolvedKey);
     }
     return undefined;
   };
 
   const fallbackBackendLabel = () => {
+    const backend = draft()?.backend;
     const detail = original();
-    if (detail?.summary.backendDisplay) {
-      return [detail.summary.backendDisplay.label, detail.summary.backendDisplay.sourceName]
+    if (
+      detail?.summary.backendDisplay &&
+      roleBackendKey(detail.summary.backend ?? null) === roleBackendKey(backend ?? null)
+    ) {
+      return [
+        detail.summary.backendDisplay.label,
+        detail.summary.backendDisplay.hostName,
+        detail.summary.backendDisplay.sourceName,
+      ]
         .filter(Boolean)
         .join(' · ');
     }
-    const backend = draft()?.backend;
     if (!backend) return tr('Follow default');
     if (backend.kind === 'model') return `${backend.modelId} (${backend.connection})`;
     return (

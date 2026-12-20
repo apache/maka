@@ -65,6 +65,7 @@ function backendSummary(role: RoleSummary): string {
   if (!role.backendDisplay) return tr('Follow default');
   return [
     role.backendDisplay.label,
+    role.backendDisplay.hostName,
     role.backendDisplay.sourceName,
     role.backendDisplay.thinkingLevel,
   ]

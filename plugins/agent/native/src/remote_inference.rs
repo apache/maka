@@ -159,6 +159,43 @@ impl RemoteInference {
         self.catalog_changes.subscribe()
     }
 
+    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+
+        let mut peers = self.peers();
+        peers.sort_by(|a, b| a.root_id.cmp(&b.root_id));
+        let catalogs = self.catalogs.lock().unwrap();
+        let mut hasher = Sha256::new();
+        for peer in &peers {
+            hasher.update(peer.root_id.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(peer.name.as_bytes());
+            hasher.update(b"\0");
+            hasher.update([u8::from(peer.online)]);
+            if peer.online
+                && let Some(rx) = catalogs.get(&peer.root_id)
+            {
+                match rx.borrow().as_ref() {
+                    None => hasher.update([1u8]),
+                    Some(page) => {
+                        let disc = match page.discovery {
+                            protocol::Discovery::Ready => 2u8,
+                            protocol::Discovery::Refreshing => 3u8,
+                            protocol::Discovery::Failed => 4u8,
+                        };
+                        hasher.update([disc]);
+                        if let Ok(bytes) = serde_json::to_vec(&page.choices) {
+                            hasher.update(&bytes);
+                        }
+                    }
+                }
+            } else {
+                hasher.update([0u8]);
+            }
+        }
+        hasher.finalize().into()
+    }
+
     pub(crate) fn catalog(
         self: &Arc<Self>,
         owner: &Owner,

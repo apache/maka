@@ -105,11 +105,32 @@ fn yaml_bool(value: &Yaml, field: &str) -> Result<Option<bool>, String> {
     }
 }
 
+fn normalize_host_root_id(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 128 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("invalid backend host_root_id".to_owned());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 fn parse_backend_yaml(value: &Yaml) -> Result<Option<RoleBackend>, String> {
     match value {
         Yaml::Null | Yaml::BadValue => Ok(None),
         Yaml::Hash(map) => {
             let get = |k: &str| map.get(&Yaml::String(k.to_owned()));
+            let host_root_id = normalize_host_root_id(
+                get("host_root_id")
+                    .or_else(|| get("hostRootId"))
+                    .map(|v| yaml_string(v, "backend.host_root_id"))
+                    .transpose()?
+                    .flatten(),
+            )?;
             let executor = get("executor")
                 .map(|v| yaml_string(v, "backend.executor"))
                 .transpose()?
@@ -182,7 +203,7 @@ fn parse_backend_yaml(value: &Yaml) -> Result<Option<RoleBackend>, String> {
                     .map_err(|_| "invalid backend executor settings".to_owned())?;
                 return Ok(Some(RoleBackend::Executor {
                     selection: ExecutorSelection {
-                        host_root_id: None,
+                        host_root_id,
                         executor: executor_name,
                         settings,
                     },
@@ -195,6 +216,7 @@ fn parse_backend_yaml(value: &Yaml) -> Result<Option<RoleBackend>, String> {
                 };
                 let thinking_level = thinking.as_deref().map(parse_thinking_level).transpose()?;
                 return Ok(Some(RoleBackend::Model {
+                    host_root_id,
                     connection,
                     model_id,
                     service_tier,
@@ -388,11 +410,15 @@ pub(crate) fn render_role_markdown(role: &ParsedRole) -> String {
         out.push_str("backend:\n");
         match backend {
             RoleBackend::Model {
+                host_root_id,
                 connection,
                 model_id,
                 service_tier,
                 thinking_level,
             } => {
+                if let Some(root_id) = host_root_id.as_deref().filter(|s| !s.is_empty()) {
+                    out.push_str(&format!("  host_root_id: {}\n", yaml_scalar(root_id)));
+                }
                 out.push_str(&format!("  connection: {}\n", yaml_scalar(connection)));
                 out.push_str(&format!("  model: {}\n", yaml_scalar(model_id)));
                 if let Some(thinking) = thinking_level {
@@ -403,6 +429,9 @@ pub(crate) fn render_role_markdown(role: &ParsedRole) -> String {
                 }
             }
             RoleBackend::Executor { selection } => {
+                if let Some(root_id) = selection.host_root_id.as_deref().filter(|s| !s.is_empty()) {
+                    out.push_str(&format!("  host_root_id: {}\n", yaml_scalar(root_id)));
+                }
                 if selection.executor == "external"
                     && let Some(runtime) = &selection.settings.runtime
                 {
@@ -775,13 +804,18 @@ impl Owner {
                     let thinking_level: Option<ThinkingLevel> =
                         serde_json::from_str(&row.thinking_json).ok().flatten();
                     let backend = model.map(|m| {
-                        let connection = catalog
-                            .connections
-                            .iter()
-                            .find(|entry| entry.connection_id == m.connection_id)
-                            .map(|entry| entry.slug.clone())
-                            .unwrap_or(m.connection_id);
+                        let connection = if m.host_root_id.is_some() {
+                            m.connection_id
+                        } else {
+                            catalog
+                                .connections
+                                .iter()
+                                .find(|entry| entry.connection_id == m.connection_id)
+                                .map(|entry| entry.slug.clone())
+                                .unwrap_or(m.connection_id)
+                        };
                         RoleBackend::Model {
+                            host_root_id: m.host_root_id,
                             connection,
                             model_id: m.model_id,
                             service_tier: m.service_tier,
@@ -897,24 +931,171 @@ impl Owner {
         Ok(role_model_availability(row, &model.model_id, thinking, snapshot).await)
     }
 
+    fn local_root_id(&self) -> Option<String> {
+        self.store
+            .owned_root()
+            .ok()
+            .map(|root| root.root_id().to_owned())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_remote_role_backend(
+        &self,
+        host_root_id: &str,
+        pref: BackendPreference,
+        fallback_label: String,
+        fallback_source: String,
+        thinking_label: Option<String>,
+        service_tier: Option<String>,
+        enabled: bool,
+        wait_for_catalog: bool,
+    ) -> (RoleAvailability, RoleBackendDisplay) {
+        let peer = self
+            .remote_inference
+            .peers()
+            .into_iter()
+            .find(|p| p.root_id == host_root_id);
+        let fallback_host = peer
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| host_root_id.chars().take(8).collect());
+        let Some(peer) = peer.filter(|p| p.online) else {
+            let availability = if enabled {
+                RoleAvailability::BackendUnavailable
+            } else {
+                RoleAvailability::Disabled
+            };
+            return (
+                availability,
+                RoleBackendDisplay {
+                    label: fallback_label,
+                    source_name: fallback_source,
+                    host_name: Some(fallback_host),
+                    thinking_level: thinking_label,
+                    service_tier,
+                    backend: None,
+                },
+            );
+        };
+        let matches_pref = |choice: &maka_agent_api::contract::ModelChoice| {
+            super::models::same_model(&choice.selection, &pref)
+                || choice
+                    .aliases
+                    .iter()
+                    .any(|alias| super::models::same_model(alias, &pref))
+        };
+        let matched = match self.remote_inference.catalog(self, &peer, true) {
+            Some(mut rx) if wait_for_catalog => {
+                let external = matches!(pref, BackendPreference::Executor { .. });
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(4),
+                    rx.wait_for(|snapshot| {
+                        snapshot.as_ref().is_some_and(|page| {
+                            !external
+                                || page.discovery
+                                    != crate::remote_inference::protocol::Discovery::Refreshing
+                                || page.choices.iter().any(matches_pref)
+                        })
+                    }),
+                )
+                .await;
+                rx.borrow()
+                    .as_ref()
+                    .and_then(|page| page.choices.iter().find(|c| matches_pref(c)).cloned())
+            }
+            Some(rx) => rx
+                .borrow()
+                .as_ref()
+                .and_then(|page| page.choices.iter().find(|c| matches_pref(c)).cloned()),
+            None => None,
+        };
+        let Some(choice) = matched else {
+            let availability = if enabled {
+                RoleAvailability::BackendUnavailable
+            } else {
+                RoleAvailability::Disabled
+            };
+            return (
+                availability,
+                RoleBackendDisplay {
+                    label: fallback_label,
+                    source_name: fallback_source,
+                    host_name: Some(peer.name),
+                    thinking_level: thinking_label,
+                    service_tier,
+                    backend: None,
+                },
+            );
+        };
+        let raw_avail = if let Some(level) = thinking_label.as_deref()
+            && !choice.thinking_levels.iter().any(|l| l == level)
+        {
+            RoleAvailability::ThinkingLevelUnavailable
+        } else {
+            RoleAvailability::Available
+        };
+        let availability = if enabled {
+            raw_avail.clone()
+        } else {
+            RoleAvailability::Disabled
+        };
+        let display = RoleBackendDisplay {
+            label: choice.label,
+            source_name: choice.source_name,
+            host_name: choice.host_name.or(Some(peer.name)),
+            thinking_level: thinking_label,
+            service_tier,
+            backend: matches!(raw_avail, RoleAvailability::Available).then_some(pref),
+        };
+        (availability, display)
+    }
+
     async fn resolve_role_backend(
         &self,
         backend: &RoleBackend,
         enabled: bool,
         catalog: &maka_agent_facts::configuration::ConnectionCatalogSnapshot,
         snapshot: &Arc<maka_providers::catalog::Snapshot>,
+        wait_for_remote: bool,
     ) -> (RoleAvailability, RoleBackendDisplay) {
+        let local_root_id = self.local_root_id();
         match backend {
             RoleBackend::Model {
+                host_root_id,
                 connection,
                 model_id,
                 service_tier,
                 thinking_level,
             } => {
+                if let Some(root_id) = host_root_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty() && local_root_id.as_deref() != Some(*id))
+                {
+                    let pref = BackendPreference::Model {
+                        host_root_id: Some(root_id.to_owned()),
+                        connection_id: connection.clone(),
+                        model_id: model_id.clone(),
+                        service_tier: service_tier.clone(),
+                        thinking_level: *thinking_level,
+                    };
+                    return self
+                        .resolve_remote_role_backend(
+                            root_id,
+                            pref,
+                            model_id.clone(),
+                            connection.clone(),
+                            thinking_level.map(|t| thinking_level_str(t).to_owned()),
+                            service_tier.clone(),
+                            enabled,
+                            wait_for_remote,
+                        )
+                        .await;
+                }
                 let Some(row) = find_connection(catalog, connection) else {
                     let display = RoleBackendDisplay {
                         label: model_id.clone(),
                         source_name: connection.clone(),
+                        host_name: None,
                         thinking_level: thinking_level.map(|t| thinking_level_str(t).to_owned()),
                         service_tier: service_tier.clone(),
                         backend: None,
@@ -971,6 +1152,7 @@ impl Owner {
                 let display = RoleBackendDisplay {
                     label,
                     source_name: row.name.clone(),
+                    host_name: None,
                     thinking_level: thinking_level.map(|t| thinking_level_str(t).to_owned()),
                     service_tier: service_tier.clone(),
                     backend: matches!(raw_avail, RoleAvailability::Available).then_some(pref),
@@ -978,7 +1160,6 @@ impl Owner {
                 (availability, display)
             }
             RoleBackend::Executor { selection } => {
-                let ok = self.executors.select(selection.clone()).is_ok();
                 let source_name = if selection.executor == "external" {
                     selection
                         .settings
@@ -994,8 +1175,37 @@ impl Owner {
                     .model
                     .clone()
                     .unwrap_or_else(|| source_name.clone());
+                let thinking_label = selection
+                    .settings
+                    .thinking_level
+                    .as_ref()
+                    .map(|effort| effort.as_str().to_owned());
+                if let Some(root_id) = selection
+                    .host_root_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty() && local_root_id.as_deref() != Some(*id))
+                {
+                    let pref = BackendPreference::Executor {
+                        selection: selection.clone(),
+                    };
+                    return self
+                        .resolve_remote_role_backend(
+                            root_id,
+                            pref,
+                            label,
+                            source_name,
+                            thinking_label,
+                            None,
+                            enabled,
+                            wait_for_remote,
+                        )
+                        .await;
+                }
+                let mut local_selection = selection.clone();
+                local_selection.host_root_id = None;
+                let ok = self.executors.select(local_selection.clone()).is_ok();
                 let pref = BackendPreference::Executor {
-                    selection: selection.clone(),
+                    selection: local_selection,
                 };
                 let availability = if !enabled {
                     RoleAvailability::Disabled
@@ -1007,11 +1217,8 @@ impl Owner {
                 let display = RoleBackendDisplay {
                     label,
                     source_name,
-                    thinking_level: selection
-                        .settings
-                        .thinking_level
-                        .as_ref()
-                        .map(|effort| effort.as_str().to_owned()),
+                    host_name: None,
+                    thinking_level: thinking_label,
                     service_tier: None,
                     backend: ok.then_some(pref),
                 };
@@ -1169,7 +1376,13 @@ impl Owner {
                         ),
                         Some(backend) => {
                             let (avail, disp) = self
-                                .resolve_role_backend(backend, parsed.enabled, &catalog, &snapshot)
+                                .resolve_role_backend(
+                                    backend,
+                                    parsed.enabled,
+                                    &catalog,
+                                    &snapshot,
+                                    false,
+                                )
                                 .await;
                             (avail, Some(disp))
                         }
@@ -1308,10 +1521,12 @@ impl Owner {
         let home_dir = user_root.map(|(dir, _)| dir);
         let roles_rev = *self.roles_tx.borrow();
         let config_rev = self.configuration.change_revision();
+        let remote_fp = self.remote_inference.fingerprint();
         tokio::task::spawn_blocking(move || {
             let mut hasher = Sha256::new();
             hasher.update(roles_rev.to_le_bytes());
             hasher.update(config_rev.to_le_bytes());
+            hasher.update(remote_fp);
             for location in RoleLocation::ALL {
                 let root = match location.scope() {
                     RoleScope::Project => project_dir.as_deref(),
@@ -1449,9 +1664,48 @@ impl Owner {
                 .into_iter()
                 .find(|d| &d.summary.slug == slug && !d.summary.overridden)
         };
-        let Some(detail) = found else {
+        let Some(mut detail) = found else {
             return Ok(Err(Rejection::RoleNotFound));
         };
+        if !has_explicit_backend
+            && detail.summary.enabled
+            && matches!(
+                detail.summary.availability,
+                RoleAvailability::BackendUnavailable
+            )
+            && let Some(backend) = detail.summary.backend.as_ref()
+            && matches!(
+                backend,
+                RoleBackend::Model {
+                    host_root_id: Some(_),
+                    ..
+                } | RoleBackend::Executor {
+                    selection: ExecutorSelection {
+                        host_root_id: Some(_),
+                        ..
+                    },
+                }
+            )
+        {
+            let snapshot = self
+                .catalog
+                .snapshot
+                .read()
+                .await
+                .as_ref()
+                .map_err(|_| "agent_configuration_unavailable")?
+                .clone();
+            let catalog = self
+                .configuration
+                .catalog()
+                .await
+                .map_err(|e| e.to_string())?;
+            let (avail, disp) = self
+                .resolve_role_backend(backend, true, &catalog, &snapshot, true)
+                .await;
+            detail.summary.availability = avail;
+            detail.summary.backend_display = Some(disp);
+        }
         let summary = detail.summary;
         match &summary.availability {
             RoleAvailability::InvalidFile { .. } => return Ok(Err(Rejection::RoleInvalid)),
@@ -1517,14 +1771,42 @@ impl Owner {
                 field: "name".into(),
             });
         }
-        if matches!(
-            &input.backend,
-            Some(RoleBackend::Executor { selection }) if selection.host_root_id.is_some()
-        ) {
-            return Ok(RoleResult::InvalidInput {
-                field: "backend".into(),
-            });
-        }
+        let local_root_id = self.local_root_id();
+        let validated_backend = match input.backend {
+            Some(RoleBackend::Model {
+                host_root_id,
+                connection,
+                model_id,
+                service_tier,
+                thinking_level,
+            }) => {
+                let Ok(normalized_host) = normalize_host_root_id(host_root_id) else {
+                    return Ok(RoleResult::InvalidInput {
+                        field: "backend".into(),
+                    });
+                };
+                let host_root_id =
+                    normalized_host.filter(|id| local_root_id.as_deref() != Some(id.as_str()));
+                Some(RoleBackend::Model {
+                    host_root_id,
+                    connection,
+                    model_id,
+                    service_tier,
+                    thinking_level,
+                })
+            }
+            Some(RoleBackend::Executor { mut selection }) => {
+                let Ok(normalized_host) = normalize_host_root_id(selection.host_root_id) else {
+                    return Ok(RoleResult::InvalidInput {
+                        field: "backend".into(),
+                    });
+                };
+                selection.host_root_id =
+                    normalized_host.filter(|id| local_root_id.as_deref() != Some(id.as_str()));
+                Some(RoleBackend::Executor { selection })
+            }
+            None => None,
+        };
         let rename_from = match input.rename_from {
             Some(old) => match RoleSlug::parse(old.as_str()) {
                 Ok(valid) => Some(valid),
@@ -1609,17 +1891,23 @@ impl Owner {
             .catalog()
             .await
             .map_err(|e| e.to_string())?;
-        let normalized_backend = input.backend.map(|b| match b {
+        let normalized_backend = validated_backend.map(|b| match b {
             RoleBackend::Model {
+                host_root_id,
                 connection,
                 model_id,
                 service_tier,
                 thinking_level,
             } => {
-                let portable_conn = find_connection(&catalog, &connection)
-                    .map(|row| row.slug.clone())
-                    .unwrap_or(connection);
+                let portable_conn = if host_root_id.is_some() {
+                    connection
+                } else {
+                    find_connection(&catalog, &connection)
+                        .map(|row| row.slug.clone())
+                        .unwrap_or(connection)
+                };
                 RoleBackend::Model {
+                    host_root_id,
                     connection: portable_conn,
                     model_id,
                     service_tier,
@@ -1645,7 +1933,7 @@ impl Owner {
                 .map_err(|_| "agent_configuration_unavailable")?
                 .clone();
             let (avail, _) = self
-                .resolve_role_backend(backend, true, &catalog, &snapshot)
+                .resolve_role_backend(backend, true, &catalog, &snapshot, true)
                 .await;
             match avail {
                 RoleAvailability::Available => {}
@@ -1930,6 +2218,10 @@ pub(crate) fn format_available_roles_prompt(roles: &[RoleSummary], language: Lan
                 label.push('/');
                 label.push_str(thinking);
             }
+            if let Some(host) = &disp.host_name {
+                label.push_str(" @ ");
+                label.push_str(host);
+            }
             attrs.push(label);
         }
         if !role.skills.is_empty() {
@@ -2010,5 +2302,87 @@ mod tests {
             both.iter()
                 .any(|r| r.slug.as_str() == "reviewer" && r.location == RoleLocation::UserMaka)
         );
+    }
+
+    #[test]
+    fn parse_and_render_role_markdown_roundtrips_remote_model_and_executor_host_root_id() {
+        let remote_root = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let model_role = ParsedRole {
+            name: "Remote Analyst".into(),
+            description: "Uses Host B model".into(),
+            enabled: true,
+            backend: Some(RoleBackend::Model {
+                host_root_id: Some(remote_root.into()),
+                connection: "conn-host-b".into(),
+                model_id: "gpt-5".into(),
+                service_tier: Some("fast".into()),
+                thinking_level: Some(ThinkingLevel::High),
+            }),
+            permissions: RolePermissions::ReadOnly,
+            host_capability_ceiling: None,
+            workspace: RoleWorkspace::Same,
+            skills: vec![],
+            instruction: "Analyze carefully.".into(),
+        };
+        let rendered_model = render_role_markdown(&model_role);
+        assert!(rendered_model.contains("host_root_id:"), "{rendered_model}");
+        let reparsed_model = parse_role_markdown(&rendered_model).expect("reparse model role");
+        assert_eq!(reparsed_model, model_role);
+
+        let exec_role = ParsedRole {
+            name: "Remote Codex".into(),
+            description: "Uses Host B Codex".into(),
+            enabled: true,
+            backend: Some(RoleBackend::Executor {
+                selection: ExecutorSelection {
+                    host_root_id: Some(remote_root.into()),
+                    executor: "external".into(),
+                    settings: ExecutorSettings {
+                        runtime: Some("codex".into()),
+                        model: Some("gpt-5.4".into()),
+                        thinking_level: Some(Effort::try_from("high".to_owned()).unwrap()),
+                    },
+                },
+            }),
+            permissions: RolePermissions::Inherit,
+            host_capability_ceiling: None,
+            workspace: RoleWorkspace::Worktree,
+            skills: vec![],
+            instruction: "Ship clean code.".into(),
+        };
+        let rendered_exec = render_role_markdown(&exec_role);
+        assert!(rendered_exec.contains("host_root_id:"), "{rendered_exec}");
+        let reparsed_exec = parse_role_markdown(&rendered_exec).expect("reparse executor role");
+        assert_eq!(reparsed_exec, exec_role);
+
+        let invalid = "---\nname: Bad\nbackend:\n  host_root_id: \"bad root id\"\n  connection: c\n  model: m\n---\nBody\n";
+        assert!(parse_role_markdown(invalid).is_err());
+
+        let summary = RoleSummary {
+            host_capability_ceiling: None,
+            slug: RoleSlug::parse("remote-analyst").unwrap(),
+            location: RoleLocation::UserMaka,
+            scope: RoleScope::User,
+            path: "/home/.maka/agents/remote-analyst.md".into(),
+            name: "Remote Analyst".into(),
+            description: "Uses Host B model".into(),
+            enabled: true,
+            backend: model_role.backend,
+            backend_display: Some(RoleBackendDisplay {
+                label: "GPT-5".into(),
+                source_name: "OpenAI".into(),
+                host_name: Some("Windows PC".into()),
+                thinking_level: Some("high".into()),
+                service_tier: Some("fast".into()),
+                backend: None,
+            }),
+            permissions: RolePermissions::ReadOnly,
+            workspace: RoleWorkspace::Same,
+            skills: vec![],
+            availability: RoleAvailability::Available,
+            overridden: false,
+        };
+        let prompt = format_available_roles_prompt(&[summary], Language::default());
+        assert!(prompt.contains("GPT-5/high @ Windows PC"), "{prompt}");
     }
 }

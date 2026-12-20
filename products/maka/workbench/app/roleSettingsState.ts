@@ -156,6 +156,7 @@ export function backendPreferenceToRoleBackend(
   if (backend.kind === 'model') {
     return {
       kind: 'model',
+      ...(backend.hostRootId ? { hostRootId: backend.hostRootId } : {}),
       connection: backend.connectionId,
       modelId: backend.modelId,
       ...(backend.serviceTier ? { serviceTier: backend.serviceTier } : {}),
@@ -272,11 +273,18 @@ export function createRoleSettings(
   let generation = 0;
   let watchHandle: { close(): Promise<void> } | null = null;
   let watchGen = 0;
+  let modelWatchHandle: { close(): Promise<void> } | null = null;
 
   const stopWatch = () => {
     ++watchGen;
     const handle = watchHandle;
     watchHandle = null;
+    if (handle) void handle.close().catch(() => {});
+  };
+
+  const stopModelWatch = () => {
+    const handle = modelWatchHandle;
+    modelWatchHandle = null;
     if (handle) void handle.close().catch(() => {});
   };
 
@@ -286,6 +294,7 @@ export function createRoleSettings(
     ++generation;
     ++skillRead;
     stopWatch();
+    stopModelWatch();
   });
 
   const busy = () =>
@@ -307,6 +316,7 @@ export function createRoleSettings(
   };
 
   const close = () => {
+    stopModelWatch();
     editor.set(null);
     editorWorkspace = null;
     deleting.set(null);
@@ -403,8 +413,10 @@ export function createRoleSettings(
   }
 
   const loadModels = async (restart = true) => {
+    stopModelWatch();
     const read = ++modelRead;
     const page = restart ? null : modelPage();
+    const currentQuery = query();
     modelLoading.set(true);
     try {
       const result: Output<'agent', 'models'> = await host.query(
@@ -412,7 +424,7 @@ export function createRoleSettings(
         'models',
         page?.next
           ? { kind: 'continue', revision: page.revision, cursor: page.next }
-          : { kind: 'start', query: query() },
+          : { kind: 'start', query: currentQuery },
       );
       if (!alive || read !== modelRead) return;
       if (result.kind === 'changed') {
@@ -420,10 +432,37 @@ export function createRoleSettings(
         return;
       }
       modelPage.set(result);
-      models.set([
-        ...(restart ? [] : models()),
-        ...result.choices.filter((choice) => !choice.hostRootId),
-      ]);
+      models.set([...(restart ? [] : models()), ...result.choices]);
+      if (restart && result.refreshing && typeof host.subscribe === 'function') {
+        void host
+          .subscribe('agent', 'watchModels', { query: currentQuery })
+          .then((sub) => {
+            if (!alive || !active || read !== modelRead) {
+              void sub.close().catch(() => {});
+              return;
+            }
+            modelWatchHandle = sub;
+            const pump = async () => {
+              try {
+                while (alive && active && read === modelRead) {
+                  const update = await sub.next();
+                  if (update === null || !alive || !active || read !== modelRead) break;
+                  if (update.kind !== 'ready') continue;
+                  modelPage.set(update);
+                  models.set(update.choices);
+                  if (!update.refreshing) break;
+                }
+              } catch {
+                // Ignore transient watch closures; explicit reloads remain available.
+              } finally {
+                if (modelWatchHandle === sub) modelWatchHandle = null;
+                void sub.close().catch(() => {});
+              }
+            };
+            void pump();
+          })
+          .catch(() => {});
+      }
     } catch (error) {
       if (alive && read === modelRead) operations.report(error);
     } finally {
@@ -447,6 +486,7 @@ export function createRoleSettings(
         : backend.kind === 'model'
           ? {
               kind: 'model',
+              ...(backend.hostRootId ? { hostRootId: backend.hostRootId } : {}),
               connectionId: backend.connection,
               modelId: backend.modelId,
               ...(backend.serviceTier ? { serviceTier: backend.serviceTier } : {}),
@@ -878,6 +918,9 @@ export function createRoleSettings(
       change('backend', null);
       selectedModel.set(null);
     },
+    reloadModels: () => {
+      if (!modelLoading()) void loadModels(true);
+    },
     chooseModel: (choice: AgentModelChoice) => {
       ++selectedRead;
       change('backend', backendPreferenceToRoleBackend(choice.selection));
@@ -891,6 +934,7 @@ export function createRoleSettings(
         const updated = withThinkingLevel(
           {
             kind: 'model',
+            ...(current.hostRootId ? { hostRootId: current.hostRootId } : {}),
             connectionId: current.connection,
             modelId: current.modelId,
             ...(current.serviceTier ? { serviceTier: current.serviceTier } : {}),
@@ -901,6 +945,7 @@ export function createRoleSettings(
         if (updated.kind === 'model') {
           change('backend', {
             kind: 'model',
+            ...(current.hostRootId ? { hostRootId: current.hostRootId } : {}),
             connection: current.connection,
             modelId: current.modelId,
             ...(current.serviceTier ? { serviceTier: current.serviceTier } : {}),
@@ -957,6 +1002,7 @@ export function createRoleSettings(
     deactivate: () => {
       active = false;
       stopWatch();
+      stopModelWatch();
       ++generation;
       ++modelRead;
       ++selectedRead;
