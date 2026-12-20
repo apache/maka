@@ -702,33 +702,29 @@ impl UploadIntake {
         };
         let failed = updates.clone();
         let id = Uuid::new_v4();
-        let pre_upload_notice =
-            matches!(&input, IntakeInput::Clipboard | IntakeInput::Paste { .. });
-        let name = match &input {
-            IntakeInput::Files { paths } => paths.first().map(|path| display_name(path)),
-            IntakeInput::Paste { uris, files, .. } => uris
-                .first()
-                .map(|path| display_name(path))
-                .or_else(|| files.first().map(|file| clean_name(&file.name))),
-            IntakeInput::Clipboard => Some("Clipboard".into()),
-        }
-        .unwrap_or_else(|| "Selected file".into());
-        let worker_name = name.clone();
+        let failed_name = match &input {
+            IntakeInput::Files { paths } => Some(
+                paths
+                    .first()
+                    .map(|path| display_name(path))
+                    .unwrap_or_else(|| "Selected file".into()),
+            ),
+            IntakeInput::Clipboard | IntakeInput::Paste { .. } => None,
+        };
+        let worker_failed_name = failed_name.clone();
         let owner = scope.owner.clone();
         let admitted = owner.spawn(async move {
             if let Err(error) = intake(scope, input, &updates).await {
-                updates.emit(if pre_upload_notice {
-                    serde_json::json!({"kind": "notice", "error": error})
-                } else {
-                    status(id, "failed", &worker_name, Some(&error))
+                updates.emit(match &worker_failed_name {
+                    Some(name) => status(id, "failed", name, Some(&error)),
+                    None => serde_json::json!({"kind": "notice", "error": error}),
                 });
             }
         });
         if let Err(error) = admitted {
-            failed.emit(if pre_upload_notice {
-                serde_json::json!({"kind": "notice", "error": error})
-            } else {
-                status(id, "failed", &name, Some(&error))
+            failed.emit(match &failed_name {
+                Some(name) => status(id, "failed", name, Some(&error)),
+                None => serde_json::json!({"kind": "notice", "error": error}),
             });
         }
         Self {

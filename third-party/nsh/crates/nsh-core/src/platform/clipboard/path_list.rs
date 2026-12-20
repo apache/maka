@@ -59,6 +59,7 @@ fn valid_file_uri(value: &str) -> bool {
 fn absolute(value: &str, quoted: bool) -> bool {
     posix_path(value, quoted)
         || drive_path(value)
+        || value.strip_prefix(r"\\?\").is_some_and(drive_path)
         || unc_path(value)
         || file_uri(value) && valid_file_uri(value)
 }
@@ -82,6 +83,7 @@ fn unc_path(value: &str) -> bool {
     };
     !host.is_empty()
         && !share.is_empty()
+        && !share.starts_with(['\\', '/'])
         && host
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
@@ -191,6 +193,13 @@ mod tests {
             Some(vec!["file:///C:/Users/A%20B/image.png".into()])
         );
         assert_eq!(
+            files_from_text(r#""\\?\C:\Docs\a b.txt" \\?\d:/a"#),
+            Some(vec![
+                "file:///C:/Docs/a%20b.txt".into(),
+                "file:///d:/a".into(),
+            ])
+        );
+        assert_eq!(
             files_from_text(r#""\\wsl.localhost\Ubuntu\tmp\a b.png""#),
             Some(vec!["file://wsl.localhost/Ubuntu/tmp/a%20b.png".into()])
         );
@@ -221,8 +230,15 @@ mod tests {
             "/",
             "'/'",
             r"\\host-only",
+            r"\\host\\file",
+            r"\\host\/file",
             r"\\bad=host\share\file.txt",
+            r"\\?\C:relative",
+            r"\\?\1:\a",
+            r"\\?\Volume{x}\a",
             "file://88x45h=EY:507Zr4=Tkpw26xm6TQ9@/",
+            "file:///tmp/a.png?raw=1",
+            "file:///tmp/a.rs#L10",
         ] {
             assert_eq!(files_from_text(text), None, "native text paste: {text}");
         }
