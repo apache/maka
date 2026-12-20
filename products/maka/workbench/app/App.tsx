@@ -149,7 +149,11 @@ import { SettingsComputerSwitcher, type WorkspaceBrowserFleet } from './Computer
 import { WorkspaceBrowser } from './WorkspaceBrowser';
 import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
-import { resolveMultiComputerTargetRoot, type FleetMarkReadTarget } from './sidebarMultiComputer';
+import {
+  resolveMultiComputerTargetRoot,
+  selectBotOnRoot,
+  type FleetMarkReadTarget,
+} from './sidebarMultiComputer';
 import {
   activateWsl,
   connectRoot,
@@ -1696,12 +1700,19 @@ function App(
     if (isCompactViewport()) sidebarExpanded.set(false);
     void (async () => {
       try {
-        const botSessionId = await ensureBotSession(targetRootId);
-        if (!botSessionId || !current()) return;
-        const opened = await switchSelection(
-          { rootId: targetRootId, sessionId: botSessionId, kind: 'agent' },
+        const opened = await selectBotOnRoot({
+          rootId: targetRootId,
+          activeSessionId: () => {
+            const state = rootCatalog.botStates().get(targetRootId);
+            if (state) return state.activeSessionId;
+            return activeViewOwner()?.rootId === targetRootId
+              ? (session()?.activeBotSessionId?.() ?? null)
+              : null;
+          },
+          ensureBotSession,
+          switchSelection,
           current,
-        );
+        });
         if (opened && current() && target()?.rootId !== targetRootId) chooseTarget(targetRootId);
       } catch (reason) {
         if (alive) {

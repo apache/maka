@@ -250,8 +250,11 @@ pub struct BotChoiceResolutionUpdate {
 #[schemars(rename = "AgentBotOutbox")]
 pub struct BotOutbox {
     pub enabled: bool,
-    /// The current Bot Session, whatever `sessionId` was asked for.
+    /// The registered Bot Session, including while archived or awaiting replacement.
     pub session_id: Option<String>,
+    /// On the unscoped outbox, the Session that openBot would reuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_id: Option<String>,
     /// Whether the Session that was read is, or once was, a Bot Session.
     pub is_bot: bool,
     /// Highest sequence recorded so far; 0 when empty.

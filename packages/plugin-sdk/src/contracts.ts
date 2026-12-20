@@ -3075,7 +3075,12 @@ export const contracts: {
                 type: 'boolean',
               },
               sessionId: {
-                description: 'The current Bot Session, whatever `sessionId` was asked for.',
+                description:
+                  'The registered Bot Session, including while archived or awaiting replacement.',
+                type: ['string', 'null'],
+              },
+              activeSessionId: {
+                description: 'On the unscoped outbox, the Session that openBot would reuse.',
                 type: ['string', 'null'],
               },
               isBot: {
@@ -36126,7 +36131,12 @@ export const contracts: {
                 type: 'boolean',
               },
               sessionId: {
-                description: 'The current Bot Session, whatever `sessionId` was asked for.',
+                description:
+                  'The registered Bot Session, including while archived or awaiting replacement.',
+                type: ['string', 'null'],
+              },
+              activeSessionId: {
+                description: 'On the unscoped outbox, the Session that openBot would reuse.',
                 type: ['string', 'null'],
               },
               isBot: {
@@ -74024,7 +74034,12 @@ export const contracts: {
                 type: 'boolean',
               },
               sessionId: {
-                description: 'The current Bot Session, whatever `sessionId` was asked for.',
+                description:
+                  'The registered Bot Session, including while archived or awaiting replacement.',
+                type: ['string', 'null'],
+              },
+              activeSessionId: {
+                description: 'On the unscoped outbox, the Session that openBot would reuse.',
                 type: ['string', 'null'],
               },
               isBot: {

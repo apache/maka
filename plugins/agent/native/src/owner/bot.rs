@@ -582,6 +582,11 @@ impl Bot {
             self.changed.send_replace(());
         }
     }
+    pub(super) fn session_changed(&self, session: &str) {
+        if self.is(session) {
+            self.changed.send_replace(());
+        }
+    }
     pub(super) fn session(&self) -> Option<String> {
         self.current.read().expect("bot identity").session.clone()
     }
@@ -1557,6 +1562,17 @@ impl Owner {
         }
         Ok(())
     }
+    async fn active_bot_session(&self, registered: Option<&str>) -> Result<Option<String>, String> {
+        let Some(id) = registered else {
+            return Ok(None);
+        };
+        match self.session(id).await {
+            Ok(session) => Ok((!session.archived).then_some(session.id)),
+            Err(error) if error == "agent_session_unavailable" => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The registered Bot and its ordinary Session publish with the original receipt.
     pub async fn open_bot(
         self: &Arc<Self>,
@@ -1575,22 +1591,16 @@ impl Owner {
             .read::<Record>(RECORD_KEY)
             .await
             .map_err(|error| error.to_string())?;
+        let registered = record.map(|record| record.session_id);
         self.bot.observe(Registration {
             revision,
-            session: record.as_ref().map(|record| record.session_id.clone()),
+            session: registered.clone(),
         });
-        if let Some(record) = record {
-            match self.session(&record.session_id).await {
-                Ok(session) if !session.archived => {
-                    return Ok(NativeMutation::Returned(BotOpened::Opened {
-                        session_id: record.session_id,
-                        created: false,
-                    }));
-                }
-                Ok(_) => {}
-                Err(error) if error == "agent_session_unavailable" => {}
-                Err(error) => return Err(error),
-            }
+        if let Some(session_id) = self.active_bot_session(registered.as_deref()).await? {
+            return Ok(NativeMutation::Returned(BotOpened::Opened {
+                session_id,
+                created: false,
+            }));
         }
         let _ = input.workspace;
         let Some(workspace) = self.default_bot_workspace().await? else {
@@ -1899,9 +1909,15 @@ impl Owner {
                 .map_err(|error| error.to_string())?,
             None => Vec::new(),
         };
+        let active_session_id = if self.settings.bot && input.session_id.is_none() {
+            self.active_bot_session(session_id.as_deref()).await?
+        } else {
+            None
+        };
         Ok(BotOutbox {
             enabled: self.settings.bot,
             session_id,
+            active_session_id,
             is_bot,
             read_through,
             preview,

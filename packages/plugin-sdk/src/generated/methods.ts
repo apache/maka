@@ -4941,9 +4941,13 @@ export interface ServiceMethods {
       output: {
         enabled: boolean;
         /**
-         * The current Bot Session, whatever `sessionId` was asked for.
+         * The registered Bot Session, including while archived or awaiting replacement.
          */
         sessionId?: string | null;
+        /**
+         * On the unscoped outbox, the Session that openBot would reuse.
+         */
+        activeSessionId?: string | null;
         /**
          * Whether the Session that was read is, or once was, a Bot Session.
          */
@@ -6007,9 +6011,13 @@ export interface ServiceMethods {
       output: {
         enabled: boolean;
         /**
-         * The current Bot Session, whatever `sessionId` was asked for.
+         * The registered Bot Session, including while archived or awaiting replacement.
          */
         sessionId?: string | null;
+        /**
+         * On the unscoped outbox, the Session that openBot would reuse.
+         */
+        activeSessionId?: string | null;
         /**
          * Whether the Session that was read is, or once was, a Bot Session.
          */
@@ -7492,9 +7500,13 @@ export interface ServiceMethods {
       output: {
         enabled: boolean;
         /**
-         * The current Bot Session, whatever `sessionId` was asked for.
+         * The registered Bot Session, including while archived or awaiting replacement.
          */
         sessionId?: string | null;
+        /**
+         * On the unscoped outbox, the Session that openBot would reuse.
+         */
+        activeSessionId?: string | null;
         /**
          * Whether the Session that was read is, or once was, a Bot Session.
          */

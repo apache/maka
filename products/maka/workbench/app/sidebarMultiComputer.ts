@@ -773,6 +773,23 @@ export function countBotOpenChoices(input: {
   return total;
 }
 
+export async function selectBotOnRoot(input: {
+  rootId: string;
+  activeSessionId: () => string | null;
+  ensureBotSession: (rootId: string) => Promise<string | null>;
+  switchSelection: (ref: ScopedSessionRef, current: () => boolean) => Promise<boolean>;
+  current: () => boolean;
+}): Promise<boolean> {
+  const { rootId, activeSessionId, ensureBotSession, switchSelection, current } = input;
+  const active = activeSessionId();
+  const sessionId = active ?? (await ensureBotSession(rootId));
+  if (!sessionId || !current()) return false;
+  return switchSelection(
+    { rootId, sessionId, kind: 'agent' },
+    active ? () => current() && activeSessionId() === active : current,
+  );
+}
+
 export function resolveMultiComputerTargetRoot(input: {
   computerFilter: string | null;
   activeRootId: string | null;
