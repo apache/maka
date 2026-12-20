@@ -243,6 +243,12 @@ pub(crate) fn listens(surface: &Surface, view: &NshView) -> bool {
 /// [`nsh_core::KeyCapture`]). Disabled views and the views outside the
 /// window capture nothing.
 pub(crate) fn captures(surface: &Surface, view: &NshView, stroke: Option<&Keystroke>) -> bool {
+    if stroke.is_some_and(|key| {
+        key.key == nsh_core::keymap::Key::F(4)
+            && key.reserved(nsh_core::platform::Os::Windows).is_some()
+    }) {
+        return false;
+    }
     walk_keyboard(surface, view, |view| {
         let state = view.state();
         !state.props.accessibility.state.disabled && state.props.key_capture.captures_key(stroke)
@@ -962,10 +968,6 @@ pub(crate) fn alt_graph(event: &KeyEvent) -> bool {
     let m = event.modifiers;
     if !(m.ctrl && m.alt && !m.meta) || dead_key(event.vk) {
         return false;
-    }
-    #[cfg(test)]
-    if let Some(forced) = TEST_ALT_GRAPH.with(|cell| cell.get()) {
-        return forced;
     }
     let state = actual_state();
     // VK_RMENU: the high bit is set while the key is down.

@@ -158,8 +158,9 @@ fn frame_margins(hwnd: HWND, rect: RECT) -> Option<Margins> {
         Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
         UI::WindowsAndMessaging::IsWindowVisible,
     };
-    // SAFETY: a plain query of a window handle.
-    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+    // DWM reports the minimized icon's frame, not the margins of rcNormalPosition.
+    // SAFETY: both queries take a live window handle.
+    if unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
         return None;
     }
     let mut frame = RECT::default();

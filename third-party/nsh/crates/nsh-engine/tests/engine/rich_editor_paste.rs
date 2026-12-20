@@ -234,7 +234,7 @@ mount(() => <View>
     onPaste={(e) => order.update(o => [...o, "paste:" + e.text])}
     onChange={({ value }) => { order.update(o => [...o, "change:" + value]); val.set(value); }}
   />
-  <Text>{order().join("|") + " " + val()}</Text>
+  <Text>{val() ? "callbacks:" + order().join("|") + " " + val() : ""}</Text>
 </View>);"#;
     let (engine, rx) = start_with(app, vec![nsh_base::registry()], Some("{}"));
     let sink = 'waiting: loop {
@@ -251,5 +251,16 @@ mount(() => <View>
         EventKind::Paste,
         EventPayload::Paste(Box::new(PasteEvent::new("bc"))),
     );
-    assert_eq!(shown(&rx, "change:bca"), "paste:bc|change:bca bca");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let batch = rx.recv_deadline(deadline).expect("editor callback log");
+        for item in &batch.items {
+            if let MountItem::Text { text, .. } = item
+                && let Some(log) = text.text.strip_prefix("callbacks:")
+            {
+                assert_eq!(log, "paste:bc|change:bca bca");
+                return;
+            }
+        }
+    }
 }
