@@ -646,6 +646,11 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         "room wake delivery and reply landmarks",
         include_str!("../migrations/0103_room_wakes.sql"),
     ),
+    maka_event_log::migration::Migration::sql(
+        104,
+        "rename default active bot session titles to Baka",
+        include_str!("../migrations/0104_rename_bot_session_title.sql"),
+    ),
 ];
 
 fn v87_session_is_quiescent(
