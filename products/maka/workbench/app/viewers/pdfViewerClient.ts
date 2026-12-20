@@ -554,12 +554,19 @@ async function renderPage(record: PageRecord, docId: number): Promise<void> {
     }
 
     const unscaled = page.getViewport({ scale: 1 });
-    // A late page size can shift other centered pages without a scroll or viewport resize.
-    if (record.pageWidthPt !== unscaled.width || record.pageHeightPt !== unscaled.height)
+    if (record.pageWidthPt !== unscaled.width || record.pageHeightPt !== unscaled.height) {
       selection?.dock();
-    record.pageWidthPt = unscaled.width;
-    record.pageHeightPt = unscaled.height;
-    updatePageShellDimensions(record);
+      // A late page size can shift the pinned passage even after its text has rendered.
+      const anchor = selection?.restoreAnchor;
+      const before = anchor?.getBoundingClientRect();
+      record.pageWidthPt = unscaled.width;
+      record.pageHeightPt = unscaled.height;
+      updatePageShellDimensions(record);
+      if (anchor && before && before.top < innerHeight && before.bottom > 0) {
+        const after = anchor.getBoundingClientRect();
+        container.scrollBy(after.left - before.left, after.top - before.top);
+      }
+    }
 
     const viewport = page.getViewport({ scale: targetScale });
     const dpr = Math.min(window.devicePixelRatio || 1, 3);
@@ -689,6 +696,7 @@ function scrollToPage(pageNumber: number): void {
   const clamped = Math.max(1, Math.min(pages.length, Math.floor(pageNumber)));
   const record = pages[clamped - 1];
   if (!record) return;
+  selection?.cancelReveal();
   container.scrollTop = Math.max(0, record.container.offsetTop - 12);
   if (clamped !== currentPage) {
     currentPage = clamped;

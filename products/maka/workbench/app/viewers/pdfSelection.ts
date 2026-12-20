@@ -34,7 +34,7 @@ type Page = {
   renderedScale: number;
 };
 
-type Passage = PdfTextRange & { page: number; seq: number; raw: string; revealAtTop?: number };
+type Passage = PdfTextRange & { page: number; seq: number; raw: string };
 
 function endpoint(runs: HTMLElement[], range: Range, side: 'start' | 'end'): PdfEndpoint | null {
   const start = side === 'start';
@@ -92,7 +92,7 @@ export function createPdfSelection(
 ) {
   let seq = 0;
   let last: Passage | null = null;
-  let pinned: Passage | null = null;
+  let pinned: (Passage & { restoreAnchor?: HTMLElement; revealAtTop?: number }) | null = null;
   let layer: HTMLElement | null = null;
   let dragging: number | null = null;
   let active = false;
@@ -228,8 +228,8 @@ export function createPdfSelection(
       if (node === end.node) break;
     } while (walker.nextNode());
     page.container.append(layer);
-    if (revealAtTop === bounds.top) {
-      layer.firstElementChild?.scrollIntoView({ block: 'center', inline: 'nearest' });
+    if (pinned.restoreAnchor && revealAtTop === bounds.top) {
+      layer.firstElementChild?.scrollIntoView({ block: 'center', inline: 'center' });
     }
   }
 
@@ -309,6 +309,12 @@ export function createPdfSelection(
   return {
     dock,
     redraw,
+    get restoreAnchor() {
+      return pinned?.restoreAnchor;
+    },
+    cancelReveal() {
+      if (pinned) pinned.restoreAnchor = undefined;
+    },
     beforeTextChange(span: HTMLElement) {
       if (!active && !dragging) return;
       const selection = document.getSelection();
@@ -340,6 +346,7 @@ export function createPdfSelection(
           page: message.page,
           seq: message.seq,
           raw: message.text,
+          restoreAnchor: page.container,
           revealAtTop: page.container.getBoundingClientRect().top,
         };
         redraw(page);
