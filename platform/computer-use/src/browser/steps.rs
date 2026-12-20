@@ -32,7 +32,7 @@ use maka_workspace_api::computer::{
 fn is_observation_independent(step: &Step) -> bool {
     matches!(
         step,
-        Step::EvalJs { .. } | Step::Wait { .. } | Step::Observe { .. }
+        Step::Navigate { .. } | Step::EvalJs { .. } | Step::Wait { .. } | Step::Observe { .. }
     )
 }
 
@@ -595,59 +595,68 @@ impl Batch {
         call: BrowserCall<'_>,
     ) -> Result<(), ToolError> {
         let watch = self.watch.as_mut().unwrap();
-        let view = watch.check(tab, rect.is_some()).await?;
         let proof = tab
             .origin_proof
             .clone()
             .ok_or_else(|| failed("Browser observation lacks its admitted document"))?;
         let document = proof.document_identity().frame_token();
-        let elements = if matches!(include, Include::Auto | Include::Both | Include::Dom) {
-            let Value::Array(rows) = tab.cua_dom_snapshot(&proof, call).await? else {
-                unreachable!()
+        let max_attempts = if rect.is_some() { 1 } else { 2 };
+        for attempt in 0..max_attempts {
+            let view = watch.check(tab, rect.is_some()).await?;
+            let elements = if matches!(include, Include::Auto | Include::Both | Include::Dom) {
+                let Value::Array(rows) = tab.cua_dom_snapshot(&proof, call).await? else {
+                    unreachable!()
+                };
+                rows
+            } else {
+                Vec::new()
             };
-            rows
-        } else {
-            Vec::new()
-        };
-        let frame = if matches!(include, Include::Auto | Include::Both | Include::Screenshot) {
-            let [x, y, width, height] = rect.unwrap_or([0., 0., view.width, view.height]);
-            if x < 0. || y < 0. || x + width > view.width || y + height > view.height {
-                return Err(failed("inspect rect is outside the viewport"));
+            let frame = if matches!(include, Include::Auto | Include::Both | Include::Screenshot) {
+                let [x, y, width, height] = rect.unwrap_or([0., 0., view.width, view.height]);
+                if x < 0. || y < 0. || x + width > view.width || y + height > view.height {
+                    return Err(failed("inspect rect is outside the viewport"));
+                }
+                let clip = BrowserScreenshotClip {
+                    x: x + view.x,
+                    y: y + view.y,
+                    width,
+                    height,
+                };
+                let image = tab
+                    .screenshot_data(
+                        BrowserScreenshotOptions {
+                            clip: Some(clip),
+                            full_page: None,
+                        },
+                        call.cancellation,
+                    )
+                    .await?;
+                json!({"width":width.round() as u32,"height":height.round() as u32,"image":image,"x":x,"y":y})
+            } else {
+                Value::Null
+            };
+            proof.check_current(tab).await?;
+            let after = watch.check(tab, false).await?;
+            if after != view {
+                if attempt + 1 < max_attempts {
+                    watch.reset_view(after);
+                    continue;
+                }
+                return Err(failed("Viewport changed during browser capture"));
             }
-            let clip = BrowserScreenshotClip {
-                x: x + view.x,
-                y: y + view.y,
-                width,
-                height,
-            };
-            let image = tab
-                .screenshot_data(
-                    BrowserScreenshotOptions {
-                        clip: Some(clip),
-                        full_page: None,
-                    },
-                    call.cancellation,
-                )
-                .await?;
-            json!({"width":width.round() as u32,"height":height.round() as u32,"image":image,"x":x,"y":y})
-        } else {
-            Value::Null
-        };
-        proof.check_current(tab).await?;
-        if watch.check(tab, false).await? != view {
-            return Err(failed("Viewport changed during browser capture"));
+            watch.reset_view(view.clone());
+            let id = uuid::Uuid::new_v4().to_string();
+            tab.observation = Some(Observation {
+                id: id.clone(),
+                document,
+                view,
+            });
+            self.observation = Some(id);
+            self.elements = elements;
+            self.frame = frame;
+            return Ok(());
         }
-        watch.reset_view(view.clone());
-        let id = uuid::Uuid::new_v4().to_string();
-        tab.observation = Some(Observation {
-            id: id.clone(),
-            document,
-            view,
-        });
-        self.observation = Some(id);
-        self.elements = elements;
-        self.frame = frame;
-        Ok(())
+        unreachable!()
     }
 }
 
@@ -804,7 +813,7 @@ mod tests {
     #[test]
     fn context_change_only_continues_into_observation_independent_steps() {
         let eval_after: Request = serde_json::from_str(
-            r#"{"steps":[{"op":"wait","ms":50},{"op":"eval_js","script":"document.title"},{"op":"observe","include":"dom"}]}"#,
+            r#"{"steps":[{"op":"navigate","url":"https://example.org"},{"op":"wait","ms":50},{"op":"eval_js","script":"document.title"},{"op":"observe","include":"dom"}]}"#,
         )
         .unwrap();
         assert!(can_continue_after_context_change(&eval_after));

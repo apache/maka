@@ -619,7 +619,19 @@ impl Browsers {
                 }
             }
         }
-        if matches.len() != 1 {
+        if matches.is_empty() {
+            let label = match &reference {
+                TabReference::Id(id) => {
+                    format!("Tab '{id}' not found; choose an exact ID from tabs.list")
+                }
+                TabReference::Url { url } => {
+                    format!("Tab with URL '{url}' not found; choose an exact ID from tabs.list")
+                }
+                TabReference::Mention { .. } => unreachable!(),
+            };
+            return Err(failed(label));
+        }
+        if matches.len() > 1 {
             return Err(failed(
                 crate::language::i18n_catalog::browser::tab_selection_ambiguous(language),
             ));
@@ -1293,6 +1305,7 @@ impl Tab {
                 if let Some(controller) = self.dialogs.as_mut() {
                     controller.close().await?;
                 }
+                self.cleanup_downloads().await?;
                 let socket = self
                     .connection
                     .as_mut()
