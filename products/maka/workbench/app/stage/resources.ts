@@ -74,6 +74,7 @@ import {
   type ReviewNote,
 } from '../reviewState';
 import { settingsValue } from '../settingsOperations';
+import { resolveTerminalFileTarget } from '../terminalLayout';
 import { completed, createTerminals, terminalRunning } from '../terminalState';
 import { errorText, UiError } from '../text';
 import {
@@ -1112,7 +1113,7 @@ export function createResources(
     )
       return;
     if (target.section === 'terminals') {
-      if (target.sessionId !== null) void terminals.closeAll(target.sessionId);
+      if (target.sessionId !== null) terminals.requestCloseAll(target.sessionId);
     } else removeSection(target.section);
   };
 
@@ -1169,6 +1170,13 @@ export function createResources(
         void closeTab({ sessionId: tab.sessionId, instance: tab.instance });
         return;
       }
+    } else if (current === 'terminals' && openSections().includes('terminals')) {
+      if (terminals.shells().length > 0 || terminals.starting()) {
+        terminals.requestClosePane();
+        return;
+      }
+      removeSection('terminals');
+      return;
     } else if (openSections().includes(current)) {
       closeSection({ sessionId: target.sessionId, section: current });
       return;
@@ -1497,11 +1505,81 @@ export function createResources(
       const section = active();
       return shown() && (section === 'terminals' || section === 'agent-terminals') ? section : null;
     },
+    keepAlive: () => shown() && openSections().includes('terminals'),
     empty: (id) => {
       if (session() === id) removeSection('terminals');
     },
     report: options.report,
   });
+
+  const encodeUtf8Base64 = (text: string): string => {
+    const bytes = new TextEncoder().encode(text);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
+    return btoa(binary);
+  };
+
+  const openTerminalFile = (
+    sessionId: string,
+    target: string,
+    cwd: string,
+    line?: number,
+    column?: number,
+  ) => {
+    if (!admits(sessionId)) return;
+    const resolved = resolveTerminalFileTarget(target, cwd, options.directory(sessionId));
+    if (!resolved) return;
+    const anchor: WorkspaceFileAnchor | undefined =
+      typeof line === 'number' && line >= 1
+        ? {
+            line: line - 1,
+            ...(typeof column === 'number' && column >= 1 ? { column: column - 1 } : {}),
+          }
+        : undefined;
+    if (resolved.kind === 'workspace') {
+      const path: WorkspacePath = { bytesBase64: encodeUtf8Base64(resolved.relativePath) };
+      openFile({
+        sessionId,
+        path,
+        parent: parentPathOf(path),
+        title: host.pathLabel(path),
+        ...(anchor ? { anchor } : {}),
+      });
+    } else {
+      openFile({
+        sessionId,
+        path: { absolute: resolved.absolutePath },
+        parent: null,
+        title: externalBasename(resolved.absolutePath),
+        ...(anchor ? { anchor } : {}),
+      });
+    }
+  };
+
+  const openShellInDir = (sessionId: string, cwd: string) => {
+    if (!admits(sessionId)) return;
+    inventory({ sessionId, kind: 'terminals' });
+    void terminals.openShellInDir(cwd);
+  };
+
+  const toggleTerminal = (sessionId: string) => {
+    if (!admits(sessionId)) return;
+    if (shown() && session() === sessionId && active() === 'terminals') {
+      const onlyTerminal =
+        openSections().length === 1 && openSections()[0] === 'terminals' && tabs().length === 0;
+      if (onlyTerminal) {
+        hide();
+        opener?.();
+      } else {
+        const cur = terminals.selected();
+        if (cur && !cur.agentOwned()) cur.focusRequested.set(true);
+      }
+      return;
+    }
+    inventory({ sessionId, kind: 'terminals' });
+    const cur = terminals.selected();
+    if (cur && !cur.agentOwned()) cur.focusRequested.set(true);
+  };
   const agentTerminals = computed(() => terminals.entries().toReversed());
   const showTerminal = (entry: ResourceUpdate) => {
     if (session() !== entry.sessionId || !admits(entry.sessionId)) return;
@@ -1628,6 +1706,9 @@ export function createResources(
     openAttachment,
     openMedia,
     openLink,
+    openTerminalFile,
+    openShellInDir,
+    toggleTerminal,
     openImageViewer,
     imageViewer,
     select,

@@ -4789,5 +4789,18 @@
   "Default: {name}": "デフォルト: {name}",
   "Paste invitation link or code": "招待リンクまたはコードを貼り付け",
   "e.g. {example}": "例: {example}",
-  "Optional · e.g. {example}": "任意 · 例: {example}"
+  "Optional · e.g. {example}": "任意 · 例: {example}",
+  "A command is still running in this terminal pane.": "このターミナルペインではコマンドが実行中です。",
+  "Close running terminal?": "実行中のターミナルを閉じますか？",
+  "Find in terminal": "ターミナル内を検索",
+  "No results": "一致なし",
+  "Open shell here": "このディレクトリでシェルを開く",
+  "Paste": "ペースト",
+  "Restart": "再起動",
+  "Restore Pane": "ペインを元に戻す",
+  "Scroll to bottom": "一番下へスクロール",
+  "Select All": "すべて選択",
+  "Split Down": "下に分割",
+  "Split Right": "右に分割",
+  "Zoom Pane": "ペインを拡大"
 }

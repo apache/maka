@@ -4789,5 +4789,18 @@
   "Default: {name}": "Default: {name}",
   "Paste invitation link or code": "Paste invitation link or code",
   "e.g. {example}": "e.g. {example}",
-  "Optional · e.g. {example}": "Optional · e.g. {example}"
+  "Optional · e.g. {example}": "Optional · e.g. {example}",
+  "A command is still running in this terminal pane.": "A command is still running in this terminal pane.",
+  "Close running terminal?": "Close running terminal?",
+  "Find in terminal": "Find in terminal",
+  "No results": "No results",
+  "Open shell here": "Open shell here",
+  "Paste": "Paste",
+  "Restart": "Restart",
+  "Restore Pane": "Restore Pane",
+  "Scroll to bottom": "Scroll to bottom",
+  "Select All": "Select All",
+  "Split Down": "Split Down",
+  "Split Right": "Split Right",
+  "Zoom Pane": "Zoom Pane"
 }

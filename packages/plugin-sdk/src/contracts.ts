@@ -86764,6 +86764,9 @@ export const contracts: {
                   },
                 ],
               },
+              cwd: {
+                type: ['string', 'null'],
+              },
             },
             required: ['sessionId'],
             title: 'TerminalStart',

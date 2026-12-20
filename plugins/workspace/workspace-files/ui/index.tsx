@@ -54,7 +54,10 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     prompt: (sessionId, action) => input()?.prompt?.(sessionId, action) ?? false,
     report: (reason) => input()?.report(reason),
   });
-  bindStageShortcuts(context.runtime, resources);
+  bindStageShortcuts(context.runtime, resources, {
+    active: () => !(input()?.blocked() ?? true),
+    sessionId: () => resources.sessionId() ?? input()?.sessions()[0] ?? null,
+  });
   const handle: WorkspaceViewHandle = {
     shown: resources.shown,
     fullscreen: resources.fullscreen,

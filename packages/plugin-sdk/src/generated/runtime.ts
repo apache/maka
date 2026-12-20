@@ -9416,6 +9416,7 @@ export interface TerminalStart {
    */
   command?: string | null;
   size?: TerminalSize | null;
+  cwd?: string | null;
 }
 export interface TerminalController {
   target: TerminalTarget;

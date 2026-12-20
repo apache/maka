@@ -4789,5 +4789,18 @@
   "Default: {name}": "기본값: {name}",
   "Paste invitation link or code": "초대 링크 또는 코드 붙여넣기",
   "e.g. {example}": "예: {example}",
-  "Optional · e.g. {example}": "선택 · 예: {example}"
+  "Optional · e.g. {example}": "선택 · 예: {example}",
+  "A command is still running in this terminal pane.": "이 터미널 창에서 명령이 아직 실행 중입니다.",
+  "Close running terminal?": "실행 중인 터미널을 닫을까요?",
+  "Find in terminal": "터미널에서 찾기",
+  "No results": "결과 없음",
+  "Open shell here": "이 디렉터리에서 셸 열기",
+  "Paste": "붙여넣기",
+  "Restart": "다시 시작",
+  "Restore Pane": "창 복원",
+  "Scroll to bottom": "맨 아래로 스크롤",
+  "Select All": "모두 선택",
+  "Split Down": "아래로 분할",
+  "Split Right": "오른쪽으로 분할",
+  "Zoom Pane": "창 확대"
 }

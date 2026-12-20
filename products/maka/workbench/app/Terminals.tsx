@@ -17,137 +17,632 @@
  * under the License.
  */
 
-import { appUpdater } from './appUpdater';
-import { tr } from './locale';
 import { computed, inputAction, List, Scroll, signal, Text, View } from 'nsh';
-import type { ResourceUpdate } from '../../../../packages/plugin-sdk/src/index.js';
-import { terminalRunning, terminalStatus, type TerminalsModel } from './terminalState';
+import type { QuoteRef, ResourceUpdate } from '../../../../packages/plugin-sdk/src/index.js';
+import { appUpdater } from './appUpdater';
 import { InlineCallout, RegionEmptyError } from './Feedback';
+import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { Icon } from './Icon';
+import { tr } from './locale';
 import { SettingsButton } from './SettingsPage';
+import { Terminal, type TerminalPaneActions } from './Terminal';
+import {
+  clampRatio,
+  formatShellLabel,
+  paneCount,
+  type LayoutNode,
+  type ShellTab,
+} from './terminalLayout';
+import { terminalRunning, terminalStatus, type TerminalsModel } from './terminalState';
 import {
   Button,
   C,
   captionTextStyle,
   codeTextStyle,
-  controlStyle,
   controlHoverStyle,
+  controlStyle,
+  fontWeights,
+  layered,
+  quietActiveStyle,
   quietFocusStyle,
+  quietHoverStyle,
   radius,
+  shortcut,
+  singleLineText,
   textTooltip,
 } from './ui';
 
 type TerminalRow = ReturnType<TerminalsModel['entries']>[number];
 
+function labelForRef(model: TerminalsModel, ref: string): { label: string; tooltip: string } {
+  const m = model.modelForRef(ref);
+  if (m) {
+    return formatShellLabel({
+      oscTitle: m.oscTitle(),
+      cwd: m.liveCwd(),
+      command: m.entry().result.cmd,
+    });
+  }
+  const row = model.shells().find((s) => s.value().result.ref === ref);
+  if (row) {
+    const res = row.value().result;
+    return formatShellLabel({ cwd: res.cwd, command: res.cmd });
+  }
+  return { label: tr('Terminal'), tooltip: tr('Terminal') };
+}
+
 export function PersonalTerminals(props: {
   model: TerminalsModel;
   cwd?: string;
-  open(entry: ResourceUpdate): void;
+  active: () => boolean;
+  openFile(target: string, cwd: string, line?: number, column?: number): void;
+  askAgent?(quote: QuoteRef): void;
 }) {
   const model = props.model;
-  const hasShell = () => model.shells().length > 0;
+  const tabs = model.shellTabs;
+  const currentTab = model.activeTab;
+  const hasTabs = () => tabs().length > 0;
+  const multiPane = () => {
+    const t = currentTab();
+    return t ? paneCount(t.root) > 1 : false;
+  };
+  const zoomed = () => Boolean(currentTab()?.zoomedRef);
+
   return (
-    <View testID="shell-strip" style={{ gap: 4, flexShrink: 0 }}>
-      <If
-        when={hasShell()}
-        else={
-          <If
-            when={!model.error() && !model.pending().length && model.opening()}
-            else={
-              <View style={{ gap: 8, paddingVertical: 16, alignItems: 'center' }}>
-                <Icon name="terminal" size={20} color={C.muted} />
-                <If when={props.cwd}>
-                  <Directory path={props.cwd!} />
-                </If>
-                <StartTerminal model={model} iconOnly={false} />
-              </View>
-            }
-          >
-            <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Starting shell…')}</Text>
-          </If>
-        }
-      >
-        <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center', flexShrink: 0 }}>
-          <Scroll horizontal focusable={false} style={{ flex: 1, minWidth: 0 }}>
-            <View style={{ flexDirection: 'row', gap: 4 }}>
-              <Each of={model.shells()} key={(row) => row.value().result.ref}>
-                {(row) => {
-                  const entry = () => row().value();
-                  const ref = entry().result.ref;
-                  const name = () => tr('Shell {number}', { number: String(row().number) });
-                  const selected = () => model.selectedShellRef() === ref;
-                  const busy = () => model.closingAll() || model.closing().has(ref);
-                  return (
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        borderRadius: radius(6),
-                        backgroundColor: selected() ? C.pressed : 'transparent',
-                      }}
-                    >
-                      <Button
-                        selected={selected()}
-                        disabled={busy()}
-                        accessibilityLabel={name()}
-                        onPress={() => props.open(entry())}
-                        style={{ paddingLeft: 8, paddingRight: 4, paddingVertical: 5 }}
-                        focusStyle={quietFocusStyle()}
-                      >
-                        <Text
-                          style={{ ...captionTextStyle, color: selected() ? C.text : C.secondary }}
-                        >
-                          {name()}
-                        </Text>
-                      </Button>
-                      <Button
-                        accessibilityLabel={tr('Close {name}', { name: name() })}
-                        tooltip={textTooltip(() => tr('Close {name}', { name: name() }))}
-                        disabled={busy()}
-                        onPress={inputAction(model.closeShell, {
-                          sessionId: entry().sessionId,
-                          ref,
-                        })}
+    <View testID="personal-terminals" style={{ flex: 1, minHeight: 0, gap: 6 }}>
+      {/* Compact secondary Shell tab strip + quick split/zoom controls */}
+      <View testID="shell-strip" style={{ gap: 4, flexShrink: 0 }}>
+        <If
+          when={hasTabs()}
+          else={
+            <If
+              when={!model.error() && !model.pending().length && model.opening()}
+              else={
+                <View style={{ gap: 8, paddingVertical: 20, alignItems: 'center' }}>
+                  <Icon name="terminal" size={20} color={C.muted} />
+                  <If when={props.cwd}>
+                    <Directory path={props.cwd!} />
+                  </If>
+                  <StartTerminal model={model} iconOnly={false} />
+                </View>
+              }
+            >
+              <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Starting shell…')}</Text>
+            </If>
+          }
+        >
+          <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center', flexShrink: 0 }}>
+            <Scroll horizontal focusable={false} style={{ flex: 1, minWidth: 0 }}>
+              <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
+                <Each of={tabs()} key={(tab) => tab.id}>
+                  {(tab) => {
+                    const selected = () => currentTab()?.id === tab().id;
+                    const info = () => labelForRef(model, tab().activeRef);
+                    const count = () => paneCount(tab().root);
+                    const busy = () => model.closingAll() || model.closing().has(tab().activeRef);
+                    return (
+                      <View
+                        testID={`shell-tab-${tab().id}`}
                         style={{
-                          width: 24,
-                          height: 24,
+                          height: 26,
+                          flexDirection: 'row',
                           alignItems: 'center',
-                          justifyContent: 'center',
-                          borderRadius: radius(4),
+                          borderRadius: radius(8),
+                          backgroundColor: selected() ? layered(C.card, 'selected') : 'transparent',
+                          borderWidth: 1,
+                          borderColor: selected() ? C.lineSoft : 'transparent',
                         }}
-                        hoverStyle={controlHoverStyle()}
-                        activeStyle={{ backgroundColor: C.pressed }}
-                        focusStyle={quietFocusStyle()}
                       >
-                        <Icon name="close" size={12} color={C.muted} />
-                      </Button>
-                    </View>
-                  );
+                        <Button
+                          selected={selected()}
+                          disabled={busy()}
+                          accessibilityLabel={info().label}
+                          tooltip={textTooltip(() => info().tooltip, 'bottom')}
+                          onPress={() => model.selectTab(tab().id)}
+                          style={{
+                            height: 24,
+                            paddingLeft: 8,
+                            paddingRight: 4,
+                            borderRadius: radius(7),
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 5,
+                            maxWidth: 210,
+                          }}
+                          hoverStyle={quietHoverStyle()}
+                          activeStyle={quietActiveStyle()}
+                          focusStyle={quietFocusStyle()}
+                        >
+                          <Icon name="terminal" size={12} color={selected() ? C.text : C.muted} />
+                          <Text
+                            style={[
+                              {
+                                ...captionTextStyle,
+                                color: selected() ? C.text : C.secondary,
+                                fontWeight: selected() ? fontWeights.medium : undefined,
+                                flexShrink: 1,
+                                minWidth: 0,
+                              },
+                              singleLineText,
+                            ]}
+                          >
+                            {info().label}
+                          </Text>
+                          <If when={count() > 1}>
+                            <Text
+                              style={{
+                                ...captionTextStyle,
+                                color: C.muted,
+                                fontVariant: ['tabular-nums'],
+                              }}
+                            >
+                              {String(count())}
+                            </Text>
+                          </If>
+                        </Button>
+                        <Button
+                          accessibilityLabel={tr('Close {name}', { name: info().label })}
+                          tooltip={textTooltip(
+                            () => tr('Close {name}', { name: info().label }),
+                            'bottom',
+                          )}
+                          disabled={busy()}
+                          onPress={() => model.requestCloseTab(tab().id)}
+                          style={{
+                            width: 22,
+                            height: 22,
+                            marginRight: 2,
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            borderRadius: radius(4),
+                          }}
+                          hoverStyle={controlHoverStyle()}
+                          activeStyle={{ backgroundColor: C.pressed }}
+                          focusStyle={quietFocusStyle()}
+                        >
+                          <Icon name="close" size={11} color={C.muted} />
+                        </Button>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
+            </Scroll>
+
+            {/* Compact split / zoom / new-shell utility cluster */}
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+              <Button
+                testID="terminal-split-right"
+                accessibilityLabel={tr('Split Right')}
+                tooltip={textTooltip(() => shortcut(tr('Split Right'), 'mod+d'), 'bottom')}
+                disabled={model.starting() || model.closingAll() || !model.known()}
+                onPress={() => void model.splitFocused('row')}
+                style={{
+                  width: 26,
+                  height: 26,
+                  borderRadius: radius(6),
+                  alignItems: 'center',
+                  justifyContent: 'center',
                 }}
-              </Each>
+                hoverStyle={quietHoverStyle()}
+                activeStyle={quietActiveStyle()}
+                focusStyle={quietFocusStyle()}
+              >
+                <Icon name="split" size={14} color={C.secondary} />
+              </Button>
+              <Button
+                testID="terminal-split-down"
+                accessibilityLabel={tr('Split Down')}
+                tooltip={textTooltip(() => shortcut(tr('Split Down'), 'shift+mod+d'), 'bottom')}
+                disabled={model.starting() || model.closingAll() || !model.known()}
+                onPress={() => void model.splitFocused('col')}
+                style={{
+                  width: 26,
+                  height: 26,
+                  borderRadius: radius(6),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+                hoverStyle={quietHoverStyle()}
+                activeStyle={quietActiveStyle()}
+                focusStyle={quietFocusStyle()}
+              >
+                <View style={{ transform: [{ rotate: '90deg' }] }}>
+                  <Icon name="split" size={14} color={C.secondary} />
+                </View>
+              </Button>
+              <If when={multiPane()}>
+                <Button
+                  testID="terminal-toggle-zoom"
+                  accessibilityLabel={zoomed() ? tr('Restore Pane') : tr('Zoom Pane')}
+                  tooltip={textTooltip(
+                    () =>
+                      shortcut(zoomed() ? tr('Restore Pane') : tr('Zoom Pane'), 'shift+mod+enter'),
+                    'bottom',
+                  )}
+                  onPress={() => model.toggleZoom()}
+                  style={{
+                    width: 26,
+                    height: 26,
+                    borderRadius: radius(6),
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    backgroundColor: zoomed() ? layered(C.card, 'selected') : 'transparent',
+                  }}
+                  hoverStyle={quietHoverStyle()}
+                  activeStyle={quietActiveStyle()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Icon
+                    name={zoomed() ? 'minimize' : 'expand'}
+                    size={13}
+                    color={zoomed() ? C.text : C.secondary}
+                  />
+                </Button>
+              </If>
+              <StartTerminal model={model} iconOnly />
             </View>
-          </Scroll>
-          <StartTerminal model={model} iconOnly />
+          </View>
+        </If>
+
+        <If
+          when={
+            (!appUpdater.isInstalling() && Boolean(model.error())) ||
+            (model.known() && model.pending().length > 0)
+          }
+        >
+          <InlineCallout
+            tone={!appUpdater.isInstalling() && model.error() ? 'danger' : 'info'}
+            message={
+              (!appUpdater.isInstalling() && model.error()) ||
+              tr('Checking terminal command status…')
+            }
+          />
+        </If>
+      </View>
+
+      {/* Active shell tab's binary split layout */}
+      <Each of={tabs()} key={(tab) => tab.id}>
+        {(tab) => {
+          const tabVisible = () => props.active() && currentTab()?.id === tab().id;
+          return (
+            <View
+              style={{
+                flex: 1,
+                minHeight: 0,
+                display: tabVisible() ? 'flex' : 'none',
+              }}
+            >
+              <ShellTabBody
+                model={model}
+                tab={tab}
+                active={tabVisible}
+                openFile={props.openFile}
+                askAgent={props.askAgent}
+              />
+            </View>
+          );
+        }}
+      </Each>
+    </View>
+  );
+}
+
+/** Unified confirmation dialog shared by Cmd+W, pane ×, secondary Shell tab ×, and Stage top-bar Close Terminal. */
+export function TerminalCloseConfirmDialog(props: { model: TerminalsModel }) {
+  const model = props.model;
+  return (
+    <If when={Boolean(model.pendingCloseConfirm())}>
+      <ModalDialog size="alert" onCancel={model.cancelPendingClose}>
+        <DialogHeader
+          title={tr('Close running terminal?')}
+          detail={tr('A command is still running in this terminal pane.')}
+        />
+        <DialogFooter>
+          <SettingsButton
+            label={tr('Cancel')}
+            tone="quiet"
+            autoFocus
+            onPress={model.cancelPendingClose}
+          />
+          <SettingsButton label={tr('Close')} tone="danger" onPress={model.confirmPendingClose} />
+        </DialogFooter>
+      </ModalDialog>
+    </If>
+  );
+}
+
+function ShellTabBody(props: {
+  model: TerminalsModel;
+  tab: () => ShellTab;
+  active: () => boolean;
+  openFile(target: string, cwd: string, line?: number, column?: number): void;
+  askAgent?(quote: QuoteRef): void;
+}) {
+  const multi = () => paneCount(props.tab().root) > 1;
+  return (
+    <If
+      when={Boolean(props.tab().zoomedRef)}
+      else={
+        <SplitNodeView
+          model={props.model}
+          tabId={props.tab().id}
+          node={() => props.tab().root}
+          activeRef={() => props.tab().activeRef}
+          multiPane={multi}
+          zoomed={() => false}
+          active={props.active}
+          openFile={props.openFile}
+          askAgent={props.askAgent}
+        />
+      }
+    >
+      <PaneLeafView
+        model={props.model}
+        refId={props.tab().zoomedRef!}
+        focused={() => true}
+        multiPane={multi}
+        zoomed={() => true}
+        active={props.active}
+        openFile={props.openFile}
+        askAgent={props.askAgent}
+      />
+    </If>
+  );
+}
+
+function SplitNodeView(props: {
+  model: TerminalsModel;
+  tabId: string;
+  node: () => LayoutNode;
+  activeRef: () => string;
+  multiPane: () => boolean;
+  zoomed: () => boolean;
+  active: () => boolean;
+  openFile(target: string, cwd: string, line?: number, column?: number): void;
+  askAgent?(quote: QuoteRef): void;
+}) {
+  const containerSize = signal({ w: 0, h: 0 });
+  const dragging = signal<{
+    splitId: string;
+    direction: 'row' | 'col';
+    startPos: number;
+    startRatio: number;
+  } | null>(null);
+  let lastDividerPress = 0;
+
+  return (
+    <If
+      when={props.node().kind === 'split'}
+      else={
+        <PaneLeafView
+          model={props.model}
+          refId={(props.node() as Extract<LayoutNode, { kind: 'pane' }>).ref}
+          focused={() =>
+            props.activeRef() === (props.node() as Extract<LayoutNode, { kind: 'pane' }>).ref
+          }
+          multiPane={props.multiPane}
+          zoomed={props.zoomed}
+          active={props.active}
+          openFile={props.openFile}
+          askAgent={props.askAgent}
+        />
+      }
+    >
+      {(() => {
+        const splitNode = () => props.node() as Extract<LayoutNode, { kind: 'split' }>;
+        const isRow = () => splitNode().direction === 'row';
+        const ratio = () => splitNode().ratio;
+        const onMove = (pageX: number, pageY: number) => {
+          const d = dragging();
+          if (!d) return;
+          const total = d.direction === 'row' ? containerSize().w : containerSize().h;
+          if (total <= 1) return;
+          const cur = d.direction === 'row' ? pageX : pageY;
+          const next = clampRatio(d.startRatio + (cur - d.startPos) / total);
+          props.model.updateSplitRatio(props.tabId, d.splitId, next);
+        };
+        return (
+          <View
+            onLayout={({ bounds }) => {
+              containerSize.set({ w: bounds.size.width, h: bounds.size.height });
+            }}
+            onMouseMove={(e) => {
+              if (dragging()) onMove(e.pagePosition.x, e.pagePosition.y);
+            }}
+            onMouseUp={() => {
+              if (dragging()) dragging.set(null);
+            }}
+            onTouchMove={(e) => {
+              if (!dragging()) return;
+              const pt = e.touches[0];
+              if (pt) onMove(pt.pageX, pt.pageY);
+            }}
+            onTouchEnd={() => {
+              if (dragging()) dragging.set(null);
+            }}
+            onTouchCancel={() => {
+              if (dragging()) dragging.set(null);
+            }}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              minHeight: 0,
+              flexDirection: isRow() ? 'row' : 'column',
+            }}
+          >
+            <View style={{ flex: ratio(), minWidth: 0, minHeight: 0 }}>
+              <SplitNodeView
+                model={props.model}
+                tabId={props.tabId}
+                node={() => splitNode().first}
+                activeRef={props.activeRef}
+                multiPane={props.multiPane}
+                zoomed={props.zoomed}
+                active={props.active}
+                openFile={props.openFile}
+                askAgent={props.askAgent}
+              />
+            </View>
+            {/* Draggable split divider (1px hairline centered in an 8pt hit target) */}
+            <View
+              testID={`terminal-split-divider-${splitNode().id}`}
+              onPressDown={(e) => {
+                const s = splitNode();
+                const now = Date.now();
+                if (now - lastDividerPress < 340) {
+                  lastDividerPress = 0;
+                  props.model.updateSplitRatio(props.tabId, s.id, 0.5);
+                  return;
+                }
+                lastDividerPress = now;
+                dragging.set({
+                  splitId: s.id,
+                  direction: s.direction,
+                  startPos: s.direction === 'row' ? e.pagePosition.x : e.pagePosition.y,
+                  startRatio: s.ratio,
+                });
+              }}
+              style={{
+                width: isRow() ? 8 : '100%',
+                height: isRow() ? '100%' : 8,
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+                cursor: isRow() ? 'col-resize' : 'row-resize',
+              }}
+            >
+              <View
+                style={{
+                  width: isRow() ? 1 : '100%',
+                  height: isRow() ? '100%' : 1,
+                  backgroundColor: dragging() ? C.accent : C.line,
+                }}
+              />
+            </View>
+            <View style={{ flex: 1 - ratio(), minWidth: 0, minHeight: 0 }}>
+              <SplitNodeView
+                model={props.model}
+                tabId={props.tabId}
+                node={() => splitNode().second}
+                activeRef={props.activeRef}
+                multiPane={props.multiPane}
+                zoomed={props.zoomed}
+                active={props.active}
+                openFile={props.openFile}
+                askAgent={props.askAgent}
+              />
+            </View>
+          </View>
+        );
+      })()}
+    </If>
+  );
+}
+
+function PaneLeafView(props: {
+  model: TerminalsModel;
+  refId: string;
+  focused: () => boolean;
+  multiPane: () => boolean;
+  zoomed: () => boolean;
+  active: () => boolean;
+  openFile(target: string, cwd: string, line?: number, column?: number): void;
+  askAgent?(quote: QuoteRef): void;
+}) {
+  const paneModel = computed(() => props.model.modelForRef(props.refId));
+  const info = () => labelForRef(props.model, props.refId);
+  const actions: TerminalPaneActions = {
+    fontSize: props.model.fontSize,
+    optionAsAlt: props.model.optionAsAlt,
+    zoomIn: props.model.zoomIn,
+    zoomOut: props.model.zoomOut,
+    resetZoom: props.model.resetZoom,
+    split: (dir) => {
+      props.model.focusPane(props.refId, false);
+      void props.model.splitFocused(dir);
+    },
+    newTab: () => void props.model.start(),
+    closePane: () => {
+      props.model.requestClosePane(props.refId);
+    },
+    restartPane: () => void props.model.restartShell(props.refId),
+    toggleZoom: () => props.model.toggleZoom(props.refId),
+    isMultiPane: props.multiPane,
+    isZoomed: props.zoomed,
+    moveFocus: (dir) => props.model.moveFocus(dir),
+    onFocusPane: () => props.model.focusPane(props.refId, false),
+    openFile: props.openFile,
+    askAgent: props.askAgent,
+  };
+
+  return (
+    <View style={{ flex: 1, minWidth: 0, minHeight: 0, gap: 4 }}>
+      <If when={props.multiPane()}>
+        <View
+          style={{
+            height: 22,
+            flexDirection: 'row',
+            alignItems: 'center',
+            paddingHorizontal: 6,
+            gap: 6,
+            flexShrink: 0,
+            opacity: props.focused() ? 1 : 0.72,
+          }}
+        >
+          <View
+            style={{
+              width: 5,
+              height: 5,
+              borderRadius: 3,
+              backgroundColor: props.focused() ? C.accent : C.line,
+            }}
+          />
+          <Text
+            tooltip={textTooltip(() => info().tooltip, 'bottom')}
+            style={[
+              {
+                ...captionTextStyle,
+                flex: 1,
+                minWidth: 0,
+                color: props.focused() ? C.text : C.muted,
+                fontWeight: props.focused() ? fontWeights.medium : undefined,
+              },
+              singleLineText,
+            ]}
+          >
+            {info().label}
+          </Text>
+          <Button
+            accessibilityLabel={tr('Close {name}', { name: info().label })}
+            tooltip={textTooltip(() => shortcut(tr('Close'), 'mod+w'), 'bottom')}
+            onPress={() => actions.closePane()}
+            style={{
+              width: 20,
+              height: 20,
+              borderRadius: radius(4),
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+            hoverStyle={quietHoverStyle()}
+            activeStyle={quietActiveStyle()}
+            focusStyle={quietFocusStyle()}
+          >
+            <Icon name="close" size={11} color={C.muted} />
+          </Button>
         </View>
       </If>
-      <If
-        when={
-          (!appUpdater.isInstalling() && Boolean(model.error())) ||
-          (model.known() && model.pending().length > 0)
-        }
-      >
-        <InlineCallout
-          tone={!appUpdater.isInstalling() && model.error() ? 'danger' : 'info'}
-          message={
-            (!appUpdater.isInstalling() && model.error()) || tr('Checking terminal command status…')
-          }
-          action={
-            !appUpdater.isInstalling() && model.error()
-              ? { label: tr('Refresh'), onPress: inputAction(model.refresh, null) }
-              : undefined
-          }
-        />
-      </If>
+      <Each of={paneModel() ? [paneModel()!] : []} key={(m) => m.target.ref}>
+        {(item) => (
+          <Terminal
+            model={item()}
+            back={props.model.clearAgent}
+            active={props.active}
+            dimmed={() => props.multiPane() && !props.focused() && !props.zoomed()}
+            actions={actions}
+          />
+        )}
+      </Each>
     </View>
   );
 }
@@ -156,10 +651,7 @@ function Directory(props: { path: string }) {
   return (
     <Text
       tooltip={textTooltip(() => props.path)}
-      style={[
-        { ...codeTextStyle, maxWidth: '100%', color: C.muted },
-        { numberOfLines: 1, textOverflow: 'ellipsis' },
-      ]}
+      style={[{ ...codeTextStyle, maxWidth: '100%', color: C.muted }, singleLineText]}
     >
       {props.path}
     </Text>
@@ -188,6 +680,7 @@ export function AgentTerminals(props: {
   running: readonly TerminalRow[];
   finished: readonly TerminalRow[];
   open(entry: ResourceUpdate): void;
+  openShellInDir?(cwd: string): void;
 }) {
   const expanded = signal(false);
   type Item = { kind: 'finished' } | { kind: 'entry'; row: TerminalRow };
@@ -199,11 +692,7 @@ export function AgentTerminals(props: {
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 4 }}>
       <If when={!appUpdater.isInstalling() && Boolean(props.model.error()) && items().length > 0}>
-        <InlineCallout
-          tone="danger"
-          message={props.model.error()}
-          action={{ label: tr('Refresh'), onPress: inputAction(props.model.refresh, null) }}
-        />
+        <InlineCallout tone="danger" message={props.model.error()} />
       </If>
       <If
         when={!appUpdater.isInstalling() && Boolean(props.model.error()) && items().length === 0}
@@ -244,7 +733,13 @@ export function AgentTerminals(props: {
                       </Text>
                     </Button>
                   );
-                return <AgentTerminalRow entry={current.row.value()} open={props.open} />;
+                return (
+                  <AgentTerminalRow
+                    entry={current.row.value()}
+                    open={props.open}
+                    openShellInDir={props.openShellInDir}
+                  />
+                );
               }}
             </List>
           </>
@@ -262,34 +757,70 @@ export function AgentTerminals(props: {
   );
 }
 
-function AgentTerminalRow(props: { entry: ResourceUpdate; open(entry: ResourceUpdate): void }) {
+function AgentTerminalRow(props: {
+  entry: ResourceUpdate;
+  open(entry: ResourceUpdate): void;
+  openShellInDir?(cwd: string): void;
+}) {
   const result = () => props.entry.result;
   const title = () => result().cmd || tr('Terminal');
+  const cwd = () => result().cwd?.trim() || '';
   return (
-    <Button
-      onPress={inputAction(props.open, props.entry)}
-      accessibilityLabel={tr('Open terminal {name}', { name: title() })}
-      tooltip={textTooltip(title)}
+    <View
       style={{
-        ...controlStyle(),
-        borderRadius: radius(8),
-        minHeight: 48,
         flexDirection: 'row',
         alignItems: 'center',
-        gap: 8,
+        gap: 4,
       }}
-      focusStyle={quietFocusStyle()}
     >
-      <Icon name="terminal" size={16} color={C.secondary} />
-      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <Text style={[{ ...codeTextStyle, color: C.text }, { numberOfLines: 1 }]}>{title()}</Text>
-        <Text
-          style={{ ...captionTextStyle, color: terminalRunning(props.entry) ? C.text : C.muted }}
+      <Button
+        onPress={inputAction(props.open, props.entry)}
+        accessibilityLabel={tr('Open terminal {name}', { name: title() })}
+        tooltip={textTooltip(title)}
+        style={{
+          ...controlStyle(),
+          flex: 1,
+          minWidth: 0,
+          borderRadius: radius(8),
+          minHeight: 48,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+        }}
+        focusStyle={quietFocusStyle()}
+      >
+        <Icon name="terminal" size={16} color={C.secondary} />
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text style={[{ ...codeTextStyle, color: C.text }, singleLineText]}>{title()}</Text>
+          <Text
+            style={{ ...captionTextStyle, color: terminalRunning(props.entry) ? C.text : C.muted }}
+          >
+            {terminalStatus(result().status)}
+          </Text>
+        </View>
+        <Icon name="right" size={14} color={C.muted} />
+      </Button>
+      <If when={Boolean(props.openShellInDir && cwd())}>
+        <Button
+          testID="agent-terminal-open-shell"
+          accessibilityLabel={tr('Open shell here')}
+          tooltip={textTooltip(() => `${tr('Open shell here')}\n${cwd()}`, 'bottom')}
+          onPress={() => props.openShellInDir?.(cwd())}
+          style={{
+            width: 28,
+            height: 28,
+            borderRadius: radius(6),
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexShrink: 0,
+          }}
+          hoverStyle={quietHoverStyle()}
+          activeStyle={quietActiveStyle()}
+          focusStyle={quietFocusStyle()}
         >
-          {terminalStatus(result().status)}
-        </Text>
-      </View>
-      <Icon name="right" size={14} color={C.muted} />
-    </Button>
+          <Icon name="folderOpen" size={14} color={C.muted} />
+        </Button>
+      </If>
+    </View>
   );
 }
