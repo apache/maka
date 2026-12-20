@@ -225,7 +225,25 @@ test('plain text closes bold text before a link or image label', () => {
   const url = 'https://example.org/api';
   assert.equal(markdownToPlainText(`**Related (**[API](${url}))`), `Related (API (${url}))`);
   assert.equal(markdownToPlainText('__See (__![logo](logo.png))'), 'See (logo)');
+  assert.equal(
+    markdownToPlainText('__Open app_config (__![icon](img.png))'),
+    'Open app_config (icon)',
+  );
+  assert.equal(
+    markdownToPlainText(`关联：**参考 [v2](manual) (**[API](${url}))`),
+    `关联：参考 v2 (API (${url}))`,
+  );
   assert.equal(markdownToPlainText('**[**API**](api.md) and **CLI****'), 'API and CLI');
+});
+
+test('strong markers around links keep literal labels, paths and URL characters', () => {
+  const url = 'https://example.org/__docs';
+  assert.equal(
+    markdownToPlainText(`[__](${url}) and (__[guide](local.md)__)`),
+    `__ (${url}) and (guide)`,
+  );
+  assert.equal(markdownToPlainText('Check **/*.md (**[docs](local.md)**)'), 'Check **/*.md (docs)');
+  assert.equal(markdownToPlainText('Read (**[**API**](local.md)**)'), 'Read (API)');
 });
 
 test('strong markers in a link label cannot consume the destination', () => {

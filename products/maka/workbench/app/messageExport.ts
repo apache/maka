@@ -332,9 +332,23 @@ function stripInlineMarkdown(raw: string): string {
   }
 
   text = text.replace(LITERAL_STRONG_MARKER_RE, literal);
-  // In **Related (**[API](docs)), dropping the link brackets first turns a closer into an opener.
-  text = text.replace(/(?<!\S)\*\*(?=\S)([^*\[\]]*\p{Ps})\*\*(?=!?\[)/gu, '$1');
-  text = text.replace(/(?<!\S)__(?=\S)([^_\[\]]*\p{Ps})__(?=!?\[)/gu, '$1');
+  text = text.replace(/(?<=\[)(?:\*\*|__)(?=\]\()/g, literal);
+  // In **Related (**[API](docs)), dropping the brackets turns a closer into an opener.
+  // Keep links opaque while pairing these markers so a URL like /__docs cannot open a pair.
+  if (/\p{Ps}(?:\*\*|__)(?=!?\[)/u.test(text)) {
+    const links: string[] = [];
+    const token = '[' + open + ']';
+    text = text.replace(/!?\[[^\]]*\]\([^)]+\)/g, (link) => {
+      links.push(link);
+      return token;
+    });
+    text = text.replace(
+      /(?<=^|[\s\p{P}])(?<![*_])(\*\*|__)(?!\s|\/\*)((?:(?!\1).)*\p{Ps})\1(?=\[)/gu,
+      '$2',
+    );
+    let next = 0;
+    text = text.replaceAll(token, () => links[next++]!);
+  }
   const literalUrl = (url: string) => url.replace(/[*_~]+/g, literal);
   text = text.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m, alt: string, url: string) => {
     const cleanAlt = alt.trim();
