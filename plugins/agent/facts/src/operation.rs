@@ -27,6 +27,29 @@ pub type RecordedOperationReply = OperationReply<RecordedOperationResult>;
 pub type RecordedReceipt = Receipt<RecordedOperationResult>;
 pub type RecordedOutcome = OperationOutcome<RecordedOperationResult>;
 
+pub const NOT_RECORDED_DIAGNOSTIC: &str = "No operation receipt was recorded.";
+pub const UNRESOLVED_DIAGNOSTIC: &str = "Operation outcome is unresolved.";
+pub const NOT_EXECUTED_DIAGNOSTIC: &str = "Operation was not executed before start.";
+
+pub enum OperationDisplay<'a, R> {
+    Result(&'a R),
+    Diagnostic(&'a str),
+}
+
+pub fn display_outcome<R>(reply: &OperationReply<R>) -> OperationDisplay<'_, R> {
+    use OperationDisplay::{Diagnostic, Result};
+    match &reply.receipt {
+        Receipt::NotRecorded => Diagnostic(NOT_RECORDED_DIAGNOSTIC),
+        Receipt::Unavailable { diagnostic } => Diagnostic(diagnostic),
+        Receipt::Recorded { outcome, .. } => match outcome {
+            OperationOutcome::Unresolved => Diagnostic(UNRESOLVED_DIAGNOSTIC),
+            OperationOutcome::NotExecuted { .. } => Diagnostic(NOT_EXECUTED_DIAGNOSTIC),
+            OperationOutcome::Unknown { diagnostic } => Diagnostic(diagnostic),
+            OperationOutcome::Returned { result } => Result(result),
+        },
+    }
+}
+
 pub fn recorded_settlement(
     reply: &RecordedOperationReply,
 ) -> Option<crate::tool_call::ToolSettlement> {

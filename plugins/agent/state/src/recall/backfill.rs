@@ -21,7 +21,9 @@ use super::{
     index::Postings,
     *,
 };
+use crate::cold_archive::{DecodedArchive, decode_archive, rebuild_frozen_recall};
 use rusqlite::{OptionalExtension, params};
+use std::sync::Arc;
 
 pub(crate) fn initialize(c: &Connection) -> Result<(), StoreError> {
     if !pending(c)? {
@@ -47,7 +49,12 @@ pub(super) fn index_missing(
            WHERE id=?1 AND internal=0 AND NOT EXISTS (SELECT 1 FROM agent_recall_meta WHERE id=d.id)"#)?;
     for (&id, slot) in ids.iter().zip(slots) {
         if let Some(conv) = missing.query_row([id], |r| r.get(0)).optional()? {
-            let p = Postings::new(id, &slot.body, conv);
+            let p = Postings::new(
+                id,
+                &slot.body,
+                &serde_json::from_str::<Vec<FieldSpan>>(&slot.fields_json)?,
+                conv,
+            )?;
             if p.insert_meta(c)? {
                 p.insert_terms(c)?;
             }
@@ -117,7 +124,12 @@ impl Query for ReadPage {
                 let conv: bool = row.get(2)?;
                 let slot = reader.slot(c, id, row.get(1)?)?;
                 if row.get::<_, bool>(3)? {
-                    page.postings.push(Postings::new(key, &slot.body, conv));
+                    page.postings.push(Postings::new(
+                        key,
+                        &slot.body,
+                        &serde_json::from_str::<Vec<FieldSpan>>(&slot.fields_json)?,
+                        conv,
+                    )?);
                 }
                 let group = &mut groups[usize::from(conv)];
                 group.0.push((id, key));
@@ -144,32 +156,19 @@ impl Query for ReadPage {
         }
         for (ns, mut messages) in conversations {
             while !messages.is_empty() {
-                let mut slots = vec![];
-                let mut ids = vec![];
-                let mut bytes = 0;
-                // Session retirement releases runs in ascending order. The shared block's FK
-                // must outlive every message pointing at it.
-                let mut run = String::new();
+                let mut pack = blocks::Pack::default();
                 while let Some((_, _, _, slot)) = messages.last() {
-                    let size =
-                        slot.body.len() + slot.references_json.len() + slot.fields_json.len();
-                    if !slots.is_empty()
-                        && (slots.len() == blocks::BLOCK_MAX_MESSAGES
-                            || bytes + size > blocks::BLOCK_TARGET_RAW_BYTES)
-                    {
+                    if pack.full(slot) {
                         break;
                     }
                     let (block, id, owner, slot) = messages.pop().expect("nonempty group");
-                    run = run.max(owner);
-                    bytes += size;
-                    slots.push(slot);
-                    ids.push((block, id));
+                    pack.push((block, id), &owner, slot);
                 }
                 page.parts.push(Part {
                     ns,
-                    run,
-                    ids,
-                    encoded: blocks::encode_slots(&slots)?,
+                    run: pack.run,
+                    ids: pack.ids,
+                    encoded: blocks::encode_slots(&pack.slots)?,
                 });
             }
         }
@@ -236,11 +235,11 @@ impl Statement for Page {
             }
             let mut loose = vec![];
             for id in &self.loose {
-                if let Some((body, conv)) = c.prepare_cached(
-                    r#"SELECT maka_content_text(body,body_encoding),role IN ('"user"','"assistant"','"failure"')
+                if let Some((body, fields, conv)) = c.prepare_cached(
+                    r#"SELECT maka_content_text(body,body_encoding),maka_content_text(fields_json,fields_encoding),role IN ('"user"','"assistant"','"failure"')
                        FROM agent_recall_messages WHERE id=? AND block_id IS NULL"#)?
-                    .query_row([id], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))).optional()? {
-                    loose.push(Postings::new(*id,&body,conv));
+                    .query_row([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?))).optional()? {
+                    loose.push(Postings::new(*id,&body,&serde_json::from_str::<Vec<FieldSpan>>(&fields)?,conv)?);
                 }
             }
             for p in &loose {
@@ -271,10 +270,248 @@ impl Statement for Page {
     }
 }
 
+struct ReadStagePage;
+
+struct StagePage<T> {
+    cursor: i64,
+    namespace: Option<StageNamespace<T>>,
+}
+
+struct StageNamespace<T> {
+    id: i64,
+    owner: String,
+    session: String,
+    work: StageWork<T>,
+}
+
+enum StageWork<T> {
+    Skip,
+    Hot,
+    Cold {
+        archived_at: i64,
+        tail: i64,
+        digest: Vec<u8>,
+        archive: T,
+    },
+}
+
+impl Query for ReadStagePage {
+    type Output = Option<StagePage<Vec<u8>>>;
+
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let Some((cursor, last)) = c
+            .prepare_cached(
+                "SELECT namespace_cursor,last_namespace FROM agent_recall_stage_backfill",
+            )?
+            .query_row([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let namespace = c.prepare_cached(
+            r#"SELECT n.id,n.owner,n.session,a.archived_at_ms,a.tail_sequence,a.tail_prefix_digest,a.recall_slimmed,
+                      COALESCE(rh.sequence,0),
+                      EXISTS(SELECT 1 FROM agent_recall_messages d WHERE d.namespace_id=n.id
+                             AND (d.role IN ('"tool_result"','"tool_call"') OR
+                                  (d.internal=1 AND d.role NOT IN ('"assistant"','"failure"','"user"')))),
+                      EXISTS(SELECT 1 FROM agent_session_history h INDEXED BY agent_session_history_tool
+                             WHERE h.namespace_id=n.id AND h.tool_use_id IS NOT NULL),
+                      COALESCE((SELECT MAX(h.sequence) FROM agent_session_history h WHERE h.namespace_id=n.id),0)
+               FROM agent_namespaces n
+               LEFT JOIN agent_session_archives a ON a.namespace_id=n.id
+               LEFT JOIN agent_recall_heads rh ON rh.owner=n.owner AND rh.session=n.session
+               WHERE n.id>?1 AND n.id<=?2 ORDER BY n.id LIMIT 1"#,
+        )?.query_row([cursor,last], |r| {
+            Ok((r.get::<_, i64>(0)?,r.get::<_, String>(1)?,r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?, r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<Vec<u8>>>(5)?, r.get::<_, Option<bool>>(6)?,
+                r.get::<_, i64>(7)?, r.get::<_, bool>(8)?, r.get::<_, bool>(9)?, r.get::<_, i64>(10)?))
+        }).optional()?;
+        let namespace = if let Some((
+            id,
+            owner,
+            session,
+            archived_at,
+            tail,
+            digest,
+            slimmed,
+            head,
+            traces,
+            tools,
+            latest,
+        )) = namespace
+        {
+            let work = match (archived_at, tail, digest, slimmed) {
+                (Some(archived_at), Some(tail), Some(digest), Some(false))
+                    if traces || tail != head =>
+                {
+                    let archive = c
+                        .prepare_cached(
+                            "SELECT payload FROM agent_session_archives WHERE namespace_id=?",
+                        )?
+                        .query_row([id], |r| r.get(0))?;
+                    StageWork::Cold {
+                        archived_at,
+                        tail,
+                        digest,
+                        archive,
+                    }
+                }
+                (None, _, _, _) if traces || tools || latest != head => StageWork::Hot,
+                _ => StageWork::Skip,
+            };
+            Some(StageNamespace {
+                id,
+                owner,
+                session,
+                work,
+            })
+        } else {
+            None
+        };
+        Ok(Some(StagePage { cursor, namespace }))
+    }
+}
+
+impl StagePage<Vec<u8>> {
+    async fn decode(self) -> Result<StagePage<DecodedArchive>, StoreError> {
+        let namespace = if let Some(StageNamespace {
+            id,
+            owner,
+            session,
+            work,
+        }) = self.namespace
+        {
+            let work = match work {
+                StageWork::Skip => StageWork::Skip,
+                StageWork::Hot => StageWork::Hot,
+                StageWork::Cold {
+                    archived_at,
+                    tail,
+                    digest,
+                    archive,
+                } => {
+                    let archive = tokio::task::spawn_blocking(move || decode_archive(&archive))
+                        .await
+                        .map_err(|error| {
+                            invalid(format!("Recall archive decode task failed: {error}"))
+                        })??;
+                    StageWork::Cold {
+                        archived_at,
+                        tail,
+                        digest,
+                        archive,
+                    }
+                }
+            };
+            Some(StageNamespace {
+                id,
+                owner,
+                session,
+                work,
+            })
+        } else {
+            None
+        };
+        Ok(StagePage {
+            cursor: self.cursor,
+            namespace,
+        })
+    }
+}
+
+struct CommitStagePage(Arc<StagePage<DecodedArchive>>);
+
+impl Statement for CommitStagePage {
+    type Value = Arc<StagePage<DecodedArchive>>;
+    type Output = ();
+
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        Ok(Prepared {
+            changed: self.0.is_current(c)?,
+            value: Arc::clone(&self.0),
+            notification: Notification::NONE,
+        })
+    }
+
+    fn finalize_batch(page: &mut Self::Value, c: &Connection) -> Result<(), StoreError> {
+        page.apply(c)
+    }
+
+    fn committed(_: Self::Value) {}
+
+    fn isolated_rejection(_: &StoreError) -> bool {
+        false
+    }
+}
+
+impl StagePage<DecodedArchive> {
+    fn is_current(&self, c: &Connection) -> Result<bool, StoreError> {
+        Ok(c.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM agent_recall_stage_backfill WHERE namespace_cursor=?)",
+        )?
+        .query_row([self.cursor], |r| r.get(0))?)
+    }
+
+    fn apply(&self, c: &Connection) -> Result<(), StoreError> {
+        if !self.is_current(c)? {
+            return Ok(());
+        }
+        let Some(StageNamespace {
+            id,
+            owner,
+            session,
+            work,
+        }) = &self.namespace
+        else {
+            c.execute("DELETE FROM agent_recall_stage_backfill", [])?;
+            return Ok(());
+        };
+        match work {
+            StageWork::Skip => {}
+            StageWork::Hot => {
+                if crate::cold_archive::is_archived_sync(c, owner, session)? {
+                    return Ok(());
+                }
+                if crate::namespace::find_id(c, owner, session)?
+                    .is_some_and(|ns| ns.as_i64() == *id)
+                {
+                    index::rebuild_deferred_session(c, *id, owner, session, true)?;
+                }
+            }
+            StageWork::Cold {
+                archived_at,
+                tail,
+                digest,
+                archive,
+            } => {
+                let same: bool = c
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM agent_session_archives
+                      WHERE namespace_id=?1 AND archived_at_ms=?2 AND tail_sequence=?3
+                        AND tail_prefix_digest=?4 AND recall_slimmed=0)",
+                    )?
+                    .query_row(params![id, archived_at, tail, digest], |r| r.get(0))?;
+                if !same {
+                    return Ok(());
+                }
+                rebuild_frozen_recall(c, *id, owner, session, archive)?;
+            }
+        }
+        c.prepare_cached("UPDATE agent_recall_stage_backfill SET namespace_cursor=?")?
+            .execute([id])?;
+        Ok(())
+    }
+}
+
 pub async fn backfill_step(data: &DataWriter) -> Result<bool, StoreError> {
-    let Some(page) = data.query(ReadPage).await? else {
+    if let Some(page) = data.query(ReadPage).await? {
+        data.write(page).await?;
+    } else if let Some(page) = data.query(ReadStagePage).await? {
+        data.write(CommitStagePage(Arc::new(page.decode().await?)))
+            .await?;
+    } else {
         return Ok(false);
-    };
-    data.write(page).await?;
+    }
     Ok(true)
 }
