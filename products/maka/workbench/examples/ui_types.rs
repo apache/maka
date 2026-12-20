@@ -105,6 +105,7 @@ const SOURCES: &[&str] = &[
     "plugins/application/symbols/ui.tsx",
     "plugins/workspace/workspace-files/ui/index.tsx",
     "skills/maka-plugin-authoring/assets/starter/ui.tsx",
+    "plugins/application/stage-browser/ui/index.tsx",
     "skills/maka-plugin-authoring/assets/composer-ui/index.tsx",
 ];
 

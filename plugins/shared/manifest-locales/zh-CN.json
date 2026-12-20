@@ -149,5 +149,11 @@
   "title.Your persistent Baka conversation, created on first use": "常驻的 Baka 对话，首次使用时创建",
   "pkg.maka.channel.dingtalk.description": "通过 Stream 模式连接钉钉机器人，支持消息收发与发送者配对审批。",
   "pkg.maka.channel.dingtalk.displayName": "钉钉",
-  "title.DingTalk": "钉钉"
+  "title.DingTalk": "钉钉",
+  "pkg.maka.stage-browser.description": "可选的轻量级右侧 Stage 内置浏览器，支持多标签浏览、严格 URL 安全校验与 Agent 页面预览。",
+  "pkg.maka.stage-browser.displayName": "内置浏览器",
+  "title.Browser": "浏览器",
+  "title.Open Browser": "打开内置浏览器",
+  "title.Open the built-in Stage web browser": "打开右侧 Stage 内置浏览器",
+  "title.Open in Browser": "在浏览器中打开"
 }
