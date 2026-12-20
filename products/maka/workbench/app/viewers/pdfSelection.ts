@@ -18,7 +18,13 @@
  */
 
 import { MAX_QUOTE_UTF8_BYTES, validExcerpt } from '../stageFileQuote';
-import type { PdfAnchor, PdfSelectionCommand, PdfSelectionEvent } from './pdfTransport';
+import type {
+  PdfAnchor,
+  PdfEndpoint,
+  PdfSelectionCommand,
+  PdfSelectionEvent,
+  PdfTextRange,
+} from './pdfTransport';
 
 type Page = {
   pageNumber: number;
@@ -28,10 +34,9 @@ type Page = {
   renderedScale: number;
 };
 
-type Endpoint = { run: number; offset: number; left: string; top: string };
-type Passage = { page: number; seq: number; start: Endpoint; end: Endpoint; raw: string };
+type Passage = PdfTextRange & { page: number; seq: number; raw: string; revealAtTop?: number };
 
-function endpoint(runs: HTMLElement[], range: Range, side: 'start' | 'end'): Endpoint | null {
+function endpoint(runs: HTMLElement[], range: Range, side: 'start' | 'end'): PdfEndpoint | null {
   const start = side === 'start';
   let node = start ? range.startContainer : range.endContainer;
   let offset = start ? range.startOffset : range.endOffset;
@@ -54,7 +59,7 @@ function endpoint(runs: HTMLElement[], range: Range, side: 'start' | 'end'): End
   return { run, offset: prefix.toString().length, left: span.style.left, top: span.style.top };
 }
 
-function locate(runs: HTMLElement[], { run, offset, left, top }: Endpoint) {
+function locate(runs: HTMLElement[], { run, offset, left, top }: PdfEndpoint) {
   const span = runs[run];
   if (!span?.isConnected || span.style.left !== left || span.style.top !== top) return null;
   const walker = document.createTreeWalker(span, NodeFilter.SHOW_TEXT);
@@ -64,6 +69,10 @@ function locate(runs: HTMLElement[], { run, offset, left, top }: Endpoint) {
     offset -= length;
   }
   return null;
+}
+
+function sameText(raw: string, text: string) {
+  return raw.replace(/[\r\n]/g, '') === text.replace(/[\r\n]/g, '');
 }
 
 function viewportAnchor(range: Range): PdfAnchor | null {
@@ -79,6 +88,7 @@ export function createPdfSelection(
   docId: number,
   pages: Page[],
   send: (event: PdfSelectionEvent) => void,
+  scrollToPage: (page: number) => void,
 ) {
   let seq = 0;
   let last: Passage | null = null;
@@ -133,7 +143,7 @@ export function createPdfSelection(
     if (!text.trim()) return clear();
     if (!validExcerpt(text)) return block('size');
     const raw = range.toString();
-    if (raw.replace(/[\r\n]/g, '') !== text.replace(/[\r\n]/g, '')) return block('page');
+    if (!sameText(raw, text)) return block('page');
     if (
       active &&
       last &&
@@ -149,7 +159,15 @@ export function createPdfSelection(
     active = true;
     const anchor = viewportAnchor(range);
     anchored ||= !!anchor;
-    send({ type: 'selection', docId, seq, page: page.pageNumber, text, anchor });
+    send({
+      type: 'selection',
+      docId,
+      seq,
+      page: page.pageNumber,
+      text,
+      anchor,
+      range: { start, end },
+    });
   }
 
   function dock() {
@@ -168,6 +186,8 @@ export function createPdfSelection(
     if (!pinned || pinned.page !== page.pageNumber) return;
     hide();
     if (!page.renderedScale || !page.textLayer) return;
+    const revealAtTop = pinned.revealAtTop;
+    pinned.revealAtTop = undefined;
     const runs = page.textLayer.textDivs;
     const start = locate(runs, pinned.start);
     const end = locate(runs, pinned.end);
@@ -180,7 +200,11 @@ export function createPdfSelection(
     const range = document.createRange();
     range.setStart(start.node, start.offset);
     range.setEnd(end.node, end.offset);
-    if (range.toString() !== pinned.raw) return;
+    const raw = range.toString();
+    if (revealAtTop !== undefined) {
+      if (!sameText(raw, pinned.raw)) return;
+      pinned.raw = raw;
+    } else if (raw !== pinned.raw) return;
     const bounds = page.container.getBoundingClientRect();
     layer = document.createElement('div');
     layer.className = 'pdf-quote';
@@ -204,6 +228,9 @@ export function createPdfSelection(
       if (node === end.node) break;
     } while (walker.nextNode());
     page.container.append(layer);
+    if (revealAtTop === bounds.top) {
+      layer.firstElementChild?.scrollIntoView({ block: 'center', inline: 'nearest' });
+    }
   }
 
   function finishDrag() {
@@ -304,7 +331,19 @@ export function createPdfSelection(
     },
     command(message: PdfSelectionCommand) {
       if (message.docId !== docId) return;
-      if (message.type === 'finish_selection') {
+      if (message.type === 'restore') {
+        const page = pages[message.page - 1];
+        if (!page || pinned) return;
+        scrollToPage(message.page);
+        pinned = {
+          ...message.range,
+          page: message.page,
+          seq: message.seq,
+          raw: message.text,
+          revealAtTop: page.container.getBoundingClientRect().top,
+        };
+        redraw(page);
+      } else if (message.type === 'finish_selection') {
         if (dragging === message.seq) finishDrag();
       } else if (message.type === 'clear_selection') {
         if (last?.seq !== message.seq) return;

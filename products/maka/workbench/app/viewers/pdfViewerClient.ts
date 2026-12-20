@@ -1039,7 +1039,7 @@ async function openDocument(
     fragment.appendChild(pageEl);
   }
   pages = nextPages;
-  selection = createPdfSelection(docId, pages, sendToHost);
+  selection = createPdfSelection(docId, pages, sendToHost, scrollToPage);
   pagesRoot.replaceChildren(fragment);
   container.scrollTop = 0;
 
@@ -1144,6 +1144,7 @@ window.addEventListener('message', (event) => {
     case 'open':
       void openDocument(parsed.docId, parsed.totalBytes, parsed.initialChunkBase64, parsed.theme);
       break;
+    case 'restore':
     case 'pin':
     case 'release':
     case 'finish_selection':

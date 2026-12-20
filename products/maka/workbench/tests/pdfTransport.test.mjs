@@ -451,6 +451,14 @@ test('PDF selection messages carry one bounded, page-specific excerpt or invalid
   });
   assert.deepEqual(parse({ action: 'send' }), selection);
   assert.deepEqual(parse({ anchor: null }), { ...selection, anchor: null });
+  const start = { run: 0, offset: 0, left: '12.5%', top: '32%' };
+  const end = { ...start, offset: selection.text.length };
+  const range = { start, end };
+  assert.deepEqual(parse({ range }), { ...selection, range });
+  assert.deepEqual(parse({ range: { start: { ...start, extra: 1 }, end } }), {
+    ...selection,
+    range,
+  });
   const clear = { type: 'clear', docId: 5, seq: 9 };
   assert.deepEqual(parse({ ...clear, cancelPress: 'true' }), clear);
   assert.deepEqual(parse({ ...clear, cancelPress: true }), { ...clear, cancelPress: true });
@@ -465,6 +473,12 @@ test('PDF selection messages carry one bounded, page-specific excerpt or invalid
   }
   for (const invalid of [
     { page: 0 },
+    { range: null },
+    { range: { start } },
+    { range: { start: end, end: start } },
+    { range: { start, end: { ...end, offset: -1 } } },
+    { range: { start, end: { ...end, run: 1.5 } } },
+    { range: { start, end: { ...end, top: '0'.repeat(1024) } } },
     { page: 1.5 },
     { text: '  ' },
     { text: [] },
