@@ -214,6 +214,14 @@ fn geometry_for(origin: Point, width: i32, height: i32, dpi: u32) -> Geometry {
         scale,
     }
 }
+fn strip_exe_suffix(name: &str) -> &str {
+    name.len()
+        .checked_sub(4)
+        .and_then(|start| name.get(start..))
+        .filter(|suffix| suffix.eq_ignore_ascii_case(".exe"))
+        .map_or(name, |_| &name[..name.len() - 4])
+}
+
 pub(super) fn windows(pid: Option<u32>) -> Result<Vec<Window>> {
     let names: HashMap<_, _> = win32::list_processes()
         .into_iter()
@@ -227,7 +235,7 @@ pub(super) fn windows(pid: Option<u32>) -> Result<Vec<Window>> {
             if dpi == 0 || w.width <= 0 || w.height <= 0 {
                 return None;
             }
-            let app = names.get(&w.pid)?.trim_end_matches(".exe").to_owned();
+            let app = strip_exe_suffix(names.get(&w.pid)?).to_owned();
             Some(Window {
                 owner: Identity {
                     id: w.hwnd,
@@ -714,5 +722,17 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn strip_exe_suffix_is_case_insensitive_and_utf8_safe() {
+        assert_eq!(strip_exe_suffix("notepad.exe"), "notepad");
+        assert_eq!(strip_exe_suffix("EXCEL.EXE"), "EXCEL");
+        assert_eq!(strip_exe_suffix("WinWord.Exe"), "WinWord");
+        assert_eq!(strip_exe_suffix("应用.EXE"), "应用");
+        assert_eq!(strip_exe_suffix("中文"), "中文");
+        assert_eq!(strip_exe_suffix("code"), "code");
+        assert_eq!(strip_exe_suffix(".EXE"), "");
+        assert_eq!(strip_exe_suffix("a"), "a");
     }
 }
