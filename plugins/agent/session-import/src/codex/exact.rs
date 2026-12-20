@@ -522,12 +522,8 @@ fn media_claims(item: &Value) -> Result<BTreeSet<[u8; 32]>, Error> {
             .or_else(|| value.get("image_path").and_then(Value::as_str));
         let mut hash = Sha256::new();
         if let Some(locator) = locator {
-            hash.update(
-                locator
-                    .strip_prefix("file://")
-                    .unwrap_or(locator)
-                    .as_bytes(),
-            );
+            let normalized = crate::exact::content::canonical_media_locator(locator);
+            hash.update(normalized.as_bytes());
         } else if let Some(data) = source.get("data").and_then(Value::as_str) {
             let mime = source
                 .get("media_type")
