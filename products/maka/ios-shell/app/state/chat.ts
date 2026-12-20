@@ -529,16 +529,17 @@ export function appendDraftQuotes(
   const { quotes } = getDraft(rootId, sessionId);
   const next = [...quotes];
   for (const { sourceKey, reference, anchor } of additions) {
-    const text = trimHostWhitespace(reference.text);
-    if (!text) return false;
-    if (next.some((quote) => quote.sourceKey === sourceKey && quote.reference.text === text))
+    if (!trimHostWhitespace(reference.text)) return false;
+    if (
+      next.some((quote) => quote.sourceKey === sourceKey && quote.reference.text === reference.text)
+    )
       continue;
     if (next.length >= quoteLimit) {
       showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
       return false;
     }
     const label = trimHostWhitespace(reference.label ?? '') || undefined;
-    next.push(draftQuote(sourceKey, { ...reference, text, label }, anchor));
+    next.push(draftQuote(sourceKey, { ...reference, label }, anchor));
   }
   if (next.length === quotes.length) {
     showToast(tr('Already quoted'));
@@ -569,7 +570,7 @@ export function appendFileQuote(
   const label = path + ':' + String(line);
   return appendDraftQuote(rootId, sessionId, 'file:' + (snippet?.side ?? '') + ':' + label, {
     label,
-    text: trimHostWhitespace(snippet?.text ?? '') || label,
+    text: snippet && trimHostWhitespace(snippet.text) ? snippet.text : label,
   });
 }
 
