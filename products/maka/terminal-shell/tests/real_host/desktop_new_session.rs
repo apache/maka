@@ -3551,14 +3551,7 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
             long_block("deep", 10),
         ))
         .await;
-    desktop
-        .wait("turn 1 reply did not finish", reply1.finish())
-        .await;
-    desktop
-        .until("turn 1 did not settle", || {
-            desktop.controls("Stop response").is_empty().then_some(())
-        })
-        .await;
+    desktop.finish_turn(reply1).await;
 
     // Wait for all three streamed headings before reading settled TOC bounds.
     let deep_toc = desktop.control("Jump to section: Deep Dive").await;
@@ -3598,17 +3591,11 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
     // becomes the viewed turn instead of Turn 1's tail above it.
     reply2
         .delta(
-            "# Short Note\n\n- First concise point.\n- Second concise point.\n- Third concise point.\n\nThis short answer fills most of the screen without overflowing.",
+            "# Short Note\n\n- First concise point.\n- Second concise point.\n- Third concise point.\n\n<details><summary>Short Note End</summary>Short note details.</details>",
         )
         .await;
-    desktop
-        .wait("turn 2 reply did not finish", reply2.finish())
-        .await;
-    desktop
-        .until("turn 2 did not settle", || {
-            desktop.controls("Stop response").is_empty().then_some(())
-        })
-        .await;
+    desktop.finish_turn(reply2).await;
+    desktop.control("▸ Short Note End").await;
     desktop
         .until("TOC should hide when viewing a short turn", || {
             (desktop.controls("Jump to section: Short Note").is_empty()
@@ -3624,20 +3611,17 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
     desktop.submit().await;
     let mut reply3 = desktop.request(&mut fixture).await;
     reply3
+        .delta("# Rollout Plan\n\n<details><summary>Rollout Marker</summary>Rollout details.</details>\n\n")
+        .await;
+    desktop.control("▸ Rollout Marker").await;
+    reply3
         .delta(&format!(
-            "# Rollout Plan\n\n<details><summary>Rollout Marker</summary>Rollout details.</details>\n\n{}\n\n## Verification\n\n{}\n\n<details><summary>Verify Marker</summary>Verify details.</details>",
+            "{}\n\n## Verification\n\n{}\n\n<details><summary>Verify Marker</summary>Verify details.</details>",
             long_block("rollout", 10),
             long_block("verify", 10),
         ))
         .await;
-    desktop
-        .wait("turn 3 reply did not finish", reply3.finish())
-        .await;
-    desktop
-        .until("turn 3 did not settle", || {
-            desktop.controls("Stop response").is_empty().then_some(())
-        })
-        .await;
+    desktop.finish_turn(reply3).await;
     desktop.control("Jump to section: Verification").await;
     desktop.control("Jump to section: Rollout Plan").await;
     assert!(
