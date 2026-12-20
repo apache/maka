@@ -77,10 +77,33 @@ export const LITERAL_STRONG_MARKER_RE =
   /(?<!\S)(?:\*\*|__)(?!\S)|(?<=[\p{L}\p{M}\p{N}])__(?=[\p{L}\p{M}\p{N}])/gu;
 export const ASTERISK_EMPHASIS_RE = /(?<!\*)\*(?![*\s])(.+?)(?<![*\s])\*(?!\*)/g;
 
+// Without pairing from the inside out, __dirname steals the opening __ of a later bold word.
+export function protectStrongOpeners(text: string, literal: (marker: string) => string): string {
+  const parts = text.split(/(\*{2,}|_{2,})/);
+  if (parts.length === 1) return text;
+  const closers = { '**': 0, __: 0 };
+  for (let i = parts.length - 2; i > 0; i -= 2) {
+    const run = parts[i]!;
+    const marker = run.startsWith('*') ? '**' : '__';
+    const before = parts[i - 1]!;
+    const after = parts[i + 1]!;
+    const startsWord =
+      (i === 1 && !before) ||
+      /\s$/.test(before) ||
+      (/\p{Ps}$/u.test(before) && /^[\p{L}\p{M}\p{N}]/u.test(after));
+    if (startsWord) {
+      if (closers[marker]) closers[marker]--;
+      else if (run.length === 2) parts[i] = literal(run);
+    } else {
+      closers[marker] += Math.floor(run.length / 2);
+    }
+  }
+  return parts.join('');
+}
+
 export function formatTextEmphases(raw: string): string {
-  let out = escHtml(raw).replace(LITERAL_STRONG_MARKER_RE, (marker) =>
-    marker === '**' ? '&#42;&#42;' : '&#95;&#95;',
-  );
+  const literal = (marker: string) => (marker === '**' ? '&#42;&#42;' : '&#95;&#95;');
+  let out = protectStrongOpeners(escHtml(raw).replace(LITERAL_STRONG_MARKER_RE, literal), literal);
   out = out.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
   out = out.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/__(.+?)__/g, '<strong>$1</strong>');
