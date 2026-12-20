@@ -189,6 +189,7 @@ pub(crate) struct Pointer {
     backdrop: Option<NodeId>,
     hovered: Vec<NodeId>,
     last: Option<MouseInput>,
+    overlay_buttons: [bool; 3],
     drag: Option<Drag>,
     active_states: Vec<NodeId>,
     aux_clicks: AuxClickTracker<NodeId, NodeId, ()>,
@@ -517,9 +518,25 @@ impl Pointer {
         }
     }
 
+    pub(crate) fn track_overlay(&mut self, mouse: MouseInput, overlay: bool) -> bool {
+        let released = match mouse.kind {
+            MouseKind::Down(button) => {
+                self.overlay_buttons[button as usize] = overlay;
+                false
+            }
+            MouseKind::Up(button) => std::mem::take(&mut self.overlay_buttons[button as usize]),
+            _ => false,
+        };
+        if overlay || released {
+            self.last = Some(mouse);
+        }
+        released
+    }
+
     pub(crate) fn leave(&mut self, cx: &mut PointerContext<'_>) {
         self.set_hovered(Vec::new(), cx);
         self.last = None;
+        self.overlay_buttons.fill(false);
     }
 
     /// The mouse at its last place, as view `id` hears it (`onMouseEnter`,

@@ -3245,8 +3245,8 @@ impl<M: TextEngine> Core<M> {
 
     /// The Cell a terminal frames overlay `key`'s box in, outside it, on
     /// each side (none elsewhere): the painter draws a rounded line around
-    /// the first box in it that has a surface, unless the layout kept that
-    /// box's border (a card's) inside it.
+    /// the first box in it that has a surface, unless it is a docked
+    /// summary or the layout kept that box's border (a card's) inside it.
     fn outside_frame(&self, key: Key) -> Size<Points> {
         self.framed_box(key)
             .map_or_else(Size::default, |(ring, _)| ring)
@@ -3256,6 +3256,11 @@ impl<M: TextEngine> Core<M> {
     /// that box's bounds in overlay `key`.
     fn framed_box(&self, key: Key) -> Option<(Size<Points>, Bounds<Points>)> {
         let grid = self.layout.grid()?;
+        let docked = |node: &super::Node| {
+            node.props
+                .as_ref()
+                .is_some_and(|p| p.accessibility.role == crate::AccessibilityRole::Summary)
+        };
         // A popup is its line, at every depth of color: the frame around
         // its box takes a Cell each side, and the app's fill of its panel
         // is the popup itself, which the painter does not paint again.
@@ -3279,6 +3284,9 @@ impl<M: TextEngine> Core<M> {
                 .iter()
                 .any(|&v| v > Points::ZERO);
             if bordered || n.view_style.background_color.0 & 255 != 0 {
+                if docked(n) {
+                    return None;
+                }
                 let kept = layout.is_some_and(|l| l.border.top > 0.0 || l.border.left > 0.0);
                 let ring = if kept { Size::default() } else { ring };
                 let size = layout.map_or_else(Size::default, |l| Size {
@@ -3302,7 +3310,8 @@ impl<M: TextEngine> Core<M> {
                 // No box of the app's: a popup holding a list (a select's,
                 // a menu) is framed around its own box all the same, a
                 // terminal's surface for the list.
-                if !self.holds_list(key, 3) {
+                let n = &self.nodes[key as usize];
+                if docked(n) || !self.holds_list(key, 3) {
                     return None;
                 }
                 // The layout's own line around the list (a popup's panel
@@ -3311,7 +3320,6 @@ impl<M: TextEngine> Core<M> {
                     true => Size::default(),
                     false => ring,
                 };
-                let n = &self.nodes[key as usize];
                 let size = n.layout.map_or_else(Size::default, |l| {
                     let l = self.layout.unrounded_layout(l);
                     Size {

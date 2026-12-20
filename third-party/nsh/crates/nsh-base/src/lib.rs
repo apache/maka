@@ -340,7 +340,7 @@ pub fn registry_of(parts: impl IntoIterator<Item = parts::Part>) -> Registry {
 
 /// The parts [`registry_of`] makes `nsh/base` of. Each registers one
 /// component, or a few that go together, with its classes and modules;
-/// [`core`](parts::core) the controls every app has. A runtime built with
+/// [`core`](parts::core) the common controls. A runtime built with
 /// some of them carries the code of those only, the components' own
 /// dependencies included (Markdown's parser with `TextView`, ropey with
 /// the `Editor`).
@@ -404,6 +404,68 @@ pub mod parts {
         ("term", term),
     ];
 
+    // Native and TSX hosts register the whole group. A Rust web app
+    // needs only the families it makes by name. Derive their registration,
+    // gate names and lookup from the same list, keeping function pointers
+    // out of the lookup so it cannot pull a control into the main module.
+    macro_rules! controls {
+        ($($part:ident => [$($ty:ident),+]),+ $(,)?) => {
+            fn register_controls(registry: &mut Registry) {
+                $($part(registry);)+
+            }
+
+            $(
+                fn $part(registry: &mut Registry) {
+                    $(registry.register::<$ty>();)+
+                }
+            )+
+
+            #[cfg(all(target_arch = "wasm32", feature = "web-gates"))]
+            mod web_controls {
+                $(
+                    #[unsafe(export_name = concat!("nsh_part_", stringify!($part)))]
+                    extern "C" fn $part() {
+                        crate::web_gates::add(super::$part);
+                    }
+                )+
+            }
+
+            /// The Rust web runtime's gate for a control in [`fn@core`].
+            #[cfg(any(test, all(target_arch = "wasm32", feature = "web-gates")))]
+            #[doc(hidden)]
+            pub fn web_control_part(name: &str) -> Option<&'static str> {
+                match name {
+                    $($(stringify!($ty))|+ => Some(stringify!($part)),)+
+                    _ => None,
+                }
+            }
+
+            #[cfg(test)]
+            pub(super) const CONTROL_PARTS: &[(&str, Part)] = &[
+                $((stringify!($part), $part),)+
+            ];
+        };
+    }
+
+    controls! {
+        accordion => [Accordion, AccordionItem, AccordionHeader, AccordionTrigger, AccordionPanel],
+        avatar => [Avatar, AvatarGroup],
+        button => [Button],
+        link => [Link],
+        checkbox => [Checkbox],
+        collapsible => [Collapsible],
+        pagination => [Pagination],
+        radio => [Radio, RadioGroup],
+        slider => [Slider],
+        scrollbar => [Scrollbar],
+        switch => [Switch],
+        progress => [Progress],
+        tabs => [Tab, Tabs],
+        toggle => [Toggle, ToggleGroup],
+        title_bar => [TitleBar],
+        toolbar => [Toolbar, ToolbarGroup, ToolbarSeparator],
+    }
+
     /// The controls every app may use: buttons, links, checkboxes, radios,
     /// switches, toggles, toolbars, sliders, scroll bars, paginations,
     /// tabs, collapsibles, accordions, avatars, progress and system
@@ -411,35 +473,10 @@ pub mod parts {
     /// pickers, the command palette and toasts are parts of their own, so a
     /// web runtime linked for an app leaves out those it does not use.
     pub fn core(registry: &mut Registry) {
+        register_controls(registry);
         registry
-            .register::<Accordion>()
-            .register::<AccordionItem>()
-            .register::<AccordionHeader>()
-            .register::<AccordionTrigger>()
-            .register::<AccordionPanel>()
-            .register::<Avatar>()
-            .register::<AvatarGroup>()
-            .register::<Button>()
-            .register::<Link>()
-            .register::<Checkbox>()
-            .register::<Collapsible>()
-            .register::<Pagination>()
-            .register::<Radio>()
-            .register::<RadioGroup>()
-            .register::<Slider>()
-            .register::<Scrollbar>()
             .module::<Scrollbar>()
             .scrollbars_from(crate::scrollbar::built_in)
-            .register::<Switch>()
-            .register::<Progress>()
-            .register::<Tab>()
-            .register::<Tabs>()
-            .register::<Toggle>()
-            .register::<ToggleGroup>()
-            .register::<TitleBar>()
-            .register::<Toolbar>()
-            .register::<ToolbarGroup>()
-            .register::<ToolbarSeparator>()
             .module::<AlertDialog>();
     }
 
@@ -945,8 +982,8 @@ pub fn part_of_component(name: &str) -> Option<&'static str> {
         .map(|(_, part)| *part)
 }
 
-/// One `nsh_part_<name>` export per part but the core, for the web runtime
-/// of a Rust app (feature `web-gates`): the app makes the components of a
+/// One `nsh_part_<name>` export per part, with the core split into control
+/// families ([`parts::core`]). A Rust web app makes the components of a
 /// part by name, and the part's code is only reachable from its gate, so
 /// `nsh package` keeps it in a side module the page loads the first time
 /// one of them mounts. The gate adds the part to [`gated_parts`].
@@ -965,6 +1002,15 @@ mod web_gates {
         GATED.with(|g| g.borrow().clone())
     }
 
+    pub(super) fn add(part: Part) {
+        GATED.with(|g| {
+            let mut gated = g.borrow_mut();
+            if !gated.iter().any(|p| std::ptr::fn_addr_eq(*p, part)) {
+                gated.push(part);
+            }
+        });
+    }
+
     macro_rules! gates {
         ($($(#[$cfg:meta])* $name:ident => $export:ident,)*) => {
             $(
@@ -972,13 +1018,7 @@ mod web_gates {
             #[unsafe(no_mangle)]
             #[allow(unreachable_pub)]
             pub extern "C" fn $export() {
-                GATED.with(|g| {
-                    let mut gated = g.borrow_mut();
-                    let part = parts::$name as Part;
-                    if !gated.iter().any(|p| std::ptr::fn_addr_eq(*p, part)) {
-                        gated.push(part);
-                    }
-                });
+                add(parts::$name);
             }
             )*
         };
@@ -1075,6 +1115,39 @@ mod provided_parts {
 
 #[cfg(test)]
 mod component_parts {
+    #[test]
+    fn rust_web_control_gates_cover_the_core_without_registering_it_at_startup() {
+        use crate::parts::{CONTROL_PARTS, Part, core, web_control_part};
+
+        let bare = crate::registry_of([]);
+        assert!(bare.tokens(None).unwrap().is_ok());
+        assert!(bare.specs().is_empty());
+        assert!(bare.module_specs().is_empty());
+
+        let mut controls = Vec::new();
+        for &(part, register) in CONTROL_PARTS {
+            let set = crate::registry_of([register]);
+            assert!(set.module_specs().is_empty());
+            for spec in set.specs() {
+                assert_eq!(web_control_part(&spec.export), Some(part));
+                assert_eq!(crate::part_of_component(&spec.export), None);
+                controls.push(spec.name);
+            }
+        }
+        let mut expected: Vec<_> = crate::registry_of([core as Part])
+            .specs()
+            .iter()
+            .map(|spec| spec.name)
+            .collect();
+        controls.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(controls, expected);
+        assert_eq!(web_control_part("Button"), Some("button"));
+        assert_eq!(web_control_part("AccordionItem"), Some("accordion"));
+        assert_eq!(web_control_part("AlertDialog"), None);
+        assert_eq!(web_control_part("Select"), None);
+    }
+
     /// [`super::COMPONENT_PARTS`] names every component each part
     /// registers besides the core's, and no other.
     #[test]

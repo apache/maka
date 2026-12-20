@@ -1534,8 +1534,7 @@ pub(crate) fn handle(
             Some(Some(LRESULT(0)))
         }
         WM_DPICHANGED => {
-            // Refresh display scales before `SetWindowPos` emits synchronous
-            // `WM_WINDOWPOSCHANGED` so logical bounds use the new DPI.
+            // SetWindowPos can synchronously report bounds through WM_WINDOWPOSCHANGED.
             crate::window_state::displays_changed(surface);
             // In full screen it keeps covering its monitor.
             if !crate::window::is_full_screen(hwnd) && !crate::window_state::placing(hwnd) {
@@ -4398,84 +4397,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "requires an interactive desktop session for Win32 SetFocus"]
-    fn programmatic_text_input_focus_reclaims_win32_focus_from_child_hwnd() {
+    fn programmatic_input_focus_reclaims_a_child_but_leaves_a_sibling_alone() {
         use nsh_core::InputConfig;
-        use windows::{
-            Win32::UI::{
-                Input::KeyboardAndMouse::{GetFocus, SetFocus},
-                WindowsAndMessaging::{
-                    CreateWindowExW, SW_SHOW, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE,
-                    WS_CHILD, WS_VISIBLE,
-                },
-            },
-            core::w,
-        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 
-        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let host = crate::AppView::new(None, Default::default()).unwrap();
+        let app = crate::AppView::new(Some(host.hwnd()), Default::default()).unwrap();
         let surface = app.surface();
-        let host = surface.hwnd();
-        // SAFETY: creates a child HWND owned by this test's host window.
-        let child = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                w!(""),
-                WS_CHILD | WS_VISIBLE,
-                0,
-                0,
-                40,
-                40,
-                Some(host),
-                None,
-                None,
-                None,
-            )
-            .unwrap()
-        };
-
+        let sibling = crate::window::test_child(host.hwnd());
+        let child = crate::window::test_child(app.hwnd());
         let input = NshView::new(60, ViewKind::Input);
         input.insert_before(&surface.root, None);
         crate::text_input::create(surface, &input);
         crate::text_input::config(surface, &input, &InputConfig::default());
 
-        // Give the child HWND keyboard focus (as an embedded WebView2 child takes it).
-        // SAFETY: shows `host` and focuses `child` on this thread.
-        unsafe {
-            let _ = ShowWindow(host, SW_SHOW);
-            let _ = SetForegroundWindow(host);
-            let _ = SetFocus(Some(child));
-            assert_eq!(GetFocus(), child);
+        for (from, expected) in [(child, app.hwnd()), (child, app.hwnd()), (sibling, sibling)] {
+            // SAFETY: these windows are owned by this test thread.
+            unsafe {
+                let _ = SetFocus(Some(from));
+                assert_eq!(GetFocus(), from);
+                crate::text_input::focus(&input);
+                assert_eq!(GetFocus(), expected);
+            }
+            assert_eq!(crate::text_input::focused(surface).as_ref(), Some(&input));
         }
-
-        crate::text_input::focus(&input);
-        // SAFETY: plain query on this thread.
-        assert_eq!(
-            unsafe { GetFocus() },
-            host,
-            "programmatic TextInput focus must reclaim Win32 focus from a focused child HWND"
-        );
-
-        // Re-focusing an already focused TextInput after a child HWND stole Win32 focus
-        // must also reclaim Win32 focus.
-        // SAFETY: sets focus back to the child HWND.
-        unsafe {
-            let _ = SetFocus(Some(child));
-            assert_eq!(GetFocus(), child);
-        }
-        crate::text_input::focus(&input);
-        // SAFETY: plain query on this thread.
-        assert_eq!(
-            unsafe { GetFocus() },
-            host,
-            "re-focusing an already-focused TextInput must reclaim Win32 focus from child HWND"
-        );
 
         crate::text_input::stopped(surface);
-        // SAFETY: destroys the child HWND owned by this test.
-        unsafe {
-            let _ = DestroyWindow(child);
-        }
+        // SAFETY: destroying the host also destroys its child windows.
+        unsafe { DestroyWindow(host.hwnd()).unwrap() };
     }
 
     #[test]

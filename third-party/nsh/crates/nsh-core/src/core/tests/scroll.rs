@@ -4631,3 +4631,133 @@ fn end_following_lists_mount_the_scroll_lifecycle_for_themselves() {
     let mask = events(&batch).expect("the first batch mounts its events");
     assert!(all.iter().all(|e| mask.contains(*e)), "{mask:?}");
 }
+
+#[test]
+fn a_parent_viewport_list_in_overscan_anchors_only_once() {
+    use crate::prelude::*;
+
+    #[component]
+    fn Transcript() -> impl IntoElement {
+        list(30, move |at| {
+            view().child(dynamic(move || {
+                if at.index() == 12 {
+                    view()
+                        .child(view().h(px(30.0)))
+                        .child(
+                            list(1, |_| view().h(px(300.0)))
+                                .estimated_item_size(px(50.0))
+                                .viewport(crate::ListViewport::Parent),
+                        )
+                        .into_element()
+                } else {
+                    view().h(px(80.0)).into_element()
+                }
+            }))
+        })
+        .estimated_item_size(px(80.0))
+        .h(px(400.0))
+    }
+
+    let mut c = core();
+    let (id, first) = mount_outer_list::<Transcript>(&mut c);
+    let mut platform = ScrollingPlatform::default();
+    platform.apply(&first, id, 400.0);
+    platform.y = 2000.0;
+    let mut shifts = Vec::new();
+    let mut corrections = 0;
+    // A double correction recycles row 12 and traps the next upward steps.
+    for _ in 0..64 {
+        let y = platform.y;
+        c.set_scroll_offset(id, point(px(0.0), px(y)), platform.applied);
+        if let Some(batch) = c.commit() {
+            corrections += batch
+                .items
+                .iter()
+                .filter(|item| {
+                    matches!(item,
+                        MountItem::ScrollBy { id: target, dy, .. } if *target == id && dy.0 == 250.0
+                    )
+                })
+                .count();
+            platform.apply(&batch, id, 400.0);
+            if platform.y != y {
+                shifts.push(platform.y - y);
+            }
+        }
+        if platform.y == 0.0 {
+            break;
+        }
+        platform.y = (platform.y - 48.0).max(0.0);
+    }
+    assert_eq!(corrections, 1);
+    assert_eq!(shifts, [250.0]);
+    assert_eq!(platform.y, 0.0);
+}
+
+fn mount_outer_list<R: crate::element::Component<Props = ()>>(
+    c: &mut Core<FakeEngine>,
+) -> (NodeId, MountBatch) {
+    c.mount_root(&crate::element::Root::of::<R>());
+    let first = c.commit().unwrap();
+    let id = first
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Create {
+                id,
+                kind: ViewKind::Scroll,
+            } => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    (id, first)
+}
+
+#[test]
+fn a_parent_viewport_list_in_a_row_crossing_the_top_anchors_its_own_changes() {
+    use crate::prelude::*;
+    thread_local! {
+        static HEIGHTS: Cell<Option<Signal<(f32, f32, f32)>>> = const { Cell::new(None) };
+    }
+    #[component]
+    fn Nested() -> impl IntoElement {
+        let heights = signal((50.0, 50.0, 50.0));
+        HEIGHTS.set(Some(heights));
+        list(20, move |at| match at.index() {
+            0 => view()
+                .child(view().h(px(130.0)))
+                .child(
+                    list(6, move |inner| {
+                        view().h(move || match inner.index() {
+                            0 => px(heights.get().0),
+                            5 => px(heights.get().1),
+                            _ => px(50.0),
+                        })
+                    })
+                    .viewport(crate::ListViewport::Parent),
+                )
+                .into_element(),
+            1 => view().h(move || px(heights.get().2)).into_element(),
+            _ => view().h(px(50.0)).into_element(),
+        })
+        .h(px(400.0))
+    }
+    let mut c = core();
+    let (id, first) = mount_outer_list::<Nested>(&mut c);
+    let heights = HEIGHTS.take().unwrap();
+    let mut platform = ScrollingPlatform::default();
+    platform.apply(&first, id, 400.0);
+    platform.y = 400.0;
+    // The first correction crosses the row's old end at 430. The last
+    // inner row and the next outer row are visible when they grow.
+    for (sizes, end) in [((150.0, 110.0, 50.0), 500.0), ((10.0, 110.0, 90.0), 360.0)] {
+        c.set_scroll_offset(id, point(px(0.0), px(platform.y)), platform.applied);
+        c.commit();
+        {
+            let _entered = c.components.runtime.enter();
+            heights.set(sizes);
+        }
+        platform.apply(&c.commit().unwrap(), id, 400.0);
+        assert_eq!(platform.y, end);
+    }
+}

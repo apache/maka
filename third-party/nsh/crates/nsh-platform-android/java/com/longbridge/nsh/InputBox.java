@@ -1214,6 +1214,9 @@ final class InputBox extends FrameLayout implements Node {
     @Override
     protected void onDetachedFromWindow() {
         cancelPendingFocus();
+        // The edit menu is started from the root view, so it outlives the field: end it with the field.
+        closeEditMenu();
+        finishTextActions();
         super.onDetachedFromWindow();
     }
 

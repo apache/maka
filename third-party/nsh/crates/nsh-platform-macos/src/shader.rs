@@ -672,10 +672,27 @@ pub(crate) fn start_transition(
     surface: &Rc<Surface>,
     view: &NshView,
     duration: std::time::Duration,
+    reverse: bool,
 ) {
     let Some(renderer) = surface.shaders.renderer() else {
         return;
     };
+    // Back to the value the run left: it turns around from where it is.
+    let now = Instant::now();
+    if reverse
+        && view.state_mut().shader.as_mut().is_some_and(|s| {
+            s.view.reverse_transition(now) && {
+                s.stale = true;
+                true
+            }
+        })
+    {
+        refresh_mask(surface, view, now);
+        if tick_due(view) {
+            start(surface);
+        }
+        return;
+    }
     let (role, overflow) = {
         let state = view.state();
         let Some(shader) = state.shader.as_ref() else {

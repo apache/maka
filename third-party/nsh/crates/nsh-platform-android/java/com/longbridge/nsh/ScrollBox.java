@@ -73,7 +73,8 @@ final class ScrollBox extends FrameLayout implements Node {
     private float pull;
     private boolean pulling;
     private float startY;
-    private boolean touching;
+    /** A touch is down on it (its dispatch saw the down and no up or cancel since): a pan gate around it blocks it. */
+    boolean touching;
     /** The down time of the touch whose DOWN this view took (-1: none yet). */
     private long downTime = -1;
     private final Runnable settled = this::settled;

@@ -2699,10 +2699,11 @@ fn a_rust_app_gets_runners_without_js() {
     );
     assert!(lib.contains("default = [\"js\", \"shader\""), "{lib}");
     let web = read("rust-web/lib.rs");
-    // Only `nsh/base`'s core part: the root makes the components it uses
-    // by type, so the module links those and no others.
-    assert!(web.contains("nsh_platform_web::rust_app!(vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part]), set_app_app_native()], app_root());"), "{web}");
+    // The theme stays in the main module. Even the core controls must
+    // be reachable only by type or through their own gates.
+    assert!(web.contains("nsh_platform_web::rust_app!(vec![nsh_base::registry_of([]), set_app_app_native()], app_root());"), "{web}");
     assert!(!web.contains("nsh_base::registry()"), "{web}");
+    assert!(!web.contains("nsh_base::parts::core"), "{web}");
     assert!(read("rust-web/Cargo.toml").contains("default-features = false"));
     // Linkable for `nsh package`, as the TSX app's runtime.
     assert!(read("rust-web/Cargo.toml").contains("linkable = [\"nsh-platform-web/linkable\"]"));
@@ -2987,8 +2988,8 @@ fn a_rust_app_s_web_runtime_gates_a_set_made_of_parts() {
     let wasm = "#[cfg(target_arch = \"wasm32\")]\n";
     for line in [
         format!("{wasm}nsh_platform_web::rust_app!(rust_web_sets(), app_root());\n"),
-        // The core part and the set of one function; not `app_ui`.
-        "    vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part]), set_app_app_storage()]\n".to_owned(),
+        // The theme and the set of one function, without `app_ui`.
+        "    vec![nsh_base::registry_of([]), set_app_app_storage()]\n".to_owned(),
         // Not the root (`App`): the app makes it by type.
         "    nsh_platform_web::ui_set_parts_on_demand(&[\n        (\"Editor\", \"nsh_ui_set_app_ui__Editor\"),\n    ]);\n".to_owned(),
         format!(
@@ -3016,7 +3017,7 @@ fn a_rust_app_s_web_runtime_gates_a_set_made_of_parts() {
     for described in [&[][..], &root_only] {
         assert!(!app.write_rust_web_lib(&app.workspace, described).unwrap());
         let lib = std::fs::read_to_string(app.workspace.join("rust-web/lib.rs")).unwrap();
-        assert!(lib.contains("nsh_platform_web::rust_app!(vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part]), set_app_ui(), set_app_app_storage()], app_root());"), "{lib}");
+        assert!(lib.contains("nsh_platform_web::rust_app!(vec![nsh_base::registry_of([]), set_app_ui(), set_app_app_storage()], app_root());"), "{lib}");
         assert!(!lib.contains("ui_set_parts_on_demand"), "{lib}");
         assert!(!lib.contains("ui_set_part!"), "{lib}");
     }
@@ -4853,11 +4854,11 @@ fn the_generated_code_calls_the_entry_of_each_crate() {
             "main.rs"
         };
         let code = read(&format!("{dir}/{file}"));
-        // A Rust app's runners and web runtime run no JS: they take
-        // `nsh/base`'s core part only.
-        let sets = if matches!(
+        let sets = if dir == "rust-web" {
+            "vec![nsh_base::registry_of([]), set_app_charts(), set_app_app_storage()]"
+        } else if matches!(
             dir,
-            "rust-web" | "rust-android" | "rust-linux" | "rust-macos" | "rust-windows" | "rust-ios"
+            "rust-android" | "rust-linux" | "rust-macos" | "rust-windows" | "rust-ios"
         ) {
             "vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part]), set_app_charts(), set_app_app_storage()]"
         } else {

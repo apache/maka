@@ -2790,6 +2790,136 @@ fn configured_rem_reaches_composite_css_values() {
 }
 
 #[test]
+fn arbitrary_rem_breakpoints_and_container_queries_use_configured_rem() {
+    let mut theme = themed();
+    theme.rem = 20.0;
+    let p = taffy::LengthPercentage::length;
+
+    let at_window = |classes: &str, width: f32| {
+        let list = parse(&theme, classes);
+        assert!(list.unknown().is_empty(), "{classes}: {:?}", list.unknown());
+        let group = |_: &str| 0;
+        let cx = Context {
+            env: ClassEnvironment::default(),
+            window: crate::geometry::size_pt(width, 844.0),
+            rtl: false,
+            states: 0,
+            position: 0,
+            group: &group,
+        };
+        let mut style = Style::default();
+        list.apply(&cx, &theme, &mut style, &mut ClassProps::default(), |_| {});
+        style.layout.padding.left
+    };
+
+    let at_container = |classes: &str, width: f32| {
+        let list = parse(&theme, classes);
+        assert!(list.unknown().is_empty(), "{classes}: {:?}", list.unknown());
+        let group = |_: &str| 0;
+        let cx = Context {
+            env: ClassEnvironment::default(),
+            window: crate::geometry::size_pt(1024.0, 768.0),
+            rtl: false,
+            states: 0,
+            position: 0,
+            group: &group,
+        };
+        let data = |_: Option<&str>, _: &str| false;
+        let container = |_: &str| Some(width);
+        let tree = Tree {
+            data: &data,
+            container: &container,
+        };
+        let mut style = Style::default();
+        list.apply_with(
+            &cx,
+            &tree,
+            &theme,
+            CurrentColor::default(),
+            DEFAULT_CH,
+            &mut style,
+            &mut ClassProps::default(),
+            |_| {},
+        );
+        style.layout.padding.left
+    };
+
+    // Viewport breakpoints: 40rem * 20pt/rem = 800pt (not 640pt).
+    assert_eq!(at_window("p-2 min-[40rem]:p-4", 640.0), p(8.0));
+    assert_eq!(at_window("p-2 min-[40rem]:p-4", 799.0), p(8.0));
+    assert_eq!(at_window("p-2 min-[40rem]:p-4", 800.0), p(16.0));
+    assert_eq!(at_window("p-2 max-[40rem]:p-4", 640.0), p(16.0));
+    assert_eq!(at_window("p-2 max-[40rem]:p-4", 799.0), p(16.0));
+    assert_eq!(at_window("p-2 max-[40rem]:p-4", 800.0), p(8.0));
+    // Case-insensitive units and non-rem units remain consistent.
+    assert_eq!(at_window("p-2 min-[40REM]:p-4", 799.0), p(8.0));
+    assert_eq!(at_window("p-2 min-[40REM]:p-4", 800.0), p(16.0));
+    assert_eq!(at_window("p-2 min-[600px]:p-4", 599.0), p(8.0));
+    assert_eq!(at_window("p-2 min-[600px]:p-4", 600.0), p(16.0));
+    assert_eq!(at_window("p-2 min-[600PX]:p-4", 599.0), p(8.0));
+    assert_eq!(at_window("p-2 min-[600PX]:p-4", 600.0), p(16.0));
+    assert_eq!(at_window("p-2 min-[300pt]:p-4", 399.0), p(8.0));
+    assert_eq!(at_window("p-2 min-[300pt]:p-4", 400.0), p(16.0));
+    assert_eq!(at_window("p-2 sm:p-4", 639.0), p(8.0));
+    assert_eq!(at_window("p-2 sm:p-4", 640.0), p(16.0));
+
+    // Container queries: 30rem * 20pt/rem = 600pt (not 480pt).
+    for classes in [
+        "p-2 @[30rem]:p-4",
+        "p-2 @min-[30rem]:p-4",
+        "p-2 @[30REM]:p-4",
+    ] {
+        assert_eq!(at_container(classes, 480.0), p(8.0), "{classes}");
+        assert_eq!(at_container(classes, 599.0), p(8.0), "{classes}");
+        assert_eq!(at_container(classes, 600.0), p(16.0), "{classes}");
+    }
+    assert_eq!(at_container("p-2 @max-[30rem]:p-4", 480.0), p(16.0));
+    assert_eq!(at_container("p-2 @max-[30rem]:p-4", 599.0), p(16.0));
+    assert_eq!(at_container("p-2 @max-[30rem]:p-4", 600.0), p(8.0));
+
+    // Unsupported, negative, and non-finite values are rejected.
+    for invalid in [
+        "min-[40em]:p-4",
+        "min-[-40rem]:p-4",
+        "min-[30000000000000000000000000000000000000rem]:p-4",
+        "@[30em]:p-4",
+    ] {
+        assert_eq!(parse(&theme, invalid).unknown().len(), 1, "{invalid}");
+    }
+}
+
+#[test]
+fn arbitrary_rem_stroke_width_uses_configured_rem() {
+    let mut theme = themed();
+    theme.rem = 20.0;
+    for (classes, expected) in [
+        ("stroke-[0.5rem]", 10.0),
+        ("stroke-[length:0.5rem]", 10.0),
+        ("stroke-[0.5REM]", 10.0),
+        ("stroke-[length:0.5REM]", 10.0),
+        ("stroke-[1.5px]", 1.5),
+        ("stroke-[1.5pt]", 2.0),
+        ("stroke-[2]", 2.0),
+        ("stroke-[number:2.5]", 2.5),
+    ] {
+        assert_eq!(
+            styled_in(&theme, classes).paint.stroke_width,
+            Some(px(expected)),
+            "{classes}"
+        );
+    }
+    for invalid in [
+        "stroke-[-0.5rem]",
+        "stroke-[-0.5REM]",
+        "stroke-[0.5em]",
+        "stroke-[1e38rem]",
+        "stroke-[1e38REM]",
+    ] {
+        assert_eq!(parse(&theme, invalid).unknown().len(), 1, "{invalid}");
+    }
+}
+
+#[test]
 fn object_positions() {
     use crate::style::{ObjectPosition, PositionAxis as A};
     let theme = themed();

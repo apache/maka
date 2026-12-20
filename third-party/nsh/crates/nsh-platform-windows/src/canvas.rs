@@ -61,9 +61,9 @@ use nsh_core::{
     },
     geometry::{Percentage, Radians, point, size},
 };
-pub(crate) use offscreen::{
-    cancel_surface as cancel_offscreen, encode_bgra_png, render as render_offscreen,
-};
+#[cfg(feature = "media")]
+pub(crate) use offscreen::encode_bgra_png;
+pub(crate) use offscreen::{cancel_surface as cancel_offscreen, render as render_offscreen};
 use rustc_hash::FxHashMap;
 use windows::{
     Win32::Graphics::{
@@ -188,10 +188,23 @@ struct Cache {
     text_params: Option<IDWriteRenderingParams>,
     /// Also invalidates recordings using system defaults (no custom params).
     text_params_generation: u64,
+    /// Registered fonts used by both layouts and recorded commands.
+    font_generation: u64,
     /// DirectWrite layouts of `fillText` / `strokeText`.
     text: TextCache,
     /// A dense background's promotion history and bitmap, tied to this list.
     raster: Option<Box<raster::Raster>>,
+}
+
+impl Cache {
+    fn refresh_fonts(&mut self, generation: u64) {
+        if self.font_generation != generation {
+            self.font_generation = generation;
+            self.text = TextCache::default();
+            self.list = None;
+            self.head = None;
+        }
+    }
 }
 
 impl CanvasState {
@@ -966,6 +979,7 @@ fn draw_canvas(cx: &mut DrawCx<'_>, state: &ViewState) {
     let mut cache = canvas.cache.borrow_mut();
     let generation = gfx::generation();
     let text_params_generation = crate::text::rendering_params_generation();
+    cache.refresh_fonts(crate::text::font_generation());
     if cache.generation != generation
         || cache.text_params != cx.text_params
         || cache.text_params_generation != text_params_generation
@@ -3150,13 +3164,7 @@ fn make_layout(
         }
         format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         let layout = factory.CreateTextLayout(&wide, &format, f32::MAX / 4.0, f32::MAX / 4.0)?;
-        crate::text::apply_variation_selectors_for_family(
-            &layout,
-            &wide,
-            font.family.as_deref(),
-            font.weight,
-            font.italic,
-        );
+        family.apply_canvas_presentation(&layout, &wide, font);
         // `fontVariantNumeric` (tabular figures in charts...).
         if font.variant.0 != 0 {
             let typography = factory.CreateTypography()?;
@@ -3329,6 +3337,20 @@ impl IDWriteTextRenderer_Impl for Outliner_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canvas_text_expires_when_registered_fonts_change() {
+        let mut cache = Cache::default();
+        let text = Arc::from("Today ⚽");
+        let font = CanvasFont::default();
+        let first = cache.text.layout(&text, &font).unwrap().layout;
+        cache.refresh_fonts(0);
+        assert_eq!(cache.text.layout(&text, &font).unwrap().layout, first);
+
+        cache.refresh_fonts(1);
+        assert!(cache.text.families.is_empty());
+        assert_ne!(cache.text.layout(&text, &font).unwrap().layout, first);
+    }
 
     #[test]
     fn a_damage_area_stays_within_the_canvas() {

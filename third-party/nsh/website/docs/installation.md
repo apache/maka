@@ -73,7 +73,7 @@ Your desktop OS runs NSH apps out of the box once `nsh` is installed. Add the pl
 - Install the **Android SDK** (`ANDROID_HOME` or `ANDROID_SDK_ROOT`) and a **JDK** (for `keytool` and `apksigner`):
 
 ```sh
-sdkmanager "platforms;android-35" "build-tools;35.0.1" "platform-tools"
+sdkmanager "platforms;android-36" "build-tools;35.0.1" "platform-tools"
 ```
 
 - Connect a device or start an emulator (`adb devices`). Apps target Android 8 (API 26)+.

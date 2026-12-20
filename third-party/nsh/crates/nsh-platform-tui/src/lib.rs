@@ -51,3 +51,17 @@ pub use crate::{
     native::{ComponentFactory, Components, NativeComponent},
     text::{CellTextEngine, PreparedText},
 };
+
+fn grapheme_width(grapheme: &str) -> usize {
+    use ratatui_core::buffer::CellWidth;
+    if grapheme.len() == 1 {
+        1
+    } else {
+        usize::from(grapheme.cell_width())
+    }
+}
+
+fn text_width(text: &str) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    text.graphemes(true).map(grapheme_width).sum()
+}

@@ -1046,6 +1046,7 @@ pub(crate) fn window_deactivated(surface: &Surface, root: NodeId) {
 /// focus stayed inside one of the window's own overlay panels.
 pub(crate) fn window_resigned_key(surface: &Surface, root: NodeId) {
     window_deactivated(surface, root);
+    cancel_press_on_blur(surface, root);
     let Some(view) = crate::window::root_view(surface, root) else {
         return;
     };
@@ -1057,6 +1058,36 @@ pub(crate) fn window_resigned_key(surface: &Surface, root: NodeId) {
         return;
     }
     clear_root_pointer(surface, &view);
+}
+
+/// AppKit resigns the owner before its overlay panel becomes key. By the
+/// next turn a different press may already have started.
+pub(crate) fn cancel_press_on_blur(surface: &Surface, root: NodeId) {
+    let pointer = surface.input.pointer.borrow();
+    let Some(press) = pointer.as_ref().filter(|p| p.root == root) else {
+        return;
+    };
+    let id = press.id;
+    let key = surface.key();
+    DispatchQueue::main().exec_async(move || {
+        let Some(surface) = Surface::with_key(key) else {
+            return;
+        };
+        if crate::window::window_of(&surface, root)
+            .is_some_and(|w| w.isKeyWindow() || crate::popup::panel_is_key(&w))
+        {
+            return;
+        }
+        let press = surface
+            .input
+            .pointer
+            .borrow_mut()
+            .take_if(|p| p.root == root && p.id == id);
+        if let Some(press) = press {
+            surface.input.hosted_left_down.set(false);
+            finish(&surface, press, true);
+        }
+    });
 }
 
 /// The application resigned active (`NSApplicationDidResignActiveNotification`):
@@ -1719,6 +1750,9 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &NSEvent, down: bool) -> bool {
                 }
                 view
             }
+            // The window itself (an overlay's panel a view was blurred
+            // in): nothing has the focus.
+            None if r.downcast_ref::<objc2_app_kit::NSView>().is_none() => None,
             // A field or a hosted view keeps its keys.
             None => return false,
         },
@@ -1817,13 +1851,30 @@ fn focus_control_with(surface: &Surface, view: &NshView, reveal: bool) {
 }
 
 /// `blur()` on a view that is not an input and has the keyboard focus
-/// (a native component's: or one of its component's views has it): the
-/// surface's root takes it, as when an input is blurred.
+/// (a native component's: or one of its component's views has it): it
+/// goes where an input's goes as it is blurred ([`release_focus`]).
 pub(crate) fn blur_control(surface: &Surface, view: &NshView) {
     if let Some(window) = view.key_window()
         && (has_key_focus(view) || crate::native::holds_focus(view))
     {
-        crate::popup::make_first_responder(&window, Some(root_in(surface, &window).ns()));
+        release_focus(surface, &window);
+    }
+}
+
+/// The keyboard focus of `window` leaves the view that had it (`blur()`):
+/// the root of the window takes it. A view of an overlay shown in a panel
+/// leaves it to the panel itself instead, which stays the key window, and
+/// the panel hands its keys to the root view. Handing the focus to the
+/// root would make the window key again, and AppKit draws the panel's
+/// glass as an inactive window's while it is not key: a menu greyed and
+/// brightened as the pointer crossed its items, each of which takes the
+/// focus and gives it back (#6943). The focus leaves the panel when a view
+/// outside it takes the focus, or as the overlay closes.
+pub(crate) fn release_focus(surface: &Surface, window: &objc2_app_kit::NSWindow) {
+    if crate::popup::focus_in_panel(window) {
+        crate::popup::make_first_responder(window, None);
+    } else {
+        crate::popup::make_first_responder(window, Some(root_in(surface, window).ns()));
     }
 }
 
@@ -3126,42 +3177,6 @@ pub(crate) fn cancel_pointer(surface: &Rc<Surface>) {
     surface.input.aux_clicks.borrow_mut().cancel_all();
     if let Some(p) = take(surface) {
         finish(surface, p, true);
-    }
-}
-
-/// Touch identifier of the active press when it belongs to `root_id`, used by
-/// deferred resign-key checks so they cannot cancel a newer press in another
-/// window on the same surface.
-pub(crate) fn pointer_id_for_root(surface: &Surface, root_id: NodeId) -> Option<u32> {
-    surface
-        .input
-        .pointer
-        .borrow()
-        .as_ref()
-        .filter(|p| p.root == root_id)
-        .map(|p| p.id)
-}
-
-/// Cancels a press captured when `root_id`'s window resigned key, provided
-/// neither that window nor its popup panels now hold key focus and the active
-/// press still matches `(root_id, pointer_id)`.
-pub(crate) fn cancel_resigned_pointer(surface: &Rc<Surface>, root_id: NodeId, pointer_id: u32) {
-    let window = if root_id == nsh_core::ROOT_ID {
-        surface.root.ns().window()
-    } else {
-        crate::window::window_of(surface, root_id)
-    };
-    if window.is_some_and(|w| crate::popup::owns_key_window(&w)) {
-        return;
-    }
-    let matches = surface
-        .input
-        .pointer
-        .borrow()
-        .as_ref()
-        .is_some_and(|p| p.id == pointer_id && p.root == root_id);
-    if matches {
-        cancel_pointer(surface);
     }
 }
 
@@ -4515,15 +4530,8 @@ fn wheel_event(
     // A momentum view counts while its glide can still be going on: one
     // left behind by fingers that stopped before lifting must not keep
     // later mouse notches from reaching a listener.
-    let scrolling = input.wheel.borrow().is_some()
-        || (input.momentum.borrow().is_some() && time - input.momentum_last.get() < TOUCHPAD_IDLE)
-        || input
-            .latch
-            .borrow()
-            .as_ref()
-            .is_some_and(|(view, h, last)| {
-                latch_holds(*h, *last, dx.abs() > dy.abs(), time) && view.ns().window().is_some()
-            });
+    let root = event_root(surface);
+    let scrolling = scrolling(surface, &root, event);
     // Whether a listener had this scroll before (a new gesture has none
     // yet, whatever the last one left).
     let took = step != WheelStep::Begin && input.wheel_listener.borrow().taker().is_some();
@@ -4531,9 +4539,9 @@ fn wheel_event(
         step,
         moved,
         scrolling,
-        |view| view.ns().window().is_some() && view.state().events.contains(EventKind::Wheel),
+        |view| view.is_within(root.ns()) && view.state().events.contains(EventKind::Wheel),
         || {
-            let hit = pick(&event_root(surface), x, y)?;
+            let hit = pick(&root, x, y)?;
             let (view, takes) = input::wheel_listener(
                 chain(&hit.view),
                 |v| v.state().events.contains(EventKind::Wheel),
@@ -4590,57 +4598,20 @@ fn wheel_event(
 /// scroll either. Decided when a gesture begins (or per mouse wheel notch
 /// with nothing latched) and kept for the gesture's changes, end and
 /// momentum.
-/// Where a multiline input hands off a wheel or trackpad gesture that it does
-/// not consume itself.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WheelTarget {
-    /// An NSH scroll view inside this surface takes the gesture.
-    Surface,
-    /// An embedding native host view outside this surface takes the gesture.
-    EmbeddedHost,
-}
-
-fn should_forward_to_host(surface: &Surface, event: &NSEvent) -> bool {
-    // The root of the window the scroll came to: the app's own, or
-    // one of the windows it opened.
-    let root = event_root(surface);
-    let p = crate::popup::event_point(&root, event).unwrap_or_else(|| {
-        root.ns()
-            .convertPoint_fromView(event.locationInWindow(), None)
-    });
-    embedded(root.ns())
-        && !pick(&root, p.x as f32, p.y as f32).is_some_and(|hit| {
-            chain(&hit.view)
-                .into_iter()
-                .any(|v| v.kind() == ViewKind::Scroll && crate::scroll::movable(&v))
-        })
-}
-
-fn active_latch(input: &Input, horizontal: bool, time: f64) -> Option<NshView> {
-    match &*input.latch.borrow() {
-        Some((view, h, last))
-            if latch_holds(*h, *last, horizontal, time) && view.ns().window().is_some() =>
-        {
-            Some(view.clone())
-        }
-        _ => None,
-    }
-}
-
 pub(crate) fn forwards_scroll(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     let input = &surface.input;
     let phase = event.phase();
     let momentum = event.momentumPhase();
     let starts = if momentum.is_empty() {
         if phase.is_empty() {
-            let time = event_time(surface, event);
             let horizontal = event.scrollingDeltaX().abs() > event.scrollingDeltaY().abs();
-            if active_latch(input, horizontal, time).is_some() {
-                input.forward_scroll.set(false);
-                return false;
-            }
-            input.latch.borrow_mut().take();
-            true
+            active_latch(
+                input,
+                &event_root(surface),
+                horizontal,
+                event_time(surface, event),
+            )
+            .is_none()
         } else {
             phase.intersects(NSEventPhase::MayBegin | NSEventPhase::Began)
         }
@@ -4648,7 +4619,8 @@ pub(crate) fn forwards_scroll(surface: &Rc<Surface>, event: &NSEvent) -> bool {
         false
     };
     if starts {
-        let forward = should_forward_to_host(surface, event);
+        let root = event_root(surface);
+        let forward = embedded(root.ns()) && host_scrolls(&root, event);
         if forward {
             // Fingers on the trackpad stop what moves, as in
             // `gesture_event`: the momentum of an earlier flick here would
@@ -4671,86 +4643,85 @@ fn embedded(root: &objc2_app_kit::NSView) -> bool {
     crate::view::superview(root).is_some_and(|app| window.contentView().as_ref() != Some(&app))
 }
 
-/// Whether a scroll of `surface` is under way at `event`: a trackpad
-/// gesture, its glide, or wheel steps latched to a view.
-pub(crate) fn scrolling(surface: &Surface, event: &NSEvent) -> bool {
+fn active_latch(input: &Input, root: &NshView, horizontal: bool, time: f64) -> Option<NshView> {
+    let latch = input.latch.borrow();
+    let (view, h, last) = latch.as_ref()?;
+    (latch_holds(*h, *last, horizontal, time) && view.is_within(root.ns())).then(|| view.clone())
+}
+
+pub(crate) fn scrolling(surface: &Surface, root: &NshView, event: &NSEvent) -> bool {
     let input = &surface.input;
     let time = event_time(surface, event);
     let horizontal = event.scrollingDeltaX().abs() > event.scrollingDeltaY().abs();
-    input.wheel.borrow().is_some()
-        || (input.momentum.borrow().is_some() && time - input.momentum_last.get() < TOUCHPAD_IDLE)
-        || active_latch(input, horizontal, time).is_some()
+    input.wheel.borrow().as_ref().is_some_and(|w| {
+        w.view
+            .as_ref()
+            .map_or_else(|| event_root(surface) == *root, |v| v.is_within(root.ns()))
+    }) || (time - input.momentum_last.get() < TOUCHPAD_IDLE
+        && input
+            .momentum
+            .borrow()
+            .as_ref()
+            .is_some_and(|v| v.is_within(root.ns())))
+        || active_latch(input, root, horizontal, time).is_some()
 }
 
-/// Resolves which external target (if any) can receive `event` at its pointer
-/// location when a multiline input does not consume it.
-pub(crate) fn wheel_target(surface: &Surface, event: &NSEvent) -> Option<WheelTarget> {
-    if should_forward_to_host(surface, event) {
-        return Some(WheelTarget::EmbeddedHost);
-    }
-    let root = event_root(surface);
-    let p = crate::popup::event_point(&root, event).unwrap_or_else(|| {
+fn wheel_point(root: &NshView, event: &NSEvent) -> (f32, f32) {
+    let p = crate::popup::event_point(root, event).unwrap_or_else(|| {
         root.ns()
             .convertPoint_fromView(event.locationInWindow(), None)
     });
-    let (x, y) = (p.x as f32, p.y as f32);
-    let precise = event.hasPreciseScrollingDeltas();
-    let (mut dx, mut dy) = (
-        -event.scrollingDeltaX() as f32,
-        -event.scrollingDeltaY() as f32,
-    );
-    if !event.phase().is_empty() {
-        return gesture_target(surface, x, y, dx, dy).map(|_| WheelTarget::Surface);
-    }
-    if !precise {
-        dx *= WHEEL_LINE;
-        dy *= WHEEL_LINE;
-    }
-    scroll_target(surface, x, y, dx, dy).map(|_| WheelTarget::Surface)
+    (p.x as f32, p.y as f32)
 }
 
-/// Whether an outer horizontal scroll target (or embedding native host) can
-/// consume the horizontal component of `event`. Used so diagonal scrolls with
-/// `|dx| > |dy|` only leave a multiline editor when a real horizontal scroll
-/// container exists around it.
-pub(crate) fn has_horizontal_wheel_target(surface: &Surface, event: &NSEvent) -> bool {
-    if should_forward_to_host(surface, event) {
-        return true;
-    }
+fn host_scrolls(root: &NshView, event: &NSEvent) -> bool {
+    let (x, y) = wheel_point(root, event);
+    !pick(root, x, y).is_some_and(|hit| {
+        chain(&hit.view)
+            .into_iter()
+            .any(|v| v.kind() == ViewKind::Scroll && crate::scroll::movable(&v))
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WheelTarget {
+    Text,
+    Surface,
+    Host,
+}
+
+pub(crate) fn text_wheel_target(
+    surface: &Surface,
+    event: &NSEvent,
+    text_scrolls: bool,
+) -> WheelTarget {
     let root = event_root(surface);
-    let p = crate::popup::event_point(&root, event).unwrap_or_else(|| {
-        root.ns()
-            .convertPoint_fromView(event.locationInWindow(), None)
-    });
-    let (x, y) = (p.x as f32, p.y as f32);
-    let mut dx = -event.scrollingDeltaX() as f32;
-    if event.phase().is_empty() && !event.hasPreciseScrollingDeltas() {
-        dx *= WHEEL_LINE;
+    if embedded(root.ns()) && host_scrolls(&root, event) {
+        return WheelTarget::Host;
     }
-    let target = if !event.phase().is_empty() {
-        gesture_target(surface, x, y, dx, 0.0)
+    let (x, y) = wheel_point(&root, event);
+    let scale = if event.phase().is_empty() && !event.hasPreciseScrollingDeltas() {
+        WHEEL_LINE
     } else {
-        scroll_target(surface, x, y, dx, 0.0)
+        1.0
     };
-    target.is_some_and(|v| v.state().scroll.as_ref().is_some_and(|s| s.horizontal))
-}
-
-/// Hands `ns_event`, which reached a hosted AppKit view, into the surface's
-/// input path as the root's `scrollWheel:` does (not by sending it to the
-/// root, which can no-op when re-entered from a nested AppKit handler).
-pub(crate) fn forward_scroll(surface: &Rc<Surface>, ns_event: &NSEvent) {
-    if surface.input_paused.get() {
-        return;
+    let dx = -event.scrollingDeltaX() as f32 * scale;
+    let dy = -event.scrollingDeltaY() as f32 * scale;
+    let target = if event.phase().is_empty() {
+        scroll_target(surface, x, y, dx, dy)
+    } else {
+        gesture_target(surface, x, y, dx, dy)
+    };
+    if target
+        .is_some_and(|v| !text_scrolls || v.state().scroll.as_ref().is_some_and(|s| s.horizontal))
+    {
+        WheelTarget::Surface
+    } else {
+        WheelTarget::Text
     }
-    surface.measure(true, || {
-        event(surface, ns_event);
-        surface.revisit_if_moved();
-    });
 }
 
-/// Hands `ns_event` directly to the embedding native host view above `surface`,
-/// without creating an NSH `Wheel` on the surface.
-pub(crate) fn forward_scroll_to_host(surface: &Rc<Surface>, ns_event: &NSEvent, start: bool) {
+pub(crate) fn forward_to_host(surface: &Rc<Surface>, event: &NSEvent, start: bool) {
     if surface.input_paused.get() {
         return;
     }
@@ -4760,8 +4731,22 @@ pub(crate) fn forward_scroll_to_host(surface: &Rc<Surface>, ns_event: &NSEvent, 
         surface.input.forward_scroll.set(true);
     }
     if let Some(host) = crate::view::superview(event_root(surface).ns()) {
-        host.scrollWheel(ns_event);
+        host.scrollWheel(event);
     }
+}
+
+/// Hands `ns_event`, which reached a hosted AppKit view, into the surface's
+/// input path as the root's `scrollWheel:` does (not by sending it to the
+/// root, which can no-op when re-entered from a nested AppKit handler).
+pub(crate) fn forward_scroll(surface: &Rc<Surface>, ns_event: &NSEvent) {
+    if surface.input_paused.get() {
+        return;
+    }
+    surface.input.forward_scroll.set(false);
+    surface.measure(true, || {
+        event(surface, ns_event);
+        surface.revisit_if_moved();
+    });
 }
 
 /// Begins a trackpad gesture on the surface at `ns_event` (a change of
@@ -4772,20 +4757,9 @@ pub(crate) fn begin_gesture(surface: &Rc<Surface>, ns_event: &NSEvent) {
         return;
     }
     let root = event_root(surface);
-    let p = crate::popup::event_point(&root, ns_event).unwrap_or_else(|| {
-        root.ns()
-            .convertPoint_fromView(ns_event.locationInWindow(), None)
-    });
+    let (x, y) = wheel_point(&root, ns_event);
     let time = event_time(surface, ns_event);
-    gesture_event(
-        surface,
-        NSEventPhase::Began,
-        p.x as f32,
-        p.y as f32,
-        0.0,
-        0.0,
-        time,
-    );
+    gesture_event(surface, NSEventPhase::Began, x, y, 0.0, 0.0, time);
 }
 
 /// A `scrollWheel:` event at `(x, y)`.
@@ -4843,7 +4817,7 @@ fn wheel_step(surface: &Rc<Surface>, x: f32, y: f32, dx: f32, dy: f32, notched: 
     // under the pointer does not take it over, and the view reaching its
     // edge does not hand the rest to an outer one.
     let horizontal = dx.abs() > dy.abs();
-    let latched = active_latch(input, horizontal, time);
+    let latched = active_latch(input, &event_root(surface), horizontal, time);
     let Some(view) = latched.or_else(|| scroll_target(surface, x, y, dx, dy)) else {
         input.latch.borrow_mut().take();
         return;

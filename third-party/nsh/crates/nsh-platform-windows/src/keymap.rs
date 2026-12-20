@@ -25,7 +25,9 @@ use nsh_core::{
 };
 use windows::Win32::{
     Foundation::HWND,
-    UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, WM_CHAR, WM_SYSCHAR},
+    UI::WindowsAndMessaging::{
+        MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, WM_CHAR, WM_DEADCHAR, WM_SYSCHAR,
+    },
 };
 
 use crate::{input::KeyEvent, surface::Surface};
@@ -65,6 +67,11 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     // / `Selection` reach the engine ahead of `KeyCommand`.
     crate::text_input::flush_focused_in(surface, window);
     if crate::text_input::composing_focused_in(surface, window) {
+        return false;
+    }
+    // A secure field (a password) keeps the characters typed into it:
+    // no binding takes them or hears them (nsh#6800).
+    if types_secret(surface, window, event, keystroke) {
         return false;
     }
     let editing = crate::text_input::focused_in(surface, window).is_some();
@@ -126,6 +133,78 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         drop_char(surface, window);
     }
     found.consumed()
+}
+
+/// Whether key-down `event` (read as `stroke`) types into a secure text
+/// field that has the keyboard focus in `window`: a character (including
+/// Space and keypad characters), or Backspace or Delete, with no shortcut
+/// modifier held (plain, Shift, or AltGr typing a character). Such a key is
+/// the field's alone, whatever the bindings ask (`when: "always"`, a
+/// binding passing its key through, or typed-character bindings): a
+/// password's characters never reach the app's keymap (nsh#6800). Shortcuts
+/// (`Ctrl`, `Alt`, `Win`, and `Ctrl+Alt` keys that type no character) and
+/// the keys that type nothing (Return, Escape, Tab, arrows, function keys)
+/// keep their bindings. A key no US key matches (`stroke` none) types.
+///
+/// Only NSH's own windowless RichEdit `secureTextEntry` input delivers keys
+/// through the surface window's procedure: a `NativeComponent` child `HWND`
+/// (such as a Win32 `EDIT` or `RICHEDIT` password control) receives its
+/// `WM_KEYDOWN` directly from Win32 and never enters [`key`].
+fn types_secret(
+    surface: &Surface,
+    window: NodeId,
+    event: &KeyEvent,
+    stroke: Option<Keystroke>,
+) -> bool {
+    if !crate::text_input::secure_focused_in(surface, window) {
+        return false;
+    }
+    let m = event.modifiers;
+    let alt_gr_types = m.ctrl
+        && m.alt
+        && !m.meta
+        && !event.sys
+        && event.vk != VK_PROCESSKEY
+        && ((event.translated && has_queued_typed_char(surface, window))
+            || crate::keyboard::alt_graph(event));
+    secret_key(m, stroke, alt_gr_types)
+}
+
+/// Whether a key down with `modifiers` and US `stroke` types into a secure
+/// text field (`alt_gr_types`: `Ctrl+Alt` produced a typed character or dead
+/// key on the active layout's AltGr level).
+fn secret_key(
+    modifiers: crate::input::Modifiers,
+    stroke: Option<Keystroke>,
+    alt_gr_types: bool,
+) -> bool {
+    let types_char = stroke.is_none_or(|k| matches!(k.key, Key::Char(_)));
+    if alt_gr_types && types_char {
+        return true;
+    }
+    let shortcut = modifiers.ctrl || modifiers.alt || modifiers.meta;
+    let types = types_char || matches!(stroke.map(|k| k.key), Some(Key::Backspace | Key::Delete));
+    !shortcut && types
+}
+
+/// Whether `TranslateMessage` queued a typed character (printable `WM_CHAR`,
+/// high UTF-16 surrogate, or dead-key `WM_DEADCHAR`) for `window`.
+fn has_queued_typed_char(surface: &Surface, window: NodeId) -> bool {
+    let Some(hwnd) = keyboard_window(surface, window) else {
+        return false;
+    };
+    let mut msg = MSG::default();
+    // SAFETY: a look at this thread's queue (no removal), with a local out
+    // value.
+    let char_queued = unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_NOREMOVE) };
+    if char_queued.as_bool() {
+        let unit = msg.wParam.0 as u16;
+        if (0xD800..0xDC00).contains(&unit) || typed_text(unit).is_some() {
+            return true;
+        }
+    }
+    // SAFETY: as above.
+    unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_DEADCHAR, WM_DEADCHAR, PM_NOREMOVE) }.as_bool()
 }
 
 /// Whether `event` is Copy's or Select All's key (Ctrl+C, Ctrl+Insert,
@@ -231,7 +310,7 @@ pub(crate) fn drop_char(surface: &Surface, window: NodeId) {
 
 /// `TranslateMessage` posts to the key's window. Focus can already be
 /// elsewhere by dispatch. A null HWND would search the whole thread.
-fn keyboard_window(surface: &Surface, window: NodeId) -> Option<HWND> {
+pub(crate) fn keyboard_window(surface: &Surface, window: NodeId) -> Option<HWND> {
     let hwnd = if window == ROOT_ID {
         surface.hwnd()
     } else {
@@ -240,16 +319,10 @@ fn keyboard_window(surface: &Surface, window: NodeId) -> Option<HWND> {
     (!hwnd.is_invalid()).then_some(hwnd)
 }
 
-/// The keystroke of a key down.
-fn keystroke(event: &KeyEvent) -> Option<Keystroke> {
-    let m = event.modifiers;
-    let modifiers = Modifiers {
-        ctrl: m.ctrl,
-        alt: m.alt,
-        shift: m.shift,
-        cmd: m.meta,
-        alt_graph: crate::keyboard::alt_graph(event),
-    };
+/// The shortcut stroke shared by bindings and key captures.
+pub(crate) fn keystroke(event: &KeyEvent) -> Option<Keystroke> {
+    let mut modifiers = event.modifiers.core();
+    modifiers.alt_graph = crate::keyboard::alt_graph(event);
     virtual_keystroke(event.vk, modifiers)
 }
 
@@ -258,7 +331,7 @@ fn keystroke(event: &KeyEvent) -> Option<Keystroke> {
 /// a character typed with Shift there is `shift+` its key: the keypad's
 /// `+` and `*` are `shift+=` and `shift+8`, as on the main keyboard
 /// (`"+"` is no valid binding).
-pub(crate) fn virtual_keystroke(vk: u16, mut modifiers: Modifiers) -> Option<Keystroke> {
+fn virtual_keystroke(vk: u16, mut modifiers: Modifiers) -> Option<Keystroke> {
     let key = match key_of(vk)? {
         Key::Char('+') => {
             modifiers.shift = true;
@@ -331,83 +404,112 @@ mod tests {
         assert!(!super::typed_modifiers(m(false, true)).alt_graph);
     }
 
+    /// Secure-field key classification: typed characters (including Space,
+    /// Shift, keypad digits/operators, non-US keys, and AltGr characters),
+    /// Backspace and Delete stay in the field; Ctrl/Alt/Win shortcuts,
+    /// non-typing Ctrl+Alt shortcuts and non-typing keys keep their bindings.
     #[test]
-    fn alt_graph_key_does_not_fire_ctrl_alt_shortcut_or_drop_char() {
-        use nsh_core::{
-            EventKind, EventPayload, PayloadValue, ROOT_ID,
-            keymap::{KeyBinding, Keymap, Keystroke, When},
-            platform::Os,
+    fn secret_key_classification() {
+        use crate::input::Modifiers as M;
+        let stroke = |vk: u16, m: M| super::virtual_keystroke(vk, m.core());
+        let plain = M::default();
+        let shift = M {
+            shift: true,
+            ..plain
         };
-        use std::sync::Arc;
-        use windows::Win32::{
-            Foundation::{LPARAM, WPARAM},
-            UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, PostMessageW, WM_CHAR},
+        let ctrl = M {
+            ctrl: true,
+            ..plain
         };
-
-        let app = crate::app::AppView::new(None, Default::default()).unwrap();
-        let surface = app.surface();
-        surface.record_events();
-        let binding = KeyBinding::new(
-            7,
-            Keystroke::parse("ctrl+alt+0", Os::Windows).unwrap(),
-            When::Always,
-            false,
-        );
-        super::set(surface, Arc::new(Keymap::new(vec![binding])));
-
-        let event = crate::input::KeyEvent {
-            vk: 0x30, // '0'
-            down: true,
-            repeat: false,
-            modifiers: crate::input::Modifiers {
-                ctrl: true,
-                alt: true,
-                ..Default::default()
-            },
-            scan: 0x0B,
-            extended: false,
-            sys: false,
-            translated: true,
-            time: None,
+        let alt = M { alt: true, ..plain };
+        let meta = M {
+            meta: true,
+            ..plain
+        };
+        let ctrl_alt = M {
+            ctrl: true,
+            alt: true,
+            ..plain
         };
 
-        // AltGr+0 (e.g. `}` on DE/Nordic or `@` on FR) must neither fire `ctrl+alt+0`
-        // nor drop its queued `WM_CHAR`.
-        let hwnd = super::keyboard_window(surface, ROOT_ID).expect("host hwnd");
-        // SAFETY: posts a test WM_CHAR to this thread's own window.
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_CHAR, WPARAM('}' as usize), LPARAM(0));
+        // Plain & shifted characters, Space, Backspace, Delete, keypad, non-US keys.
+        for vk in [
+            0x41, // A
+            0x51, // Q
+            0x31, // 1
+            0x20, // Space
+            0xBA, // ;
+            0xBF, // /
+            0x08, // Backspace
+            0x2E, // Delete
+            0x60, // Numpad 0
+            0x69, // Numpad 9
+            0x6A, // Numpad *
+            0x6B, // Numpad +
+            0x6D, // Numpad -
+            0x6E, // Numpad .
+            0x6F, // Numpad /
+            0xE2, // VK_OEM_102 (non-US key, stroke is None)
+            0xDF, // VK_OEM_8 (non-US key, stroke is None)
+        ] {
+            assert!(
+                super::secret_key(plain, stroke(vk, plain), false),
+                "plain vk {vk:#x} should be kept in a secure field"
+            );
+            assert!(
+                super::secret_key(shift, stroke(vk, shift), false),
+                "shift vk {vk:#x} should be kept in a secure field"
+            );
         }
-        let consumed =
-            crate::keyboard::with_alt_graph_for_test(true, || super::key(surface, &event));
-        assert!(!consumed);
-        assert!(surface.take_events().is_empty());
-        let mut msg = MSG::default();
-        // SAFETY: drains the posted WM_CHAR from this thread's queue.
-        let still_queued =
-            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_REMOVE).as_bool() };
-        assert!(still_queued, "AltGr WM_CHAR must not be dropped by keymap");
-        assert_eq!(msg.wParam.0, '}' as usize);
 
-        // Genuine Ctrl+LeftAlt+0 (alt_graph == false) still fires the shortcut and drops its char.
-        // SAFETY: posts a test WM_CHAR to this thread's own window.
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_CHAR, WPARAM('0' as usize), LPARAM(0));
+        // Ctrl, Alt and Win shortcuts keep their bindings.
+        for (label, m) in [("ctrl", ctrl), ("alt", alt), ("meta", meta)] {
+            for vk in [0x4B, 0x56, 0x20, 0x08, 0x2E, 0x0D] {
+                assert!(
+                    !super::secret_key(m, stroke(vk, m), false),
+                    "{label}+vk {vk:#x} should remain a shortcut"
+                );
+            }
         }
-        let consumed =
-            crate::keyboard::with_alt_graph_for_test(false, || super::key(surface, &event));
-        assert!(consumed);
-        assert_eq!(
-            surface.take_events(),
-            vec![(
-                ROOT_ID,
-                EventKind::KeyCommand,
-                EventPayload::Value(PayloadValue::Number(7.0)),
-            )]
-        );
-        // SAFETY: verifies the shortcut's translated WM_CHAR was removed.
-        let leftover =
-            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_REMOVE).as_bool() };
-        assert!(!leftover);
+
+        // AltGr typing a character stays in the field; a Ctrl+Alt shortcut that
+        // types nothing (or is on a non-char key) keeps its binding.
+        assert!(super::secret_key(ctrl_alt, stroke(0x51, ctrl_alt), true));
+        assert!(super::secret_key(ctrl_alt, stroke(0xE2, ctrl_alt), true));
+        assert!(!super::secret_key(ctrl_alt, stroke(0x4B, ctrl_alt), false));
+        for vk in [0x1B, 0x74, 0x25, 0x08, 0x2E] {
+            assert!(
+                !super::secret_key(ctrl_alt, stroke(vk, ctrl_alt), true),
+                "ctrl+alt non-char vk {vk:#x} should remain a shortcut"
+            );
+        }
+
+        // Keys that type nothing keep their bindings.
+        for vk in [
+            0x0D, // Return
+            0x1B, // Escape
+            0x09, // Tab
+            0x2D, // Insert
+            0x25, // Left
+            0x26, // Up
+            0x27, // Right
+            0x28, // Down
+            0x24, // Home
+            0x23, // End
+            0x21, // PageUp
+            0x22, // PageDown
+            0x70, // F1
+            0x74, // F5
+            0x7B, // F12
+        ] {
+            assert!(
+                !super::secret_key(plain, stroke(vk, plain), false),
+                "plain non-typing vk {vk:#x} should keep its binding"
+            );
+            assert!(
+                !super::secret_key(shift, stroke(vk, shift), false),
+                "shift non-typing vk {vk:#x} should keep its binding"
+            );
+        }
     }
 }

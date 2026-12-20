@@ -21,7 +21,8 @@ import { checkForPackage, downloadPackage, restartToPackage, runningPackage, she
 | 平台 | `checkForUpdate` | `downloadUpdate`、`installAndRestart`、`installOnQuit` | 包 |
 | --- | --- | --- | --- |
 | macOS、Windows、Linux（打包后） | 检查来源 | 下载并替换应用 | 检查、下载，`restartToPackage` 重启进入新包 |
-| iOS、Android | 检查来源；`url` 是应用商店链接（`nsh update-manifest --link`） | 拒绝：引导用户打开 `url` | 检查并下载；包在下次启动时运行 |
+| Android（直发 `.apk`） | 检查来源（`android-<arch>`，无精确匹配时回退到 `android`） | `downloadUpdate` 和 `installAndRestart` 下载、校验并拉起系统 APK 安装器（`installOnQuit` 拒绝） | 检查并下载；包在下次启动时运行 |
+| iOS、Android（`.aab` / `--link`） | 检查来源；`url` 是应用商店链接（`nsh update-manifest --link`） | 拒绝：引导用户打开 `url` | 检查并下载；包在下次启动时运行 |
 | Web、开发运行、没有 `"updater"` 的应用 | 返回 `null` | 拒绝 | `checkForPackage` 返回 `null`，`runningPackage()` 为 `null`，`shellInfo()` 没有 `version` |
 
 它不需要任何能力声明，`capabilities.network` 对它不生效，因为应用代码无法决定这些请求发往哪里。请求走平台自己的网络栈，和 `fetch` 一样。
@@ -75,8 +76,8 @@ interface AppUpdate {
 | --- | --- |
 | `version` | 新版本号，semver |
 | `notes` | 更新说明，即清单的 `--notes` 文件内容；传了 `locale` 且清单有该语言（或更短的标签，如 `zh-Hant-TW` 依次找 `zh-Hant`、`zh`）时为该语言的说明，只下载这一个文件 |
-| `url` | 用户手动获取的地址：压缩包，或 iOS、Android 上的商店页面。`canInstall` 为 false 时交给 [`openUrl`](./nsh.md#openurl) |
-| `canInstall` | 本次运行中 `downloadUpdate`、`installAndRestart` 和 `installOnQuit` 是否可用：装在用户可写位置的桌面打包应用为 true。iOS、Android 上为 false，装在只有系统可写的目录（系统包）时也为 false |
+| `url` | 用户手动获取的地址：压缩包或 APK，或 iOS、Android 商店构建的商店页面。`canInstall` 为 false 时交给 [`openUrl`](./nsh.md#openurl) |
+| `canInstall` | 本次运行中 `downloadUpdate` 和 `installAndRestart` 是否可用（`installOnQuit` 仅桌面端）：装在用户可写位置的桌面打包应用，或声明了 `REQUEST_INSTALL_PACKAGES` 且清单提供了带 `sha256` 的 APK 的直发 Android `.apk` 为 true；iOS、Android `.aab` 商店构建、商店链接和装在只有系统可写目录的系统包上为 false |
 | `shell` | 是否只有已安装的应用落后：本次运行的[包](#checkforpackage)已是该版本或更高，更新带来的是更新的运行时和原生外壳，而不是新代码。用包更新的应用可以把它作为更安静的可选步骤提供 |
 
 来源无法访问或清单不可接受时会 reject：设置了 `publicKey` 但签名错误或缺失、URL 不是 HTTPS。版本相同或更旧的清单不算更新，因此过期的清单无法让应用降级。
@@ -138,15 +139,18 @@ controller.abort();
 function installAndRestart(): Promise<void>;
 ```
 
-NSH 在应用旁解压更新包，检查包内是否只有一个可运行的应用。macOS 还会校验代码签名。新版本可以更改应用 ID 和名称。
+桌面上，NSH 在应用旁解压更新包，检查包内是否只有一个可运行的应用。macOS 还会校验代码签名。新版本可以更改应用 ID 和名称。
 NSH 替换应用后，按 `Application.restart()` 的方式重启。当前进程退出后，新版本才会启动。Promise 仅在失败时结束，原应用保持不变。
 
-如果没有可用的更新包，可以根据 `installAndRestart` 和 [`installOnQuit`](#installonquit) 返回的 `error.code` 决定下一步操作。
+Android 上，NSH 会在应用私有缓存目录中重新校验摘要并写出只读 APK 副本，确认安装包名与当前应用一致后，通过专用的只读 `UpdateApkProvider` 提供 `content:` URI，若尚未授予「安装未知应用」（`REQUEST_INSTALL_PACKAGES`）权限则打开系统设置引导用户开启，随后拉起 Android 系统包安装器。系统安装器打开后 Promise 即 resolve。
+
+如果无法开始安装，可以根据 `installAndRestart` 和 [`installOnQuit`](#installonquit) 返回的 `error.code` 决定下一步操作。
 
 | 错误码 | 处理方式 |
 | --- | --- |
 | `ERR_NSH_UPDATE_NOT_DOWNLOADED` | 先调用 `downloadUpdate()`，再安装。即使版本号没变，再次检查更新时也可能选中另一个压缩包。 |
-| `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | 确认 `checkForUpdate()` 找到了更新，且 `canInstall` 为 `true`。 |
+| `ERR_NSH_UPDATE_PERMISSION_REQUIRED` | 仅 Android：用户从系统设置返回但未开启「安装未知应用」。已下载的 APK 会保留，可再次调用 `installAndRestart()` 重试。 |
+| `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | 确认 `checkForUpdate()` 找到了更新，且 `canInstall` 为 `true`（`installOnQuit` 仅支持桌面端）。 |
 
 Linux 和 macOS 上整个目录或 `.app` 一起替换，保留用户给它起的名字；Windows 上逐个文件替换，有一个失败就全部恢复。
 

@@ -673,6 +673,8 @@ final class ModalHost {
             setFocusableInTouchMode(true);
             setDescendantFocusability(FOCUS_BEFORE_DESCENDANTS);
             if (Build.VERSION.SDK_INT >= 26) setDefaultFocusHighlightEnabled(false);
+            // Holds the focus as `NshView` does, out of screen readers' tree for the same reason.
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
             touches = new TouchTracker(mounter, this);
             mounter.touchTrackers.add(touches);
             // The core places the root (`Box.place`) inside it.

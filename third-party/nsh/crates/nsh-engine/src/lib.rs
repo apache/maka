@@ -3164,7 +3164,8 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     /// pump ends with work its bound left. The host then calls `pump` soon,
     /// instead of only at the deadline it returned or at the next input.
     /// What a pump wakes itself (a task waking another, a reply it hands
-    /// over) it runs without calling `wake`.
+    /// over) it runs without calling `wake`. If work is already queued,
+    /// this calls `wake` synchronously before returning.
     pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         let tx = self.control.tx.clone();
         let pumping = self.pumping.clone();
@@ -4975,6 +4976,14 @@ struct Inflight {
     reading: bool,
 }
 
+impl Drop for Net {
+    fn drop(&mut self) {
+        for (_, inflight) in self.inflight.drain() {
+            inflight.task.cancel();
+        }
+    }
+}
+
 impl Net {
     /// Whether no request waits for the network.
     fn idle(&self) -> bool {
@@ -5050,6 +5059,12 @@ impl Net {
         }
     }
 
+    fn track(&mut self, who: Requester, inflight: Inflight) {
+        if let Some(previous) = self.inflight.insert(who, inflight) {
+            previous.task.cancel();
+        }
+    }
+
     /// Makes `who`'s request, if the app may (else why not). Bundled files
     /// are the app's own: their requests need no capability.
     fn request(&mut self, who: Requester, mut request: HttpRequest) -> Result<(), access::Refused> {
@@ -5093,7 +5108,7 @@ impl Net {
             notify.wake();
         });
         let task = network.fetch(request, events);
-        self.inflight.insert(
+        self.track(
             id,
             Inflight {
                 task,
@@ -5114,7 +5129,7 @@ impl Net {
         let file = asset_file(&request.url).to_owned();
         self.hops += 1;
         let hop = self.hops;
-        self.inflight.insert(
+        self.track(
             who,
             Inflight {
                 task: Box::new(AssetTask),

@@ -232,6 +232,9 @@ public class NshView extends FrameLayout {
         setFocusableInTouchMode(true);
         // Not a visible focus target.
         setDefaultFocusHighlightEnabled(false);
+        // Nor a screen reader's: focusable, it would be every text's actionable ancestor, which
+        // TalkBack reads them as part of, so no text would be a stop of its own (#6959).
+        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         setDescendantFocusability(FOCUS_BEFORE_DESCENDANTS);
         // Apps scroll inputs clear of the keyboard themselves: when the app
         // sets no soft input mode, this makes the system resize (and report
@@ -252,6 +255,7 @@ public class NshView extends FrameLayout {
         // ... and the images they download in <cacheDir>/<app id>/images: nsh
         // in the cache directory.
         handle = Native.create(this, density, trace, dataDir.getPath(), cacheDir.getPath());
+        if (Native.perfMonitorAtLaunch()) setMeasuring(true);
         String[] rustComponents = Native.componentNames(handle);
         if (rustComponents != null) {
             for (String name : rustComponents) {
@@ -822,6 +826,10 @@ public class NshView extends FrameLayout {
         synchronized (hostLock) {
             taken = handle;
             handle = 0;
+        }
+        if (measuring) {
+            measuring = false;
+            Choreographer.getInstance().removeFrameCallback(perfFrame);
         }
         // A send already in JNI finished before the handle was taken.
         // Joining the engine needs no Java lock.
@@ -1506,7 +1514,43 @@ public class NshView extends FrameLayout {
             framesParked = true;
             return;
         }
-        if (handle != 0) mounter.outputs(Native.tick(handle, nanos));
+        if (handle == 0) return;
+        long start = measuring ? System.nanoTime() : 0;
+        float[] out = Native.tick(handle, nanos);
+        mounter.outputs(out);
+        // Values moved: the bound values follow the flag (`Native.tick`).
+        if (start != 0) Native.perfWork(handle, PERF_TICK, System.nanoTime() - start, out != null && out.length > 1);
+    }
+
+    // --- Performance monitor ---------------------------------------------------
+
+    /** What {@link Native#perfWork} timed: native animations, a batch, a scroll view's move. */
+    static final int PERF_TICK = 0, PERF_DRAIN = 1, PERF_SCROLL = 2;
+
+    /**
+     * The performance monitor runs ({@code fps.rs}): the UI thread's work on the surface is timed and every display
+     * refresh closes a frame ({@link #perfFrame}). Nothing is timed while it is off.
+     */
+    boolean measuring;
+
+    private final Choreographer.FrameCallback perfFrame = new Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long nanos) {
+            if (!measuring || handle == 0) return;
+            android.view.Display display = getDisplay();
+            float rate = display != null ? display.getRefreshRate() : 0;
+            Native.perfVsync(handle, rate > 0 ? (long) (1e9 / rate) : 0);
+            Choreographer.getInstance().postFrameCallback(this);
+        }
+    };
+
+    /** Starts or stops the performance monitor: at launch ({@code NSH_FPS}) or as the app asks (`setFpsEnabled`). */
+    void setMeasuring(boolean on) {
+        if (on == measuring || handle == 0) return;
+        measuring = on;
+        Native.perfMonitor(handle, on);
+        if (on) Choreographer.getInstance().postFrameCallback(perfFrame);
+        else Choreographer.getInstance().removeFrameCallback(perfFrame);
     }
 
     /** Keeps frames coming while animated values animate. */
@@ -1519,6 +1563,17 @@ public class NshView extends FrameLayout {
             ticking = true;
             Choreographer.getInstance().postFrameCallback(frame);
         }
+    }
+
+    /**
+     * The view or one of its ancestors was hidden or shown again: whether the app wants Back depends on it (a
+     * stack pops only while it shows). A stopped activity hides its decor view, so the callback a batch released
+     * meanwhile is registered again as the activity starts, with no batch to ask (#6850).
+     */
+    @Override
+    protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (handle != 0 && mounter != null && isAttachedToWindow()) mounter.updateBack();
     }
 
     @Override
@@ -1643,7 +1698,12 @@ public class NshView extends FrameLayout {
 
     void submit(byte[] ops, Object[] objects, long seq) {
         toUi(() -> {
-            if (handle != 0) mounter.apply(ops, objects, seq);
+            if (handle == 0) return;
+            long start = measuring ? System.nanoTime() : 0;
+            mounter.apply(ops, objects, seq);
+            if (start != 0 && measuring && handle != 0) {
+                Native.perfWork(handle, PERF_DRAIN, System.nanoTime() - start, true);
+            }
         });
     }
 

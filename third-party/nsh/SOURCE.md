@@ -20,7 +20,7 @@
 # Native Shell (NSH)
 
 This directory contains NSH from [`longbridge/nsh`](https://github.com/longbridge/nsh),
-synchronized through revision `ff39f3a8a2796f3ceb03630dbbc7d1678e08a181` (0.10.0).
+synchronized through revision `f8a22fdf3201f2e95e7190604a991b509adf8dcb` (0.10.0).
 The original import came from `M4n5ter/nsh`, branch
 `tui/terminal-backend`, at `de176695240d550f2b303643b8019146c7989e7f`.
 
@@ -37,11 +37,10 @@ the KaTeX fonts into `OUT_DIR/katex.pack.zst` at build time from the external
 Original licenses, source, resources, tests and independent workspaces retain
 their attribution.
 
-Scrolling `Terminal` back to the bottom on user input (keys, text, paste, and
-active IME composition) while viewing scrollback is cherry-picked from
-`longbridge/nsh#6812` (`1a0bde480fdd113c23e0eeaf425d22f582325e79`). Earlier
-backports (`#6306`, `#6358`) are now part of the synced upstream baseline
-`ff39f3a8a`. Other modules remain at their individual recorded revisions.
+Earlier backports (`#6306`, `#6358`, `#6812`) and the 31 upstreamed patches
+(`#6875`, `#6877`–`#6895`, `#6897`–`#6902`, `#6904`–`#6908`) are now part
+of the synced upstream baseline `f8a22fdf3`. Other modules remain at their
+individual recorded revisions.
 
 ## Upstream integration
 
@@ -107,9 +106,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   The iOS multiline Input accepts an `appendParagraph` native command to insert
   at UIKit’s live document end without relying on a selection from a JS snapshot.
 - **iOS glass:** A positive `glassContainerSpacing` groups descendant glass effects in a UIKit glass container on iOS 26 and later. The spacing is the merge threshold in points, not a layout gap.
-- **iOS keyboard:** Non-directional UIKit focus updates for pressable views
-  and native buttons do not transfer the first responder away from an editor.
-  The iOS test agent also finds native controls in the active input accessory.
+- **iOS keyboard:** The iOS test agent also finds native controls in the
+  active input accessory.
 - **iOS accessibility:** Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
 
 - **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL
@@ -121,10 +119,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   Entry reports unknown MIME slots up to the limit plus one (forbidden);
   leave fires at release. Failed or timed-out batches deliver empty files.
   A later drop supersedes a stalled contents batch; mixed file/non-file drags
-  are consistently rejected. Legacy URL callbacks are fenced by view and
-  binding identity; hover ends on release and is scoped to the originating
-  UIKit session.
-  Other views still receive URLs.
+  are consistently rejected; `nativeID` rebinding also clears pending drops.
+  Other views use upstream's listener-scoped URL drop delivery (#6887).
 - **Terminal transport:** `crates/nsh-terminal` and `third-party/icy_sixel`
   provide Kitty, Sixel and iTerm2 pixel transport, shared with the AppKit and
   Direct2D offscreen terminal surfaces and the TUI image store. GPUI and its
@@ -147,10 +143,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   reported range and coverage threshold without changing layout or scrolling.
   List geometry replays pending instant scrolls without projecting animated
   targets; end-follow tolerates platform rounding without quantizing reading
-  anchors or native overscroll. End-follow applies a shrinking content clamp
-  explicitly before batched remeasurement can replace the smaller extent.
-  Bottom-aligned lists carry that clamp into the end anchor while waiting
-  for a replacement last row to be measured.
+  anchors or native overscroll (unreported shrink clamping is now upstream
+  via #6904).
   Markdown without source mapping uses the upstream incremental parser,
   including chunked reads for long documents with eligible plugins.
   RichEditor exposes leased geometry for the composer and terminal surfaces.
@@ -193,8 +187,30 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   Windows popup swap-chain device-loss recovery (#5994),
   Windows clipboard paste file/image deduplication (#5995),
   Windows `pointerEvents: none` non-layered popup pass-through (#5996),
-  Windows multi-window popup dismissal on `WM_ACTIVATE` (#5997), and
-  Windows `CF_DIB` alongside `PNG` clipboard image export (#5998).
+  Windows multi-window popup dismissal on `WM_ACTIVATE` (#5997),
+  Windows `CF_DIB` alongside `PNG` clipboard image export (#5998),
+  DataTable auto-fit column borrow release (#6875), bound root style
+  preservation across app style updates (#6877), terminal bracket/backslash
+  control bytes (#6878), departing page transition callback retention (#6879),
+  TUI Enter/Space focused control activation (#6880), CLI checkout discovery
+  fixture isolation (#6881), iOS non-directional input accessory focus
+  preservation (#6882), iOS single-settlement deferred dialog dismissal
+  (#6883), macOS layer-backed text accessibility test lookup (#6884), iOS
+  cancelled back-swipe hold test (#6885), macOS multiline input wheel routing
+  (#6886), iOS listener-scoped pending file URL drops (#6887), Windows paste
+  enablement for files/HTML (#6888), Windows secondary app-window taskbar
+  progress restoration (#6889), Windows secondary app-window DPI refresh
+  (#6890), Windows maximized auto-hide taskbar gap (#6891), Windows full-display
+  overlay levels (#6892), Windows AltGr shortcut suppression (#6893), Windows
+  `ShellExecuteW` return-value errors (#6894), Windows DPI-aware restored
+  centering (#6895), Windows Win32 shell path normalization (#6897), Windows
+  child HWND focus reclamation (#6898), Windows fractional canvas text advance
+  (#6899), Linux tray `ItemIsMenu` `PropertiesChanged` (#6900), macOS
+  first-frame autofocus wait (#6901), macOS press cancellation on key-window
+  loss (#6902), end-follow unreported shrink clamping (#6904), JS responder
+  release on subtree removal (#6905), `LocalEngine` pre-`set_wake` host wake
+  (#6906), retained JS row refresh on non-column updates (#6907), and single
+  parent-viewport row anchoring (#6908).
   Declined upstream `Image.retainPrevious` (#4200) is
   removed; Maka's `LiveImage` uses keyed `<Image>` frame slots instead.
   Retained local extensions include `nsh-updater` `Staged::scratch_dir()`,
@@ -217,9 +233,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   surfaces and child masks immediately (including UIKit and desktop root
   resizes for screen shaders).
 - **Page transition events:** An iOS programmatic pop captures the outgoing
-  controller before UIKit changes the stack. The JS renderer keeps a removed
-  page's transition callbacks through its closing end, including when a
-  running opening transition ends after the route was removed.
+  controller before UIKit changes the stack (removed-page JS transition
+  callback retention is now upstream via #6879).
 - **iOS tabs and glass:** `nsh/mobile` adds `TabView`, a `UITabBarController`
   hosting existing navigation stacks. On iOS 26 it follows scroll minimization
   and `UITabAccessory` placement traits; older systems host the accessory
@@ -258,24 +273,17 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 On macOS, a queued window resignation captures the close-on-blur policy at the
 time focus was lost and rechecks the current policy and key window at delivery.
 Autofocus completion and cancellation release buffered keyboard input, including
-when an unattached input exhausts its focus attempts. A newly opened window
-keeps autofocus pending until AppKit orders its first frame on screen.
-The local macOS input patch hides only lifted editor pads when a subtree
-detaches. In-tree pads move with the subtree and remain available for
-autofocus when the opening batch already has the window's first frame.
-Replayed native keys retain
-their originating window rather than being dispatched to the main window.
-Multiline AppKit inputs route wheel and trackpad gestures in a dedicated
-`NSScrollView` subclass (`AreaScrollView`) without `hitTest:` side effects,
-keeping per-view trackpad ownership by `NSEventPhase` / `momentumPhase` rather
-than a 150 ms gap, handing off boundary/embedded gestures only when an outer
-scroll target or embedding host exists, and yielding horizontal-dominant
-diagonal scrolls only when an outer horizontal scroll target exists.
+when an unattached input exhausts its focus attempts (waiting for a newly
+opened window's first frame is now upstream via #6901). The local macOS input
+patch hides only lifted editor pads when a subtree detaches, keeping in-tree
+pads available for autofocus, and preserves `input_paused` guards around
+upstream's multiline wheel routing (#6886). Replayed native keys retain their
+originating window rather than being dispatched to the main window.
 
 The Web mouse fixtures use upstream's pointer metadata assertions (#3566).
-AppKit's local `menu_labels`, `menu_lifetime` and `text_view_selection` tests
-find layer-backed text through accessibility (#2997); selection drags use
-accessibility frames converted to window coordinates.
+AppKit selection drags use accessibility frames converted to window
+coordinates (layer-backed text lookup via accessibility is now upstream via
+#6884).
 
 Compare retained changes against each recorded upstream baseline. Remove local
 patches when upstream supplies the same behavior; migrate all product, plugin,

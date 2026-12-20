@@ -881,57 +881,6 @@ pub(crate) fn take_keyboard(hwnd: HWND) {
     }
 }
 
-/// Pure decision helper for [`reclaim_keyboard`]: true when Win32 focus should
-/// be reclaimed to `hwnd` without stealing foreground activation from another
-/// app, window, or same-thread sibling control in embedded mode.
-fn should_reclaim_keyboard(
-    valid_hwnd: bool,
-    background: bool,
-    focusable: bool,
-    already_focused: bool,
-    focus_is_invalid: bool,
-    in_foreground_window: bool,
-    child_has_focus: bool,
-) -> bool {
-    valid_hwnd
-        && !background
-        && focusable
-        && !already_focused
-        && ((focus_is_invalid && in_foreground_window) || child_has_focus)
-}
-
-/// Reclaims Win32 keyboard focus back to `hwnd` when focus is currently held by
-/// a child HWND (such as an embedded WebView2) inside the same active top-level
-/// window, without stealing foreground activation from another window, app, or
-/// same-thread sibling control.
-pub(crate) fn reclaim_keyboard(hwnd: HWND) {
-    let valid_hwnd = !hwnd.is_invalid();
-    let background = in_background();
-    let focusable = shell(hwnd).is_none_or(|s| s.attrs().focusable);
-    if !valid_hwnd || background || !focusable {
-        return;
-    }
-    // SAFETY: plain queries/calls on a live window of this thread.
-    unsafe {
-        let focus = GetFocus();
-        let root = GetAncestor(hwnd, GA_ROOT);
-        let foreground = GetForegroundWindow();
-        let in_foreground_window = !root.is_invalid() && foreground == root;
-        let child_has_focus = !focus.is_invalid() && IsChild(hwnd, focus).as_bool();
-        if should_reclaim_keyboard(
-            valid_hwnd,
-            background,
-            focusable,
-            focus == hwnd,
-            focus.is_invalid(),
-            in_foreground_window,
-            child_has_focus,
-        ) {
-            let _ = SetFocus(Some(hwnd));
-        }
-    }
-}
-
 /// True when the executable has an icon of its own (resource 1, which
 /// `nsh package` writes on Windows), which the window class shows.
 pub(crate) fn has_own_icon() -> bool {
@@ -3430,6 +3379,28 @@ fn activation_active(wparam: WPARAM) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn test_child(parent: HWND) -> HWND {
+    // SAFETY: the parent belongs to this test thread and owns the child.
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!(""),
+            WS_CHILD,
+            0,
+            0,
+            10,
+            10,
+            Some(parent),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4010,6 +3981,230 @@ mod tests {
         unsafe { DestroyWindow(hwnd).unwrap() };
     }
 
+    /// A secure text field (`secureTextEntry`) keeps the keys that type into
+    /// it — characters, Space, Backspace and AltGr characters — from the app's
+    /// keymap, even for `when: "always"` consuming and pass-through bindings
+    /// (nsh#6800). Shortcuts (`mod+k`, non-typing `ctrl+alt+k`) and non-typing
+    /// keys (`Escape`) keep their bindings, and the same `when: "always"`
+    /// bindings fire in a normal field or once focus leaves the field.
+    #[test]
+    fn a_secure_field_keeps_its_typed_keys_from_app_shortcuts() {
+        use nsh_core::{
+            EventKind, EventPayload, InputConfig, MountItem, PayloadValue, ROOT_ID, ViewKind,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState};
+
+        struct KeyboardGuard([u8; 256]);
+        impl Drop for KeyboardGuard {
+            fn drop(&mut self) {
+                // SAFETY: restores this thread's keyboard state.
+                let _ = unsafe { SetKeyboardState(&self.0) };
+            }
+        }
+
+        let mut saved = [0u8; 256];
+        // SAFETY: a 256-byte buffer for this thread's keyboard state.
+        let _guard = unsafe { GetKeyboardState(&mut saved) }
+            .ok()
+            .map(|()| KeyboardGuard(saved));
+        let set_keys = |vks: &[u16]| -> bool {
+            let mut state = [0u8; 256];
+            for &vk in vks {
+                state[vk as usize] = 0x80;
+            }
+            // SAFETY: a 256-byte buffer for this thread's keyboard state.
+            unsafe { SetKeyboardState(&state) }.is_ok()
+        };
+        let _ = set_keys(&[]);
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 240.0, 160.0);
+        let hwnd = create(&surface, "NSH secure keymap test", (240, 160), None, false).unwrap();
+
+        let mount_input = |id: NodeId, secure: bool| {
+            let cfg = InputConfig {
+                secure,
+                ..Default::default()
+            };
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: crate::geom::rect(0.0, 0.0, 200.0, 40.0),
+                    },
+                    MountItem::Input {
+                        id,
+                        config: Box::new(cfg),
+                    },
+                    MountItem::InputContent {
+                        id,
+                        content: crate::geom::rect(0.0, 0.0, 200.0, 40.0),
+                    },
+                ],
+            );
+        };
+        mount_input(2, true);
+        mount_input(3, false);
+        let secure_view = surface.view(2).expect("secure input");
+        let plain_view = surface.view(3).expect("plain input");
+
+        let bind = |id: u32, key: &str, pass_through: bool| {
+            KeyBinding::new(
+                id,
+                Keystroke::parse(key, Os::Windows).expect("binding stroke"),
+                When::Always,
+                false,
+            )
+            .passing_through(pass_through)
+        };
+        apply(
+            &surface,
+            &[MountItem::Keymap(Arc::new(Keymap::new(vec![
+                bind(1, "q", false),
+                bind(2, "w", true),
+                bind(3, "backspace", false),
+                bind(4, "space", false),
+                bind(5, "mod+k", false),
+                bind(6, "escape", false),
+                bind(7, "ctrl+alt+k", false),
+                bind(8, "ctrl+alt+q", false),
+            ])))],
+        );
+
+        let press = |vk: u16, scan: usize| {
+            post_key(hwnd, vk, scan);
+            drain_messages(hwnd);
+        };
+        let commands = || -> Vec<u32> {
+            surface
+                .take_events()
+                .into_iter()
+                .filter_map(|(_, kind, payload)| match (kind, payload) {
+                    (EventKind::KeyCommand, EventPayload::Value(PayloadValue::Number(id))) => {
+                        Some(id as u32)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. Focus inside the secure field: typed keys go to the field and
+        //    no binding fires, neither consuming nor pass-through.
+        crate::text_input::focus(&secure_view);
+        drain_messages(hwnd);
+        surface.take_events();
+        for (vk, scan) in [
+            (0x41, 0x1E), // a
+            (0x51, 0x10), // q (consuming always binding)
+            (0x57, 0x11), // w (pass-through always binding)
+            (0x53, 0x1F), // s
+            (0x20, 0x39), // Space (consuming always binding)
+            (0x58, 0x2D), // x
+            (0x08, 0x0E), // Backspace (consuming always binding)
+        ] {
+            press(vk, scan);
+        }
+        assert_eq!(
+            crate::text_input::text_for_test(&secure_view),
+            "aqws ",
+            "the secure field gets every typed character, Space and Backspace"
+        );
+        assert!(
+            commands().is_empty(),
+            "no always binding (consuming or pass-through) may fire on typed password keys"
+        );
+
+        // Non-typing keys (Escape) keep their bindings in a secure field.
+        press(0x1B, 0x01);
+        assert_eq!(commands(), [6], "Escape keeps its binding");
+
+        // Ctrl shortcuts and non-typing Ctrl+Alt shortcuts keep their bindings,
+        // while a Ctrl+Alt key that queues a typed character (AltGr) stays in
+        // the secure field.
+        if set_keys(&[VK_CONTROL.0]) {
+            press(0x4B, 0x25);
+            assert_eq!(commands(), [5], "mod+k fires in a secure field");
+        }
+        if set_keys(&[VK_CONTROL.0, VK_MENU.0]) {
+            press(0x4B, 0x25);
+            assert_eq!(
+                commands(),
+                [7],
+                "a non-typing ctrl+alt+k shortcut fires in a secure field"
+            );
+
+            // Simulate AltGr+Q producing '@' via WM_CHAR: the ctrl+alt+q
+            // binding must stay silent and the field receives '@'.
+            post_key(hwnd, 0x51, 0x10);
+            let down = next_message(hwnd).expect("ctrl+alt+q key down");
+            // SAFETY: translating and dispatching the test's own message.
+            unsafe {
+                let _ = TranslateMessage(&down);
+                if !char_queued(hwnd) {
+                    PostMessageW(Some(hwnd), WM_CHAR, WPARAM('@' as usize), LPARAM(1)).unwrap();
+                }
+                DispatchMessageW(&down);
+            }
+            drain_messages(hwnd);
+            assert!(
+                commands().is_empty(),
+                "an AltGr character must not fire its ctrl+alt binding in a secure field"
+            );
+            assert_eq!(
+                crate::text_input::text_for_test(&secure_view),
+                "aqws @",
+                "the secure field receives the AltGr character"
+            );
+        }
+        let _ = set_keys(&[]);
+
+        // 2. In a normal (non-secure) text field, when: "always" bindings fire
+        //    as before: consuming ones swallow their keys, pass-through ones
+        //    fire and let the character through.
+        crate::text_input::focus(&plain_view);
+        drain_messages(hwnd);
+        surface.take_events();
+        press(0x51, 0x10); // q
+        press(0x57, 0x11); // w
+        press(0x20, 0x39); // Space
+        press(0x08, 0x0E); // Backspace
+        assert_eq!(
+            commands(),
+            [1, 2, 4, 3],
+            "always bindings fire in a normal text field"
+        );
+        assert_eq!(
+            crate::text_input::text_for_test(&plain_view),
+            "w",
+            "pass-through w still types while consuming bindings take q, Space and Backspace"
+        );
+
+        // 3. Outside any text field, the bindings fire as before.
+        crate::text_input::blur(&plain_view);
+        drain_messages(hwnd);
+        surface.take_events();
+        press(0x51, 0x10); // q
+        press(0x57, 0x11); // w
+        assert_eq!(commands(), [1, 2], "bindings fire outside text fields");
+
+        crate::text_input::stopped(&surface);
+        // SAFETY: the test's own window.
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
     #[test]
     fn a_paint_asked_for_while_drawing_comes() {
         if crate::gfx::get().is_err() {
@@ -4315,97 +4510,6 @@ mod tests {
         assert_eq!(clicks, vec![1, 2]);
         // SAFETY: destroys the test's own window synchronously.
         unsafe { DestroyWindow(hwnd).unwrap() };
-    }
-
-    #[test]
-    fn should_reclaim_keyboard_covers_webview_child_and_background_guards() {
-        // Out-of-process WebView2 holds focus inside our foreground top-level window
-        // (`GetFocus()` returns NULL on our thread, while `GetForegroundWindow() == root`).
-        assert!(should_reclaim_keyboard(
-            true, false, true, false, true, true, false
-        ));
-        // Same-thread child HWND holds focus inside `hwnd`.
-        assert!(should_reclaim_keyboard(
-            true, false, true, false, false, false, true
-        ));
-        // Same-thread sibling control under the same foreground parent (embedded mode):
-        // `GetFocus()` is non-null and not a child of `hwnd`, so never steal focus.
-        assert!(!should_reclaim_keyboard(
-            true, false, true, false, false, true, false
-        ));
-        // Already focused on `hwnd`: no redundant `SetFocus`.
-        assert!(!should_reclaim_keyboard(
-            true, false, true, true, false, true, false
-        ));
-        // Another app or another window is foreground and no child of `hwnd` has focus:
-        // never steal foreground activation.
-        assert!(!should_reclaim_keyboard(
-            true, false, true, false, true, false, false
-        ));
-        // Background test/agent mode and non-focusable overlay windows never call `SetFocus`.
-        assert!(!should_reclaim_keyboard(
-            true, true, true, false, true, true, true
-        ));
-        assert!(!should_reclaim_keyboard(
-            true, false, false, false, true, true, true
-        ));
-        assert!(!should_reclaim_keyboard(
-            false, false, true, false, true, true, true
-        ));
-    }
-
-    #[test]
-    #[ignore = "requires an interactive desktop session for Win32 SetFocus"]
-    fn reclaim_keyboard_does_not_steal_focus_from_embedded_sibling_control() {
-        let surface = Surface::new(Default::default());
-        let parent = create(&surface, "NSH embedded parent", (240, 160), None, false).unwrap();
-        let embedded_surface = Surface::new(Default::default());
-        let embedded = create(
-            &embedded_surface,
-            "NSH embedded child",
-            (100, 100),
-            Some(parent),
-            false,
-        )
-        .unwrap();
-        // SAFETY: creates a sibling EDIT control under `parent` on this thread.
-        let sibling = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("EDIT"),
-                w!(""),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                110,
-                0,
-                100,
-                30,
-                Some(parent),
-                None,
-                Some(instance()),
-                None,
-            )
-            .unwrap()
-        };
-        // SAFETY: shows `parent` and focuses the sibling control on this thread.
-        unsafe {
-            let _ = ShowWindow(parent, SW_SHOW);
-            let _ = SetForegroundWindow(parent);
-            let _ = SetFocus(Some(sibling));
-            assert_eq!(GetFocus(), sibling);
-        }
-        reclaim_keyboard(embedded);
-        // SAFETY: plain query on this thread.
-        assert_eq!(
-            unsafe { GetFocus() },
-            sibling,
-            "embedded NSH surface must not steal focus from a same-thread sibling control"
-        );
-        // SAFETY: destroys the test's own windows.
-        unsafe {
-            let _ = DestroyWindow(sibling);
-            let _ = DestroyWindow(embedded);
-            let _ = DestroyWindow(parent);
-        }
     }
 
     #[test]

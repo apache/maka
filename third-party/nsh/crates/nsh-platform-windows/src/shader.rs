@@ -714,10 +714,27 @@ fn whole((right, bottom): (u32, u32)) -> D2D_RECT_U {
 /// A shader transition starts ([`nsh_core::MountItem::ShaderTransition`],
 /// before the rest of its batch): what shows now becomes its `sample_from`,
 /// and `nsh.progress` goes from 0 to 1 over `duration`.
-pub(crate) fn start_transition(surface: &Rc<Surface>, view: &NshView, duration: Duration) {
+pub(crate) fn start_transition(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    duration: Duration,
+    reverse: bool,
+) {
     let Some(view) = target(view) else {
         return;
     };
+    // Back to the value the run left: it turns around from where it is.
+    if reverse
+        && view
+            .state_mut()
+            .shader
+            .as_mut()
+            .is_some_and(|s| s.view.reverse_transition(Instant::now()))
+    {
+        view.changed();
+        tick(&view);
+        return;
+    }
     let scale = scale_of(surface, &view);
     let mut collapsed_redraw = false;
     let Some((running, o, frame)) = ({
@@ -1866,6 +1883,7 @@ mod tests {
         apply(
             &surface,
             &[MountItem::ShaderTransition {
+                reverse: false,
                 id: 4,
                 duration: Duration::from_millis(300),
             }],
@@ -1914,7 +1932,7 @@ mod tests {
         set(&surface, &removed, None);
         mount(&surface, 6, ShaderRole::Screen);
         let transition = mount(&surface, 8, ShaderRole::Transition);
-        start_transition(&surface, &transition, Duration::from_secs(1));
+        start_transition(&surface, &transition, Duration::from_secs(1), false);
         let latest = fill(0.5, 0.0).unwrap();
         set(&surface, &current, Some(latest.clone()));
         let reader = mount(&surface, 10, ShaderRole::Fill);
@@ -2727,7 +2745,7 @@ mod tests {
         view.insert_before(&win7, None);
         set(surface, &view, Some(layer(ShaderRole::Transition)));
 
-        start_transition(surface, &view, Duration::from_millis(250));
+        start_transition(surface, &view, Duration::from_millis(250), false);
         let expected_w = (80.0 * target_scale).round() as u32;
         let expected_h = (40.0 * target_scale).round() as u32;
         let captured = {

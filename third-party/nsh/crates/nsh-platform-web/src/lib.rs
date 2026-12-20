@@ -332,7 +332,7 @@ fn with_gated_parts(sets: Vec<Registry>) -> Vec<Registry> {
 fn request_part(name: &str) {
     #[cfg(feature = "app-parts")]
     let app = request_app_parts(name);
-    match nsh_base::part_of_component(name) {
+    match nsh_base::parts::web_control_part(name).or_else(|| nsh_base::part_of_component(name)) {
         Some(part) => ffi::load_data(&format!("part:{part}")),
         #[cfg(feature = "app-parts")]
         None if app => {}

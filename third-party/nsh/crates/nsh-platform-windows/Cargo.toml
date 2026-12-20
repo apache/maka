@@ -90,6 +90,7 @@ image = { workspace = true, features = ["gif"] }
 rustc-hash.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
+unicode-properties.workspace = true
 url.workspace = true
 skrifa.workspace = true
 crossbeam-channel.workspace = true

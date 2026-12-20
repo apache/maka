@@ -472,13 +472,19 @@ A Rust app (`nsh.json` `"root"`: `rust_app::RootConfig`, its entry the `nsh.json
 at all: its member `rust-web` is `nsh-platform-web` **without the feature `browser-core`** (no browser host, the
 engine without `js`) and `nsh_platform_web::rust_app!(sets, app_root())`, whose `nsh_app_init` also registers the
 root (`set_root`); `app_root()` is generated from `"root"`, `"theme"` (compiled in with `include_str!`) and
-`"appearance"` (`Root::appearance`). Its `sets` take `nsh/base`'s core part only
-(`nsh_base::registry_of([parts::core])`, `RustApp::write_rust_web_lib`), not `nsh_base::registry()`: with no JS, the root
-makes each component by type (`nsh_base::select()`), which links that component where it is used, or by name for
-what loads on demand (above), and the set gives the theme's tokens and the built-in scroll bars. Registering every
-part would link every component of `nsh/base` into the module, and for the same reason the runtime (feature
-`rust-parts`) has no `nsh/base` default of its own: it serves the sets `rust_app!` gave, plus the parts, of
-`nsh/base` and of the app's own sets, whose gates ran. The page calls `player.runRust()` (`nsh_start_rust`) instead of `runModule`:
+`"appearance"` (`Root::appearance`). Its `sets` start with `nsh_base::registry_of([])`
+(`RustApp::write_rust_web_lib`), which supplies theme tokens. Rust scroll bar themes carry their maker
+(`ScrollbarSetting::ThemeValue` and `set_scrollbar_theme`). Registering `parts::core` here would make every
+control's factory reachable from `nsh_app_init`, even in a text-only app.
+
+A control made by type links where the app uses it. For `ComponentElement::by_name`, the Rust runtime
+(`rust-parts`) splits the controls of `parts::core` into families, such as `nsh_part_button` and
+`nsh_part_accordion`. The same list in `nsh-base` generates the registrations, the gates and the lookup
+by name. The lookup has no function pointers, so `prune::unused_gates` can drop unused families.
+The TSX runtime keeps its existing `nsh_part_core`, including the JS modules and the source for JSON
+scroll bar themes.
+
+The page calls `player.runRust()` (`nsh_start_rust`) instead of `runModule`:
 the packaged page when `app.rust` is set (no `app.js`), the dev page (`{{rust}}`) once the dev server greets it; the
 dev session publishes no bundles (`DevSession::rust_root`). The browser host's exports (`nsh_browser_*`) are
 `cfg(feature = "browser-core")`. The runtime builds to

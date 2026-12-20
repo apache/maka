@@ -90,7 +90,7 @@ final class TouchTracker {
                 tracked.add(t);
                 if (action == MotionEvent.ACTION_DOWN) findGate(t, e.getX(i), e.getY(i), e.getRawX(), e.getRawY());
                 update(e);
-                report(0, new int[] {t.id}, true, -1);
+                report(0, new int[] {t.id}, true, -1, e.getEventTime());
                 return true;
             }
             case MotionEvent.ACTION_MOVE: {
@@ -102,7 +102,7 @@ final class TouchTracker {
                 for (int i = 0; i < all.length; i++) all[i] = tracked.get(i).id;
                 // Decided before the views below see the move, so the scroll
                 // views around stop taking it at once.
-                report(1, all, false, decideGate(e));
+                report(1, all, false, decideGate(e), e.getEventTime());
                 return false;
             }
             case MotionEvent.ACTION_UP:
@@ -113,7 +113,7 @@ final class TouchTracker {
                     Tracked t = tracked.get(i);
                     if (t.pointer != pointer) continue;
                     update(e);
-                    report(2, new int[] {t.id}, false, -1);
+                    report(2, new int[] {t.id}, false, -1, e.getEventTime());
                     tracked.remove(i);
                     break;
                 }
@@ -230,7 +230,8 @@ final class TouchTracker {
         if (tracked.isEmpty()) return;
         int[] all = new int[tracked.size()];
         for (int i = 0; i < all.length; i++) all[i] = tracked.get(i).id;
-        report(3, all, false, -1);
+        // No event: the cancel is now (a native gesture took the touches).
+        report(3, all, false, -1, android.os.SystemClock.uptimeMillis());
         tracked.clear();
         endGate();
     }
@@ -421,9 +422,11 @@ final class TouchTracker {
 
     /**
      * phase: 0 start, 1 move, 2 end, 3 cancel. {@code paths}: send the changed fingers' paths;
-     * {@code activated}: the node whose pan gate activated, or -1.
+     * {@code activated}: the node whose pan gate activated, or -1. {@code time}: the event's own time (uptime ms),
+     * as its merged samples carry theirs. The time a busy UI thread handles a move is later and closer to the next
+     * one's, which made the velocity the engine computes from it (a pan's `vx`, a fling's) faster than the finger.
      */
-    private void report(int phase, int[] changed, boolean paths, int activated) {
+    private void report(int phase, int[] changed, boolean paths, int activated, long time) {
         int n = tracked.size();
         int[] ids = new int[n], targets = new int[n], pathLengths = new int[n];
         boolean[] isChanged = new boolean[n];
@@ -478,7 +481,7 @@ final class TouchTracker {
             System.arraycopy(tracked.get(i).path, 0, flat, k, pathLengths[i]);
             k += pathLengths[i];
         }
-        mounter.touches(phase, ids, targets, pathLengths, flat, coords, samples, isChanged, android.os.SystemClock.uptimeMillis(), activated);
+        mounter.touches(phase, ids, targets, pathLengths, flat, coords, samples, isChanged, time, activated);
     }
 
     /** The node view under ({@code x}, {@code y}) of the root and the nodes around it listening to touches. */

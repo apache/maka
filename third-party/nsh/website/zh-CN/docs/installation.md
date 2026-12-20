@@ -73,7 +73,7 @@ nsh --version
 - 安装 **Android SDK**（配置 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT`）与 **JDK**（供 `keytool` 和 `apksigner` 使用）：
 
 ```sh
-sdkmanager "platforms;android-35" "build-tools;35.0.1" "platform-tools"
+sdkmanager "platforms;android-36" "build-tools;35.0.1" "platform-tools"
 ```
 
 - 启动模拟器或通过 USB 连接真机（`adb devices` 可见）。应用最低支持 Android 8（API 26）+。

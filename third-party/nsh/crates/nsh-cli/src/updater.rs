@@ -78,6 +78,35 @@ pub(crate) fn version(config: &AppConfig) -> &str {
     config.version.as_deref().unwrap_or("1.0.0")
 }
 
+/// Whether `config` configures whole-app self-updates (a feed for app archives
+/// or APKs, rather than OTA packages alone).
+pub(crate) fn has_app_updater(config: &AppConfig) -> bool {
+    config.updater.as_ref().is_some_and(|u| {
+        u.github.is_some() || u.url.is_some() || !u.channels.is_empty() || u.source.is_some()
+    })
+}
+
+/// The updater platform keys for an Android APK holding `abis`
+/// (`android-aarch64`, `android-arm`, `android-x86_64`, `android-x86`),
+/// sorted and deduplicated: a multi-ABI APK is emitted for each ABI it
+/// carries so ARM-only builds are never offered to `x86_64` devices and never
+/// collide with an `"android"` Play Store link.
+pub(crate) fn android_update_platforms(abis: &[String]) -> Vec<&'static str> {
+    let mut platforms: Vec<&'static str> = abis
+        .iter()
+        .filter_map(|abi| match abi.as_str() {
+            "arm64-v8a" => Some("android-aarch64"),
+            "armeabi-v7a" => Some("android-arm"),
+            "x86_64" => Some("android-x86_64"),
+            "x86" => Some("android-x86"),
+            _ => None,
+        })
+        .collect();
+    platforms.sort_unstable();
+    platforms.dedup();
+    platforms
+}
+
 /// The checked configuration of an app with `"updater"` or `"extensions"`.
 fn runtime_config(config: &AppConfig, id: &str) -> anyhow::Result<Option<Config>> {
     let extensions = config
@@ -273,6 +302,7 @@ pub(crate) fn copy_archive(
     }
     let extension = match archive.extension().and_then(|e| e.to_str()) {
         Some("zip") => "zip",
+        Some("apk") => "apk",
         _ => "tar.gz",
     };
     let release = out.join(platform_archive_name(
@@ -363,7 +393,8 @@ fn archive_platform(file: &str, version: &str) -> Option<String> {
     let rest = &file[start..];
     let platform = rest
         .strip_suffix(".tar.gz")
-        .or_else(|| rest.strip_suffix(".zip"))?;
+        .or_else(|| rest.strip_suffix(".zip"))
+        .or_else(|| rest.strip_suffix(".apk"))?;
     (!platform.is_empty()).then(|| platform.to_owned())
 }
 
@@ -556,7 +587,7 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
             .with_context(|| format!("{} has no file name", archive.display()))?;
         let Some(platform) = archive_platform(file, version) else {
             bail!(
-                "{file}: expected <name>-{version}-<os>-<arch>.tar.gz or .zip, as `nsh package` names them"
+                "{file}: expected <name>-{version}-<platform>.tar.gz, .zip or .apk, as `nsh package` names them"
             );
         };
         let bytes = fs::read(archive).with_context(|| format!("read {}", archive.display()))?;
@@ -568,13 +599,16 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
         asset.url = url;
         asset.sha256 = Some(nsh_updater::sha256(&bytes));
         asset.size = Some(bytes.len() as u64);
-        for previous in options.previous {
-            let Some(from) = previous_version(previous, &name, &platform) else {
-                continue;
-            };
-            fs::create_dir_all(options.out)?;
-            if let Some(delta) = write_delta(previous, &from, archive, &bytes, &options)? {
-                asset.deltas.push(delta);
+        let is_apk = archive.extension().is_some_and(|e| e == "apk");
+        if !is_apk {
+            for previous in options.previous {
+                let Some(from) = previous_version(previous, &name, &platform) else {
+                    continue;
+                };
+                fs::create_dir_all(options.out)?;
+                if let Some(delta) = write_delta(previous, &from, archive, &bytes, &options)? {
+                    asset.deltas.push(delta);
+                }
             }
         }
         platforms.insert(platform, asset);
@@ -583,6 +617,11 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
         let Some((platform @ ("ios" | "android"), url)) = link.split_once('=') else {
             bail!("--link {link}: expected ios=<url> or android=<url>");
         };
+        if platforms.contains_key(platform) {
+            bail!(
+                "--link {platform}={url}: conflicts with an archive already given for {platform}"
+            );
+        }
         let mut asset = Asset::default();
         asset.url = url.to_owned();
         platforms.insert(platform.to_owned(), asset);
@@ -754,10 +793,152 @@ mod tests {
             Some("windows-aarch64")
         );
         assert_eq!(
+            archive_platform("App-1.2.0-android-aarch64.apk", "1.2.0").as_deref(),
+            Some("android-aarch64")
+        );
+        assert_eq!(
+            archive_platform("App-1.2.0-android.apk", "1.2.0").as_deref(),
+            Some("android")
+        );
+        assert_eq!(
             archive_platform("App-1.1.0-linux-x86_64.tar.gz", "1.2.0"),
             None
         );
         assert_eq!(archive_platform("App-1.2.0-linux.dmg", "1.2.0"), None);
+    }
+
+    #[test]
+    fn android_update_platforms_maps_each_contained_abi_without_wildcarding_omitted_abis() {
+        assert_eq!(
+            android_update_platforms(&["arm64-v8a".to_owned()]),
+            ["android-aarch64"]
+        );
+        assert_eq!(
+            android_update_platforms(&["armeabi-v7a".to_owned()]),
+            ["android-arm"]
+        );
+        assert_eq!(
+            android_update_platforms(&["x86_64".to_owned()]),
+            ["android-x86_64"]
+        );
+        // Default phone APK (`arm64-v8a` + `armeabi-v7a`) emits per-ABI keys,
+        // never `"android"` (so `x86_64` is never offered an ARM-only APK).
+        assert_eq!(
+            android_update_platforms(&["arm64-v8a".to_owned(), "armeabi-v7a".to_owned()]),
+            ["android-aarch64", "android-arm"]
+        );
+        assert_eq!(
+            android_update_platforms(&[
+                "x86_64".to_owned(),
+                "arm64-v8a".to_owned(),
+                "armeabi-v7a".to_owned(),
+                "arm64-v8a".to_owned(),
+            ]),
+            ["android-aarch64", "android-arm", "android-x86_64"]
+        );
+        assert!(android_update_platforms(&[]).is_empty());
+    }
+
+    #[test]
+    fn has_app_updater_distinguishes_app_feeds_from_ota_only_configs() {
+        let none: AppConfig = serde_json::from_str(r#"{ "version": "1.0.0" }"#).unwrap();
+        assert!(!has_app_updater(&none));
+
+        let ota_only: AppConfig = serde_json::from_str(
+            r#"{
+                "version": "1.0.0",
+                "updater": {
+                    "publicKey": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=",
+                    "packages": {
+                        "roots": ["iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w="],
+                        "source": "runtime"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(!has_app_updater(&ota_only));
+
+        let github: AppConfig = serde_json::from_str(
+            r#"{ "version": "1.0.0", "updater": { "github": "owner/repo" } }"#,
+        )
+        .unwrap();
+        assert!(has_app_updater(&github));
+
+        let runtime: AppConfig = serde_json::from_str(
+            r#"{
+                "version": "1.0.0",
+                "updater": {
+                    "source": "runtime",
+                    "publicKey": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w="
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(has_app_updater(&runtime));
+    }
+
+    #[test]
+    fn copy_archive_and_manifest_support_android_apks() {
+        let dir = std::env::temp_dir().join(format!("nsh-updater-apk-cli-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("App.tsx"), "export default () => null;").unwrap();
+        fs::write(
+            dir.join("nsh.json"),
+            r#"{ "id": "com.example.app", "name": "My App", "version": "1.3.0", "updater": { "github": "owner/repo" } }"#,
+        )
+        .unwrap();
+        let config: AppConfig =
+            serde_json::from_str(&fs::read_to_string(dir.join("nsh.json")).unwrap()).unwrap();
+        let built_apk = dir.join("My App.apk");
+        let apk_bytes = b"PK\x03\x04fake-apk-payload";
+        fs::write(&built_apk, apk_bytes).unwrap();
+
+        let mut archives = Vec::new();
+        for platform in
+            android_update_platforms(&["arm64-v8a".to_owned(), "armeabi-v7a".to_owned()])
+        {
+            copy_archive(&config, "My App", platform, &built_apk, &dir).unwrap();
+            let release_apk = dir.join(format!("My-App-1.3.0-{platform}.apk"));
+            assert!(release_apk.is_file());
+            archives.push(release_apk);
+        }
+
+        let out = dir.join("out");
+        manifest(ManifestOptions {
+            archives: &archives,
+            package: None,
+            entry: &dir,
+            key: None,
+            notes: &[],
+            links: &[
+                "android=https://play.google.com/store/apps/details?id=com.example.app".to_owned(),
+            ],
+            previous: &[],
+            base_url: Some("https://github.com/owner/repo/releases/download/v1.3.0"),
+            out: &out,
+        })
+        .unwrap();
+        let written: Manifest =
+            serde_json::from_slice(&fs::read(out.join(MANIFEST)).unwrap()).unwrap();
+        let arm64 = written.platforms.get("android-aarch64").unwrap();
+        assert_eq!(
+            arm64.url,
+            "https://github.com/owner/repo/releases/download/v1.3.0/My-App-1.3.0-android-aarch64.apk"
+        );
+        assert_eq!(
+            arm64.sha256.as_deref(),
+            Some(nsh_updater::sha256(apk_bytes).as_str())
+        );
+        assert_eq!(arm64.size, Some(apk_bytes.len() as u64));
+        assert!(written.platforms.contains_key("android-arm"));
+        assert!(!written.platforms.contains_key("android-x86_64"));
+        assert_eq!(
+            written.platforms.get("android").unwrap().url,
+            "https://play.google.com/store/apps/details?id=com.example.app"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A package of `id` signed by a release key `root` certifies, in `dir`.

@@ -1701,3 +1701,202 @@ fn repicking_the_committed_date_from_an_outside_cell_turns_to_its_month() {
         assert_eq!(log(&app), "2026-09-30");
     }
 }
+
+#[derive(Clone, PartialEq, Props)]
+struct DynamicYearRangeProps {
+    value: Date,
+    years: Option<YearRange>,
+}
+
+#[component]
+fn DynamicYearRangeCalendar(props: DynamicYearRangeProps) -> impl IntoElement {
+    let years = signal(props.years);
+    // Keys update `year_range` reactively without moving keyboard focus off the year grid.
+    on_key("f5", move |_| years.set(Some(YearRange::new(1990, 2010))));
+    on_key("f6", move |_| years.set(Some(YearRange::new(2020, 2050))));
+    on_key("f7", move |_| years.set(Some(YearRange::new(1990, 2005))));
+    on_key("f8", move |_| years.set(Some(YearRange::new(2000, 2040))));
+    view().child(
+        calendar()
+            .default_value(props.value)
+            .year_range(move || years.get())
+            .previous_accessibility_label("Previous month")
+            .next_accessibility_label("Next month")
+            .item_class(ITEM_CLASS)
+            .render_item(|e: &CalendarEntry| text(item(e))),
+    )
+}
+
+fn shown_years(app: &Headless) -> Vec<i32> {
+    app.screen()
+        .texts()
+        .into_iter()
+        .filter_map(|t| t.strip_prefix('y')?.parse::<i32>().ok())
+        .collect()
+}
+
+#[test]
+fn shrinking_year_range_below_open_year_page_realigns_and_guards_navigation() {
+    let mut app = launch(nsh_testing::windowed_root_with::<DynamicYearRangeCalendar>(
+        || DynamicYearRangeProps {
+            value: d(2026, 10, 30).into(),
+            years: None,
+        },
+    ));
+    app.wait_for("text:prev").unwrap();
+    app.press("text:Y2026").unwrap();
+    see(&mut app, "y2026*");
+    see(&mut app, "y2016");
+    see(&mut app, "y2035");
+
+    // Previous, the toggles, Next, then the focused year (2026).
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "y2026*^");
+
+    // Dynamically shrink `year_range` below the open `year_page` (2016).
+    app.press_key("f5").unwrap();
+    see(&mut app, "y1990");
+    see(&mut app, "y2009^");
+    assert_eq!(shown_years(&app), (1990..2010).collect::<Vec<_>>());
+    {
+        let seen = app.seen.lock().unwrap();
+        assert_eq!(
+            seen.roles("prev"),
+            vec![(AccessibilityRole::Button, true)],
+            "Previous must be disabled at years.start"
+        );
+        assert_eq!(
+            seen.roles("next"),
+            vec![(AccessibilityRole::Button, true)],
+            "Next must be disabled when the single page covers the full range"
+        );
+    }
+    assert!(
+        app.press("label:Previous month").is_err(),
+        "Previous must not step before years.start"
+    );
+    assert_eq!(shown_years(&app), (1990..2010).collect::<Vec<_>>());
+
+    // Enter must pick the clamped in-range year (2009), never the stale 2016.
+    app.press_key("enter").unwrap();
+    see(&mut app, "M10/2009");
+    see(&mut app, "10-1^");
+}
+
+#[test]
+fn changing_year_range_while_unfocused_realigns_pages_and_prevents_underflow() {
+    let mut app = launch(nsh_testing::windowed_root_with::<DynamicYearRangeCalendar>(
+        || DynamicYearRangeProps {
+            value: d(2026, 10, 30).into(),
+            years: None,
+        },
+    ));
+    app.wait_for("text:prev").unwrap();
+    app.press("text:Y2026").unwrap();
+    see(&mut app, "y2016");
+    see(&mut app, "y2035");
+
+    // Change `year_range` to 2000..2040 (misaligned with `year_page = 2016`):
+    // the open page realigns to 2020..2040 and Previous steps cleanly to 2000..2020.
+    app.press_key("f8").unwrap();
+    see(&mut app, "y2020");
+    see(&mut app, "y2026*");
+    see(&mut app, "y2039");
+    assert_eq!(shown_years(&app), (2020..2040).collect::<Vec<_>>());
+
+    app.press("label:Previous month").unwrap();
+    see(&mut app, "y2000");
+    see(&mut app, "y2019");
+    assert_eq!(shown_years(&app), (2000..2020).collect::<Vec<_>>());
+    assert!(
+        app.press("label:Previous month").is_err(),
+        "Previous must stop at 2000 and never show years < start"
+    );
+
+    // Shrink below the open page while unfocused: grid stays non-empty and in range.
+    app.press_key("f5").unwrap();
+    see(&mut app, "y1990");
+    see(&mut app, "y2009");
+    assert_eq!(shown_years(&app), (1990..2010).collect::<Vec<_>>());
+    app.press("text:y1995").unwrap();
+    see(&mut app, "M10/1995");
+}
+
+#[test]
+fn shifting_year_range_above_open_year_page_realigns_immediately() {
+    let mut app = launch(nsh_testing::windowed_root_with::<DynamicYearRangeCalendar>(
+        || DynamicYearRangeProps {
+            value: d(2005, 6, 15).into(),
+            years: Some(YearRange::new(1996, 2016)),
+        },
+    ));
+    app.wait_for("text:prev").unwrap();
+    app.press("text:Y2005").unwrap();
+    see(&mut app, "y1996");
+    see(&mut app, "y2005*");
+    see(&mut app, "y2015");
+
+    // Previous and Next are disabled on a single 20-year page: MonthToggle,
+    // YearToggle, then the focused year (2005).
+    for _ in 0..3 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "y2005*^");
+
+    // Shift `year_range` forward to 2020..2050: no years < 2020 remain shown
+    // or selectable, and focus clamps to 2020.
+    app.press_key("f6").unwrap();
+    see(&mut app, "y2020^");
+    see(&mut app, "y2039");
+    assert_eq!(shown_years(&app), (2020..2040).collect::<Vec<_>>());
+    assert!(
+        app.press("label:Previous month").is_err(),
+        "Previous must be disabled at the new start 2020"
+    );
+
+    app.press_key("enter").unwrap();
+    see(&mut app, "M6/2020");
+    see(&mut app, "6-1^");
+}
+
+#[test]
+fn realigning_and_cropping_year_range_keeps_keyboard_focus_in_range() {
+    let mut app = launch(nsh_testing::windowed_root_with::<DynamicYearRangeCalendar>(
+        || DynamicYearRangeProps {
+            value: d(2026, 10, 30).into(),
+            years: None,
+        },
+    ));
+    app.wait_for("text:prev").unwrap();
+    app.press("text:Y2026").unwrap();
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "y2026*^");
+
+    // Realign to 2000..2040 while 2026 is still in range: page shifts from
+    // 2016..2036 to 2020..2040 and focus follows 2026 to its new slot.
+    app.press_key("f8").unwrap();
+    see(&mut app, "y2020");
+    see(&mut app, "y2026*^");
+    app.press_key("right").unwrap();
+    see(&mut app, "y2027^");
+
+    // Move focus onto the last slot (at = 19, y2039) then crop to 1990..2005
+    // (15 years, slots 15..20 unmounted): focus clamps cleanly onto y2004.
+    app.press_key("end").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("down").unwrap();
+    see(&mut app, "y2039^");
+
+    app.press_key("f7").unwrap();
+    see(&mut app, "y1990");
+    see(&mut app, "y2004^");
+    assert_eq!(shown_years(&app), (1990..2005).collect::<Vec<_>>());
+
+    app.press_key("enter").unwrap();
+    see(&mut app, "M10/2004");
+    see(&mut app, "10-1^");
+}

@@ -2507,6 +2507,15 @@ first frames and commits are cold and not counted. Without a monitor nothing is 
 per frame). Other platforms need only call `record_work` / `vsync` / `record_latency` where the macOS surface does and
 draw a panel.
 
+Android (`nsh-platform-android`'s `fps.rs`) logs the `nsh::fps` line iOS does, with no panel. The UI thread's work is
+Java's, so `NshView` times it while `measuring`: a batch applied (`Mounter.apply`, `drain`), the native animations of a
+`Choreographer` frame with their bound values (`tick`) and a scroll view's move with what follows it (`scroll`),
+each reported with `Native.perfWork`; a frame callback of its own closes a frame at every display refresh
+(`Native.perfVsync`, the period from `Display.getRefreshRate`). Off, the cost is one field read per batch, frame and
+scroll event. `NSH_FPS` (an `nsh.env.NSH_FPS` extra from `nsh run --fps` / `nsh test --fps`) turns it on when the
+view is made; the app's `setFpsEnabled` arrives as `Mounter` command kind 73; an engine started while it runs gets it
+in its setup.
+
 Commit phases and cache counters (`core/phases.rs`, `WorkCounts`, `perf.rs`, 2026-12-09, macOS arm64, against
 `340f32387`): `CommitTiming::layout` is split by phase (`CommitTiming::phases`, `nsh_core::CommitPhases`: `apply`,
 `components`, `flush`, `layout`, `cull`, `lists`, `text`, `commands`, `mount`), so a slow commit says where its

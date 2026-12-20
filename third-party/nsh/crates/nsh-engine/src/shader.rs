@@ -974,6 +974,9 @@ pub struct ShaderView {
     transition: Option<(Instant, Duration)>,
     /// It runs backwards: `nsh.progress` goes from 1 to 0.
     backwards: bool,
+    /// The run was turned around ([`Self::reverse_transition`]): its `to`
+    /// picture stays as it was, whatever the platform gives.
+    to_held: bool,
 }
 
 impl ShaderView {
@@ -1063,6 +1066,9 @@ impl ShaderView {
                         }
                     }
                 });
+        if self.to_held && input == ShaderInput::To && self.transition.is_some() {
+            return;
+        }
         let slot = &mut self.pictures[input.index()];
         let Some((pixels, width, height, stride)) = picture else {
             if slot.take().is_some() {
@@ -1084,6 +1090,9 @@ impl ShaderView {
     /// that starts over a running one starts from where it is); `false`
     /// when it shows none. On the GPU when the frame is on a surface.
     pub fn set_input_from_frame(&mut self, renderer: &Renderer, input: ShaderInput) -> bool {
+        if self.to_held && input == ShaderInput::To && self.transition.is_some() {
+            return true;
+        }
         #[cfg(any(target_vendor = "apple", windows))]
         if let Some(texture) = self.frames.shown_texture() {
             let (width, height) = (texture.width(), texture.height());
@@ -1132,7 +1141,29 @@ impl ShaderView {
         }
         self.transition = Some((now, duration));
         self.backwards = false;
+        self.to_held = false;
         self.dirty = true;
+    }
+
+    /// Turns the running transition around from where it is: `nsh.progress`
+    /// goes back the way it came at the same pace, the `from` picture stays,
+    /// and the `to` picture is held as it is while the run goes back toward
+    /// `from` (the children have gone back already). Turning it around again
+    /// lets `to` follow the children once more. `false`: none runs at `now`
+    /// (or it has no `to` picture yet), and nothing changed.
+    pub fn reverse_transition(&mut self, now: Instant) -> bool {
+        let Some((since, duration)) = self.transition else {
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed >= duration || self.collapsed() || !self.has_input(ShaderInput::To) {
+            return false;
+        }
+        self.transition = Some((now - (duration - elapsed), duration));
+        self.backwards = !self.backwards;
+        self.to_held = !self.to_held;
+        self.dirty = true;
+        true
     }
 
     /// Starts a transition that runs backwards, `nsh.progress` from 1 to 0
@@ -1184,6 +1215,7 @@ impl ShaderView {
         if self.transition.take().is_none() {
             return false;
         }
+        self.to_held = false;
         self.pictures[ShaderInput::From.index()] = None;
         self.pictures_changed = true;
         true
@@ -2662,6 +2694,60 @@ mod tests {
         let end = start + Duration::from_millis(1500);
         assert!(!view.replaces_children(end), "it ended");
         assert!(!view.has_input(ShaderInput::From));
+    }
+
+    #[test]
+    fn a_reversed_transition_goes_back_from_where_it_is() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(1.0), px(1.0)), 1.0);
+        let Some(crossfade) = nsh_core::shader::crossfade() else {
+            eprintln!("no cross-fade: skipped");
+            return;
+        };
+        let fade =
+            ShaderLayer::new(crossfade, &[], &mut Vec::new()).with_role(ShaderRole::Transition);
+        view.set_layer(Some(Arc::new(fade)));
+        let start = Instant::now();
+        assert!(
+            !view.reverse_transition(start),
+            "nothing runs to turn around"
+        );
+        view.set_input(
+            &renderer,
+            ShaderInput::From,
+            Some((&[255, 0, 0, 255], 1, 1, 4)),
+        );
+        view.set_input(
+            &renderer,
+            ShaderInput::To,
+            Some((&[0, 0, 255, 255], 1, 1, 4)),
+        );
+        view.start_transition(Duration::from_millis(1000), start);
+        // Turned around at 0.8: back to 0 over 800 ms, `to` held (the
+        // children show `from`'s side again).
+        let at = start + Duration::from_millis(800);
+        assert!(view.reverse_transition(at));
+        view.set_input(
+            &renderer,
+            ShaderInput::To,
+            Some((&[255, 0, 0, 255], 1, 1, 4)),
+        );
+        assert!((view.progress_at(at) - 0.8).abs() < 1e-3);
+        let f = frame_at(&mut view, &renderer, at + Duration::from_millis(400));
+        let p = pixel(&f, 0, 0);
+        assert!(
+            (145..=160).contains(&p[0]) && (95..=110).contains(&p[2]),
+            "at 0.4 on the way back, the held `to` still blue: {p:?}"
+        );
+        assert!(view.replaces_children(at + Duration::from_millis(790)));
+        assert!(
+            !view.replaces_children(at + Duration::from_millis(810)),
+            "it ended"
+        );
     }
 
     #[test]

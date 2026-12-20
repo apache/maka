@@ -247,12 +247,12 @@ Writes `.nsh/out/<Name>.apk`. The APK is assembled directly with the SDK's build
 without Gradle. Requirements:
 
 - The Android SDK, found through `ANDROID_HOME` (or `ANDROID_SDK_ROOT`, or `~/Library/Android/sdk`), with build tools
-  and the `platforms;android-35` package. NSH tells you the `sdkmanager` command when one is missing.
+  and the `platforms;android-36` package (that of the level the app targets). NSH tells you the `sdkmanager` command when one is missing.
 - A JDK, to create the debug keystore the first time and to build the [Java libraries](#java-code) an app lists.
 - For a Rust app, the Android NDK (`sdkmanager "ndk;<version>"`, or `ANDROID_NDK_HOME`), which builds its
   `libnsh.so`.
 
-The app targets API 35 (`targetSdkVersion`, what Google Play requires) unless `nsh.json` names another level, and
+The app targets API 36 (`targetSdkVersion`, what Google Play requires of new apps and updates) unless `nsh.json` names another level, and
 needs API 26 (Android 8) or newer, or the later level it names ([Minimum API level](#minimum-api-level)). It contains
 native code for the ABIs of phones,
 `arm64-v8a` and `armeabi-v7a`; with `--run`, also the device's, such as an emulator's `x86_64`. `--abi` picks them
@@ -284,14 +284,21 @@ Prefer the environment variable over `--keystore-password` so the password does 
 
 ### Target API level
 
-`android.targetSdk` in `nsh.json` sets the API level the app targets (default 35, at least 28). The app also compiles
-against that level, so the SDK needs its platform (`sdkmanager "platforms;android-36"`):
+`android.targetSdk` in `nsh.json` sets the API level the app targets (default 36, at least 28). The app also compiles
+against that level, so the SDK needs its platform (`sdkmanager "platforms;android-36"`). An app distributed outside
+Google Play and not yet ready for Android 16's changes can keep an earlier level (Google Play takes no new app or update
+that targets less than API 36):
 
 ```json
 {
-  "android": { "targetSdk": 36 }
+  "android": { "targetSdk": 35 }
 }
 ```
+
+What targeting API 36 changes for an NSH app: on screens at least 600 dp wide (tablets, foldables unfolded), Android
+ignores `screenOrientation` and lets the app fill the window in any orientation ([Screen orientation](#screen-orientation)).
+The back gesture and key already reach the app as Android 13's back callbacks, and the app already draws edge to edge,
+as API 35 asked.
 
 ### Minimum API level
 
@@ -325,6 +332,9 @@ The value must be one of Android's `<activity android:screenOrientation>` names,
 `sensorLandscape`, `sensorPortrait`, `reverseLandscape`, `reversePortrait`, `userLandscape`, `userPortrait`, `sensor`,
 `fullSensor`, `nosensor`, `user`, `fullUser`, or `locked` (`unspecified` and `behind` are also accepted, though omitting
 the key already gives Android's default behavior). Any other string is an error that lists the allowed values.
+
+On screens at least 600 dp wide, Android 16 ignores it for apps that target API 36 (the default), so a tablet or an
+unfolded foldable shows the app in any orientation: lay its pages out for both.
 
 Leave the key out to omit the attribute and keep Android's default behavior. `nsh run --target android` applies the same
 setting to the development host. A page's [`supportedOrientations`](../elements/nav-stack.md#navpage-props) still

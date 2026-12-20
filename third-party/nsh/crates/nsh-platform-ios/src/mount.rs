@@ -2207,8 +2207,12 @@ impl Mounter {
             }
             MountItem::Refreshing { id, refreshing } => self.set_refreshing(id, refreshing),
             MountItem::Canvas { id, drawing } => self.set_drawing(id, drawing),
-            MountItem::ShaderTransition { id, duration } => {
-                self.shaders.start_transition(id, duration);
+            MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            } => {
+                self.shaders.start_transition(id, duration, reverse);
             }
             MountItem::ShaderInput { id } => self.shaders.input_changed(id),
             MountItem::NavShader { id, shader } => match shader {
@@ -4020,28 +4024,25 @@ impl Mounter {
         );
     }
 
-    /// Deliver the files copied for a drop on the original listener binding.
+    /// Files `uris` were dropped on listener `id` at `in_window` (the
+    /// window's coordinates), then the drag is over: `onFileDrop`, then
+    /// `onFileDragLeave`, as the desktop backends report them.
     pub(crate) fn files_dropped(
         &mut self,
         id: NodeId,
-        origin: &crate::native_view::NshView,
-        token: &std::sync::Weak<()>,
+        pending: crate::native_view::FileDrop,
         in_window: CGPoint,
         uris: Vec<String>,
     ) {
         let Some(slot) = self.slot(id) else { return };
-        if !slot
-            .native
-            .nsh()
-            .is_some_and(|view| std::ptr::eq(view, origin))
-            || !origin.valid_url_drop(token)
-        {
+        let Some(current) = slot.native.nsh().and_then(NshView::current_file_drop) else {
+            return;
+        };
+        if !pending.same_listener(&current) {
             return;
         }
-        let events = slot.events;
-        let view = slot.native.view().retain();
-        if !uris.is_empty() && events.contains(EventKind::FileDrop) {
-            let (_, page_position) = self.pointer_positions(&view, in_window);
+        if !uris.is_empty() {
+            let (_, page_position) = self.pointer_positions(slot.native.view(), in_window);
             self.control.dispatch_event(
                 id,
                 EventKind::FileDrop,
@@ -4050,6 +4051,9 @@ impl Mounter {
                     page_position,
                 },
             );
+        }
+        if pending.same_drag(&current) {
+            self.file_drag(id, None);
         }
     }
 

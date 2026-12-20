@@ -81,6 +81,8 @@ pub mod svg;
 #[cfg(not(feature = "svg"))]
 #[path = "svg_off.rs"]
 pub mod svg;
+#[doc(hidden)]
+pub mod words;
 
 /// Expanded by `asset!`/`assets!` for an SVG file: fails the build when the
 /// native runtime has no SVG renderer, instead of an image that never shows.

@@ -6,7 +6,6 @@ use nsh_core::{
 };
 use ratatui_core::style::{Modifier, Style};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use crate::CellSize;
 
@@ -248,7 +247,7 @@ fn glyphs(text: &AttributedText, cells: CellSize, alignments: &AttachmentAlignme
                 .enumerate()
                 .find(|(_, a)| a.index == start);
             let width = attachment.map_or_else(
-                || grapheme.width(),
+                || crate::grapheme_width(grapheme),
                 |(_, a)| (a.width / cells.width()).ceil() as usize,
             );
             let attachment = attachment.map(|(index, a)| {
@@ -1072,21 +1071,10 @@ mod tests {
 mod wrap_tests {
     use super::*;
 
-    fn glyphs(text: &str) -> Vec<Glyph> {
-        text.chars()
-            .enumerate()
-            .map(|(i, c)| Glyph {
-                text: Arc::from(c.to_string()),
-                start: i as u32,
-                end: i as u32 + 1,
-                width: unicode_width::UnicodeWidthChar::width(c).unwrap_or(0),
-                style: Style::default(),
-                color: None,
-                background: None,
-                decoration: None,
-                attachment: None,
-            })
-            .collect()
+    fn glyphs(s: &str) -> Vec<Glyph> {
+        let mut text = AttributedText::default();
+        text.push(s, Default::default());
+        super::glyphs(&text, CellSize::default(), &Default::default())
     }
 
     fn rows(text: &str, columns: usize) -> Vec<String> {

@@ -302,10 +302,20 @@ A `RichSchema` reads and writes documents: `parse(content, format?)` (plain text
 `parseMarkdown(markdown)`, `serialize(doc, format?)` (Markdown by default, `"text"`, `"html"`, `"json"`) and `check(doc)`, which
 returns the document with its attribute defaults filled in. `nodes`, `marks` and `topNode` name its types. Markdown
 maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeBlock`, `bulletList`,
-`orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`). Reference links and images can use a
+`orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
+
+RichEditor displays `[https://example.org](/guide "Guide")` as `https://example.org`.
+The link points to `/guide` and has the title `Guide`. Reference links and images can use a
 definition anywhere in the document. Export writes their destinations and optional titles inline.
-RichEditor preserves literal text in link and image URLs and titles. For example, it exports `&copy;` as
+RichEditor writes carriage returns and line feeds in URLs and titles as `&#13;` and `&#10;`.
+This keeps blank lines in a title from splitting the link or image into separate paragraphs on import.
+It wraps URLs containing spaces, tabs or other ASCII control characters in angle brackets.
+It also preserves literal text in link and image URLs and titles. For example, it exports `&copy;` as
 `\&copy;` so importing the Markdown keeps all six characters.
+
+When you remove a link, its text stays unlinked across Markdown export and import.
+For example, RichEditor writes a plain `https://example.org` as `https\://example.org`.
+It also escapes the first dot in `www.example.org` and the `@` in plain email addresses.
 
 ## Commands
 

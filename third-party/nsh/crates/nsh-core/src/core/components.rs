@@ -2781,26 +2781,22 @@ impl<M: TextEngine> Core<M> {
                 // what is given it.
                 let base = self.base_of(id);
                 let cx = self.root_context_of(base).expect("a host");
+                let inst = &self.components.instances[&base];
                 let app = if cx.combined {
-                    cx.app
+                    cx.app.as_ref()
                 } else {
-                    self.components.instances[&base].app_style.clone()
+                    inst.app_style.as_ref()
                 };
-                let base_inst = &self.components.instances[&base];
-                let attrs = base_inst
+                let attrs = inst
                     .bound
                     .get(&base)
                     .map(|node| &node.attrs)
-                    .or_else(|| base_inst.root.as_ref().map(|root| &root.attrs));
-                let (inline, animated) = match attrs {
-                    Some(attrs) => (attrs.inline.clone(), attrs.animated().to_vec()),
-                    None => (None, Vec::new()),
-                };
+                    .or_else(|| inst.root.as_ref().map(|root| &root.attrs));
                 Ok(Some(inline_style(
                     id,
-                    inline.as_deref(),
-                    &animated,
-                    app.as_ref(),
+                    attrs.and_then(|a| a.inline.as_deref()),
+                    attrs.map_or(&[], |a| a.animated()),
+                    app,
                 )))
             }
             // A render's holder joins its host: placed in its placeholder.

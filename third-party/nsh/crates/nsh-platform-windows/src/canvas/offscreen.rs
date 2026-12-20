@@ -257,6 +257,7 @@ fn unpremultiply(pixels: &mut [u8]) {
 
 /// Straight BGRA `pixels` encoded as PNG with WIC (initializes COM on the
 /// calling thread when needed).
+#[cfg(feature = "media")]
 pub(crate) fn encode_bgra_png(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     // SAFETY: initializes COM on this thread for WIC; balanced by
     // `CoUninitialize` below when it succeeded (S_OK or S_FALSE).

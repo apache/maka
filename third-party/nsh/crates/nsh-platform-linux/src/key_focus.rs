@@ -269,6 +269,9 @@ pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
             crate::access::clear_reader_focus(&surface);
             moved(&surface, window, &current);
             crate::native::focus_moved(&surface);
+            // A focus inside a widget a view hosts (WebKit focuses a page
+            // pressed into): that view's.
+            crate::native::focus_entered(&surface, window);
         }
     });
 }

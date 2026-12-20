@@ -805,7 +805,6 @@ fn canvas_local_images_are_resolved_on_every_draw() {
 /// A drawing that names a local image many times (a map's tiles from one
 /// sheet) resolves it on the disk once, not once per draw: still on every
 /// drawing, each draw keeps it.
-#[cfg(unix)]
 #[test]
 fn a_canvas_local_image_is_resolved_once_per_drawing() {
     let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);

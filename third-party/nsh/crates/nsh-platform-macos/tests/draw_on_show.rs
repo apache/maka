@@ -6,7 +6,7 @@
 //! AppKit views live on the main thread, so this test runs without
 //! libtest's harness, on the process's own. Its arguments pick the cases to
 //! run (`window`, `unhide`, `invisible`, `scaled`, `animated`, `sharp`,
-//! `nested`, `canvas`, `shared`, `shader_effect`); none runs all.
+//! `nested`, `canvas`, `shared`, `shader_effect`, `grown`); none runs all.
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -28,8 +28,8 @@ mod macos {
         AppOptions, AppView,
         objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained, runtime::AnyObject},
         objc2_app_kit::{
-            NSAccessibility, NSApplication, NSBackingStoreType, NSGraphicsContext, NSView,
-            NSWindow, NSWindowStyleMask,
+            NSAccessibility, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType,
+            NSGraphicsContext, NSView, NSWindow, NSWindowStyleMask,
         },
         objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
     };
@@ -289,6 +289,17 @@ mod macos {
                         ),
                 ),
         )
+    }
+
+    /// A static column of texts, taller than the view it first mounts in:
+    /// nothing in it changes once mounted (no timer, no animation).
+    #[component]
+    fn Column() -> impl IntoElement {
+        view().children((0..15).map(|i| {
+            text(format!("Row {i}"))
+                .test_id(&format!("row-{i}"))
+                .h(px(28.0))
+        }))
     }
 
     /// Runs the main run loop until `done` holds, for at most 5 s.
@@ -665,6 +676,56 @@ mod macos {
         if runs("shared") {
             shared_scale_window(mtm);
         }
+        if runs("grown") {
+            grown(mtm);
+        }
+    }
+
+    /// A host grows the view after the first mount (a row sized to a
+    /// placeholder, then to the app's height): the texts below the first
+    /// size, put off then, are drawn once the view is tall enough to show
+    /// them, though the larger size changes no layout and the app sends
+    /// nothing more.
+    fn grown(mtm: MainThreadMarker) {
+        let window = window(mtm);
+        window.setContentSize(NSSize::new(360.0, 460.0));
+        window.orderFrontRegardless();
+        let content = window.contentView().expect("a content view");
+        let container = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(360.0, 120.0)),
+        );
+        content.addSubview(&container);
+        let app = AppView::new(
+            mtm,
+            AppOptions {
+                size: (360, 120),
+                ..AppOptions::default()
+            },
+        );
+        let root = app.view();
+        root.setFrame(container.bounds());
+        root.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        container.addSubview(&root);
+        app.load(Root::of::<Column>().into());
+        until("the first mount", || find(&root, "row-14").is_some());
+        let (first, last) = (
+            find(&root, "row-0").expect("the first row"),
+            find(&root, "row-14").expect("the last row"),
+        );
+        until("the first row's drawing", || drawn(&first));
+        spin(0.3);
+        assert!(!drawn(&last), "a row out of sight was drawn");
+
+        container.setFrameSize(NSSize::new(360.0, 440.0));
+        until("the last row's drawing", || drawn(&last));
+
+        app.stop();
+        window.close();
+        println!("draw_on_show: grown: ok");
     }
 
     /// A text laid out beyond a shared element's moving bounds, but scaled

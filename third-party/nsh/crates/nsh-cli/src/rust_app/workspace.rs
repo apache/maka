@@ -461,8 +461,8 @@ incremental = false
     }
 
     /// Writes the library of a Rust app's web runtime (`<ws>/rust-web`),
-    /// right before it is built: its root and UI sets, `nsh/base`'s core
-    /// part and the app's sets as described (`described`,
+    /// right before it is built: its root and UI sets, `nsh/base`'s theme
+    /// tokens and the app's sets as described (`described`,
     /// [`crate::web::described_app_sets`]). A set registered in parts
     /// (`#[native_module]`) is registered by a gate per part
     /// ([`Self::part_gates`]), as in the TSX runtime, which `nsh package`
@@ -498,9 +498,10 @@ incremental = false
         };
         let (whole, parted): (Vec<&AppCrate>, Vec<&AppCrate>) =
             self.crates.iter().partition(|c| on_demand_of(c).is_empty());
-        let mut sets = vec![
-            "nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part])".to_owned(),
-        ];
+        // The empty set still supplies the theme. A Rust scrollbar theme
+        // carries its own maker. Registering the core here would keep every
+        // control's factory reachable from nsh_app_init, past gate pruning.
+        let mut sets = vec!["nsh_base::registry_of([])".to_owned()];
         sets.extend(whole.iter().map(|c| format!("{}()", set_fn(c))));
         let sets = format!("vec![{}]", sets.join(", "));
         let mut on_demand = String::new();
@@ -522,7 +523,7 @@ incremental = false
         } else {
             format!(
                 "{wasm}nsh_platform_web::rust_app!(rust_web_sets(), app_root());\n\n\
-                 /// The UI sets the runtime starts with: `nsh/base`'s core part and the\n\
+                 /// The UI sets the runtime starts with: `nsh/base`'s theme and the\n\
                  /// app's sets registered whole. The parts of the others register through\n\
                  /// their gates; those of components the app makes only by name load the\n\
                  /// first time one is made.\n\
@@ -535,9 +536,8 @@ incremental = false
             &ws.join("rust-web/lib.rs"),
             &format!(
                 "//! The Rust app's web runtime: its root, which `nsh.js` runs, with the\n\
-                 //! `nsh/base` and the app's components; no QuickJS. `nsh/base` is its\n\
-                 //! core part: the app makes its components by type, which links\n\
-                 //! only those it uses.\n\n\
+                 //! app's components and the theme of `nsh/base`. Its components link\n\
+                 //! by type or load through their gates when made by name.\n\n\
                  {register}{gates}\n\
                  // Off WebAssembly it is empty, as nsh-platform-web is.\n\
                  #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_core as _;\n\
@@ -1486,18 +1486,9 @@ opt-level = \"s\"
         format!("vec![{}]", sets.join(", "))
     }
 
-    /// The UI sets of a Rust app's runners and web runtime: `nsh/base`'s core part
-    /// only, then the app's ([`Self::sets`]). A Rust app runs no JS: its
-    /// code makes each of `nsh/base`'s components by type
-    /// (`nsh_base::button()`), which links that component's code where it
-    /// is used. On the web, what it makes by name
-    /// (`ComponentElement::by_name`) registers when the page runs the
-    /// part's gate (`nsh_part_*`, the runtime's feature `rust-parts`),
-    /// from a side module that `nsh package` splits off. What the app
-    /// needs of the set itself is the theme's tokens, which every set of
-    /// `nsh/base` has, and the built-in scroll bars, the core part's.
-    /// Registering every part would link every component into the module,
-    /// the ones the app never makes included (`nsh_base::registry_of`).
+    /// The UI sets of a Rust app's native runners: the core controls,
+    /// then the app's sets. The web runtime registers its controls through
+    /// gates instead ([`Self::write_rust_web_lib`]).
     ///
     /// `update_window`: the `text_view` part too, whose setup installs the
     /// window of `prompt_for_update` (it shows the notes in a `TextView`).

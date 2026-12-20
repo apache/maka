@@ -245,8 +245,8 @@ enum Command {
         trace: bool,
         /// Log the performance monitor's readings of the apps the tests
         /// open, once a second: frame rate, frame and commit costs, CPU,
-        /// memory (`--target linux`, `macos`, `windows` or `ios`; shown with
-        /// `-v`).
+        /// memory (`--target linux`, `macos`, `windows`, `ios` or `android`;
+        /// shown with `-v`).
         #[arg(long)]
         fps: bool,
         /// Output format for test results: `default` (terminal on stderr) or
@@ -446,8 +446,8 @@ enum Command {
         trace: bool,
         /// Show the performance monitor over the app: frame rate, frame and
         /// commit costs, CPU, GPU, memory (`--target macos` and `linux`; on
-        /// `macos`, `linux`, `windows` and `ios` the host also logs its
-        /// readings once a second, shown with `-v`). On `tui`, show FPS/idle,
+        /// `macos`, `linux`, `windows`, `ios` and `android` the host also logs
+        /// its readings once a second, shown with `-v`). On `tui`, show FPS/idle,
         /// frame p95, apply/draw/flush times, bytes and changed Cells; C-h p
         /// toggles the line.
         #[arg(long)]
@@ -2691,16 +2691,23 @@ mod command_tests {
 
     #[test]
     fn checkout_discovery_distinguishes_vendored_sources_from_a_git_checkout() {
+        use std::fs;
+
         let root = std::env::temp_dir().join(format!("nsh-checkout-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
         let tree = root.join("vendor/nsh");
         let exe = tree.join("target/debug/nsh-under-test.exe");
-        std::fs::create_dir(root.join(".git")).unwrap();
-        std::fs::create_dir_all(tree.join("crates/nsh-cli")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir_all(tree.join("crates/nsh-cli")).unwrap();
         assert_eq!(checkout_of(&exe), None);
-        std::fs::create_dir(tree.join(".git")).unwrap();
+
+        let git = tree.join(".git");
+        fs::write(&git, "gitdir: ../../.git/worktrees/nsh").unwrap();
         assert_eq!(checkout_of(&exe), Some(tree.as_path()));
-        std::fs::remove_dir_all(root).unwrap();
+        fs::remove_file(&git).unwrap();
+        fs::create_dir(git).unwrap();
+        assert_eq!(checkout_of(&exe), Some(tree.as_path()));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

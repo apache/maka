@@ -921,11 +921,11 @@ fn id_of(surface: &Surface, window: &NSWindow) -> Option<NodeId> {
 }
 
 pub(crate) fn awaiting_first_frame(surface: &Surface, window: &NSWindow) -> bool {
-    surface.windows.try_borrow().is_ok_and(|windows| {
-        windows
-            .values()
-            .any(|w| &*w.window == window && matches!(w.showing.get(), Showing::Waiting(_)))
-    })
+    surface
+        .windows
+        .borrow()
+        .values()
+        .any(|w| &*w.window == window && matches!(w.showing.get(), Showing::Waiting(_)))
 }
 
 /// The window of root view `root` as a root node id.
@@ -3076,25 +3076,16 @@ define_class!(
             let Some(surface) = Surface::with_key(key) else {
                 return;
             };
-            crate::input::window_resigned_key(&surface, id);
-            let blur = pending_blur(&surface, id);
-            let pointer_id = crate::input::pointer_id_for_root(&surface, id);
-            if blur.is_none() && pointer_id.is_none() {
+            let Some(blur) = pending_blur(&surface, id) else {
                 return;
-            }
+            };
             // After AppKit picked the next key window.
             DispatchQueue::main().exec_async(move || {
                 crate::popup::resign_key_unfocused();
-                let surface = Surface::with_key(key);
-                if let (Some(surface), Some(pointer_id)) = (surface.as_ref(), pointer_id) {
-                    crate::input::cancel_resigned_pointer(surface, id, pointer_id);
+                if let Some(surface) = Surface::with_key(key) {
+                    resigned_key(&surface, blur);
                 }
-                if let Some(blur) = blur {
-                    if let Some(surface) = surface.as_ref() {
-                        resigned_key(surface, blur);
-                    }
-                    crate::app::sync_window_active(key);
-                }
+                crate::app::sync_window_active(key);
             });
         }
     }

@@ -282,6 +282,10 @@ jobs:
       # checking them (`skipLibCheck`), which would hide a broken one.
       - name: Type-check the generated declarations
         run: ./target/debug/nsh check examples/counter -- --skipLibCheck false
+      # The gallery's tests too: `nsh test` runs them without a type check, so
+      # a test the declarations reject still passed.
+      - name: Type-check the gallery and its tests
+        run: ./target/debug/nsh check examples/gallery
       # The smoke set (`examples/gallery/tests/smoke.test.tsx`: typing, the
       # focus a press gives, the keymap's shortcuts; and
       # `crates/nsh-testing/tests/testing/clock-navigation`: a wait's clock

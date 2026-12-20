@@ -109,6 +109,12 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
                 .element_ref(&ed.vscroll)
                 .absolute()
                 .inset_0()
+                // The editor's own taps keep its keyboard, as `RichEditor`'s:
+                // its caret sink is a 1 px input under no tap, so Android's
+                // scroll views took a tap on the text, to place the caret or
+                // to focus the editor from another field, as one outside the
+                // input that only dismisses the keyboard.
+                .keyboard_taps(KeyboardTaps::Always)
                 .scrollbar_inset(move || super::layout::bar_inset(props.scrollbar_inset.get()))
                 .on_scroll(move |e: &ScrollEvent| {
                     vscroll_ed.scroll_y.set(e.offset.y);
@@ -812,6 +818,7 @@ fn text_area(ed: Ed) -> impl IntoElement {
             .horizontal()
             .flex_1()
             .element_ref(&ed.hscroll)
+            .keyboard_taps(KeyboardTaps::Always)
             .scrollbar_inset(move || inset.get())
             .on_scroll(move |e: &ScrollEvent| scroll_ed.scroll_x.set(e.offset.x))
             .on_layout(move |bounds: &Bounds<Points>| {

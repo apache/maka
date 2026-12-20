@@ -1420,6 +1420,98 @@ fn spare_list_cells_waiting_for_a_paced_bind_show_when_it_lands() {
 }
 
 #[test]
+fn follow_end_survives_an_unreported_shrink() {
+    let (mut c, last) = list_following_its_end(false);
+    let (_, shrink) = last_row_resized(&mut c, last, 10.0);
+    let (_, grow) = last_row_resized(&mut c, last, 80.0);
+    // The platform may apply the smaller extent or coalesce it away.
+    let at = 4600.0 + shrink.iter().sum::<f32>();
+    let by = grow.iter().sum::<f32>();
+    assert_eq!((at + by, at.min(4560.0) + by), (4630.0, 4630.0));
+}
+
+#[test]
+fn bottom_aligned_follow_end_tracks_a_replacement_tail_across_one_frame() {
+    let mut c = core();
+    estimated_list(&mut c);
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: Prop::ListAlignment(crate::ListAlignment::Bottom),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::FollowEnd(Some(px(32.0)), false),
+            },
+        ],
+    );
+    let (mut next_id, mut cells) = (100, Vec::new());
+    let mut platform = ScrollingPlatform::default();
+    platform.settle(&mut c, &mut next_id, &mut cells, &|i| {
+        if i == 99 { 200.0 } else { 50.0 }
+    });
+    assert_eq!(platform.y, 4750.0);
+
+    // Replace the 200 pt tail with two rows totaling 220 pt. The first
+    // reuses its cell; only the new last row waits for a bind at 50 pt.
+    let reused = cell_showing(&c, 2, 99);
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Splice(99, 1, 2),
+            },
+            style_op(reused, &[("height", StyleValue::Number(50.0))]),
+        ],
+    );
+    let shrink = c.commit().unwrap();
+
+    // No platform scroll report between the shrink and the measurement.
+    let height = |index| if index == 100 { 170.0 } else { 50.0 };
+    render_sized_binds(&mut c, &mut next_id, &mut cells, &height, usize::MAX);
+    let grow = c.commit().unwrap();
+    let coalesced = scrolled(&grow, scrolled(&shrink, platform.y));
+    platform.apply(&shrink, 2, 400.0);
+    platform.apply(&grow, 2, 400.0);
+    assert_eq!((coalesced, platform.y), (4770.0, 4770.0));
+}
+
+#[test]
+fn changing_follow_end_keeps_the_readers_place() {
+    let follow = |threshold| Op::SetProp {
+        id: 2,
+        prop: Prop::FollowEnd(threshold, false),
+    };
+    for prop in [
+        Prop::ListAlignment(crate::ListAlignment::Bottom),
+        Prop::Inverted(true),
+    ] {
+        let mut c = core();
+        estimated_list(&mut c);
+        c.apply(Op::SetProp { id: 2, prop }).unwrap();
+        c.apply(follow(Some(px(40.0)))).unwrap();
+        c.apply(follow(Some(px(0.0)))).unwrap();
+        let (mut next_id, mut cells) = (100, Vec::new());
+        let mut platform = ScrollingPlatform::default();
+        platform.settle(&mut c, &mut next_id, &mut cells, &|_| 50.0);
+        assert_eq!(platform.y, 4600.0);
+
+        platform.y -= 400.0;
+        let applied = platform.applied;
+        c.set_scroll_offset(2, point(px(0.0), px(platform.y)), applied);
+        for threshold in [None, Some(px(0.0)), Some(px(40.0))] {
+            c.apply(follow(threshold)).unwrap();
+            platform.settle(&mut c, &mut next_id, &mut cells, &|_| 50.0);
+            assert_eq!(platform.y, 4200.0, "threshold {threshold:?}");
+            assert_eq!(platform.applied, applied);
+        }
+    }
+}
+
+#[test]
 fn bottom_aligned_list_does_not_mount_scrolls_during_native_bounce() {
     let mut c = core();
     estimated_list(&mut c);

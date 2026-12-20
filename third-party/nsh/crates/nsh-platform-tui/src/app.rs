@@ -928,10 +928,7 @@ impl AppView {
                     x += 1;
                 } else {
                     line.push_str(symbol);
-                    x =
-                        x.saturating_add(
-                            unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16
-                        );
+                    x = x.saturating_add(crate::grapheme_width(symbol).max(1) as u16);
                 }
             }
             output.push_str(line.trim_end());
@@ -1260,21 +1257,29 @@ impl AppView {
             self.surface.wake.notify();
             return Handled::Yes;
         }
-        if self.tree.dialogs.is_shown()
-            && let Some(handled) = self.handle_dialog(&input)
-        {
+        let dialog = self.tree.dialogs.is_shown();
+        let mut menu = self.tree.menus.is_open();
+        if let Input::Mouse(mouse) = &input {
+            let position = ratatui_core::layout::Position::new(mouse.column, mouse.row);
+            self.tree.menus.pointer = Some(position);
+            // A press on the menu bar is the bar's, open or not.
+            let down = matches!(mouse.kind, crate::MouseKind::Down(_));
+            menu |= down && self.tree.menus.on_bar(position);
+            let overlay = dialog || menu;
+            let overlay_release = self.pointer.track_overlay(*mouse, overlay);
+            if down && overlay {
+                self.pointer
+                    .cancel(&mut self.tree, self.surface.control().as_ref());
+            }
+            if overlay_release && !overlay {
+                self.surface.wake.notify();
+                return Handled::Yes;
+            }
+        }
+        if dialog && let Some(handled) = self.handle_dialog(&input) {
             return handled;
         }
-        if let Input::Mouse(mouse) = &input {
-            self.tree.menus.pointer = Some(Position::new(mouse.column, mouse.row));
-        }
-        // A press on the menu bar is the bar's, open or not.
-        let on_bar = matches!(&input, Input::Mouse(mouse)
-            if matches!(mouse.kind, crate::MouseKind::Down(_))
-                && self.tree.menus.on_bar(Position::new(mouse.column, mouse.row)));
-        if (self.tree.menus.is_open() || on_bar)
-            && let Some(handled) = self.handle_menu(&input)
-        {
+        if menu && let Some(handled) = self.handle_menu(&input) {
             return handled;
         }
         if self.minibuffer.is_open() {
@@ -1429,9 +1434,6 @@ impl AppView {
                 let crate::MouseKind::Down(_) = mouse.kind else {
                     return Some(Handled::Yes);
                 };
-                // Views behind the dialog lose a press or hover they held.
-                let control = self.surface.control();
-                self.pointer.cancel(&mut self.tree, control.as_ref());
                 self.tree
                     .dialogs
                     .press(Position::new(mouse.column, mouse.row))
@@ -1494,12 +1496,7 @@ impl AppView {
             Input::Mouse(mouse) => {
                 let position = Position::new(mouse.column, mouse.row);
                 match mouse.kind {
-                    crate::MouseKind::Down(_) => {
-                        // Views behind the menu lose a press or hover they held.
-                        let control = self.surface.control();
-                        self.pointer.cancel(&mut self.tree, control.as_ref());
-                        self.tree.menus.press(position)
-                    }
+                    crate::MouseKind::Down(_) => self.tree.menus.press(position),
                     crate::MouseKind::Move => self.tree.menus.hover(position),
                     _ => return Some(Handled::Yes),
                 }
@@ -1759,18 +1756,17 @@ impl AppView {
                 return Handled::Yes;
             }
         }
-        if let Some(stroke) = stroke
-            && self.keyboard.has_focused_control(&self.tree)
+        let mut handled = if let Some(stroke) = stroke
             && nsh_core::input::presses_focused_control(stroke.key, stroke.modifiers)
+            && self.keyboard.key_focus(&self.tree).control
         {
-            return self.keyboard.action(
+            self.keyboard.action(
                 crate::key_scheme::Action::Activate,
                 &mut self.tree,
                 &self.geometry,
                 &control,
-            );
-        }
-        let mut handled = if let Some(stroke) = stroke
+            )
+        } else if let Some(stroke) = stroke
             && ((!field_selected
                 && self.selection.copy_key(
                     key,
@@ -1790,7 +1786,8 @@ impl AppView {
                 || crate::key_scheme::arrow(stroke).is_some_and(|arrow| {
                     self.keyboard
                         .shortcut(&self.tree, arrow, repeat, command_key, &control)
-                })) {
+                }))
+        {
             Handled::Yes
         } else if let Some(stroke) = stroke
             && let Some(crate::key_scheme::Action::Search(forward)) =
@@ -2048,9 +2045,13 @@ impl AppView {
             crate::key_scheme::editing(stroke, config.multiline)
         };
         if let Some(action) = action {
+            let extend = match action {
+                crate::key_scheme::EditAction::Document(_) if stroke.modifiers.alt => false,
+                _ => stroke.modifiers.shift,
+            };
             if field.edit(
                 action,
-                stroke.modifiers.shift,
+                extend,
                 crate::text_input::EditContext {
                     config,
                     events,
@@ -2292,7 +2293,7 @@ impl AppView {
             return;
         }
         let mut style = crate::CursorStyle::Default;
-        if self.focused {
+        if self.focused && !self.tree.dialogs.is_shown() && !self.tree.menus.is_open() {
             if let Some(cursor) = self.minibuffer.cursor() {
                 frame.set_cursor_position(cursor);
             } else if let Some(cursor) = self.keyboard.cursor(&self.tree, &self.geometry) {
@@ -2363,7 +2364,7 @@ impl AppView {
         advance_frame: bool,
     ) -> Option<String> {
         let started = self.perf.as_ref().map(|_| Instant::now());
-        let drawn = area;
+        let drawn = area.intersection(buffer.area);
         // The application menu's bar is the top row; the app has the rows
         // below it (all of them while the bar hides itself).
         let reserved = self.tree.menus.reserves_row() && area.height > 1;
@@ -2726,9 +2727,9 @@ impl AppView {
         #[cfg(feature = "dev")]
         self.diagnostics.draw(area, buffer);
         if self.options.capabilities.colors == ColorDepth::Monochrome {
-            crate::palette::strip_colors(buffer, area);
+            crate::palette::strip_colors(buffer, drawn);
         } else if self.options.capabilities.colors == ColorDepth::TrueColor {
-            crate::palette::brand_accent(buffer, area, self.environment.color_scheme);
+            crate::palette::brand_accent(buffer, drawn, self.environment.color_scheme);
         }
         if let (Some(drawing), Some(perf)) = (drawing, &mut self.perf) {
             perf.pending.draw = drawing.elapsed();

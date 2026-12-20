@@ -5345,7 +5345,11 @@ tap text:RunSession
 expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
 expect References: [Guide](/guide)
+expect Link label: https://example.org /guide Guide
 expect Destinations: docs\#intro My Docs\#1.png
+expect Destination tabs: true true
+expect Destination controls: true true
+expect Title blank lines: true true
 expect Literal entities: /&copy; /&#35;.png &amp;
 expect Code span: [ a ]
 expect Heading hashes: Issue ###
@@ -5498,6 +5502,7 @@ expect Autolink: true https://nsh.dev
 expect SetLink: false true true
 expect UnsetLink: true false
 expect ToggleLink: true true
+expect Unlink Markdown: true https://example.org false
 expect Count: 11 2 12 15
 expect Limit: true Hello world!
 expect SetLimit: null Hello world!?

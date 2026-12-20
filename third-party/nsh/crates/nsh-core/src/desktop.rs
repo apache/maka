@@ -438,22 +438,15 @@ impl Shortcut {
     /// the `=` key. `nsh/keymap` (`crate::keymap`) reads the same
     /// keystrokes, with the same messages for those that are not.
     pub fn parse(text: &str, mod_is_meta: bool) -> Result<Shortcut, ShortcutError> {
-        // Case does not matter; messages quote the text as written and
-        // suggest lowercase.
-        let lower = text.to_ascii_lowercase();
-        let (mods, key) = split(text, &lower)?;
-        // Modifiers first, as `nsh/keymap` reads them (so are its errors).
-        let mut shortcut = Shortcut::key(Key::Space);
-        for name in mods {
-            let flag =
-                modifier(&mut shortcut, name, mod_is_meta).map_err(|why| error(text, why))?;
-            if *flag {
-                return Err(error(text, format_args!("{name:?} twice")));
-            }
-            *flag = true;
-        }
-        shortcut.key = parse_key(text, key)?;
-        Ok(shortcut)
+        let (modifiers, key) = keymap::parse_keystroke(text, mod_is_meta, parse_key)
+            .map_err(|e| ShortcutError(e.0))?;
+        Ok(Shortcut {
+            key,
+            ctrl: modifiers.ctrl,
+            alt: modifiers.alt,
+            shift: modifiers.shift,
+            meta: modifiers.cmd,
+        })
     }
 
     /// Its label on Windows and Linux (`Ctrl+Shift+N`).
@@ -537,163 +530,29 @@ impl std::fmt::Display for ShortcutError {
 
 impl std::error::Error for ShortcutError {}
 
-fn error(text: &str, reason: impl std::fmt::Display) -> ShortcutError {
-    ShortcutError(format!("invalid keystroke {text:?}: {reason}"))
-}
-
-/// Characters typed with Shift on the US layout, and the key typing them.
-const SHIFTED: &[(char, char)] = &[
-    ('~', '`'),
-    ('!', '1'),
-    ('@', '2'),
-    ('#', '3'),
-    ('$', '4'),
-    ('%', '5'),
-    ('^', '6'),
-    ('&', '7'),
-    ('*', '8'),
-    ('(', '9'),
-    (')', '0'),
-    ('_', '-'),
-    ('+', '='),
-    ('{', '['),
-    ('}', ']'),
-    ('|', '\\'),
-    (':', ';'),
-    ('"', '\''),
-    ('<', ','),
-    ('>', '.'),
-    ('?', '/'),
-];
-
-/// Named keys, by their (lowercase) names.
-const NAMED: &[(&str, Key)] = &[
-    ("enter", Key::Enter),
-    ("return", Key::Enter),
-    ("escape", Key::Escape),
-    ("esc", Key::Escape),
-    ("tab", Key::Tab),
-    ("space", Key::Space),
-    ("backspace", Key::Backspace),
-    ("delete", Key::Delete),
-    ("del", Key::Delete),
-    ("insert", Key::Insert),
-    ("up", Key::Up),
-    ("arrowup", Key::Up),
-    ("down", Key::Down),
-    ("arrowdown", Key::Down),
-    ("left", Key::Left),
-    ("arrowleft", Key::Left),
-    ("right", Key::Right),
-    ("arrowright", Key::Right),
-    ("home", Key::Home),
-    ("end", Key::End),
-    ("pageup", Key::PageUp),
-    ("pagedown", Key::PageDown),
-    ("printscreen", Key::PrintScreen),
-    ("print", Key::PrintScreen),
-    ("prtsc", Key::PrintScreen),
-    // The plus key is the one typing `=`, as on the US layout.
-    ("plus", Key::Char('=')),
-    ("minus", Key::Char('-')),
-];
-
-/// The modifiers and the key of `text` (`"mod+shift+n"`).
-fn split<'a>(text: &str, lower: &'a str) -> Result<(Vec<&'a str>, &'a str), ShortcutError> {
-    if text.is_empty() {
-        return Err(error(text, "empty"));
+fn parse_key(text: &str, key: &str) -> Result<Key, keymap::KeystrokeError> {
+    if matches!(key, "printscreen" | "print" | "prtsc") {
+        return Ok(Key::PrintScreen);
     }
-    if text.contains(char::is_whitespace) {
-        return Err(error(
-            text,
-            "one keystroke per binding (key sequences such as \"mod+k mod+s\" are not supported)",
-        ));
-    }
-    if lower == "+" || lower.ends_with("++") {
-        let mods = lower.strip_suffix("++").unwrap_or("");
-        let plus = if mods.is_empty() {
-            "plus".to_owned()
-        } else {
-            format!("{mods}+plus")
-        };
-        return Err(error(
-            text,
-            format_args!("write the plus key as \"plus\": {plus:?}"),
-        ));
-    }
-    let (mods, key) = match lower.rsplit_once('+') {
-        Some((mods, key)) => (mods.split('+').collect(), key),
-        None => (Vec::new(), lower),
-    };
-    if key.is_empty() {
-        return Err(error(text, "no key after the modifiers"));
-    }
-    Ok((mods, key))
-}
-
-/// The flag of modifier `name` in `shortcut`, or why it is none.
-fn modifier<'a>(
-    shortcut: &'a mut Shortcut,
-    name: &str,
-    mod_is_meta: bool,
-) -> Result<&'a mut bool, String> {
-    Ok(match name {
-        "ctrl" | "control" => &mut shortcut.ctrl,
-        "alt" | "option" | "opt" => &mut shortcut.alt,
-        "shift" => &mut shortcut.shift,
-        "cmd" | "command" | "meta" | "super" | "win" => &mut shortcut.meta,
-        "mod" | "cmdorctrl" | "commandorcontrol" if mod_is_meta => &mut shortcut.meta,
-        "mod" | "cmdorctrl" | "commandorcontrol" => &mut shortcut.ctrl,
-        "" => return Err("an empty modifier".into()),
-        other => {
-            return Err(format!(
-                "unknown modifier {other:?} (ctrl, alt, shift, cmd or mod)"
-            ));
-        }
+    Ok(match keymap::parse_key(text, key)? {
+        keymap::Key::Char(' ') => Key::Space,
+        keymap::Key::Char(c) => Key::Char(c),
+        keymap::Key::Enter => Key::Enter,
+        keymap::Key::Escape => Key::Escape,
+        keymap::Key::Tab => Key::Tab,
+        keymap::Key::Backspace => Key::Backspace,
+        keymap::Key::Delete => Key::Delete,
+        keymap::Key::Insert => Key::Insert,
+        keymap::Key::Up => Key::Up,
+        keymap::Key::Down => Key::Down,
+        keymap::Key::Left => Key::Left,
+        keymap::Key::Right => Key::Right,
+        keymap::Key::Home => Key::Home,
+        keymap::Key::End => Key::End,
+        keymap::Key::PageUp => Key::PageUp,
+        keymap::Key::PageDown => Key::PageDown,
+        keymap::Key::F(n) => Key::F(n),
     })
-}
-
-fn parse_key(text: &str, key: &str) -> Result<Key, ShortcutError> {
-    if let Some(&(_, named)) = NAMED.iter().find(|(name, _)| *name == key) {
-        return Ok(named);
-    }
-    if let Some(n) = key
-        .strip_prefix('f')
-        .filter(|n| !n.starts_with('0'))
-        .and_then(|n| n.parse::<u8>().ok())
-        && (1..=24).contains(&n)
-    {
-        return Ok(Key::F(n));
-    }
-    let mut chars = key.chars();
-    let (Some(c), None) = (chars.next(), chars.next()) else {
-        let hint = if let Some((first, _)) = key.split_once('-')
-            && modifier(&mut Shortcut::key(Key::Space), first, false).is_ok()
-        {
-            // `mod--` is `mod+-`.
-            let joined = match key.strip_suffix("--") {
-                Some(mods) => format!("{}+-", mods.replace('-', "+")),
-                None => key.replace('-', "+"),
-            };
-            format!(" (join modifiers and the key with \"+\": {joined:?})")
-        } else {
-            String::new()
-        };
-        return Err(error(text, format_args!("unknown key {key:?}{hint}")));
-    };
-    if let Some(&(_, base)) = SHIFTED.iter().find(|(shifted, _)| *shifted == c) {
-        return Err(error(
-            text,
-            format_args!("{c:?} is typed with Shift: write \"shift+{base}\""),
-        ));
-    }
-    if !c.is_ascii_graphic() {
-        return Err(error(
-            text,
-            "keys are named by the US layout's characters (they match on any layout)",
-        ));
-    }
-    Ok(Key::Char(c))
 }
 
 /// A standard menu item: the platform carries it out (and labels it when

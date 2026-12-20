@@ -2192,6 +2192,52 @@ fn nested_components_render_and_report_to_their_parent() {
     assert_eq!(shown, ["In 1", "outer 1"]);
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct ReactiveRootProps {
+    visible: crate::element::Prop<bool>,
+}
+
+#[component]
+fn ReactiveRoot(props: ReactiveRootProps) -> impl IntoElement {
+    view()
+        .h(px(80.0))
+        .inline_style(move || {
+            let display = if props.visible.get() {
+                taffy::Display::Flex
+            } else {
+                taffy::Display::None
+            };
+            crate::element::Style::default().with(
+                crate::StyleKey::Display,
+                crate::PropertyValue::Display(display),
+            )
+        })
+        .child(text("Body"))
+}
+
+#[test]
+fn app_style_update_preserves_reactive_root_inline_style() {
+    let mut c = mount_host::<ReactiveRoot>();
+    let padding = |left| style_op(2, &[("paddingLeft", StyleValue::Number(left))]);
+    assert_eq!(c.measure(2).unwrap().frame.size.height, px(0.0));
+
+    c.apply(padding(20.0)).unwrap();
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: rust_prop::<ReactiveRootProps>("visible", Some(json!(true))),
+    })
+    .unwrap();
+    c.commit().unwrap();
+    let body = child_ids(&c, 2)[0];
+    assert_eq!(c.measure(2).unwrap().frame.size.height, px(80.0));
+    assert_eq!(c.measure(body).unwrap().frame.origin.x, px(20.0));
+
+    c.apply(padding(48.0)).unwrap();
+    c.commit().unwrap();
+    assert_eq!(c.measure(2).unwrap().frame.size.height, px(80.0));
+    assert_eq!(c.measure(body).unwrap().frame.origin.x, px(48.0));
+}
+
 #[test]
 fn the_apps_class_goes_last_and_unknown_components_render_nothing() {
     let mut c = core_with_tally();

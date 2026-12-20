@@ -25,7 +25,7 @@
 //! (`TextEngine::draws_colors_from_text`).
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::VecDeque,
     ffi::c_void,
     rc::{Rc, Weak},
@@ -492,40 +492,12 @@ fn is_font_color(font: &IDWriteFont) -> bool {
     }
 }
 
-/// Decodes the UTF-16 scalar immediately preceding `end`.
-fn decode_prev_scalar(units: &[u16], end: usize) -> Option<(usize, u32)> {
-    let last = *units.get(end.checked_sub(1)?)?;
-    if (0xDC00..=0xDFFF).contains(&last) {
-        let hi = *units.get(end.checked_sub(2)?)?;
-        if (0xD800..=0xDBFF).contains(&hi) {
-            let cp = 0x10000 + ((u32::from(hi) - 0xD800) << 10) + (u32::from(last) - 0xDC00);
-            Some((end - 2, cp))
-        } else {
-            None
-        }
-    } else if (0xD800..=0xDBFF).contains(&last) {
-        None
-    } else {
-        Some((end - 1, u32::from(last)))
-    }
-}
-
 /// Decodes the UTF-16 scalar starting at `start`, returning `(next_index, cp)`.
-fn decode_next_scalar(units: &[u16], start: usize) -> Option<(usize, u32)> {
-    let first = *units.get(start)?;
-    if (0xD800..=0xDBFF).contains(&first) {
-        let lo = *units.get(start + 1)?;
-        if (0xDC00..=0xDFFF).contains(&lo) {
-            let cp = 0x10000 + ((u32::from(first) - 0xD800) << 10) + (u32::from(lo) - 0xDC00);
-            Some((start + 2, cp))
-        } else {
-            None
-        }
-    } else if (0xDC00..=0xDFFF).contains(&first) {
-        None
-    } else {
-        Some((start + 1, u32::from(first)))
-    }
+fn decode_next_scalar(units: &[u16], start: usize) -> Option<(usize, char)> {
+    let ch = char::decode_utf16(units.get(start..)?.iter().copied())
+        .next()?
+        .ok()?;
+    Some((start + ch.len_utf16(), ch))
 }
 
 /// True when the cluster starting at UTF-16 offset `start` in `text`
@@ -537,47 +509,118 @@ fn cluster_has_vs15(text: &[u16], start: u32) -> bool {
     text.get(next) == Some(&VS_TEXT)
 }
 
-fn is_emoji_trailing_modifier(cp: u32) -> bool {
-    matches!(
-        cp,
-        0xFE0E | 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F
-    )
+/// Length in UTF-16 units and presentation of a candidate font cluster.
+fn emoji_cluster_utf16(units: &[u16]) -> (usize, bool) {
+    use unicode_properties::{
+        EmojiStatus, UnicodeEmoji,
+        emoji::{is_regional_indicator, is_tag_character},
+    };
+
+    fn is_skin_tone(ch: char) -> bool {
+        matches!(ch, '\u{1F3FB}'..='\u{1F3FF}')
+    }
+
+    fn is_zwj_base(ch: char) -> bool {
+        !ch.is_ascii() && !is_regional_indicator(ch) && !is_skin_tone(ch) && ch.is_emoji_char()
+    }
+
+    fn emoji_presentation(ch: char) -> bool {
+        matches!(
+            ch.emoji_status(),
+            EmojiStatus::EmojiPresentation
+                | EmojiStatus::EmojiPresentationAndModifierBase
+                | EmojiStatus::EmojiPresentationAndEmojiComponent
+                | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+        )
+    }
+
+    let Some((mut len, base)) = decode_next_scalar(units, 0) else {
+        return (units.len().min(1), false);
+    };
+    if !base.is_emoji_char() {
+        return (len, false);
+    }
+    let mut emoji = emoji_presentation(base);
+    let mut flag = is_regional_indicator(base);
+    while let Some((end, ch)) = decode_next_scalar(units, len) {
+        match ch {
+            '\u{200D}' => {
+                // A joiner must not pull adjacent text or a VS15 base into the emoji font.
+                let Some((next, right)) = decode_next_scalar(units, end) else {
+                    break;
+                };
+                if !is_zwj_base(base) || !is_zwj_base(right) || units.get(next) == Some(&VS_TEXT) {
+                    break;
+                }
+                emoji = emoji || emoji_presentation(right);
+                len = next;
+                continue;
+            }
+            '\u{FE0F}' => emoji = true,
+            '\u{FE00}'..='\u{FE0E}' | '\u{E0100}'..='\u{E01EF}' | '\u{20E3}' => {}
+            _ if is_skin_tone(ch) => emoji = true,
+            _ if is_tag_character(ch) => {}
+            _ if flag && is_regional_indicator(ch) => flag = false,
+            _ => break,
+        }
+        len = end;
+    }
+    (len, emoji && !units[..len].contains(&VS_TEXT))
 }
 
-/// Expands `[start..end)` across any adjacent ZWJ (`U+200D`) links so an
-/// emoji ligature such as `🏳️‍🌈` or `👩‍❤️‍👨` stays in one font run.
-fn expand_zwj(units: &[u16], mut start: usize, mut end: usize) -> (usize, usize) {
-    while start > 0 && units[start - 1] == ZWJ {
-        let mut cur = start - 1;
-        while let Some((prev, cp)) = decode_prev_scalar(units, cur) {
-            if is_emoji_trailing_modifier(cp) {
-                cur = prev;
-            } else {
+/// Visit whole clusters in layout coordinates, skipping ordinary text without
+/// any font lookups or allocations.
+fn next_presentation(units: &[u16], mut start: usize) -> Option<std::ops::Range<usize>> {
+    if start == 0 && units.len() >= 32 {
+        // Evaluate all lanes so the compiler can vectorize ordinary text.
+        for block in units.as_chunks::<32>().0 {
+            if block.iter().fold(false, |found, &u| {
+                found
+                    | (0x2300..=0x2BFF).contains(&u)
+                    | (0xD800..=0xDBFF).contains(&u)
+                    | (u == ZWJ)
+                    | (u == VS_TEXT)
+                    | (u == VS_EMOJI)
+            }) {
                 break;
             }
+            start += block.len();
         }
-        let Some((base_start, _)) = decode_prev_scalar(units, cur) else {
-            break;
-        };
-        start = base_start;
-    }
-    while end < units.len() && units[end] == ZWJ {
-        let mut cur = end + 1;
-        let Some((mut next, _)) = decode_next_scalar(units, cur) else {
-            break;
-        };
-        cur = next;
-        while let Some((after, cp)) = decode_next_scalar(units, cur) {
-            if is_emoji_trailing_modifier(cp) {
-                next = after;
-                cur = after;
-            } else {
-                break;
-            }
+        if start == units.len() {
+            return None;
         }
-        end = next;
+        // A selector or joiner at the boundary may belong to the previous base.
+        start = start.saturating_sub(1);
     }
-    (start, end)
+
+    while start < units.len() {
+        // BMP default emoji lie in these symbol blocks. Check selectors and ZWJ
+        // separately so ordinary text skips decoding and Unicode property lookups.
+        if !matches!(units[start], 0x2300..=0x2BFF | 0xD800..=0xDBFF)
+            && !matches!(
+                units.get(start + 1).copied(),
+                Some(VS_TEXT | VS_EMOJI | ZWJ)
+            )
+        {
+            start += 1;
+            continue;
+        }
+        let Some((end, base)) = decode_next_scalar(units, start) else {
+            start += 1;
+            continue;
+        };
+        if units.get(end) == Some(&VS_TEXT) {
+            let keycap = matches!(base, '0'..='9' | '#' | '*')
+                && units.get(end + 1) == Some(&COMBINING_KEYCAP);
+            return Some(start..end + 1 + usize::from(keycap));
+        }
+        let (len, emoji) = emoji_cluster_utf16(&units[start..]);
+        if emoji {
+            return Some(start..start + len);
+        }
+        start += len;
+    }
+    None
 }
 
 /// Minimal `IDWriteTextAnalysisSource` holding one UTF-16 scalar to probe
@@ -662,9 +705,7 @@ impl IDWriteTextAnalysisSource_Impl for FallbackProbe_Impl {
     }
 }
 
-/// System symbol and color-emoji fonts used to honor `U+FE0E` / `U+FE0F`
-/// variation selectors when DirectWrite's default fallback picks the opposite
-/// presentation.
+/// System fonts for emoji presentation and explicit text variation selectors.
 struct PresentationFonts {
     system: IDWriteFontCollection,
     system_fallback: Option<IDWriteFontFallback>,
@@ -673,11 +714,7 @@ struct PresentationFonts {
     symbol_font: Option<IDWriteFont>,
     /// `"Segoe UI Emoji"` (color), if installed.
     emoji_family: HSTRING,
-    emoji_face: Option<IDWriteFontFace>,
-    /// Whether `Segoe UI Emoji` supports combining enclosing keycap (`U+20E3`).
     emoji_has_keycap: bool,
-    /// Per-codepoint cache of whether `Segoe UI Emoji` has a COLR color glyph.
-    emoji_color_cache: FxHashMap<u32, bool>,
     /// Per-codepoint cache of whether DirectWrite's system font fallback
     /// resolves `cp` to a color font.
     fallback_color_cache: FxHashMap<u32, bool>,
@@ -695,24 +732,33 @@ impl PresentationFonts {
             .filter(|f| !is_font_color(f));
         let emoji_font =
             find_matching_font(&system, "Segoe UI Emoji", 400, false).filter(is_font_color);
-        let emoji_has_keycap = emoji_font
-            .as_ref()
-            .is_some_and(|f| font_has_char(f, u32::from(COMBINING_KEYCAP)));
-        let emoji_face = emoji_font.and_then(|f| {
-            // SAFETY: COM call on a live font.
-            unsafe { f.CreateFontFace().ok() }
-        });
         Some(Self {
             system,
             system_fallback,
             symbol_family: HSTRING::from("Segoe UI Symbol"),
             symbol_font,
             emoji_family: HSTRING::from("Segoe UI Emoji"),
-            emoji_face,
-            emoji_has_keycap,
-            emoji_color_cache: FxHashMap::default(),
+            emoji_has_keycap: emoji_font
+                .as_ref()
+                .is_some_and(|f| font_has_char(f, u32::from(COMBINING_KEYCAP))),
             fallback_color_cache: FxHashMap::default(),
         })
+    }
+
+    fn select_symbol(
+        &mut self,
+        cp: u32,
+        keycap: bool,
+        mut has_text: impl FnMut(u32) -> bool,
+    ) -> Option<(HSTRING, bool)> {
+        let mark = u32::from(COMBINING_KEYCAP);
+        if has_text(cp) && (!keycap || has_text(mark)) {
+            return None;
+        }
+        let color = (keycap && self.emoji_has_keycap) || self.system_fallback_is_color(cp);
+        let symbol = self.symbol_font.as_ref()?;
+        (color && font_has_char(symbol, cp) && (!keycap || font_has_char(symbol, mark)))
+            .then(|| (self.symbol_family.clone(), false))
     }
 
     fn system_fallback_is_color(&mut self, cp: u32) -> bool {
@@ -755,189 +801,130 @@ impl PresentationFonts {
         self.fallback_color_cache.insert(cp, is_color);
         is_color
     }
-
-    fn emoji_has_color_glyph(&mut self, factory: &IDWriteFactory2, cp: u32) -> bool {
-        if let Some(&cached) = self.emoji_color_cache.get(&cp) {
-            return cached;
-        }
-        let has = self.emoji_face.as_ref().is_some_and(|face| {
-            let mut glyph_id = 0u16;
-            // SAFETY: COM calls on live objects with single-element locals.
-            unsafe {
-                if face.GetGlyphIndices(&cp, 1, &mut glyph_id).is_err() || glyph_id == 0 {
-                    return false;
-                }
-                let advance = 0.0f32;
-                let offset = DWRITE_GLYPH_OFFSET::default();
-                let run = DWRITE_GLYPH_RUN {
-                    // SAFETY: borrowed without a reference; does not outlive `face`.
-                    fontFace: std::mem::transmute_copy(face),
-                    fontEmSize: 16.0,
-                    glyphCount: 1,
-                    glyphIndices: &glyph_id,
-                    glyphAdvances: &advance,
-                    glyphOffsets: &offset,
-                    isSideways: false.into(),
-                    bidiLevel: 0,
-                };
-                factory
-                    .TranslateColorGlyphRun(
-                        0.0,
-                        0.0,
-                        &run,
-                        None,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                        None,
-                        0,
-                    )
-                    .is_ok()
-            }
-        });
-        if self.emoji_color_cache.len() >= 512 {
-            self.emoji_color_cache.clear();
-        }
-        self.emoji_color_cache.insert(cp, has);
-        has
-    }
 }
 
 thread_local! {
     static PRESENTATION_FONTS: RefCell<Option<Option<PresentationFonts>>> = const { RefCell::new(None) };
 }
 
-/// Checks whether the first font in `family`'s stack (primary + explicit
-/// fallbacks) that contains `cp` is a non-color font.
-fn family_stack_has_non_color_glyph(
-    system: Option<&IDWriteFontCollection>,
-    custom: Option<&IDWriteFontCollection>,
-    ui: &str,
-    family: Option<&str>,
-    weight: u16,
-    italic: bool,
-    cp: u32,
-) -> bool {
-    let names = match family {
-        Some(f) => family_names(f, ui),
-        None => vec![ui.to_owned()],
-    };
-    let find = |name: &str| -> Option<IDWriteFont> {
-        if let Some(c) = custom
-            && let Some(font) = find_matching_font(c, name, weight, italic)
-        {
-            return Some(font);
-        }
-        find_matching_font(system?, name, weight, italic)
-    };
-    for name in &names {
-        let Some(font) = find(name).or_else(|| alias(name).and_then(find)) else {
-            continue;
-        };
-        if font_has_char(&font, cp) {
-            return !is_font_color(&font);
-        }
-    }
-    false
+#[derive(Debug)]
+struct PresentationFamily {
+    name: HSTRING,
+    custom: bool,
+    font: IDWriteFont,
+    color: bool,
 }
 
-/// Applies Unicode emoji/text variation selectors (`U+FE0E` / `U+FE0F`) to a
-/// DirectWrite `IDWriteTextLayout`.
-///
-/// DirectWrite's system font fallback maps emoji-capable symbols (such as `☑`,
-/// `❤`, `☀`, `⚠`, `☺`, `✔`) to `Segoe UI Emoji` even when followed by
-/// `U+FE0E`, and keeps characters present in a UI font (such as `♥`, `▶`, `©`,
-/// `1️⃣`) in that monochrome font even when followed by `U+FE0F`.
-///
-/// Fast-paths immediately with zero allocations or COM calls when `units`
-/// contains neither selector.
+#[derive(Debug)]
+struct PresentationStack(Vec<PresentationFamily>);
+
+impl PresentationStack {
+    fn new(
+        system: &IDWriteFontCollection,
+        custom: Option<&IDWriteFontCollection>,
+        ui: &str,
+        family: Option<&str>,
+        weight: u16,
+        italic: bool,
+    ) -> Self {
+        let names = match family {
+            Some(f) => family_names(f, ui),
+            None => vec![ui.to_owned()],
+        };
+        let find = |name: &str| {
+            if let Some(font) = custom.and_then(|c| find_matching_font(c, name, weight, italic)) {
+                return Some((true, font));
+            }
+            Some((false, find_matching_font(system, name, weight, italic)?))
+        };
+        let families = names
+            .iter()
+            .filter_map(|name| {
+                let (custom, font) = find(name).or_else(|| alias(name).and_then(find))?;
+                Some(PresentationFamily {
+                    name: HSTRING::from(name),
+                    custom,
+                    color: is_font_color(&font),
+                    font,
+                })
+            })
+            .collect();
+        Self(families)
+    }
+
+    fn select(&self, fonts: &mut PresentationFonts, cluster: &[u16]) -> Option<(HSTRING, bool)> {
+        let (end, base) = decode_next_scalar(cluster, 0)?;
+        let cp = u32::from(base);
+        if cluster.get(end) == Some(&VS_TEXT) {
+            let keycap = cluster.last() == Some(&COMBINING_KEYCAP);
+            return fonts.select_symbol(cp, keycap, |cp| {
+                self.0
+                    .iter()
+                    .find(|family| font_has_char(&family.font, cp))
+                    .is_some_and(|family| !family.color)
+            });
+        }
+        let family = self
+            .0
+            .iter()
+            .find(|family| family.color && font_has_char(&family.font, cp));
+        Some(match family {
+            Some(family) => (family.name.clone(), family.custom),
+            None => (fonts.emoji_family.clone(), false),
+        })
+    }
+}
+
+/// Choose one font for a whole cluster, batching adjacent ranges with the same family.
+/// Callers locate the first candidate before resolving fonts.
 fn apply_variation_selectors(
     layout: &IDWriteTextLayout,
     units: &[u16],
-    uses_custom_collection: bool,
-    mut has_non_color_glyph: impl FnMut(u32, u32) -> bool,
+    first: std::ops::Range<usize>,
+    custom: Option<&IDWriteFontCollection>,
+    mut select: impl FnMut(u32, &[u16], &mut PresentationFonts) -> Option<(HSTRING, bool)>,
 ) {
-    if !units.iter().any(|&u| u == VS_TEXT || u == VS_EMOJI) {
-        return;
-    }
-    let factory = crate::gfx::dwrite();
     PRESENTATION_FONTS.with_borrow_mut(|slot| {
-        let fonts = slot.get_or_insert_with(|| PresentationFonts::new(&factory));
-        let Some(fonts) = fonts.as_mut() else {
+        let Some(fonts) = slot.get_or_insert_with(|| PresentationFonts::new(&crate::gfx::dwrite()))
+        else {
             return;
         };
-        let mut i = 0;
-        while i < units.len() {
-            let vs = units[i];
-            if vs != VS_TEXT && vs != VS_EMOJI {
-                i += 1;
-                continue;
+        let set_family = |fonts: &PresentationFonts,
+                          run: std::ops::Range<usize>,
+                          (name, registered): (HSTRING, bool)| {
+            let r = range(run.start as u32, run.end as u32);
+            // SAFETY: the layout and collections are live, and the range is inside the layout.
+            unsafe {
+                if let Some(custom) = custom {
+                    let collection = if registered { custom } else { &fonts.system };
+                    let _ = layout.SetFontCollection(Some(collection), r);
+                }
+                let _ = layout.SetFontFamilyName(&name, r);
             }
-            let Some((base_start, cp)) = decode_prev_scalar(units, i) else {
-                i += 1;
+        };
+        let mut pending = 0..0;
+        let mut selected = None;
+        for run in std::iter::successors(Some(first), |r| next_presentation(units, r.end)) {
+            let Some(family) = select(run.start as u32, &units[run.clone()], fonts) else {
                 continue;
             };
-            let is_keycap = matches!(cp, 0x30..=0x39 | 0x23 | 0x2A)
-                && units.get(i + 1) == Some(&COMBINING_KEYCAP);
-            let cluster_end = if is_keycap { i + 2 } else { i + 1 };
-            if vs == VS_TEXT {
-                let span_covers = if is_keycap {
-                    has_non_color_glyph(base_start as u32, cp)
-                        && has_non_color_glyph(base_start as u32, u32::from(COMBINING_KEYCAP))
-                } else {
-                    has_non_color_glyph(base_start as u32, cp)
-                };
-                let fallback_is_color = !span_covers
-                    && ((is_keycap && fonts.emoji_has_keycap)
-                        || fonts.system_fallback_is_color(cp));
-                if fallback_is_color
-                    && fonts.symbol_font.as_ref().is_some_and(|sym| {
-                        font_has_char(sym, cp)
-                            && (!is_keycap || font_has_char(sym, u32::from(COMBINING_KEYCAP)))
-                    })
-                {
-                    let r = range(base_start as u32, cluster_end as u32);
-                    // SAFETY: COM calls on live layout with a valid range inside `units`.
-                    unsafe {
-                        let _ = layout.SetFontFamilyName(&fonts.symbol_family, r);
-                        if uses_custom_collection {
-                            let _ = layout.SetFontCollection(Some(&fonts.system), r);
-                        }
-                    }
-                }
-                i = cluster_end;
-            } else {
-                let has_color = (is_keycap && fonts.emoji_has_keycap)
-                    || (!is_keycap && fonts.emoji_has_color_glyph(&factory, cp));
-                // Only override the font family when DirectWrite would otherwise
-                // render this cluster in a non-color font (either the span's own
-                // font or a non-color system fallback). Skipping redundant
-                // overrides keeps DirectWrite's layout state identical for runs
-                // it already maps to `Segoe UI Emoji`.
-                let needs_override = has_color
-                    && fonts.emoji_face.is_some()
-                    && (is_keycap
-                        || has_non_color_glyph(base_start as u32, cp)
-                        || !fonts.system_fallback_is_color(cp));
-                if needs_override {
-                    let (run_start, run_end) = expand_zwj(units, base_start, cluster_end);
-                    let r = range(run_start as u32, run_end as u32);
-                    // SAFETY: COM calls on live layout with a valid range inside `units`.
-                    unsafe {
-                        let _ = layout.SetFontFamilyName(&fonts.emoji_family, r);
-                        if uses_custom_collection {
-                            let _ = layout.SetFontCollection(Some(&fonts.system), r);
-                        }
-                    }
-                    i = run_end.max(cluster_end);
-                } else {
-                    i = cluster_end;
-                }
+            if pending.end == run.start && selected.as_ref() == Some(&family) {
+                pending.end = run.end;
+                continue;
             }
+            if let Some(previous) = selected.replace(family) {
+                set_family(fonts, pending, previous);
+            }
+            pending = run;
+        }
+        if let Some(family) = selected {
+            set_family(fonts, pending, family);
         }
     });
 }
 
-/// Applies Unicode variation selectors (`U+FE0E` / `U+FE0F`) to a single-style
-/// DirectWrite layout (canvas text, input placeholders, alert labels).
+/// Applies default emoji presentation and variation selectors to a single-style
+/// DirectWrite layout (input placeholders, alert labels).
 pub(crate) fn apply_variation_selectors_for_family(
     layout: &IDWriteTextLayout,
     units: &[u16],
@@ -945,29 +932,37 @@ pub(crate) fn apply_variation_selectors_for_family(
     weight: u16,
     italic: bool,
 ) {
-    if !units.iter().any(|&u| u == VS_TEXT || u == VS_EMOJI) {
+    apply_single_style(layout, units, family, weight, italic, &OnceCell::new());
+}
+
+fn apply_single_style(
+    layout: &IDWriteTextLayout,
+    units: &[u16],
+    family: Option<&str>,
+    weight: u16,
+    italic: bool,
+    presentation: &OnceCell<PresentationStack>,
+) {
+    let Some(first) = next_presentation(units, 0) else {
         return;
-    }
+    };
     thread_local! {
         static UI: Arc<str> = ui_family();
     }
-    let ui = UI.with(Arc::clone);
-    let factory = crate::gfx::dwrite();
     let custom = custom_collection();
-    let mut system = None;
-    // SAFETY: COM call with a local out value.
-    let _ = unsafe { factory.GetSystemFontCollection(&mut system, false) };
-    apply_variation_selectors(layout, units, custom.is_some(), |_, cp| {
-        family_stack_has_non_color_glyph(
-            system.as_ref(),
-            custom.as_ref(),
-            &ui,
-            family,
-            weight,
-            italic,
-            cp,
-        )
-    });
+    apply_variation_selectors(
+        layout,
+        units,
+        first,
+        custom.as_ref(),
+        |_, cluster, fonts| {
+            let stack = presentation.get_or_init(|| {
+                let ui = UI.with(Arc::clone);
+                PresentationStack::new(&fonts.system, custom.as_ref(), &ui, family, weight, italic)
+            });
+            stack.select(fonts, cluster)
+        },
+    );
 }
 
 /// The metrics of the font of `collection` named `name` nearest to
@@ -1025,7 +1020,7 @@ fn win32_family_name(font: &IDWriteFont) -> Option<String> {
     }
 }
 
-/// A `fontFamily` list resolved for a text input (`<Input>`).
+/// A `fontFamily` list resolved for a text input or canvas.
 pub(crate) struct ResolvedFamily {
     /// The primary family name for DirectWrite `CreateTextFormat`.
     pub(crate) name: HSTRING,
@@ -1040,6 +1035,25 @@ pub(crate) struct ResolvedFamily {
     /// Any remaining installed/registered families in the stack as DirectWrite
     /// fallback (`None`: the system's alone).
     pub(crate) fallback: Option<IDWriteFontFallback>,
+    presentation: OnceCell<PresentationStack>,
+}
+
+impl ResolvedFamily {
+    pub(crate) fn apply_canvas_presentation(
+        &self,
+        layout: &IDWriteTextLayout,
+        units: &[u16],
+        font: &nsh_core::canvas::CanvasFont,
+    ) {
+        apply_single_style(
+            layout,
+            units,
+            font.family.as_deref(),
+            font.weight,
+            font.italic,
+            &self.presentation,
+        );
+    }
 }
 
 /// Builds a DirectWrite fallback chain over `families` followed by the
@@ -1146,6 +1160,7 @@ pub(crate) fn resolve_family(family: Option<&str>, weight: u16, italic: bool) ->
         gdi_custom,
         collection: if is_custom { custom } else { None },
         fallback,
+        presentation: OnceCell::new(),
     }
 }
 
@@ -1369,6 +1384,8 @@ struct Face {
     /// characters the first lacks are taken from before the system's
     /// fallback (`None`: the system's alone).
     fallback: Option<IDWriteFontFallback>,
+    /// Resolve color and coverage only for faces used by presentation clusters.
+    presentation: OnceCell<PresentationStack>,
 }
 
 /// Metrics of a font a run is set in.
@@ -2433,7 +2450,14 @@ impl DWriteTextEngine {
 
     /// The installed family `style` is set in.
     fn face(&self, style: &ResolvedTextStyle) -> Rc<Face> {
-        let custom = self.custom();
+        self.face_in(style, self.custom().as_ref())
+    }
+
+    fn face_in(
+        &self,
+        style: &ResolvedTextStyle,
+        custom: Option<&IDWriteFontCollection>,
+    ) -> Rc<Face> {
         let key = (style.font_family, style.font_weight, style.italic);
         if let Some(face) = self.faces.borrow().get(&key) {
             return face.clone();
@@ -2444,7 +2468,7 @@ impl DWriteTextEngine {
         };
         let (weight, italic) = (style.font_weight, style.italic);
         let find = |name: &str| -> Option<Face> {
-            if let Some(c) = &custom
+            if let Some(c) = custom
                 && let Some(metrics) = find_font(c, name, weight, italic)
             {
                 return Some(Face {
@@ -2452,6 +2476,7 @@ impl DWriteTextEngine {
                     custom: true,
                     metrics,
                     fallback: None,
+                    presentation: OnceCell::new(),
                 });
             }
             let metrics = find_font(self.system.as_ref()?, name, weight, italic)?;
@@ -2460,6 +2485,7 @@ impl DWriteTextEngine {
                 custom: false,
                 metrics,
                 fallback: None,
+                presentation: OnceCell::new(),
             })
         };
         let mut face = names
@@ -2479,6 +2505,7 @@ impl DWriteTextEngine {
                     custom: false,
                     metrics,
                     fallback: None,
+                    presentation: OnceCell::new(),
                 }
             });
         // The list's other families the system has, in order.
@@ -2491,7 +2518,7 @@ impl DWriteTextEngine {
                 others.push((found.name, found.custom));
             }
         }
-        face.fallback = self.fallback(&others, custom.as_ref());
+        face.fallback = self.fallback(&others, custom);
         let face = Rc::new(face);
         self.faces.borrow_mut().insert(key, face.clone());
         face
@@ -2615,6 +2642,17 @@ impl DWriteTextEngine {
                 .CreateTextLayout(block.text, format, UNBOUNDED_WIDTH, UNBOUNDED)
                 .ok()?;
             let spacing: Option<IDWriteTextLayout1> = layout.cast().ok();
+            let set_font_style = |r, style: &ResolvedTextStyle, reset_spacing: bool| {
+                let _ = layout.SetFontSize(style.font_size.0.max(0.1), r);
+                let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT(i32::from(style.font_weight)), r);
+                let _ = layout.SetFontStyle(font_style(style.italic), r);
+                // A zero on the base must also clear spacing set on a later modifier.
+                if (reset_spacing || style.letter_spacing.0 != 0.0)
+                    && let Some(s) = &spacing
+                {
+                    let _ = s.SetCharacterSpacing(0.0, style.letter_spacing.0, 0.0, r);
+                }
+            };
             let apply = |r: DWRITE_TEXT_RANGE, style: &ResolvedTextStyle| {
                 if r.length == 0 {
                     return;
@@ -2630,14 +2668,7 @@ impl DWriteTextEngine {
                     self.system.clone()
                 };
                 let _ = layout.SetFontCollection(collection.as_ref(), r);
-                let _ = layout.SetFontSize(style.font_size.0.max(0.1), r);
-                let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT(i32::from(style.font_weight)), r);
-                let _ = layout.SetFontStyle(font_style(style.italic), r);
-                if style.letter_spacing.0 != 0.0
-                    && let Some(s) = &spacing
-                {
-                    let _ = s.SetCharacterSpacing(0.0, style.letter_spacing.0, 0.0, r);
-                }
+                set_font_style(r, style, false);
                 if (style.font_variant.0 != 0 || style.font_feature_settings != Default::default())
                     && let Some(typography) = self.typography(style)
                 {
@@ -2673,26 +2704,46 @@ impl DWriteTextEngine {
             for (at, object) in block.indents {
                 let _ = layout.SetInlineObject(object, range(*at, *at + 1));
             }
-            if block.text.iter().any(|&u| u == VS_TEXT || u == VS_EMOJI) {
+            if let Some(first) = next_presentation(block.text, 0) {
                 let custom = self.custom();
                 let default = ResolvedTextStyle::default();
-                apply_variation_selectors(&layout, block.text, custom.is_some(), |pos, cp| {
-                    let orig = from_cut(block.pieces, pos);
-                    let style = t
-                        .spans
-                        .get(span_at(&t.spans, orig))
-                        .map_or(&default, |s| &s.style);
-                    let fam = style.font_family.map(|f| f.name());
-                    family_stack_has_non_color_glyph(
-                        self.system.as_ref(),
-                        custom.as_ref(),
-                        &self.ui_family,
-                        fam.as_deref(),
-                        style.font_weight,
-                        style.italic,
-                        cp,
-                    )
-                });
+                let mut pieces = block.pieces;
+                apply_variation_selectors(
+                    &layout,
+                    block.text,
+                    first,
+                    custom.as_ref(),
+                    |pos, cluster, fonts| {
+                        // Clusters arrive in order. Keep the preceding piece for gaps.
+                        while pieces.get(1).is_some_and(|&(_, _, at)| at <= pos) {
+                            pieces = &pieces[1..];
+                        }
+                        let orig = from_cut(pieces, pos);
+                        let (style, remaining) = t
+                            .spans
+                            .get(span_at(&t.spans, orig))
+                            .map_or((&default, 0), |s| (&s.style, s.end.saturating_sub(orig)));
+                        let face = self.face_in(style, custom.as_ref());
+                        let stack = face.presentation.get_or_init(|| {
+                            let family = style.font_family.map(FontFamily::name);
+                            PresentationStack::new(
+                                &fonts.system,
+                                custom.as_ref(),
+                                &self.ui_family,
+                                family.as_deref(),
+                                style.font_weight,
+                                style.italic,
+                            )
+                        });
+                        let family = stack.select(fonts, cluster)?;
+                        let len = cluster.len() as u32;
+                        // A change of metrics inside a cluster breaks DirectWrite ligatures.
+                        if len > remaining && !cluster_has_vs15(cluster, 0) {
+                            set_font_style(range(pos, pos + len), style, true);
+                        }
+                        Some(family)
+                    },
+                );
             }
             Some(layout)
         }
@@ -3827,9 +3878,7 @@ impl DWriteTextEngine {
             grown: None,
         }
     }
-}
 
-impl DWriteTextEngine {
     fn measure_exact(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
         let max_width = max_width.map(|m| m.0);
         p.pending_measure_width.set(max_width.map(width_bits));
@@ -6433,40 +6482,31 @@ mod tests {
         assert!((10.0 * size.height.0 - 227.5).abs() < 0.1, "{size:?}");
     }
 
-    /// Canvas `measure_text` (used by Terminal cell width and box-drawing
-    /// glyph fitting) receives exact fractional DirectWrite advances rather
-    /// than integer-ceiled box widths, while `measure()` still rounds up.
     #[test]
-    fn canvas_measure_line_preserves_fractional_monospace_advances() {
-        let engine = engine();
-        let font = nsh_core::canvas::CanvasFont::parse("13px Consolas").expect("parse font");
-        let ten = nsh_core::canvas::measure_line(&engine, &font, "0000000000").0;
-        let one = nsh_core::canvas::measure_line(&engine, &font, "0").0;
-        let box_draw = nsh_core::canvas::measure_line(&engine, &font, "─").0;
-        let cell = ten / 10.0;
-        assert!(
-            (one * 10.0 - ten).abs() < 0.01,
-            "single-glyph advance {one} should scale linearly with 10-glyph advance {ten}"
-        );
-        assert!(
-            (box_draw - cell).abs() <= cell * 0.01,
-            "box-drawing advance {box_draw} should match monospace cell {cell}"
-        );
+    fn canvas_keeps_directwrite_advances_while_layout_rounds_up() {
+        use nsh_core::canvas::{CanvasFont, measure_line};
 
-        let mut attributed = AttributedText {
-            no_wrap: true,
-            max_lines: 1,
-            ..Default::default()
-        };
-        attributed.push("0", font.text_style());
-        let prepared = engine.prepare(&attributed);
-        let boxed = engine.measure(&prepared, None).width.0;
-        let exact = engine.measure_advance(&prepared).0;
-        assert!(
-            exact < boxed,
-            "13px Consolas advance {exact} should be strictly fractional below ceiled {boxed}"
-        );
-        assert_eq!(boxed, exact.ceil());
+        let engine = engine();
+        let mut font = CanvasFont::default();
+        let mut fractional = false;
+        for size in [12.0, 12.5, 13.0] {
+            font.size = px(size);
+            for sample in ["0", "0 "] {
+                let prepared = engine.prepare(&text(&[(sample, font.text_style())]));
+                let boxed = engine.measure(&prepared, None).width.0;
+                let dwrite = prepared.transient.dwrite.borrow();
+                let metrics = DWriteTextEngine::metrics(&dwrite.as_ref().unwrap().layout);
+                let advance = metrics.widthIncludingTrailingWhitespace;
+                fractional |= advance.fract() != 0.0;
+                assert_eq!(boxed, advance.ceil());
+                let canvas = measure_line(&engine, &font, sample).0;
+                assert!(
+                    (canvas - advance).abs() < 0.001,
+                    "{sample:?} at {size}: {canvas} vs {advance}"
+                );
+            }
+        }
+        assert!(fractional, "the samples must exercise fractional widths");
     }
 
     /// A text's first baseline (what `align-items: baseline` lines it up
@@ -6822,7 +6862,19 @@ mod tests {
         };
         let t = text(&[("Custom fonts", style)]);
         let before = engine.measure(&engine.prepare(&t), None);
+        assert!(engine.face(&style).presentation.get().is_none());
+        let emoji = text(&[("⚽", style)]);
+        let stack_has_registered_font = || {
+            layout_of(&engine, &emoji, None);
+            // Calling face() could clear the cache if a parallel test registered a font.
+            let faces = engine.faces.borrow();
+            let face = &faces[&(style.font_family, style.font_weight, style.italic)];
+            let stack = face.presentation.get().unwrap();
+            stack.0.iter().any(|family| family.custom)
+        };
+        assert!(!stack_has_registered_font());
         engine.register_font(data).expect("registered");
+        assert!(stack_has_registered_font());
         assert!(engine.register_font(b"not a font").is_err());
         let prepared = engine.prepare(&t);
         let after = engine.measure(&prepared, None);
@@ -8037,6 +8089,206 @@ mod tests {
         })
         .join()
         .expect("isolated text selection scoping thread panicked");
+    }
+
+    #[test]
+    fn emoji_prefers_the_first_color_family_in_the_stack() {
+        let mut fonts = PresentationFonts::new(&crate::gfx::dwrite()).unwrap();
+        let mut stack =
+            PresentationStack::new(&fonts.system, None, "Segoe UI Symbol", None, 400, false);
+        let cluster = ['⚽' as u16];
+        assert_eq!(
+            stack.select(&mut fonts, &cluster),
+            Some((HSTRING::from("Segoe UI Emoji"), false))
+        );
+
+        // Give the same color face distinct names so the test needs only one installed emoji font.
+        let font = find_matching_font(&fonts.system, "Segoe UI Emoji", 400, false).unwrap();
+        let family = |name: &str, custom| PresentationFamily {
+            name: HSTRING::from(name),
+            custom,
+            color: is_font_color(&font),
+            font: font.clone(),
+        };
+        stack.0.push(family("First", true));
+        stack.0.push(family("Second", false));
+        assert_eq!(
+            stack.select(&mut fonts, &cluster),
+            Some((HSTRING::from("First"), true))
+        );
+        stack.0.swap(1, 2);
+        assert_eq!(
+            stack.select(&mut fonts, &cluster),
+            Some((HSTRING::from("Second"), false))
+        );
+    }
+
+    #[test]
+    fn emoji_skips_color_families_missing_the_base_character() {
+        let mut fonts = PresentationFonts::new(&crate::gfx::dwrite()).unwrap();
+        let mut stack = PresentationStack::new(&fonts.system, None, "Arial", None, 400, false);
+        let cluster: Vec<_> = "👩‍💻".encode_utf16().collect();
+
+        // Use Arial's coverage to simulate a color font with a limited character set.
+        assert!(!font_has_char(&stack.0[0].font, u32::from('👩')));
+        stack.0[0].color = true;
+        assert_eq!(
+            stack.select(&mut fonts, &cluster),
+            Some((HSTRING::from("Segoe UI Emoji"), false))
+        );
+
+        stack.0.push(PresentationFamily {
+            name: HSTRING::from("Custom Emoji"),
+            custom: true,
+            font: find_matching_font(&fonts.system, "Segoe UI Emoji", 400, false).unwrap(),
+            color: true,
+        });
+        assert_eq!(
+            stack.select(&mut fonts, &cluster),
+            Some((HSTRING::from("Custom Emoji"), true))
+        );
+    }
+
+    #[test]
+    fn emoji_cluster_utf16_stops_before_adjacent_text_and_emoji() {
+        for (input, len, emoji) in [
+            ("⚽A", 1, true),
+            ("⚠\u{FE0E}", 2, false),
+            ("⚠\u{FE0F}", 2, true),
+            ("1", 1, false),
+            ("1\u{FE0F}", 2, true),
+            ("#\u{FE0F}", 2, true),
+            ("*\u{FE0F}", 2, true),
+            ("1\u{FE0F}\u{20E3}", 3, true),
+            ("❤\u{FE0F}\u{200D}🔥", 5, true),
+            ("🇨🇳🇯🇵", 4, true),
+            ("☝🏽中", 3, true),
+            ("😀\u{200D}A", 2, true),
+        ] {
+            let units: Vec<_> = input.encode_utf16().collect();
+            assert_eq!(emoji_cluster_utf16(&units), (len, emoji), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn emoji_scan_preserves_bases_across_block_boundaries() {
+        assert_eq!(next_presentation(&[u16::from(b'a'); 64], 0), None);
+        for cluster in ["1️⃣", "©️", "©︎", "😀", "⚽"] {
+            for start in 63..=65 {
+                let mut units = vec![u16::from(b'a'); start];
+                units.extend(cluster.encode_utf16());
+                let end = units.len();
+                units.extend("中文".encode_utf16());
+                assert_eq!(next_presentation(&units, 0), Some(start..end));
+            }
+        }
+    }
+
+    #[test]
+    fn text_and_canvas_emoji_ranges_leave_surrounding_text_alone() {
+        let engine = engine();
+        let body = "Segoe UI Symbol";
+        let emoji = "Segoe UI Emoji";
+        let style = ResolvedTextStyle {
+            font_family: Some(FontFamily::new(body)),
+            ..plain(24.0)
+        };
+        let samples = [
+            ("1#*", body),
+            ("1\u{FE0F}#\u{FE0F}*\u{FE0F}", emoji),
+            ("A中⚠︎", body),
+            ("⚽", emoji),
+            (" ", body),
+            ("⚠️", emoji),
+            ("\u{200D}B\u{200D}", body),
+            ("1️⃣", emoji),
+            (" ", body),
+            ("#️⃣", emoji),
+            ("⚠︎\u{200D}", body),
+            ("❤️‍🔥", emoji),
+            ("\u{200C}", body),
+            ("1️⃣", emoji),
+            ("\u{034F}", body),
+            ("1️⃣⚽\u{FE00}❤️‍🔥", emoji),
+            (" ", body),
+            ("☝🏽", emoji),
+            (" ", body),
+            ("🇨🇳", emoji),
+            ("文", body),
+            (
+                "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+                emoji,
+            ),
+            ("C", body),
+        ];
+        let sample: String = samples.iter().map(|(s, _)| *s).collect();
+        let attributed = text(&[(&sample, style)]);
+        let prepared = engine.prepare(&attributed);
+        assert!(engine.ensure_dwrite(&prepared));
+        let state = prepared.transient.dwrite.borrow();
+        let text_layout = &state.as_ref().unwrap().layout;
+        let units = prepared.laid();
+        let format = engine.format(&attributed, false).unwrap();
+        // SAFETY: the format and UTF-16 buffer are live for the call.
+        let layout = unsafe {
+            engine
+                .factory
+                .CreateTextLayout(units, &format, 500.0, 100.0)
+        }
+        .unwrap();
+        apply_variation_selectors_for_family(&layout, units, Some(body), 400, false);
+
+        for layout in [text_layout, &layout] {
+            let mut at = 0;
+            for (s, family) in samples {
+                let mut name = [0; 64];
+                let mut run = DWRITE_TEXT_RANGE::default();
+                // SAFETY: the offset is in the layout and both outputs are writable.
+                unsafe { layout.GetFontFamilyName(at, &mut name, Some(&mut run)) }.unwrap();
+                let end = name.iter().position(|&u| u == 0).unwrap();
+                assert_eq!(String::from_utf16_lossy(&name[..end]), family, "{s:?}");
+                assert_eq!(run.startPosition, at, "{s:?}");
+                // DirectWrite extends the final default format to the end of its index space.
+                let len = run.length.min(units.len() as u32 - at);
+                assert_eq!(len, s.encode_utf16().count() as u32, "{s:?}");
+                at += len;
+            }
+        }
+    }
+
+    #[test]
+    fn text_shapes_emoji_using_the_base_span() {
+        let engine = engine();
+        let symbol = ResolvedTextStyle {
+            font_family: Some(FontFamily::new("Segoe UI Symbol")),
+            ..plain(24.0)
+        };
+        let suffix = ResolvedTextStyle {
+            font_family: Some(FontFamily::new("Segoe UI Emoji")),
+            font_weight: 700,
+            font_size: px(32.0),
+            ..symbol
+        };
+        let spaced = ResolvedTextStyle {
+            letter_spacing: px(3.0),
+            ..symbol
+        };
+        for (left, right, style) in [
+            ("⚽", "", symbol),
+            ("🃏", "", symbol),
+            ("1", "\u{FE0F}\u{20E3}", suffix),
+            ("❤", "\u{FE0F}\u{200D}🔥", suffix),
+            ("👩", "\u{200D}💻", suffix),
+            ("☝", "🏽", spaced),
+        ] {
+            let t = text(&[(left, symbol), (right, style)]);
+            let (_, layout) = layout_of(&engine, &t, None);
+            let runs = &layout.downcast::<WinLayout>().unwrap().runs;
+            assert_eq!(runs.len(), 1, "{left}{right}");
+            assert_eq!(runs[0].glyphs.len(), 1, "{left}{right}");
+            assert!(runs[0].layers.is_some(), "{left}{right}");
+            assert_eq!(runs[0].font.size, symbol.font_size.0);
+        }
     }
 
     #[test]

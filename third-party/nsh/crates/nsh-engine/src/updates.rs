@@ -366,10 +366,35 @@ fn open(
     let bytes =
         std::fs::read(path).map_err(|e| Refused::Invalid(format!("{}: {e}", path.display())))?;
     // The header's claims are checked before anything is extracted.
-    let package = trust
-        .verify(&bytes, crate::BYTECODE_VERSION)
-        .map_err(|e| Refused::Invalid(e.to_string()))?;
+    let package = match trust.verify(&bytes, crate::BYTECODE_VERSION) {
+        Ok(package) => package,
+        Err(err @ nsh_package::Error::RuntimeTooOld { .. }) => {
+            // `TrustStore::verify` already verified the root certificate,
+            // release-key revocation, package signature, and app/time coverage
+            // before returning `RuntimeTooOld`. Still refuse packages that
+            // could never run for this app on a newer runtime as `Invalid`.
+            let header = nsh_package::verify_signature(&bytes)
+                .map_err(|e| Refused::Invalid(e.to_string()))?;
+            check_app(header.app(), shipped).map_err(Refused::Invalid)?;
+            check_not_extension(header.app(), header.extension()).map_err(Refused::Invalid)?;
+            if let Some(accepted) = trust.accepted_build(&header.app().id)
+                && header.app().build < accepted
+            {
+                return Err(Refused::Invalid(
+                    nsh_package::Error::Rollback {
+                        app: header.app().id.clone(),
+                        build: header.app().build,
+                        accepted,
+                    }
+                    .to_string(),
+                ));
+            }
+            return Err(Refused::Incompatible(err.to_string()));
+        }
+        Err(err) => return Err(Refused::Invalid(err.to_string())),
+    };
     check_app(&package.app, shipped).map_err(Refused::Invalid)?;
+    check_not_extension(&package.app, package.extension.as_ref()).map_err(Refused::Invalid)?;
     crate::runs_on(&package, host).map_err(|e| Refused::Incompatible(e.to_string()))?;
     crate::unpack_verified_package(package, packages).map_err(Refused::Invalid)
 }
@@ -382,6 +407,19 @@ fn check_app(app: &nsh_package::App, shipped: &Shipped) -> Result<(), String> {
         return Err(format!(
             "its build {} is not newer than the app's {}",
             app.build, shipped.build
+        ));
+    }
+    Ok(())
+}
+
+fn check_not_extension(
+    app: &nsh_package::App,
+    extension: Option<&nsh_package::Extension>,
+) -> Result<(), String> {
+    if let Some(extension) = extension {
+        return Err(format!(
+            "{} is an extension of {}, not an app",
+            app.id, extension.host
         ));
     }
     Ok(())
@@ -1172,6 +1210,56 @@ mod tests {
                 roots: vec![self.root.public()],
             }
         }
+
+        /// Build 3 of [`ID`] needing runtime `999.0.0`, re-signed with this
+        /// key and `cert`. `nsh_package::build` refuses a `min_runtime` newer
+        /// than this runtime, so we start from a minimal self-signed template
+        /// (whose signature and hashes `nsh_package::resign` verifies before
+        /// re-signing it with `self.release` and `cert`).
+        fn future_runtime_package(&self, cert: &Certificate) -> Vec<u8> {
+            nsh_package::resign(&future_runtime_template(false), &self.release, cert).unwrap()
+        }
+
+        /// Same as [`Self::future_runtime_package`], but marked as an extension
+        /// package (`extension` + `critical: ["extension"]`).
+        fn future_runtime_extension(&self, cert: &Certificate) -> Vec<u8> {
+            nsh_package::resign(&future_runtime_template(true), &self.release, cert).unwrap()
+        }
+    }
+
+    /// Minimal self-signed `.nshpkg` (build 3 of `com.example.app`, source `"1"`,
+    /// `minRuntime: "999.0.0"`) signed by a throwaway test key that no test root
+    /// trusts. Callers re-sign it via `nsh_package::resign` for a trusted key,
+    /// or use it directly as an untrusted package.
+    fn future_runtime_template(extension: bool) -> Vec<u8> {
+        const APP_HEADER: &[u8] = br#"{"app":{"id":"com.example.app","name":"App","version":"1.0.3","build":3},"capabilities":null,"bytecodeVersion":"","minRuntime":"999.0.0","createdAt":1,"certificate":{"body":"eyJmb3JtYXQiOjEsImtleSI6IjZrcHNZK0tjVWdxKzlWQjdFeTdGK1pWSGRxNit2bnVTUWg3cWFSUkcwaXc9Iiwibm90QmVmb3JlIjowLCJub3RBZnRlciI6MTg0NDY3NDQwNzM3MDk1NTE2MTUsImFwcHMiOlsiKiJdfQ==","signer":"fe812c12f3ab4ce6","signature":"fCie+6w7WlVEQNHvNaOZU0UXiMBdPBmwtqmdU5L+mHmBi7t+c8hAXUJDe4VF+Lr+1udMlez0N66mg58VbbbWCg=="},"files":[{"path":"bundle.js","kind":"source","offset":0,"size":1,"sha256":"6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"}]}"#;
+        const APP_SIG: [u8; 64] = [
+            240, 115, 155, 170, 208, 73, 110, 195, 160, 191, 194, 103, 62, 119, 31, 16, 55, 29,
+            241, 163, 108, 76, 39, 196, 204, 229, 90, 247, 175, 62, 27, 164, 229, 196, 39, 167, 92,
+            131, 5, 18, 203, 19, 97, 43, 46, 223, 21, 11, 48, 228, 156, 152, 148, 36, 40, 226, 240,
+            63, 1, 151, 148, 142, 224, 14,
+        ];
+        const EXT_HEADER: &[u8] = br#"{"app":{"id":"com.example.app","name":"App","version":"1.0.3","build":3},"capabilities":null,"bytecodeVersion":"","minRuntime":"999.0.0","createdAt":1,"certificate":{"body":"eyJmb3JtYXQiOjEsImtleSI6IjZrcHNZK0tjVWdxKzlWQjdFeTdGK1pWSGRxNit2bnVTUWg3cWFSUkcwaXc9Iiwibm90QmVmb3JlIjowLCJub3RBZnRlciI6MTg0NDY3NDQwNzM3MDk1NTE2MTUsImFwcHMiOlsiKiJdfQ==","signer":"fe812c12f3ab4ce6","signature":"fCie+6w7WlVEQNHvNaOZU0UXiMBdPBmwtqmdU5L+mHmBi7t+c8hAXUJDe4VF+Lr+1udMlez0N66mg58VbbbWCg=="},"files":[{"path":"bundle.js","kind":"source","offset":0,"size":1,"sha256":"6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"}],"extension":{"host":"com.example.app","api":"1.2"},"critical":["extension"]}"#;
+        const EXT_SIG: [u8; 64] = [
+            151, 245, 176, 144, 132, 49, 82, 42, 227, 184, 87, 28, 7, 160, 194, 52, 181, 85, 108,
+            99, 140, 9, 176, 52, 149, 146, 6, 128, 148, 138, 207, 15, 153, 74, 252, 71, 138, 149,
+            177, 212, 228, 165, 177, 248, 128, 132, 90, 245, 136, 181, 90, 231, 232, 77, 197, 103,
+            69, 15, 217, 129, 89, 207, 229, 7,
+        ];
+        let (header, sig) = if extension {
+            (EXT_HEADER, &EXT_SIG)
+        } else {
+            (APP_HEADER, &APP_SIG)
+        };
+        let mut out = Vec::with_capacity(12 + header.len() + 1 + 64);
+        out.extend_from_slice(b"NSHP");
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        out.extend_from_slice(header);
+        out.extend_from_slice(b"1");
+        out.extend_from_slice(sig);
+        out
     }
 
     fn temp(name: &str) -> PathBuf {
@@ -1254,6 +1342,165 @@ mod tests {
             chosen_build(&choose(&dir, &keys.shipped(1), &acme_host())),
             Some(2)
         );
+    }
+
+    #[test]
+    fn a_package_for_a_newer_runtime_waits_and_falls_back_cleanly() {
+        let keys = Keys::new();
+        let future = keys.future_runtime_package(&keys.cert);
+
+        // Sanity-check that verification stops specifically at `RuntimeTooOld`.
+        let dir = temp("runtime-too-old-next-with-current");
+        let trust = keys.shipped(1).trust(&dir).unwrap();
+        assert!(matches!(
+            trust.verify(&future, crate::BYTECODE_VERSION),
+            Err(nsh_package::Error::RuntimeTooOld { ref needs, .. }) if needs == "999.0.0"
+        ));
+
+        // With `current.nshpkg` installed: `next.nshpkg` is kept on disk and
+        // `current.nshpkg` runs instead.
+        put(&dir, CURRENT, &keys.package(ID, 2));
+        put(&dir, NEXT, &future);
+        let chosen = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        assert_eq!(chosen.loaded.app.build, 2);
+        assert!(chosen.trial.is_none());
+        assert!(dir.join(NEXT).exists() && !dir.join(TRYING).exists());
+
+        // Without `current.nshpkg`: `next.nshpkg` stays on disk and launch
+        // falls back cleanly to the shipped bundle.
+        let dir = temp("runtime-too-old-next-only");
+        put(&dir, NEXT, &future);
+        assert!(choose(&dir, &keys.shipped(1), &any_host()).is_none());
+        assert!(dir.join(NEXT).exists() && !dir.join(TRYING).exists());
+
+        // An installed `current.nshpkg` needing a newer runtime stays on disk
+        // (even once its own build 3 was accepted) and launch falls back to the
+        // shipped bundle.
+        let dir = temp("runtime-too-old-current");
+        let mut store = keys.shipped(1).trust(&dir).unwrap();
+        let accepted = store
+            .verify(&keys.package(ID, 3), crate::BYTECODE_VERSION)
+            .unwrap();
+        store.accept(&accepted).unwrap();
+        put(&dir, CURRENT, &future);
+        assert!(choose(&dir, &keys.shipped(1), &any_host()).is_none());
+        assert!(dir.join(CURRENT).exists());
+    }
+
+    #[test]
+    fn a_newer_runtime_package_that_is_foreign_old_rolled_back_or_an_extension_is_deleted() {
+        let keys = Keys::new();
+        let wildcard = certify(
+            &keys.root,
+            &keys.release.public(),
+            &["*".into()],
+            0,
+            u64::MAX,
+        );
+        let future = keys.future_runtime_package(&wildcard);
+
+        // Foreign app: trusted signature + `RuntimeTooOld`, but wrong app id.
+        let dir = temp("runtime-too-old-foreign");
+        let foreign_shipped = Shipped {
+            app_id: "com.example.other".into(),
+            build: 1,
+            roots: vec![keys.root.public()],
+        };
+        assert!(matches!(
+            foreign_shipped
+                .trust(&dir)
+                .unwrap()
+                .verify(&future, crate::BYTECODE_VERSION),
+            Err(nsh_package::Error::RuntimeTooOld { .. })
+        ));
+        put(&dir, NEXT, &future);
+        assert!(choose(&dir, &foreign_shipped, &any_host()).is_none());
+        assert!(!dir.join(NEXT).exists());
+
+        // Same or older build than the shipped app (build 3 vs shipped 3 / 4).
+        for shipped_build in [3, 4] {
+            let dir = temp(&format!("runtime-too-old-shipped-{shipped_build}"));
+            put(&dir, NEXT, &future);
+            assert!(choose(&dir, &keys.shipped(shipped_build), &any_host()).is_none());
+            assert!(!dir.join(NEXT).exists(), "shipped build {shipped_build}");
+        }
+
+        // Older than an already-accepted build (build 3 < accepted 4).
+        let dir = temp("runtime-too-old-rollback");
+        put(&dir, NEXT, &keys.package(ID, 4));
+        choose(&dir, &keys.shipped(1), &any_host())
+            .unwrap()
+            .trial
+            .unwrap()
+            .healthy();
+        put(&dir, NEXT, &future);
+        assert_eq!(
+            chosen_build(&choose(&dir, &keys.shipped(1), &any_host())),
+            Some(4)
+        );
+        assert!(!dir.join(NEXT).exists());
+
+        // Extension package with `RuntimeTooOld` is not an app package.
+        let dir = temp("runtime-too-old-extension");
+        let future_ext = keys.future_runtime_extension(&wildcard);
+        put(&dir, NEXT, &future_ext);
+        let err = open(
+            &keys.shipped(1).trust(&dir).unwrap(),
+            &dir.join(NEXT),
+            &dir.join(PACKAGES),
+            &keys.shipped(1),
+            &any_host(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Refused::Invalid(ref m) if m.contains("extension")),
+            "{err}"
+        );
+        assert!(choose(&dir, &keys.shipped(1), &any_host()).is_none());
+        assert!(!dir.join(NEXT).exists());
+    }
+
+    #[test]
+    fn an_untrusted_or_tampered_package_for_a_newer_runtime_is_deleted() {
+        let keys = Keys::new();
+        let future = keys.future_runtime_package(&keys.cert);
+
+        // Signed by an untrusted root (template's own self-signed key, and another Keys).
+        let untrusted_resigned = {
+            let other = Keys::new();
+            other.future_runtime_package(&other.cert)
+        };
+        let mut tampered = future.clone();
+        let at = tampered.len() / 2;
+        tampered[at] ^= 1;
+
+        // Valid package whose header `minRuntime` was tampered without re-signing.
+        let mut forged_min_runtime = keys.package(ID, 3);
+        let header_len = u32::from_le_bytes(forged_min_runtime[8..12].try_into().unwrap()) as usize;
+        let mut header: serde_json::Value =
+            serde_json::from_slice(&forged_min_runtime[12..12 + header_len]).unwrap();
+        header["minRuntime"] = "999.0.0".into();
+        let new_header = serde_json::to_vec(&header).unwrap();
+        let mut rebuilt = forged_min_runtime[..8].to_vec();
+        rebuilt.extend_from_slice(&(new_header.len() as u32).to_le_bytes());
+        rebuilt.extend_from_slice(&new_header);
+        rebuilt.extend_from_slice(&forged_min_runtime[12 + header_len..]);
+        forged_min_runtime = rebuilt;
+
+        for (name, bytes) in [
+            ("untrusted-template", future_runtime_template(false)),
+            ("untrusted-root", untrusted_resigned),
+            ("tampered-future", tampered),
+            ("forged-min-runtime", forged_min_runtime),
+        ] {
+            let dir = temp(name);
+            put(&dir, NEXT, &bytes);
+            assert!(
+                choose(&dir, &keys.shipped(1), &any_host()).is_none(),
+                "{name}"
+            );
+            assert!(!dir.join(NEXT).exists(), "{name}");
+        }
     }
 
     #[test]

@@ -15,7 +15,8 @@ gives you the state and the actions. It updates the whole app; to update only a 
 | Platform | What it does |
 | --- | --- |
 | macOS, Windows, Linux | Checks, downloads, replaces the app and restarts it |
-| iOS, Android | Checks, and gives you the link to send the user to |
+| Android (direct `.apk`) | Checks, downloads and verifies the APK, and launches Android's system package installer |
+| iOS, Android (Play Store `.aab` / `--link`) | Checks, and gives you the link to send the user to |
 | Web | Nothing to do: a deploy updates the app, `checkForUpdate` resolves `null` |
 | Every native platform | Runs a newer TSX release as a signed package ([OTA updates](#ota-updates)) |
 
@@ -91,14 +92,18 @@ if (update?.canInstall) {
 }
 ```
 
-`update` has `version`, `notes`, `url` and `canInstall`. `canInstall` is false on iOS and Android, and on the desktop when
-the app is installed where the user cannot write, such as by a system package. In a development run `checkForUpdate`
-resolves `null`.
+`update` has `version`, `notes`, `url` and `canInstall`. `canInstall` is true for packaged desktop apps installed where the
+user can write and for direct Android `.apk` builds when the manifest offers a verified APK (`sha256`). It is false on
+iOS, in Android Play Store `.aab` builds (which omit both `REQUEST_INSTALL_PACKAGES` and `UpdateApkProvider` and select
+only a store `--link` under `"android"`), when the manifest entry is a store `--link`, and on the desktop under a directory
+only the system writes (such as a system package). In a development run `checkForUpdate` resolves `null`.
 
-`installAndRestart` restarts the app as `Application.restart()` does: this run quits as when the user quits it, and
-the new version starts once it has exited. If it fails, the app stays as it was. To install without interrupting the
-user, call `installOnQuit()` instead: the update is checked now and replaces the app when it quits, and the next start
-opens the new version. The
+On the desktop, `installAndRestart` restarts the app as `Application.restart()` does: this run quits as when the user
+quits it, and the new version starts once it has exited. On Android, `installAndRestart` checks the "Install unknown
+apps" permission (opening system settings to grant it if needed) and launches Android's package installer for the
+verified APK. If installation fails or the user cancels, the app stays as it was. On the desktop, call `installOnQuit()`
+to install without interrupting the user: the update is checked now and replaces the app when it quits, and the next
+start opens the new version. The
 [nsh/updater reference](../modules/nsh-updater.md) has every function, its errors and the `nsh.json` keys.
 
 ## Publish a release
@@ -110,13 +115,22 @@ opens the new version. The
 nsh package --target linux   # My-App-1.3.0-linux-x86_64.tar.gz
 nsh package --target macos --sign "Developer ID Application: …"  # My-App-1.3.0-macos-aarch64.tar.gz
 nsh package --target windows # My-App-1.3.0-windows-x86_64.zip
+nsh package --target android --keystore release.jks --key-alias upload  # My-App-1.3.0-android-aarch64.apk, My-App-1.3.0-android-arm.apk
 
-nsh update-manifest *.tar.gz *.zip \
+nsh update-manifest My-App-1.3.0-*.tar.gz My-App-1.3.0-*.zip My-App-1.3.0-*.apk \
   --notes CHANGES.md \
   --key keys/update.secret \
   --base-url "https://github.com/<owner>/<repo>/releases/download/<tag>" \
-  --link ios=https://apps.apple.com/app/id000000000
+  --link ios=https://apps.apple.com/app/id000000000 \
+  --link android=https://play.google.com/store/apps/details?id=com.example.app
 ```
+
+For Android direct APK releases, sign every release with the same `--keystore` and `--key-alias` so Android accepts the
+upgrade over the installed app. `nsh package --target android` writes one versioned update APK per ABI included in the
+build (`"android-aarch64"` for `arm64-v8a`, `"android-arm"` for `armeabi-v7a`, `"android-x86_64"` for `x86_64`), so an
+ARM-only APK is never offered to `x86_64` devices and can coexist with `--link android=<Play Store URL>` in the same
+manifest. Google Play `.aab` builds (`--format aab`) omit `REQUEST_INSTALL_PACKAGES` and `UpdateApkProvider`, so they
+never attempt in-app APK installation and select only the `"android"` store link.
 
 Upload the archives, `latest.json` and `latest.json.sig` (with `--key`) as assets of the GitHub Release, or to your host
 next to each other. A release marked as a draft or prerelease on GitHub is not offered.

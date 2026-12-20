@@ -2842,42 +2842,17 @@ pub(crate) fn clipboard_has_text() -> bool {
     unsafe { IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)) }.is_ok()
 }
 
-/// True when the clipboard has copied files (`CF_HDROP`).
-pub(crate) fn clipboard_has_files() -> bool {
+/// Whether the input can insert text or report a non-text paste to its listener.
+pub(crate) fn clipboard_has_paste_payload(listens: bool) -> bool {
     use windows::Win32::System::{DataExchange::IsClipboardFormatAvailable, Ole::CF_HDROP};
-    // SAFETY: a plain query.
-    unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP.0)) }.is_ok()
-}
 
-/// True when the clipboard has an HTML fragment (`HTML Format`).
-pub(crate) fn clipboard_has_html() -> bool {
-    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
-    let format = html_format();
-    // SAFETY: a plain query for the registered format.
-    format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok()
-}
-
-fn paste_available(
-    listens_paste: bool,
-    has_text: impl FnOnce() -> bool,
-    has_image: impl FnOnce() -> bool,
-    has_files: impl FnOnce() -> bool,
-    has_html: impl FnOnce() -> bool,
-) -> bool {
-    has_text() || (listens_paste && (has_image() || has_files() || has_html()))
-}
-
-/// True when the clipboard holds a format that a text input can paste
-/// (plain text, or — when `onPaste` is attached — an image, copied files,
-/// or HTML).
-pub(crate) fn clipboard_has_paste_payload(listens_paste: bool) -> bool {
-    paste_available(
-        listens_paste,
-        clipboard_has_text,
-        clipboard_has_image,
-        clipboard_has_files,
-        clipboard_has_html,
-    )
+    // SAFETY: plain format queries without opening the clipboard.
+    let available = |format| format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok();
+    clipboard_has_text()
+        || (listens
+            && (available(u32::from(CF_HDROP.0))
+                || available(html_format())
+                || clipboard_has_image()))
 }
 
 #[cfg(test)]
@@ -3078,7 +3053,7 @@ mod tests {
         (hwnd, owner, text)
     }
 
-    /// The three writes share the one system clipboard, so one test makes
+    /// The writes share the one system clipboard, so one test makes
     /// them in turn.
     #[test]
     fn what_a_window_puts_on_the_clipboard_is_owned_by_it() {
@@ -3094,6 +3069,28 @@ mod tests {
         let (hwnd, owner, _) =
             owner_after(|hwnd| set_clipboard_bytes(hwnd, png_format(), b"\x89PNG"));
         assert_eq!(owner, hwnd, "image");
+
+        owner_after(|hwnd| {
+            let html = clipboard::cf_html("<b>hello</b>");
+            assert!(set_clipboard_bytes(hwnd, html_format(), html.as_bytes()));
+            assert!(!clipboard_has_paste_payload(false));
+            assert!(clipboard_has_paste_payload(true));
+            assert_eq!(clipboard_html().as_deref(), Some("<b>hello</b>"));
+
+            // DROPFILES with a wide, double-NUL-terminated path list.
+            let mut drop = vec![0u8; 20];
+            drop[0] = 20;
+            drop[16] = 1;
+            drop.extend("C:\\test.txt\0\0".encode_utf16().flat_map(u16::to_le_bytes));
+            let files = u32::from(windows::Win32::System::Ole::CF_HDROP.0);
+            assert!(set_clipboard_bytes(hwnd, files, &drop));
+            assert!(!clipboard_has_paste_payload(false));
+            assert!(clipboard_has_paste_payload(true));
+            assert_eq!(clipboard_paste_files().0, ["file:///C:/test.txt"]);
+
+            assert!(set_clipboard_text(hwnd, "hello"));
+            clipboard_has_paste_payload(false)
+        });
     }
 
     /// Text 8 points per character, 20 points per line.
@@ -3423,54 +3420,6 @@ mod tests {
         })
         .join()
         .expect("worker thread completed");
-    }
-
-    #[test]
-    fn paste_availability_enables_files_and_html_when_on_paste_is_attached() {
-        // Plain text always enables Paste regardless of onPaste.
-        assert!(paste_available(
-            false,
-            || true,
-            || false,
-            || false,
-            || false
-        ));
-        assert!(paste_available(true, || true, || false, || false, || false));
-
-        // Without onPaste, non-text formats do not enable Paste.
-        assert!(!paste_available(
-            false,
-            || false,
-            || true,
-            || false,
-            || false
-        ));
-        assert!(!paste_available(
-            false,
-            || false,
-            || false,
-            || true,
-            || false
-        ));
-        assert!(!paste_available(
-            false,
-            || false,
-            || false,
-            || false,
-            || true
-        ));
-
-        // With onPaste attached, image, CF_HDROP files, and HTML all enable Paste.
-        assert!(paste_available(true, || false, || true, || false, || false));
-        assert!(paste_available(true, || false, || false, || true, || false));
-        assert!(paste_available(true, || false, || false, || false, || true));
-        assert!(!paste_available(
-            true,
-            || false,
-            || false,
-            || false,
-            || false
-        ));
     }
 
     #[test]

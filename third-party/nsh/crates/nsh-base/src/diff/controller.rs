@@ -52,7 +52,7 @@ pub(crate) struct Side {
     /// A patch's numbering: `(first line in the text, its number in the
     /// file)` of each hunk, in order. Empty: line `i` is number `i + 1`.
     numbers: Vec<(usize, usize)>,
-    /// A patch's files' lines, each highlighted on its own (`files.rs`);
+    /// A patch's hunks' lines, each hunk highlighted on its own (`files.rs`);
     /// empty: `highlighter` highlights the whole text.
     pub(crate) segments: Vec<Segment>,
     /// The app's decorations on this side, a piece per line

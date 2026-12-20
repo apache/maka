@@ -2683,6 +2683,8 @@ fn package_android(
     let app_dir = config_dir.as_path();
     let res = Some(app_dir.join("android").join("res")).filter(|dir| dir.is_dir());
     let library_cache = app_dir.join(".nsh/android/libraries");
+    let android_app_updater =
+        options.format == crate::android::Format::Apk && crate::updater::has_app_updater(config);
     let step = ui::Step::start(format!("packaging {}", ui::path(&apk_path)));
     android::build(
         &sdk,
@@ -2703,6 +2705,7 @@ fn package_android(
             notifications: config.notifications(),
             microphone: config.web_media("microphone"),
             camera: config.web_media("camera"),
+            request_install_packages: android_app_updater,
             libraries: &config.android.libraries,
             library_cache: &library_cache,
             manifest_placeholders: Some(&config.android.manifest_placeholders),
@@ -2727,6 +2730,11 @@ fn package_android(
         options.format,
         &apk_path,
     )?;
+    if android_app_updater {
+        for platform in crate::updater::android_update_platforms(&abis) {
+            crate::updater::copy_archive(config, name, platform, &apk_path, options.out)?;
+        }
+    }
     step.done(format!(
         "packaged {} {}",
         ui::path(&apk_path),
@@ -2742,6 +2750,7 @@ fn package_android(
             &["-r"],
             android::AppData::Kept,
         )?;
+        android::wake_for_run(&sdk, &serial)?;
         android::adb(
             &sdk,
             &serial,
@@ -5124,9 +5133,9 @@ mod tests {
         let error = min(serde_json::json!({ "android": { "minSdk": 21 } })).unwrap_err();
         assert!(error.contains("below the minimum, 26"), "{error}");
         // No higher than the level the app targets, the default one too.
-        let error = min(serde_json::json!({ "android": { "minSdk": 36 } })).unwrap_err();
+        let error = min(serde_json::json!({ "android": { "minSdk": 37 } })).unwrap_err();
         assert!(
-            error.contains("above the level the app targets, 35: set android.targetSdk to 36"),
+            error.contains("above the level the app targets, 36: set android.targetSdk to 37"),
             "{error}"
         );
         assert_eq!(

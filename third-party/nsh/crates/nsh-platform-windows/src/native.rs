@@ -674,6 +674,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             parent: Cell::new(None),
             placement: Placement::default(),
             composes: Cell::new(false),
+            closed: Cell::new(false),
             fallback_owners: RefCell::new(Vec::new()),
             last_visual_origin: RefCell::new(None),
             composed: RefCell::new(None),
@@ -761,6 +762,9 @@ pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) 
         surface: surface.key(),
         ui: surface.ui_thread(),
     });
+    if item.closed.get() {
+        return;
+    }
     if let Some(hwnd) = made.window() {
         // A child of the window its view shows in (it moves with the view
         // to another window, [`ComponentItem::placed_in`]).
@@ -787,14 +791,16 @@ pub(crate) fn component_props(
         return;
     };
     // Taken out while the app's code runs, so it may reach the surface.
-    let Some(mut component) = item.component.borrow_mut().take() else {
-        return;
-    };
-    for (name, value) in props {
-        component.set_prop(name, value.as_ref());
+    if item
+        .with_component(|component| {
+            for (name, value) in props {
+                component.set_prop(name, value.as_ref());
+            }
+        })
+        .is_some()
+    {
+        view.changed();
     }
-    *item.component.borrow_mut() = Some(component);
-    view.changed();
 }
 
 /// A command for a web view, video or component.
@@ -815,11 +821,7 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         #[cfg(feature = "webview")]
         (Some(HostRef::Web(web)), _) => web.command(command),
         (Some(HostRef::Component(item)), Command::Native { name, args }) => {
-            let Some(mut component) = item.component.borrow_mut().take() else {
-                return;
-            };
-            component.command(name, args);
-            *item.component.borrow_mut() = Some(component);
+            item.with_component(|component| component.command(name, args));
         }
         _ => {}
     }
@@ -873,34 +875,26 @@ pub(crate) fn component_at(surface: &Surface, owner: HWND, at: POINT) -> Option<
     })
 }
 
-fn keyboard_hwnd(surface: &Surface, window: NodeId) -> Option<HWND> {
+/// Return the keyboard to a windowless field, dialog or modal only when
+/// a hosted child of its own window has it.
+pub(crate) fn take_keyboard(surface: &Surface, window: NodeId) {
     let hwnd = if window == nsh_core::ROOT_ID {
         surface.hwnd()
+    } else if let Some(hwnd) = crate::app_window::hwnd_of(surface, window) {
+        hwnd
     } else {
-        crate::app_window::hwnd_of(surface, window)?
-    };
-    (!hwnd.is_invalid()).then_some(hwnd)
-}
-
-#[cfg(test)]
-fn keyboard_target(surface: &Surface, window: NodeId, focus: HWND) -> Option<HWND> {
-    let hwnd = keyboard_hwnd(surface, window)?;
-    if focus.is_invalid() || focus == hwnd {
-        return None;
-    }
-    // SAFETY: plain window-hierarchy query on live windows of this thread.
-    unsafe { IsChild(hwnd, focus).as_bool() }.then_some(hwnd)
-}
-
-/// Content that takes the keyboard (a dialog, a modal) comes over the
-/// views of `window`: a hosted page or native component inside that window
-/// that had the focus gives it back to `window`'s HWND, as a web view
-/// resigns first responder when something is presented over it.
-pub(crate) fn take_keyboard(surface: &Surface, window: NodeId) {
-    let Some(hwnd) = keyboard_hwnd(surface, window) else {
         return;
     };
-    crate::window::reclaim_keyboard(hwnd);
+    // SAFETY: plain calls on windows of this thread.
+    unsafe {
+        let focus = GetFocus();
+        if hwnd.is_invalid() || focus.is_invalid() || focus == hwnd {
+            return;
+        }
+        if IsChild(hwnd, focus).as_bool() {
+            let _ = SetFocus(Some(hwnd));
+        }
+    }
 }
 
 /// Notifies visible WebView2 controllers hosted in `hwnd` that their host
@@ -976,15 +970,11 @@ pub(crate) fn component_animated(
             continue;
         };
         // Taken out while the app's code runs, so it may reach the surface.
-        let Some(mut component) = item.component.borrow_mut().take() else {
-            continue;
-        };
-        match value {
+        item.with_component(|component| match value {
             AnimatedPropValue::Number(n) => component.set_animated_number(&name, n),
             AnimatedPropValue::Color(argb) => component.set_animated_color(&name, argb),
             _ => {}
-        }
-        *item.component.borrow_mut() = Some(component);
+        });
     }
 }
 
@@ -1038,6 +1028,9 @@ struct ComponentItem {
     placement: Placement,
     /// The component brings a visual ([`NativeComponent::composed`]).
     composes: Cell<bool>,
+    /// Set by [`Self::close`]; prevents an in-flight callback from restoring a
+    /// component that was closed re-entrantly.
+    closed: Cell<bool>,
     /// Windows where composition failed, `visual()` returned `None`, or the
     /// component returned a cached visual belonging to another window: those
     /// windows fall back to `draw()` without losing an earlier window's binding
@@ -1054,11 +1047,43 @@ struct ComponentItem {
 }
 
 impl ComponentItem {
+    /// Takes the component out while `f` runs so re-entrant callbacks cannot
+    /// double-borrow `self.component`; drops it on return if [`Self::close`]
+    /// ran meanwhile.
+    fn with_component<R>(&self, f: impl FnOnce(&mut dyn NativeComponent) -> R) -> Option<R> {
+        let mut slot = self.component.try_borrow_mut().ok()?;
+        let mut component = slot.take()?;
+        drop(slot);
+        let result = f(component.as_mut());
+        if !self.closed.get() {
+            *self.component.borrow_mut() = Some(component);
+        }
+        Some(result)
+    }
+
+    /// Gives Win32 keyboard focus back to the parent window when the
+    /// component's child window (or one of its descendants) still holds it.
+    fn release_child_focus(&self, own: HWND) {
+        let Some(parent) = self.parent.get() else {
+            return;
+        };
+        // SAFETY: plain calls on this thread's windows.
+        unsafe {
+            let focus = GetFocus();
+            if !focus.is_invalid() && (focus == own || IsChild(own, focus).as_bool()) {
+                let _ = SetFocus(Some(parent));
+            }
+        }
+    }
+
     /// Asks the component for its visual on the composition of `owner` (the
     /// window its view is in); rebinds if previously bound to another window.
     /// False while it is in none, or when it has no visual (then it is drawn
     /// instead).
     fn bind(&self, surface: &Surface, owner: HWND) -> bool {
+        if self.closed.get() {
+            return false;
+        }
         if self
             .composed
             .borrow()
@@ -1093,11 +1118,13 @@ impl ComponentItem {
                 return false;
             }
         };
-        let Some(mut component) = self.component.borrow_mut().take() else {
+        let Some(visual) = self.with_component(|component| component.visual(composition.device()))
+        else {
             return false;
         };
-        let visual = component.visual(composition.device());
-        *self.component.borrow_mut() = Some(component);
+        if self.closed.get() {
+            return false;
+        }
         let target_id = composition.id();
         let foreign_visual = if let Some(ref visual) = visual {
             let raw = visual.as_raw();
@@ -1135,13 +1162,7 @@ impl ComponentItem {
     }
 
     fn notify_placement(&self) {
-        if let Ok(mut slot) = self.component.try_borrow_mut()
-            && let Some(mut component) = slot.take()
-        {
-            drop(slot);
-            component.window_placed(self.placement.current());
-            *self.component.borrow_mut() = Some(component);
-        }
+        self.with_component(|component| component.window_placed(self.placement.current()));
     }
 
     fn hide_placement(&self) {
@@ -1158,11 +1179,28 @@ impl ComponentItem {
     }
 
     fn close(&self) {
+        if self.closed.replace(true) {
+            return;
+        }
         self.composed.borrow_mut().take();
         self.last_visual_origin.borrow_mut().take();
         self.fallback_owners.borrow_mut().clear();
         drop(self.focus_watch.take());
+        let was_focused = self
+            .surface
+            .upgrade()
+            .zip(self.view.upgrade())
+            .is_some_and(|(surface, view)| crate::keyboard::take_focused_hosted(&surface, &view));
+        let mut component = self
+            .component
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if was_focused && let Some(component) = component.as_mut() {
+            component.blur();
+        }
         if let Some(hwnd) = self.window.take() {
+            self.release_child_focus(hwnd);
             // SAFETY: plain calls on a window the component made; it
             // destroys it when it drops.
             unsafe {
@@ -1170,66 +1208,38 @@ impl ComponentItem {
             }
         }
         // Dropped here: the component's window goes with it.
-        drop(self.component.borrow_mut().take());
+        drop(component);
     }
 }
 
 impl Hosted for ComponentItem {
     fn focus(&self, direction: FocusDirection) -> bool {
-        let Ok(mut slot) = self.component.try_borrow_mut() else {
-            return false;
-        };
-        let Some(mut component) = slot.take() else {
-            return false;
-        };
-        drop(slot);
-        let took = component.focus(direction);
-        *self.component.borrow_mut() = Some(component);
-        took
+        self.with_component(|component| component.focus(direction))
+            .unwrap_or(false)
     }
 
     fn blur(&self) {
-        if let Ok(mut slot) = self.component.try_borrow_mut()
-            && let Some(mut component) = slot.take()
-        {
-            drop(slot);
-            component.blur();
-            *self.component.borrow_mut() = Some(component);
-        }
+        self.with_component(|component| component.blur());
         // Keys come back to the window the view is in, as when Tab leaves
         // a web view's page: a field focused next is windowless.
-        let (Some(own), Some(parent)) = (self.window.get(), self.parent.get()) else {
-            return;
-        };
-        // SAFETY: plain calls on this thread's windows.
-        unsafe {
-            let focus = GetFocus();
-            if !focus.is_invalid() && (focus == own || IsChild(own, focus).as_bool()) {
-                let _ = SetFocus(Some(parent));
-            }
+        if let Some(own) = self.window.get() {
+            self.release_child_focus(own);
         }
     }
 
     fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
-        let Ok(component) = self.component.try_borrow() else {
-            return;
-        };
-        let Some(component) = component.as_ref() else {
-            return;
-        };
-        cx.push_clip_rect(0.0, 0.0, size.0, size.1);
-        component.draw(cx.dc, size);
-        cx.pop();
+        self.with_component(|component| {
+            cx.push_clip_rect(0.0, 0.0, size.0, size.1);
+            component.draw(cx.dc, size);
+            cx.pop();
+        });
     }
 
     fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> bool {
         // By default touches go to the view (presses, gestures, the
         // responder system); a component's own window gets its input from
         // Windows. Not while its own code runs.
-        let Ok(component) = self.component.try_borrow() else {
-            return false;
-        };
-        component.as_ref().is_some_and(|c| c.hit(x, y, size))
+        self.with_component(|c| c.hit(x, y, size)).unwrap_or(false)
     }
 
     fn accepts_aux_buttons(&self) -> bool {
@@ -1237,21 +1247,12 @@ impl Hosted for ComponentItem {
     }
 
     fn pointer(&self, event: &crate::view::ItemPointer) -> bool {
-        let Ok(mut slot) = self.component.try_borrow_mut() else {
-            return false;
-        };
-        let Some(mut component) = slot.take() else {
-            return false;
-        };
-        drop(slot);
-        let took = component.pointer(&Pointer::new(event));
-        *self.component.borrow_mut() = Some(component);
-        took
+        self.with_component(|component| component.pointer(&Pointer::new(event)))
+            .unwrap_or(false)
     }
 
     fn cursor(&self, x: f32, y: f32) -> Option<crate::input::Cursor> {
-        let component = self.component.try_borrow().ok()?;
-        let cursor = component.as_ref()?.cursor(x, y)?;
+        let cursor = self.with_component(|c| c.cursor(x, y))??;
         crate::input::css_cursor(cursor)
     }
 
@@ -1278,9 +1279,7 @@ impl Hosted for ComponentItem {
             {
                 return false;
             }
-            if let Some(component) = self.component.borrow_mut().as_mut() {
-                component.placed(None);
-            }
+            self.with_component(|component| component.placed(None));
             return false;
         }
         let Some(surface) = self.surface.upgrade() else {
@@ -1289,9 +1288,7 @@ impl Hosted for ComponentItem {
         if !self.bind(&surface, owner) {
             return false;
         }
-        if let Some(component) = self.component.borrow_mut().as_mut() {
-            component.placed(at.copied());
-        }
+        self.with_component(|component| component.placed(at.copied()));
         self.composed
             .borrow()
             .as_ref()
@@ -1375,17 +1372,11 @@ impl Hosted for ComponentItem {
 
     fn wheel(&self, x: f32, y: f32, event: &crate::input::WheelEvent) -> bool {
         // Not while its own code runs (it asked for something that scrolls).
-        let Ok(mut slot) = self.component.try_borrow_mut() else {
-            return false;
-        };
-        let Some(mut component) = slot.take() else {
-            return false;
-        };
-        drop(slot);
-        let notch = crate::window::lines_per_notch() * 16.0;
-        let took = component.wheel(&Wheel::new(x, y, event, notch));
-        *self.component.borrow_mut() = Some(component);
-        took
+        self.with_component(|component| {
+            let notch = crate::window::lines_per_notch() * 16.0;
+            component.wheel(&Wheel::new(x, y, event, notch))
+        })
+        .unwrap_or(false)
     }
 }
 
@@ -2135,6 +2126,7 @@ mod tests {
             parent: Cell::new(None),
             placement: Placement::default(),
             composes: Cell::new(false),
+            closed: Cell::new(false),
             fallback_owners: RefCell::new(Vec::new()),
             last_visual_origin: RefCell::new(None),
             composed: RefCell::new(None),
@@ -2420,6 +2412,7 @@ mod tests {
             parent: Cell::new(None),
             placement: Placement::default(),
             composes: Cell::new(true),
+            closed: Cell::new(false),
             fallback_owners: RefCell::new(Vec::new()),
             last_visual_origin: RefCell::new(None),
             composed: RefCell::new(None),
@@ -2570,59 +2563,38 @@ mod tests {
 
     #[test]
     fn take_keyboard_targets_the_owning_app_window() {
-        use windows::{
-            Win32::UI::WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CHILD,
-            },
-            core::w,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
-        let make_child = |parent: HWND| {
-            // SAFETY: creating a temporary child window owned by `parent` on this thread.
-            unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    w!("STATIC"),
-                    w!(""),
-                    WS_CHILD,
-                    0,
-                    0,
-                    10,
-                    10,
-                    Some(parent),
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap()
-            }
-        };
+        use crate::window::test_child;
 
         let app = crate::app::AppView::new(None, Default::default()).unwrap();
         let surface = app.surface();
         let hwnd7 = crate::app_window::tests::open_test_window(surface, 7, None);
         let hwnd8 = crate::app_window::tests::open_test_window(surface, 8, None);
-        let host_child = make_child(surface.hwnd());
-        let child7 = make_child(hwnd7);
-        let grandchild7 = make_child(child7);
-        let child8 = make_child(hwnd8);
+        let host_child = test_child(surface.hwnd());
+        let child7 = test_child(hwnd7);
+        let grandchild7 = test_child(child7);
+        let child8 = test_child(hwnd8);
 
-        // App window 7 pulls focus back from both direct children and deeper
-        // descendants (such as a WebView2 host window), not from the hidden host.
-        assert_eq!(keyboard_target(surface, 7, child7), Some(hwnd7));
-        assert_eq!(keyboard_target(surface, 7, grandchild7), Some(hwnd7));
-        // Already focused on hwnd7 itself, or focused inside another window: no-op.
-        assert_eq!(keyboard_target(surface, 7, hwnd7), None);
-        assert_eq!(keyboard_target(surface, 7, child8), None);
-        assert_eq!(keyboard_target(surface, 7, host_child), None);
-        // Main window (ROOT_ID) targets surface.hwnd() only for its own children.
-        assert_eq!(
-            keyboard_target(surface, nsh_core::ROOT_ID, host_child),
-            Some(surface.hwnd())
-        );
-        assert_eq!(keyboard_target(surface, nsh_core::ROOT_ID, child7), None);
-        // Unknown or not-yet-opened window id: no-op.
-        assert_eq!(keyboard_target(surface, 999, child7), None);
+        for (window, focus, expected) in [
+            (7, child7, hwnd7),
+            (7, grandchild7, hwnd7),
+            (7, hwnd7, hwnd7),
+            (7, child8, child8),
+            (7, host_child, host_child),
+            (nsh_core::ROOT_ID, host_child, surface.hwnd()),
+            (nsh_core::ROOT_ID, child7, child7),
+            (999, child7, child7),
+            (999, host_child, host_child),
+        ] {
+            // SAFETY: all windows belong to this test thread.
+            unsafe {
+                let _ = SetFocus(Some(focus));
+                assert_eq!(GetFocus(), focus);
+                take_keyboard(surface, window);
+                assert_eq!(GetFocus(), expected, "window {window}, focus {focus:?}");
+            }
+        }
 
         // SAFETY: destroying the test's temporary child windows.
         unsafe {
@@ -2632,6 +2604,447 @@ mod tests {
             let _ = DestroyWindow(host_child);
         }
         crate::app_window::close_all(surface);
+        // SAFETY: destroying the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn compose_at_in_none_takes_component_out_and_handles_reentrant_close() {
+        struct ReentrantPlaced {
+            item: Rc<RefCell<Option<Weak<ComponentItem>>>>,
+            close_on_placed: Rc<Cell<bool>>,
+            saw_unborrowed: Rc<Cell<bool>>,
+            dropped: Rc<Cell<bool>>,
+        }
+
+        impl NativeComponent for ReentrantPlaced {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+
+            fn placed(&mut self, at: Option<crate::Placement>) {
+                assert!(at.is_none());
+                let item = self
+                    .item
+                    .borrow()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .expect("live item");
+                let slot = item
+                    .component
+                    .try_borrow_mut()
+                    .expect("component must not be borrowed during placed()");
+                assert!(slot.is_none());
+                drop(slot);
+                self.saw_unborrowed.set(true);
+                assert!(!item.hit(0.0, 0.0, (10.0, 10.0)));
+                assert_eq!(item.cursor(0.0, 0.0), None);
+                assert!(!item.focus(FocusDirection::Forward));
+                item.blur();
+                assert!(!item.compose_at_in(HWND::default(), None));
+                if self.close_on_placed.get() {
+                    item.close();
+                }
+            }
+        }
+
+        impl Drop for ReentrantPlaced {
+            fn drop(&mut self) {
+                self.dropped.set(true);
+            }
+        }
+
+        let slot = Rc::new(RefCell::new(None));
+        let close_on_placed = Rc::new(Cell::new(false));
+        let saw_unborrowed = Rc::new(Cell::new(false));
+        let dropped = Rc::new(Cell::new(false));
+        let it = Rc::new(item(Some(Box::new(ReentrantPlaced {
+            item: slot.clone(),
+            close_on_placed: close_on_placed.clone(),
+            saw_unborrowed: saw_unborrowed.clone(),
+            dropped: dropped.clone(),
+        }))));
+        *slot.borrow_mut() = Some(Rc::downgrade(&it));
+
+        assert!(!it.compose_at_in(HWND::default(), None));
+        assert!(saw_unborrowed.get());
+        assert!(it.component.borrow().is_some());
+        assert!(!dropped.get());
+
+        close_on_placed.set(true);
+        assert!(!it.compose_at_in(HWND::default(), None));
+        assert!(it.component.borrow().is_none());
+        assert!(dropped.get());
+    }
+
+    #[test]
+    fn compose_at_in_some_takes_component_out_and_handles_reentrant_close() {
+        use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+        use windows_numerics::Matrix3x2;
+
+        struct ReentrantComposed {
+            item: Rc<RefCell<Option<Weak<ComponentItem>>>>,
+            owner: HWND,
+            close_on_placed: Rc<Cell<bool>>,
+            saw_unborrowed: Rc<Cell<bool>>,
+            dropped: Rc<Cell<bool>>,
+        }
+
+        impl NativeComponent for ReentrantComposed {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+
+            fn composed(&self) -> bool {
+                true
+            }
+
+            fn visual(
+                &mut self,
+                device: &IDCompositionDesktopDevice,
+            ) -> Option<IDCompositionVisual2> {
+                // SAFETY: plain DirectComposition visual creation on a live device.
+                unsafe { device.CreateVisual().ok() }
+            }
+
+            fn placed(&mut self, at: Option<crate::Placement>) {
+                assert!(at.is_some());
+                let item = self
+                    .item
+                    .borrow()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .expect("live item");
+                let slot = item
+                    .component
+                    .try_borrow_mut()
+                    .expect("component must not be borrowed during placed()");
+                assert!(slot.is_none());
+                drop(slot);
+                self.saw_unborrowed.set(true);
+                assert!(!item.hit(0.0, 0.0, (10.0, 10.0)));
+                assert_eq!(item.cursor(0.0, 0.0), None);
+                assert!(!item.focus(FocusDirection::Forward));
+                item.blur();
+                assert!(!item.compose_at_in(self.owner, None));
+                if self.close_on_placed.get() {
+                    item.close();
+                }
+            }
+        }
+
+        impl Drop for ReentrantComposed {
+            fn drop(&mut self) {
+                self.dropped.set(true);
+            }
+        }
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (120, 80),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hwnd = app.hwnd();
+        let view = NshView::new(42, nsh_core::ViewKind::Native);
+        view.state_mut().frame = crate::geom::rect(0.0, 0.0, 80.0, 40.0);
+        view.insert_before(&app.surface().root, None);
+
+        let slot = Rc::new(RefCell::new(None));
+        let close_on_placed = Rc::new(Cell::new(false));
+        let saw_unborrowed = Rc::new(Cell::new(false));
+        let dropped = Rc::new(Cell::new(false));
+        let comp = Rc::new(ComponentItem {
+            surface: Rc::downgrade(app.surface()),
+            id: 42,
+            view: view.downgrade(),
+            component: RefCell::new(Some(Box::new(ReentrantComposed {
+                item: slot.clone(),
+                owner: hwnd,
+                close_on_placed: close_on_placed.clone(),
+                saw_unborrowed: saw_unborrowed.clone(),
+                dropped: dropped.clone(),
+            }))),
+            window: Cell::new(None),
+            focus_watch: Cell::new(None),
+            parent: Cell::new(None),
+            placement: Placement::default(),
+            composes: Cell::new(true),
+            closed: Cell::new(false),
+            fallback_owners: RefCell::new(Vec::new()),
+            last_visual_origin: RefCell::new(None),
+            composed: RefCell::new(None),
+        });
+        *slot.borrow_mut() = Some(Rc::downgrade(&comp));
+
+        let at = crate::compose::Placement {
+            matrix: Matrix3x2::translation(0.0, 0.0),
+            size: (80, 40),
+            clip: D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: 80.0,
+                bottom: 40.0,
+            },
+            radii: [0.0; 4],
+            continuous: false,
+            alpha: 1.0,
+        };
+
+        assert!(comp.compose_at_in(hwnd, Some(&at)));
+        assert!(saw_unborrowed.get());
+        assert!(comp.component.borrow().is_some());
+        assert!(!dropped.get());
+
+        close_on_placed.set(true);
+        assert!(!comp.compose_at_in(hwnd, Some(&at)));
+        assert!(comp.component.borrow().is_none());
+        assert!(dropped.get());
+
+        // SAFETY: destroying the test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn deleting_a_focused_native_component_blurs_it_and_returns_child_focus() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind, ViewProps};
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CHILD,
+            },
+            core::w,
+        };
+
+        struct Recorded {
+            log: Rc<RefCell<Vec<&'static str>>>,
+            container: Option<HWND>,
+            editor: Option<HWND>,
+            expected_focus_on_drop: Option<HWND>,
+        }
+
+        impl NativeComponent for Recorded {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+
+            fn window(&self) -> Option<HWND> {
+                self.container
+            }
+
+            fn focus(&mut self, _: FocusDirection) -> bool {
+                self.log.borrow_mut().push("focus");
+                if let Some(editor) = self.editor {
+                    // SAFETY: focusing the test's own child window on this thread.
+                    unsafe {
+                        let _ = SetFocus(Some(editor));
+                    }
+                }
+                true
+            }
+
+            fn blur(&mut self) {
+                self.log.borrow_mut().push("blur");
+            }
+        }
+
+        impl Drop for Recorded {
+            fn drop(&mut self) {
+                if let Some(expected) = self.expected_focus_on_drop {
+                    // SAFETY: plain focus query on this thread before destroying the child.
+                    assert_eq!(unsafe { GetFocus() }, expected);
+                }
+                if let Some(container) = self.container {
+                    // SAFETY: destroying the test's own child window.
+                    let _ = unsafe { DestroyWindow(container) };
+                }
+                self.log.borrow_mut().push("drop");
+            }
+        }
+
+        let apply = |surface: &Rc<Surface>, items: &[MountItem]| {
+            for item in items {
+                surface.mounter.borrow_mut().apply(surface, item);
+            }
+        };
+
+        let make_native =
+            |surface: &Rc<Surface>, parent: NodeId, id: NodeId, component: Recorded| -> NshView {
+                let props = ViewProps {
+                    focusable: Some(true),
+                    ..ViewProps::default()
+                };
+                apply(
+                    surface,
+                    &[
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::Native,
+                        },
+                        MountItem::Insert {
+                            parent,
+                            child: id,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id,
+                            frame: crate::geom::rect(0.0, 0.0, 100.0, 40.0),
+                        },
+                        MountItem::ViewProps {
+                            id,
+                            props: Box::new(props),
+                        },
+                    ],
+                );
+                let view = surface.view(id).expect("mounted native view");
+                let item = component_item(surface, id).expect("component host");
+                if let Some(hwnd) = component.window() {
+                    item.window.set(Some(hwnd));
+                    item.parent.set(Some(surface.hwnd()));
+                }
+                *item.component.borrow_mut() = Some(Box::new(component));
+                view
+            };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 400.0, 400.0);
+
+        // 1. Direct Delete of a focused custom-drawn component blurs it before drop.
+        let log1 = Rc::new(RefCell::new(Vec::new()));
+        let v2 = make_native(
+            surface,
+            ROOT_ID,
+            2,
+            Recorded {
+                log: log1.clone(),
+                container: None,
+                editor: None,
+                expected_focus_on_drop: None,
+            },
+        );
+        assert!(crate::keyboard::focus_control(surface, &v2));
+        apply(surface, &[MountItem::Delete { id: 2 }]);
+        assert_eq!(*log1.borrow(), ["focus", "blur", "drop"]);
+        assert!(crate::keyboard::focused_in(surface, ROOT_ID).is_none());
+
+        // 2. Deleting an unfocused component does not call blur().
+        let log2 = Rc::new(RefCell::new(Vec::new()));
+        let _v3 = make_native(
+            surface,
+            ROOT_ID,
+            3,
+            Recorded {
+                log: log2.clone(),
+                container: None,
+                editor: None,
+                expected_focus_on_drop: None,
+            },
+        );
+        apply(surface, &[MountItem::Delete { id: 3 }]);
+        assert_eq!(*log2.borrow(), ["drop"]);
+
+        // 3. Deleting an ancestor before its focused child component blurs once.
+        let log3 = Rc::new(RefCell::new(Vec::new()));
+        apply(
+            surface,
+            &[
+                MountItem::Create {
+                    id: 4,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 4,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 4,
+                    frame: crate::geom::rect(0.0, 0.0, 200.0, 100.0),
+                },
+            ],
+        );
+        let v5 = make_native(
+            surface,
+            4,
+            5,
+            Recorded {
+                log: log3.clone(),
+                container: None,
+                editor: None,
+                expected_focus_on_drop: None,
+            },
+        );
+        assert!(crate::keyboard::focus_control(surface, &v5));
+        apply(
+            surface,
+            &[MountItem::Delete { id: 4 }, MountItem::Delete { id: 5 }],
+        );
+        assert_eq!(*log3.borrow(), ["focus", "blur", "drop"]);
+        assert!(crate::keyboard::focused_in(surface, ROOT_ID).is_none());
+
+        // 4. Deleting a focused child-HWND component blurs it and returns Win32
+        //    focus to the parent window before hiding and destroying the child.
+        let make_child = |parent: HWND| {
+            // SAFETY: temporary child window owned by `parent` on this thread.
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("EDIT"),
+                    w!(""),
+                    WS_CHILD,
+                    0,
+                    0,
+                    40,
+                    20,
+                    Some(parent),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            }
+        };
+        let container = make_child(app.hwnd());
+        let editor = make_child(container);
+        let log4 = Rc::new(RefCell::new(Vec::new()));
+        let v6 = make_native(
+            surface,
+            ROOT_ID,
+            6,
+            Recorded {
+                log: log4.clone(),
+                container: Some(container),
+                editor: Some(editor),
+                expected_focus_on_drop: Some(app.hwnd()),
+            },
+        );
+        assert!(crate::keyboard::focus_control(surface, &v6));
+        // SAFETY: plain focus query on this thread.
+        assert_eq!(unsafe { GetFocus() }, editor);
+        apply(surface, &[MountItem::Delete { id: 6 }]);
+        assert_eq!(*log4.borrow(), ["focus", "blur", "drop"]);
+        assert!(crate::keyboard::focused_in(surface, ROOT_ID).is_none());
+        // SAFETY: plain focus query on this thread.
+        assert_eq!(unsafe { GetFocus() }, app.hwnd());
+
+        // 5. Surface shutdown (`native.clear()`) blurs a focused component.
+        let log5 = Rc::new(RefCell::new(Vec::new()));
+        let v7 = make_native(
+            surface,
+            ROOT_ID,
+            7,
+            Recorded {
+                log: log5.clone(),
+                container: None,
+                editor: None,
+                expected_focus_on_drop: None,
+            },
+        );
+        assert!(crate::keyboard::focus_control(surface, &v7));
+        surface.native.clear();
+        assert_eq!(*log5.borrow(), ["focus", "blur", "drop"]);
+        assert!(crate::keyboard::focused_in(surface, ROOT_ID).is_none());
+
         // SAFETY: destroying the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
     }

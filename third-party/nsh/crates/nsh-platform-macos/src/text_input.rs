@@ -3610,7 +3610,6 @@ define_class!(
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
             // The editor is the topmost subview (the placeholder is below it).
-            // Multiline hosts an `AreaScrollView` which owns `wheel_to_host`.
             match self.subviews().lastObject() {
                 Some(editor) if !self.ivars().forwarding.replace(true) => {
                     editor.scrollWheel(event);
@@ -3624,14 +3623,11 @@ define_class!(
 );
 
 struct AreaScrollState {
-    cx: Ctx,
-    wheel: Cell<Option<WheelOwner>>,
+    surface: Weak<Surface>,
+    owner: Cell<Option<crate::input::WheelTarget>>,
 }
 
 define_class!(
-    /// The scroll view of a multiline input: routes wheel and trackpad gestures
-    /// across its text view, clip view, scrollers and padding through a single
-    /// decision point and owns its per-view trackpad gesture state.
     #[unsafe(super(NSScrollView, NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = AreaScrollState]
@@ -3643,24 +3639,27 @@ define_class!(
     impl AreaScrollView {
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
-            let surface = self.ivars().cx.surface.upgrade();
-            let text = self
-                .documentView()
-                .and_then(|doc| doc.downcast::<NSTextView>().ok());
-            match (surface, text) {
-                (Some(surface), Some(text)) => {
-                    match route_wheel(&self.ivars().wheel, &text, &surface, event) {
-                        WheelRoute::Surface => crate::input::forward_scroll(&surface, event),
-                        WheelRoute::EmbeddedHost { start } => {
-                            crate::input::forward_scroll_to_host(&surface, event, start)
+            use crate::input::{self, WheelTarget};
+            if let Some(surface) = self.ivars().surface.upgrade()
+                && let Some(window) = self.window()
+                && let Some(root) = crate::window::root_in(&surface, &window)
+                && let Some(text) = self.documentView().and_then(|v| v.downcast::<NSTextView>().ok())
+            {
+                input::enter(&surface, (root != surface.root).then_some(root));
+                let (target, start) = route_wheel(&self.ivars().owner, &text, &surface, event);
+                match target {
+                    WheelTarget::Surface => {
+                        if start && event.phase().contains(NSEventPhase::Changed) {
+                            input::begin_gesture(&surface, event);
                         }
-                        // SAFETY: NSScrollView's own method.
-                        WheelRoute::Text => unsafe { msg_send![super(self), scrollWheel: event] },
+                        return input::forward_scroll(&surface, event);
                     }
+                    WheelTarget::Host => return input::forward_to_host(&surface, event, start),
+                    WheelTarget::Text => {}
                 }
-                // SAFETY: NSScrollView's own method.
-                _ => unsafe { msg_send![super(self), scrollWheel: event] },
             }
+            // SAFETY: NSScrollView's own method.
+            unsafe { msg_send![super(self), scrollWheel: event] }
         }
     }
 );
@@ -4372,158 +4371,51 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
     view.state_mut().input = Some(input);
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WheelOwner {
-    /// Trackpad gesture started on this input with zero delta; waiting for the
-    /// first non-zero movement to decide ownership.
-    Pending,
-    /// Owned by this multiline input's `NSScrollView` for this gesture and its
-    /// trailing momentum.
-    Text,
-    /// Handed off to an NSH scroll view inside the surface.
-    Surface,
-    /// Handed off to an embedding native host view outside the surface.
-    EmbeddedHost,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WheelRoute {
-    Text,
-    Surface,
-    EmbeddedHost { start: bool },
-}
-
-fn owner_route(owner: WheelOwner, start: bool) -> WheelRoute {
-    match owner {
-        WheelOwner::Pending | WheelOwner::Text => WheelRoute::Text,
-        WheelOwner::Surface => WheelRoute::Surface,
-        WheelOwner::EmbeddedHost => WheelRoute::EmbeddedHost { start },
-    }
-}
-
-/// Decides where `event` over `text` should go, updating `wheel` strictly by
-/// `NSEventPhase` / `momentumPhase` rather than a wall-clock timeout.
+// A zero-delta begin has no direction. The first move owns the gesture
+// through pauses and the momentum following Ended.
 fn route_wheel(
-    wheel: &Cell<Option<WheelOwner>>,
+    owner: &Cell<Option<crate::input::WheelTarget>>,
     text: &NSTextView,
-    surface: &Rc<Surface>,
+    surface: &Surface,
     event: &NSEvent,
-) -> WheelRoute {
+) -> (crate::input::WheelTarget, bool) {
+    use crate::input::{self, WheelTarget};
     let phase = event.phase();
     let momentum = event.momentumPhase();
+    let discrete = phase.is_empty() && momentum.is_empty();
+    if discrete || phase.intersects(NSEventPhase::MayBegin | NSEventPhase::Began) {
+        owner.set(None);
+    }
+    if momentum.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled)
+        || phase.contains(NSEventPhase::Cancelled)
+    {
+        return (owner.take().unwrap_or(WheelTarget::Text), false);
+    }
+    if let Some(target) = owner.get() {
+        return (target, false);
+    }
     let dx = event.scrollingDeltaX();
     let dy = event.scrollingDeltaY();
-    let moves = dy.abs() >= 0.01 || dx.abs() >= 0.01;
-    let owned = wheel.get();
-
-    if crate::input::scrolling(surface, event) {
-        if momentum.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled)
-            || phase.contains(NSEventPhase::Cancelled)
-        {
-            wheel.set(None);
-        } else if !phase.is_empty() || !momentum.is_empty() {
-            wheel.set(Some(WheelOwner::Surface));
-        }
-        return WheelRoute::Surface;
+    if dx.abs() < 0.01 && dy.abs() < 0.01 {
+        return (WheelTarget::Text, false);
     }
-
-    let decide = |start_changed: bool| -> WheelOwner {
-        let horizontal_handoff =
-            dx.abs() > dy.abs() && crate::input::has_horizontal_wheel_target(surface, event);
-        if !horizontal_handoff && text_scrolls(text, dy) {
-            return WheelOwner::Text;
-        }
-        match crate::input::wheel_target(surface, event) {
-            Some(crate::input::WheelTarget::Surface) => {
-                if start_changed {
-                    crate::input::begin_gesture(surface, event);
-                }
-                WheelOwner::Surface
-            }
-            Some(crate::input::WheelTarget::EmbeddedHost) => WheelOwner::EmbeddedHost,
-            None => WheelOwner::Text,
+    let target = if input::scrolling(surface, &input::event_root(surface), event) {
+        WheelTarget::Surface
+    } else {
+        let can_scroll = text_scrolls(text, dy);
+        if can_scroll && dy.abs() >= dx.abs() {
+            WheelTarget::Text
+        } else {
+            input::text_wheel_target(surface, event, can_scroll)
         }
     };
-
-    // Discrete mouse wheel (no phase and no momentum): decide per step.
-    if phase.is_empty() && momentum.is_empty() {
-        wheel.set(None);
-        if !moves {
-            return WheelRoute::Text;
-        }
-        return owner_route(decide(false), true);
+    if !discrete {
+        owner.set(Some(target));
     }
-
-    // Momentum inherits the preceding gesture's owner and clears when it ends.
-    if !momentum.is_empty() {
-        let route = match owned {
-            Some(owner) => owner_route(owner, false),
-            None => match crate::input::wheel_target(surface, event) {
-                Some(crate::input::WheelTarget::Surface) => WheelRoute::Surface,
-                Some(crate::input::WheelTarget::EmbeddedHost) => {
-                    WheelRoute::EmbeddedHost { start: false }
-                }
-                None => WheelRoute::Text,
-            },
-        };
-        if momentum.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
-            wheel.set(None);
-        }
-        return route;
-    }
-
-    // Active trackpad gesture (`!phase.is_empty()`).
-    if phase.contains(NSEventPhase::MayBegin) {
-        wheel.set(Some(WheelOwner::Pending));
-        return WheelRoute::Text;
-    }
-
-    if phase.contains(NSEventPhase::Began) {
-        let owner = if !moves {
-            WheelOwner::Pending
-        } else {
-            decide(false)
-        };
-        wheel.set(Some(owner));
-        return owner_route(owner, true);
-    }
-
-    if phase.contains(NSEventPhase::Changed) {
-        let (owner, start) = match owned {
-            Some(WheelOwner::Text) => (WheelOwner::Text, false),
-            Some(WheelOwner::Surface) => (WheelOwner::Surface, false),
-            Some(WheelOwner::EmbeddedHost) => (WheelOwner::EmbeddedHost, false),
-            Some(WheelOwner::Pending) | None => {
-                if !moves {
-                    (WheelOwner::Pending, false)
-                } else {
-                    (decide(true), true)
-                }
-            }
-        };
-        wheel.set(Some(owner));
-        return owner_route(owner, start);
-    }
-
-    if phase.contains(NSEventPhase::Cancelled) {
-        wheel.set(None);
-        return owned.map_or(WheelRoute::Text, |o| owner_route(o, false));
-    }
-
-    if phase.contains(NSEventPhase::Ended) {
-        if owned == Some(WheelOwner::Pending) {
-            wheel.set(None);
-        }
-        return owned.map_or(WheelRoute::Text, |o| owner_route(o, false));
-    }
-
-    WheelRoute::Text
+    (target, true)
 }
 
-/// Pure read-only check for `root_hit`: single-line inputs never scroll
-/// vertically, and multiline inputs yield to an outer surface scroll already
-/// under way. Multiline gesture ownership is decided without `hitTest:` side
-/// effects in [`AreaScrollView::scroll_wheel`].
+/// AppKit can hit-test repeatedly without delivering the event.
 pub(crate) fn passes_wheel(surface: &Rc<Surface>, native: &NSView, event: &NSEvent) -> bool {
     if native.downcast_ref::<InputPad>().is_none() {
         return false;
@@ -4531,8 +4423,12 @@ pub(crate) fn passes_wheel(surface: &Rc<Surface>, native: &NSView, event: &NSEve
     let multiline = native
         .subviews()
         .lastObject()
-        .is_some_and(|editor| editor.downcast_ref::<NSScrollView>().is_some());
-    !multiline || crate::input::scrolling(surface, event)
+        .is_some_and(|v| v.downcast_ref::<AreaScrollView>().is_some());
+    !multiline
+        || native
+            .window()
+            .and_then(|w| crate::window::root_in(surface, &w))
+            .is_some_and(|root| crate::input::scrolling(surface, &root, event))
 }
 
 /// How far `text` can still move inside its scroll view: `(above, below)`
@@ -4583,15 +4479,12 @@ fn text_layout_height(text: &NSTextView) -> CGFloat {
     text.frame().size.height
 }
 
-/// Whether `text` can scroll vertically by `dy` (`dy > 0` towards its start).
 fn text_scrolls(text: &NSTextView, dy: CGFloat) -> bool {
     if dy.abs() < 0.01 {
         return false;
     }
-    let Some((above, below)) = text_scroll_room(text) else {
-        return false;
-    };
-    if dy > 0.0 { above > 0.5 } else { below > 0.5 }
+    text_scroll_room(text)
+        .is_some_and(|(above, below)| if dy > 0.0 { above > 0.5 } else { below > 0.5 })
 }
 
 /// A new editor, hooked to `delegate`.
@@ -4603,16 +4496,14 @@ fn new_editor(
     secure: bool,
 ) -> Editor {
     if multiline {
-        let scroller_this = AreaScrollView::alloc(mtm).set_ivars(AreaScrollState {
-            cx: cx.clone(),
-            wheel: Cell::new(None),
+        let this = AreaScrollView::alloc(mtm).set_ivars(AreaScrollState {
+            surface: cx.surface.clone(),
+            owner: Cell::new(None),
         });
         // SAFETY: NSScrollView's designated initializer on the main thread.
-        let area_scroller: Retained<AreaScrollView> = unsafe {
-            msg_send![super(scroller_this), initWithFrame: ns_rect(0.0, 0.0, 100.0, 40.0)]
-        };
-        // SAFETY: AreaScrollView is a subclass of NSScrollView.
-        let scroller: Retained<NSScrollView> = unsafe { Retained::cast_unchecked(area_scroller) };
+        let scroller: Retained<AreaScrollView> =
+            unsafe { msg_send![super(this), initWithFrame: ns_rect(0.0, 0.0, 100.0, 40.0)] };
+        let scroller = scroller.into_super();
         scroller.setBorderType(NSBorderType::NoBorder);
         scroller.setDrawsBackground(false);
         scroller.setHasVerticalScroller(true);
@@ -5515,8 +5406,8 @@ fn placeholder(
     }
 }
 
-/// Focuses the input once it is in a window (`autoFocus`): the view is
-/// configured before it is inserted.
+/// A new window can contain the input before its first frame is ready
+/// and the window is ordered front (`autoFocus`).
 fn auto_focus(surface: &Rc<Surface>, input: &Rc<InputState>) {
     input.focus_pending.set(true);
     let weak = Rc::downgrade(input);
@@ -6509,12 +6400,14 @@ pub(crate) fn commit_composition(view: &NshView) {
     input.cx.composition_changed();
 }
 
-/// Ends editing and gives the keyboard focus to the root `window` shows.
-/// The window takes it first: the root refuses it while a field edits
-/// during a click (`input::down` decides where a click leaves it).
+/// Ends editing and gives the keyboard focus to the root `window` shows,
+/// or leaves it in the overlay panel the field edits in
+/// ([`crate::input::release_focus`]). The window takes it first: the root
+/// refuses it while a field edits during a click (`input::down` decides
+/// where a click leaves it).
 pub(crate) fn to_root(window: &objc2_app_kit::NSWindow, surface: &Surface) {
     crate::popup::make_first_responder(window, None);
-    crate::popup::make_first_responder(window, Some(crate::input::root_in(surface, window).ns()));
+    crate::input::release_focus(surface, window);
 }
 
 /// Whether one of the surface's inputs has the keyboard focus in the window
@@ -6639,7 +6532,10 @@ pub(crate) fn insert_text(view: &NshView, text: &str) {
     // separate from typing on either side in the undo manager.
     editor.breakUndoCoalescing();
     input.clipping.set(true);
-    unsafe { editor.insertText_replacementRange(&replacement, range) };
+    if editor.shouldChangeTextInRange_replacementString(range, Some(&replacement)) {
+        editor.replaceCharactersInRange_withString(range, &replacement);
+        editor.didChangeText();
+    }
     input.clipping.set(false);
     editor.breakUndoCoalescing();
 }

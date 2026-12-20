@@ -5354,6 +5354,28 @@ fn word_bounds(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// The platform's dictionary word (UTF-16 range) at UTF-16 offset `off` of
+/// `text` when the character there (the one before, at the end) is Chinese
+/// or Japanese; `nsh_core::words`.
+fn spaceless_word_at(text: &str, off: usize) -> Option<(usize, usize)> {
+    let mut units = 0;
+    let mut probe = None;
+    for (i, c) in text.char_indices() {
+        if units >= off {
+            probe = Some(i);
+            break;
+        }
+        units += c.len_utf16();
+    }
+    let probe = match probe {
+        Some(i) => i,
+        None => text.char_indices().next_back()?.0,
+    };
+    let word = nsh_core::words::spaceless_word_at(text, probe)?;
+    let a = utf16_len(&text[..word.start]);
+    Some((a, a + utf16_len(&text[word])))
+}
+
 /// The word at `pos` (document positions), for a double press.
 pub(crate) fn word_at(doc: &Node, pos: usize) -> Option<(usize, usize)> {
     let p = doc.resolve(pos).ok()?;
@@ -5364,6 +5386,9 @@ pub(crate) fn word_at(doc: &Node, pos: usize) -> Option<(usize, usize)> {
     let text = inline_text(p.parent());
     let off = pos - start;
     let end = utf16_len(&text);
+    if let Some((a, b)) = spaceless_word_at(&text, off) {
+        return Some((start + a, start + b));
+    }
     let mut at = 0;
     for w in text.split_word_bounds() {
         let len = w.encode_utf16().count();

@@ -1382,12 +1382,14 @@ fn web_objects_do_not_leak() {
         const fd = new FormData(); fd.append("f", new Blob(["x"]), "f");
         const [a, b] = new ReadableStream({ start(k) { k.enqueue("v"); k.close(); } }).tee();
         const bytes = new ReadableStream({ type: "bytes", start(k) { k.enqueue(new Uint8Array([1])); k.close(); } });
+        void new Response(new ReadableStream()).text();
         (async () => {
             for await (const _ of a) {}
             await b.pipeThrough(new TransformStream()).pipeTo(new WritableStream());
             const r = bytes.getReader({ mode: "byob" });
             await r.read(new Uint8Array(4));
             await new Blob(["y"]).stream().pipeThrough(new TextDecoderStream()).getReader().read();
+            await new Response(new Blob(["z"]).stream()).bytes();
             c.abort();
         })();
     })();"#;
@@ -1492,6 +1494,57 @@ fn response_bodies_stream_with_back_pressure() {
 }
 
 #[test]
+fn response_bodies_drain_thousands_of_queued_chunks() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        function start(c) {
+            for (let i = 0; i < 5000; i++) c.enqueue(Uint8Array.of(65 + i % 2));
+            c.close();
+        }
+        const text = await new Response(new ReadableStream({ start })).text();
+        const bytes = await new Response(new ReadableStream({ type: "bytes", start })).bytes();
+        return [text === "AB".repeat(2500), bytes.length, bytes.every((b, i) => b === 65 + i % 2)];
+        "#,
+    );
+    assert_eq!(out, "[true,5000,true]");
+}
+
+#[test]
+fn response_bodies_resume_after_queued_chunks_and_propagate_errors() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        let canceled;
+        function read(finish) {
+            return new Response(new ReadableStream({
+                async start(c) {
+                    c.enqueue(Uint8Array.of(0xe2));
+                    await null;
+                    c.enqueue(Uint8Array.of(0x82, 0xac));
+                    finish(c);
+                },
+                cancel(reason) { canceled = reason; },
+            })).text();
+        }
+        const log = [await read(c => c.close())];
+        try { await read(c => c.enqueue(new Uint16Array([1]))); }
+        catch (e) { log.push(e instanceof TypeError, e.message, e === canceled); }
+        const reason = new Error("connection lost");
+        try { await read(c => c.error(reason)); }
+        catch (e) { log.push(e === reason); }
+        return log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["€",true,"the body stream gave a chunk that is not a Uint8Array",true,true]"#
+    );
+}
+
+#[test]
 fn request_bodies_stream_chunk_by_chunk() {
     let host = Host::new().unwrap();
     host.eval_source(
@@ -1526,6 +1579,29 @@ fn request_bodies_stream_chunk_by_chunk() {
     host.fetch_event(id, FetchEvent::Head(head(201, &[])));
     host.fetch_event(id, FetchEvent::End);
     assert_eq!(read_out(&host), "[true,201]");
+}
+
+#[test]
+fn invalid_upload_chunk_errors_the_response_and_cancels_the_upload() {
+    let host = Host::new().unwrap();
+    host.eval_source(
+        r#"
+        globalThis.out = [];
+        let canceled;
+        const body = new ReadableStream({
+            start(c) { c.enqueue(new Uint16Array([1])); },
+            cancel(reason) { canceled = reason; },
+        });
+        fetch("https://example.com/up", { method: "POST", body, duplex: "half" })
+            .then(r => r.text().catch(e => out.push(e instanceof TypeError, e === canceled)));
+        "#,
+    )
+    .unwrap();
+    let id = take(&host)[0].0;
+    host.fetch_event(id, FetchEvent::Head(head(200, &[])));
+    host.fetch_event(id, FetchEvent::BodyWanted);
+    assert_eq!(take(&host), vec![(id, FetchOp::Cancel)]);
+    assert_eq!(read_out(&host), "[true,true]");
 }
 
 #[test]
@@ -2088,5 +2164,69 @@ fn headers_pairs_must_be_objects() {
             r#"[["a","1"],["b","2"]],"#,
             r#"[["a","1"]]]"#,
         )
+    );
+}
+
+#[test]
+fn multipart_form_data_validates_rfc_2046_delimiter_boundaries() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const ct = { "content-type": "multipart/form-data; boundary=abc" };
+
+        // (a) Field values containing --{boundary}-extra and --{boundary}--extra lines.
+        const bodyWithFakeDelims = [
+            "--abc",
+            'Content-Disposition: form-data; name="msg"',
+            "",
+            "a",
+            "--abc-extra",
+            "--abc--extra",
+            "b",
+            "--abc--",
+            "",
+        ].join("\r\n");
+        const respForm = await new Response(bodyWithFakeDelims, { headers: ct }).formData();
+        const reqForm = await new Request("https://e.com/", {
+            method: "POST",
+            headers: ct,
+            body: bodyWithFakeDelims,
+        }).formData();
+
+        // (b) Preamble with --{boundary}-extra + (c) trailing SP/HTAB transport padding.
+        const bodyWithPreambleAndOws = [
+            "--abc-extra",
+            "note--abc",
+            "--abc \t",
+            'Content-Disposition: form-data; name="k"',
+            "",
+            "ok",
+            "--abc-- \t",
+        ].join("\r\n");
+        const paddedForm = await new Response(bodyWithPreambleAndOws, { headers: ct }).formData();
+
+        // (d) Malformed / missing closing delimiters reject with TypeError.
+        const fails = async (body) => {
+            try {
+                await new Response(body, { headers: ct }).formData();
+                return false;
+            } catch (e) {
+                return e instanceof TypeError;
+            }
+        };
+
+        return [
+            respForm.get("msg"),
+            reqForm.get("msg"),
+            paddedForm.get("k"),
+            await fails('--abc\r\nContent-Disposition: form-data; name="k"\r\n\r\nv'),
+            await fails('--abc\r\nContent-Disposition: form-data; name="k"\r\n\r\nv\r\n--abc--extra\r\n'),
+        ];
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["a\r\n--abc-extra\r\n--abc--extra\r\nb","a\r\n--abc-extra\r\n--abc--extra\r\nb","ok",true,true]"#
     );
 }

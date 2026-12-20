@@ -4763,6 +4763,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The same on Windows, where the path outside the roots can be a share
+    /// on another machine: the check by text refuses it before the disk or
+    /// the network is asked, and a path inside is resolved once.
+    #[cfg(windows)]
+    #[test]
+    fn paths_outside_the_roots_are_refused_without_disk_work_on_windows() {
+        let root = std::env::temp_dir().join(format!("media-text-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("allowed")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::fs::write(root.join("allowed/a.png"), b"png").unwrap();
+        let allowed = root.join("allowed");
+        let access = Access {
+            declared: Capabilities::from_json(
+                &serde_json::json!({ "fs": { "read": [allowed.to_str().unwrap()] } }),
+            )
+            .unwrap(),
+            granted: None,
+        };
+        let files = MediaFiles::new(&access, None, &TrustedPaths::default(), true);
+        let before = resolves();
+        for outside in [
+            root.join("elsewhere/x.png"),
+            PathBuf::from(r"\\nsh-unreachable.invalid\share\x.png"),
+        ] {
+            assert_eq!(files.readable(&outside), None, "{}", outside.display());
+        }
+        assert_eq!(
+            resolves(),
+            before,
+            "outside the roots, nothing was resolved"
+        );
+        assert!(files.readable(&allowed.join("a.png")).is_some());
+        assert_eq!(resolves(), before + 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Every check of a local file resolves it again: a file granted once
     /// and then replaced by a symlink out of the root is refused (#1417's
     /// review), never answered from an earlier check.

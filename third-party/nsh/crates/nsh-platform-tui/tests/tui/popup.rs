@@ -817,6 +817,70 @@ fn a_framed_popup_beside_its_trigger_starts_its_rows_on_the_trigger_s_row() {
     );
 }
 
+#[component]
+fn FileCompletions() -> impl IntoElement {
+    let anchor = element_ref();
+    let role = signal(AccessibilityRole::None);
+    let popup = || overlay().anchor(&anchor).align(Align::Start);
+    let files = list(1usize, |_| {
+        view()
+            .flex_row()
+            .justify_between()
+            .child(text("parser_alpha.rs").number_of_lines(1))
+            .child(text("src/commands"))
+    })
+    .role(AccessibilityRole::Listbox)
+    .scrollbar(false)
+    .h(px(16.0));
+    view()
+        .flex_1()
+        .child(view().flex_1())
+        .child(view().element_ref(&anchor).w(px(40.0)).child(text("@par")))
+        .child(
+            popup()
+                .placement(Placement::Top)
+                .w_full()
+                .role(role)
+                .on_cancel(move || role.set(AccessibilityRole::Summary))
+                .child(files),
+        )
+        .child(
+            popup().placement(Placement::Right).child(
+                view()
+                    .role(AccessibilityRole::Summary)
+                    .bg(nsh_core::color::rgb(0x333333))
+                    .child(text("1 match")),
+            ),
+        )
+}
+
+#[test]
+fn summary_overlays_sit_flush_above_and_beside_their_anchor() {
+    for cols in [80, 28] {
+        let (mut view, rx) = surface();
+        let mut terminal = Terminal::new(TestBackend::new(cols, 24)).unwrap();
+        view.load(App::Rust(Root::new::<FileCompletions>(|| ())))
+            .unwrap();
+        draw_until(&mut view, &mut terminal, &rx, "parser");
+        assert_eq!(find(&terminal, "╭"), Some((0, 20)));
+        assert_eq!(find(&terminal, "╯"), Some((cols - 1, 22)));
+        press_key(&mut view, "Escape", false);
+        draw_until_gone(&mut view, &mut terminal, &rx, "╭");
+        for (label, at) in [
+            ("parser_alpha.rs", (0, 22)),
+            ("src/commands", (cols - 12, 22)),
+            ("@par 1 match", (0, 23)),
+        ] {
+            assert_eq!(
+                find(&terminal, label),
+                Some(at),
+                "{label}\n{}",
+                dump(&terminal)
+            );
+        }
+    }
+}
+
 /// A page with a row of `zzz` words across the screen, under a sheet at the right
 /// with a panel 10 Cells wide: a fill, a line on its leading edge.
 #[component]

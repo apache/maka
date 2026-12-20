@@ -996,107 +996,49 @@ pub(crate) fn full_screen_changed(surface: &Surface, hwnd: HWND) {
 
 // --- The app's title bar ----------------------------------------------------------------
 
-/// Edges of a monitor that currently hold an auto-hide taskbar or appbar.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct AutoHideEdges {
-    left: bool,
-    top: bool,
-    right: bool,
-    bottom: bool,
-}
+// Explorer needs a physical pixel at an auto-hide edge to reveal the taskbar.
+fn inset_auto_hide_bars(rect: &mut RECT) {
+    use windows::Win32::UI::Shell::{ABM_GETAUTOHIDEBAREX, APPBARDATA, SHAppBarMessage};
 
-/// Pixels to inset a maximized custom-chrome client rect on an auto-hide
-/// taskbar edge so Windows Explorer does not treat the window as fullscreen
-/// and still reveals the taskbar when the cursor reaches the screen edge.
-const AUTOHIDE_TASKBAR_INSET_PX: i32 = 1;
-
-fn apply_autohide_insets(rect: &mut RECT, monitor_rect: RECT, edges: AutoHideEdges) {
-    if edges.left
-        && rect.left <= monitor_rect.left
-        && rect.right - rect.left > AUTOHIDE_TASKBAR_INSET_PX
-    {
-        rect.left += AUTOHIDE_TASKBAR_INSET_PX;
-    }
-    if edges.right
-        && rect.right >= monitor_rect.right
-        && rect.right - rect.left > AUTOHIDE_TASKBAR_INSET_PX
-    {
-        rect.right -= AUTOHIDE_TASKBAR_INSET_PX;
-    }
-    if edges.top
-        && rect.top <= monitor_rect.top
-        && rect.bottom - rect.top > AUTOHIDE_TASKBAR_INSET_PX
-    {
-        rect.top += AUTOHIDE_TASKBAR_INSET_PX;
-    }
-    if edges.bottom
-        && rect.bottom >= monitor_rect.bottom
-        && rect.bottom - rect.top > AUTOHIDE_TASKBAR_INSET_PX
-    {
-        rect.bottom -= AUTOHIDE_TASKBAR_INSET_PX;
-    }
-}
-
-fn touching_monitor_edges(rect: RECT, monitor_rect: RECT) -> AutoHideEdges {
-    AutoHideEdges {
-        left: rect.left <= monitor_rect.left,
-        top: rect.top <= monitor_rect.top,
-        right: rect.right >= monitor_rect.right,
-        bottom: rect.bottom >= monitor_rect.bottom,
-    }
-}
-
-fn autohide_edges_for_monitor(monitor_rect: RECT, candidate_edges: AutoHideEdges) -> AutoHideEdges {
-    use windows::Win32::UI::Shell::{
-        ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, SHAppBarMessage,
-    };
-
-    // Query `ABM_GETAUTOHIDEBAREX` directly without gating on `ABM_GETSTATE &
-    // ABS_AUTOHIDE`, because third-party auto-hide appbars can be registered on
-    // a monitor edge even when the Windows taskbar itself is docked/visible.
-    // Limit queries to monitor edges that the proposed rect actually reaches.
-    let has_bar = |edge: u32| -> bool {
-        let mut data = APPBARDATA {
-            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-            uEdge: edge,
-            rc: monitor_rect,
-            ..Default::default()
-        };
-        // SAFETY: plain Shell query with initialized cbSize, uEdge, and monitor rect.
-        unsafe { SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut data) != 0 }
-    };
-    AutoHideEdges {
-        left: candidate_edges.left && has_bar(ABE_LEFT),
-        top: candidate_edges.top && has_bar(ABE_TOP),
-        right: candidate_edges.right && has_bar(ABE_RIGHT),
-        bottom: candidate_edges.bottom && has_bar(ABE_BOTTOM),
-    }
-}
-
-fn inset_autohide_taskbar(hwnd: HWND, rect: &mut RECT) {
-    if crate::window::is_full_screen(hwnd) {
-        return;
-    }
     let mut monitor = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    // Query the monitor for the proposed `rect` (already on the target monitor
-    // during cross-monitor `WM_NCCALCSIZE`), not the window's stale HWND rect.
-    // SAFETY: plain monitor query with valid local input/output structs.
-    let ok = unsafe {
-        let m = MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST);
-        GetMonitorInfoW(m, &mut monitor).as_bool()
-    };
-    if !ok {
-        return;
+    // The proposed rect can already be on the next monitor.
+    // SAFETY: plain calls with a valid rect and a sized output struct.
+    unsafe {
+        let target = MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(target, &mut monitor).as_bool() {
+            return;
+        }
     }
-    let candidate_edges = touching_monitor_edges(*rect, monitor.rcMonitor);
-    apply_autohide_insets(
-        rect,
-        monitor.rcMonitor,
-        autohide_edges_for_monitor(monitor.rcMonitor, candidate_edges),
-    );
+    inset_edges(rect, monitor.rcMonitor, |edge| {
+        let mut data = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            uEdge: edge,
+            rc: monitor.rcMonitor,
+            ..Default::default()
+        };
+        // SAFETY: the query takes a sized APPBARDATA with the edge and monitor rect.
+        unsafe { SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut data) != 0 }
+    });
+}
+
+fn inset_edges(rect: &mut RECT, monitor: RECT, has_bar: impl Fn(u32) -> bool) {
+    use windows::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP};
+
+    if rect.left <= monitor.left && has_bar(ABE_LEFT) {
+        rect.left = monitor.left + 1;
+    }
+    if rect.top <= monitor.top && has_bar(ABE_TOP) {
+        rect.top = monitor.top + 1;
+    }
+    if rect.right >= monitor.right && has_bar(ABE_RIGHT) {
+        rect.right = monitor.right - 1;
+    }
+    if rect.bottom >= monitor.bottom && has_bar(ABE_BOTTOM) {
+        rect.bottom = monitor.bottom - 1;
+    }
 }
 
 /// `WM_NCCALCSIZE`: with the title bar hidden, the client area reaches the
@@ -1119,7 +1061,7 @@ pub(crate) fn nc_calc_size(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option
                 r.top += inset;
                 r.right -= inset;
                 r.bottom -= inset;
-                inset_autohide_taskbar(hwnd, r);
+                inset_auto_hide_bars(r);
             }
         }
         return Some(LRESULT(0));
@@ -1144,7 +1086,7 @@ pub(crate) fn nc_calc_size(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option
                 top_border(hwnd)
             };
         if maximized {
-            inset_autohide_taskbar(hwnd, &mut params.rgrc[0]);
+            inset_auto_hide_bars(&mut params.rgrc[0]);
         }
     }
     Some(LRESULT(0))
@@ -3359,7 +3301,7 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             .map(|a| (a.id, a.role))
     };
     match found {
-        Some((id, role)) => {
+        Some((id, role)) if !crate::keyboard::alt_graph(event) => {
             let hwnd = crate::app_window::hwnd_showing(surface, &surface.input_root());
             if role == Some(MenuRole::ToggleFullScreen)
                 && !crate::app_window::full_screen_eligible(hwnd)
@@ -3369,7 +3311,7 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             choose(surface, hwnd, id, role, None);
             true
         }
-        None => false,
+        _ => false,
     }
 }
 
@@ -3558,6 +3500,46 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn only_auto_hide_edges_reached_by_the_client_are_inset() {
+        use windows::Win32::UI::Shell::ABE_BOTTOM;
+
+        let monitor = RECT {
+            left: -1920,
+            top: 40,
+            right: 0,
+            bottom: 1120,
+        };
+        let mut rect = monitor;
+        inset_edges(&mut rect, monitor, |edge| edge == ABE_BOTTOM);
+        assert_eq!(
+            rect,
+            RECT {
+                bottom: 1119,
+                ..monitor
+            }
+        );
+
+        let mut work = RECT {
+            bottom: 1080,
+            ..monitor
+        };
+        inset_edges(&mut work, monitor, |_| true);
+        assert_eq!(
+            work,
+            RECT {
+                left: -1919,
+                top: 41,
+                right: -1,
+                bottom: 1080
+            }
+        );
+
+        let mut ordinary = monitor;
+        inset_edges(&mut ordinary, monitor, |_| false);
+        assert_eq!(ordinary, monitor);
+    }
 
     #[test]
     fn caption_buttons_area_is_the_right_of_the_title_bar() {
@@ -4644,122 +4626,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn autohide_taskbar_insets_only_requested_edges_and_never_inverts_rect() {
-        let monitor = RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        };
-        let mut bottom = monitor;
-        apply_autohide_insets(
-            &mut bottom,
-            monitor,
-            AutoHideEdges {
-                bottom: true,
-                ..Default::default()
-            },
-        );
-        assert_eq!(
-            bottom,
-            RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080 - AUTOHIDE_TASKBAR_INSET_PX,
-            }
-        );
-
-        // A rect that does not reach the monitor edge (e.g. maxSize-constrained
-        // or docked taskbar) is left untouched.
-        let constrained_initial = RECT {
-            left: 10,
-            top: 20,
-            right: 500,
-            bottom: 400,
-        };
-        let mut constrained = constrained_initial;
-        apply_autohide_insets(
-            &mut constrained,
-            monitor,
-            AutoHideEdges {
-                left: true,
-                top: true,
-                right: true,
-                bottom: true,
-            },
-        );
-        assert_eq!(constrained, constrained_initial);
-
-        let all_monitor = RECT {
-            left: 10,
-            top: 20,
-            right: 500,
-            bottom: 400,
-        };
-        let mut all = all_monitor;
-        apply_autohide_insets(
-            &mut all,
-            all_monitor,
-            AutoHideEdges {
-                left: true,
-                top: true,
-                right: true,
-                bottom: true,
-            },
-        );
-        assert_eq!(
-            all,
-            RECT {
-                left: 10 + AUTOHIDE_TASKBAR_INSET_PX,
-                top: 20 + AUTOHIDE_TASKBAR_INSET_PX,
-                right: 500 - AUTOHIDE_TASKBAR_INSET_PX,
-                bottom: 400 - AUTOHIDE_TASKBAR_INSET_PX,
-            }
-        );
-
-        // Degenerate 1px rect must not invert.
-        let tiny_monitor = RECT {
-            left: 0,
-            top: 0,
-            right: 1,
-            bottom: 1,
-        };
-        let mut tiny = tiny_monitor;
-        apply_autohide_insets(
-            &mut tiny,
-            tiny_monitor,
-            AutoHideEdges {
-                left: true,
-                top: true,
-                right: true,
-                bottom: true,
-            },
-        );
-        assert_eq!(tiny, tiny_monitor);
-
-        // Candidate edge detection skips edges pulled away from the monitor
-        // bounds (e.g. a docked taskbar on the bottom edge) while keeping
-        // edges that touch the monitor bounds (e.g. for third-party appbars).
-        let docked_bottom = RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1032,
-        };
-        assert_eq!(
-            touching_monitor_edges(docked_bottom, monitor),
-            AutoHideEdges {
-                left: true,
-                top: true,
-                right: true,
-                bottom: false,
-            }
-        );
-        assert_eq!(
-            touching_monitor_edges(constrained_initial, monitor),
-            AutoHideEdges::default()
-        );
-    }
 }

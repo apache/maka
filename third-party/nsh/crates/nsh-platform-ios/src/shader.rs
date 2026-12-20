@@ -531,13 +531,24 @@ impl Shaders {
     /// A transition starts ([`nsh_core::MountItem::ShaderTransition`],
     /// before the rest of its batch): the children as they show now (or
     /// the running transition's frame) are its `from`.
-    pub(crate) fn start_transition(&mut self, id: NodeId, duration: std::time::Duration) {
+    pub(crate) fn start_transition(
+        &mut self,
+        id: NodeId,
+        duration: std::time::Duration,
+        reverse: bool,
+    ) {
         let Some(Some(renderer)) = self.renderer.get() else {
             return;
         };
         let Some(s) = self.views.get_mut(&id) else {
             return;
         };
+        // Back to the value the run left: it turns around from where it is.
+        if reverse && s.view.reverse_transition(Instant::now()) {
+            s.mark(true);
+            self.wake();
+            return;
+        }
         let bounds = s.host.bounds().size;
         let unmasked = s.sync_size(bounds, s.scale);
         if bounds.width <= 0.0 || bounds.height <= 0.0 || s.view.is_collapsed() {

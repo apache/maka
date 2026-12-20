@@ -385,6 +385,14 @@ over the window wherever it is in the tree, header items and input accessories w
 `<Text onPress>`, a `TextView`'s links) are views of the model too (`Screen::set_spans`), inside their text view (or
 the span around them), found by their characters (`text:`, a bare string) and pressed as the platform presses them:
 the events go to the span's node; they are not texts of their own (`texts()` lists the text view's).
+`Screen::match_texts` reads the text each view a selector matches shows, in `Screen::resolve`'s order: what `texts()`
+lists of the view and of the views inside it (those of `Screen::shown`), joined in its order with nothing between, a
+text's characters as `AttributedText::visible_text` gives them (no hidden run, nor the empty attachments and glue
+that pad a span), a span node's from its text view, and what each inline view shows in place of its attachment's
+placeholder (the text view's views in order; `texts()` keeps the placeholder, U+FFFC, and lists the inline view's
+text after its text). Nothing is trimmed and no label read; an input's text is `input_text`'s, not part of it.
+`app.texts(selector)` returns it (`app.texts()` without one); on a real host the agent's model answers it
+(`TestStep::Texts` with its `selector`), on the web the page's model through `agent::answer`.
 `Screen::span_style` reads the resolved style of characters a selector names (`id:<testID>` a nested text's test id,
 `text:<text>` where the text reads it), the first character's, including a nested text's background, its resolved line height and letter spacing (points) and the `fontFamily` it was given. `app.spanStyle`
 returns that style; on a real host the agent's model answers it (`TestStep::SpanStyle`, a `protocol::SpanStyle`). `Screen::view_style` reads a view's last `ViewStyle` mount item: `backgroundColor` (absent when transparent), its own `opacity`, `effectiveOpacity` (multiplied through its ancestors), `cornerRadii`, and `borderWidths` with `borderColors` (each absent when the view has none). The protocol response to `app.viewStyle` also reads the resolved `boxShadow` layers from the same mount item, or returns null when nothing matches (`TestStep::ViewStyle`).
@@ -650,7 +658,7 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
 
 Rust tests use the driver directly: `nsh_testing::start` (the engine with its frames, the batches to the caller),
 `Screen` (texts in tree order, the commands sent since the last `clear_commands`, `press_target`, `matches`,
-`input_text`) and `Headless`.
+`input_text`, `match_texts`) and `Headless`.
 `EngineConfig::new(app)` is the phone-sized config the tests start from. The features add the rest in layers, so a
 Rust app's tests link neither the bundler nor QuickJS: `js` is `nsh test`'s side (below), `bundle` builds a TSX entry
 against given sets in process (`compile_tsx`, `tsx`, `compiler`).

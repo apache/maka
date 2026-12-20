@@ -221,11 +221,11 @@ nsh package --target android --run
 写出 `.nsh/out/<Name>.apk`。APK 直接用 SDK 的构建工具（`aapt2`、`zipalign`、`apksigner`）组装，不经过 Gradle。要求：
 
 - Android SDK，通过 `ANDROID_HOME`（或 `ANDROID_SDK_ROOT`，或 `~/Library/Android/sdk`）查找，需要安装 build tools 和
-  `platforms;android-35` 包。缺少时 NSH 会告诉你对应的 `sdkmanager` 命令。
+  `platforms;android-36` 包（应用目标级别对应的那个）。缺少时 NSH 会告诉你对应的 `sdkmanager` 命令。
 - 一个 JDK，用于首次创建 debug keystore，以及构建应用列出的 [Java 库](#java-代码)。
 - Rust 应用还需要 Android NDK（`sdkmanager "ndk;<version>"`，或 `ANDROID_NDK_HOME`），用它构建应用的 `libnsh.so`。
 
-应用的目标 API 为 35（`targetSdkVersion`，Google Play 的要求），除非 `nsh.json` 指定了其他级别；应用要求 API 26（Android 8）或更高版本，或应用指定的更高级别（见[最低 API 级别](#最低-api-级别)）。它包含适用于手机 ABI `arm64-v8a` 和 `armeabi-v7a` 的原生代码；
+应用的目标 API 为 36（`targetSdkVersion`，Google Play 对新应用和更新的要求），除非 `nsh.json` 指定了其他级别；应用要求 API 26（Android 8）或更高版本，或应用指定的更高级别（见[最低 API 级别](#最低-api-级别)）。它包含适用于手机 ABI `arm64-v8a` 和 `armeabi-v7a` 的原生代码；
 加上 `--run` 时还包含设备的 ABI，例如模拟器的 `x86_64`。用 `--abi` 可以自己选择，例如 `--abi arm64-v8a` 只面向 64 位手机，APK 最小：
 
 ```sh
@@ -252,14 +252,18 @@ NSH_KEYSTORE_PASSWORD=… nsh package --target android \
 
 ### 目标 API 级别
 
-`nsh.json` 中的 `android.targetSdk` 设置应用的目标 API 级别（默认 35，最低 28）。应用也会针对这个级别编译，所以 SDK 中需要有对应的
-platform（`sdkmanager "platforms;android-36"`）：
+`nsh.json` 中的 `android.targetSdk` 设置应用的目标 API 级别（默认 36，最低 28）。应用也会针对这个级别编译，所以 SDK 中需要有对应的
+platform（`sdkmanager "platforms;android-36"`）。不通过 Google Play 分发、还没适配 Android 16 变化的应用可以保留之前的级别（Google Play
+不接受目标低于 API 36 的新应用和更新）：
 
 ```json
 {
-  "android": { "targetSdk": 36 }
+  "android": { "targetSdk": 35 }
 }
 ```
+
+目标 API 36 对 NSH 应用的影响：在宽度至少 600 dp 的屏幕上（平板、展开的折叠屏），Android 会忽略 `screenOrientation`，让应用以任意方向
+铺满窗口（见[屏幕方向](#屏幕方向)）。返回手势和返回键本来就以 Android 13 的返回回调交给应用，应用也已经按 API 35 的要求 edge-to-edge 绘制。
 
 ### 最低 API 级别
 
@@ -287,6 +291,8 @@ Android 默认由系统决定屏幕方向。需要固定或限制整个应用的
 ```
 
 取值必须是 Android `<activity android:screenOrientation>` 的合法值之一，例如 `landscape`、`portrait`、`sensorLandscape`、`sensorPortrait`、`reverseLandscape`、`reversePortrait`、`userLandscape`、`userPortrait`、`sensor`、`fullSensor`、`nosensor`、`user`、`fullUser` 或 `locked`（也接受 `unspecified` 和 `behind`，不过省略该键本身就是 Android 的默认行为）。传入其他字符串会报错并列出允许的取值。
+
+在宽度至少 600 dp 的屏幕上，Android 16 会对目标 API 36（默认值）的应用忽略它，平板或展开的折叠屏会以任意方向显示应用：页面要按两种方向布局。
 
 不写该键时不会生成此属性，保持 Android 默认行为。`nsh run --target android` 也会对开发宿主应用相同的设置。页面级的 [`supportedOrientations`](../elements/nav-stack.md#navpage-属性) 在页面显示期间仍会临时覆盖它，页面退出后恢复为应用声明的方向。
 

@@ -1075,8 +1075,14 @@ impl Surface {
                 if !done {
                     self.resize_late.set(true);
                 }
-                if applied {
-                    self.write_animations();
+                // The new size changes what can be seen even when the
+                // layout at it sends nothing (a static tree in a root that
+                // grew): views put off at the old size may show now, and an
+                // idle surface has no frame to revisit them at (#6957).
+                if applied || self.needs_revisit() {
+                    if applied {
+                        self.write_animations();
+                    }
                     self.revisit();
                     crate::text_input::sync(self);
                 }

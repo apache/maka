@@ -55,6 +55,10 @@ pub(crate) enum Handlers {
     SelectionMenu,
 }
 
+impl Handlers {
+    const ALL: [Self; 3] = [Self::HeaderLeft, Self::HeaderRight, Self::SelectionMenu];
+}
+
 pub(crate) struct MenuReleases {
     notify: Arc<dyn Fn(NodeId) + Send + Sync>,
     pub(crate) screens: mpsc::Receiver<NodeId>,
@@ -916,11 +920,30 @@ pub(crate) fn clear_screen(cx: *mut JsContext, id: NodeId) {
     clear_header(cx, id, Handlers::HeaderRight);
 }
 
-fn clear_header(cx: *mut JsContext, id: u32, side: Handlers) {
+pub(crate) fn clear_header(cx: *mut JsContext, id: u32, side: Handlers) {
     let removed = menus(cx).header.borrow_mut().remove(&(id, side));
     if let Some(old) = removed {
         for (_, f) in old.into_iter().flat_map(|b| b.functions) {
             free(cx, f);
+        }
+    }
+}
+
+/// The functions kept until [`clear_header_rt`] are edges from the node,
+/// not independent roots, even when several bindings share a function.
+pub(crate) fn mark_header_rt(rt: *mut qjs::JSRuntime, id: u32, mark: qjs::JS_MarkFunc) {
+    let Some(state) = crate::state::of_runtime(rt) else {
+        return;
+    };
+    // SAFETY: the state's menus, while the runtime lives.
+    let header = unsafe { &(*state).menus }.header.borrow();
+    for side in Handlers::ALL {
+        let Some(bindings) = header.get(&(id, side)) else {
+            continue;
+        };
+        for &(_, f) in bindings.iter().flat_map(|b| &b.functions) {
+            // SAFETY: each binding owns a reference in this runtime.
+            unsafe { qjs::JS_MarkValue(rt, f, mark) };
         }
     }
 }
@@ -933,11 +956,7 @@ pub(crate) fn clear_header_rt(rt: *mut qjs::JSRuntime, id: u32) {
     };
     // SAFETY: the state's menus, while the runtime lives.
     let menus = unsafe { &(*state).menus };
-    for side in [
-        Handlers::HeaderLeft,
-        Handlers::HeaderRight,
-        Handlers::SelectionMenu,
-    ] {
+    for side in Handlers::ALL {
         let Some(old) = menus.header.borrow_mut().remove(&(id, side)) else {
             continue;
         };

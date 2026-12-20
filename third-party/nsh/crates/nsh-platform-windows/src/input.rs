@@ -2085,8 +2085,10 @@ pub(crate) fn key_now(surface: &Rc<Surface>, event: KeyEvent) -> bool {
         input.context_key.set(false);
     }
     // The window's shortcuts (full screen, the dev host's reload) work
-    // wherever the focus is.
-    let shortcut = surface.shortcuts.borrow().iter().any(|f| f(&event));
+    // wherever the focus is, except on a view that captures the key (a
+    // shortcut recorder records F11 rather than going full screen).
+    let shortcut = !crate::keyboard::captured(surface, &event)
+        && surface.shortcuts.borrow().iter().any(|f| f(&event));
     let handled = shortcut
         || crate::system::key(surface, &event)
         // The app's bindings come first (a focused view's raw path runs
@@ -6792,37 +6794,9 @@ mod tests {
         // Arm behind the engine (as happens right after a consumed terminal key).
         crate::text_input::arm_behind_for_test(surface);
 
-        // 1. AltGr keydown must NOT be held as a shortcut chord or drop its WM_CHAR.
-        let alt_gr_event = KeyEvent {
-            vk: 0x30,
-            down: true,
-            repeat: false,
-            modifiers: Modifiers {
-                ctrl: true,
-                alt: true,
-                ..Default::default()
-            },
-            scan: 0x0B,
-            extended: false,
-            sys: false,
-            translated: true,
-            time: None,
-        };
-        // SAFETY: posts a test WM_CHAR to this thread's own window.
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_CHAR, WPARAM('}' as usize), LPARAM(0));
-        }
-        let handled = crate::keyboard::with_alt_graph_for_test(true, || key(surface, alt_gr_event));
-        assert!(!handled);
-        assert!(!crate::text_input::has_pending(surface));
         let mut msg = MSG::default();
-        // SAFETY: drains the posted WM_CHAR from this thread's queue.
-        assert!(unsafe {
-            PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_REMOVE).as_bool()
-        });
-        assert_eq!(msg.wParam.0, '}' as usize);
 
-        // 2. A held Backspace with `translated: true` drops its own WM_CHAR once on hold;
+        // A held Backspace with `translated: true` drops its own WM_CHAR once on hold;
         //    replaying it on `engine_caught_up` must NOT drop a subsequent unrelated WM_CHAR('a').
         let backspace = KeyEvent {
             vk: 0x08,

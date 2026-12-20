@@ -26,7 +26,8 @@ The module can be imported on every platform:
 | Platform | `checkForUpdate` | `downloadUpdate`, `installAndRestart`, `installOnQuit` | Packages |
 | --- | --- | --- | --- |
 | macOS, Windows, Linux (packaged) | Checks the source | Download and replace the app | Check, download, `restartToPackage` restarts into it |
-| iOS, Android | Checks the source; `url` is the store link (`nsh update-manifest --link`) | Reject: send the user to `url` | Check and download; the package runs from the next start |
+| Android (packaged `.apk`) | Checks the source (`android-<arch>`, falling back to `android`) | `downloadUpdate` and `installAndRestart` download, verify and open the system APK installer (`installOnQuit` rejects) | Check and download; the package runs from the next start |
+| iOS, Android (`.aab` / `--link`) | Checks the source; `url` is the store link (`nsh update-manifest --link`) | Reject: send the user to `url` | Check and download; the package runs from the next start |
 | Web, development runs, apps without `"updater"` | Resolves `null` | Reject | `checkForPackage` resolves `null`, `runningPackage()` is `null`, `shellInfo()` has no `version` |
 
 It needs no capability: `capabilities.network` does not apply, since the app's code cannot choose where these requests
@@ -95,8 +96,8 @@ native shell) is behind.
 | --- | --- |
 | `version` | The new version, semver |
 | `notes` | What changed, as the manifest's `--notes` file says it; with `locale`, its notes in that language (or the nearest shorter tag, `zh-Hant` then `zh` for `zh-Hant-TW`) when it has them, downloading only that file |
-| `url` | Where the user can get it by hand: the archive, or the store page on iOS and Android. Pass it to [`openUrl`](./nsh.md#openurl) when `canInstall` is false |
-| `canInstall` | Whether `downloadUpdate`, `installAndRestart` and `installOnQuit` work in this run: a packaged desktop app installed where the user can write. False on iOS and Android, and under a directory only the system writes (a system package) |
+| `url` | Where the user can get it by hand: the archive or APK, or the store page on iOS and Android store builds. Pass it to [`openUrl`](./nsh.md#openurl) when `canInstall` is false |
+| `canInstall` | Whether `downloadUpdate` and `installAndRestart` work in this run (`installOnQuit` is desktop only): a packaged desktop app installed where the user can write, or a direct Android `.apk` build with `REQUEST_INSTALL_PACKAGES` when the manifest offers a verified APK (`sha256`). False on iOS, in Android `.aab` store builds, for store links, and under a directory only the system writes (a system package) |
 | `shell` | Whether only the installed app is behind: this run's [package](#checkforpackage) is already this version or later, so the update brings a newer runtime and native shell, not newer code. Apps that update by package can offer it as a quieter, optional step |
 
 It rejects when the source cannot be reached or its manifest is not acceptable: a bad or missing signature when
@@ -183,16 +184,23 @@ controller.abort();
 function installAndRestart(): Promise<void>;
 ```
 
-NSH unpacks the archive next to the app and checks that it contains one runnable app. On macOS it also checks the code
-signature. The app can change its ID and name. NSH replaces the app and restarts it as `Application.restart()` does.
-The new version starts after this process exits. The promise settles only on failure, leaving the installed app unchanged.
+On the desktop, NSH unpacks the archive next to the app and checks that it contains one runnable app. On macOS it also
+checks the code signature. The app can change its ID and name. NSH replaces the app and restarts it as
+`Application.restart()` does. The new version starts after this process exits. The promise settles only on failure,
+leaving the installed app unchanged.
 
-Both `installAndRestart` and [`installOnQuit`](#installonquit) reject with these `error.code` values when an update is missing.
+On Android, NSH stages a digest-verified, read-only copy of the downloaded APK into its private cache directory, checks
+that the APK's package name matches the running app, serves it through the dedicated read-only `UpdateApkProvider`,
+prompts the user in system settings if "Install unknown apps" (`REQUEST_INSTALL_PACKAGES`) is not yet granted, and
+launches Android's system package installer. The promise resolves once the installer opens.
+
+Both `installAndRestart` and [`installOnQuit`](#installonquit) reject with these `error.code` values when an update cannot start.
 
 | Code | What to do |
 | --- | --- |
 | `ERR_NSH_UPDATE_NOT_DOWNLOADED` | Call `downloadUpdate()` before installing. A new check can select a different archive even for the same version. |
-| `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Check that `checkForUpdate()` returned an update with `canInstall: true`. |
+| `ERR_NSH_UPDATE_PERMISSION_REQUIRED` | Android only: the user returned from Settings without granting "Install unknown apps". The downloaded APK is kept; call `installAndRestart()` again to retry. |
+| `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` | Check that `checkForUpdate()` returned an update with `canInstall: true` (`installOnQuit` is desktop only). |
 
 On Linux and macOS the whole directory or `.app` is replaced, keeping the name the user gave it; on Windows the files
 are replaced one by one and put back if one fails.

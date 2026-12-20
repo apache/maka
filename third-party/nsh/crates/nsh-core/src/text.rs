@@ -1682,10 +1682,10 @@ pub trait TextEngine {
     /// Size of the prepared text with an optional maximum width.
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points>;
 
-    /// Exact unrounded single-line advance width of `prepared`, used by canvas
-    /// `measureText` and terminal monospace cell/glyph advance calculations
-    /// where integer ceiling rounding in [`Self::measure`] would drift cell
-    /// grids and distort per-glyph fitting.
+    /// Unrounded advance width of the prepared text laid out on one line.
+    /// Engines that round the layout box in [`Self::measure`] can return the
+    /// fractional width here so callers such as canvas `measureText` do not
+    /// accumulate rounding across successive runs.
     fn measure_advance(&self, prepared: &Self::Prepared) -> Points {
         self.measure(prepared, None).width
     }

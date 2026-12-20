@@ -696,6 +696,14 @@ struct ShaderNode {
     /// (`None` before the first: it starts no transition).
     value: Option<crate::shader::TransitionKey>,
     shown: Option<crate::shader::TransitionKey>,
+    /// The run the platform shows, if it may still go: the value it left,
+    /// when it started and for how long. A change back to that value turns
+    /// the run around (`MountItem::ShaderTransition::reverse`).
+    run: Option<(
+        crate::shader::TransitionKey,
+        std::time::Instant,
+        std::time::Duration,
+    )>,
     /// `duration` in milliseconds (transitions).
     duration: Option<f32>,
     /// `fallback` (transitions).

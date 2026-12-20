@@ -806,6 +806,103 @@ pub(crate) fn header_param(value: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Result of validating the bytes immediately following `--{boundary}`.
+enum DelimiterTail {
+    /// Part delimiter (`[SP|HTAB]*\r\n`); holds the number of trailing bytes
+    /// after `--{boundary}` through `\r\n`.
+    Part(usize),
+    /// Closing delimiter (`--[SP|HTAB]*(EOF | \r\n...)`).
+    Close,
+}
+
+/// Match returned by [`find_delimiter`].
+enum DelimiterMatch {
+    /// Part delimiter; `start` is the start of the delimiter (including leading
+    /// `\r\n` when present) and `next` is the first byte of the part's headers.
+    Part { start: usize, next: usize },
+    /// Closing delimiter; `start` is the start of the delimiter (including
+    /// leading `\r\n` when present).
+    Close { start: usize },
+}
+
+impl DelimiterMatch {
+    fn start(&self) -> usize {
+        match *self {
+            DelimiterMatch::Part { start, .. } | DelimiterMatch::Close { start } => start,
+        }
+    }
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    hay.get(from..)?
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|p| p + from)
+}
+
+/// Validates the bytes immediately following `--{boundary}` per RFC 2046 §5.1.1:
+/// either `--` followed by optional `SP`/`HTAB` and EOF or `\r\n` (closing
+/// delimiter), or optional `SP`/`HTAB` followed by `\r\n` (part delimiter).
+fn classify_delimiter_tail(after: &[u8]) -> Option<DelimiterTail> {
+    if let Some(rest) = after.strip_prefix(b"--") {
+        let pad = rest
+            .iter()
+            .take_while(|&&b| b == b' ' || b == b'\t')
+            .count();
+        let tail = &rest[pad..];
+        return (tail.is_empty() || tail.starts_with(b"\r\n")).then_some(DelimiterTail::Close);
+    }
+    let pad = after
+        .iter()
+        .take_while(|&&b| b == b' ' || b == b'\t')
+        .count();
+    after[pad..]
+        .starts_with(b"\r\n")
+        .then_some(DelimiterTail::Part(pad + 2))
+}
+
+/// Finds the next valid RFC 2046 §5.1.1 delimiter in `body` at or after `from`.
+///
+/// `crlf_delim` must be `b"\r\n--{boundary}"`. When `allow_at_start` is true
+/// and `from == 0`, a leading `--{boundary}` without a preamble `CRLF` is
+/// checked first before scanning for `\r\n--{boundary}`.
+fn find_delimiter(
+    body: &[u8],
+    crlf_delim: &[u8],
+    from: usize,
+    allow_at_start: bool,
+) -> Option<DelimiterMatch> {
+    let dash_delim = &crlf_delim[2..];
+    if allow_at_start
+        && from == 0
+        && let Some(after) = body.strip_prefix(dash_delim)
+        && let Some(tail) = classify_delimiter_tail(after)
+    {
+        return Some(match tail {
+            DelimiterTail::Part(len) => DelimiterMatch::Part {
+                start: 0,
+                next: dash_delim.len() + len,
+            },
+            DelimiterTail::Close => DelimiterMatch::Close { start: 0 },
+        });
+    }
+    let mut cursor = from;
+    while let Some(pos) = find_bytes(body, crlf_delim, cursor) {
+        let after_delim = pos + crlf_delim.len();
+        if let Some(tail) = classify_delimiter_tail(&body[after_delim..]) {
+            return Some(match tail {
+                DelimiterTail::Part(len) => DelimiterMatch::Part {
+                    start: pos,
+                    next: after_delim + len,
+                },
+                DelimiterTail::Close => DelimiterMatch::Close { start: pos },
+            });
+        }
+        cursor = pos + 1;
+    }
+    None
+}
+
 /// Parses a `multipart/form-data` body with `boundary`: its entries
 /// (`None`: malformed).
 pub(crate) fn parse_multipart(
@@ -813,36 +910,25 @@ pub(crate) fn parse_multipart(
     body: &[u8],
     boundary: &str,
 ) -> R<Option<Vec<(String, FormValue)>>> {
-    let delimiter = format!("--{boundary}");
-    let d = delimiter.as_bytes();
-    let find = |hay: &[u8], needle: &[u8], from: usize| {
-        hay.get(from..)?
-            .windows(needle.len())
-            .position(|w| w == needle)
-            .map(|p| p + from)
-    };
-    let Some(mut at) = find(body, d, 0) else {
+    if boundary.is_empty() {
+        return Ok(None);
+    }
+    let crlf_delim = format!("\r\n--{boundary}");
+    let crlf_delim = crlf_delim.as_bytes();
+    let Some(mut delim) = find_delimiter(body, crlf_delim, 0, true) else {
         return Ok(None);
     };
     let mut entries = Vec::new();
-    loop {
-        at += d.len();
-        if body[at..].starts_with(b"--") {
-            return Ok(Some(entries));
-        }
-        if !body[at..].starts_with(b"\r\n") {
-            return Ok(None);
-        }
-        at += 2;
-        let Some(head_end) = find(body, b"\r\n\r\n", at) else {
+    while let DelimiterMatch::Part { next: at, .. } = delim {
+        let Some(head_end) = find_bytes(body, b"\r\n\r\n", at) else {
             return Ok(None);
         };
         let head = String::from_utf8_lossy(&body[at..head_end]).into_owned();
         let content = head_end + 4;
-        let Some(next) = find(body, format!("\r\n{delimiter}").as_bytes(), content) else {
+        let Some(next_delim) = find_delimiter(body, crlf_delim, content, false) else {
             return Ok(None);
         };
-        let value = &body[content..next];
+        let value = &body[content..next_delim.start()];
         let (mut name, mut filename, mut mime) = (None, None, None);
         for line in head.split("\r\n") {
             let Some((k, v)) = line.split_once(':') else {
@@ -866,8 +952,9 @@ pub(crate) fn parse_multipart(
             None => FormValue::Str(String::from_utf8_lossy(value).into_owned()),
         };
         entries.push((name, value));
-        at = next + 2;
+        delim = next_delim;
     }
+    Ok(Some(entries))
 }
 
 pub(crate) const SPECS: &[Spec] = &[
@@ -1236,5 +1323,173 @@ mod tests {
             assert_eq!(bytes.bytes()[0], 0);
             assert_eq!(bytes.bytes()[size - 1], 255);
         }
+    }
+
+    #[test]
+    fn multipart_form_data_ignores_prefix_boundary_matches_in_values() {
+        let host = Host::new().unwrap();
+        let out = run_async(
+            &host,
+            r#"
+            const body = [
+                "--abc",
+                'Content-Disposition: form-data; name="text"',
+                "",
+                "a",
+                "--abc-extra",
+                "--abc--extra",
+                "--abc x",
+                "prefix--abc",
+                "--abc-- y",
+                "b",
+                "--abc",
+                'Content-Disposition: form-data; name="file"; filename="log.txt"',
+                "Content-Type: text/plain",
+                "",
+                "head",
+                "--abc-extra",
+                "--abc--extra",
+                "tail",
+                "--abc",
+                'Content-Disposition: form-data; name="empty"',
+                "",
+                "",
+                "--abc--",
+                "",
+            ].join("\r\n");
+            const fd = await new Response(body, {
+                headers: { "content-type": "multipart/form-data; boundary=abc" },
+            }).formData();
+            return [
+                fd.get("text"),
+                fd.get("file").name,
+                await fd.get("file").text(),
+                fd.get("empty"),
+            ];
+            "#,
+        );
+        assert_eq!(
+            out,
+            r#"["a\r\n--abc-extra\r\n--abc--extra\r\n--abc x\r\nprefix--abc\r\n--abc-- y\r\nb","log.txt","head\r\n--abc-extra\r\n--abc--extra\r\ntail",""]"#
+        );
+    }
+
+    #[test]
+    fn multipart_form_data_handles_preamble_and_transport_padding() {
+        let host = Host::new().unwrap();
+        let out = run_async(
+            &host,
+            r#"
+            const parse = (body) =>
+                new Response(body, {
+                    headers: { "content-type": "multipart/form-data; boundary=abc" },
+                }).formData();
+
+            // Preamble with prefix-matching lines and mid-line delimiter,
+            // plus RFC 2046 transport-padding (SP/HTAB) on every delimiter.
+            const withPreamble = [
+                "--abc-extra",
+                "preamble--abc",
+                "--abc--extra",
+                "--abc x",
+                "--abc \t",
+                'Content-Disposition: form-data; name="first"',
+                "",
+                "one",
+                "--abc\t ",
+                'Content-Disposition: form-data; name="second"',
+                "",
+                "two",
+                "--abc-- \t",
+                "epilogue line",
+                "--abc",
+            ].join("\r\n");
+            const fd1 = await parse(withPreamble);
+
+            // Closing delimiter at EOF (no trailing CRLF), with and without OWS.
+            const eofExact = [
+                "--abc",
+                'Content-Disposition: form-data; name="k"',
+                "",
+                "v1",
+                "--abc--",
+            ].join("\r\n");
+            const eofOws = [
+                "--abc",
+                'Content-Disposition: form-data; name="k"',
+                "",
+                "v2",
+                "--abc-- \t",
+            ].join("\r\n");
+            const fd2 = await parse(eofExact);
+            const fd3 = await parse(eofOws);
+
+            // Empty multipart bodies (direct closing, preamble + closing, and
+            // mid-line fake delimiter before closing).
+            const emptyDirect = await parse("--abc--\r\n");
+            const emptyPreamble = await parse("--abc-extra\r\npreamble\r\n--abc--");
+            const emptyMidline = await parse(
+                'junk--abc\r\nContent-Disposition: form-data; name="a"\r\n\r\nval\r\n--abc--\r\n'
+            );
+
+            return [
+                fd1.get("first"),
+                fd1.get("second"),
+                fd2.get("k"),
+                fd3.get("k"),
+                [...emptyDirect].length,
+                [...emptyPreamble].length,
+                [...emptyMidline].length,
+            ];
+            "#,
+        );
+        assert_eq!(out, r#"["one","two","v1","v2",0,0,0]"#);
+    }
+
+    #[test]
+    fn multipart_form_data_rejects_malformed_delimiters() {
+        let host = Host::new().unwrap();
+        let out = run_async(
+            &host,
+            r#"
+            const rejectsTypeError = async (body, boundary = "abc") => {
+                try {
+                    await new Response(body, {
+                        headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+                    }).formData();
+                    return false;
+                } catch (e) {
+                    return e instanceof TypeError;
+                }
+            };
+
+            const part = '--abc\r\nContent-Disposition: form-data; name="a"\r\n\r\nval';
+            return [
+                // Missing closing delimiter.
+                await rejectsTypeError(part),
+                // Prefix-matching fake closing delimiters.
+                await rejectsTypeError(`${part}\r\n--abc--extra`),
+                await rejectsTypeError(`${part}\r\n--abc--extra\r\n`),
+                await rejectsTypeError(`${part}\r\n--abc-- trailing\r\n`),
+                await rejectsTypeError(`${part}\r\n--abc--\r`),
+                await rejectsTypeError(`${part}\r\n--abc--\n`),
+                // Truncated next-part delimiters.
+                await rejectsTypeError(`${part}\r\n--abc`),
+                await rejectsTypeError(`${part}\r\n--abc \t`),
+                await rejectsTypeError(`${part}\r\n--abc\r\n`),
+                // Closing delimiter not at start of a line (no preceding CRLF).
+                await rejectsTypeError('junk--abc--\r\n'),
+                // Bare LF delimiters (no CRLF).
+                await rejectsTypeError('--abc\nContent-Disposition: form-data; name="a"\n\nval\n--abc--\n'),
+                await rejectsTypeError(`${part}\n--abc--\r\n`),
+                // Empty boundary parameter.
+                await rejectsTypeError('----\r\n', ""),
+            ];
+            "#,
+        );
+        assert_eq!(
+            out,
+            "[true,true,true,true,true,true,true,true,true,true,true,true,true]"
+        );
     }
 }

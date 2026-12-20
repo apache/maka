@@ -18,8 +18,8 @@ use std::{
 use nsh_core::{
     JsonValue,
     element::{
-        Arg, Exception, JsClass, JsError, JsHost, JsIn, JsKind, JsOwned, JsValue, PropError,
-        Registry, TsTypes,
+        Arg, CallbackRet, Exception, JsClass, JsError, JsHost, JsIn, JsKind, JsOwned, JsValue,
+        PropError, Registry, TsTypes,
     },
     host_channel::ModuleFake,
     prelude::*,
@@ -2561,10 +2561,26 @@ struct Steps {
 }
 
 /// A test's answer to the picks (`app.onPick`).
-type PickCallback = Callback<PickRequest, Option<Vec<PickFile>>>;
+type PickCallback = Callback<PickRequest, MaybeAsync<Option<Vec<PickFile>>>>;
 
 /// A test's answer to the dialogs (`app.onDialog`).
-type DialogCallback = Callback<Dialog, Option<String>>;
+type DialogCallback = Callback<Dialog, MaybeAsync<Option<String>>>;
+
+/// What a test's handler answers, or a promise of it (TS: `T | Promise<T>`):
+/// the step awaits what the handler returns ([`Callback::call_async`]), so a
+/// handler may answer later (a dialog once the sheet under it is gone).
+pub struct MaybeAsync<T>(pub T);
+
+impl<T: JsValue> CallbackRet for MaybeAsync<T> {
+    fn ts_type(types: &mut TsTypes) -> String {
+        let t = T::ts_type(types);
+        format!("{t} | Promise<{t}>")
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        T::from_js(value).map(MaybeAsync)
+    }
+}
 
 /// The manual clock of an app (`app.clock`, after `open(entry, { clock:
 /// {} })`), as Playwright's `page.clock`: its time moves only as these
@@ -2999,7 +3015,7 @@ impl App {
             let clock_left = moved.map(|moved| timeout.saturating_sub(moved));
             let left = timeout.saturating_sub(started.elapsed());
             if left.is_zero() && clock_left.is_none_or(|l| l.is_zero()) {
-                let texts = on_app(&app, |a| a.texts()).await.map_err(step_error)?;
+                let texts = on_app(&app, |a| a.texts(None)).await.map_err(step_error)?;
                 let screen = failure::screen_texts(&texts, Some(failure::SCREEN_TEXT_LIMIT));
                 return Err(JsError::Error(format!(
                     "the condition never held in {} ms; on screen: [{screen}]",
@@ -3064,9 +3080,16 @@ impl App {
         self.with(|app| app.shows(&selector))
     }
 
-    /// The texts on screen now, in order.
-    pub fn texts(&self) -> Result<Vec<String>, JsError> {
-        self.with(|app| app.texts())
+    /// The texts on screen now, in order. With a selector, the text each
+    /// view on screen it matches shows, one string per match in `count`'s
+    /// order (`[]` when none does), as Playwright's `allInnerTexts()`: what
+    /// `texts()` lists of the view and the views inside it, joined with
+    /// nothing between, a text's inline views where they stand in it.
+    /// What does not show is not in it (`visibility: hidden`, a text's
+    /// hidden runs, what is clipped away); nothing is trimmed, no
+    /// `accessibilityLabel` read, and an input's text is `value`'s.
+    pub fn texts(&self, selector: Option<String>) -> Result<Vec<String>, JsError> {
+        self.with(|app| app.texts(selector.as_deref()))
     }
 
     /// The text of the input `selector` names, `null` when none matches.
@@ -3180,10 +3203,10 @@ impl App {
 
     /// Answers the dialogs the app shows from now on (`AlertDialog.show`, action
     /// sheets): `handler` returns the text of the button to press, or
-    /// `null` to close it without one. Without a handler, a dialog's cancel
+    /// `null` to close it without one, or a promise of either. Without a handler, a dialog's cancel
     /// button is pressed, else it is closed when it can be, else the step
     /// that showed it rejects.
-    pub fn on_dialog(&mut self, #[args(dialog)] handler: Callback<Dialog, Option<String>>) {
+    pub fn on_dialog(&mut self, #[args(dialog)] handler: DialogCallback) {
         *self.steps.dialog.borrow_mut() = Some(handler);
     }
 
@@ -3191,9 +3214,9 @@ impl App {
     /// `Picker.pickFiles`; the request's `kind` says which):
     /// `handler` gets what the pick asks and returns the files the user
     /// picks, given as they are (no scaling or conversion), or `null` to
-    /// cancel. Without a handler, every pick is cancelled. Works headless and
+    /// cancel, or a promise of either. Without a handler, every pick is cancelled. Works headless and
     /// on every `--target`, without opening a system picker dialog.
-    pub fn on_pick(&mut self, #[args(pick)] handler: Callback<PickRequest, Option<Vec<PickFile>>>) {
+    pub fn on_pick(&mut self, #[args(pick)] handler: PickCallback) {
         *self.steps.pick.borrow_mut() = Some(handler);
     }
 
@@ -3594,6 +3617,7 @@ impl Steps {
                     Some(handler) => handler
                         .call_async(PickRequest::from(&asked))
                         .await?
+                        .0
                         .unwrap_or_default()
                         .into_iter()
                         .map(PickFile::into_picked)
@@ -3609,7 +3633,7 @@ impl Steps {
             };
             let handler = dialog.borrow().clone();
             let answer = match handler {
-                Some(handler) => match handler.call_async((&shown).into()).await? {
+                Some(handler) => match handler.call_async((&shown).into()).await?.0 {
                     Some(text) => headless::DialogAnswer::Press(text),
                     None => headless::DialogAnswer::Dismiss,
                 },

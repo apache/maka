@@ -222,25 +222,13 @@ impl Host {
                     .track(&cx, promise, reason, handled);
             },
         ))));
-        cx.with(|cx| {
-            crate::state::install(&cx, shared.clone(), &options.ui_sets, options.posts.clone());
-            web::web(cx.as_raw().as_ptr()).base_url = options
-                .base_url
-                .as_deref()
-                .and_then(|u| url::Url::parse(u).ok());
-            install(&cx, &shared)?;
-            crate::standard::install(&cx)?;
-            // Before hardening freezes the globals.
-            crate::clock::install(&cx)?;
-            if options.harden {
-                sandbox::harden(&cx)?;
-            }
-            Ok(())
-        })
-        .map_err(|e| cx.with(|cx| JsError::from_engine(&cx, e)))?;
         // SAFETY: the context is live; its runtime outlives it.
         let raw_rt = cx.with(|cx| unsafe { qjs::JS_GetRuntime(cx.as_raw().as_ptr()) });
-        Ok(Host {
+        // Construct `Host` before installing context state so any early error
+        // (or unwind) drops `Host` and runs `stop_work()` in the safe order:
+        // `state::uninstall`, `cx.retire`, clearing the rejection tracker and
+        // `shared.rejections`, then dropping `rt`.
+        let host = Host {
             raw_rt,
             auto_gcs: Cell::new((0, Duration::ZERO)),
             cx,
@@ -255,7 +243,58 @@ impl Host {
             evaluations: RefCell::new(Vec::new()),
             entry_depth: Cell::new(0),
             coverage: RefCell::new(None),
-        })
+        };
+        host.cx
+            .with(|cx| {
+                crate::state::install(
+                    &cx,
+                    host.shared.clone(),
+                    &options.ui_sets,
+                    options.posts.clone(),
+                )?;
+                web::web(cx.as_raw().as_ptr()).base_url = options
+                    .base_url
+                    .as_deref()
+                    .and_then(|u| url::Url::parse(u).ok());
+                install(&cx, &host.shared)?;
+                crate::standard::install(&cx)?;
+                // Before hardening freezes the globals.
+                crate::clock::install(&cx)?;
+                if options.harden {
+                    sandbox::harden(&cx)?;
+                }
+                Ok(())
+            })
+            .map_err(|e| {
+                host.cx.with(|cx| {
+                    // Runtime-level C APIs (such as `JS_NewClass`) can fail on
+                    // OOM without setting a pending JS exception; map an
+                    // exception-less `Error::Exception` to `Error::Allocation`
+                    // instead of surfacing a misleading "uninitialized" error.
+                    let e = match e {
+                        rquickjs::Error::Exception
+                            // SAFETY: reading the exception flag of a live context.
+                            if unsafe { !qjs::JS_HasException(cx.as_raw().as_ptr()) } =>
+                        {
+                            rquickjs::Error::Allocation
+                        }
+                        other => other,
+                    };
+                    let err = JsError::from_engine(&cx, e);
+                    // On heap exhaustion, QuickJS may leave a `null` exception
+                    // or fail to allocate the error message string while
+                    // formatting it; surface an explicit allocation error.
+                    if host.exhausted.load(Ordering::Relaxed)
+                        && !err.message.to_ascii_lowercase().contains("memory")
+                        && !err.message.to_ascii_lowercase().contains("allocation")
+                    {
+                        JsError::from(rquickjs::Error::Allocation)
+                    } else {
+                        err
+                    }
+                })
+            })?;
+        Ok(host)
     }
 
     /// Aborts running JS (with an uncatchable exception) once `stop` is
@@ -713,9 +752,7 @@ impl Host {
                 // removal. Only the closing end retires the callbacks.
                 if event == EventKind::TransitionEnd
                     && let EventPayload::Map(fields) = payload
-                    && fields.iter().any(|(key, value)| {
-                        *key == "closing" && matches!(value, PayloadValue::Bool(true))
-                    })
+                    && fields.contains(&("closing", PayloadValue::Bool(true)))
                 {
                     crate::dom::forget_transition(raw, id);
                 }
@@ -2252,7 +2289,7 @@ fn install<'js>(cx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
     console::install(cx)?;
     web::install(cx.as_raw().as_ptr())?;
     crate::chunks::install(cx.as_raw().as_ptr()).map_err(|_| rquickjs::Error::Exception)?;
-    crate::dom::install_globals(cx.as_raw().as_ptr());
+    crate::dom::install_globals(cx.as_raw().as_ptr())?;
 
     for (name, repeat) in [("setTimeout", false), ("setInterval", true)] {
         let s = shared.clone();
@@ -4805,7 +4842,9 @@ const report = (v) => text(String(v));
             &transition_payload(true),
         );
         host.collect_garbage();
-        host.dispatch_event(detail, EventKind::TransitionEnd, &transition_payload(true));
+        for _ in 0..2 {
+            host.dispatch_event(detail, EventKind::TransitionEnd, &transition_payload(true));
+        }
         assert_eq!(
             reported(&host),
             [
@@ -5707,6 +5746,91 @@ source.set(2);"#,
             seen,
             r#"{"composing":true,"text":"a"}|{"composing":false,"text":""}"#
         );
+    }
+
+    /// A failure after `state::install` (here, stack overflow during post-state
+    /// JS initialization such as LLRT standard globals / hardening) must
+    /// uninstall the context state and return the original `JsError` without
+    /// aborting inside `JS_FreeRuntime`.
+    #[test]
+    fn with_options_cleans_up_when_init_hits_stack_limit() {
+        let err = Host::with_options(HostOptions {
+            limits: Limits {
+                stack_bytes: 1,
+                ..Limits::default()
+            },
+            harden: true,
+            ..HostOptions::default()
+        })
+        .err()
+        .expect("tiny stack limit should fail after state::install");
+        assert!(
+            !err.message.contains("uninitialized"),
+            "unexpected uninitialized error: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("stack"),
+            "expected stack overflow error, got: {}",
+            err.message
+        );
+    }
+
+    /// Sampling the heap limit across every initialization step (`Context::full`,
+    /// `state::install`, host globals, `standard::install`, manual clock, and
+    /// hardening) must always return a real allocation error cleanly rather than
+    /// aborting inside QuickJS, until enough memory is available for a working
+    /// host.
+    #[test]
+    fn with_options_cleans_up_on_oom_across_init() {
+        let clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _guard = clock.enter();
+        let mut saw_err = false;
+        let mut succeeded = false;
+        for kib in 64..=2048 {
+            let options = HostOptions {
+                limits: Limits {
+                    memory_bytes: kib * 1024,
+                    ..Limits::default()
+                },
+                harden: true,
+                ..HostOptions::default()
+            };
+            match Host::with_options(options) {
+                Ok(host) => {
+                    assert!(!host.has_exception());
+                    succeeded = true;
+                    break;
+                }
+                Err(err) => {
+                    saw_err = true;
+                    assert!(
+                        !err.message.is_empty() && !err.message.contains("uninitialized"),
+                        "misleading error at {kib} KiB: {}",
+                        err.message
+                    );
+                    let msg = err.message.to_ascii_lowercase();
+                    assert!(
+                        err.null || msg.contains("memory") || msg.contains("allocation"),
+                        "expected allocation/OOM error at {kib} KiB, got: {}",
+                        err.message
+                    );
+                }
+            }
+        }
+        assert!(saw_err, "expected at least one OOM failure during sweep");
+        assert!(succeeded, "expected Host::with_options to succeed by 2 MiB");
+
+        // Follow-up sanity check on a separate roomy host: thread-local state
+        // and runtime teardown must remain clean after repeated init failures.
+        let roomy = Host::with_options(HostOptions {
+            harden: true,
+            ..HostOptions::default()
+        })
+        .unwrap();
+        assert!(!roomy.has_exception());
+        let ok: bool = roomy.cx.with(|cx| cx.eval("true").unwrap());
+        assert!(ok);
     }
 
     /// Micro-benchmark for handled events whose payload is no object of its

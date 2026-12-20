@@ -4,11 +4,10 @@
 
 use std::{
     cell::RefCell,
-    io::Write,
     rc::Rc,
     sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -31,52 +30,10 @@ use objc2_ui_kit::{
 
 use crate::view::Inner;
 
-/// The client of the most recent session: logs go there.
-static CLIENT: Mutex<Weak<DevClient>> = Mutex::new(Weak::new());
-/// While connected, logs go to the dev server only (the developer's
-/// terminal); otherwise to stderr.
-static CONNECTED: AtomicBool = AtomicBool::new(false);
-
-struct DevLogger;
-
-impl log::Log for DevLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.target().starts_with("nsh")
-            || metadata.target() == "js"
-            || metadata.level() <= log::Level::Warn
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
-        let message = record.args().to_string();
-        let client = CLIENT.lock().ok().and_then(|c| c.upgrade());
-        match client {
-            Some(client) if CONNECTED.load(Ordering::Relaxed) => {
-                client.log(record.level().into(), record.target(), &message)
-            }
-            _ => {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "{:>5} {} {message}",
-                    record.level(),
-                    record.target()
-                );
-            }
-        }
-    }
-
-    fn flush(&self) {}
-}
-
 /// Installs a logger that prints to stderr and forwards every line to the
 /// dev server once connected. Call first thing in a development host.
 pub fn init_logging() {
-    static LOGGER: DevLogger = DevLogger;
-    if log::set_logger(&LOGGER).is_ok() {
-        log::set_max_level(log::LevelFilter::Info);
-    }
+    nsh_dev::logging::init();
 }
 
 /// Names the sessions' views to their test agents.
@@ -136,16 +93,11 @@ impl DevSession {
             .collect();
         host.tests = true;
         host.attach = true;
-        let started = DevClient::start(url, host, move |event| {
+        let started = nsh_dev::logging::start_client(url, host, move |event| {
             // Taken off the main queue: a step waits for what it does there.
             let Some(event) = tests.event(event) else {
                 return;
             };
-            match event {
-                DevEvent::Connected => CONNECTED.store(true, Ordering::Relaxed),
-                DevEvent::Disconnected => CONNECTED.store(false, Ordering::Relaxed),
-                _ => {}
-            }
             let target = target.clone();
             DispatchQueue::main().exec_async(move || {
                 let mtm = MainThreadMarker::new().expect("main queue");
@@ -157,9 +109,7 @@ impl DevSession {
         });
         match started {
             Ok(client) => {
-                let client = Arc::new(client);
                 tester.set_client(&client);
-                *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&client);
                 Some(DevSession {
                     _client: client,
                     ui,

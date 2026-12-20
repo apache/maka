@@ -2541,31 +2541,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn retained_row_fields_replace_a_held_prop_with_equal_numeric_columns() {
-        use nsh_core::element::{Prop, Reactive, Runtime, create_root};
+    fn retained_rows_refresh_non_column_fields() {
+        use nsh_core::element::{Ret, Runtime, signal};
 
         let host = host();
-        host.eval_source("globalThis.retainedRows = [{n: 1, label: 'before'}];")
-            .unwrap();
-        let before = retained_test_rows(&host);
-        assert_eq!(before, before.clone());
         let runtime = Runtime::default();
         let _entered = runtime.enter();
-        let (owner, mut prop) = create_root(|| Prop::new(before).__hold());
-        host.eval_source("globalThis.retainedRows = [{n: 1, label: 'after'}];")
-            .unwrap();
-        let after = retained_test_rows(&host);
-        assert_eq!(prop.get().column("n"), after.column("n"));
-        assert!(prop.__set(Reactive::Static(after)));
-        assert!(!prop.__set(Reactive::Static(prop.get())));
-        host.eval_source("globalThis.retainedRows = undefined;")
-            .unwrap();
+        host.eval_source(
+            "globalThis.retainedRows = [{n: 1, label: 'same', meta: {id: 2}, enabled: false}];",
+        )
+        .unwrap();
+        let rows = signal(retained_test_rows(&host));
+
+        host.eval_source(
+            "globalThis.retainedRows = [{n: 1, label: 'same', meta: {id: 3}, enabled: true}];",
+        )
+        .unwrap();
+        rows.set(retained_test_rows(&host));
+        host.eval_source("delete globalThis.retainedRows;").unwrap();
         host.collect_garbage();
-        assert_eq!(
-            retained_row_label(&host, prop.get().row(0).unwrap()).as_deref(),
-            Some("after")
-        );
-        owner.dispose();
+        let row = rows.get().row(0).unwrap();
+        host.with_raw(|cx| {
+            let call = super::host_outside_calls(cx);
+            let value = row.into_js(&call).unwrap();
+            let meta = value.get().field("meta").unwrap();
+            assert_eq!(meta.get().field("id").unwrap().get().as_number(), Some(3.0));
+            assert_eq!(
+                value.get().field("enabled").unwrap().get().as_bool(),
+                Some(true)
+            );
+        });
     }
 
     #[test]

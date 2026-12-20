@@ -315,8 +315,14 @@ impl<M: TextEngine> Core<M> {
                 }
                 // Out of the tree, or not placed yet.
                 let Some(outer) = self.outer_input(key) else {
+                    if let Some(list) = self.nodes[key as usize].list.as_mut() {
+                        list.outer_anchors = false;
+                    }
                     continue;
                 };
+                if let Some(list) = self.nodes[key as usize].list.as_mut() {
+                    list.outer_anchors = outer.outer_anchors;
+                }
                 if self.update_list(key, relayout, Some(outer)) {
                     settle_pins.push(key);
                 }
@@ -466,16 +472,6 @@ impl<M: TextEngine> Core<M> {
         let (id, events) = (node.id, node.events);
         let horizontal = list.horizontal;
         let scroll = node.scroll.as_ref().expect("list scroll");
-        let zoom = scroll.zoom;
-        let mut old_len = scroll
-            .content
-            .map_or(0.0, |c| if horizontal { c.width.0 } else { c.height.0 });
-        let inset = scroll.behavior.content_inset;
-        let (leading, trailing) = if horizontal {
-            (inset.left.0, inset.right.0)
-        } else {
-            (inset.top.0, inset.bottom.0)
-        };
         let l = self.rounded_layout(node.layout.expect("list layout"));
         let (main, cross) = match &outer {
             // The view's viewport, and the list's content box across.
@@ -570,6 +566,11 @@ impl<M: TextEngine> Core<M> {
             }
             _ => (0.0, 0.0),
         };
+        let mut old_len = self.nodes[key as usize]
+            .scroll
+            .as_ref()
+            .and_then(|s| s.content)
+            .map_or(0.0, |c| if horizontal { c.width.0 } else { c.height.0 });
         let asked_instant = outer
             .is_none()
             .then(|| {
@@ -598,16 +599,19 @@ impl<M: TextEngine> Core<M> {
         if let Some(target) = asked_instant {
             list.jump(list.clamped(target));
         }
-        if outer.is_none() {
-            let extent = list.content_len();
-            let maximum = (extent * zoom - main + trailing).max(-leading);
-            let before = list.offset;
-            list.predict_clamp(maximum);
-            if extent < old_len {
-                // The engine may coalesce a transient shrink with the next growth.
-                // Apply the predicted clamp before later relative scrolls rely on it.
-                anchor += list.offset - before;
-            }
+        // The platform can clamp a shrink before reporting it, or coalesce
+        // the smaller extent away. Start the next relative scroll at the same
+        // offset in either case, even while the last row waits for a bind.
+        if outer.is_none()
+            && list.follow_end.is_some()
+            && !list.inverted
+            && !list.pinned()
+            && list.content_len() < old_len
+            && !list.user_owns_scroll()
+        {
+            let clamped = list.offset.min(list.end_offset());
+            anchor += clamped - list.offset;
+            list.offset = clamped;
         }
         // A row growing under its own layout animation (a reveal) moves
         // the end while its frames slide: a scroll to the new end would

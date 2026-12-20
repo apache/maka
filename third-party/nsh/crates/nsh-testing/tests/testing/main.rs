@@ -949,7 +949,7 @@ fn a_remote_host_gets_viewport_only_when_open_gives_both_sides() {
     impl Host for StubHost {
         fn step(&self, step: TestStep, _timeout: Duration) -> Result<serde_json::Value, String> {
             Ok(match step {
-                TestStep::Texts => serde_json::json!([]),
+                TestStep::Texts { .. } => serde_json::json!([]),
                 _ => serde_json::Value::Null,
             })
         }
@@ -1184,6 +1184,14 @@ fn native_components_are_read_emit_events_and_report_commands() {
 #[test]
 fn layout_and_accessibility_read_what_is_on_screen() {
     let file = todo().parent().unwrap().join("queries/Layout.test.tsx");
+    let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
+fn texts_reads_what_each_match_shows() {
+    let file = todo().parent().unwrap().join("queries/Texts.test.tsx");
     let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
     assert_eq!(results.len(), 1);
     assert!(results[0].failure.is_none(), "{:?}", results[0]);

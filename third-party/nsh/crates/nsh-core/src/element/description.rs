@@ -48,7 +48,8 @@ pub enum ExportKind {
     /// A Rust class (`#[class]`).
     Class,
     /// A runtime value the set exports as it is
-    /// ([`Registry::reexport`], [`Registry::native_values`]).
+    /// ([`Registry::reexport`], [`Registry::native_values`]), or a constant
+    /// of a flat module.
     Value,
 }
 
@@ -151,6 +152,9 @@ impl SetDescription {
             if m.flat {
                 for f in &m.functions {
                     add(f.name, ExportKind::Function);
+                }
+                for constant in &m.constants {
+                    add(constant.name, ExportKind::Value);
                 }
             } else {
                 add(m.name, ExportKind::Module);
@@ -813,6 +817,28 @@ mod tests {
         view()
     }
 
+    #[crate::element::module]
+    struct FlatWithConstants;
+
+    #[crate::element::module(flat)]
+    impl FlatWithConstants {
+        /// A documented constant exported flat.
+        pub(crate) const ERROR_CODE: &'static str = "ERR_EXAMPLE";
+        /// A documented function exported flat.
+        pub(crate) fn ping() -> bool {
+            true
+        }
+    }
+
+    #[crate::element::module]
+    struct FlatConstantsOnly;
+
+    #[crate::element::module(flat)]
+    impl FlatConstantsOnly {
+        /// A documented constant from a constants-only flat module.
+        pub(crate) const FLAG: bool = true;
+    }
+
     fn set() -> Registry {
         let mut r = Registry::ui_set("test/description");
         r.register::<Badge>();
@@ -856,6 +882,41 @@ mod tests {
         assert_eq!(SetDescription::of(&plain).unwrap().undocumented, ["Plain"]);
         // A registry of no set has no description.
         assert!(SetDescription::of(&Registry::new()).is_none());
+    }
+
+    #[test]
+    fn a_flat_module_describes_its_constants() {
+        let mut r = Registry::ui_set("test/flat");
+        r.module::<FlatWithConstants>()
+            .module::<FlatConstantsOnly>();
+        let set = SetDescription::of(&r).unwrap();
+        let exports: Vec<(&str, ExportKind)> = set
+            .exports
+            .iter()
+            .map(|e| (e.name.as_str(), e.kind))
+            .collect();
+        assert_eq!(
+            exports,
+            [
+                ("FLAG", ExportKind::Value),
+                ("ping", ExportKind::Function),
+                ("ERROR_CODE", ExportKind::Value),
+            ]
+        );
+        assert!(
+            set.declarations
+                .contains("export declare const ERROR_CODE: string;"),
+            "{}",
+            set.declarations
+        );
+        assert!(
+            set.declarations
+                .contains("export declare const FLAG: boolean;"),
+            "{}",
+            set.declarations
+        );
+        let json = Description::of(&[r]).to_json();
+        assert_eq!(Description::from_json(&json).unwrap().sets, [set]);
     }
 
     #[test]

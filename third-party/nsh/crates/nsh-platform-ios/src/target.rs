@@ -55,9 +55,7 @@ pub(crate) struct TargetIvars {
     /// The words VoiceOver speaks for states with no trait, in the language
     /// of the app's text (`Command::TextLocale`).
     state_words: std::cell::Cell<&'static crate::state_words::StateWords>,
-    /// The file drop listeners a drag of files is over (entered, not yet
-    /// left or dropped on): each hears `onFileDragLeave` once.
-    file_drags: std::cell::RefCell<Vec<(NodeId, Weak<AnyObject>, usize)>>,
+
 }
 
 define_class!(
@@ -136,8 +134,10 @@ define_class!(
         fn drop_entered(&self, interaction: &AnyObject, session: &AnyObject) {
             let Some(view) = drop_listener(interaction) else { return };
             match view.drop_offer(session) {
-                Some(crate::file_drop::Offer::Files) => self.file_drag_entered(view.id(), session, 0),
-                Some(crate::file_drop::Offer::Contents { count, .. }) => self.file_drag_entered(view.id(), session, count),
+                Some(crate::file_drop::Offer::Files) => self.file_drag_entered(&view, session, 0),
+                Some(crate::file_drop::Offer::Contents { count, .. }) => {
+                    self.file_drag_entered(&view, session, count);
+                }
                 _ => {}
             }
         }
@@ -151,12 +151,12 @@ define_class!(
             let offered = drop_listener(interaction)
                 .is_some_and(|view| match view.drop_offer(session) {
                     Some(crate::file_drop::Offer::Contents { count, allowed }) => {
-                        self.file_drag_entered(view.id(), session, count);
+                        self.file_drag_entered(&view, session, count);
                         allowed
                     }
                     Some(_) => true,
                     None => {
-                        self.file_drag_left(view.id(), session);
+                        self.file_drag_left(&view, session);
                         false
                     }
                 });
@@ -166,14 +166,14 @@ define_class!(
         #[unsafe(method(dropInteraction:sessionDidExit:))]
         fn drop_exited(&self, interaction: &AnyObject, session: &AnyObject) {
             if let Some(view) = drop_listener(interaction) {
-                self.file_drag_left(view.id(), session);
+                self.file_drag_left(&view, session);
             }
         }
 
         #[unsafe(method(dropInteraction:sessionDidEnd:))]
         fn drop_ended(&self, interaction: &AnyObject, session: &AnyObject) {
             if let Some(view) = drop_listener(interaction) {
-                self.file_drag_left(view.id(), session);
+                self.file_drag_left(&view, session);
             }
         }
 
@@ -181,17 +181,12 @@ define_class!(
         fn drop_performed(&self, interaction: &AnyObject, session: &AnyObject) {
             let Some(view) = drop_listener(interaction) else { return };
             let id = view.id();
-            let Some(offer) = view.drop_offer(session) else {
-                self.file_drag_left(id, session);
-                return;
-            };
+            let offer = view.drop_offer(session);
             let Some(in_window) = crate::file_drop::location(interaction, session) else {
                 // The view is gone: no drop, but a drag that entered it left.
-                self.file_drag_left(id, session);
+                self.file_drag_left(&view, session);
                 return;
             };
-            // Hover belongs to the session, not the asynchronous file read.
-            self.file_drag_left(id, session);
             let shared = self.ivars().mounter.clone();
             let on_main = move |f: Box<dyn FnOnce(&mut crate::mount::Mounter) + Send>| {
                 let shared = shared.clone();
@@ -203,7 +198,9 @@ define_class!(
                 });
             };
             match offer {
-                crate::file_drop::Offer::Contents { count, allowed } => {
+                Some(crate::file_drop::Offer::Contents { count, allowed }) => {
+                    // Hover belongs to the session, not the asynchronous file read.
+                    self.file_drag_left(&view, session);
                     if !allowed { return; }
                     let (request, token) = view.begin_drop(count);
                     let timeout = token.clone();
@@ -224,23 +221,18 @@ define_class!(
                         on_main(Box::new(move |m| m.contents_dropped(id, in_window, token, files)));
                     });
                 }
-                crate::file_drop::Offer::Files => {
-                    let token = view.begin_url_drop();
-                    let origin = MainThreadBound::new(Weak::from_retained(&view), self.mtm());
+                Some(crate::file_drop::Offer::Files) => {
+                    let pending = view.commit_file_drop(session);
                     crate::file_drop::read(session, move |uris| {
-                        on_main(Box::new(move |m| {
-                            let mtm = MainThreadMarker::new().expect("main queue");
-                            if let Some(view) = origin.into_inner(mtm).load() {
-                                m.files_dropped(id, &view, &token, in_window, uris);
-                            }
-                        }));
+                        on_main(Box::new(move |m| m.files_dropped(id, pending, in_window, uris)));
                     });
                 }
-                crate::file_drop::Offer::Text => {
+                Some(crate::file_drop::Offer::Text) => {
                     crate::file_drop::read_text(session, move |text, html| {
                         on_main(Box::new(move |m| m.text_dropped(id, in_window, text, html)));
                     });
                 }
+                None => self.file_drag_left(&view, session),
             }
         }
 
@@ -787,7 +779,6 @@ impl EventTarget {
             tap_start: Default::default(),
             haptics: Default::default(),
             state_words: std::cell::Cell::new(crate::state_words::DEFAULT),
-            file_drags: Default::default(),
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
@@ -1226,34 +1217,16 @@ impl EventTarget {
     }
 
     // UIKit can add files to an existing drag without another entry.
-    fn file_drag_entered(&self, id: NodeId, session: &AnyObject, count: usize) {
-        let mut drags = self.ivars().file_drags.borrow_mut();
-        if let Some((_, previous_session, previous_count)) =
-            drags.iter_mut().find(|(d, _, _)| *d == id)
-        {
-            if previous_session
-                .load()
-                .is_some_and(|s| std::ptr::eq(&*s, session))
-                && *previous_count == count
-            {
-                return;
-            }
-            *previous_session = Weak::from(session);
-            *previous_count = count;
-        } else {
-            drags.push((id, Weak::from(session), count));
+    fn file_drag_entered(&self, view: &crate::native_view::NshView, session: &AnyObject, count: usize) {
+        if view.file_drag_entered(session, count) {
+            let id = view.id();
+            self.with_mounter(move |m| m.file_drag(id, Some(count)));
         }
-        drop(drags);
-        self.with_mounter(move |m| m.file_drag(id, Some(count)));
     }
 
-    fn file_drag_left(&self, id: NodeId, session: &AnyObject) {
-        let mut drags = self.ivars().file_drags.borrow_mut();
-        if let Some(at) = drags.iter().position(|(d, current, _)| {
-            *d == id && current.load().is_some_and(|s| std::ptr::eq(&*s, session))
-        }) {
-            drags.remove(at);
-            drop(drags);
+    fn file_drag_left(&self, view: &crate::native_view::NshView, session: &AnyObject) {
+        if view.take_file_drag(session).is_some() {
+            let id = view.id();
             self.with_mounter(move |m| m.file_drag(id, None));
         }
     }

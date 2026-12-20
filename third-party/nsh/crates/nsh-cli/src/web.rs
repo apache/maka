@@ -2780,6 +2780,25 @@ mod tests {
         );
     }
 
+    // Rust-only control gates are absent from the TSX parts list, so
+    // they have to be discovered from the runtime's own exports.
+    #[test]
+    fn a_rust_web_control_is_split_only_when_made_by_name() {
+        let gate = "nsh_part_button";
+        let marker = nsh_core::element::__private::TYPE_ID_MARKER;
+        let ty = format!("nsh_core::element::component::{marker}::<nsh_base::button::Button>");
+        let built = crate::build::rust_root();
+        let plan = GatePlan::of(&built);
+        assert!(!plan.main.iter().any(|g| g == gate));
+        for used in [false, true] {
+            let wasm = prune::tests::module_linking(gate, "a", &ty, true, used);
+            let exports = prune::exports(&wasm).unwrap();
+            let (keep, lazy) = app_split(&built, &plan, &wasm, &exports).unwrap();
+            assert_eq!(keep, ["a"]);
+            assert_eq!(lazy, if used { vec![gate] } else { vec![] });
+        }
+    }
+
     /// A Rust app's own set `app/ui` in parts: `__set`, then `Editor`.
     fn rust_app_set() -> AppSet {
         AppSet {

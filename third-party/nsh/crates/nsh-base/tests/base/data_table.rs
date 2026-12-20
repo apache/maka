@@ -299,6 +299,7 @@ fn AutoFitColumns() -> impl IntoElement {
         .child(
             data_table()
                 .h(px(120.0))
+                .row_header(true)
                 .columns(vec![fit("a"), fit("b"), fit("c")])
                 .data(move || {
                     DataTableRows::new(1)

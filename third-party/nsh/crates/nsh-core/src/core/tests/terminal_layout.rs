@@ -1311,6 +1311,29 @@ fn a_scroll_view_lays_its_content_out_unbounded() {
     assert_eq!(content, Some(size_pt(320.0, 160.0)));
 }
 
+#[test]
+fn a_vertical_scroll_view_wraps_rows_within_its_width() {
+    let mut ops = node(
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[
+            ("width", V::Number(96.0)),
+            ("height", V::Number(32.0)),
+            ("flexDirection", V::Str("row")),
+            ("flexWrap", V::Str("wrap")),
+        ],
+    );
+    for id in [3, 5, 7, 9, 11, 13, 15] {
+        ops.extend(text(id, 2, "chip"));
+    }
+    let batch = laid_out(ops);
+    assert_eq!(frame_of(&batch, 2), Some(rect(0.0, 0.0, 96.0, 32.0)));
+    assert_eq!(frame_of(&batch, 7), Some(rect(0.0, 16.0, 32.0, 16.0)));
+    assert_eq!(frame_of(&batch, 15), Some(rect(0.0, 48.0, 32.0, 16.0)));
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(96.0, 64.0)));
+}
+
 /// A padded scroll view's content holds its padding once on each
 /// side, as with Taffy's layout: a horizontal one's column of padding
 /// each side (from 16pt) around a text that fits is as wide as the
@@ -2658,6 +2681,45 @@ fn a_text_breaks_its_lines_within_its_maximum_width() {
         frame_of(&batch, 2).map(|f| f.size.height),
         Some(Points(32.0))
     );
+}
+
+#[test]
+fn a_legend_wraps_into_columns_beside_a_taller_chart() {
+    let mut ops = view(
+        2,
+        ROOT_ID,
+        &[
+            ("flexDirection", V::Str("row")),
+            ("maxHeight", V::Number(64.0)),
+        ],
+    );
+    ops.extend(view(
+        3,
+        2,
+        &[
+            ("alignSelf", V::Str("flex-start")),
+            ("flexWrap", V::Str("wrap")),
+            ("maxHeight", V::Number(32.0)),
+        ],
+    ));
+    for (id, day) in [(4, "Mon"), (6, "Tue"), (8, "Wed"), (10, "Thu")] {
+        ops.extend(text(id, 3, day));
+    }
+    ops.extend(view(
+        12,
+        2,
+        &[("width", V::Number(96.0)), ("minHeight", V::Number(80.0))],
+    ));
+    ops.extend(text(13, 2, "Total"));
+    ops.push(style_op(
+        13,
+        &[("minHeight", V::Number(64.0)), ("maxHeight", V::Str("50%"))],
+    ));
+    let batch = laid_out(ops);
+    assert_eq!(frame_of(&batch, 3), Some(rect(0.0, 0.0, 48.0, 32.0)));
+    assert_eq!(frame_of(&batch, 8), Some(rect(24.0, 0.0, 24.0, 16.0)));
+    assert_eq!(frame_of(&batch, 12), Some(rect(48.0, 0.0, 96.0, 80.0)));
+    assert_eq!(frame_of(&batch, 13), Some(rect(144.0, 0.0, 40.0, 32.0)));
 }
 
 #[test]

@@ -123,6 +123,10 @@ pub(crate) struct Host {
     /// The app's keyboard shortcuts, and the keys consumed by them or by
     /// a capture rule, matched on the UI thread.
     pub(crate) keymap: Mutex<crate::keymap::KeymapState>,
+    /// The performance monitor while it runs (`Native.perfMonitor`), used
+    /// on the UI thread; each engine started meanwhile records its commits
+    /// in it.
+    fps: Mutex<Option<crate::fps::Fps>>,
     #[cfg(feature = "dev")]
     pub(crate) dev: Mutex<Option<crate::dev::DevSession>>,
     /// A test session's model of the app (`nsh test --target android`):
@@ -147,6 +151,12 @@ impl Host {
 
     pub(crate) fn control(&self) -> Option<EngineControl> {
         self.engine.lock().ok()?.as_ref().map(Engine::control)
+    }
+
+    /// The running performance monitor's readings, for an engine starting.
+    fn perf_monitor(&self) -> Option<Arc<nsh_engine::perf::PerfMonitor>> {
+        let fps = self.fps.lock().unwrap_or_else(|e| e.into_inner());
+        fps.as_ref().map(|fps| fps.monitor.clone())
     }
 
     /// The user gave the surface input with `modality` (a finger, a mouse
@@ -306,6 +316,7 @@ impl Host {
         let tokens = self.host_tokens.lock().expect("tokens").clone();
         let early = std::mem::take(&mut *self.early_events.lock().expect("early events"));
         let fonts = self.fonts.lock().expect("fonts").clone();
+        let monitor = self.perf_monitor();
         let components_host = Arc::clone(self);
         let setup = move |control: &EngineControl| {
             components_host
@@ -318,6 +329,9 @@ impl Host {
             }
             for font in fonts {
                 control.register_font(font);
+            }
+            if monitor.is_some() {
+                control.set_perf_monitor(monitor);
             }
             for (kind, payload) in early {
                 control.dispatch_event(nsh_core::ROOT_ID, kind, payload);
@@ -778,6 +792,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         host: nsh_engine::HostChannel::new(),
         components: Mutex::new(crate::component::HostComponents::new()),
         keymap: Mutex::default(),
+        fps: Mutex::new(None),
         #[cfg(feature = "dev")]
         dev: Mutex::new(None),
         #[cfg(feature = "dev")]
@@ -2588,6 +2603,92 @@ extern "system" fn Java_com_longbridge_nsh_Native_runMainThreadTasks(
     }
 }
 
+/// Whether `NSH_FPS` asks for the performance monitor at launch
+/// (`nsh_engine::perf::enabled_by_env`): `nsh run --fps` and `nsh test
+/// --fps` set it with an `nsh.env.NSH_FPS` extra.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_perfMonitorAtLaunch(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+) -> jboolean {
+    nsh_engine::perf::enabled_by_env().into()
+}
+
+/// Starts or stops the performance monitor (`NshView.setMeasuring`, UI
+/// thread): the running engine records its commits in it, and Java times
+/// the UI thread's work and closes its frames while it runs.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_perfMonitor(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    on: jboolean,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let monitor = {
+        let mut fps = host.fps.lock().unwrap_or_else(|e| e.into_inner());
+        match (on != 0, fps.is_some()) {
+            (true, false) => {
+                let started = crate::fps::Fps::new();
+                let monitor = started.monitor.clone();
+                *fps = Some(started);
+                Some(monitor)
+            }
+            (false, true) => {
+                *fps = None;
+                None
+            }
+            _ => return,
+        }
+    };
+    if let Some(control) = host.control() {
+        control.set_perf_monitor(monitor);
+    }
+}
+
+/// The UI thread spent `nanos` on `kind` of work (`NshView.PERF_*`) while
+/// the performance monitor runs; `changed`: what the screen shows changed.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_perfWork(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    kind: jint,
+    nanos: jlong,
+    changed: jboolean,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let Some(work) = crate::fps::Work::from_java(kind) else {
+        return;
+    };
+    if let Some(fps) = &mut *host.fps.lock().unwrap_or_else(|e| e.into_inner()) {
+        fps.worked(
+            work,
+            std::time::Duration::from_nanos(nanos.max(0) as u64),
+            changed != 0,
+        );
+    }
+}
+
+/// The display refreshed while the performance monitor runs (its own
+/// `Choreographer` frame callback); `period_nanos`: the display's refresh
+/// period.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_perfVsync(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    period_nanos: jlong,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    if let Some(fps) = &mut *host.fps.lock().unwrap_or_else(|e| e.into_inner()) {
+        fps.refreshed(std::time::Duration::from_nanos(period_nanos.max(0) as u64));
+    }
+}
+
 /// A `Choreographer` frame (nanoseconds).
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_tick(
@@ -2841,11 +2942,15 @@ extern "system" fn Java_com_longbridge_nsh_Native_shaderTransition(
     handle: jlong,
     id: jint,
     ms: jfloat,
+    reverse: jboolean,
 ) -> jboolean {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let mut ui = host.ui.lock().expect("ui");
     let duration = std::time::Duration::from_secs_f32(ms.max(0.0) / 1000.0);
+    if reverse != 0 {
+        return ui.shaders.reverse_transition(id as u32).into();
+    }
     ui.shaders.start_transition(id as u32, duration).into()
 }
 

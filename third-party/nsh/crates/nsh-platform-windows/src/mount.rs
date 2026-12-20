@@ -480,9 +480,13 @@ impl Mounter {
             }
             // A shader's pictures are taken as the window draws.
             MountItem::ShaderInput { .. } => {}
-            MountItem::ShaderTransition { id, duration } => {
+            MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            } => {
                 if let Some(view) = &self.get(*id) {
-                    crate::shader::start_transition(surface, view, *duration);
+                    crate::shader::start_transition(surface, view, *duration, *reverse);
                 }
             }
             MountItem::NavShader { id, shader } => {

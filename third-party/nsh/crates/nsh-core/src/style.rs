@@ -1145,7 +1145,7 @@ impl TransformOrigin {
             if let Some(pct) = p.strip_suffix('%') {
                 return pct.trim().parse::<f32>().ok().map(|v| fraction(v / 100.0));
             }
-            p.strip_suffix("px")
+            css::strip_unit(p, "px")
                 .unwrap_or(p)
                 .parse::<f32>()
                 .ok()
@@ -1175,7 +1175,7 @@ impl TransformOrigin {
             }
         }
         let z = match parts.get(2) {
-            Some(p) => px(p.strip_suffix("px").unwrap_or(p).parse::<f32>().ok()?),
+            Some(p) => px(css::strip_unit(p, "px").unwrap_or(p).parse::<f32>().ok()?),
             None => Points::ZERO,
         };
         Some(Self {
@@ -4463,14 +4463,18 @@ fn line_height(value: StyleValue<'_>) -> Result<LineHeight, StyleError> {
     Ok(match value {
         StyleValue::Null | StyleValue::Str("normal") => LineHeight::Normal,
         StyleValue::Number(n) => LineHeight::Points(px(n)),
-        StyleValue::Str(s) if s.ends_with("px") || s.ends_with("pt") || s.ends_with("rem") => {
+        StyleValue::Str(s)
+            if ["px", "pt", "rem"]
+                .iter()
+                .any(|unit| css::strip_unit(s, unit).is_some()) =>
+        {
             LineHeight::Points(px(css::length(s).ok_or(StyleError::InvalidValue)?))
         }
-        StyleValue::Str(s) if s.ends_with('%') || s.ends_with("em") => {
+        StyleValue::Str(s) if s.ends_with('%') || css::strip_unit(s, "em").is_some() => {
             let n = if let Some(n) = s.strip_suffix('%') {
                 css::number(n).map(|n| n / 100.0)
             } else {
-                css::number(s.strip_suffix("em").unwrap_or(s))
+                css::number(css::strip_unit(s, "em").unwrap_or(s))
             }
             .filter(|n| *n >= 0.0)
             .ok_or(StyleError::InvalidValue)?;
@@ -5782,6 +5786,11 @@ mod tests {
         assert_eq!(s.text.line_height_em, Some(1.5));
         s.set("lineHeight", StyleValue::Str("20px")).unwrap();
         assert_eq!(s.text.line_height, Some(px(20.0)));
+        // Units are ASCII case-insensitive.
+        s.set("lineHeight", StyleValue::Str("24PX")).unwrap();
+        assert_eq!(s.text.line_height, Some(px(24.0)));
+        s.set("lineHeight", StyleValue::Str("1.25EM")).unwrap();
+        assert_eq!(s.text.line_height_em, Some(1.25));
         s.set("lineHeight", StyleValue::Null).unwrap();
         assert_eq!(
             (
@@ -6099,6 +6108,8 @@ mod tests {
             p("0 0").offset(size(px(100.0), px(50.0))),
             (point(px(-50.0), px(-25.0)), Points::ZERO)
         );
+        assert_eq!(p("10PX 0").x, DefiniteLength::from(px(10.0)));
+        assert_eq!(p("right 5 3Px").z, px(3.0));
         assert!(TransformOrigin::parse("sideways").is_none());
     }
 

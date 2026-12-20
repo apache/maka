@@ -342,6 +342,37 @@ mount(() => (
 }
 
 #[test]
+fn a_toggle_back_turns_the_running_transition_around() {
+    // 1 → 2, back to 1 while it runs (a toggle), then 3 (not the value the
+    // run left): only the toggle reverses (#6856).
+    let (_engine, rx) = start(
+        r##"import { mount, signal, ShaderTransition, Text } from "nsh";
+const page = signal(1);
+setTimeout(() => page.set(2), 30);
+setTimeout(() => page.set(1), 90);
+setTimeout(() => page.set(3), 150);
+mount(() => (
+  <ShaderTransition value={page()} duration={10000} style={{ width: 100, height: 50 }}>
+    <Text>{`page ${page()}`}</Text>
+  </ShaderTransition>
+));
+"##,
+    );
+    let starts = |batches: &[Vec<MountItem>]| -> Vec<bool> {
+        batches
+            .iter()
+            .flatten()
+            .filter_map(|i| match i {
+                MountItem::ShaderTransition { reverse, .. } => Some(*reverse),
+                _ => None,
+            })
+            .collect()
+    };
+    let batches = items_until(&rx, |b| starts(b).len() >= 3);
+    assert_eq!(starts(&batches), vec![false, true, false]);
+}
+
+#[test]
 fn pages_and_dialogs_take_a_transition_shader() {
     let (_engine, rx) = start(
         r##"import { mount, Text, View } from "nsh";

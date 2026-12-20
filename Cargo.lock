@@ -9850,7 +9850,6 @@ dependencies = [
  "ratatui-core",
  "ratatui-widgets",
  "unicode-segmentation",
- "unicode-width",
 ]
 
 [[package]]
@@ -9868,6 +9867,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.2",
  "skrifa 0.44.0",
+ "unicode-properties",
  "url",
  "webview2-com",
  "windows 0.62.2",

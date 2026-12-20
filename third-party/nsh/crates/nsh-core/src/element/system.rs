@@ -688,6 +688,10 @@ pub mod codes {
     /// The updater has no downloaded archive for the selected app update
     /// or no downloaded package to restart into.
     pub const UPDATE_NOT_DOWNLOADED: &str = "ERR_NSH_UPDATE_NOT_DOWNLOADED";
+    /// Android's "Install unknown apps" permission (`REQUEST_INSTALL_PACKAGES`)
+    /// was not granted, so the downloaded APK could not be handed to the
+    /// system package installer.
+    pub const UPDATE_PERMISSION_REQUIRED: &str = "ERR_NSH_UPDATE_PERMISSION_REQUIRED";
     /// A web view's script failed: it threw, its Promise rejected, its
     /// result is not JSON, or the page runs no scripts (`evaluate`).
     pub const WEBVIEW_SCRIPT: &str = "ERR_NSH_WEBVIEW_SCRIPT";

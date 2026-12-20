@@ -2710,6 +2710,134 @@ impl Screen {
         Ok(self.resolve(&Selector::parse(selector)?).len())
     }
 
+    /// The text each view on screen `selector` matches shows, one string
+    /// per match in [`Screen::count`]'s order: the text [`Screen::texts`]
+    /// lists of the view and of the views inside it, joined in that order
+    /// with nothing between. Only what shows is in it, as in `texts()`: a
+    /// view hidden (`visibility: hidden`), clipped away or of no size is
+    /// left out, and so is a text's hidden run. A text's nested texts are
+    /// in its characters, and each of its inline views stands where it is
+    /// in it (`texts()` keeps the inline view's placeholder, U+FFFC, in the
+    /// text and lists the inline view's text after it). Nothing is trimmed
+    /// and no label read; an input's text is [`Screen::input_text`]'s, not
+    /// part of it.
+    pub fn match_texts(&self, selector: &str) -> Result<Vec<String>, String> {
+        let selector = Selector::parse(selector)?;
+        let shown: HashSet<NodeId> = self.shown().into_iter().collect();
+        Ok(self
+            .resolve(&selector)
+            .into_iter()
+            .map(|id| {
+                let mut out = String::new();
+                self.shown_text(id, &shown, &mut out);
+                out
+            })
+            .collect())
+    }
+
+    /// Appends the text `id` and the views inside it show
+    /// ([`Screen::match_texts`]) to `out`; `shown` is [`Screen::shown`].
+    fn shown_text(&self, id: NodeId, shown: &HashSet<NodeId>, out: &mut String) {
+        let Some(view) = self.nodes.get(&id) else {
+            return;
+        };
+        if let Some(span) = &view.span {
+            // Its characters are its text view's.
+            if shown.contains(&id)
+                && let Some(text) = self
+                    .nodes
+                    .get(&span.view)
+                    .and_then(|v| v.attributed.as_deref())
+            {
+                self.shown_run(span.view, text, span.start..span.end, shown, out);
+            }
+            return;
+        }
+        // A text's spans are in its characters, and its first inline views
+        // where its placeholders are.
+        let mut inline = 0;
+        if shown.contains(&id) {
+            match view.attributed.as_deref() {
+                Some(text) => inline = self.shown_run(id, text, 0..u32::MAX, shown, out),
+                None => out.push_str(view.text.as_deref().unwrap_or_default()),
+            }
+        }
+        // In the order `texts()` lists them (a stack's top screen, a
+        // scroll view's content in screen order).
+        for child in self
+            .reading_children(id)
+            .into_iter()
+            .filter(|c| self.nodes.get(c).is_none_or(|v| v.span.is_none()))
+            .skip(inline)
+        {
+            self.shown_text(child, shown, out);
+        }
+    }
+
+    /// The views inside text view `id`, in tree order, without its spans:
+    /// its inline views first, as the core inserts them.
+    fn views_in(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.children
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|c| self.nodes.get(c).is_none_or(|v| v.span.is_none()))
+    }
+
+    /// Appends the characters text view `id` shows of its `text` in UTF-16
+    /// range `range`, as [`nsh_core::AttributedText::visible_text`] gives
+    /// them (no hidden run, nor the empty attachments and glue that pad a
+    /// span), with what its inline view shows in place of each
+    /// attachment's placeholder (its views in order). Returns how many of
+    /// its inline views it took.
+    fn shown_run(
+        &self,
+        id: NodeId,
+        text: &nsh_core::AttributedText,
+        range: std::ops::Range<u32>,
+        shown: &HashSet<NodeId>,
+        out: &mut String,
+    ) -> usize {
+        let inline = |a: &nsh_core::TextAttachment| a.height > Points::ZERO;
+        let mut nth = text
+            .attachments
+            .iter()
+            .filter(|a| a.index < range.start && inline(a))
+            .count();
+        let mut at = 0;
+        for c in text.text.chars() {
+            let here = at;
+            at += c.len_utf16() as u32;
+            if here < range.start {
+                continue;
+            }
+            if here >= range.end {
+                break;
+            }
+            if c == nsh_core::ATTACHMENT_CHAR {
+                match text.attachments.binary_search_by_key(&here, |a| a.index) {
+                    Ok(i) if inline(&text.attachments[i]) => {
+                        // It shows where the model places it, as `texts()`
+                        // lists it.
+                        if let Some(view) = self.views_in(id).nth(nth) {
+                            self.shown_text(view, shown, out);
+                        }
+                        nth += 1;
+                    }
+                    // A span's padding.
+                    Ok(_) => {}
+                    // The character itself, in the app's text.
+                    Err(_) if !text.hidden_at(here) => out.push(c),
+                    Err(_) => {}
+                }
+            } else if !text.hidden_at(here) && !text.is_padding_glue(here, c) {
+                out.push(c);
+            }
+        }
+        nth
+    }
+
     /// The commands sent so far, in order, with the view each went to
     /// (since the last [`Screen::clear_commands`]).
     pub fn commands(&self) -> &[(NodeId, Command)] {

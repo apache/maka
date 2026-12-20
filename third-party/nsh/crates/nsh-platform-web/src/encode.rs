@@ -1801,10 +1801,15 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .raw(&crate::canvas::encode(drawing))
                 .end();
         }
-        MountItem::ShaderTransition { id, duration } => {
+        MountItem::ShaderTransition {
+            id,
+            duration,
+            reverse,
+        } => {
             out.item("sht")
                 .num(*id)
                 .num(duration.as_secs_f64() * 1000.0)
+                .num(u8::from(*reverse))
                 .end();
         }
         MountItem::ShaderInput { id } => {

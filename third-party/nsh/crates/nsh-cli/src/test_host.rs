@@ -55,10 +55,10 @@ pub(crate) fn starter(
     if fps
         && !matches!(
             target,
-            Target::Linux | Target::Macos | Target::Windows | Target::Ios
+            Target::Linux | Target::Macos | Target::Windows | Target::Ios | Target::Android
         )
     {
-        anyhow::bail!("--fps goes with --target linux, macos, windows or ios");
+        anyhow::bail!("--fps goes with --target linux, macos, windows, ios or android");
     }
     if device.is_some() && !matches!(target, Target::Ios | Target::Android) {
         anyhow::bail!("--device goes with --target ios or android");
@@ -72,7 +72,9 @@ pub(crate) fn starter(
     match target {
         Target::Web => return crate::test_web::starter(browser, release),
         Target::Ios => return crate::test_ios::starter(work, fps, device, headless, release),
-        Target::Android => return crate::test_android::starter(work, device, headless, release),
+        Target::Android => {
+            return crate::test_android::starter(work, fps, device, headless, release);
+        }
         _ => {}
     }
     if !matches!(

@@ -1151,6 +1151,11 @@ pub enum MountItem {
         id: NodeId,
         /// How long it runs.
         duration: std::time::Duration,
+        /// The value went back to the one the running transition left: the
+        /// platform turns that run around from where it is (`nsh.progress`
+        /// back toward 0, its `sample_from` kept and its `sample_to` held as
+        /// it is) instead of starting a new one from what shows.
+        reverse: bool,
     },
     /// The shader a page or a dialog comes and goes through
     /// (`transitionShader`; `None`: its `animation`): when it is pushed,

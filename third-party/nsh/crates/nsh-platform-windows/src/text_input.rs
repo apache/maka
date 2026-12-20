@@ -182,7 +182,7 @@ const MK_SHIFT: usize = 0x0004;
 const MK_CONTROL: usize = 0x0008;
 
 /// The text input `view` holds now (`None`: it is no input).
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", test))]
 pub(crate) fn current_text(view: &crate::view::NshView) -> Option<String> {
     let input = view.state().input.clone()?;
     Some(input.text())
@@ -2348,6 +2348,14 @@ fn composing_view(surface: &Surface, view: &NshView) -> bool {
     composing(view)
 }
 
+/// Whether the focused field in `window` is a secure text field
+/// (`secureTextEntry`).
+pub(crate) fn secure_focused_in(surface: &Surface, window: NodeId) -> bool {
+    focused_in(surface, window)
+        .and_then(|view| input_of(&view))
+        .is_some_and(|input| input.config.borrow().secure)
+}
+
 /// Flushes pending RichEdit notifications (`NOTES_LATER`) on the focused field
 /// in `window` so deferred text, selection, or composition updates are emitted
 /// before a subsequent `KeyCommand`.
@@ -2421,6 +2429,11 @@ pub(crate) fn blinks_caret_for_test(view: &NshView) -> bool {
     blink::carets().iter().any(|v| v == view)
 }
 
+#[cfg(test)]
+pub(crate) fn text_for_test(view: &NshView) -> String {
+    input_of(view).map(|input| input.text()).unwrap_or_default()
+}
+
 /// Updates RichEdit's client origin and IME placement when the surface's
 /// focused field lies inside `ancestor` (used on motion-cache hits where
 /// descendant `draw` calls are skipped).
@@ -2435,6 +2448,11 @@ pub(crate) fn follow_focused_in(surface_key: u64, ancestor: &NshView) {
     {
         input.follow(&field);
     }
+}
+
+/// Whether `view`'s input is multiline (false for a view with none).
+pub(crate) fn multiline(view: &NshView) -> bool {
+    input_of(view).is_some_and(|i| i.multiline())
 }
 
 /// True while `view` hosts a text input with an active IME composition.
@@ -2561,7 +2579,7 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
             disarm(surface);
         }
     } else if let Some(target) = view {
-        crate::window::reclaim_keyboard(crate::app_window::hwnd_showing(surface, target));
+        crate::native::take_keyboard(surface, crate::app_window::window_of(surface, target));
     }
     set_changing(surface, false);
     flush_pending(surface);
@@ -2604,10 +2622,10 @@ fn move_focus(surface: &Rc<Surface>, old: Option<NshView>, view: Option<&NshView
         old.changed();
     }
     if let Some(view) = view {
-        // Reclaim Win32 focus before storing `FOCUS.view` so any synchronous
-        // `WM_SETFOCUS` updates `active_window` without re-entering this field.
-        crate::window::reclaim_keyboard(crate::app_window::hwnd_showing(surface, view));
         let window = crate::app_window::window_of(surface, view);
+        // SetFocus sends WM_SETFOCUS synchronously. Let it update the active
+        // window before it can see the new field and activate its editor.
+        crate::native::take_keyboard(surface, window);
         FOCUS.with(|f| f.borrow_mut().entry(surface.key()).or_default().view = Some(view.clone()));
         if let Some(input) = input_of(view) {
             input.focused.set(true);

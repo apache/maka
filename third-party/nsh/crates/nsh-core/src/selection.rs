@@ -2094,7 +2094,8 @@ enum CharKind {
     /// Spaces and tabs: a run is one unit.
     Space,
     /// A line break, punctuation, an emoji, a CJK ideograph or kana: each
-    /// is a unit of its own.
+    /// is a unit of its own (CJK: unless the platform's segmenter finds a
+    /// word, `crate::words`).
     Single,
 }
 
@@ -2115,17 +2116,10 @@ impl CharKind {
 }
 
 /// Characters of scripts written without spaces between words (CJK
-/// ideographs, kana): each one is a word.
+/// ideographs, kana): each one is a word, unless the platform's segmenter
+/// finds a longer one (`crate::words`).
 fn is_spaceless_script(c: char) -> bool {
-    matches!(c,
-        '\u{3040}'..='\u{30FF}'     // Hiragana, Katakana
-        | '\u{31F0}'..='\u{31FF}'   // Katakana phonetic extensions
-        | '\u{3400}'..='\u{4DBF}'   // CJK extension A
-        | '\u{4E00}'..='\u{9FFF}'   // CJK unified ideographs
-        | '\u{F900}'..='\u{FAFF}'   // CJK compatibility ideographs
-        | '\u{FF66}'..='\u{FF9F}'   // Half-width Katakana
-        | '\u{20000}'..='\u{3FFFF}' // CJK extensions B and on
-    )
+    crate::words::is_spaceless(c)
 }
 
 /// Combining marks that belong to the word before them (accents written
@@ -2173,6 +2167,14 @@ fn word_range(text: &str, offset: u32, tokens: bool) -> Range<u32> {
     if let Some((first, last)) = tokens.then(|| token_at(&chars, index)).flatten() {
         let end = chars[last].0 + chars[last].1.len_utf16() as u32;
         return chars[first].0..end;
+    }
+    // Chinese or Japanese: the platform's dictionary word there, if any.
+    if is_spaceless_script(chars[index].1) {
+        let at = text.char_indices().nth(index).map_or(0, |(i, _)| i);
+        if let Some(word) = crate::words::spaceless_word_at(text, at) {
+            let start = utf16_len(&text[..word.start]);
+            return start..start + utf16_len(&text[word]);
+        }
     }
     let kind = CharKind::of(chars[index].1);
     let (mut first, mut last) = (index, index);

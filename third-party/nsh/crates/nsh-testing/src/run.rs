@@ -1412,7 +1412,7 @@ impl Session {
         let mut apps = self.apps.lock().unwrap_or_else(|e| e.into_inner());
         let screen = apps.iter().rev().find_map(|app| {
             let mut app = app.lock().unwrap_or_else(|e| e.into_inner());
-            app.as_mut()?.texts().ok()
+            app.as_mut()?.texts(None).ok()
         });
         // An app open before `mark` (a `beforeAll`'s) that stopped meanwhile
         // fails what ran too, once.

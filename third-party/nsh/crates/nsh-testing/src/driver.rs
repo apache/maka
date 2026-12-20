@@ -217,7 +217,9 @@ pub(crate) trait Driver: Send {
     fn end_audio(&mut self) -> Result<(), String> {
         Err(headless_only("ending a player"))
     }
-    fn texts(&mut self) -> Result<Vec<String>, String>;
+    /// The texts on screen, in order; with a selector, the text each view
+    /// it matches shows ([`crate::screen::Screen::match_texts`]).
+    fn texts(&mut self, selector: Option<&str>) -> Result<Vec<String>, String>;
     /// Why the app's engine stopped (its thread panicked), when no step
     /// failed with it yet: the test fails with it even when no step came
     /// after. Given once.
@@ -511,14 +513,17 @@ impl Driver for Headless {
     fn unreported_stop(&mut self) -> Option<String> {
         Headless::unreported_stop(self)
     }
-    fn texts(&mut self) -> Result<Vec<String>, String> {
+    fn texts(&mut self, selector: Option<&str>) -> Result<Vec<String>, String> {
         self.catch_up();
-        Ok(self
-            .screen()
-            .texts()
-            .into_iter()
-            .map(str::to_owned)
-            .collect())
+        match selector {
+            Some(selector) => self.screen().match_texts(selector),
+            None => Ok(self
+                .screen()
+                .texts()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()),
+        }
     }
     fn count(&mut self, selector: &str) -> Result<usize, String> {
         self.catch_up();
@@ -1111,8 +1116,10 @@ impl Driver for Remote {
             .map(crate::pick_protocol::from_wire_pick)
             .collect())
     }
-    fn texts(&mut self) -> Result<Vec<String>, String> {
-        self.query(TestStep::Texts)
+    fn texts(&mut self, selector: Option<&str>) -> Result<Vec<String>, String> {
+        self.query(TestStep::Texts {
+            selector: selector.map(Into::into),
+        })
     }
     fn count(&mut self, selector: &str) -> Result<usize, String> {
         self.query(TestStep::Count {

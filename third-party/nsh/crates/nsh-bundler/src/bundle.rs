@@ -4853,6 +4853,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[nsh_core::prelude::module]
+    struct FlatErrorCodes;
+
+    #[nsh_core::prelude::module(flat)]
+    impl FlatErrorCodes {
+        /// An error code exported flat from a UI set.
+        pub(crate) const EACCES: &'static str = "EACCES";
+    }
+
+    #[test]
+    fn bundles_accept_constants_of_flat_modules_in_a_ui_set() {
+        let mut registry = nsh_core::element::Registry::ui_set("test/flat-constants");
+        registry.module::<FlatErrorCodes>();
+        let ui_sets = [(&registry).into()];
+        let dir = single(
+            "flat-constants",
+            "import { mount, Text } from \"nsh\";\n\
+             import { EACCES } from \"test/flat-constants\";\n\
+             mount(() => <Text>{EACCES}</Text>);\n",
+        );
+        bundle_hot(&dir.join("App.tsx"), &ui_sets).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// An extension keeps its entry's default export (the `activate` its
     /// host calls), sets up nothing of the app, names its files under
     /// `asset:/ext/<id>/`, and is refused without a default export, split,

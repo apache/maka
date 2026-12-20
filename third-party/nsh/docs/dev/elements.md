@@ -989,6 +989,14 @@ as the document starts and when the prop changes, never by keeping moves from th
 WebView), Linux a user style sheet hiding the top document's overflow; macOS keeps wheel
 and trackpad scrolls from the page.
 
+Inside an app scroll view, a drag the page does not claim is that scroll view's, as WebKit
+leaves it to an enclosing `UIScrollView` on iOS. Android's `WebBox` keeps enclosing scroll
+views from a drag over a page that scrolls; over one with `scrollable={false}` it keeps them
+out only until the page's word: passive window listeners (`KEPT_DRAGS`) call
+`nshDrags.left()` when neither the `touchstart` nor the first `touchmove` was cancelled
+and the touch did not start in `touch-action: none`, and `WebBox` then lets the enclosing
+scroll view intercept, which cancels the page's touch.
+
 A page's own full-screen request (`element.requestFullscreen()`, a video's full-screen
 button) needs no prop or capability. iOS and macOS turn on `WKPreferences`'
 `elementFullscreenEnabled` and WebKit takes the screen. Android's `WebBox` puts the view

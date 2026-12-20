@@ -966,13 +966,22 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /**
      * A transition starts (`SHADER_TRANSITION`), before the rest of its batch:
      * what shows now becomes its `from`, and its progress runs over `ms`.
+     * `reverse`: the value went back to the one the running transition
+     * left, which turns around from where it is (its `from` kept).
      */
-    void startTransition(float ms) {
+    void startTransition(float ms, boolean reverse) {
         long handle = mounter.handle();
         boolean transition = shaderRole == TRANSITION || shaderRole == SCREEN_TRANSITION;
         if (!shader || !transition || handle == 0 || !Pictures.supported()) return;
         if (shown().getWidth() <= 0 || shown().getHeight() <= 0) return;
-        if (!picture(FROM, true, null) || !Native.shaderTransition(handle, id, ms)) {
+        if (reverse && transitioning() && Native.shaderTransition(handle, id, ms, true)) {
+            stale = true;
+            shown().invalidate();
+            mounter.host.requestFrames();
+            watch();
+            return;
+        }
+        if (!picture(FROM, true, null) || !Native.shaderTransition(handle, id, ms, false)) {
             // No run (no GPU): the children show as they are, not the
             // picture of what showed.
             if (!transitioning()) fromBitmap = null;

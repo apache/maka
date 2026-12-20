@@ -306,6 +306,98 @@ fn a_selection_area_copies_across_texts_and_keeps_wide_graphemes_whole() {
 }
 
 #[test]
+fn a_scrollable_selection_highlights_around_an_overlay_and_copies_offscreen_rows() {
+    use std::sync::Arc;
+
+    use nsh_core::clipboard::{ClipboardBackend, MemoryClipboard};
+    use nsh_platform_tui::{AppOptions, AppView, Input, Modifiers, MouseButton::Left};
+    let clipboard = Arc::new(MemoryClipboard::default());
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut options = AppOptions::default();
+    options.clipboard = Some(clipboard.clone());
+    options.cache = nsh_platform_tui::CacheOptions::off();
+    options.wake = Some(Arc::new(move || {
+        let _ = tx.send(());
+    }));
+    let mut view = AppView::new(options);
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, Scroll, View, Text } from "nsh";
+        mount(() => <View>
+            <Scroll style={{ width: 160, height: 48 }}>
+                <View selectable>
+                    <Text>Queued</Text><Text>Build passed</Text><Text>Testing</Text>
+                    <Text>Tests passed</Text><Text>Uploading...</Text>
+                    <Text style={{ pointerEvents: "none" }}>Deployed</Text>
+                </View>
+            </Scroll>
+            <Text style={{ position: "absolute", left: 0, top: 0, width: 160 }}>Current build status</Text>
+            <Text style={{ position: "absolute", left: 32, top: 16, width: 24 }}>NEW</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "Testing");
+    assert_eq!(word_at(&terminal, "NEW"), (4, 1));
+    assert!(super::dock::find(&terminal, "Deployed").is_none());
+    let ctrl = |key: &str| Input::Key {
+        key: key.into(),
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        release: false,
+    };
+    let check_rows = |terminal: &Terminal<TestBackend>, selected: std::ops::Range<u16>| {
+        assert_eq!(word_at(terminal, "Current build status"), (0, 0));
+        for x in 0..20 {
+            assert!(!reversed(terminal.backend().buffer(), x, 0), "column {x}");
+        }
+        for x in 0..12 {
+            assert_eq!(
+                reversed(terminal.backend().buffer(), x, 1),
+                selected.contains(&x) && !(4..7).contains(&x),
+                "column {x}"
+            );
+        }
+    };
+
+    view.handle(mouse(MouseKind::Down(Left), 2, 1));
+    view.handle(mouse(MouseKind::Move, 10, 1));
+    view.handle(mouse(MouseKind::Up(Left), 10, 1));
+    terminal
+        .draw(|frame| view.render(frame, frame.area()))
+        .unwrap();
+    check_rows(&terminal, 2..10);
+    view.handle(ctrl("c"));
+    assert_eq!(clipboard.text().as_deref(), Some("ild pass"));
+
+    assert_eq!(view.handle(ctrl("a")), Handled::Yes);
+    terminal
+        .draw(|frame| view.render(frame, frame.area()))
+        .unwrap();
+    check_rows(&terminal, 0..12);
+    assert!(reversed(terminal.backend().buffer(), 5, 2));
+
+    view.handle(mouse(MouseKind::Wheel { x: 0, y: 1 }, 1, 2));
+    draw_until(&mut view, &mut terminal, &rx, "Deployed");
+    check_rows(&terminal, 0..12);
+    assert_eq!(word_at(&terminal, "Deployed"), (0, 2));
+    for x in 0..8 {
+        assert!(!reversed(terminal.backend().buffer(), x, 2));
+    }
+    view.handle(ctrl("c"));
+    assert_eq!(
+        clipboard.text().as_deref(),
+        Some("Queued\nBuild passed\nTesting\nTests passed\nUploading...\nDeployed")
+    );
+}
+
+#[test]
 fn a_selection_area_reports_dragging_until_mouse_up() {
     use std::sync::Arc;
 
@@ -1173,12 +1265,13 @@ fn a_clip_path_hides_its_cells_and_passes_their_clicks_through() {
 
 #[test]
 fn right_click_on_inline_link_and_linked_image_opens_link_context_menu() {
+    use std::sync::Arc;
+
     use nsh_core::clipboard::{ClipboardBackend, MemoryClipboard};
     use nsh_platform_tui::{
         AppOptions, AppView,
         MouseButton::{Left, Right},
     };
-    use std::sync::Arc;
 
     let clipboard = Arc::new(MemoryClipboard::default());
     let (tx, rx) = crossbeam_channel::unbounded();

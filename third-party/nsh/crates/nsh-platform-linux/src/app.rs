@@ -1228,7 +1228,6 @@ fn install_shortcuts(
     // e.g. to close a tab); this one comes last.
     crate::window::close_shortcut(window.upcast_ref());
     crate::window::fullscreen_action(window.upcast_ref());
-    app.set_accels_for_action("win.fullscreen", &["F11"]);
 }
 
 /// Ties `view` to `window`'s lifetime.

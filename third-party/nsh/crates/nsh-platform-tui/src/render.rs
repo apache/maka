@@ -909,7 +909,7 @@ impl Painter<'_> {
             // A frame drawn around the box takes the rows above and below
             // it; a box with lines of its own meets the page at its rows.
             let around = u16::from(!edges.any() && !docked);
-            let rows = visible.y.saturating_sub(around)
+            let rows = visible.y.saturating_sub(around).max(area.y)
                 ..visible.bottom().saturating_add(around).min(area.bottom());
             // A line drawn in glyphs (a rule, a split's `─`) is no word:
             // the box covers it where it lies and leaves the rest whole.
@@ -1261,12 +1261,14 @@ impl Painter<'_> {
                 let (x, y) = (inner_visible.x, inner_visible.y);
                 let room = inner_visible.right() - x;
                 let drawn = dialog::put(self.buffer, x, y, text, room, Color::Reset, Modifier::DIM);
-                if drawn > 0 && unicode_width::UnicodeWidthStr::width(text.as_str()) > room as usize
-                {
+                if drawn > 0 && crate::text_width(text) > room as usize {
                     self.buffer[(x + drawn - 1, y)].set_symbol("…");
                 }
             }
-            if control && let Some(label) = &icon {
+            if control
+                && let Some(label) = &icon
+                && !inner_visible.is_empty()
+            {
                 let (x, y) = (inner_visible.x, inner_visible.y);
                 let room = (inner.right - inner.left).max(0);
                 // An icon-only popup trigger shows its name and which way
@@ -1292,11 +1294,7 @@ impl Painter<'_> {
                 // A label of a name and its detail (`Photo 1: Front`) too
                 // wide for its box (a thumbnail) shows its name.
                 let label = match label.split_once(": ") {
-                    Some((name, _))
-                        if unicode_width::UnicodeWidthStr::width(label) > name_room as usize =>
-                    {
-                        name
-                    }
+                    Some((name, _)) if crate::text_width(label) > name_room as usize => name,
                     _ => label,
                 };
                 if i32::from(x) == inner.left && i32::from(y) == inner.top {
@@ -1304,7 +1302,7 @@ impl Painter<'_> {
                     // padded each side (a split button's) keeps it off
                     // the edge beside the main action.
                     let x = if arrow.is_some() && !named {
-                        let width = unicode_width::UnicodeWidthStr::width(label) as i32;
+                        let width = crate::text_width(label) as i32;
                         let shift = ((room - width) / 2).max(0);
                         x + shift.min(i32::from(inner_visible.width) - 1).max(0) as u16
                     } else {
@@ -1334,10 +1332,9 @@ impl Painter<'_> {
                         Color::Reset,
                         Modifier::empty(),
                     );
-                    let width = usize::from(self.buffer.area.width);
-                    let start = usize::from(y) * width + usize::from(x);
-                    for cell in &mut self.text_cells[start..start + usize::from(drawn)] {
-                        *cell = true;
+                    if drawn > 0 {
+                        let start = self.buffer.index_of(x, y);
+                        self.text_cells[start..start + usize::from(drawn)].fill(true);
                     }
                 }
             }
@@ -1825,14 +1822,13 @@ enum Focus {
 /// character's edge with `…` in the column after the last one that fits.
 fn cut_label(label: &str, room: usize) -> std::borrow::Cow<'_, str> {
     use unicode_segmentation::UnicodeSegmentation;
-    use unicode_width::UnicodeWidthStr;
-    if label.width() <= room {
+    if crate::text_width(label) <= room {
         return label.into();
     }
     // A cut inside the first word would leave a stub (`Sc…` of `Scan
     // folder`): the first word whole reads better, when it fits.
     let first = label.split_whitespace().next().unwrap_or("");
-    let first_width = first.width();
+    let first_width = crate::text_width(first);
     if first != label && first_width <= room && room <= first_width + 1 {
         let mut cut = first.to_string();
         if first_width < room {
@@ -1843,7 +1839,7 @@ fn cut_label(label: &str, room: usize) -> std::borrow::Cow<'_, str> {
     let mut cut = String::new();
     let mut width = 0;
     for grapheme in label.graphemes(true) {
-        let w = grapheme.width();
+        let w = crate::grapheme_width(grapheme);
         if width + w + 1 > room {
             break;
         }
@@ -2178,7 +2174,7 @@ fn text(
     let TextCells {
         text: text_cells,
         links,
-        link,
+        link: outer_link,
     } = cells;
     let TextPlace {
         layout,
@@ -2188,6 +2184,21 @@ fn text(
         focused,
     } = place;
     let visible = bounds.clipped(visible);
+    let mut inline_links = None;
+    if let Some(text) = &view.text_content
+        && !text.link_hrefs.is_empty()
+    {
+        let mut pending = Vec::with_capacity(text.link_hrefs.len());
+        for href in &text.link_hrefs {
+            if let Some(span) = text.links.get(href.link as usize) {
+                pending.push((span, href));
+            }
+        }
+        pending.sort_unstable_by_key(|(span, href)| {
+            (std::cmp::Reverse(span.start), span.end, href.link)
+        });
+        inline_links = Some((pending, Vec::new()));
+    }
     // Where the scroll view's viewport, not the text's own box or a box
     // that clips it, cuts the text: what is cut there scrolls into view.
     let viewport_cuts_right = viewport
@@ -2270,11 +2281,12 @@ fn text(
                     }
                 }
             }
+            let range = glyph.range();
             // The focused link's characters are reversed, as a focused
             // control's label is.
             if let Some(focused) = &focused
-                && glyph.range().start < focused.end
-                && focused.start < glyph.range().end
+                && range.start < focused.end
+                && focused.start < range.end
             {
                 modifier = (modifier | Modifier::REVERSED) - Modifier::DIM;
             }
@@ -2324,6 +2336,21 @@ fn text(
                         buffer.content[before].set_symbol("…");
                     }
                 }
+            }
+            let mut link = outer_link;
+            if let Some((pending, active)) = &mut inline_links
+                && !range.is_empty()
+            {
+                while active.pop_if(|(end, _)| *end <= range.start).is_some() {}
+                while let Some((span, href)) = pending.pop_if(|(span, _)| span.start <= range.start)
+                {
+                    if range.start < span.end
+                        && let Some(open) = crate::link::open(span.node, &href.href)
+                    {
+                        active.push((span.end, open));
+                    }
+                }
+                link = active.last().map(|(_, open)| open).or(outer_link);
             }
             for (offset, cx) in (start..end).enumerate() {
                 let at = buffer.index_of(cx as u16, y);
@@ -3872,9 +3899,9 @@ fn gradient(
     Some(color_at((size.width.0 / 2.0, size.height.0 / 2.0)))
 }
 
-/// Keeps every wide character of `area` whole: one whose second half
-/// (or third) something was drawn over after it (a popup's line, a mark
-/// pinned on a text) is blanked, keeping its style. A terminal draws a
+/// Keeps every wide character of `area` whole. A character cut by the
+/// right edge or partly covered by a popup's line or a mark pinned on
+/// the text is blanked, keeping its style. A terminal draws a
 /// wide character over both its Cells, and ratatui's diff skips the Cell
 /// after one (it takes a buffer to hold none drawn there), so the Cell
 /// drawn over would never show and the character would cover it.
@@ -3888,12 +3915,13 @@ pub(crate) fn keep_wide_glyphs_whole(buffer: &mut Buffer, area: Rect) {
                 x += 1;
                 continue;
             }
-            let end = x.saturating_add(width).min(area.right());
-            if (x + 1..end).any(|after| buffer[(after, y)].symbol() != " ") {
+            if width > area.right() - x
+                || (1..width).any(|offset| buffer[(x + offset, y)].symbol() != " ")
+            {
                 buffer[(x, y)].set_symbol(" ");
                 x += 1;
             } else {
-                x = end;
+                x += width;
             }
         }
     }
@@ -3919,14 +3947,14 @@ pub(crate) fn blank_wide_glyph_before(buffer: &mut Buffer, x: u16, y: u16) {
 /// How many Cells the symbol of Cell (`x`, `y`) covers; a Cell a graphics
 /// protocol draws over (skipped in the diff) counts as one.
 fn glyph_width(buffer: &Buffer, x: u16, y: u16) -> u16 {
-    use unicode_width::UnicodeWidthStr;
+    use ratatui_core::buffer::CellWidth;
     let cell = &buffer[(x, y)];
     let symbol = cell.symbol();
     // ASCII, most Cells, is one Cell wide.
     if cell.diff_option == ratatui_core::buffer::CellDiffOption::Skip || symbol.len() == 1 {
         return 1;
     }
-    u16::try_from(symbol.width()).unwrap_or(u16::MAX)
+    symbol.cell_width()
 }
 
 /// Blanks the symbols in `rect`, keeping each Cell's background.
@@ -4024,6 +4052,9 @@ fn underline(buffer: &mut Buffer, rect: Rect) {
 /// underlined on a terminal without colors. Only the label's span (its first
 /// glyph to its last) when `label`, else every Cell of `rect`.
 fn focus_reverse(buffer: &mut Buffer, rect: Rect, mono: bool, label: bool) {
+    if rect.is_empty() {
+        return;
+    }
     let modifier = if mono {
         Modifier::REVERSED | Modifier::UNDERLINED
     } else {

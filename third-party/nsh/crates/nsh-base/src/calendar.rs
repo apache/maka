@@ -1244,8 +1244,35 @@ impl Grid {
     /// The first year of the page of years with `year` (the pages run on
     /// from [`YearRange::start`] [`YEARS_PER_PAGE`] at a time).
     fn year_page_of(self, year: i32) -> i32 {
-        let start = self.years().start;
-        start + (year - start).div_euclid(YEARS_PER_PAGE as i32) * YEARS_PER_PAGE as i32
+        let start = i64::from(self.years().start);
+        let step = YEARS_PER_PAGE as i64;
+        (start + (i64::from(year) - start).div_euclid(step) * step) as i32
+    }
+
+    /// Whether `page` starts a valid aligned page within `years`.
+    fn year_page_valid(years: YearRange, page: i32) -> bool {
+        (years.start..years.end).contains(&page)
+            && (i64::from(page) - i64::from(years.start)).rem_euclid(YEARS_PER_PAGE as i64) == 0
+    }
+
+    /// The first year of the shown year page, realigned to `years` when
+    /// `page` is out of range or misaligned after a `year_range` update.
+    fn realign_year_page(self, years: YearRange, page: i32) -> i32 {
+        if Self::year_page_valid(years, page) {
+            return page;
+        }
+        let year = self
+            .pick_cursor
+            .get_untracked()
+            .unwrap_or_else(|| self.page.get_untracked().year())
+            .clamp(years.start, years.end - 1);
+        self.year_page_of(year)
+    }
+
+    /// The first year of the shown year page (tracked), always aligned within
+    /// [`Grid::years`].
+    fn aligned_year_page(self) -> i32 {
+        self.realign_year_page(self.years(), self.year_page.get())
     }
 
     /// How many years a row of the year view has.
@@ -1256,11 +1283,14 @@ impl Grid {
         }
     }
 
-    /// The years the shown page holds: from its first to before the
-    /// range's end.
+    /// The years the shown page holds: within the effective year range
+    /// (`years.start..years.end`).
     fn page_years(self) -> std::ops::Range<i32> {
-        let page = self.year_page.get();
-        page..(page + YEARS_PER_PAGE as i32).min(self.years().end)
+        let years = self.years();
+        let page = self.aligned_year_page();
+        let start = page.max(years.start);
+        let end = page.saturating_add(YEARS_PER_PAGE as i32).min(years.end);
+        start..end
     }
 
     /// How many items a row of the month or the year view has.
@@ -1278,12 +1308,13 @@ impl Grid {
         let (first, last) = match self.view.get_untracked() {
             Mode::Month => (1, 12),
             _ => {
-                let page = self.year_page.get_untracked();
-                (page, self.years().end - 1)
+                let years = self.years();
+                let page = self.aligned_year_page();
+                (page.max(years.start), years.end - 1)
             }
         };
         let start = first + (value - first).div_euclid(per) * per;
-        (start, (start + per - 1).min(last))
+        (start.max(first), (start + per - 1).min(last))
     }
 
     /// The month or the year view's stop of Tab (tracked): the keyboard's
@@ -1297,12 +1328,20 @@ impl Grid {
                 .filter(|m| (1..=12).contains(m))
                 .unwrap_or_else(|| self.page.with(NaiveDate::month) as i32);
         }
+        let range = self.years();
         let years = self.page_years();
+        let shown = self.page.with(NaiveDate::year);
         self.pick_cursor
             .get()
             .filter(|y| years.contains(y))
-            .or(Some(self.page.with(NaiveDate::year)).filter(|y| years.contains(y)))
-            .unwrap_or(years.start)
+            .or(Some(shown).filter(|y| years.contains(y)))
+            .unwrap_or_else(|| {
+                if !years.is_empty() {
+                    years.start
+                } else {
+                    shown.clamp(range.start, range.end - 1)
+                }
+            })
     }
 
     /// Picks month or year `value` of the month or the year view: the days
@@ -1310,6 +1349,12 @@ impl Grid {
     /// `refocus`.
     fn choose(self, value: i32, refocus: bool) {
         let is_month = self.view.get_untracked() == Mode::Month;
+        if !is_month {
+            let years = untracked(|| self.years());
+            if !(years.start..years.end).contains(&value) {
+                return;
+            }
+        }
         self.page.update(|p| {
             let (year, month) = if is_month {
                 (p.year(), value as u32)
@@ -1347,11 +1392,13 @@ impl Grid {
                 ("end", |g, v| Some(g.pick_row(v).1)),
                 ("pageup", |g, v| {
                     (g.view.get_untracked() == Mode::Year)
-                        .then(|| (v - YEARS_PER_PAGE as i32).max(g.years().start))
+                        .then(|| v.saturating_sub(YEARS_PER_PAGE as i32).max(g.years().start))
                 }),
                 ("pagedown", |g, v| {
-                    (g.view.get_untracked() == Mode::Year)
-                        .then(|| (v + YEARS_PER_PAGE as i32).min(g.years().end - 1))
+                    (g.view.get_untracked() == Mode::Year).then(|| {
+                        v.saturating_add(YEARS_PER_PAGE as i32)
+                            .min(g.years().end - 1)
+                    })
                 }),
             ];
             for (key, step) in keys {
@@ -1431,6 +1478,58 @@ pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyEle
                 }
                 grid.days_focused.set(false);
             });
+        });
+    });
+    // Realign the year page and picker focus when `year_range` changes while
+    // the year view is open so the grid stays aligned, non-empty, and in range.
+    effect(move || {
+        if grid.view.get() != Mode::Year {
+            return;
+        }
+        let years = grid.years();
+        untracked(|| {
+            let current = grid.year_page.get_untracked();
+            let aligned = grid.realign_year_page(years, current);
+            let page_end = aligned.saturating_add(YEARS_PER_PAGE as i32).min(years.end);
+            let page_range = aligned..page_end;
+
+            let picker_focused = grid.picker_focused.get_untracked();
+            let cursor = grid.pick_cursor.get_untracked();
+            let focus_to = grid.pick_focus_to.get_untracked();
+
+            let next_cursor = if picker_focused {
+                let target = cursor
+                    .unwrap_or_else(|| grid.page.get_untracked().year())
+                    .clamp(page_range.start, page_range.end - 1);
+                Some(target)
+            } else {
+                cursor.filter(|y| page_range.contains(y))
+            };
+
+            let next_focus_to = if let Some(target) = next_cursor.filter(|_| picker_focused) {
+                let target_cell = (target - aligned) as usize;
+                if grid.picker_cell.get() != Some(target_cell) {
+                    Some(target)
+                } else {
+                    focus_to.filter(|y| page_range.contains(y))
+                }
+            } else {
+                focus_to.filter(|y| page_range.contains(y))
+            };
+
+            if current != aligned || cursor != next_cursor || focus_to != next_focus_to {
+                batch(|| {
+                    if current != aligned {
+                        grid.year_page.set(aligned);
+                    }
+                    if cursor != next_cursor {
+                        grid.pick_cursor.set(next_cursor);
+                    }
+                    if focus_to != next_focus_to {
+                        grid.pick_focus_to.set(next_focus_to);
+                    }
+                });
+            }
         });
     });
     // Shrinking `number_of_months` drops trailing months' day cells without
@@ -1606,8 +1705,14 @@ fn year_view(grid: Grid) -> AnyElement {
         true => TERMINAL_YEARS_PER_ROW,
         false => YEARS_PER_ROW,
     };
-    let end = computed(move || grid.years().end);
-    let holds = move |at: usize| grid.year_page.get() + (at as i32) < end.get();
+    let page = computed(move || grid.aligned_year_page());
+    let years = computed(move || grid.years());
+    let holds = move |at: usize| {
+        let years = years.get();
+        page.get()
+            .checked_add(at as i32)
+            .is_some_and(|year| year >= years.start && year < years.end)
+    };
     let row = move |r: usize| {
         let first = r * per_row;
         view()
@@ -1787,11 +1892,11 @@ fn nav(grid: Grid, kind: CalendarItemKind) -> AnyElement {
         Mode::Month => true,
         Mode::Year => {
             let years = grid.years();
-            let page = grid.year_page.get();
+            let page = grid.aligned_year_page();
             if previous {
                 page <= years.start
             } else {
-                page + YEARS_PER_PAGE as i32 >= years.end
+                page.saturating_add(YEARS_PER_PAGE as i32) >= years.end
             }
         }
     });
@@ -1837,13 +1942,17 @@ fn nav(grid: Grid, kind: CalendarItemKind) -> AnyElement {
                     *p - Months::new(1)
                 }
             }),
-            _ => grid.year_page.update(|p| {
-                *p += if forward {
-                    YEARS_PER_PAGE as i32
+            _ => {
+                let years = untracked(|| grid.years());
+                let current = untracked(|| grid.aligned_year_page());
+                let step = YEARS_PER_PAGE as i32;
+                let target = if forward {
+                    current.saturating_add(step).min(years.end - 1)
                 } else {
-                    -(YEARS_PER_PAGE as i32)
-                }
-            }),
+                    current.saturating_sub(step).max(years.start)
+                };
+                grid.year_page.set(untracked(|| grid.year_page_of(target)));
+            }
         };
         step(!previous);
     })
@@ -1889,17 +1998,19 @@ fn toggle(grid: Grid, kind: CalendarItemKind) -> AnyElement {
         } else {
             opens
         };
-        if next == Mode::Year {
-            // The page of years with the shown one.
-            let years = grid.years();
-            let year = grid
-                .page
-                .get_untracked()
-                .year()
-                .clamp(years.start, years.end - 1);
-            grid.year_page.set(grid.year_page_of(year));
-        }
-        grid.view.set(next);
+        batch(|| {
+            if next == Mode::Year {
+                // The page of years with the shown one.
+                let years = grid.years();
+                let year = grid
+                    .page
+                    .get_untracked()
+                    .year()
+                    .clamp(years.start, years.end - 1);
+                grid.year_page.set(grid.year_page_of(year));
+            }
+            grid.view.set(next);
+        });
     })
     .into_element()
 }
@@ -1951,7 +2062,7 @@ fn picker_item(grid: Grid, kind: CalendarItemKind, at: usize) -> AnyElement {
         if is_month {
             at as i32
         } else {
-            grid.year_page.get() + at as i32
+            grid.aligned_year_page() + at as i32
         }
     };
     let entry = computed(move || {
@@ -2707,6 +2818,50 @@ mod tests {
         assert_eq!(grid.pick_stop(), 2026);
         grid.pick_cursor.set(Some(2020));
         assert_eq!(grid.pick_stop(), 2020);
+        owner.dispose();
+    }
+
+    #[test]
+    fn year_page_and_pick_stop_stay_within_dynamic_year_range() {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let (owner, (grid, years)) = create_root(|| {
+            let years = signal(None::<YearRange>);
+            let mut grid = grid_for_stop(
+                d(2026, 10, 28),
+                signal(Date::Single(None)),
+                d(2026, 10, 1),
+                signal(1_u32),
+                signal(None::<Matcher>),
+            );
+            grid.config.year_range = Prop::from(years);
+            (grid, years)
+        });
+        grid.view.set(Mode::Year);
+        grid.year_page.set(2016);
+        assert_eq!(grid.page_years(), 2016..2036);
+        assert_eq!(grid.pick_stop(), 2026);
+
+        // Shrinking `year_range` below `year_page` realigns `page_years` and
+        // never returns stale 2016 from `pick_stop`.
+        years.set(Some(YearRange::new(1990, 2010)));
+        assert_eq!(grid.page_years(), 1990..2010);
+        assert_eq!(grid.pick_stop(), 1990);
+
+        // A stale `year_page` below `years.start` never exposes years < start.
+        grid.year_page.set(1976);
+        assert_eq!(grid.page_years(), 1990..2010);
+        assert!(grid.page_years().start >= 1990);
+
+        // Shifting `year_range` above `year_page` realigns immediately.
+        years.set(Some(YearRange::new(2020, 2050)));
+        assert_eq!(grid.page_years(), 2020..2040);
+        assert_eq!(grid.pick_stop(), 2026);
+
+        // `choose` rejects out-of-range years in `Mode::Year`.
+        grid.choose(2016, false);
+        assert_eq!(grid.view.get_untracked(), Mode::Year);
+        assert_eq!(grid.page.get_untracked(), d(2026, 10, 1));
         owner.dispose();
     }
 }

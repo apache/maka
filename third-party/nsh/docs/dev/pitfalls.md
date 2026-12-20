@@ -608,6 +608,12 @@ Things that were found the hard way. Read the section of the area you change bef
   view animations report nothing per frame; `Mounter.transform` holds the frames' reports in NSH's view groups and
   sends them once the animations rest or after a batch. The transforms stay the views' own, so touches and the
   nodes' bounds follow them. `tests/transform-a11y/run.py` checks it on a device or emulator.
+- **Android, focus holders and screen readers**: TalkBack reads a node that only speaks (a plain text) as part of its
+  nearest focusable or clickable ancestor in the tree of views important for accessibility, and stops on it only when
+  it has none. `NshView` and a modal's container are focusable to hold the keyboard focus when no input does, so
+  they were every text's ancestor: touching a text focused the whole window and next-item reached no text (#6959).
+  Both stay focusable but are not important for accessibility. A view that holds the focus without being a control
+  must do the same; `tests/text-reach/run.py` checks it on a device or emulator.
 - **Android, per-view maps outlive a deleted view**: node ids are never reused, so an entry `Mounter` keeps per id is
   freed only by `Mounter.delete`. Any map keyed by node id (or holding a view) needs its removal there. `effects`,
   `stickyHosts` and `stickyOffsets` had none: a deleted `ScrollBox` with sticky cells (sticky headers, a built-in

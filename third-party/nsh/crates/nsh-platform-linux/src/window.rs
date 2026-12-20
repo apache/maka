@@ -920,6 +920,16 @@ pub(crate) fn fullscreen_action(window: &gtk::Window) {
             window.insert_action_group("win", Some(&group));
         }
     }
+    // F11 as a bubble-phase shortcut, not an application accelerator:
+    // those run before the focused view, so a view that captures keys
+    // (`captureKeys`, e.g. a shortcut recorder) could never get F11.
+    let keys = gtk::ShortcutController::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Bubble);
+    keys.add_shortcut(gtk::Shortcut::new(
+        gtk::ShortcutTrigger::parse_string("F11"),
+        Some(gtk::NamedAction::new("win.fullscreen")),
+    ));
+    window.add_controller(keys);
 }
 
 /// Ctrl+W closes `window` as a press of the close key (a bubble-phase
@@ -3659,7 +3669,7 @@ mod tests {
     /// A window of the app's own is opening until the commit after the one
     /// that opened it is mounted, or the engine laid it out at its size,
     /// or until its wait for that runs out.
-    /// The app's F11 accelerator names `win.fullscreen`: each of the app's
+    /// F11's bubble-phase shortcut names `win.fullscreen`: each of the app's
     /// windows has it, not only the host window that never shows.
     #[test]
     fn an_app_window_has_the_fullscreen_action() {

@@ -44,8 +44,9 @@ mod webview;
 pub use extensions::{ExtensionInfo, ExtensionState};
 pub use fs::grant_user_files;
 pub use updater::{
-    PackageVersion, UpdatePrompt, UpdatePromptOptions, UpdaterHost, UpdaterSink, UpdaterTransport,
-    prompt_for_update, set_update_presenter, set_updater_transport, updater_transport,
+    AndroidInstallOutcome, AndroidUpdater, PackageVersion, UpdatePrompt, UpdatePromptOptions,
+    UpdaterHost, UpdaterSink, UpdaterTransport, prompt_for_update, set_android_updater,
+    set_update_presenter, set_updater_transport, updater_transport,
 };
 
 /// Whether this build has `nsh/updater` (the `updater` feature), so

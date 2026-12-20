@@ -1232,6 +1232,99 @@ fn ring_path(rect: CGRect, radii: CornerRadii, widths: [CGFloat; 4]) -> CFRetain
     path
 }
 
+/// Corner radii of `layer` as Core Animation draws them (uniform radius,
+/// masked corners, and continuous vs circular curve).
+fn layer_radii(layer: &CALayer) -> CornerRadii {
+    let r = px(layer.cornerRadius() as f32);
+    let masked = layer.maskedCorners();
+    let at = |corner: CACornerMask| if masked.contains(corner) { r } else { px(0.0) };
+    CornerRadii {
+        top_left: at(CACornerMask::LayerMinXMinYCorner),
+        top_right: at(CACornerMask::LayerMaxXMinYCorner),
+        bottom_right: at(CACornerMask::LayerMaxXMaxYCorner),
+        bottom_left: at(CACornerMask::LayerMinXMaxYCorner),
+        // SAFETY: an immutable Core Animation constant.
+        continuous: *layer.cornerCurve() == *unsafe { kCACornerCurveContinuous },
+    }
+}
+
+/// Temporary border swap for a `UIContextMenuInteraction` preview lift.
+///
+/// On iOS 26.1 (`_UIMagicMorphView`) and iOS 27.0 (`AnimationKit.MagicMorphLayer`),
+/// UIKit copies the target view layer's own `borderWidth`/`borderColor` onto an
+/// unrounded, unmasked layer during lift, rendering square hairline corners
+/// around rounded previews. Moving that border onto a child `CAShapeLayer` for
+/// the lift keeps `borderWidth` at `0` on the target layer without adding layer
+/// or resize overhead to views outside context menus.
+pub(crate) struct PreviewBorder {
+    view: objc2::rc::Weak<UIView>,
+    stroke: Retained<CAShapeLayer>,
+    width: CGFloat,
+    color: Option<Retained<objc2_core_graphics::CGColor>>,
+}
+
+impl PreviewBorder {
+    /// Moves `view.layer()`'s rounded border onto a temporary `CAShapeLayer`
+    /// stroke above normal subviews. Returns `None` for scroll views, square
+    /// views, or views whose border is already drawn as a stroke.
+    pub(crate) fn take(view: &UIView) -> Option<Self> {
+        if view.downcast_ref::<objc2_ui_kit::UIScrollView>().is_some() {
+            return None;
+        }
+        let layer = view.layer();
+        let width = layer.borderWidth();
+        let radius = layer.cornerRadius();
+        if width <= 0.0 || radius <= 0.0 {
+            return None;
+        }
+        let color = layer.borderColor();
+        let bounds = view.bounds();
+        let half = width / 2.0;
+        let stroke = CAShapeLayer::new();
+        stroke.setZPosition(IN_FRONT);
+        stroke.setFillColor(None);
+        stroke.setFrame(bounds);
+        stroke.setLineWidth(width);
+        stroke.setStrokeColor(color.as_deref());
+        stroke.setPath(Some(&rounded(
+            inset(bounds, half),
+            layer_radii(&layer).inset(px(half as f32)),
+        )));
+        quiet(|| {
+            layer.addSublayer(&stroke);
+            layer.setBorderWidth(0.0);
+            layer.setBorderColor(None);
+        });
+        Some(Self {
+            view: objc2::rc::Weak::from_retained(&view.retain()),
+            stroke,
+            width,
+            color,
+        })
+    }
+
+    pub(crate) fn matches(&self, view: &UIView) -> bool {
+        self.view
+            .load()
+            .is_some_and(|v| std::ptr::eq::<UIView>(&*v, view))
+    }
+
+    /// Removes the temporary stroke and restores the layer border unless a
+    /// newer style update already wrote one while the menu was open.
+    pub(crate) fn restore(self) {
+        quiet(|| {
+            self.stroke.removeFromSuperlayer();
+            if let Some(view) = self.view.load() {
+                let layer = view.layer();
+                if layer.borderWidth() == 0.0 && layer.borderColor().is_none() {
+                    layer.setBorderWidth(self.width);
+                    layer.setBorderColor(self.color.as_deref());
+                }
+            }
+        });
+    }
+}
+
 /// The outline this module gave `view`, in its bounds: where its corners
 /// differ, the path of its clip or fill layer; else the layer's own corners
 /// (`set_corners`), only those its mask rounds.
@@ -1252,18 +1345,7 @@ pub(crate) fn outline(view: &UIView) -> Retained<UIBezierPath> {
     if let Some(path) = shaped {
         return UIBezierPath::bezierPathWithCGPath(&path);
     }
-    let r = px(layer.cornerRadius() as f32);
-    let masked = layer.maskedCorners();
-    let at = |corner: CACornerMask| if masked.contains(corner) { r } else { px(0.0) };
-    let radii = CornerRadii {
-        top_left: at(CACornerMask::LayerMinXMinYCorner),
-        top_right: at(CACornerMask::LayerMaxXMinYCorner),
-        bottom_right: at(CACornerMask::LayerMaxXMaxYCorner),
-        bottom_left: at(CACornerMask::LayerMinXMaxYCorner),
-        // SAFETY: an immutable Core Animation constant.
-        continuous: *layer.cornerCurve() == *unsafe { kCACornerCurveContinuous },
-    };
-    UIBezierPath::bezierPathWithCGPath(&rounded(view.bounds(), radii))
+    UIBezierPath::bezierPathWithCGPath(&rounded(view.bounds(), layer_radii(&layer)))
 }
 
 /// A rectangle with the corners `radii` (circular or continuous).

@@ -93,6 +93,8 @@ mod input_tab_stops;
 #[cfg(target_os = "macos")]
 mod input_wheel_chain;
 #[cfg(target_os = "macos")]
+mod inserted_text;
+#[cfg(target_os = "macos")]
 mod keyboard;
 #[cfg(target_os = "macos")]
 mod keymap_ime;
@@ -365,6 +367,8 @@ fn main() {
                 image_placeholder::run();
             } else if std::env::var_os("NSH_INPUT_CLIP_CHECK_ONLY").is_some() {
                 input_clip::run();
+            } else if std::env::var_os("NSH_INSERTED_TEXT_CHECK_ONLY").is_some() {
+                inserted_text::run();
             } else if std::env::var_os("NSH_INPUT_PRESS_CHECK_ONLY").is_some() {
                 input_press::run();
             } else if std::env::var_os("NSH_SCROLL_THUMB_PRESS_CHECK_ONLY").is_some() {
@@ -570,6 +574,7 @@ fn main() {
                 disabled_region_tab::run();
                 raised_input_tab::run();
                 input_clip::run();
+                inserted_text::run();
                 image_filter_transition::run();
                 image_natural_size::run();
                 image_placeholder::run();

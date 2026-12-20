@@ -192,8 +192,7 @@ pub(super) fn document(
                 work.pending = false;
                 previous.as_ref().is_none_or(|old| {
                     !(request.admits(old)
-                        || (request.options.streaming
-                            && request.source_id == old.source_id
+                        || (request.source_id == old.source_id
                             && request.options == old.options
                             && request.extensions == old.extensions
                             && request.plugins == old.plugins

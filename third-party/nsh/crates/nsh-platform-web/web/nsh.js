@@ -5775,10 +5775,21 @@ class Player {
    * `sample_from`, its children painted after the batch its `sample_to`,
    * and `nsh.progress` goes from 0 to 1 over `ms` on animation frames.
    */
-  op_sht([, id, ms]) {
+  op_sht([, id, ms, reverse]) {
     const el = this.view(id);
     const s = el?._shader;
     if (!s || (s.layer.role !== 2 && s.layer.role !== 4) || s.failed || !this.shaderDraws(s.layer)) return;
+    const now = performance.now();
+    const r = s.running;
+    if (reverse && r && now - r.start < r.ms && s.pictures[3]) {
+      // Back to the value the run left: it turns around from where it is,
+      // its `sample_to` held while it goes back toward `sample_from`.
+      s.running = { start: now - (r.ms - (now - r.start)), ms: r.ms, reverse: !r.reverse, held: !r.held };
+      if (!s.running.held) s.stale |= 8;
+      if (this.renderShader(el, now)) this.shaderDirty(el);
+      else this.shaderFailed(el);
+      return;
+    }
     const host = this.shaderHost(el);
     const box = this.shaderBox(el);
     if (!box) return;
@@ -6203,7 +6214,7 @@ class Player {
     const transition = role === 2 || role === 4;
     const host = this.shaderHost(el);
     const base = host.getBoundingClientRect();
-    const children = transition ? (s.running ? stale & 8 : 0) : role !== 0 ? stale & 1 : 0;
+    const children = transition ? (s.running && !s.running.held ? stale & 8 : 0) : role !== 0 ? stale & 1 : 0;
     if (children) {
       const { cx } = this.pictureCanvas(el, transition ? 3 : 0, box);
       this.paintHost(cx, host, base, null, host);

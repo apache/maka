@@ -1177,6 +1177,22 @@ view's top left corner, as `PressOptions.position`, where WebDriver's element or
 in its tick (no `duration`): a test that wants a path gives one move per tick. Rust's `Headless::touch` takes
 `nsh_testing::TouchPointer` / `TouchAction`. A test-driver extension without a corresponding GPUI control API.
 
+## Test text content
+
+`app.texts(selector?)` reads the text on screen, and with a selector the text of each view that matches, one string
+per match as `count` counts them: Playwright's `locator.allInnerTexts()` without a locator object, which NSH's tests do
+not have. The selector is an optional argument of the existing noun, as in `app.accessibility(selector?)`, not a new
+name: the per-selector queries are nouns (`value`, `count`), and no sibling has an `…Of` suffix. Without a selector
+it reads what it always did. With one, each string keeps `texts()`'s sense, the visible text (`innerText`, not
+`textContent`): what `texts()` lists of the view and the views inside it, joined with nothing between, hidden views
+and runs and what is clipped away left out, untrimmed, labels aside, an input's value aside (that is `value`'s).
+Unlike `innerText` it puts no line breaks between views and collapses no spaces: each piece is as `texts()` reads it,
+so a test compares what it would find in `texts()`.
+`TestStep::Texts` takes the optional `selector` (left out of the wire without one, `{"step":"texts"}` as before).
+Rust's `Screen::texts` keeps its released signature; `Screen::match_texts(selector)` is the crate's path for a
+selector, as `Headless::press_with` is `press`'s for a point. A test-driver extension without a corresponding GPUI
+control API.
+
 ## Test press position
 
 `app.press` takes `PressOptions.position`, a point in points from the view's top left corner (its middle when

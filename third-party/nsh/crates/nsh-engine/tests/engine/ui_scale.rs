@@ -74,6 +74,7 @@ fn start_source(
         refuse_connections: None,
         filesystem: None,
         assets: None,
+        chunk_loader: None,
         environment,
         header_heights: (Points(44.0), Points(96.0)),
         limits: nsh_engine::Limits::default(),

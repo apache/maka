@@ -963,7 +963,11 @@ fn kind(tree: &impl Tree, node: NodeId) -> Kind {
             || role.scroll
             || role.root
             || role.fills
-            || role.sized,
+            || role.sized
+            || (style.size.height.into_raw().tag() == CompactLength::PERCENT_TAG
+                && tree
+                    .parent(node)
+                    .is_some_and(|p| tree.style(p).overflow.y == Overflow::Scroll)),
     }
 }
 
@@ -1916,17 +1920,14 @@ pub(crate) fn compute(
         }
         return LayoutOutput::from_outer_size(grid.size(size));
     }
+    // Text breaks its lines within the bounds of its box, whether the
+    // maximum is on the text itself or a container around it.
+    let avail_w = avail_w.or(max_w).map(|w| clamp(w, min_w, max_w));
+    let avail_h = avail_h.or(max_h).map(|h| clamp(h, min_h, max_h));
     if k.measures {
         let known = (inner(fixed_w, inset.x()), inner(fixed_h, inset.y()));
-        // A text breaks its lines within its maximum width, as CSS's: the
-        // room it measures in is no wider (a centered `maxWidth: 320`
-        // paragraph is as tall as its lines at 40 columns).
-        let room_w = fixed_w
-            .or(avail_w)
-            .map(|w| max_w.map_or(w, |m| w.min(m)))
-            .or(max_w);
         let avail = (
-            inner(room_w, inset.x()),
+            inner(fixed_w.or(avail_w), inset.x()),
             inner(fixed_h.or(avail_h), inset.y()),
         );
         let mut mi = input(inputs.run_mode, known, avail, (None, None), grid);
@@ -2107,17 +2108,27 @@ pub(crate) fn compute(
         // A percentage of this box's height is of its explicit height
         // when the layout does not keep it (a histogram's bars in a 36pt
         // row): the same in every pass, measured or placed.
-        let stated_h =
-            dim(tree.style(node).size.height, parent_h).map(|v| (grid.rows(v) - edges.y()).max(0));
+        let s = tree.style(node);
+        let stated_h = dim(s.size.height, parent_h).map(|v| (grid.rows(v) - edges.y()).max(0));
+        // A scroll view's content is unbounded along its axis.
+        let list = role.scroll && role.sized && !spec.grid;
+        let scroll_x = s.overflow.x == Overflow::Scroll || (list && row);
+        let scroll_y = s.overflow.y == Overflow::Scroll || (list && !row);
+        let basis_h = if spec.grid && !scroll_y {
+            room_h
+        } else {
+            content_h.or(stated_h).or(room_h)
+        };
         let area = Area {
-            known: (content_w, content_h),
-            room: (room_w, room_h),
-            stated_h,
-            // A scroll view's content is unbounded along its axis.
-            unbounded: role.scroll,
+            known: (
+                content_w.filter(|_| !scroll_x),
+                content_h.filter(|_| !scroll_y),
+            ),
+            room: (room_w.filter(|_| !scroll_x), room_h.filter(|_| !scroll_y)),
+            parent: (room_w, basis_h),
+            scroll_y,
         };
         let content = if spec.grid {
-            let s = tree.style(node);
             let tracks = tracks(s, grid, content_w);
             arrange_grid(tree, grid, &flow, &tracks, &spec, area, perform, origin)
         } else {
@@ -2306,10 +2317,8 @@ struct Spec {
 struct Area {
     known: (Option<i32>, Option<i32>),
     room: (Option<i32>, Option<i32>),
-    /// Its explicit height in rows, kept or not: what its children's
-    /// percentage heights are of before the room left.
-    stated_h: Option<i32>,
-    unbounded: bool,
+    parent: (Option<i32>, Option<i32>),
+    scroll_y: bool,
 }
 
 /// How a child is placed across.
@@ -2380,9 +2389,11 @@ struct Item {
     edges: (i32, i32),
     /// Its `flexBasis` along the main axis, in Cells: its `Length`.
     basis: Option<i32>,
-    /// Its minimum and maximum along the main axis, in Cells.
+    /// Its minimum and maximum along each axis, in Cells.
     min_main: Option<i32>,
     max_main: Option<i32>,
+    min_cross: Option<i32>,
+    max_cross: Option<i32>,
     main: i32,
     cross: i32,
 }
@@ -2402,6 +2413,11 @@ impl Item {
         } else {
             (self.margin.l, self.margin.r)
         }
+    }
+
+    fn stretch(&self, room: i32) -> Option<i32> {
+        self.stretches
+            .then(|| clamp(room, self.min_cross, self.max_cross))
     }
 
     /// Whether its margins along the main axis are `auto`.
@@ -2648,28 +2664,20 @@ fn arrange_flex(
     // explicit height before the room left (a soft bound), which a pass
     // that measures may not have: a `50%` bar would be rows tall in one
     // pass and none in another.
-    let parent = if row {
-        (
-            known_main.or(room_main),
-            known_cross.or(area.stated_h).or(room_cross),
-        )
-    } else {
-        (
-            known_main.or(area.stated_h).or(room_main),
-            known_cross.or(room_cross),
-        )
-    };
-    let (known_main, room_main) = if area.unbounded {
-        (None, None)
-    } else {
-        (known_main, room_main)
-    };
-    let parent_w = wh(row, parent.0, parent.1).0.map(|c| grid.x(c));
+    let parent = wh(row, area.parent.0, area.parent.1);
     let framed = tree.framed();
-    // What a percentage along the main axis is of, in points, and points
-    // along it in Cells.
     let parent_main_pt = parent.0.map(|c| if row { grid.x(c) } else { grid.y(c) });
+    let parent_cross_pt = parent.1.map(|c| if row { grid.y(c) } else { grid.x(c) });
+    let parent_w = if row { parent_main_pt } else { parent_cross_pt };
     let on_main = |v: f32| if row { grid.cols(v) } else { grid.rows(v) };
+    let on_cross = |v: f32| if row { grid.rows(v) } else { grid.cols(v) };
+    let limits = |size: Size<LengthPercentageAuto>| {
+        let (main, cross) = wh(row, size.width, size.height);
+        (
+            lpa(main, parent_main_pt).map(on_main),
+            lpa(cross, parent_cross_pt).map(on_cross),
+        )
+    };
     let mut items: Vec<Item> = flow
         .iter()
         .map(|&(order, node)| {
@@ -2721,6 +2729,8 @@ fn arrange_flex(
                 };
                 a || b
             };
+            let (min_main, min_cross) = limits(style.min_size);
+            let (max_main, max_cross) = limits(style.max_size);
             Item {
                 edges,
                 auto,
@@ -2751,29 +2761,15 @@ fn arrange_flex(
                 basis: dim(style.flex_basis, parent_main_pt)
                     .or_else(|| {
                         let raw = style.size.height.into_raw();
-                        (area.unbounded && !row && raw.tag() == CompactLength::PERCENT_TAG)
+                        (area.scroll_y && !row && raw.tag() == CompactLength::PERCENT_TAG)
                             .then(|| dim(style.size.height, parent_main_pt))
                             .flatten()
                     })
                     .map(|v| on_main(v).max(0)),
-                min_main: lpa(
-                    if row {
-                        style.min_size.width
-                    } else {
-                        style.min_size.height
-                    },
-                    parent_main_pt,
-                )
-                .map(on_main),
-                max_main: lpa(
-                    if row {
-                        style.max_size.width
-                    } else {
-                        style.max_size.height
-                    },
-                    parent_main_pt,
-                )
-                .map(on_main),
+                min_main,
+                max_main,
+                min_cross: min_cross.filter(|_| !row || k.honors_height),
+                max_cross,
                 main: 0,
                 cross: 0,
             }
@@ -2784,11 +2780,7 @@ fn arrange_flex(
     for item in &mut items {
         let (ms, me) = item.margin_main(row);
         let (cs, ce) = item.margin_cross(row);
-        let cross_known = if item.stretches {
-            known_cross.map(|c| (c - cs - ce).max(0))
-        } else {
-            None
-        };
+        let cross_known = known_cross.and_then(|c| item.stretch(c - cs - ce));
         // A wrapping row breaks its lines at its fills' bases (or
         // contents) as CSS's, before they grow on their line.
         if item.grow > 0.0 && known_main.is_some() && !spec.wrap {
@@ -3151,11 +3143,7 @@ fn split_line(
     let mut line_cross = 0;
     for item in items.iter_mut() {
         let (cs, ce) = item.margin_cross(row);
-        let cross_known = if item.stretches {
-            known_cross.map(|c| (c - cs - ce).max(0))
-        } else {
-            None
-        };
+        let cross_known = known_cross.and_then(|c| item.stretch(c - cs - ce));
         let room = (
             Some(item.main),
             known_cross.or(room_cross).map(|c| (c - cs - ce).max(0)),
@@ -3184,8 +3172,8 @@ fn split_line(
     let mut at = lead;
     for (i, item) in items.iter_mut().enumerate() {
         let (cs, ce) = item.margin_cross(row);
-        if item.stretches && !cross_point {
-            item.cross = (line_cross - cs - ce).max(0);
+        if !cross_point && let Some(cross) = item.stretch(line_cross - cs - ce) {
+            item.cross = cross;
         }
         let (auto_start, auto_end) = item.auto_main(row);
         let main_at = at + before[i] + if auto_start { auto_take() } else { 0 };
@@ -3712,7 +3700,7 @@ fn arrange_grid(
     // In a grid the main axis is the row's (x).
     let (col_gap, row_gap) = if spec.row { s_gap } else { (s_gap.1, s_gap.0) };
     let cols = tracks.len();
-    let parent = (area.known.0.or(area.room.0), area.known.1.or(area.room.1));
+    let parent = area.parent;
     let places = grid_places(tree, flow, cols);
     // A track's width is its items' of one column; an item over several
     // takes theirs and the gaps between.

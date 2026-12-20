@@ -14,7 +14,7 @@ can embed modules in an `NshView` and load signed packages it downloads, under l
 
 ## Requirements
 
-- **The Android SDK** (with `platforms;android-35`, build tools and `platform-tools`) and **a JDK**, on macOS, Windows
+- **The Android SDK** (with `platforms;android-36`, build tools and `platform-tools`) and **a JDK**, on macOS, Windows
   or Linux. See [Installation](./installation.md#android).
 - An emulator, or a device connected over `adb`.
 
@@ -28,7 +28,10 @@ nsh run App.tsx --target android       # a TSX app
 ```
 
 Start an emulator or connect a device first (`adb devices` lists them). NSH uses the one `--device <serial>` or
-`ANDROID_SERIAL` names, else the first one, and names the one it uses when several are connected. For a Rust app, `nsh`
+`ANDROID_SERIAL` names, else the first one, and names the one it uses when several are connected. The app's views draw
+only on a screen that is on and unlocked, so `nsh run`, `nsh test` and `nsh package --run` turn a sleeping screen on and
+dismiss a lock screen that takes no credential; one with a PIN, pattern or password you unlock yourself (`nsh test`
+stops at once and says so, `nsh run` warns). For a Rust app, `nsh`
 builds the app's `libnsh.so` with your crate, installs the APK and starts it; a change to the crate's Rust code builds
 and installs it again. For a TSX app, it installs a development host APK (rebuilt only when the runtime changes) and
 forwards the dev server's port with `adb reverse`, so it works over USB without a shared network; the app updates as

@@ -711,8 +711,8 @@ Stocks 每秒提交 20 次（每 50 ms 一次行情），每次在引擎线程�
 ## Android（原生 View）
 
 测量设备是 Pixel 10 Pro（Android 17，1080 × 2410）。屏幕最高 120 Hz，画面变化少时系统会降到 60 Hz。gallery 取自
-2026-12-02 的 main（a43442ad3），由 `nsh package --target android` 打成 arm64 的 release 包。Android 上没有
-`nsh test --fps`，所以由 `examples/gallery/tools/android_perf.py` 通过 `adb` 操作 gallery，读取 Android 自己记录的数据：
+2026-12-02 的 main（a43442ad3），由 `nsh package --target android` 打成 arm64 的 release 包；`nsh test --fps`
+测量的是开发 host，不是这个包，所以由 `examples/gallery/tools/android_perf.py` 通过 `adb` 操作 gallery，读取 Android 自己记录的数据：
 帧来自 `dumpsys gfxinfo`，启动时间来自 `am start -W`，内存来自 `dumpsys meminfo`。
 
 ### 启动时间、内存和体积

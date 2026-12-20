@@ -510,6 +510,38 @@ pub(crate) fn owns_scroll_mask(view: &UIView, layer: &CALayer) -> bool {
         .is_some_and(|scroll| scroll.owns_mask(layer))
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct FileDrop {
+    listener: Arc<()>,
+    drag: u64,
+}
+
+impl FileDrop {
+    pub(crate) fn same_listener(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.listener, &other.listener)
+    }
+
+    pub(crate) fn same_drag(&self, other: &Self) -> bool {
+        self.drag == other.drag
+    }
+}
+
+#[derive(Default)]
+struct FileDrag {
+    session: Option<Weak<AnyObject>>,
+    count: usize,
+    current: FileDrop,
+}
+
+impl FileDrag {
+    fn over(&self, session: &AnyObject) -> bool {
+        self.session
+            .as_ref()
+            .and_then(Weak::load)
+            .is_some_and(|s| std::ptr::eq(&*s, session))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct NshViewIvars {
     props: RefCell<ViewProps>,
@@ -522,7 +554,7 @@ pub(crate) struct NshViewIvars {
     /// mounter (`key_capture` and `on_key_down` / `on_key_up`).
     events: std::cell::Cell<EventMask>,
     drop_contents: RefCell<Option<Box<crate::file_drop::Destination>>>,
-    url_drop: RefCell<Option<Arc<()>>>,
+    file_drag: RefCell<Option<Box<FileDrag>>>,
     /// A tap that focuses this view when it is `focusable` without taking
     /// presses (it neither claims nor cancels touches).
     focus_tap: RefCell<Option<Retained<FocusTap>>>,
@@ -1091,7 +1123,10 @@ impl NshView {
     /// Sets the touch, accessibility and test properties.
     pub(crate) fn set_props(&self, props: ViewProps, control: &EngineControl) {
         if self.ivars().props.borrow().native_id != props.native_id {
-            self.cancel_url_drop();
+            self.ivars().file_drag.borrow_mut().take();
+            if let Some(drop) = self.ivars().drop_contents.borrow_mut().as_mut() {
+                drop.pending = None;
+            }
         }
         let late = self.late_step_value(&props);
         *self.ivars().props.borrow_mut() = props;
@@ -1112,12 +1147,10 @@ impl NshView {
     pub(crate) fn set_events(&self, events: EventMask) {
         self.ivars().events.set(events);
         if !events.contains(EventKind::FileDrop) {
-            self.cancel_url_drop();
-        }
-        if !events.contains(EventKind::FileDrop)
-            && let Some(drop) = self.ivars().drop_contents.borrow_mut().as_mut()
-        {
-            drop.pending = None;
+            self.ivars().file_drag.borrow_mut().take();
+            if let Some(drop) = self.ivars().drop_contents.borrow_mut().as_mut() {
+                drop.pending = None;
+            }
         }
     }
 
@@ -1127,7 +1160,7 @@ impl NshView {
             return;
         }
         if current.is_some() || request.is_some() {
-            self.cancel_url_drop();
+            self.ivars().file_drag.borrow_mut().take();
         }
         *current = request.map(|request| {
             Box::new(crate::file_drop::Destination {
@@ -1150,21 +1183,46 @@ impl NshView {
         crate::file_drop::offer(session, self.events(), limit)
     }
 
-    pub(crate) fn cancel_url_drop(&self) {
-        self.ivars().url_drop.borrow_mut().take();
+    pub(crate) fn file_drag_entered(&self, session: &AnyObject, count: usize) -> bool {
+        let mut state = self.ivars().file_drag.borrow_mut();
+        let drag = state.get_or_insert_default();
+        if drag.over(session) {
+            if drag.count == count {
+                return false;
+            }
+            drag.count = count;
+            return true;
+        }
+        drag.current.drag += 1;
+        drag.count = count;
+        drag.session = Some(Weak::from(session));
+        true
     }
 
-    pub(crate) fn begin_url_drop(&self) -> SyncWeak<()> {
-        let mut current = self.ivars().url_drop.borrow_mut();
-        Arc::downgrade(current.get_or_insert_with(|| Arc::new(())))
+    pub(crate) fn take_file_drag(&self, session: &AnyObject) -> Option<FileDrop> {
+        let mut state = self.ivars().file_drag.borrow_mut();
+        let drag = state.as_mut().filter(|d| d.over(session))?;
+        drag.session = None;
+        Some(drag.current.clone())
     }
 
-    pub(crate) fn valid_url_drop(&self, token: &SyncWeak<()>) -> bool {
+    pub(crate) fn commit_file_drop(&self, session: &AnyObject) -> FileDrop {
+        let mut state = self.ivars().file_drag.borrow_mut();
+        let drag = state.get_or_insert_default();
+        if drag.over(session) {
+            drag.session = None;
+        } else {
+            drag.current.drag += 1;
+        }
+        drag.current.clone()
+    }
+
+    pub(crate) fn current_file_drop(&self) -> Option<FileDrop> {
         self.ivars()
-            .url_drop
+            .file_drag
             .borrow()
             .as_ref()
-            .is_some_and(|current| token.ptr_eq(&Arc::downgrade(current)))
+            .map(|d| d.current.clone())
     }
 
     pub(crate) fn begin_drop(
@@ -1617,17 +1675,24 @@ mod tests {
     fn committed_url_drops_survive_each_other_but_not_rebinding() {
         let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
         let view = NshView::new(mtm);
-        let first = view.begin_url_drop();
-        let second = view.begin_url_drop();
-        assert!(view.valid_url_drop(&second));
-        assert!(view.valid_url_drop(&first));
-        let before_rebind = view.begin_url_drop();
+        let s1 = NSObject::new();
+        let s2 = NSObject::new();
+        let first = view.commit_file_drop(&s1);
+        let second = view.commit_file_drop(&s2);
+        let current = view.current_file_drop().expect("active listener");
+        assert!(second.same_listener(&current));
+        assert!(first.same_listener(&current));
+        let before_rebind = view.commit_file_drop(&s1);
         view.set_drop_request(Some(Arc::new(nsh_core::picker::FilePickRequest::default())));
         view.set_drop_request(None);
-        assert!(!view.valid_url_drop(&before_rebind));
-        let before_listener_removed = view.begin_url_drop();
+        assert!(view
+            .current_file_drop()
+            .is_none_or(|c| !before_rebind.same_listener(&c)));
+        let before_listener_removed = view.commit_file_drop(&s1);
         view.set_events(EventMask::default());
-        assert!(!view.valid_url_drop(&before_listener_removed));
+        assert!(view
+            .current_file_drop()
+            .is_none_or(|c| !before_listener_removed.same_listener(&c)));
     }
 
     #[test]

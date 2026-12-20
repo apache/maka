@@ -1754,9 +1754,14 @@ fn width_query(
                 .unwrap_or(arbitrary.len());
             let unit = BREAKPOINT_UNITS
                 .iter()
-                .position(|u| *u == &arbitrary[digits..])?;
+                .position(|u| u.eq_ignore_ascii_case(&arbitrary[digits..]))?;
             let value = crate::css::number(&arbitrary[..digits])?;
-            Some((crate::css::length(arbitrary)?, unit, value))
+            let width = if BREAKPOINT_UNITS[unit] == "rem" {
+                Some(value * theme.rem).filter(|w| w.is_finite() && *w >= 0.0)?
+            } else {
+                crate::css::length(arbitrary)?
+            };
+            Some((width, unit, value))
         }
         None => {
             let (width, rem) = named(name)?;

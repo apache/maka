@@ -879,7 +879,8 @@ final class Mounter {
                 case SHADER_TRANSITION: {
                     View v = views.get(b.getInt());
                     float ms = b.getFloat();
-                    if (v instanceof Box) ((Box) v).startTransition(ms);
+                    boolean reverse = b.getInt() != 0;
+                    if (v instanceof Box) ((Box) v).startTransition(ms, reverse);
                     break;
                 }
                 case SHADER_INPUT: {
@@ -3560,6 +3561,10 @@ final class Mounter {
                 // `Command::FocusInPlace`: the pointer's focus.
                 focusInPlace(id, v);
                 break;
+            case 73:
+                // `Command::PerfMonitor`: the app turns the performance monitor on or off (`setFpsEnabled`).
+                host.setMeasuring(b.getInt() != 0);
+                break;
             case 1:
                 blurPending(id, v);
                 if (v instanceof InputBox) {
@@ -4803,6 +4808,10 @@ final class Mounter {
         if (view instanceof WidgetBox) return;
         if (view instanceof Node) {
             int id = ((Node) view).nodeId();
+            // A `disabled` view takes its whole subtree out of Tab (#4612), as
+            // the core's walk and the other backends do: the stops and inputs
+            // inside it are not disabled themselves.
+            if (id != 1 && views.get(id) == view && !keyEnabled(id)) return;
             // A split's content wrapper shares its outer box's id; only the
             // mapped view is the stop.
             if (id != 1 && views.get(id) == view && managed(view) && focusStop(id)) {
@@ -4886,6 +4895,24 @@ final class Mounter {
             }
         }
         if (v.getParent() != null) v.getParent().requestDisallowInterceptTouchEvent(true);
+        // And the scroll views inside it that the touch went through: the pan has the drag now, as on the other
+        // platforms. In the move that activates it, the finger can pass their touch slop too (a mostly sideways
+        // diagonal on a sideways pan around a vertical list): unblocked, the list scrolled along with the pan.
+        blockInside(v);
+    }
+
+    /** {@link #gateBlock}'s scroll views under the touch inside {@code v}. */
+    private void blockInside(View v) {
+        if (!(v instanceof ViewGroup)) return;
+        ViewGroup group = (ViewGroup) v;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child instanceof ScrollBox && ((ScrollBox) child).touching) {
+                ((ScrollBox) child).gateBlocked = true;
+                gatedScrolls.add((ScrollBox) child);
+            }
+            blockInside(child);
+        }
     }
 
     /** The touches of an activated pan gate ended. */
@@ -4908,10 +4935,22 @@ final class Mounter {
     static final class PressAt {
         float x, y, rawX, rawY;
         int meta;
+        /** When the finger went down and lifted (event times, uptime ms; 0: not yet), and where it went down (raw px). */
+        long downTime, upTime;
+        float downRawX, downRawY;
 
         /** Follows the touch's events (the pressed view's own). */
         void track(android.view.MotionEvent e) {
-            if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) meta = e.getMetaState();
+            int action = e.getActionMasked();
+            if (action == android.view.MotionEvent.ACTION_DOWN) {
+                meta = e.getMetaState();
+                downTime = e.getEventTime();
+                upTime = 0;
+                downRawX = e.getRawX();
+                downRawY = e.getRawY();
+            } else if (action == android.view.MotionEvent.ACTION_UP) {
+                upTime = e.getEventTime();
+            }
             x = e.getX();
             y = e.getY();
             rawX = e.getRawX();
@@ -4936,7 +4975,34 @@ final class Mounter {
         root.getLocationOnScreen(rootAt);
         float d = density;
         Native.press(handle, id, kind, at.x / d, at.y / d,
-                (at.rawX - rootAt[0]) / d, (at.rawY - rootAt[1]) / d, modifiers(at.meta), 1);
+                (at.rawX - rootAt[0]) / d, (at.rawY - rootAt[1]) / d, modifiers(at.meta), clicks(id, kind, v, at));
+    }
+
+    /** The last tap (a {@code PRESS}): its node, when and where its finger went down and lifted, and its count. */
+    private int lastTapNode = -1, lastTapCount;
+    private long lastTapUp;
+    private float lastTapX, lastTapY;
+
+    /**
+     * The consecutive taps a press of {@code id} is (`PressEvent.clickCount`, as UIKit's `tapCount`): one more than
+     * the tap before when the finger went down on the same view within Android's double-tap timeout of that tap's
+     * lift and slop of where it went down, else one. A {@code PRESS} becomes the tap the next one counts from.
+     */
+    private int clicks(int id, int kind, View v, PressAt at) {
+        int clicks = 1;
+        if (id == lastTapNode && at.downTime >= lastTapUp
+                && at.downTime - lastTapUp <= android.view.ViewConfiguration.getDoubleTapTimeout()) {
+            float slop = android.view.ViewConfiguration.get(v.getContext()).getScaledDoubleTapSlop();
+            if (Math.hypot(at.downRawX - lastTapX, at.downRawY - lastTapY) <= slop) clicks = lastTapCount + 1;
+        }
+        if (kind == Native.PRESS && at.downTime > 0) {
+            lastTapNode = id;
+            lastTapCount = clicks;
+            lastTapUp = at.upTime > 0 ? at.upTime : android.os.SystemClock.uptimeMillis();
+            lastTapX = at.downRawX;
+            lastTapY = at.downRawY;
+        }
+        return clicks;
     }
 
     /** Modifier keys of a meta state: 1 Ctrl, 2 Alt, 4 Shift, 8 Meta. */
@@ -5026,7 +5092,9 @@ final class Mounter {
     void scroll(int id, float x, float y, int applied) {
         long handle = handle();
         if (handle == 0) return;
+        long start = host.measuring ? System.nanoTime() : 0;
         outputs(Native.scroll(handle, id, x, y, applied));
+        if (start != 0) Native.perfWork(handle, NshView.PERF_SCROLL, System.nanoTime() - start, true);
     }
 
     void inputScroll(int id, float y, float contentWidth, float contentHeight, float width, float height) {

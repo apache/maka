@@ -69,6 +69,20 @@ final class TextLayouts {
 
     private static final HashMap<String, List<Face>> FAMILIES = new HashMap<>();
 
+    /**
+     * The word that holds the character at UTF-16 offset {@code at} of {@code text}, as the
+     * system's text views find it ({@code BreakIterator}, with its Chinese and Japanese
+     * dictionaries): its start in the high 32 bits and its end in the low ones.
+     */
+    static long wordAt(String text, int at) {
+        java.text.BreakIterator words = java.text.BreakIterator.getWordInstance();
+        words.setText(text);
+        int end = words.following(at);
+        int start = end == java.text.BreakIterator.DONE ? end : words.previous();
+        if (start == java.text.BreakIterator.DONE) return -1;
+        return ((long) start << 32) | end;
+    }
+
     /** Registers a font file; returns an error message, or null. */
     static String registerFont(String family, byte[] data, int minWeight, int maxWeight, boolean italic) {
         try {

@@ -236,6 +236,14 @@ impl Shaders {
         view.has_transition()
     }
 
+    /// View `id`'s running transition turns around from where it is (its
+    /// value went back to the one the run left); whether one ran.
+    pub(crate) fn reverse_transition(&mut self, id: u32) -> bool {
+        self.views
+            .get_mut(&id)
+            .is_some_and(|v| v.reverse_transition(Instant::now()))
+    }
+
     /// A page or a dialog comes or goes (`reverse`) through `page`'s
     /// `transitionShader` over the view `key` (the stack or the dialog) of
     /// `width` × `height` pixels at `density`: `from` is its lower side (the

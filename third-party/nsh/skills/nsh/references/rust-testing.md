@@ -160,7 +160,8 @@ fn adds_and_deletes_a_todo() -> Result<(), String> {
 
 `app.screen()` is the driver's model of what is shown. Read from it instead of keeping state in the test:
 
-- `texts()`: every text on screen, in order. Print it when a test fails.
+- `texts()`: every text on screen, in order. Print it when a test fails. `match_texts(sel)`: the text each match
+  shows, one string per match (JS `app.texts(sel)`).
 - `shows(text)`, `matches(sel)`, `count(sel)`, `enabled(sel)`, `selected(sel)`, `input_text(sel)`,
   `accessibility_state(sel)`.
 - `dialogs()`, `clipboard()`, `opened_urls()`, `picks()`, `file_requests()`: what the app asked the platform for.
