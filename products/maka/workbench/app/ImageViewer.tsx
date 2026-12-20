@@ -28,7 +28,7 @@ import {
   Text,
   View,
 } from 'nsh';
-import type { FileActions } from './fileActions';
+import type { ImageActions } from './fileActions';
 import { fileActionItems } from './FileActionMenu';
 import { useHost } from './host';
 import type { PinchEvent, PressEvent, ViewRef, WheelEvent } from 'nsh';
@@ -36,7 +36,7 @@ import { controlsLeft, controlsRight, ownTitleBar, windowTitleBarHeight } from '
 import { WindowDialog } from './ModalDialog';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { createText } from './text';
+import { createText, createTransientText, errorText } from './text';
 import {
   Button,
   C,
@@ -58,7 +58,7 @@ export type GalleryImage = {
   title: string;
   width?: number;
   height?: number;
-  actions?: FileActions;
+  actions?: ImageActions;
 };
 export type OpenImageViewer = (image: ViewerImage, restoreFocus: () => boolean) => void;
 type ImageControl = 'fit' | 'actual' | 'in' | 'out';
@@ -376,7 +376,36 @@ export function ImageViewer(props: {
     );
   const image = () => images()[index()]!;
   const error = createText();
+  const copyError = createTransientText();
+  const copying = signal(false);
   let alive = true;
+  const copyImage = async () => {
+    const { uri, actions } = image();
+    if (!alive || copying() || !actions?.copyImage) return;
+    copying.set(true);
+    copyError.set('');
+    try {
+      await actions.copyImage();
+    } catch (reason) {
+      if (alive && image().uri === uri)
+        copyError.set(errorText(reason, 'Could not copy to the clipboard.'));
+    } finally {
+      if (alive) copying.set(false);
+    }
+  };
+  const controls = () => {
+    const items = fileActionItems(image().actions).reverse();
+    if (!image().actions?.copyImage) return items;
+    return [
+      ...items,
+      {
+        id: 'copyImage' as const,
+        label: tr('Copy image'),
+        icon: 'copy' as const,
+        onSelect: copyImage,
+      },
+    ];
+  };
   let closeButton: ViewRef | undefined;
   const { Canvas, control, move, size, zoomPercent, resetFit } = createImageCanvas(image, {
     failed: error.set,
@@ -385,6 +414,7 @@ export function ImageViewer(props: {
     const next = images()[index() + step];
     if (!alive || !next) return;
     error.set('');
+    copyError.set('');
     current.set(next.uri);
     if (size()) resetFit();
   };
@@ -481,14 +511,17 @@ export function ImageViewer(props: {
                     : [tr('Loading image…')]),
               ].join(' · ')}
             </Text>
-            <If when={error()}>
-              <Text style={{ ...captionTextStyle, color: DARK.danger }}>{error()}</Text>
+            <If when={error() || copyError()}>
+              <Text style={{ ...captionTextStyle, color: DARK.danger }}>
+                {copyError() || error()}
+              </Text>
             </If>
           </View>
-          <Each of={fileActionItems(image().actions).reverse()} key={(item) => item.id}>
+          <Each of={controls()} key={(item) => item.id}>
             {(item) => (
               <Button
                 accessibilityLabel={item().label}
+                disabled={item().id === 'copyImage' && copying()}
                 tooltip={textTooltip(() => item().label)}
                 onPress={() => item().onSelect()}
                 style={{

@@ -25,6 +25,9 @@ import type { FileReadPath } from './workspaceFileState';
 export type FileActions = {
   reveal?: () => Promise<void>;
   openInDefaultApp?: () => Promise<void>;
+};
+
+export type ImageActions = FileActions & {
   copyImage?: () => Promise<void>;
 };
 
@@ -55,7 +58,7 @@ export function diskFileActions(
   sessionId: string,
   path: FileReadPath,
   target: 'file' | 'directory' | { imageVersion: string } = 'file',
-): FileActions {
+): ImageActions {
   if (!sessionId || !localDesktop(host, idiom) || 'attachment' in path) return {};
   const open = host.openWorkspaceFile;
   const copy = host.copyWorkspaceImage;

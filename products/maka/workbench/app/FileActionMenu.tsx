@@ -37,14 +37,6 @@ export async function runFileAction(id: keyof FileActions, action: () => Promise
   try {
     await action();
   } catch (reason) {
-    if (id === 'copyImage') {
-      toast.show({
-        id: 'current-file.copy',
-        tone: 'danger',
-        message: renderText(errorText(reason, 'Could not copy to the clipboard.')),
-      });
-      return;
-    }
     const reveal = id === 'reveal';
     toast.show({
       id: reveal ? 'current-file.reveal' : 'current-file.open',
@@ -58,15 +50,6 @@ export async function runFileAction(id: keyof FileActions, action: () => Promise
 
 export function fileActionItems(actions?: FileActions) {
   const items = [];
-  if (actions?.copyImage) {
-    const copy = actions.copyImage;
-    items.push({
-      id: 'copyImage' as const,
-      label: tr('Copy image'),
-      icon: 'copy' as const,
-      onSelect: () => void runFileAction('copyImage', copy),
-    });
-  }
   if (actions?.openInDefaultApp) {
     const open = actions.openInDefaultApp;
     items.push({

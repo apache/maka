@@ -61,7 +61,12 @@ import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { hasOpenModalSurface } from './ModalDialog';
 import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from './ImageViewer';
-import { diskFileActions, isMacOsAppBundlePath, type FileActions } from './fileActions';
+import {
+  diskFileActions,
+  isMacOsAppBundlePath,
+  type FileActions,
+  type ImageActions,
+} from './fileActions';
 import { revealLabel, runFileAction } from './FileActionMenu';
 import { toast } from './toastStore';
 import { tr } from './locale';
@@ -184,7 +189,7 @@ type FileState =
 
 export type CurrentFileModel = FileActions & {
   target: WorkspaceFileTarget;
-  imageActions(imageVersion: string): FileActions;
+  imageActions(imageVersion: string): ImageActions;
   readOnly: boolean;
   externalPath?: string;
   selectionQuestion?: ReturnType<typeof createSelectionQuestion>;
