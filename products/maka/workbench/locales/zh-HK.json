@@ -604,5 +604,16 @@
   "Local or private networks only": "僅限本地網絡或私人網絡",
   "Connection": "連接",
   "Optional · 64 hex characters": "可選 · 64 位十六進位字元",
-  "Optional · e.g. {example}": "可選 · 例如 {example}"
+  "Optional · e.g. {example}": "可選 · 例如 {example}",
+  "Add folder": "新增檔案夾",
+  "Add {tool} folder…": "新增 {tool} 檔案夾…",
+  "All folders": "全部檔案夾",
+  "Choose a Claude Code, Codex, or OpenCode folder to browse and import conversations.": "選擇 Claude Code、Codex 或 OpenCode 檔案夾以瀏覽並匯入對話。",
+  "Could not add this folder.": "無法新增此檔案夾。",
+  "Could not add this folder. Check that the path is accessible.": "無法新增此檔案夾，請確認路徑可存取。",
+  "Filter by folder path": "按檔案夾路徑篩選",
+  "Folder path…": "檔案夾路徑…",
+  "No folders added yet.": "尚未新增任何檔案夾。",
+  "Project folder": "項目檔案夾",
+  "A source folder changed on disk. Re-select it in Sources…": "磁碟上的來源資料夾已變更，請喺「來源…」中重新選擇。"
 }

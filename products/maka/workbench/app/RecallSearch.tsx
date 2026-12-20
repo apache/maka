@@ -40,6 +40,7 @@ import type {
   RecallQuery,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { useHost } from './host';
+import { Icon } from './Icon';
 import { tr } from './locale';
 import { createText, errorText, renderText, UiError, type UiText } from './text';
 import { InlineCallout, RegionEmptyError } from './Feedback';
@@ -119,6 +120,7 @@ export function RecallSearch(props: {
   /** Start in the origin conversation only; the dialog can widen the search. */
   within?: boolean;
   open(origin: string | null, target: RecallTarget): Promise<boolean | void>;
+  onImport?(): void;
   close(): void;
 }) {
   const host = useHost();
@@ -567,6 +569,43 @@ export function RecallSearch(props: {
           }
           onDismiss={openError() ? () => openError.set('') : undefined}
         />
+      </If>
+      <If
+        when={
+          Boolean(props.onImport) && !within() && (state().kind === 'empty' || rows().length === 0)
+        }
+      >
+        <View
+          style={{
+            borderTopWidth: lineWidth(),
+            borderTopColor: C.lineSoft,
+            paddingTop: 8,
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'flex-start',
+          }}
+        >
+          <Button
+            testID="recall-import-conversation"
+            surface="subtle"
+            accessibilityLabel={tr('Import from Claude Code, Codex, or OpenCode…')}
+            disabled={opening()}
+            onPress={() => props.onImport?.()}
+            style={{
+              height: 30,
+              paddingHorizontal: 8,
+              borderRadius: radius(8),
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+            }}
+          >
+            <Icon name="download" size={14} color={C.muted} />
+            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              {tr('Import from Claude Code, Codex, or OpenCode…')}
+            </Text>
+          </Button>
+        </View>
       </If>
     </ModalDialog>
   );

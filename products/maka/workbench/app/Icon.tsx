@@ -25,6 +25,7 @@ const icons = {
   up: { material: 'keyboard_arrow_up', glyph: '⌃' },
   right: { material: 'keyboard_arrow_right', glyph: '›' },
   search: { material: 'search', glyph: '⌕' },
+  filter: { material: 'tune', glyph: '⊶' },
   settings: { material: 'settings', glyph: '⚙' },
   folder: { material: 'folder', glyph: '📁' },
   refresh: { material: 'refresh', glyph: '↻' },
