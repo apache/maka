@@ -33,7 +33,7 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use maka_host_runtime::application::host::Client;
+use maka_host_runtime::application::host::{Client, LocalCall};
 use maka_remote_pairing::{DeviceIdentity, parse_peer_id};
 use maka_remote_transport::{
     PeerAccessRevoked, PeerConnection, PeerEndpoint, Relay, TlsTrust,
@@ -60,13 +60,22 @@ use tokio::{
 };
 
 async fn agent_call(client: &Client, method: &str, input: Value) -> Result<Value, String> {
+    plugin_call(client, "agent", method, input).await
+}
+
+async fn plugin_call(
+    client: &Client,
+    plugin: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, String> {
     use maka_host_runtime::application::transport::Reply;
     use maka_plugin_core::operation::{
         OperationCleanup, OperationOutcome, OperationResult, Receipt,
     };
 
     let mut call = client
-        .call("agent", method.into(), input, Default::default())
+        .call(plugin, method.into(), input, Default::default())
         .await?;
     if let Err(error) = call.start().await {
         call.close().await.unwrap();
@@ -95,10 +104,10 @@ async fn agent_call(client: &Client, method: &str, input: Value) -> Result<Value
                     OperationResult::Success { value } => Ok(value),
                     OperationResult::Failure { diagnostic } => Err(diagnostic),
                 },
-                unexpected => panic!("unsettled Agent mutation: {unexpected:?}"),
+                unexpected => panic!("unsettled {plugin}.{method} mutation: {unexpected:?}"),
             }
         }
-        unexpected => panic!("unexpected Agent reply: {unexpected:?}"),
+        unexpected => panic!("unexpected {plugin}.{method} reply: {unexpected:?}"),
     }
 }
 
@@ -2006,6 +2015,72 @@ async fn co_located_local_peer_supports_bidirectional_cross_root_without_server(
     .expect("co-located local peer test timed out");
 }
 
+async fn watch_models(client: &Client, query: &str) -> LocalCall {
+    use maka_host_runtime::application::transport::Reply;
+    let mut watch = client
+        .call(
+            "agent",
+            "watchModels".into(),
+            json!({ "query": query }),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    watch.start().await.unwrap();
+    let reply = watch.receive().await.unwrap();
+    assert!(
+        matches!(reply, Reply::Subscribed),
+        "unexpected watchModels reply: {reply:?}"
+    );
+    watch
+}
+
+async fn models_when(watch: &mut LocalCall, matches: impl Fn(&[Value]) -> bool) -> Value {
+    use maka_host_runtime::application::transport::Reply;
+    loop {
+        let reply = watch.pull().await.unwrap();
+        let Reply::Item { value } = reply else {
+            panic!("watchModels ended unexpectedly: {reply:?}");
+        };
+        assert_eq!(value["kind"], "ready", "{value}");
+        if value["refreshing"] == false && matches(value["choices"].as_array().unwrap()) {
+            return value;
+        }
+    }
+}
+
+async fn revoke_sharing(client: &Client, value: Value) {
+    let prefs = plugin_call(client, "settings", "assistantPreferences", json!({}))
+        .await
+        .unwrap();
+    plugin_call(
+        client,
+        "settings",
+        "updateAssistantPreferences",
+        json!({
+            "expectedRevision": prefs["revision"].as_u64().unwrap(),
+            "mutation": { "kind": "remote_model_sharing", "value": value }
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+async fn assert_model_revoked(client: &Client, watch: &mut LocalCall, choice: &Value) {
+    models_when(watch, |choices| {
+        !choices
+            .iter()
+            .any(|c| c["hostRootId"] == choice["hostRootId"])
+    })
+    .await;
+    watch.close().await.unwrap();
+    let model = agent_call(client, "model", json!({"backend": choice["selection"]}))
+        .await
+        .unwrap();
+    assert_eq!(model["kind"], "unavailable", "{model}");
+    assert_ne!(model["temporary"], true, "{model}");
+}
+
 #[tokio::test]
 async fn remote_native_model_serves_local_workspace_tools() {
     use std::sync::{Arc, Mutex};
@@ -2174,7 +2249,8 @@ async fn remote_native_model_serves_local_workspace_tools() {
         });
 
         // 4. Host A discovers Host B's model without any local connection or secret.
-        let models_a = agent_call(&local_a, "models", json!({ "kind": "start", "query": "" })).await.unwrap();
+        let mut watch = watch_models(&local_a, "").await;
+        let models_a = models_when(&mut watch, |_| true).await;
         let remote_choice = models_a["choices"]
             .as_array()
             .unwrap()
@@ -2235,35 +2311,10 @@ async fn remote_native_model_serves_local_workspace_tools() {
         assert!(auths.len() >= 2, "expected at least 2 LLM turns on Host B, got {auths:?}");
         assert!(auths.iter().all(|h| h == "Bearer sk-host-b-secret-only"), "{auths:?}");
 
-        // 7. Turning off allow_co_located on Host B immediately hides Host B's models from Host A.
-        let prefs = {
-            let mut call = local_b.call("settings", "assistantPreferences".into(), json!({}), Default::default()).await.unwrap();
-            call.start().await.unwrap();
-            match call.receive().await.unwrap() {
-                maka_host_runtime::application::transport::wire::Reply::Finished { result, .. } => result.unwrap(),
-                other => panic!("unexpected prefs reply: {other:?}"),
-            }
-        };
-        let rev = prefs["revision"].as_u64().unwrap();
-        {
-            let mut call = local_b.call(
-                "settings",
-                "updateAssistantPreferences".into(),
-                json!({
-                    "expectedRevision": rev,
-                    "mutation": {
-                        "kind": "remote_model_sharing",
-                        "value": { "enabled": false, "allowCoLocated": false, "shareExternalAgents": true }
-                    }
-                }),
-                Default::default(),
-            ).await.unwrap();
-            call.start().await.unwrap();
-            let first_reply = call.receive().await.unwrap();
-            if matches!(first_reply, maka_host_runtime::application::transport::wire::Reply::Prepared { .. }) {
-                let _ = call.confirm(json!({})).await.unwrap();
-            }
-        }
+        revoke_sharing(&local_b, json!({
+            "enabled": false, "allowCoLocated": false, "shareExternalAgents": true
+        })).await;
+        assert_model_revoked(&local_a, &mut watch, &remote_choice).await;
         let models_after = agent_call(&local_a, "models", json!({ "kind": "start", "query": "" })).await.unwrap();
         assert!(
             !models_after["choices"].as_array().unwrap().iter().any(|c| c["hostRootId"] == root_b),
@@ -2424,58 +2475,34 @@ rl.on('line', async (line) => {
         let root_a = local_a.source().state_domain.clone();
         let root_b = local_b.source().state_domain.clone();
 
-        // Helper for arbitrary plugin call on a Host.
-        async fn call_plugin(client: &Client, plugin: &str, name: &str, input: Value) -> Value {
-            use maka_host_runtime::application::transport::Reply;
-            use maka_plugin_core::operation::{
-                OperationCleanup, OperationOutcome, OperationResult, Receipt,
-            };
-            let mut call = client
-                .call(plugin, name.into(), input, Default::default())
-                .await
-                .unwrap();
-            call.start().await.unwrap();
-            let reply = match call.receive().await.unwrap() {
-                Reply::Prepared { .. } => call.confirm(json!({})).await.unwrap(),
-                reply => reply,
-            };
-            call.close().await.unwrap();
-            match reply {
-                Reply::Finished { result, cleanup } => {
-                    cleanup.unwrap();
-                    result.unwrap()
-                }
-                Reply::Mutation { reply, cleanup } => {
-                    cleanup.unwrap();
-                    match reply.receipt {
-                        Receipt::Recorded {
-                            outcome: OperationOutcome::Returned { result },
-                            cleanup: OperationCleanup::Confirmed,
-                        } => match result {
-                            OperationResult::Success { value } => value,
-                            OperationResult::Failure { diagnostic } => {
-                                panic!("{plugin}.{name} failed: {diagnostic}")
-                            }
-                        },
-                        unexpected => panic!("unsettled {plugin}.{name} mutation: {unexpected:?}"),
-                    }
-                }
-                other => panic!("unexpected {plugin}.{name} reply: {other:?}"),
-            }
-        }
+        // Connect Host A and Host B via co-located peer link.
+        let ipc_a = maka_host_runtime::ipc::connect(&socket_a).await.unwrap();
+        let ipc_b = maka_host_runtime::ipc::connect(&socket_b).await.unwrap();
+        let (mut peer_a, mut peer_b) = tokio::try_join!(
+            Client::attach_local_peer(ipc_a, Some(local_a.epoch()), root_b.clone(), "Host B".into(), true),
+            Client::attach_local_peer(ipc_b, Some(local_b.epoch()), root_a.clone(), "Host A".into(), false),
+        )
+        .unwrap();
+        let pump = tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut peer_a, &mut peer_b).await;
+        });
+
+        let mut watch = watch_models(&local_a, "remote-acp-mock").await;
+        let before = models_when(&mut watch, |_| true).await;
+        assert_eq!(before["choices"], json!([]));
 
         // Configure custom ACP agent ONLY on Host B.
         let external = agent_call(&local_b, "externalAgents", json!({ "inspect": true }))
             .await
             .unwrap();
-        let source = call_plugin(&local_b, "management", "read", json!({})).await;
+        let source = plugin_call(&local_b, "management", "read", json!({})).await.unwrap();
         let revision = source["source"]["reference"]["revision"].as_u64().unwrap();
         let target_namespace = external["target"]["source"]["namespace"].clone();
         let target_path: Vec<String> =
             serde_json::from_value(external["target"]["path"].clone()).unwrap();
         let mut acp_path = target_path.clone();
         acp_path.extend(["acpAgents".into(), "remote-acp-mock".into()]);
-        let committed = call_plugin(
+        let committed = plugin_call(
             &local_b,
             "management",
             "configureBatch",
@@ -2502,39 +2529,20 @@ rl.on('line', async (line) => {
                 }]
             }),
         )
-        .await;
+        .await.unwrap();
         assert_eq!(committed["status"], "committed", "{committed}");
 
-        // Connect Host A and Host B via co-located peer link.
-        let ipc_a = maka_host_runtime::ipc::connect(&socket_a).await.unwrap();
-        let ipc_b = maka_host_runtime::ipc::connect(&socket_b).await.unwrap();
-        let (mut peer_a, mut peer_b) = tokio::try_join!(
-            Client::attach_local_peer(ipc_a, Some(local_a.epoch()), root_b.clone(), "Host B".into(), true),
-            Client::attach_local_peer(ipc_b, Some(local_b.epoch()), root_a.clone(), "Host A".into(), false),
-        )
-        .unwrap();
-        let pump = tokio::spawn(async move {
-            let _ = tokio::io::copy_bidirectional(&mut peer_a, &mut peer_b).await;
-        });
-
-        // Wait for Host B's agent plugin reload and Host A discovering the remote custom ACP agent.
-        let remote_choice = timeout(Duration::from_secs(20), async {
-            loop {
-                if let Ok(models_a) = agent_call(&local_a, "models", json!({ "kind": "start", "query": "remote-acp-mock" })).await
-                    && let Some(choices) = models_a["choices"].as_array()
-                    && let Some(found) = choices.iter().find(|c| {
-                        c["hostRootId"] == root_b
-                            && c["selection"]["kind"] == "executor"
-                            && c["selection"]["selection"]["settings"]["runtime"] == "remote-acp-mock"
-                    })
-                {
-                    return found.clone();
-                }
-                sleep(Duration::from_millis(150)).await;
-            }
-        })
+        let is_remote_acp = |c: &Value| {
+            c["hostRootId"] == root_b
+                && c["selection"]["kind"] == "executor"
+                && c["selection"]["selection"]["settings"]["runtime"] == "remote-acp-mock"
+        };
+        let models_a = timeout(Duration::from_secs(20), models_when(&mut watch, |choices| {
+            choices.iter().any(is_remote_acp)
+        }))
         .await
         .expect("Host A should discover Host B's custom ACP external agent");
+        let remote_choice = models_a["choices"].as_array().unwrap().iter().find(|c| is_remote_acp(c)).unwrap();
         assert_eq!(remote_choice["hostName"], "Host B");
 
         // Create session on Host A targeting Host B's external agent, with Host A's workspace.
@@ -2599,23 +2607,11 @@ rl.on('line', async (line) => {
         assert_eq!(written_a, "written-via-reverse-mcp");
         assert!(!b.workspace.join("from_remote_external.txt").exists());
 
-        // Disabling shareExternalAgents on Host B hides Host B's external agent from Host A.
         local_b.refresh().await.unwrap();
-        let prefs = call_plugin(&local_b, "settings", "assistantPreferences", json!({})).await;
-        let rev = prefs["revision"].as_u64().unwrap();
-        let _ = call_plugin(
-            &local_b,
-            "settings",
-            "updateAssistantPreferences",
-            json!({
-                "expectedRevision": rev,
-                "mutation": {
-                    "kind": "remote_model_sharing",
-                    "value": { "enabled": false, "allowCoLocated": true, "shareExternalAgents": false }
-                }
-            }),
-        )
-        .await;
+        revoke_sharing(&local_b, json!({
+            "enabled": false, "allowCoLocated": true, "shareExternalAgents": false
+        })).await;
+        assert_model_revoked(&local_a, &mut watch, remote_choice).await;
         let models_after = agent_call(&local_a, "models", json!({ "kind": "start", "query": "" }))
             .await
             .unwrap();

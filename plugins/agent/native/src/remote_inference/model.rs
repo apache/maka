@@ -18,10 +18,10 @@
  */
 
 use super::{
-    CachedPeerCatalog, FrameReader, MODEL_CHANNEL,
+    FrameReader, MODEL_CHANNEL, PeerCatalog,
     protocol::{
-        ModelClientFrame, ModelServerFrame, RemoteGeneratedImageMeta, RemoteGeneratedImageResponse,
-        RemotePreparedModel,
+        Discovery, ModelClientFrame, ModelServerFrame, RemoteGeneratedImageMeta,
+        RemoteGeneratedImageResponse, RemotePreparedModel,
     },
     sanitize_remote_error_message, spawn_policy_cancel_guard, write_blob, write_frame,
 };
@@ -46,7 +46,7 @@ use maka_agent_facts::{
     },
 };
 use maka_agent_ports::model::Emission;
-use maka_host_runtime::application::{RootRouter, RootStream, RootStreamPeer};
+use maka_host_runtime::application::{PeerRootSummary, RootRouter, RootStream, RootStreamPeer};
 use maka_model::{
     ModelRequest, RemoteModelDispatch, RemoteModelDispatcher,
     image_generation::{
@@ -56,10 +56,12 @@ use maka_model::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Instant};
+use std::{sync::Arc, time::Duration};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+const CATALOG_REPLACEMENT_TIMEOUT: Duration = Duration::from_secs(10);
 const BLOB_PREFIX: &str = "__maka_remote_blob__:";
 
 pub(crate) struct RemoteModelClient {
@@ -100,39 +102,69 @@ fn stamp_choice(mut choice: ModelChoice, root_id: &str, host_name: &str) -> Mode
     choice
 }
 
-pub(crate) async fn fetch_peer_catalog(
+pub(super) async fn watch_peer_catalog(
     router: &Arc<dyn RootRouter>,
-    root_id: &str,
-    host_name: &str,
-    refresh: bool,
-) -> Result<CachedPeerCatalog, String> {
-    let stream = router
-        .open_stream(root_id, MODEL_CHANNEL)
-        .await
-        .map_err(|error| error.to_string())?;
-    let (reader, mut writer) = tokio::io::split(stream);
-    let mut reader = FrameReader::new(reader);
-    write_frame(&mut writer, &ModelClientFrame::ListCatalog { refresh })
-        .await
-        .map_err(|error| error.to_string())?;
-    match reader
-        .read_frame::<ModelServerFrame>()
-        .await
-        .map_err(|error| error.to_string())?
-    {
-        Some(ModelServerFrame::Catalog { native, external }) => Ok(CachedPeerCatalog {
-            native: native
-                .into_iter()
-                .map(|c| stamp_choice(c, root_id, host_name))
-                .collect(),
-            external: external
-                .into_iter()
-                .map(|c| stamp_choice(c, root_id, host_name))
-                .collect(),
-            fetched_at: Instant::now(),
-        }),
-        Some(ModelServerFrame::Error(error)) => Err(error.to_string()),
-        _ => Err("remote peer returned unexpected catalog response".into()),
+    peer: &PeerRootSummary,
+    catalog: &watch::Sender<Option<PeerCatalog>>,
+    changes: &watch::Sender<()>,
+) -> Result<(), String> {
+    loop {
+        let open = async {
+            let mut stream = router
+                .open_stream(&peer.root_id, MODEL_CHANNEL)
+                .await
+                .map_err(|e| e.to_string())?;
+            write_frame(&mut stream, &ModelClientFrame::WatchCatalog)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut reader = FrameReader::new(stream);
+            let frame = reader
+                .read_frame::<ModelServerFrame>()
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((reader, frame))
+        };
+        let (mut reader, mut frame) = tokio::time::timeout(Duration::from_secs(3), open)
+            .await
+            .map_err(|_| "Peer model catalog fetch timed out")??;
+        loop {
+            match frame {
+                Some(ModelServerFrame::Catalog {
+                    native,
+                    external,
+                    discovery,
+                }) => {
+                    let choices = native
+                        .into_iter()
+                        .chain(external)
+                        .map(|c| stamp_choice(c, &peer.root_id, &peer.name))
+                        .collect();
+                    catalog.send_replace(Some(PeerCatalog { choices, discovery }));
+                    changes.send_replace(());
+                }
+                Some(ModelServerFrame::CatalogRetired) => {
+                    catalog.send_replace(None);
+                    changes.send_replace(());
+                    let next = tokio::time::timeout(
+                        CATALOG_REPLACEMENT_TIMEOUT,
+                        reader.read_frame::<ModelServerFrame>(),
+                    )
+                    .await;
+                    match next {
+                        Ok(Ok(Some(ModelServerFrame::CatalogReplaced))) => break,
+                        Err(_) | Ok(Ok(None)) => return Ok(()),
+                        Ok(Err(error)) => return Err(error.to_string()),
+                        Ok(Ok(Some(_))) => {
+                            return Err("unexpected frame after peer catalog retirement".into());
+                        }
+                    }
+                }
+                Some(ModelServerFrame::Error(error)) => return Err(error.to_string()),
+                None => return Ok(()),
+                _ => return Err("remote peer returned unexpected catalog response".into()),
+            }
+            frame = reader.read_frame().await.map_err(|e| e.to_string())?;
+        }
     }
 }
 
@@ -418,6 +450,107 @@ fn sanitize_model_error(error: ModelError) -> ModelError {
     }
 }
 
+async fn publish_catalog(
+    owner: Arc<Owner>,
+    co_located: bool,
+    writer: &mut tokio::io::WriteHalf<RootStream>,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    use crate::executor::CatalogRead;
+
+    let mut settings = owner
+        .configuration
+        .subscribe_changes()
+        .ok_or("configuration closed")?;
+    let mut probes = owner.executors.external_catalog_changes();
+    let replacement = owner
+        .remote_inference
+        .registrations
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|(model, _)| model.replaced())
+        .ok_or("agent retired")?;
+    let mut read = CatalogRead::Refresh;
+    loop {
+        settings.borrow_and_update();
+        if let Some(probes) = &mut probes {
+            probes.borrow_and_update();
+        }
+        let snapshot = async {
+            let policy = owner
+                .configuration
+                .runtime_policy()
+                .await
+                .map_err(|e| e.to_string())?
+                .policy
+                .remote_model_sharing;
+            let native = if policy.allows_models(co_located) {
+                owner.native_choices().await?
+            } else {
+                Vec::new()
+            };
+            let (external, discovery) = if policy.allows_external(co_located) {
+                match owner.external_choices(None, read, cancel).await {
+                    Ok((choices, true, _)) => (choices, Discovery::Refreshing),
+                    Ok((choices, false, true)) => (choices, Discovery::Failed),
+                    Ok((choices, false, false)) => (choices, Discovery::Ready),
+                    Err(error) => {
+                        tracing::warn!(%error, "Remote external catalog unavailable");
+                        (Vec::new(), Discovery::Failed)
+                    }
+                }
+            } else {
+                (Vec::new(), Discovery::Ready)
+            };
+            Ok::<_, String>(ModelServerFrame::Catalog {
+                native,
+                external,
+                discovery,
+            })
+        };
+        let frame = tokio::select! {
+            biased;
+            () = owner.retiring.cancelled() => break,
+            frame = snapshot => frame?,
+        };
+        if settings.has_changed().map_err(|e| e.to_string())? {
+            read = CatalogRead::Refresh;
+            continue;
+        }
+        write_frame(writer, &frame)
+            .await
+            .map_err(|e| e.to_string())?;
+        read = tokio::select! {
+            biased;
+            () = owner.retiring.cancelled() => break,
+            changed = settings.changed() => {
+                changed.map_err(|e| e.to_string())?;
+                CatalogRead::Refresh
+            }
+            changed = async {
+                match &mut probes {
+                    Some(probes) => probes.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                changed.map_err(|e| e.to_string())?;
+                CatalogRead::Snapshot
+            }
+        };
+    }
+    drop(owner);
+    write_frame(writer, &ModelServerFrame::CatalogRetired)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Ok(true) = tokio::time::timeout(CATALOG_REPLACEMENT_TIMEOUT, replacement).await {
+        write_frame(writer, &ModelServerFrame::CatalogReplaced)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn handle_model_stream(
     owner: Arc<Owner>,
     peer: RootStreamPeer,
@@ -434,6 +567,19 @@ pub(crate) async fn handle_model_stream(
             _ => return,
         }
     };
+    if matches!(request, ModelClientFrame::WatchCatalog) {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {},
+            _ = reader.read_frame::<ModelClientFrame>() => {},
+            result = publish_catalog(owner, peer.co_located, &mut writer, &cancel) => {
+                if let Err(error) = result {
+                    tracing::debug!(%error, "Peer catalog publication ended");
+                }
+            }
+        }
+        return;
+    }
     let policy_rx = owner.configuration.subscribe_runtime_policy();
     let policy = match owner.configuration.runtime_policy().await {
         Ok(snapshot) => snapshot.policy.remote_model_sharing,
@@ -450,29 +596,6 @@ pub(crate) async fn handle_model_stream(
         }
     };
     match request {
-        ModelClientFrame::ListCatalog { refresh } => {
-            if !policy.allows_models(peer.co_located) {
-                let _ = write_frame(
-                    &mut writer,
-                    &ModelServerFrame::Catalog {
-                        native: Vec::new(),
-                        external: Vec::new(),
-                    },
-                )
-                .await;
-                return;
-            }
-            let native = owner.local_native_choices().await.unwrap_or_default();
-            let external = if policy.allows_external(peer.co_located) {
-                owner
-                    .local_external_choices(refresh, &cancel)
-                    .await
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let _ = write_frame(&mut writer, &ModelServerFrame::Catalog { native, external }).await;
-        }
         ModelClientFrame::PrepareModel {
             connection_id,
             model_id,
@@ -875,6 +998,7 @@ pub(crate) async fn handle_model_stream(
             let _ = reader_task.await;
             let _ = policy_guard.await;
         }
+        ModelClientFrame::WatchCatalog => unreachable!(),
         ModelClientFrame::Cancel => {}
     }
 }

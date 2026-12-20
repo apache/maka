@@ -891,6 +891,13 @@ pub(super) async fn start(
         .collect();
     let has_relay_auth_token = config.relay_auth_token.is_some();
     let instance_id = uuid::Uuid::new_v4().to_string();
+    let mut config = config;
+    if let Some(addr) = ready.api_https_addr.or(ready.api_http_addr) {
+        config.api_port = addr.port();
+    }
+    if let Some(addr) = ready.relay_https_addr.or(ready.relay_http_addr) {
+        config.relay_port = addr.port();
+    }
     let status = BuiltinServerStatus {
         config,
         has_relay_auth_token,

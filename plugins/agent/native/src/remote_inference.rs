@@ -29,13 +29,14 @@ use maka_host_runtime::application::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io,
     path::Path,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -44,38 +45,21 @@ pub(crate) const EXTERNAL_CHANNEL: &str = "agent.remote_external";
 
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
-const CATALOG_CACHE_TTL: Duration = Duration::from_secs(60);
 const CONVERSATION_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_CACHED_CONVERSATIONS: usize = 64;
 
-#[derive(Clone)]
-pub(crate) struct CachedPeerCatalog {
-    pub native: Vec<ModelChoice>,
-    pub external: Vec<ModelChoice>,
-    pub fetched_at: Instant,
-}
-
-#[derive(Default)]
-struct PeerCatalogs {
-    cached: BTreeMap<String, CachedPeerCatalog>,
-    refreshing: BTreeSet<String>,
-}
-
-impl PeerCatalogs {
-    fn fresh(&self, root_id: &str) -> Option<&CachedPeerCatalog> {
-        self.cached
-            .get(root_id)
-            .filter(|entry| entry.fetched_at.elapsed() < CATALOG_CACHE_TTL)
-    }
+pub(crate) struct PeerCatalog {
+    pub choices: Vec<ModelChoice>,
+    pub discovery: protocol::Discovery,
 }
 
 #[derive(Default)]
 pub(crate) struct RemoteInference {
     router: Option<Arc<dyn RootRouter>>,
-    catalogs: Mutex<PeerCatalogs>,
-    catalog_changes: tokio::sync::watch::Sender<()>,
+    catalogs: Mutex<BTreeMap<String, watch::Receiver<Option<PeerCatalog>>>>,
+    catalog_changes: watch::Sender<()>,
     conversations: Mutex<BTreeMap<(String, Uuid), (Instant, maka_model::Conversation)>>,
-    registrations: Mutex<Vec<RootStreamRegistration>>,
+    registrations: Mutex<Option<(RootStreamRegistration, RootStreamRegistration)>>,
 }
 
 impl RemoteInference {
@@ -111,8 +95,8 @@ impl RemoteInference {
     ) {
         let model_owner = owner.clone();
         let external_owner = owner;
-        let mut regs = self.registrations.lock().unwrap();
-        if let Some(reg) = context.register_root_stream(
+        let mut registrations = self.registrations.lock().unwrap();
+        let model = context.register_root_stream(
             MODEL_CHANNEL,
             Arc::new(move |peer: RootStreamPeer, stream, cancel| {
                 let owner = model_owner.clone();
@@ -123,10 +107,8 @@ impl RemoteInference {
                     model::handle_model_stream(owner, peer, stream, cancel).await;
                 })
             }),
-        ) {
-            regs.push(reg);
-        }
-        if let Some(reg) = context.register_root_stream(
+        );
+        let external = context.register_root_stream(
             EXTERNAL_CHANNEL,
             Arc::new(move |peer: RootStreamPeer, stream, cancel| {
                 let owner = external_owner.clone();
@@ -137,13 +119,12 @@ impl RemoteInference {
                     external::handle_external_stream(owner, peer, stream, cancel).await;
                 })
             }),
-        ) {
-            regs.push(reg);
-        }
+        );
+        *registrations = model.zip(external);
     }
 
     pub(crate) fn clear_handlers(&self) {
-        self.registrations.lock().unwrap().clear();
+        self.registrations.lock().unwrap().take();
     }
 
     pub(crate) fn get_or_create_conversation(
@@ -174,70 +155,55 @@ impl RemoteInference {
         conv
     }
 
-    pub(crate) fn cached_catalog_fresh(&self, root_id: &str) -> Option<CachedPeerCatalog> {
-        self.catalogs.lock().unwrap().fresh(root_id).cloned()
-    }
-
-    pub(crate) fn store_catalog(&self, root_id: String, entry: CachedPeerCatalog) {
-        self.catalogs.lock().unwrap().cached.insert(root_id, entry);
-    }
-
-    pub(crate) fn catalog_changes(&self) -> tokio::sync::watch::Receiver<()> {
+    pub(crate) fn catalog_changes(&self) -> watch::Receiver<()> {
         self.catalog_changes.subscribe()
     }
 
-    pub(crate) fn all_cached_catalogs(
-        &self,
-        peers: Vec<PeerRootSummary>,
+    pub(crate) fn catalog(
+        self: &Arc<Self>,
+        owner: &Owner,
+        peer: &PeerRootSummary,
         refresh: bool,
-    ) -> (Vec<ModelChoice>, bool, Vec<PeerRootSummary>) {
-        let mut choices = Vec::new();
-        let mut pending = false;
-        let mut work = Vec::new();
+    ) -> Option<watch::Receiver<Option<PeerCatalog>>> {
         let mut catalogs = self.catalogs.lock().unwrap();
-        for peer in peers.into_iter().filter(|peer| peer.online) {
-            if let Some(entry) = catalogs.cached.get(&peer.root_id) {
-                choices.extend_from_slice(&entry.native);
-                choices.extend_from_slice(&entry.external);
-            }
-            if catalogs.refreshing.contains(&peer.root_id) {
-                pending = true;
-            } else if refresh && catalogs.fresh(&peer.root_id).is_none() {
-                catalogs.refreshing.insert(peer.root_id.clone());
-                work.push(peer);
-            }
+        let cached = catalogs.get(&peer.root_id);
+        if !refresh {
+            return cached.cloned();
         }
-        (choices, pending || !work.is_empty(), work)
-    }
-
-    pub(crate) async fn refresh_catalog(
-        self: Arc<Self>,
-        router: Arc<dyn RootRouter>,
-        peer: PeerRootSummary,
-        stop: CancellationToken,
-    ) {
-        let root_id = peer.root_id;
-        let mut refreshed = None;
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => {}
-            result = tokio::time::timeout(
-                Duration::from_secs(3),
-                model::fetch_peer_catalog(&router, &root_id, &peer.name, true),
-            ) => match result {
-                Ok(Ok(catalog)) => refreshed = Some(catalog),
-                Ok(Err(error)) => tracing::debug!(%root_id, %error, "Skipping peer model catalog"),
-                Err(_) => tracing::debug!(%root_id, "Peer model catalog fetch timed out"),
-            }
-        }
+        if let Some(rx) = cached
+            && rx
+                .borrow()
+                .as_ref()
+                .is_none_or(|page| page.discovery != protocol::Discovery::Failed)
         {
-            let mut catalogs = self.catalogs.lock().unwrap();
-            catalogs.refreshing.remove(&root_id);
-            if let Some(catalog) = refreshed {
-                catalogs.cached.insert(root_id, catalog);
-            }
+            return Some(rx.clone());
         }
-        self.catalog_changes.send_replace(());
+        let router = self.router()?;
+        let (tx, rx) = watch::channel(None);
+        catalogs.insert(peer.root_id.clone(), rx.clone());
+        let remote = self.clone();
+        let peer = peer.clone();
+        owner.background(move |stop| async move {
+            tokio::select! {
+                () = stop.cancelled() => {},
+                () = tx.closed() => return,
+                result = model::watch_peer_catalog(&router, &peer, &tx, &remote.catalog_changes) => {
+                    if let Err(error) = result {
+                        tracing::debug!(root_id = %peer.root_id, %error, "Remote model catalog closed");
+                    }
+                }
+            }
+            tx.send_replace(None);
+            let mut catalogs = remote.catalogs.lock().unwrap();
+            if let Some(current) = catalogs.get(&peer.root_id)
+                && current.same_channel(&tx.subscribe())
+            {
+                catalogs.remove(&peer.root_id);
+                drop(catalogs);
+                remote.catalog_changes.send_replace(());
+            }
+        });
+        Some(rx)
     }
 }
 

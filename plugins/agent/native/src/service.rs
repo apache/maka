@@ -935,7 +935,10 @@ impl Handler for Agent {
             "model" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(
                     owner
-                        .model(decode(input)?, &context.scope().cancellation)
+                        .model(
+                            &decode::<maka_agent_api::contract::ModelRead>(input)?.backend,
+                            &context.scope().cancellation,
+                        )
                         .await?,
                 )
             }),
