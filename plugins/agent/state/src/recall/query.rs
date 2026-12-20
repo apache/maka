@@ -23,14 +23,18 @@ const ORIGINAL: &str = "CROSS JOIN agent_namespaces ns ON ns.id=d.namespace_id
  LEFT JOIN agent_session_history h ON h.sequence=d.sequence
  AND h.namespace_id=d.namespace_id AND h.run=d.run";
 const COLUMNS: &str = "d.message,d.sequence,d.ordinal,d.run,d.turn,d.at,d.role,maka_content_text(d.body,d.body_encoding),d.attachments,maka_content_text(d.references_json,d.references_encoding),maka_content_text(d.fields_json,d.fields_encoding),d.origin_json,COALESCE(h.fact_id,d.fact_id),d.body_ref_sequence,d.body_ref_start,d.body_ref_end,d.namespace_id,d.block_id,d.block_slot";
-pub(super) fn read_message(c: &Connection, row: &rusqlite::Row<'_>) -> Result<Message, StoreError> {
+fn read_message(
+    c: &Connection,
+    row: &rusqlite::Row<'_>,
+    blocks: &mut blocks::BlockReader,
+) -> Result<Message, StoreError> {
     let get = |i| -> Result<String, StoreError> { Ok(row.get(i)?) };
     let sequence = unsigned(row.get(1)?)?;
     let (mut body, references_json, fields_json) = if let (Some(block_id), Some(block_slot)) = (
         row.get::<_, Option<i64>>(17)?,
         row.get::<_, Option<i64>>(18)?,
     ) {
-        let slot = blocks::load_slot(c, block_id, block_slot)?;
+        let slot = blocks.slot(c, block_id, block_slot)?;
         (slot.body, slot.references_json, slot.fields_json)
     } else {
         (row.get(7)?, get(9)?, get(10)?)
@@ -41,7 +45,7 @@ pub(super) fn read_message(c: &Connection, row: &rusqlite::Row<'_>) -> Result<Me
         let ref_start: Option<i64> = row.get(14)?;
         let ref_end: Option<i64> = row.get(15)?;
         let ns_id: crate::namespace::NamespaceId = row.get(16)?;
-        body = index::resolve_body_ref(c, ns_id, sequence, ref_seq, ref_start, ref_end)?;
+        body = index::resolve_body_ref(c, ns_id, sequence, ref_seq, ref_start, ref_end, blocks)?;
     }
     Ok(Message {
         fact: serde_json::from_value(serde_json::Value::String(get(12)?))?,
@@ -275,8 +279,9 @@ pub(super) fn context(
             .map(|x| number(x.covered_through))
             .transpose()?
     ])?;
+    let mut blocks = blocks::BlockReader::default();
     let anchor = match rows.next()? {
-        Some(row) => read_message(c, row)?,
+        Some(row) => read_message(c, row, &mut blocks)?,
         None => {
             let found = visible_unsealed_segments(
                 c,
@@ -325,6 +330,7 @@ fn neighbors(
     };
     let seq = number(anchor.position.source_sequence)?;
     let ordinal = number(anchor.position.item_index)?;
+    let mut blocks = blocks::BlockReader::default();
     let mut sides = [vec![], vec![]];
     let mut more = [false, false];
     let unsealed_in_turn: Vec<index::ExternalSegmentHeader> =
@@ -361,7 +367,7 @@ fn neighbors(
                 more[side] = true;
                 break;
             }
-            sides[side].push(read_message(c, row)?);
+            sides[side].push(read_message(c, row, &mut blocks)?);
         }
     }
     if !unsealed_in_turn.is_empty() {
@@ -405,23 +411,8 @@ struct Candidate {
     session: String,
     message: Message,
     matched: Vec<String>,
+    first_match_folded_byte: usize,
     score: f64,
-}
-pub(crate) fn operation_receipt_settled(c: &Connection, sequence: u64) -> Result<bool, StoreError> {
-    use maka_agent_facts::cells::CellEvent;
-    let bytes: Vec<u8> = c
-        .prepare_cached(
-            "SELECT maka_content_bytes(x.payload,x.encoding) FROM agent_facts f JOIN contents x ON x.id=f.body_content_id WHERE f.sequence=?",
-        )?
-        .query_row([number(sequence)?], |r| r.get(0))?;
-    let recorded: RecordedFact = serde_json::from_slice(&bytes)?;
-    Ok(match &recorded.fact {
-        Fact::OperationObserved { reply, .. }
-        | Fact::Cell {
-            event: CellEvent::ChildObserved { reply, .. },
-        } => maka_agent_facts::operation::has_recorded_settlement(reply),
-        _ => true,
-    })
 }
 fn rank(a: &Candidate, b: &Candidate) -> Ordering {
     b.matched
@@ -437,13 +428,16 @@ fn density(
     text: &str,
     terms: &[String],
     stop: &CancellationToken,
-) -> Result<(Vec<String>, f64), StoreError> {
+) -> Result<(Vec<String>, usize, f64), StoreError> {
     let mut matched = vec![];
+    let mut first = text.len();
     let mut coverage = 0f64;
     for term in terms {
         check(stop)?;
-        let n = text.matches(term.as_str()).count();
-        if n > 0 {
+        let mut occurrences = text.match_indices(term.as_str());
+        if let Some((at, _)) = occurrences.next() {
+            first = first.min(at);
+            let n = 1 + occurrences.count();
             matched.push(term.clone());
             coverage += n as f64 * term.chars().count() as f64;
         }
@@ -453,7 +447,7 @@ fn density(
     } else {
         coverage / (text.chars().count() as f64).sqrt()
     };
-    Ok((matched, score))
+    Ok((matched, first, score))
 }
 fn session_visible(c: &Connection, session: &str) -> Result<bool, StoreError> {
     Ok(c.prepare_cached(
@@ -653,7 +647,7 @@ fn consider_candidate(
     stop: &CancellationToken,
 ) -> Result<(), StoreError> {
     let text = fold(&message.body);
-    let (matched, score) = density(&text, &query.terms, stop)?;
+    let (matched, first_match_folded_byte, score) = density(&text, &query.terms, stop)?;
     if matched.is_empty() {
         return Ok(());
     }
@@ -667,6 +661,7 @@ fn consider_candidate(
         session,
         message,
         matched,
+        first_match_folded_byte,
         score: score * factor,
     };
     if ranked
@@ -804,16 +799,10 @@ fn search_inner(
             ));
         }
     }
-    let (settlement_col, transcript_filter) = if query.transcript_only {
-        (
-            ",CASE WHEN h.kind='operation_observed' THEN 1 WHEN h.kind='cell' AND NOT h.tool_start AND (SELECT json_extract(maka_content_text(b.payload,b.encoding),'$.fact.event.kind') FROM agent_facts f JOIN contents b ON b.id=f.body_content_id WHERE f.sequence=h.sequence)='child_observed' THEN 1 ELSE 0 END",
-            format!(
-                " AND ((h.sequence IS NULL AND d.transcript_visible=1) OR (h.sequence IS NOT NULL AND h.kind<>'model_interrupted'{}))",
-                crate::session_history::source_tree::TRANSCRIPT_CELL_SQL
-            ),
-        )
+    let transcript_filter = if query.transcript_only {
+        " AND d.transcript_visible=1"
     } else {
-        (",0", String::new())
+        ""
     };
     let has_time_window = query.since.is_some() || query.until.is_some();
     let (seg_cols, seg_join, until_expr) = if has_time_window {
@@ -836,64 +825,66 @@ fn search_inner(
         .map(|x| number(x.covered_through))
         .transpose()?;
     let build_hydrate_sql = |by_block: bool| {
-        let join = if by_block {
-            "FROM json_each(?1) k CROSS JOIN agent_recall_messages d INDEXED BY agent_recall_messages_block ON d.block_id=k.value"
+        let (source, messages) = if by_block {
+            (
+                "agent_recall_blocks b ON b.id=k.value CROSS JOIN agent_namespaces ns ON ns.id=b.namespace_id",
+                "CROSS JOIN agent_recall_messages d INDEXED BY agent_recall_messages_block ON d.block_id=b.id AND d.namespace_id=ns.id",
+            )
         } else {
-            "FROM json_each(?1) k CROSS JOIN agent_recall_messages d ON d.id=k.value"
-        };
-        let order = if by_block {
-            " ORDER BY d.block_id, d.block_slot"
-        } else {
-            " ORDER BY d.id"
+            (
+                "agent_recall_messages d ON d.id=k.value CROSS JOIN agent_namespaces ns ON ns.id=d.namespace_id",
+                "",
+            )
         };
         format!(
-            r#"SELECT {COLUMNS},ns.session{settlement_col}{seg_cols}
-               {join}
-               {ORIGINAL}{seg_join}
+            r#"SELECT {COLUMNS},ns.session{seg_cols}
+               FROM json_each(?1) k CROSS JOIN {source}
                CROSS JOIN session_control s ON s.id=ns.session
                CROSS JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
-               WHERE d.role<>'"compaction"'
+               {messages}
+               LEFT JOIN agent_session_history h ON h.sequence=d.sequence AND h.namespace_id=d.namespace_id AND h.run=d.run
+               {seg_join}
+               WHERE d.internal=0 AND d.role<>'"compaction"'
                  AND ns.owner=?2
                  AND ns.session>=?3 AND ns.session<?4 AND substr(ns.session,1,length(?5))=?6
                  AND (?7 IS NULL OR ns.session=?8)
                  AND (?9 IS NULL OR d.at>=?10)
                  AND (?11 IS NULL OR {until_expr}<=?12)
                  AND NOT(ns.session=COALESCE(?13,'') AND d.turn=COALESCE(?14,'') AND d.sequence>COALESCE(?15,0)){transcript_filter}
-                 AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1){order}"#
+                 AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1)"#
         )
     };
     let unsealed_sql = build_hydrate_sql(false);
     let block_sql = build_hydrate_sql(true);
 
-    let mut cursor = i64::MIN;
+    let mut blocks = blocks::BlockReader::default();
+    let mut fts = c.prepare_cached(
+        "SELECT rowid FROM agent_recall_terms WHERE agent_recall_terms MATCH ? ORDER BY rowid",
+    )?;
+    let mut matches = fts.query([&expression])?;
+    let mut unsealed_ids = Vec::new();
+    let mut block_ids = Vec::new();
     loop {
         check(&stop)?;
-        let fts_rowids: Vec<i64> = c
-            .prepare_cached(
-                "SELECT rowid FROM agent_recall_terms
-                 WHERE agent_recall_terms MATCH ?1 AND rowid > ?2
-                 ORDER BY rowid LIMIT 128",
-            )?
-            .query_map(params![&expression, cursor], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        if fts_rowids.is_empty() {
-            break;
-        }
-        cursor = *fts_rowids.last().expect("non-empty fts batch");
-        let mut unsealed_ids = Vec::new();
-        let mut block_ids = Vec::new();
-        for rowid in fts_rowids {
-            if rowid < 0 {
-                unsealed_ids.push(-rowid);
+        unsealed_ids.clear();
+        block_ids.clear();
+        for _ in 0..128 {
+            let Some(row) = matches.next()? else { break };
+            let id: i64 = row.get(0)?;
+            if id < 0 {
+                unsealed_ids.push(-id);
             } else {
-                block_ids.push(rowid);
+                block_ids.push(id);
             }
         }
-        for (ids, sql) in [(unsealed_ids, &unsealed_sql), (block_ids, &block_sql)] {
+        if unsealed_ids.is_empty() && block_ids.is_empty() {
+            break;
+        }
+        for (ids, sql) in [(&unsealed_ids, &unsealed_sql), (&block_ids, &block_sql)] {
             if ids.is_empty() {
                 continue;
             }
-            let ids_json = serde_json::to_string(&ids)?;
+            let ids_json = serde_json::to_string(ids)?;
             let mut statement = c.prepare_cached(sql)?;
             let mut rows = statement.query(params![
                 ids_json,
@@ -930,28 +921,19 @@ fn search_inner(
                 if unsigned(row.get(1)?)? > cut.through_sequence {
                     continue;
                 }
-                let needs_settlement_check: bool = row.get(20)?;
-                let mut message = read_message(c, row)?;
-                if message.fields.iter().all(|f| f.internal) {
-                    continue;
-                }
-                if needs_settlement_check
-                    && !operation_receipt_settled(c, message.position.source_sequence)?
-                {
-                    continue;
-                }
-                if has_time_window && let Some(task_str) = row.get::<_, Option<String>>(21)? {
-                    let start_at = unsigned(row.get::<_, i64>(26)?)?;
+                let mut message = read_message(c, row, &mut blocks)?;
+                if has_time_window && let Some(task_str) = row.get::<_, Option<String>>(20)? {
+                    let start_at = unsigned(row.get::<_, i64>(25)?)?;
                     let straddles = query.since.is_some_and(|s| start_at < s)
                         || query.until.is_some_and(|u| message.timestamp > u);
                     if straddles {
                         let span = index::SealedSegmentSpan {
                             run: message.run,
                             task: crate::sql::identity(task_str)?,
-                            message_id: row.get::<_, String>(22)?,
-                            is_thinking: row.get::<_, bool>(23)?,
-                            tail_start_sequence: unsigned(row.get::<_, i64>(24)?)?,
-                            tail_end_sequence: unsigned(row.get::<_, i64>(25)?)?,
+                            message_id: row.get::<_, String>(21)?,
+                            is_thinking: row.get::<_, bool>(22)?,
+                            tail_start_sequence: unsigned(row.get::<_, i64>(23)?)?,
+                            tail_end_sequence: unsigned(row.get::<_, i64>(24)?)?,
                         };
                         let Some((sliced_body, sliced_ts)) = index::slice_sealed_external_segment(
                             c,
@@ -1012,7 +994,7 @@ fn search_inner(
                     "SELECT {COLUMNS}
                      FROM agent_recall_messages d {ORIGINAL}
                      WHERE d.namespace_id=?1 AND d.turn=?2
-                       AND d.sequence<=?3 AND d.body_ref_sequence>?3
+                       AND d.sequence<=?3 AND d.internal=0 AND d.body_ref_sequence>?3
                        AND (?4 IS NULL OR d.at>=?5) AND (?6 IS NULL OR d.at<=?7){transcript_filter}"
                 ))?;
                 let mut rows = stmt.query(params![
@@ -1026,16 +1008,14 @@ fn search_inner(
                 ])?;
                 while let Some(row) = rows.next()? {
                     check(&stop)?;
-                    let message = read_message(c, row)?;
-                    if !message.fields.iter().all(|f| f.internal) {
-                        consider_candidate(
-                            excl.session_id.clone(),
-                            message,
-                            &query,
-                            &mut ranked,
-                            &stop,
-                        )?;
-                    }
+                    let message = read_message(c, row, &mut blocks)?;
+                    consider_candidate(
+                        excl.session_id.clone(),
+                        message,
+                        &query,
+                        &mut ranked,
+                        &stop,
+                    )?;
                 }
                 for seg in index::unsealed_external_segment_headers(
                     c,
@@ -1072,7 +1052,7 @@ fn search_inner(
             "SELECT {COLUMNS}
              FROM agent_recall_messages d {ORIGINAL}
              WHERE d.namespace_id=?1
-               AND d.sequence<=?2 AND d.body_ref_sequence>?2
+               AND d.sequence<=?2 AND d.internal=0 AND d.body_ref_sequence>?2
                AND (?3 IS NULL OR d.at>=?4) AND (?5 IS NULL OR d.at<=?6)
                AND NOT(ns.session=COALESCE(?7,'') AND d.turn=COALESCE(?8,'') AND d.sequence>COALESCE(?9,0)){transcript_filter}"
         ))?;
@@ -1099,10 +1079,8 @@ fn search_inner(
             ])?;
             while let Some(row) = rows.next()? {
                 check(&stop)?;
-                let message = read_message(c, row)?;
-                if !message.fields.iter().all(|f| f.internal) {
-                    consider_candidate(session.clone(), message, &query, &mut ranked, &stop)?;
-                }
+                let message = read_message(c, row, &mut blocks)?;
+                consider_candidate(session.clone(), message, &query, &mut ranked, &stop)?;
             }
         }
     }
@@ -1237,15 +1215,20 @@ fn search_inner(
             .get(&candidate.session)
             .ok_or(StoreError::EventConflict)?
             .clone();
-        let (messages, has_more_before, has_more_after) = neighbors(
-            c,
-            &store,
-            &cut,
-            &candidate.message,
-            ContextWindow { before, after },
-            query.exclude.as_ref(),
-            &stop,
-        )?;
+        let (messages, has_more_before, has_more_after) =
+            if query.transcript_only && before == 0 && after == 0 {
+                (Vec::new(), false, false)
+            } else {
+                neighbors(
+                    c,
+                    &store,
+                    &cut,
+                    &candidate.message,
+                    ContextWindow { before, after },
+                    query.exclude.as_ref(),
+                    &stop,
+                )?
+            };
         hits.push(Hit {
             session: metadata
                 .get(&candidate.session)
@@ -1255,6 +1238,7 @@ fn search_inner(
             anchor: candidate.message,
             messages,
             matched_terms: candidate.matched,
+            first_match_folded_byte: candidate.first_match_folded_byte,
             score: candidate.score,
             has_more_before,
             has_more_after,

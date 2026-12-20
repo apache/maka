@@ -171,6 +171,7 @@ pub struct Hit {
     pub anchor: Message,
     pub messages: Vec<Message>,
     pub matched_terms: Vec<String>,
+    pub first_match_folded_byte: usize,
     pub score: f64,
     pub has_more_before: bool,
     pub has_more_after: bool,

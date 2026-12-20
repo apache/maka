@@ -177,12 +177,7 @@ fn decode_slots(raw: &[u8]) -> Result<DecodedBlock, StoreError> {
     })
 }
 
-pub(crate) fn load_slot(
-    c: &Connection,
-    block_id: i64,
-    slot_idx: i64,
-) -> Result<BlockSlot, StoreError> {
-    let slot = usize::try_from(slot_idx).map_err(|_| invalid("negative recall block slot"))?;
+fn load_block(c: &Connection, block_id: i64) -> Result<Arc<DecodedBlock>, StoreError> {
     let tag: i64 = c
         .prepare_cached("SELECT tag FROM agent_recall_blocks WHERE id = ?1")?
         .query_row([block_id], |r| r.get(0))
@@ -192,11 +187,7 @@ pub(crate) fn load_slot(
     if let Ok(mut guard) = cache().lock()
         && let Some(hit) = guard.get(key)
     {
-        return hit
-            .slots
-            .get(slot)
-            .cloned()
-            .ok_or_else(|| invalid("recall block slot out of bounds"));
+        return Ok(hit);
     }
     let (encoding, logical_bytes, payload): (i64, Option<i64>, Vec<u8>) = c
         .prepare_cached(
@@ -207,15 +198,43 @@ pub(crate) fn load_slot(
         .ok_or_else(|| invalid("recall block missing"))?;
     let raw = content::decode(payload, encoding, logical_bytes)?;
     let decoded = Arc::new(decode_slots(&raw)?);
-    let out = decoded
-        .slots
-        .get(slot)
-        .cloned()
-        .ok_or_else(|| invalid("recall block slot out of bounds"))?;
     if let Ok(mut guard) = cache().lock() {
-        guard.insert(key, decoded);
+        guard.insert(key, Arc::clone(&decoded));
     }
-    Ok(out)
+    Ok(decoded)
+}
+
+#[derive(Default)]
+pub(crate) struct BlockReader {
+    current: Option<(i64, Arc<DecodedBlock>)>,
+}
+
+impl BlockReader {
+    pub(crate) fn slot(
+        &mut self,
+        c: &Connection,
+        id: i64,
+        slot: i64,
+    ) -> Result<BlockSlot, StoreError> {
+        let slot = usize::try_from(slot).map_err(|_| invalid("negative recall block slot"))?;
+        let block = match &self.current {
+            Some((key, block)) if *key == id => block,
+            _ => &self.current.insert((id, load_block(c, id)?)).1,
+        };
+        block
+            .slots
+            .get(slot)
+            .cloned()
+            .ok_or_else(|| invalid("recall block slot out of bounds"))
+    }
+}
+
+pub(crate) fn load_slot(
+    c: &Connection,
+    block_id: i64,
+    slot_idx: i64,
+) -> Result<BlockSlot, StoreError> {
+    BlockReader::default().slot(c, block_id, slot_idx)
 }
 
 pub(crate) fn insert_block(
