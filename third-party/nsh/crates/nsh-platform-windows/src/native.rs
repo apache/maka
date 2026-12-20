@@ -875,8 +875,8 @@ pub(crate) fn component_at(surface: &Surface, owner: HWND, at: POINT) -> Option<
     })
 }
 
-/// Return the keyboard to a windowless field, dialog or modal only when
-/// a hosted child of its own window has it.
+/// Return the keyboard to a windowless field, dialog or modal when a hosted
+/// child (including an out-of-process WebView2) of its own window has it.
 pub(crate) fn take_keyboard(surface: &Surface, window: NodeId) {
     let hwnd = if window == nsh_core::ROOT_ID {
         surface.hwnd()
@@ -885,16 +885,7 @@ pub(crate) fn take_keyboard(surface: &Surface, window: NodeId) {
     } else {
         return;
     };
-    // SAFETY: plain calls on windows of this thread.
-    unsafe {
-        let focus = GetFocus();
-        if hwnd.is_invalid() || focus.is_invalid() || focus == hwnd {
-            return;
-        }
-        if IsChild(hwnd, focus).as_bool() {
-            let _ = SetFocus(Some(hwnd));
-        }
-    }
+    crate::window::reclaim_keyboard(hwnd);
 }
 
 /// Notifies visible WebView2 controllers hosted in `hwnd` that their host
