@@ -154,7 +154,7 @@ impl Translations {
 /// a text again with every render, and once is a line, not a stream).
 #[cfg(debug_assertions)]
 fn missing(locale: &str, key: &str) {
-    thread_local! {
+    crate::pooled_thread_local! {
         static SAID: std::cell::RefCell<std::collections::HashSet<(Box<str>, Box<str>)>> =
             Default::default();
     }

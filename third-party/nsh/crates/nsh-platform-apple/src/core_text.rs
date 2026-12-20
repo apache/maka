@@ -319,8 +319,501 @@ pub unsafe fn run_visual_span(
     (width > 0.0 && left.is_finite()).then_some((left, width))
 }
 
+/// How far below the baseline the center of a solid underline of
+/// `thickness` goes when no offset is set: where the browser puts it
+/// (`nsh_core::TextDecoration::auto_underline`), not the font's own
+/// position. Where glyphs cross it, the line breaks ([`ink_gaps`]).
+pub fn underline_below(_font: &CTFont, thickness: CGFloat) -> CGFloat {
+    let (top, thickness) = nsh_core::TextDecoration::auto_underline(0.0, Some(thickness as f32));
+    CGFloat::from(top + thickness / 2.0)
+}
+
+/// The thickness of an underline in `font` without one of its own: a
+/// sixteenth of the font's size, as the browser draws it
+/// (`nsh_core::TextDecoration::auto_underline`).
+pub fn underline_thickness(font: &CTFont) -> CGFloat {
+    // SAFETY: a metric of a live font.
+    let size = unsafe { font.size() } as f32;
+    CGFloat::from(nsh_core::TextDecoration::auto_underline(size, None).1)
+}
+
+/// An underline of `style` from `x`, `width` long, centered on `y`, as
+/// [`stroke_decoration`] draws it, but a solid one (style 0) is left out
+/// where `line`'s glyphs cross it ([`ink_gaps`]), the line's origin at
+/// `origin` in the same space.
+#[allow(clippy::too_many_arguments)]
+pub fn stroke_underline(
+    cx: &CGContext,
+    color: &CGColor,
+    style: i32,
+    (x, y, width, thickness): (CGFloat, CGFloat, CGFloat, CGFloat),
+    whole: (CGFloat, CGFloat),
+    line: &CTLine,
+    origin: CGPoint,
+) {
+    if style != 0 {
+        stroke_decoration(cx, color, style, x, y, width, thickness, whole);
+        return;
+    }
+    // Glyphs are measured against the unsnapped line: the same band on
+    // every line, so each glyph's crossing is measured once.
+    let mut gaps = ink_gaps(line, origin.y - y, thickness);
+    let (y, thickness) = snap_line(cx, y, thickness);
+    let left = (x - origin.x) as f32;
+    for (l, r) in nsh_core::SkipInk::pieces(left, left + width as f32, &mut gaps) {
+        let l = origin.x + CGFloat::from(l);
+        stroke_decoration(
+            cx,
+            color,
+            0,
+            l,
+            y,
+            origin.x + CGFloat::from(r) - l,
+            thickness,
+            whole,
+        );
+    }
+}
+
+/// The center and thickness of a horizontal line centered on `y` and
+/// `thickness` thick, its edges moved to whole device pixels of `cx` (at
+/// least one pixel thick), as browsers and AppKit snap underlines: a
+/// 1 pt line at 2x covers two whole rows instead of greying three.
+fn snap_line(cx: &CGContext, y: CGFloat, thickness: CGFloat) -> (CGFloat, CGFloat) {
+    let c = Some(cx);
+    let rect = CGRect::new(
+        CGPoint::new(0.0, y - thickness / 2.0),
+        CGSize::new(1.0, thickness),
+    );
+    let device = CGContext::convert_rect_to_device_space(c, rect);
+    let (top, bottom) = (device.origin.y, device.origin.y + device.size.height);
+    if !(top.is_finite() && bottom.is_finite()) || device.size.width <= 0.0 {
+        return (y, thickness);
+    }
+    // The thickness first, so every line of a paragraph gets the same
+    // whole number of pixels wherever its baseline falls.
+    let height = (bottom - top).round().max(1.0);
+    let top = top.round();
+    let bottom = top + height;
+    let snapped = CGContext::convert_rect_to_user_space(
+        c,
+        CGRect::new(
+            CGPoint::new(device.origin.x, top),
+            CGSize::new(device.size.width, bottom - top),
+        ),
+    );
+    (
+        snapped.origin.y + snapped.size.height / 2.0,
+        snapped.size.height.abs(),
+    )
+}
+
+/// How far the bottom of an underline drawn by the backends (y-up text
+/// space, `stroke_decoration`) reaches below the baseline in `font`:
+/// `style`, `thickness` (0: the font's) and `offset` (NaN: none) as
+/// encoded by the text engine (`decoration_key`), a pixel more for
+/// antialiasing. A text view lets its content draw this far under its
+/// frame, whose bottom is no higher than the last baseline.
+pub fn underline_reach(font: &CTFont, style: i32, thickness: CGFloat, offset: CGFloat) -> CGFloat {
+    run_underline(font, style, thickness, offset).reach()
+}
+
+/// The underline of a run in `font` before it joins its neighbors'
+/// ([`line_underlines`]): `style`, `thickness` (0: the font's) and
+/// `offset` (NaN: none) as the text engine encodes them.
+pub fn run_underline(
+    font: &CTFont,
+    style: i32,
+    thickness: CGFloat,
+    offset: CGFloat,
+) -> RunUnderline {
+    let thickness = if thickness > 0.0 {
+        thickness
+    } else {
+        underline_thickness(font)
+    };
+    let center = if offset.is_nan() {
+        underline_below(font, thickness)
+    } else {
+        offset + thickness / 2.0
+    };
+    RunUnderline {
+        below: center,
+        thickness,
+        style,
+        shift: 0.0,
+        extend: 0.0,
+    }
+}
+
+/// A run's underline as the backends draw it (y-up text space).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunUnderline {
+    /// How far below the baseline its center goes.
+    pub below: CGFloat,
+    pub thickness: CGFloat,
+    /// The decoration style, as `decoration_key` encodes it.
+    pub style: i32,
+    /// The run's baseline shift (up), which its line goes with.
+    pub shift: CGFloat,
+    /// How much longer the line of the stretch that ends the run on the
+    /// right is drawn: to the left edge of the next run sharing its line,
+    /// across the room CoreText leaves between a CJK and a Latin run
+    /// (`中文 gypsy` in an English locale), which no run's bounds hold.
+    pub extend: CGFloat,
+}
+
+impl RunUnderline {
+    /// How far its bottom reaches below the baseline, a pixel more for
+    /// antialiasing: double lines go a thickness lower, a wave 1.5
+    /// (`stroke_decoration`).
+    pub fn reach(&self) -> CGFloat {
+        let spread = match self.style {
+            1 => self.thickness,
+            4 => self.thickness * 1.5,
+            _ => 0.0,
+        };
+        (self.below + spread + self.thickness / 2.0 + 1.0 - self.shift.min(0.0)).max(0.0)
+    }
+}
+
+/// The underlines of the runs of `line`, by run (`None`: not underlined).
+///
+/// Neighboring runs underlined at the default position and thickness (no
+/// `underlineOffset` or `textDecorationThickness`) and in one style share
+/// one line, at the lowest of
+/// their positions (`underline_below`) and in the thickest of their
+/// thicknesses: a run in a fallback font (`中文` in a Latin span, or the
+/// other way around) puts its own lower or thinner, and the line would
+/// step where the font changes.
+pub fn line_underlines(line: &CTLine) -> Vec<Option<RunUnderline>> {
+    // Each run's own, whether it takes the default position, and its left
+    // and right edges.
+    type Own = Option<(RunUnderline, bool, (CGFloat, CGFloat))>;
+    let mut own: Vec<Own> = Vec::new();
+    let mut positions = Vec::new();
+    // SAFETY: the line's own run array (of CTRuns) and their attribute
+    // dictionaries, whose values have the types the text engines set.
+    unsafe {
+        let runs = line.glyph_runs();
+        for i in 0..runs.count() {
+            let run = &*runs.value_at_index(i).cast::<CTRun>();
+            let attributes = run.attributes();
+            let attributes: &CFDictionary<CFString, CFType> = attributes.cast_unchecked();
+            if attributes.get(underline_key()).is_none() || is_attachment_run(run) {
+                own.push(None);
+                continue;
+            }
+            let Some(font) = attributes
+                .get(kCTFontAttributeName)
+                .and_then(|f| f.downcast::<CTFont>().ok())
+            else {
+                own.push(None);
+                continue;
+            };
+            let (mut style, mut thickness, mut offset) = (0, 0.0, CGFloat::NAN);
+            if let Some(d) = attributes
+                .get(decoration_key())
+                .and_then(|d| d.downcast::<objc2_core_foundation::CFArray>().ok())
+            {
+                let n = |i: CFIndex| {
+                    (*d.value_at_index(i)
+                        .cast::<objc2_core_foundation::CFNumber>())
+                    .as_cgfloat()
+                    .unwrap_or(0.0)
+                };
+                style = n(0) as i32;
+                thickness = n(1);
+                offset = n(2);
+            }
+            let default = offset.is_nan() && thickness <= 0.0;
+            if thickness <= 0.0 {
+                thickness = underline_thickness(&font);
+            }
+            let shift = attributes
+                .get(objc2_core_text::kCTBaselineOffsetAttributeName)
+                .and_then(|n| n.downcast::<objc2_core_foundation::CFNumber>().ok())
+                .and_then(|n| n.as_cgfloat())
+                .unwrap_or(0.0);
+            let below = if offset.is_nan() {
+                underline_below(&font, thickness)
+            } else {
+                offset + thickness / 2.0
+            };
+            let whole = CFRange {
+                location: 0,
+                length: 0,
+            };
+            let (left, width) = run_visual_span(run, whole, &mut positions).unwrap_or((0.0, 0.0));
+            own.push(Some((
+                RunUnderline {
+                    below,
+                    thickness,
+                    style,
+                    shift,
+                    extend: 0.0,
+                },
+                default,
+                (left, left + width),
+            )));
+        }
+    }
+    let mut out: Vec<Option<RunUnderline>> = own.iter().map(|u| u.map(|(u, ..)| u)).collect();
+    let mut i = 0;
+    while i < own.len() {
+        let Some((first, true, _)) = own[i] else {
+            i += 1;
+            continue;
+        };
+        let mut end = i + 1;
+        while matches!(own.get(end), Some(Some((u, true, _))) if u.style == first.style) {
+            end += 1;
+        }
+        if end - i > 1 {
+            let group = || own[i..end].iter().flatten();
+            let thickness = group().map(|(u, ..)| u.thickness).fold(0.0, CGFloat::max);
+            let top = group()
+                .map(|(u, ..)| u.below - u.thickness / 2.0)
+                .fold(CGFloat::MIN, CGFloat::max);
+            // A gap narrower than this between runs is CoreText's spacing,
+            // not the text's: about a fifth of an em (a default line is a
+            // sixteenth of an em thick).
+            let gap = thickness * 16.0 / 5.0;
+            for (u, o) in out[i..end].iter_mut().zip(&own[i..end]) {
+                let (Some(u), Some((.., (_, right)))) = (u, o) else {
+                    continue;
+                };
+                let right = *right;
+                u.below = top + thickness / 2.0;
+                u.thickness = thickness;
+                if let Some(next) = group()
+                    .map(|&(_, _, (left, _))| left)
+                    .filter(|&left| left > right - 0.5)
+                    .min_by(CGFloat::total_cmp)
+                    && next - right <= gap
+                {
+                    u.extend = (next - right).max(0.0);
+                }
+            }
+        }
+        i = end;
+    }
+    out
+}
+
+/// How far the underlines of `line` reach below its baseline
+/// ([`RunUnderline::reach`]; 0 when none is underlined).
+pub fn line_underline_reach(line: &CTLine) -> CGFloat {
+    line_underlines(line)
+        .iter()
+        .flatten()
+        .map(RunUnderline::reach)
+        .fold(0.0, CGFloat::max)
+}
+
+/// Where the glyphs of `line` cross a solid underline whose center is
+/// `below` the baseline and `thickness` thick (y-up text space, x from the
+/// line's origin), each widened by the clearance browsers and CoreText
+/// leave (`nsh_core::SkipInk`): the line is drawn outside them, so the
+/// descenders of `g j p q y` sit over a gap instead of across the line.
+/// Attachments and runs whose font has no outlines (color emoji) are
+/// skipped.
+pub fn ink_gaps(line: &CTLine, below: CGFloat, thickness: CGFloat) -> Vec<(f32, f32)> {
+    let mut gaps = Vec::new();
+    let mut glyphs: Vec<u16> = Vec::new();
+    let mut positions: Vec<CGPoint> = Vec::new();
+    let top = (below - thickness / 2.0) as f32;
+    // SAFETY: the line's own run array (of CTRuns), their attribute
+    // dictionaries, and buffers of each run's glyph count.
+    unsafe {
+        let runs = line.glyph_runs();
+        for i in 0..runs.count() {
+            let run = &*runs.value_at_index(i).cast::<CTRun>();
+            if is_attachment_run(run) {
+                continue;
+            }
+            let attributes = run.attributes();
+            let attributes: &CFDictionary<CFString, CFType> = attributes.cast_unchecked();
+            let Some(font) = attributes
+                .get(kCTFontAttributeName)
+                .and_then(|f| f.downcast::<CTFont>().ok())
+            else {
+                continue;
+            };
+            let n = run.glyph_count();
+            if n <= 0 {
+                continue;
+            }
+            glyphs.resize(n as usize, 0);
+            positions.resize(n as usize, CGPoint::default());
+            let all = CFRange {
+                location: 0,
+                length: 0,
+            };
+            run.glyphs(all, NonNull::new_unchecked(glyphs.as_mut_ptr()));
+            run.positions(all, NonNull::new_unchecked(positions.as_mut_ptr()));
+            let size = font.size() as f32;
+            let band = nsh_core::SkipInk::band(top, thickness as f32, size);
+            for (&glyph, p) in glyphs.iter().zip(&positions) {
+                // CJK glyphs are drawn over (`SkipInk::draws_over`): the
+                // font's own advance, not the spacing letter-spacing adds.
+                let advance = font.advances_for_glyphs(
+                    objc2_core_text::CTFontOrientation::Horizontal,
+                    NonNull::from(&glyph),
+                    std::ptr::null_mut(),
+                    1,
+                );
+                if nsh_core::SkipInk::draws_over(advance as f32, size) {
+                    continue;
+                }
+                // The band relative to the glyph's own baseline.
+                let dy = p.y as f32;
+                let at = nsh_core::SkipInk {
+                    top: band.top + dy,
+                    bottom: band.bottom + dy,
+                    pad: band.pad,
+                };
+                let span = glyph_crossing(&font, glyph, at.top, at.bottom);
+                band.push(
+                    &mut gaps,
+                    span.map(|(l, r)| (p.x as f32 + l, p.x as f32 + r)),
+                );
+            }
+        }
+    }
+    gaps
+}
+
+/// The left and right x (from its origin) of where `glyph`'s outline in
+/// `font` crosses the band `top..bottom` below its baseline (y down).
+/// Cached per font object, glyph and band on each thread: every
+/// underlined line asks on every draw, and CoreText hands runs the same
+/// font objects.
+fn glyph_crossing(font: &CTFont, glyph: u16, top: f32, bottom: f32) -> Option<(f32, f32)> {
+    use std::{cell::RefCell, collections::HashMap};
+
+    use objc2_core_foundation::Type;
+    type Key = (usize, u16, u32, u32);
+    type Spans = HashMap<Key, Option<(f32, f32)>>;
+    type Fonts = HashMap<usize, CFRetained<CTFont>>;
+    thread_local! {
+        // By font address, the font kept alive with the cache so that the
+        // address is not reused while its entries are here.
+        static CACHE: RefCell<(Spans, Fonts)> =
+            RefCell::new((HashMap::new(), HashMap::new()));
+    }
+    let key = (
+        font as *const CTFont as usize,
+        glyph,
+        top.to_bits(),
+        bottom.to_bits(),
+    );
+    if let Some(span) = CACHE.with_borrow(|c| c.0.get(&key).copied()) {
+        return span;
+    }
+    let span = measure_glyph_crossing(font, glyph, top, bottom);
+    CACHE.with_borrow_mut(|(spans, fonts)| {
+        if spans.len() >= 4096 || fonts.len() >= 256 {
+            spans.clear();
+            fonts.clear();
+        }
+        fonts.entry(key.0).or_insert_with(|| font.retain());
+        spans.insert(key, span);
+    });
+    span
+}
+
+fn measure_glyph_crossing(font: &CTFont, glyph: u16, top: f32, bottom: f32) -> Option<(f32, f32)> {
+    use std::ffi::c_void;
+
+    use objc2_core_graphics::{CGPathElement, CGPathElementType};
+
+    struct Walk {
+        band: nsh_core::SkipInk,
+        start: (f32, f32),
+        at: (f32, f32),
+        span: Option<(f32, f32)>,
+    }
+    impl Walk {
+        /// To `to` (y down) along a straight segment.
+        fn line(&mut self, to: (f32, f32)) {
+            if let Some((l, r)) = self.band.segment(self.at.0, self.at.1, to.0, to.1) {
+                self.span = Some(self.span.map_or((l, r), |(a, b)| (a.min(l), b.max(r))));
+            }
+            self.at = to;
+        }
+    }
+    unsafe extern "C-unwind" fn each(info: *mut c_void, element: NonNull<CGPathElement>) {
+        // SAFETY: `info` is the `Walk` below; CoreGraphics hands each
+        // element with the points its type has.
+        let (walk, element) = unsafe { (&mut *info.cast::<Walk>(), element.as_ref()) };
+        let point = |i: usize| {
+            // SAFETY: as above.
+            let p = unsafe { *element.points.as_ptr().add(i) };
+            (p.x as f32, -p.y as f32)
+        };
+        // Curves are walked as 8 straight steps: enough for where a
+        // stroke crosses a band a point or two high.
+        let curve = |walk: &mut Walk, c: &[(f32, f32)]| {
+            let from = walk.at;
+            for k in 1..=8 {
+                let t = k as f32 / 8.0;
+                let u = 1.0 - t;
+                let p = match c {
+                    [c1, to] => (
+                        u * u * from.0 + 2.0 * u * t * c1.0 + t * t * to.0,
+                        u * u * from.1 + 2.0 * u * t * c1.1 + t * t * to.1,
+                    ),
+                    [c1, c2, to] => (
+                        u * u * u * from.0
+                            + 3.0 * u * u * t * c1.0
+                            + 3.0 * u * t * t * c2.0
+                            + t * t * t * to.0,
+                        u * u * u * from.1
+                            + 3.0 * u * u * t * c1.1
+                            + 3.0 * u * t * t * c2.1
+                            + t * t * t * to.1,
+                    ),
+                    _ => return,
+                };
+                walk.line(p);
+            }
+        };
+        match element.r#type {
+            CGPathElementType::MoveToPoint => {
+                walk.start = point(0);
+                walk.at = walk.start;
+            }
+            CGPathElementType::AddLineToPoint => walk.line(point(0)),
+            CGPathElementType::AddQuadCurveToPoint => curve(walk, &[point(0), point(1)]),
+            CGPathElementType::AddCurveToPoint => curve(walk, &[point(0), point(1), point(2)]),
+            CGPathElementType::CloseSubpath => walk.line(walk.start),
+            _ => {}
+        }
+    }
+    // SAFETY: a glyph path of a live font, no matrix.
+    let path = unsafe { font.path_for_glyph(glyph, std::ptr::null()) }?;
+    let mut walk = Walk {
+        band: nsh_core::SkipInk {
+            top,
+            bottom,
+            pad: 0.0,
+        },
+        start: (0.0, 0.0),
+        at: (0.0, 0.0),
+        span: None,
+    };
+    // SAFETY: `walk` outlives the call, which does not keep `info`.
+    unsafe { CGPath::apply(Some(&path), (&raw mut walk).cast(), Some(each)) };
+    walk.span
+}
+
 /// One decoration line centered on `y` (y-up), `style` as encoded by the
-/// text engine: solid, double, dotted, dashed, wavy.
+/// text engine: solid, double, dotted, dashed, wavy. It is the stretch from
+/// `x` of a line `whole` (left edge and width) the dashes are laid out over:
+/// the text of one span takes a run per font, and its line is one
+/// ([`nsh_core::decoration_strokes`]).
+#[allow(clippy::too_many_arguments)]
 pub fn stroke_decoration(
     cx: &CGContext,
     color: &CGColor,
@@ -329,6 +822,7 @@ pub fn stroke_decoration(
     y: CGFloat,
     width: CGFloat,
     thickness: CGFloat,
+    whole: (CGFloat, CGFloat),
 ) {
     let c = Some(cx);
     CGContext::save_g_state(c);
@@ -352,9 +846,18 @@ pub fn stroke_decoration(
             line(y);
         }
         3 => {
-            let pattern = [thickness * 3.0, thickness * 2.0];
-            // SAFETY: a two-element pattern.
-            unsafe { CGContext::set_line_dash(c, 0.0, pattern.as_ptr(), 2) };
+            // Whole dashes at both ends of the whole line; this stretch
+            // starts `x - left` into it.
+            let (left, length) = whole;
+            let dashes = nsh_core::DecorationDashes::new(
+                nsh_core::Points(length as f32),
+                nsh_core::Points(thickness as f32),
+            );
+            if dashes.count > 1 {
+                let pattern = [CGFloat::from(dashes.dash.0), CGFloat::from(dashes.gap.0)];
+                // SAFETY: a two-element pattern.
+                unsafe { CGContext::set_line_dash(c, x - left, pattern.as_ptr(), 2) };
+            }
             line(y);
         }
         4 => {
@@ -1516,6 +2019,122 @@ mod tests {
     };
 
     use super::*;
+
+    /// A default underline sits where the browser puts it (a 1 pt line
+    /// whose top is 1 pt below the baseline at 16 pt, whatever the font)
+    /// and breaks where the descenders of `g` and `y` cross it, as
+    /// CoreText's own and browsers' do; under `x` it runs whole.
+    #[test]
+    fn an_underline_breaks_around_the_descenders() {
+        for family in ["Helvetica", "PingFang SC", "Times New Roman"] {
+            let name = CFString::from_str(family);
+            // SAFETY: a font by name; no matrix.
+            let font = unsafe { CTFont::with_name(&name, 16.0, std::ptr::null()) };
+            let thickness = underline_thickness(&font);
+            let own = underline_below(&font, thickness);
+            assert_eq!((own, thickness), (1.5, 1.0), "{family}");
+            let line = |text: &str| {
+                let text = CFString::from_str(text);
+                let attributes = CFDictionary::<CFString, CFType>::from_slices(
+                    // SAFETY: a static CoreText key.
+                    &[unsafe { kCTFontAttributeName }],
+                    &[font.as_ref()],
+                );
+                // SAFETY: a fresh string with a font attribute.
+                let string = unsafe {
+                    CFAttributedString::new(None, Some(&text), Some(attributes.as_opaque()))
+                }
+                .unwrap();
+                // SAFETY: as above.
+                unsafe { CTLine::with_attributed_string(&string) }
+            };
+            let gaps = ink_gaps(&line("xgx"), own, thickness);
+            assert_eq!(gaps.len(), 1, "{family}: {gaps:?}");
+            let (l, r) = gaps[0];
+            assert!(l > 0.0 && r > l, "{family}: {gaps:?}");
+            assert!(
+                ink_gaps(&line("xxx"), own, thickness).is_empty(),
+                "{family}"
+            );
+            // Measured once, then cached.
+            assert_eq!(ink_gaps(&line("xgx"), own, thickness), gaps);
+        }
+        let name = CFString::from_static_str("Apple Color Emoji");
+        // SAFETY: as above.
+        let emoji = unsafe { CTFont::with_name(&name, 16.0, std::ptr::null()) };
+        assert_eq!(underline_below(&emoji, 1.0), 1.5);
+    }
+
+    /// `中文 gypsy` in the system font: CoreText draws `中文` in a fallback font
+    /// whose own position (`underlinePosition`) sits elsewhere; the
+    /// underlined runs share the browser's one line, which does not depend
+    /// on the font.
+    #[test]
+    fn fallback_runs_share_one_underline() {
+        let text = "中文 gypsy";
+        let attr = CFMutableAttributedString::new(None, 0).expect("CFMutableAttributedString::new");
+        let s = Some(&*attr);
+        let content = CFString::from_str(text);
+        let whole = CFRange {
+            location: 0,
+            length: 0,
+        };
+        // SAFETY: valid mutable attributed string and whole range.
+        unsafe { CFMutableAttributedString::replace_string(s, whole, Some(&content)) };
+        let range = CFRange {
+            location: 0,
+            length: text.encode_utf16().count() as CFIndex,
+        };
+        // The system font, which leaves room in English.
+        let name = CFString::from_static_str(".AppleSystemUIFont");
+        // SAFETY: a font by name; no matrix.
+        let font = unsafe { CTFont::with_name(&name, 20.0, std::ptr::null()) };
+        let yes = objc2_core_foundation::CFBoolean::new(true);
+        // SAFETY: valid range and attribute values.
+        unsafe {
+            CFMutableAttributedString::set_attribute(
+                s,
+                range,
+                Some(kCTFontAttributeName),
+                Some(font.as_ref()),
+            );
+            CFMutableAttributedString::set_attribute(
+                s,
+                range,
+                Some(underline_key()),
+                Some(yes.as_ref()),
+            );
+        }
+        // SAFETY: `attr` is a valid CFAttributedString.
+        let line = unsafe { CTLine::with_attributed_string(&attr) };
+        // SAFETY: the line's own runs.
+        let fonts: Vec<CFRetained<CTFont>> = unsafe {
+            let runs = line.glyph_runs();
+            (0..runs.count())
+                .map(|i| {
+                    let run = &*runs.value_at_index(i).cast::<CTRun>();
+                    let attributes = run.attributes();
+                    let attributes: &CFDictionary<CFString, CFType> = attributes.cast_unchecked();
+                    attributes
+                        .get(kCTFontAttributeName)
+                        .and_then(|f| f.downcast::<CTFont>().ok())
+                        .expect("a run's font")
+                })
+                .collect()
+        };
+        assert!(fonts.len() >= 2, "a fallback run");
+        let underlines = line_underlines(&line);
+        assert_eq!(underlines.len(), fonts.len());
+        let first = underlines[0].expect("underlined");
+        for (u, font) in underlines.iter().zip(&fonts) {
+            let u = u.expect("underlined");
+            assert_eq!((u.below, u.thickness), (first.below, first.thickness));
+            let own = underline_thickness(font);
+            assert!(u.thickness >= own);
+            assert_eq!(u.below, underline_below(font, own));
+        }
+        assert_eq!(line_underline_reach(&line), first.reach());
+    }
 
     fn test_font() -> CFRetained<CTFont> {
         let name = CFString::from_static_str("Helvetica");

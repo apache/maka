@@ -4,6 +4,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createStandard } from "./standard.js";
 
+test("buffer exports the same binary-string helpers and limits by name and by default", () => {
+  const mod = createStandard(() => {}, () => true).get("buffer");
+  const { atob, btoa, constants } = mod;
+  assert.equal(mod.default.Buffer, mod.Buffer);
+  assert.equal(mod.default.atob, atob);
+  assert.equal(mod.default.btoa, btoa);
+  assert.equal(mod.default.constants, constants);
+  assert.equal(mod.default.btoa("\x00\xff"), "AP8=");
+  assert.equal(atob("AP8="), "\x00\xff");
+  assert.throws(() => btoa("中"), { name: "InvalidCharacterError" });
+  assert.equal(constants.MAX_LENGTH, mod.kMaxLength);
+  assert.ok(constants.MAX_STRING_LENGTH > 0);
+});
+
 function setup() {
   const calls = [];
   let nextId = 0;
@@ -126,6 +140,40 @@ test("randomUUID makes a version 4 UUID without a browser randomUUID", () => {
   }
 });
 
+test("randomUUID still makes a version 4 UUID after the app realm installs it on crypto", () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  let next = 0;
+  const native = { getRandomValues(target) { for (let i = 0; i < target.length; i++) target[i] = next++; return target; } };
+  Object.defineProperty(globalThis, "crypto", { configurable: true, value: native });
+  try {
+    const { crypto } = setup();
+    // `realm.js` publishes the module's fallback on the same Crypto object
+    // the module captured, in insecure contexts such as plain HTTP on a phone.
+    globalThis.crypto.randomUUID = crypto.randomUUID;
+    assert.match(globalThis.crypto.randomUUID(), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  } finally {
+    Object.defineProperty(globalThis, "crypto", descriptor);
+  }
+});
+
+test("randomUUID calls the browser method with the Crypto object as receiver", () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  const native = {
+    getRandomValues(target) { throw new Error("the browser randomUUID is expected here"); },
+    randomUUID() {
+      assert.strictEqual(this, native);
+      return "11111111-1111-4111-8111-111111111111";
+    },
+  };
+  Object.defineProperty(globalThis, "crypto", { configurable: true, value: native });
+  try {
+    const { crypto } = setup();
+    assert.equal(crypto.randomUUID(), "11111111-1111-4111-8111-111111111111");
+  } finally {
+    Object.defineProperty(globalThis, "crypto", descriptor);
+  }
+});
+
 test("a hash update still decodes a string with an encoding", () => {
   assertBytes(hashUpdate("6869", "hex"), [0x68, 0x69]);
 });
@@ -148,4 +196,19 @@ test("randomFillSync of a Uint8Array subarray leaves the rest of its buffer alon
   assert.ok(buffer.subarray(0, 8).every(byte => byte === 0));
   assert.ok(target.some(byte => byte !== 0));
   assert.ok(buffer.subarray(16).every(byte => byte === 0));
+});
+
+test("both UTF-16BE labels preserve byte order, ranges, and the original storage", () => {
+  const { Buffer } = createStandard(() => {}, () => true).get("buffer");
+  for (const label of ["utf16be", "UTF-16BE"]) {
+    assert.equal(Buffer.isEncoding(label), true);
+    const text = "A中🌍";
+    assert.equal(Buffer.byteLength(text, label), 8);
+    assert.equal(Buffer.from(text, label).toString("hex"), "00414e2dd83cdf0d");
+    const target = Buffer.alloc(10, "A", label);
+    assert.equal(target.write(text, 1, 8, label), 8);
+    assert.equal(target.toString(label, 1, 9), text);
+    assert.equal(target.toString("hex"), "0000414e2dd83cdf0d41");
+    assert.equal(Buffer.from([0xfe, 0xff, 0]).toString(label), "\ufeff\ufffd");
+  }
 });

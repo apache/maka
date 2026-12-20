@@ -30,7 +30,7 @@ use std::rc::Rc;
 
 pub(crate) use nsh_core::transition::Live;
 use nsh_core::{
-    AttributedText, Bounds, LayoutAnimation, Points, ViewKind, ViewStyle,
+    AttributedText, Bounds, LayoutAnimation, Points, SharedResize, Size, ViewKind, ViewStyle,
     transition::{self, Extra},
 };
 
@@ -82,14 +82,27 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
     let live = s.live.get_or_insert_with(Box::default);
     f(live);
     if live.ticking() {
-        // The tick drops it once idle.
+        // A transition can join an already capped keyframe animation.
+        surface.uncap();
     } else if live.idle() {
         s.live = None;
     } else {
         live.set_ticking(true);
         drop(s);
         let view = view.clone();
-        surface.on_frame(move |surface, now| tick(surface, &view, now * 1000.0));
+        surface.on_frame(move |surface, now| {
+            let next = tick(surface, &view, now * 1000.0);
+            if !matches!(next, Next::Done)
+                && let Some(hz) = view
+                    .state()
+                    .live
+                    .as_ref()
+                    .and_then(|live| live.frame_rate())
+            {
+                surface.cap_frame(hz);
+            }
+            next
+        });
     }
 }
 
@@ -188,6 +201,18 @@ pub(crate) fn frame_changed(
     // The old frame shows until the first tick.
     let to = std::mem::replace(&mut view.state_mut().frame, old);
     animate(surface, view, |live| live.move_frame(old, to, t));
+}
+
+/// The frame move [`frame_changed`] just started is a shared element's
+/// (`MountItem::FrameContent`): while it runs, the view's children are
+/// clipped to its moving frame (`ViewState::clips`), and with
+/// [`SharedResize::Scale`] drawn scaled to it
+/// ([`Live::content_scale`]). Nothing when the frame did not animate.
+pub(crate) fn follow_content(view: &NshView, resize: SharedResize, size: Size<Points>) {
+    if let Some(live) = view.state_mut().live.as_deref_mut() {
+        live.follow_content(resize, size);
+    }
+    view.changed();
 }
 
 /// `view`'s style changed from `old` (the new one is in its state).

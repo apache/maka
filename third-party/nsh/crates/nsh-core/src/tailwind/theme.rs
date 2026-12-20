@@ -201,7 +201,10 @@ impl ClassTokens {
             let _ = write!(out, "#{:08x}", Color::from(c).0);
         };
         if let Some(family) = self.fonts.get(utility) {
-            return Some(format!("font-[family-name:{}]", family.replace(' ', "_")));
+            return Some(format!(
+                "font-[family-name:{}]",
+                escape_arbitrary_font(family)
+            ));
         }
         if utility.contains('(') {
             // `(--name)` and `(hint:--name)`, Tailwind 4's shorthand of
@@ -252,7 +255,7 @@ impl ClassTokens {
                 let font = self.fonts.get(name).filter(|_| hint == Some("family-name"));
                 match (color, self.numbers.get(name)) {
                     (Some(c), _) => hex(&mut out, c),
-                    (None, _) if let Some(f) = font => out.push_str(&f.replace(' ', "_")),
+                    (None, _) if let Some(f) = font => out.push_str(&escape_arbitrary_font(f)),
                     (None, Some(n)) if hint == Some("number") || (hint.is_none() && factor) => {
                         let _ = write!(out, "{n}");
                     }
@@ -285,6 +288,13 @@ impl ClassTokens {
         out.push_str(&utility[start + 1 + name.len()..]);
         Some(out)
     }
+}
+
+/// Encodes a font family list for an arbitrary Tailwind value (`[...]`),
+/// escaping `_` as `\_` before turning spaces into `_` so `arbitrary()`
+/// recovers the exact value.
+fn escape_arbitrary_font(family: &str) -> String {
+    family.replace('_', r"\_").replace(' ', "_")
 }
 
 /// The type hint an arbitrary value starts with before its `var()`

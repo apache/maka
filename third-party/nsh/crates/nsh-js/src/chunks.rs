@@ -167,9 +167,9 @@ unsafe extern "C" fn load_job(cx: Ctx, argc: std::ffi::c_int, argv: *mut Raw) ->
     let settled = js::to_string(cx, args.get(2)).and_then(|id| {
         let id = CString::new(id).map_err(|_| js::type_error(cx, "bad chunk id"))?;
         let base = CString::new(nsh_core::js::ENTRY_CHUNK).unwrap_or_default();
-        // SAFETY: a live context; names are NUL-terminated.
+        // SAFETY: a live context; names are NUL-terminated; no import attributes.
         V::checked(cx, unsafe {
-            qjs::JS_LoadModule(cx, base.as_ptr(), id.as_ptr())
+            qjs::JS_LoadModule(cx, base.as_ptr(), id.as_ptr(), UNDEFINED)
         })
     });
     let _ = match settled {

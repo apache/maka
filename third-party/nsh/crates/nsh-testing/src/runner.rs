@@ -12,6 +12,7 @@
 //! input.
 
 use std::{
+    collections::HashMap,
     io::{BufRead as _, Write as _},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -22,11 +23,11 @@ use nsh_core::element::{Registry, Root};
 use nsh_engine::Bundle;
 use serde::{Deserialize, Serialize};
 
-use crate::run::{Built, Entry, TestResult, TestRun, run_file};
+use crate::run::{BailCounter, Built, Entry, TestResult, TestRun, run_file};
 
 /// The version of the [`TestRequest`], [`RunnerMessage`] and [`Reply`]
 /// formats: `nsh` and the runner it built speak the same.
-pub const PROTOCOL: u32 = 5;
+pub const PROTOCOL: u32 = 7;
 
 /// What `nsh` asks of a runner: the test files to run and how.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,8 +41,21 @@ pub struct TestRequest {
     pub files: Vec<PathBuf>,
     /// Where the entries made for test files go ([`TestRun::work_dir`]).
     pub work_dir: PathBuf,
-    /// Runs only the tests whose name contains this.
-    pub filter: Option<String>,
+    /// Runs only the tests whose name contains any of these literal substrings
+    /// (empty runs all).
+    #[serde(default)]
+    pub filters: Vec<String>,
+    /// Per-file exact test name allowlist (`--only-failed`): when a file is
+    /// present with a non-empty list, only those test names run.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub only_tests: HashMap<PathBuf, Vec<String>>,
+    /// Stop running remaining tests and files once this many failures have
+    /// occurred (`--bail`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bail: Option<usize>,
+    /// Retry failed tests up to this many additional times (`--retry`).
+    #[serde(default)]
+    pub retry: u32,
     /// Prints the batches of the apps the tests open (`--trace`).
     pub trace: bool,
     /// Forwards debug lines (`nsh -v`).
@@ -56,6 +70,10 @@ pub struct TestRequest {
 /// A line a runner writes on its standard error for `nsh`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "nsh_test", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "TestResult carries structured Failure fields without breaking RunnerMessage::Result callers"
+)]
 pub enum RunnerMessage {
     /// A log record of the run (an app's `console.*`, `nsh::perf`).
     Log {
@@ -275,11 +293,15 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
             Reply::Failed { message } => Err(message),
         }
     };
-    let run = TestRun {
+    let bail = request.bail.map(|limit| BailCounter::new(limit, 0));
+    let base_run = TestRun {
         ui_sets,
         compile: Arc::new(compile),
         work_dir: request.work_dir,
-        filter: request.filter,
+        filters: request.filters,
+        only_tests: None,
+        bail: request.bail,
+        retry: request.retry,
         trace: request
             .trace
             .then(|| Arc::new(Mutex::new(Box::new(std::io::stdout()) as _))),
@@ -290,13 +312,29 @@ pub fn runner(ui_sets: Vec<Registry>, root: Option<fn() -> Root>) -> ExitCode {
         page_host: request.page_host,
     };
     for file in &request.files {
+        if bail.as_ref().is_some_and(BailCounter::is_reached) {
+            break;
+        }
+        let mut run = base_run.clone();
+        run.only_tests = request
+            .only_tests
+            .get(file)
+            .filter(|names| !names.is_empty())
+            .cloned();
         let mut report = |result: &TestResult| {
             send(&RunnerMessage::Result {
                 file: file.clone(),
                 result: result.clone(),
             });
         };
-        if let Err(message) = run_file(&run, file, &mut report) {
+        let ran = match &bail {
+            Some(counter) => counter.run_file(&run, file, &mut report),
+            None => run_file(&run, file, &mut report),
+        };
+        if let Err(message) = ran {
+            if let Some(counter) = &bail {
+                counter.record_failure();
+            }
             send(&RunnerMessage::Failed {
                 file: file.clone(),
                 message,
@@ -335,7 +373,14 @@ mod tests {
                         message: "expected 1 to be 2".into(),
                         stack: Some("    at <anonymous> (App.test.tsx:3:5)".into()),
                         screen: Some(vec!["1".into()]),
+                        location: Some(crate::FailureLocation::new("App.test.tsx", 3, Some(5))),
+                        code: Some("ERR_NSH_TEST_DISABLED".into()),
+                        matcher: Some("toBe".into()),
+                        expected: Some("2".into()),
+                        actual: Some("1".into()),
+                        path: Some("$.items[2].price".into()),
                     }),
+                    attempts: 2,
                 },
             },
         ] {
@@ -402,12 +447,17 @@ mod tests {
             assert_eq!(RunnerMessage::parse(&line), Some(message));
         }
 
+        let mut only_tests = HashMap::new();
+        only_tests.insert(PathBuf::from("App.test.tsx"), vec!["adds".into()]);
         let req = TestRequest {
             protocol: PROTOCOL,
             bytecode_version: "test".into(),
             files: vec![PathBuf::from("App.test.tsx")],
             work_dir: PathBuf::from(".nsh/test"),
-            filter: None,
+            filters: vec!["^adds$".into(), "offline".into()],
+            only_tests,
+            bail: Some(2),
+            retry: 1,
             trace: false,
             verbose: false,
             page_host: None,
@@ -444,6 +494,7 @@ mod tests {
                 elapsed: Duration::from_millis(12),
                 status: crate::TestStatus::Passed,
                 failure: None,
+                attempts: 1,
             },
         };
 

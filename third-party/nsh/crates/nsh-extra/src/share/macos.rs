@@ -118,7 +118,7 @@ struct Showing {
     delegate: Retained<PickerDelegate>,
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// Each engine's open share (main thread). A share's entry goes when
     /// it is answered or a newer share replaces it, so the table holds
     /// open shares only.

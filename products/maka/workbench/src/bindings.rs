@@ -748,20 +748,18 @@ fn require_contract(endpoint: &str, method: &str, actual: &Contract) -> Result<(
 #[class]
 impl ApplicationHost {
     pub async fn choose_app_icon(this: Instance<Self>) -> Result<Option<String>, String> {
-        use nsh_core::file_dialog::{FileFilter, OpenDialog};
+        use nsh_core::file_dialog::{FileDialog, FileFilter};
         drop(this);
-        let paths = nsh_core::element::pick_paths(
-            OpenDialog::files().filter(FileFilter::new("PNG / JPEG", ["png", "jpg", "jpeg"])),
-        )
-        .await?;
-        paths
-            .and_then(|p| p.into_iter().next())
-            .map(|p| {
-                p.into_os_string()
-                    .into_string()
-                    .map_err(|_| "File path is not valid UTF-8".to_owned())
-            })
-            .transpose()
+        let path = FileDialog::new()
+            .filter(FileFilter::new("PNG / JPEG", ["png", "jpg", "jpeg"]))
+            .open_file()
+            .await?;
+        path.map(|p| {
+            p.into_os_string()
+                .into_string()
+                .map_err(|_| "File path is not valid UTF-8".to_owned())
+        })
+        .transpose()
     }
 
     pub async fn list_app_icons(

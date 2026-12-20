@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """The gallery's frames, start time and memory on an Android device, page by page.
 
-Android has no `nsh test --fps` monitor, so this reads what Android itself
-records (`dumpsys gfxinfo`) for the packaged gallery. For each demo of the
+This reads what Android itself records (`dumpsys gfxinfo`) for the packaged
+gallery, a release build (`nsh test --target android --fps` measures the
+development host). For each demo of the
 index it opens the page (the push and its first frames), lets it idle, scrolls
 it and goes back; each phase resets the window's frame statistics and reads
 them back: frames drawn, janky frames (frames Android counts as late), missed

@@ -29,7 +29,8 @@
 //!   `gpui-base`'s secondary `Confirm`.
 //! - **The query is the app's** when it sets `query`, reported with
 //!   `onQueryChange({ query })` (`gpui-component`'s `query` / `set_query`);
-//!   each opening starts from `defaultQuery`, else empty.
+//!   each opening starts from `defaultQuery`, else empty. With
+//!   `filterable={false}` the app answers it itself (`items`, `loading`).
 //! - **A footer** (`footer`) shows below the rows.
 
 use std::rc::Rc;
@@ -41,9 +42,9 @@ use nsh_core::{
 };
 
 use crate::{
-    SelectEntry, SelectGroup, SelectItem,
+    MenuPresentation, SelectEntry, SelectGroup, SelectItem,
     listbox::{self, Footer, Hooks, Listbox, Move, Parts, Query, Shown},
-    popup::{DropdownFrame, OpenChangeReason, OpenState},
+    popup::{DropdownFrame, OpenChangeReason, OpenState, PopupPlatform},
     terminal::{CLEAR, SELECT_ARROW, is_terminal, mark_slot},
 };
 
@@ -72,19 +73,32 @@ pub struct ComboboxProps {
     /// What the input shows while it is empty.
     pub placeholder: Prop<Option<SharedString>>,
     /// The query (controlled): what the user typed in the input, which
-    /// filters the items by title (ignoring case; `empty` shows while none
-    /// matches). The app owns it and sets the one `onQueryChange` reports.
-    /// Without it the input keeps its own.
+    /// filters the items by title and keywords (ignoring case; `empty`
+    /// shows while none matches). The app owns it and sets the one
+    /// `onQueryChange` reports. Without it the input keeps its own.
     pub query: Prop<Option<SharedString>>,
     /// The query each opening starts with, while `query` is not set.
     pub default_query: Prop<Option<SharedString>>,
+    /// The query filters the items (default `true`). Off, every item
+    /// shows whatever the query (`gpui-component`'s `filterable`): for a
+    /// search the app answers itself (a server's, set as `items`), which
+    /// `onQueryChange` tells it of; a new query still highlights the first
+    /// item.
+    #[prop(default = true)]
+    pub filterable: Prop<bool>,
+    /// A search is under way (`gpui-component`'s `set_loading`): `empty`
+    /// does not show while no item does, and the list is busy for screen
+    /// readers.
+    #[prop(default)]
+    pub loading: Prop<bool>,
     /// A clear button while an item is selected (`gpui-component`'s
     /// `cleanable`): a press clears the value, reported by
     /// `onChange({ value: [] })`, and leaves the list as it is.
     #[prop(default)]
     pub cleanable: Prop<bool>,
     /// It does not open: no presses, no keyboard focus, `disabled:` styles
-    /// apply to the trigger and screen readers say it is dimmed.
+    /// apply to the combobox and its parts, and screen readers say it is
+    /// dimmed.
     #[prop(default)]
     pub disabled: Prop<bool>,
     /// What screen readers call it: what the choice is about.
@@ -93,45 +107,67 @@ pub struct ComboboxProps {
     /// error or help line), read after its name each time it is focused, as
     /// a view's `accessibilityDescribedBy`.
     pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
-    /// Desktops: the side of the trigger the list goes on (default
+    /// How the list presents itself: `"auto"` (default, a popup at the
+    /// trigger on the desktops, a sheet at the bottom on phones and
+    /// tablets), `"popover"` (always a popup at the trigger) or `"sheet"`
+    /// (always a sheet at the bottom over a backdrop), as `Menu`'s
+    /// `presentation`. A change while it is open or on its way out applies
+    /// at its next opening.
+    #[prop(default)]
+    pub presentation: Prop<MenuPresentation>,
+    /// As a popup: the side of the trigger the list goes on (default
     /// `"bottom"`); the other side when only that one has room.
     #[prop(default)]
     pub placement: Prop<Placement>,
-    /// Desktops: how it lines up with the trigger (default `"start"`).
+    /// As a popup: how it lines up with the trigger (default `"start"`).
     #[prop(default = Align::Start)]
     pub align: Prop<Align>,
-    /// Desktops: the gap between the trigger and the list.
+    /// As a popup: the gap between the trigger and the list.
     #[prop(default)]
     pub offset: Prop<Points>,
-    /// Desktops: the distance it keeps from the edges of the safe area.
+    /// As a popup: the distance it keeps from the edges of the safe area.
     #[prop(default)]
     pub margin: Prop<Points>,
-    /// The classes of the popup (desktops: at least as wide as the
-    /// trigger, never taller than the room beside it) or of the sheet
-    /// (touch screens) the list is in.
+    /// The classes of the popup (at least as wide as the trigger, never
+    /// taller than the room beside it) or of the sheet the list is in.
     pub popup_class: Prop<Option<SharedString>>,
     /// The inline style of the popup or sheet, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
-    /// Desktops: classes the popup has in its first frame, which its
+    /// The popup's macOS-only view props, as a view's `macos={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it a material, `{ material: "menu", blending:
+    /// "behindWindow" }` the system's menu material. The popup is a window
+    /// of its own, so `behindWindow` shows what is behind that window; give
+    /// the popup a translucent background, or none, for it to show.
+    #[prop(default)]
+    pub popup_macos: Prop<MacOsViewProps>,
+    /// The popup's Windows-only view props, as a view's `windows={{…}}` (a
+    /// sheet's panel's too):
+    /// `backdrop` gives it the system's blur of what is behind it on
+    /// Windows 11 and later, as a flyout's Acrylic, under a translucent
+    /// popup background.
+    #[prop(default)]
+    pub popup_windows: Prop<WindowsViewProps>,
+    /// As a popup: classes the popup has in its first frame, which its
     /// `transition` classes animate from (Tailwind's `starting:`, CSS's
     /// `@starting-style`): its entrance. A state's classes apply over
     /// `popupClass` and `popupStyle`, as a state's styles do. A sheet
     /// comes in with its own motion.
     pub popup_starting_class: Prop<Option<SharedString>>,
-    /// Desktops: the inline style of the popup in its first frame, over
+    /// As a popup: the inline style of the popup in its first frame, over
     /// `popupStyle`.
     #[prop(default)]
     pub popup_starting_style: Prop<Style>,
-    /// Desktops: classes the popup has while it goes: it stays, taking no
+    /// As a popup: classes the popup has while it goes: it stays, taking no
     /// presses, until the transitions it has then ran (`onClose` after),
     /// so they run its exit.
     pub popup_ending_class: Prop<Option<SharedString>>,
-    /// Desktops: the inline style of the popup while it goes, over
+    /// As a popup: the inline style of the popup while it goes, over
     /// `popupStyle`.
     #[prop(default)]
     pub popup_ending_style: Prop<Style>,
-    /// Touch screens: the classes of the backdrop behind the sheet
+    /// As a sheet: the classes of the backdrop behind the sheet
     /// (pressing it closes the list).
     pub backdrop_class: Prop<Option<SharedString>>,
     /// The inline style of the backdrop, over its classes.
@@ -199,7 +235,7 @@ pub struct ComboboxProps {
     /// Content after the trigger button (`gpui-component`'s `suffix`).
     pub suffix: Prop<Option<Slot>>,
     /// What the list shows while no item does (a search that matches
-    /// nothing, no items).
+    /// nothing, no items; not while `loading`).
     pub empty: Prop<Option<Slot>>,
     /// What shows below the rows (`gpui-component`'s `footer`): an action,
     /// a count.
@@ -241,6 +277,11 @@ pub enum ComboboxEvent {
     /// The user tried to close the list without a choice that closes it
     /// (Escape or back, a press outside or on the backdrop).
     Cancel,
+    /// As a popup: the popup was placed: the side it went on (the other
+    /// side of `placement` when only that one had room), its frame in the
+    /// root view and the room on that side.
+    #[args(placement, bounds, available)]
+    Position(Placement, Bounds<Points>, Size<Points>),
 }
 
 /// The value, the app's when it sets one, else the combobox's own.
@@ -322,15 +363,17 @@ enum Opening {
 /// a title each, optionally disabled or in a section), typed into an input
 /// that filters them: typing, Down or Up, or a press on `triggerButton`
 /// opens the list, as a popup under the field and as wide as it on the
-/// desktops and as a sheet at the bottom on phones and tablets. Up and Down move the
+/// desktops and as a sheet at the bottom on phones and tablets
+/// (`presentation` picks one on any device). Up and Down move the
 /// highlight by one item, Page Up and Page Down by a page. Home and End stay with
 /// the focused input for text editing. Return or a press choose (with
 /// `multiple`, toggle and stay open), Cmd+Return confirms and closes,
 /// Escape, back and a press outside close it; with `cleanable` a button
 /// after the input clears the value, and `footer` shows below the rows. The value
 /// is `value` and `onChange` (or the combobox's own, from `defaultValue`),
-/// `onConfirm` tells it as the list closes. It looks like nothing: the app
-/// styles every part or draws the rows (`renderItem`, `renderGroup`).
+/// `onConfirm` tells it as the list closes. With `filterable={false}` the
+/// app answers the query itself (`items`, `loading`). It looks like nothing:
+/// the app styles every part or draws the rows (`renderItem`, `renderGroup`).
 ///
 /// In a terminal the input is one row as wide as the room left (no
 /// `inputClass` / `inputStyle`), then the terminal's own ` ×` in place of
@@ -371,6 +414,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     let lb = Listbox::new(
         props.items,
         Prop::new(true),
+        props.filterable,
         Query {
             controlled: props.query,
             default: props.default_query,
@@ -612,9 +656,13 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         }),
         // Back to the input, unless a press outside, Tab, disabling the
         // combobox or the app's `onChange` took the keyboard somewhere else.
+        // Only on the desktops: on a touch screen (a popup there is the
+        // app's `presentation`) the focus would bring the software
+        // keyboard up and open the list again, as a tap on the input does.
         back: Rc::new(move |popup| {
             let reason = open.take_closed_by();
-            if !props.disabled.get_untracked()
+            if is_desktop()
+                && !props.disabled.get_untracked()
                 && !matches!(
                     reason,
                     Some(OpenChangeReason::PressOutside | OpenChangeReason::Focus)
@@ -623,9 +671,13 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                 field.focus_back(popup);
             }
         }),
+        position: Rc::new(move |p: &OverlayPosition| {
+            cx.emit(ComboboxEvent::Position(p.placement, p.bounds, p.available));
+        }),
     };
     let parts = Parts {
         frame: DropdownFrame {
+            presentation: props.presentation,
             placement: props.placement,
             align: props.align,
             offset: props.offset,
@@ -638,6 +690,10 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             popup_ending_style: props.popup_ending_style,
             backdrop_class: props.backdrop_class,
             backdrop_style: props.backdrop_style,
+            platform: PopupPlatform {
+                macos: props.popup_macos,
+                windows: props.popup_windows,
+            },
         },
         list_class: props.list_class,
         list_style: props.list_style,
@@ -649,6 +705,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         render_item: props.render_item,
         render_group: props.render_group,
         empty: props.empty,
+        loading: props.loading,
         footer: Some(Footer {
             content: props.footer,
             class: props.footer_class,
@@ -827,7 +884,11 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
                         return;
                     }
                     report(Vec::new());
-                    field.focus();
+                    // As the trigger button's: on a touch screen focusing the
+                    // input would raise the software keyboard and open the list.
+                    if is_desktop() {
+                        field.focus();
+                    }
                 })
                 .map(|v| match terminal {
                     // The terminal's own `×`, in place of the app's button:
@@ -889,13 +950,14 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     view()
         .element_ref(&anchor)
         .flex_row()
+        .disabled(props.disabled)
         .on_layout(move |frame: &Bounds<Points>| width.set(Some(frame.size.width)))
         // A terminal keeps a column between the field and the app's
         // prefix and suffix (a `⌘K` after the ` ▾`).
         .child(
             props
                 .prefix
-                .place(move |p| if terminal { p.mr(px(8.0)) } else { p }),
+                .place(move |p| p.disabled(props.disabled).when(terminal, |p| p.mr(px(8.0)))),
         )
         .child(text_field)
         .child(clear)
@@ -903,7 +965,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         .child(
             props
                 .suffix
-                .place(move |s| if terminal { s.ml(px(8.0)) } else { s }),
+                .place(move |s| s.disabled(props.disabled).when(terminal, |s| s.ml(px(8.0)))),
         )
         .child(listbox::present(lb, anchor, width, parts, hooks))
 }

@@ -150,6 +150,27 @@ impl Profile {
         Ok(profile)
     }
 
+    /// A profile for `app_id` granting only it, for tests elsewhere.
+    #[cfg(test)]
+    pub(crate) fn for_app_id(app_id: &str) -> Self {
+        let mut entitlements = plist::Dictionary::new();
+        entitlements.insert("application-identifier".into(), app_id.into());
+        Self::new(format!("{app_id}.mobileprovision").into(), entitlements)
+    }
+
+    /// Whether it may sign bundle id `id`.
+    pub(crate) fn allows(&self, id: &str) -> bool {
+        profile_allows(&self.app_id, id)
+    }
+
+    /// The one bundle id it is for, unless it is a wildcard profile.
+    pub(crate) fn explicit_id(&self) -> Option<&str> {
+        self.app_id
+            .split_once('.')
+            .map(|(_, id)| id)
+            .filter(|id| !id.contains('*'))
+    }
+
     /// The entitlements bundle id `id` is signed with under this profile:
     /// those it grants, with the bundle's own (`requested`, `nsh.json`
     /// `section`) in place of its values, each checked against what it

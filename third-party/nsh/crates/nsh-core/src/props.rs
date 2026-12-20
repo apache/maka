@@ -265,9 +265,9 @@ pub struct AccessibilityValue {
     #[doc(hidden)]
     pub text_selection: Option<(u32, u32)>,
     /// Where [`AccessibilityValue::text_selection`] is drawn, relative to
-    /// the element's own origin (the sink moves with the caret and the
-    /// scroll, so scrolling changes neither): the caret's rect for an
-    /// empty selection, else one rect per line of it.
+    /// the element's own origin: the caret's rect for an empty selection,
+    /// else one rect per selected line. When the sink is held at a viewport
+    /// edge, scrolling moves these rects relative to it.
     #[doc(hidden)]
     pub text_selection_rects: Arc<[crate::geometry::Bounds<crate::geometry::Points>]>,
 }

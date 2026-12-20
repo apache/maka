@@ -30,7 +30,7 @@ Code in the body runs untracked: create signals, start effects, and read values 
 
 - `const todos = signal<Todo[]>([])`. Read with `todos()`, write with `.set(v)` or `.update(fn)`.
 - Equality is `===`. `todos().push(x)` then `todos.set(todos())` notifies nobody, and no tool reports it. Write a new array: `todos.update((l) => [...l, item])`.
-- `signal(0, { equals: false })` notifies on every write. Each write notifies at once; event handlers are not batched. Wrap several writes in `batch(() => { ... })`.
+- `signal(0, { equals: false })` notifies on every write. Each write notifies at once, but every event handler runs in one batch (effects run once after it). Elsewhere, wrap several writes in `batch(() => { ... })`.
 - `untracked(fn)` reads without subscribing. Signals at the top of a module are the app's store, and keep their value across hot updates while their initializer is unchanged.
 
 ## Reading props
@@ -205,11 +205,12 @@ export function Chat() {
 | --- | --- |
 | A closure, `const label = () => ...` | Cheap, read in one place |
 | `computed(() => ...)` | Expensive or read in several places: runs once per change, and readers are notified only if the result changed |
+| `linkedSignal(() => ...)` | Derived, but the user can override it until the source changes (a selection reset when options change) |
 | `signal` + `effect` | Never for a derived value |
 
 `const total = computed(() => price() * quantity())`. `computed` passes its previous value to the function, for values that accumulate.
 
-`effect(() => b.set(a() * 2))` passes every tool, and takes a second pass to settle. An effect writing a signal it also reads stops the app at run time: `Error: potential infinite loop: an effect keeps changing what it reads`.
+`effect(() => b.set(a() * 2))` passes every tool (debug builds warn on a signal written in an effect or component body), and takes a second pass to settle. An effect writing a signal it also reads stops the app at run time: `Error: potential infinite loop: an effect keeps changing what it reads`.
 
 ## Refs
 
@@ -317,6 +318,8 @@ export function Posts() {
 - States: `"unresolved"`, `"pending"`, `"ready"`, `"refreshing"`, `"errored"`.
 - `refetch` and `mutate(value)` are bound, so `onRefresh={posts.refetch}` works. `mutate` is an optimistic write.
 - `resource(fetcher)` with no source loads once. `{ initialValue }` removes `undefined` from the type.
+- `computed(async ({ signal }) => ...)` is the same resource with the source taken from what it reads before the first `await`. Use it when the source is several signals; use `resource(source, fetcher)` when you want the source explicit. Must be an `async` function: a plain function returning a promise stays a memo. With the value's type given, type the info too: `computed<User>(async (info: ResourceInfo) => ...)`.
+- `<Loading fallback={...}>` shows the fallback until every resource under it finished its first load, then keeps the content on refetch. Pair it with `<ErrorBoundary>` instead of hand-written `If` spinners for first loads.
 
 A hand-written async handler must guard itself: check a token after each `await`. One that throws with nobody awaiting logs `unhandled rejection`.
 
@@ -358,7 +361,7 @@ Use the native material on a floating `View`, with a blur for older systems and 
 </View>
 ```
 
-`glassEffect` draws Apple's Liquid Glass on iOS 26+ and macOS 26+; elsewhere `backdropFilter` supplies the fallback.
+`glassEffect` draws Apple's Liquid Glass on iOS 26+ and macOS 26+ and a matching glass material on Android 13+; elsewhere `backdropFilter` supplies the fallback.
 Verify these properties against the project's generated types. An opaque background drawn over the material hides the
 effect; use a transparent or restrained translucent tint if needed, checking contrast in light and dark appearance.
 The native material already draws its edge: inspect before adding a border or shadow, which can make a double outline.

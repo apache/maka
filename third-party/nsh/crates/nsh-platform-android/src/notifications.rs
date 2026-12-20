@@ -39,7 +39,7 @@ use jni::{
 };
 use nsh_core::JsonValue;
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     /// The handler of the notifications NSH did not show
     /// ([`set_foreign_handler`]).
     static FOREIGN: RefCell<Option<Rc<dyn ForeignNotificationHandler>>> =

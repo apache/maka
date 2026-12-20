@@ -170,7 +170,7 @@ pub fn PlotAppearScope(props: PlotAppearScopeProps, _cx: Scope<NoEvent>) -> impl
         named.replace(now);
         scope.finished.borrow_mut().clear();
         scope.replaces.borrow_mut().clear();
-        scope.epoch.update(|epoch| *epoch += 1);
+        untracked(|| scope.epoch.update(|epoch| *epoch += 1));
     });
     view().child(props.children)
 }
