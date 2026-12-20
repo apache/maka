@@ -63,11 +63,28 @@ test('BrowserOpenQueue validates URLs, enforces bounded ring buffer, and wakes l
   assert.equal(pollReply.requests[0].newTab, true);
   assert.equal(pollReply.requests[0].sessionId, 'sess-1');
 
-  // Immediate poll for older cursor returns pending items without waiting
-  const immediate = await queue.poll(0, 5000);
-  assert.equal(immediate.requests.length, 1);
+  // Once delivered to an active waiter, the request is drained so workbench reload does not replay it
+  const afterDeliveredSnap = queue.snapshot();
+  assert.equal(afterDeliveredSnap.seq, 1);
+  assert.deepEqual(afterDeliveredSnap.requests, []);
 
-  // Ring buffer cap
+  // Requests enqueued without any active waiter stay queued for immediate poll / snapshot
+  const queuedNoWaiter = queue.enqueue({
+    url: 'https://queued.example.com/pending',
+    sessionId: 'sess-1',
+  });
+  assert.equal(queuedNoWaiter.ok, true);
+  if (queuedNoWaiter.ok) assert.equal(queuedNoWaiter.deliveredToActiveUi, false);
+  const immediate = await queue.poll(1, 5000);
+  assert.equal(immediate.requests.length, 1);
+  assert.equal(immediate.requests[0].url, 'https://queued.example.com/pending');
+
+  // Polling with the acknowledged cursor drains the pre-activation request so future reloads stay clean
+  const acked = await queue.poll(2, 0);
+  assert.deepEqual(acked.requests, []);
+  assert.deepEqual(queue.snapshot().requests, []);
+
+  // Ring buffer cap (enqueued while no active UI waiter is listening)
   for (let i = 0; i < MAX_OPEN_QUEUE_SIZE + 10; i++) {
     const res = queue.enqueue({
       url: `https://example.com/${i}`,
@@ -77,7 +94,7 @@ test('BrowserOpenQueue validates URLs, enforces bounded ring buffer, and wakes l
   }
   const snap = queue.snapshot();
   assert.equal(snap.requests.length, MAX_OPEN_QUEUE_SIZE);
-  assert.equal(snap.seq, 1 + MAX_OPEN_QUEUE_SIZE + 10);
+  assert.equal(snap.seq, 2 + MAX_OPEN_QUEUE_SIZE + 10);
 
   // Closing wakes any pending poll immediately
   const closingWait = queue.poll(snap.seq, 10_000);

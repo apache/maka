@@ -361,8 +361,36 @@ test('remount URL preserves in-page navigation across tab switches and native go
   const remounted = getActiveTab(state);
   assert.equal(resolveMountedTabUrl(remounted), 'https://example.com/b');
   assert.equal(remounted.nativeCanGoBack, false);
+  assert.equal(remounted.nativeCanGoForward, false);
+  assert.equal(remounted.pendingHistoryStep, null);
   assert.equal(canTabGoBack(remounted), true);
   const jsBack = goBackInHistory(state, tab1);
   assert.equal(jsBack.navigatedUrl, 'https://example.com/a');
   assert.equal(getActiveTab(jsBack.state).historyIndex, 0);
+
+  // Also verify native flags + pendingHistoryStep reset when switching away via selectTab or closing active tab
+  state = syncWebViewNavigation(state, tab1, {
+    url: 'https://example.com/b',
+    loading: false,
+    canGoBack: true,
+    canGoForward: true,
+  });
+  state = beginNativeHistoryStep(state, tab1, 'back');
+  state = selectTab(state, opened2.tabId);
+  const inactiveTab1 = state.tabs.find((t) => t.id === tab1);
+  assert.equal(inactiveTab1.nativeCanGoBack, false);
+  assert.equal(inactiveTab1.nativeCanGoForward, false);
+  assert.equal(inactiveTab1.pendingHistoryStep, null);
+
+  // Re-set native flags on Tab 2, close Tab 2, and verify newly active Tab 1 has clean native flags
+  state = syncWebViewNavigation(state, tab1, {
+    canGoBack: true,
+    canGoForward: true,
+  });
+  state = beginNativeHistoryStep(state, tab1, 'forward');
+  state = closeTab(state, opened2.tabId);
+  assert.equal(state.activeTabId, tab1);
+  assert.equal(getActiveTab(state).nativeCanGoBack, false);
+  assert.equal(getActiveTab(state).nativeCanGoForward, false);
+  assert.equal(getActiveTab(state).pendingHistoryStep, null);
 });

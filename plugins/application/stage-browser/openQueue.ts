@@ -136,6 +136,11 @@ export class BrowserOpenQueue {
     }
 
     const safeAfter = Number.isFinite(afterSeq) && afterSeq >= 0 ? Math.floor(afterSeq) : 0;
+    // Acknowledge and drain requests already consumed by an active client on this boot epoch,
+    // so reloading the workbench never replays previously delivered BrowserOpen entries.
+    if (safeAfter > 0) {
+      this.drainUpTo(safeAfter);
+    }
     const immediate = this.requestsSince(safeAfter);
     if (immediate.length > 0 || this.closed) {
       return Promise.resolve({
@@ -203,19 +208,38 @@ export class BrowserOpenQueue {
     return this.requests.filter((item) => item.seq > afterSeq);
   }
 
+  private drainUpTo(seq: number): void {
+    if (seq <= 0 || this.requests.length === 0) return;
+    let firstRemaining = 0;
+    while (firstRemaining < this.requests.length && this.requests[firstRemaining]!.seq <= seq) {
+      firstRemaining += 1;
+    }
+    if (firstRemaining > 0) {
+      this.requests.splice(0, firstRemaining);
+    }
+  }
+
   private notifyWaiters(): number {
     let notified = 0;
+    let maxDeliveredSeq = 0;
     for (const waiter of [...this.waiters]) {
       const pending = this.requestsSince(waiter.afterSeq);
       if (pending.length === 0) continue;
       this.waiters.delete(waiter);
       if (waiter.timer !== null) clearTimeout(waiter.timer);
+      const last = pending[pending.length - 1];
+      if (last && last.seq > maxDeliveredSeq) {
+        maxDeliveredSeq = last.seq;
+      }
       waiter.resolve({
         bootId: this.bootId,
         seq: this.seq,
         requests: pending,
       });
       notified += 1;
+    }
+    if (maxDeliveredSeq > 0) {
+      this.drainUpTo(maxDeliveredSeq);
     }
     return notified;
   }

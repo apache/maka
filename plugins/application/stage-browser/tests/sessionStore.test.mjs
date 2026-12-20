@@ -23,6 +23,7 @@ import { BrowserOpenQueue } from '../openQueue.ts';
 import {
   BrowserOpenSyncState,
   browserScopeKey,
+  MAX_BROWSER_SCOPES,
   probeWebViewAvailability,
   resolveStageTarget,
   ScopedBrowserStore,
@@ -241,4 +242,92 @@ test('probeWebViewAvailability gracefully handles terminal, unavailable platform
     }),
     'unavailable',
   );
+});
+
+test('Launchpad open-tab search can re-select a previously visited tab via distinct requestSeq', () => {
+  const store = new ScopedBrowserStore();
+
+  // Open Tab A and Tab B in the same session
+  store.consumeRouteParams('sess-repeat', {
+    url: 'https://a.example.com',
+    newTab: false,
+    requestSeq: -1,
+  });
+  store.consumeRouteParams('sess-repeat', {
+    url: 'https://b.example.com',
+    newTab: true,
+    requestSeq: -2,
+  });
+  const tabs = store.getState('sess-repeat').tabs;
+  assert.equal(tabs.length, 2);
+  const tabA = tabs[0].id;
+  const tabB = tabs[1].id;
+  assert.equal(store.getState('sess-repeat').activeTabId, tabB);
+
+  // First Launchpad click selects Tab A with requestSeq -3
+  const pickA1 = store.consumeRouteParams('sess-repeat', {
+    tabId: tabA,
+    requestSeq: -3,
+  });
+  assert.equal(pickA1.applied, true);
+  assert.equal(store.getState('sess-repeat').activeTabId, tabA);
+
+  // User switches back to Tab B (e.g. via tab strip or Launchpad)
+  const pickB = store.consumeRouteParams('sess-repeat', {
+    tabId: tabB,
+    requestSeq: -4,
+  });
+  assert.equal(pickB.applied, true);
+  assert.equal(store.getState('sess-repeat').activeTabId, tabB);
+
+  // Re-clicking Tab A from Launchpad with a fresh requestSeq (-5) must select Tab A again
+  const pickA2 = store.consumeRouteParams('sess-repeat', {
+    tabId: tabA,
+    requestSeq: -5,
+  });
+  assert.equal(pickA2.applied, true);
+  assert.equal(store.getState('sess-repeat').activeTabId, tabA);
+
+  // Remounting Stage with the same already-consumed requestSeq (-5) still does not replay
+  const replayA2 = store.consumeRouteParams('sess-repeat', {
+    tabId: tabA,
+    requestSeq: -5,
+  });
+  assert.equal(replayA2.applied, false);
+});
+
+test('ScopedBrowserStore invokes onScopeEvict when LRU cap is exceeded and recreates fresh state on revisit', () => {
+  const evicted = [];
+  const fakeSignals = new Map();
+  const store = new ScopedBrowserStore({
+    onScopeChange(scopeKey, nextState) {
+      if (fakeSignals.has(scopeKey)) fakeSignals.set(scopeKey, nextState);
+    },
+    onScopeEvict(scopeKey) {
+      evicted.push(scopeKey);
+      fakeSignals.delete(scopeKey);
+    },
+  });
+
+  // Populate MAX_BROWSER_SCOPES + 2 distinct sessions
+  for (let i = 0; i < MAX_BROWSER_SCOPES + 2; i++) {
+    const sid = `sess-lru-${i}`;
+    const key = browserScopeKey(sid);
+    fakeSignals.set(key, store.getState(sid));
+    store.consumeRouteParams(sid, {
+      url: `https://lru-${i}.example.com`,
+      requestSeq: -(i + 1),
+    });
+  }
+
+  // The two oldest scopes (0 and 1) must be evicted and notified via onScopeEvict
+  assert.deepEqual(evicted, [browserScopeKey('sess-lru-0'), browserScopeKey('sess-lru-1')]);
+  assert.equal(fakeSignals.has(browserScopeKey('sess-lru-0')), false);
+  assert.equal(fakeSignals.has(browserScopeKey('sess-lru-1')), false);
+  assert.equal(fakeSignals.size, MAX_BROWSER_SCOPES);
+
+  // Revisiting evicted scope yields a clean fresh state with no stale tabs
+  const revisited = store.getState('sess-lru-0');
+  assert.equal(revisited.tabs.length, 1);
+  assert.equal(revisited.tabs[0].url, null);
 });

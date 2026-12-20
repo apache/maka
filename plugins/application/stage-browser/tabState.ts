@@ -153,9 +153,22 @@ export function openTab(
   const tab = makeTab(id, validUrl, nextAccess, options?.title);
   const activate = options?.activate ?? true;
 
+  const previousTabs = activate
+    ? state.tabs.map((existing) =>
+        existing.id === state.activeTabId
+          ? {
+              ...existing,
+              nativeCanGoBack: false,
+              nativeCanGoForward: false,
+              pendingHistoryStep: null,
+            }
+          : existing,
+      )
+    : state.tabs;
+
   return {
     state: {
-      tabs: [...state.tabs, tab],
+      tabs: [...previousTabs, tab],
       activeTabId: activate ? id : state.activeTabId,
       nextTabSeq: state.nextTabSeq + 1,
       accessSeq: nextAccess,
@@ -221,10 +234,23 @@ export function closeTab(state: BrowserState, tabId: string): BrowserState {
     nextActive = nextTabs[fallbackIndex]!.id;
   }
 
+  const switchedActive = state.activeTabId === tabId;
   return {
     ...state,
     tabs: nextTabs.map((tab) =>
-      tab.id === nextActive ? { ...tab, lastAccessedAt: nextAccess } : tab,
+      tab.id === nextActive
+        ? {
+            ...tab,
+            lastAccessedAt: nextAccess,
+            ...(switchedActive
+              ? {
+                  nativeCanGoBack: false,
+                  nativeCanGoForward: false,
+                  pendingHistoryStep: null,
+                }
+              : {}),
+          }
+        : tab,
     ),
     activeTabId: nextActive,
     accessSeq: nextAccess,

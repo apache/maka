@@ -134,11 +134,14 @@ export class ScopedBrowserStore {
   private touchSeq = 0;
   private readonly scopes = new Map<string, BrowserScopeEntry>();
   private readonly onScopeChange?: (scopeKey: string, state: BrowserState) => void;
+  private readonly onScopeEvict?: (scopeKey: string) => void;
 
   constructor(options?: {
     readonly onScopeChange?: (scopeKey: string, state: BrowserState) => void;
+    readonly onScopeEvict?: (scopeKey: string) => void;
   }) {
     this.onScopeChange = options?.onScopeChange;
+    this.onScopeEvict = options?.onScopeEvict;
   }
 
   private getOrCreate(scopeKey: string): BrowserScopeEntry {
@@ -172,6 +175,7 @@ export class ScopedBrowserStore {
       }
       if (!oldestKey) break;
       this.scopes.delete(oldestKey);
+      this.onScopeEvict?.(oldestKey);
     }
   }
 

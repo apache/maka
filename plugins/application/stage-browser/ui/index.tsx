@@ -62,6 +62,9 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
       const existing = scopeSignals.get(scopeKey);
       if (existing) existing.set(nextState);
     },
+    onScopeEvict(scopeKey) {
+      scopeSignals.delete(scopeKey);
+    },
   });
 
   const getScopeSignal = (sessionId: string | null | undefined): Signal<BrowserState> => {
@@ -121,6 +124,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
       clearTimeout(retryTimer);
       retryTimer = null;
     }
+    scopeSignals.clear();
   });
 
   if (control) {
@@ -229,6 +233,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
               ) {
                 continue;
               }
+              localRequestSeq -= 1;
               items.push({
                 id: `browser-tab:${tab.id}`,
                 title,
@@ -237,7 +242,10 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
                 route: {
                   target: stageTarget,
                   tabKey: 'browser',
-                  params: { tabId: tab.id } satisfies BrowserStageRouteParams,
+                  params: {
+                    tabId: tab.id,
+                    requestSeq: localRequestSeq,
+                  } satisfies BrowserStageRouteParams,
                 },
               });
             }

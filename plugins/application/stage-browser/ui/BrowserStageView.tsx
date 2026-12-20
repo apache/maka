@@ -617,7 +617,13 @@ export function BrowserStageView(props: {
               backgroundColor: 'transparent',
             }}
           />
-          <If when={activeUrlInfo()?.isLocalhost === true}>
+          <If
+            when={
+              activeUrlInfo()?.isLocalhost === true &&
+              !addressFocused() &&
+              validationError() === null
+            }
+          >
             <View
               style={{
                 paddingHorizontal: 6,
