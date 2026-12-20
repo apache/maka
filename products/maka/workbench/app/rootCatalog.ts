@@ -57,6 +57,7 @@ type RootBotOpenChoice = NonNullable<Output<'agent', 'watchBotOutbox'>['openChoi
 export type RootBotState = {
   readonly ready: boolean;
   readonly sessionId: string | null;
+  readonly activeSessionId: string | null;
   readonly unread: boolean;
   readonly unreadThrough: number | null;
   readonly hasUnreadSessionRow: boolean;
@@ -82,6 +83,7 @@ type RootRead = {
   botReady?: boolean;
   botError?: boolean;
   botSessionId?: string | null;
+  activeBotSessionId?: string | null;
   botUnread?: boolean;
   botUnreadThrough?: number | null;
   botOpenChoices?: readonly RootBotOpenChoice[];
@@ -489,11 +491,14 @@ export function createRootCatalog(
             );
           const readyChanged = !read.botReady || Boolean(read.botError);
           const idChanged = read.botSessionId !== nextBotId;
+          const activeId = frame.activeSessionId ?? null;
+          const activeChanged = read.activeBotSessionId !== activeId;
           const unreadChanged = read.botUnread !== nextUnread;
           const throughChanged = read.botUnreadThrough !== nextUnreadThrough;
           read.botReady = true;
           read.botError = false;
           read.botSessionId = nextBotId;
+          read.activeBotSessionId = activeId;
           read.botUnread = nextUnread;
           read.botUnreadThrough = nextUnreadThrough;
           read.botOpenChoices = nextOpenChoices;
@@ -505,7 +510,14 @@ export function createRootCatalog(
               read.botWorkers = [];
             }
           }
-          if (readyChanged || idChanged || unreadChanged || throughChanged || openChoicesChanged) {
+          if (
+            readyChanged ||
+            idChanged ||
+            activeChanged ||
+            unreadChanged ||
+            throughChanged ||
+            openChoicesChanged
+          ) {
             publish();
           }
         }
@@ -517,6 +529,10 @@ export function createRootCatalog(
       } finally {
         if (stream && read.botStream === stream) {
           read.botStream = undefined;
+          if (owns(read) && read.activeBotSessionId) {
+            read.activeBotSessionId = null;
+            publish();
+          }
         }
         await close(stream);
         if (owns(read)) {
@@ -862,6 +878,7 @@ export function createRootCatalog(
       map.set(rootId, {
         ready: Boolean(read.botReady),
         sessionId: botId,
+        activeSessionId: read.activeBotSessionId ?? null,
         unread: Boolean(read.botUnread),
         unreadThrough: read.botUnread ? (read.botUnreadThrough ?? null) : null,
         hasUnreadSessionRow,

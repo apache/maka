@@ -1166,6 +1166,7 @@ impl Handler for Agent {
                     let page = owner.bot_outbox(&input).await?;
                     let observed = (
                         page.session_id.clone(),
+                        page.active_session_id.clone(),
                         page.through,
                         page.read_through,
                         page.discovery_link.as_ref().map(|link| link.revision),

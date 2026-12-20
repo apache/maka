@@ -3852,6 +3852,7 @@ export function createConversationUi(
       if (meta) return meta.kind;
       return (await host.query('agent', 'observe', { sessionId })).session.kind;
     },
+    activeBotSessionId: () => notificationBotHead()?.activeSessionId ?? null,
     async openBot() {
       const result = await control('openBot', {});
       if (result.kind !== 'opened')

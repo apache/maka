@@ -36,7 +36,14 @@ export { filterNotificationSessions, isBotFamilySession, runWithConcurrency };
 
 export type BotHead = Pick<
   Output<'agent', 'watchBotOutbox'>,
-  'sessionId' | 'through' | 'readThrough' | 'preview' | 'enabled' | 'isBot' | 'openChoices'
+  | 'sessionId'
+  | 'activeSessionId'
+  | 'through'
+  | 'readThrough'
+  | 'preview'
+  | 'enabled'
+  | 'isBot'
+  | 'openChoices'
 >;
 export type UnreadSummary = GenericUnreadSummary<BrowserSession>;
 export const collectUnread = collectUnreadCore;

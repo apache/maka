@@ -117,6 +117,7 @@ export interface ConversationSessionHandle {
   kind(sessionId: string): Promise<AgentSessionKind>;
   revealConversation?(): void;
   leave(current?: () => boolean): Promise<boolean>;
+  activeBotSessionId?(): string | null;
   /** Finds or creates the Baka conversation and returns its id. */
   openBot(): Promise<string>;
   /** Opens Automations inside this Root's surface, optionally filtered to one conversation. */

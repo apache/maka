@@ -39,6 +39,7 @@ globalThis.__makaTestNsh = {
     };
     return read;
   },
+  computed: (read) => read,
   batch(fn) {
     return fn();
   },
@@ -85,7 +86,7 @@ registerHooks({
         format: 'module',
         shortCircuit: true,
         source:
-          'const api = globalThis.__makaTestNsh; export const { signal, batch, cleanup, effect, untracked, openUrl, platform } = api;',
+          'const api = globalThis.__makaTestNsh; export const { signal, computed, batch, cleanup, effect, untracked, openUrl, platform } = api;',
       };
     }
     if (url === 'maka-test:///maka-host') {
@@ -358,6 +359,84 @@ test('remote GeneralSettings never mutates Desktop window locale or blocks local
   }
 
   while (cleanupHandlers.length > 0) cleanupHandlers.pop()();
+});
+
+test('Bot navigation follows live heads per root and never reopens an archived registration', async (t) => {
+  const { createRootCatalog } = await import('../app/rootCatalog.ts');
+  const { selectBotOnRoot } = await import('../app/sidebarMultiComputer.ts');
+  const heads = new Map();
+  const roots = [LOCAL_ROOT, REMOTE_ROOT].map((rootId) => ({
+    rootId,
+    connected: true,
+    endpoints: ['agent'],
+  }));
+  const cleanupStart = cleanupHandlers.length;
+  t.after(() => {
+    while (cleanupHandlers.length > cleanupStart) cleanupHandlers.pop()();
+    delete globalThis.__makaTestHost.rootSubscribe;
+    delete globalThis.__makaTestHost.rootQuery;
+  });
+  globalThis.__makaTestHost.rootQuery = async () => ({ kind: 'projects', projects: [] });
+  globalThis.__makaTestHost.rootSubscribe = async (rootId, _, method) => ({
+    next: () =>
+      new Promise((resolve) => {
+        if (method === 'watchBotOutbox') heads.set(rootId, resolve);
+      }),
+    close: async () => {},
+  });
+  const catalog = createRootCatalog(
+    () => true,
+    () => roots,
+    () => {},
+    {
+      excludeCatalogRootId: () => LOCAL_ROOT,
+    },
+  );
+  await flush();
+  const events = [];
+  const open = (rootId, leave) =>
+    selectBotOnRoot({
+      rootId,
+      activeSessionId: () => catalog.botStates().get(rootId).activeSessionId,
+      current: () => true,
+      ensureBotSession: async (root) => {
+        events.push(['openBot', root]);
+        return 'replacement';
+      },
+      switchSelection: async (ref, current) => {
+        if (leave) await leave;
+        if (!current()) return false;
+        events.push(['select', ref]);
+        return true;
+      },
+    });
+  const frame = { isBot: true, through: 0, readThrough: 0 };
+  heads.get(LOCAL_ROOT)({ ...frame, sessionId: 'local', activeSessionId: 'local' });
+  heads.get(REMOTE_ROOT)({ ...frame, sessionId: 'remote', activeSessionId: 'remote' });
+  await flush();
+  const switched = open(REMOTE_ROOT);
+  assert.deepEqual(events, [
+    ['select', { rootId: REMOTE_ROOT, sessionId: 'remote', kind: 'agent' }],
+  ]);
+  assert.equal(await switched, true);
+
+  const leave = Promise.withResolvers();
+  const pending = open(REMOTE_ROOT, leave.promise);
+  heads.get(REMOTE_ROOT)({ ...frame, sessionId: 'remote' });
+  await flush();
+  leave.resolve();
+  assert.equal(await pending, false);
+  assert.equal(catalog.botStates().get(REMOTE_ROOT).sessionId, 'remote');
+  await open(REMOTE_ROOT);
+  await open(LOCAL_ROOT);
+  assert.deepEqual(events.slice(1), [
+    ['openBot', REMOTE_ROOT],
+    ['select', { rootId: REMOTE_ROOT, sessionId: 'replacement', kind: 'agent' }],
+    ['select', { rootId: LOCAL_ROOT, sessionId: 'local', kind: 'agent' }],
+  ]);
+  heads.get(LOCAL_ROOT)(null);
+  await flush();
+  assert.equal(catalog.botStates().get(LOCAL_ROOT).activeSessionId, null);
 });
 
 test('messagePrediction isolates preferences and revisions per root', async () => {
