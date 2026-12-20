@@ -1586,22 +1586,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clipboard-rs"
-version = "0.3.5"
-source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
-dependencies = [
- "clipboard-win",
- "image",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "objc2-ui-kit",
- "windows 0.59.0",
- "wl-clipboard-rs",
- "x11rb",
-]
-
-[[package]]
 name = "clipboard-win"
 version = "5.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2168,16 +2152,16 @@ dependencies = [
 
 [[package]]
 name = "cua-cursor-motion"
-version = "0.54.0"
-source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
+version = "0.79.1"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "cua-driver-contract"
-version = "0.54.0"
-source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
+version = "0.79.1"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -2187,8 +2171,8 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-core"
-version = "0.54.0"
-source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
+version = "0.79.1"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2208,9 +2192,11 @@ dependencies = [
  "jsonschema 0.46.10",
  "keyring",
  "libc",
+ "memmap2",
  "quickjs-jit",
  "regex",
  "regorus",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -2223,7 +2209,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "windows 0.58.0",
+ "windows 0.61.3",
  "zeroize",
  "zune-core",
 ]
@@ -2236,8 +2222,8 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "cursor-overlay"
-version = "0.54.0"
-source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
+version = "0.79.1"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 dependencies = [
  "anyhow",
  "cua-cursor-motion",
@@ -6999,12 +6985,12 @@ dependencies = [
  "maka-sandbox",
  "maka-session-state",
  "regex",
- "regex-syntax",
  "rusqlite",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "sha2 0.11.2",
+ "simdutf8",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -8596,7 +8582,7 @@ version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "cc",
- "clipboard-rs 0.3.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "clipboard-rs",
  "clipboard-win",
  "dirs 7.0.0",
  "image",
@@ -9372,7 +9358,7 @@ checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 [[package]]
 name = "nom"
 version = "1.2.4"
-source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 
 [[package]]
 name = "nom"
@@ -9508,7 +9494,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-base"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "chrono",
  "html5ever 0.27.0",
@@ -9540,7 +9526,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-bundler"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "dunce",
@@ -9570,7 +9556,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -9610,7 +9596,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-engine"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "crossbeam-channel",
  "env_filter",
@@ -9632,7 +9618,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-extra"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -9658,7 +9644,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-i18n"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "jiff-tzdb 1.0.0",
  "rust-i18n-support",
@@ -9667,7 +9653,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-js"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -9692,7 +9678,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-macros"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "imagesize",
  "proc-macro2",
@@ -9704,7 +9690,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-package"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -9713,11 +9699,12 @@ dependencies = [
  "serde_json",
  "sha2 0.11.2",
  "thiserror 2.0.21",
+ "zstd 0.14.5",
 ]
 
 [[package]]
 name = "nsh-platform-android"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "jni 0.21.1",
  "libc",
@@ -9734,7 +9721,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-apple"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "block2 0.6.2",
  "cc",
@@ -9759,7 +9746,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-ios"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -9786,7 +9773,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-linux"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "crossbeam-channel",
  "gdk4-x11",
@@ -9806,7 +9793,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-macos"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "block2 0.6.2",
  "crossbeam-channel",
@@ -9836,7 +9823,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-tui"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
  "crossbeam-channel",
@@ -9849,12 +9836,11 @@ dependencies = [
  "ratatui-core",
  "ratatui-widgets",
  "unicode-segmentation",
- "unicode-width",
 ]
 
 [[package]]
 name = "nsh-platform-windows"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "crossbeam-channel",
  "image",
@@ -9867,11 +9853,12 @@ dependencies = [
  "serde_json",
  "sha2 0.11.2",
  "skrifa 0.44.0",
+ "unicode-properties",
  "url",
  "webview2-com",
  "windows 0.62.2",
  "windows-core 0.62.2",
- "windows-numerics",
+ "windows-numerics 0.3.1",
 ]
 
 [[package]]
@@ -9893,7 +9880,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-terminal"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -9905,7 +9892,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-testing"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "crossbeam-channel",
  "log",
@@ -9918,11 +9905,12 @@ dependencies = [
 
 [[package]]
 name = "nsh-updater"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "flate2",
+ "log",
  "nsh-package",
  "semver",
  "serde",
@@ -11630,8 +11618,8 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform-linux"
-version = "0.54.0"
-source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
+version = "0.79.1"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -11640,7 +11628,7 @@ dependencies = [
  "atspi-connection",
  "base64 0.22.1",
  "bitflags 2.13.2",
- "clipboard-rs 0.3.5 (git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581)",
+ "clipboard-rs",
  "crossbeam-channel",
  "cua-driver-contract",
  "cua-driver-core",
@@ -11670,20 +11658,20 @@ dependencies = [
  "wayland-scanner",
  "x11",
  "x11rb",
- "xkbcommon",
+ "xkeysym",
  "zbus",
 ]
 
 [[package]]
 name = "platform-macos"
-version = "0.54.0"
-source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
+version = "0.79.1"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
  "block2 0.5.1",
- "clipboard-rs 0.3.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "clipboard-rs",
  "core-foundation 0.10.1",
  "core-graphics",
  "cua-driver-contract",
@@ -11704,6 +11692,7 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "time",
  "tiny-skia 0.11.4",
@@ -11716,13 +11705,13 @@ dependencies = [
 
 [[package]]
 name = "platform-windows"
-version = "0.54.0"
-source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
+version = "0.79.1"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
- "clipboard-rs 0.3.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "clipboard-rs",
  "cua-driver-contract",
  "cua-driver-core",
  "cursor-overlay",
@@ -11734,7 +11723,7 @@ dependencies = [
  "tiny-skia 0.11.4",
  "tokio",
  "tracing",
- "windows 0.58.0",
+ "windows 0.61.3",
  "zeroize",
 ]
 
@@ -12152,9 +12141,9 @@ dependencies = [
 
 [[package]]
 name = "quickjs-jit"
-version = "0.14.2"
+version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5f4423709e8709eb3ee02d23b30fba4cc6f3ab0ee90c3fc08edfb968b3c8b73"
+checksum = "8785d02f2ad7be9e60ce9173f3c2cc2cafc0701ec1e1b6e163c162a6ac017d8f"
 dependencies = [
  "quickjs-jit-core",
  "quickjs-jit-macro",
@@ -12162,9 +12151,9 @@ dependencies = [
 
 [[package]]
 name = "quickjs-jit-core"
-version = "0.14.2"
+version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3dbd3a4da98e06d0bbc0f65a4719155b7923461194c3b26860b87e1568aff09"
+checksum = "4eb3bc0c08791bfd723850497123eba0e35e5a1b02a7898e142f79ec81a27844"
 dependencies = [
  "async-lock",
  "half",
@@ -12175,9 +12164,9 @@ dependencies = [
 
 [[package]]
 name = "quickjs-jit-macro"
-version = "0.14.2"
+version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e8f4ad21cdeaceb5e65e5b8ae8a3695a4a1b4e368a5dc65709da27d03110bbb"
+checksum = "5f058958b28e5fe93519166ccc79034dfbfd03e7738410986ede2883d5d5261c"
 dependencies = [
  "convert_case 0.12.0",
  "indexmap 2.14.2",
@@ -12190,9 +12179,9 @@ dependencies = [
 
 [[package]]
 name = "quickjs-jit-stdlib"
-version = "0.14.2"
+version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3ad9800d6824112e3d1032078c8e8bcabc47870bbedc858ef6b6fae12de3070"
+checksum = "6ec90d0a44033a52b2a39407815640ec878d05cfd4e8685cdd0686a3324490a4"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -12249,9 +12238,9 @@ dependencies = [
 
 [[package]]
 name = "quickjs-jit-sys"
-version = "0.14.2"
+version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44983d24261238e3db9f543729c1ec806dc199f7dd360560699498608ff7cfb8"
+checksum = "31081cf82deb04073a9655bbc60e062e51adf7b1e3d737fab14119e0694d1687"
 dependencies = [
  "bindgen 0.72.1",
  "cc",
@@ -15297,9 +15286,9 @@ dependencies = [
 
 [[package]]
 name = "taffy"
-version = "0.16.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cae92eb1b204bfd239b5c463e1bd2c3ce4913d2d3abfb5c64f5cfee9d65e5c68"
+checksum = "53d148f24fdaab91dc43a46c92c0f7e5723ed36d5a6b1f3c7bda93203420a574"
 dependencies = [
  "serde",
  "slotmap",
@@ -17166,14 +17155,36 @@ dependencies = [
 
 [[package]]
 name = "windows"
+version = "0.61.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9babd3a767a4c1aef6900409f85f5d53ce2544ccdfaa86dad48c91782c6d6893"
+dependencies = [
+ "windows-collections 0.2.0",
+ "windows-core 0.61.2",
+ "windows-future 0.2.1",
+ "windows-link 0.1.3",
+ "windows-numerics 0.2.0",
+]
+
+[[package]]
+name = "windows"
 version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580"
 dependencies = [
- "windows-collections",
+ "windows-collections 0.3.2",
  "windows-core 0.62.2",
- "windows-future",
- "windows-numerics",
+ "windows-future 0.3.2",
+ "windows-numerics 0.3.1",
+]
+
+[[package]]
+name = "windows-collections"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3beeceb5e5cfd9eb1d76b381630e82c4241ccd0d27f1a39ed41b2760b255c5e8"
+dependencies = [
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -17213,6 +17224,19 @@ dependencies = [
 
 [[package]]
 name = "windows-core"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0fdd3ddb90610c7638aa2b3a3ab2904fb9e5cdbecc643ddb3647212781c4ae3"
+dependencies = [
+ "windows-implement 0.60.2",
+ "windows-interface 0.59.3",
+ "windows-link 0.1.3",
+ "windows-result 0.3.4",
+ "windows-strings 0.4.2",
+]
+
+[[package]]
+name = "windows-core"
 version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
@@ -17239,13 +17263,24 @@ dependencies = [
 
 [[package]]
 name = "windows-future"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc6a41e98427b19fe4b73c550f060b59fa592d7d686537eebf9385621bfbad8e"
+dependencies = [
+ "windows-core 0.61.2",
+ "windows-link 0.1.3",
+ "windows-threading 0.1.0",
+]
+
+[[package]]
+name = "windows-future"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
 dependencies = [
  "windows-core 0.62.2",
  "windows-link 0.2.1",
- "windows-threading",
+ "windows-threading 0.2.1",
 ]
 
 [[package]]
@@ -17358,6 +17393,16 @@ dependencies = [
 
 [[package]]
 name = "windows-numerics"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9150af68066c4c5c07ddc0ce30421554771e528bde427614c61038bc2c92c2b1"
+dependencies = [
+ "windows-core 0.61.2",
+ "windows-link 0.1.3",
+]
+
+[[package]]
+name = "windows-numerics"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
@@ -17428,6 +17473,15 @@ name = "windows-strings"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87fa48cc5d406560701792be122a10132491cff9d0aeb23583cc2dcafc847319"
+dependencies = [
+ "windows-link 0.1.3",
+]
+
+[[package]]
+name = "windows-strings"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56e6c93f3a0c3b36176cb1327a4958a0353d5d166c2a35cb268ace15e91d3b57"
 dependencies = [
  "windows-link 0.1.3",
 ]
@@ -17556,6 +17610,15 @@ dependencies = [
  "windows_x86_64_gnu 0.53.1",
  "windows_x86_64_gnullvm 0.53.1",
  "windows_x86_64_msvc 0.53.1",
+]
+
+[[package]]
+name = "windows-threading"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b66463ad2e0ea3bbf808b7f1d371311c80e115c0b71d60efc142cafbcfb057a6"
+dependencies = [
+ "windows-link 0.1.3",
 ]
 
 [[package]]
@@ -17973,17 +18036,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "xkbcommon"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7a974f48060a14e95705c01f24ad9c3345022f4d97441b8a36beb7ed5c4a02d"
-dependencies = [
- "libc",
- "memmap2",
- "xkeysym",
-]
-
-[[package]]
 name = "xkeysym"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -18094,7 +18146,7 @@ dependencies = [
 [[package]]
 name = "zbus"
 version = "5.19.0"
-source = "git+https://github.com/maka-agent/cua?rev=4eda50f247cb4757513d3ae9c3935292d1ef0581#4eda50f247cb4757513d3ae9c3935292d1ef0581"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 dependencies = [
  "async-broadcast",
  "async-executor",

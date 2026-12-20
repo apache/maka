@@ -476,6 +476,16 @@ export function stripInlineMention(text: string, sessionId: string): string {
 const MARKDOWN_LINK_RE = /\[((?:\\[^\r\n]|[^\]\\\r\n])+)\]\((?:[^)\r\n]+)\)/g;
 
 /** Format raw Room message Markdown into clean single/multi-line preview prose for quotes, pins, and search snippets. */
+export type RoomLink = {
+  kind: 'direct' | 'relay';
+  rttMs: number;
+};
+
+export function formatRoomLatency(rttMs: number): string {
+  const rounded = Math.round(rttMs);
+  return rounded < 1 ? '<1 ms' : `${rounded} ms`;
+}
+
 export function formatRoomPreviewText(text: string): string {
   return text
     .replace(MARKDOWN_LINK_RE, (_, label: string) => label.replace(/\\([\[\]\\])/g, '$1'))

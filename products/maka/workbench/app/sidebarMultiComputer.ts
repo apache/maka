@@ -33,6 +33,7 @@ function checkoutPath(session: {
 }): string {
   return session.workspace.worktree?.directory ?? session.workspace.path;
 }
+import { pathBasename } from './pathUtils.ts';
 import type { SidebarSortMode } from './sidebarPreferences';
 import { isBotFamilySession, type UnreadSummary } from './unread.ts';
 
@@ -180,12 +181,6 @@ export type MergeMultiComputerInput = {
   filter: 'all' | 'needs_you' | 'archived';
 };
 
-function shortPathName(path: string): string {
-  const trimmed = path.replace(/[\\/]+$/u, '');
-  const parts = trimmed.split(/[\\/]/u).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1]! : path;
-}
-
 export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
   groups: UnifiedSidebarGroup[];
   entriesByKey: Map<string, UnifiedSessionEntry>;
@@ -251,7 +246,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
       isLocal: false,
       mirrored: Boolean(row.mirrored),
       root: rootById.get(row.ref.rootId) ?? null,
-      projectLabel: shortPathName(checkoutPath(row.session)),
+      projectLabel: pathBasename(checkoutPath(row.session)),
     });
   }
 

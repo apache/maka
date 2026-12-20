@@ -979,5 +979,7 @@
   "Leave Room": "Leave Room",
   "Room owner": "Room owner",
   "Guest agent": "Guest agent",
-  "Guest": "Guest"
+  "Guest": "Guest",
+  "Direct": "Direct",
+  "Relay": "Relay"
 }

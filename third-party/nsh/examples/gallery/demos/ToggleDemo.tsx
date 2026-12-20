@@ -1,6 +1,6 @@
 import { Canvas, createAnimatedValue, Easing, effect, type JSX, LayoutAnimation, Path2D, platform, reduceMotion, signal, Text, View, type ViewStyle } from "nsh";
 import { Toggle, ToggleGroup } from "nsh/base";
-import { alpha, Badge, Caption, Card, colors, DemoPage, finish, focusRing, hovered, motion, terminal, TERMINAL_GAP, toggleGlyph, toggleLabel, toggleLook, type ToggleLookOptions, type ToggleSize, toolbarRule, toolbarTrack, LabeledToggle, LastEvent } from "../ui";
+import { alpha, Badge, Caption, Card, colors, DemoPage, finish, focusRing, hovered, motion, terminal, TERMINAL_GAP, Tip, toggleGlyph, toggleLabel, toggleLook, type ToggleLookOptions, type ToggleSize, toolbarRule, toolbarTrack, LabeledToggle, LastEvent } from "../ui";
 import { LucideIcon, type LucideIconName } from "./RichEditorUi";
 
 // `nsh/base`'s `Toggle` owns presses, the pressed state screen readers hear
@@ -52,7 +52,7 @@ function Tool(props: Content & {
   const pressed = () => props.pressed;
   const glyph = toggleGlyph(pressed, look);
   return (
-    <View tooltip={props.text ? undefined : props.label}>
+    <View tooltip={props.text ? undefined : <Tip label={props.label} />}>
       <Toggle
         pressed={props.pressed}
         disabled={props.disabled}

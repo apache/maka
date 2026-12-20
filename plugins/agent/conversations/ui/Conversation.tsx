@@ -731,10 +731,7 @@ export function Conversation(props: ConversationProps) {
   const runnableQueued = () => queued()?.entries.some((entry) => entry.kind !== 'held') ?? false;
   const title = signal<string | null>(null);
   const displayTitle = () =>
-    props.botSession?.() === sessionId &&
-    (!title() || title() === 'Bot' || title() === 'Maka Bot' || title() === 'Baka')
-      ? tr('Baka')
-      : title();
+    props.botSession?.() === sessionId && !title() ? tr('Baka') : title();
   const parentSessionId = signal<string | null>(
     props.knownSession?.(sessionId)?.parentSessionId ?? null,
   );

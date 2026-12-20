@@ -600,5 +600,8 @@
   "This item is already closed.": "呢個事項已經關閉。",
   "Open waiting task {title}": "開啟等待處理嘅任務 {title}",
   "Invite another computer": "邀請另一部電腦",
-  "Local or private networks only": "僅限本地網絡或私人網絡"
+  "Local or private networks only": "僅限本地網絡或私人網絡",
+  "Connection": "連接",
+  "Optional · 64 hex characters": "可選 · 64 位十六進位字元",
+  "Optional · e.g. {example}": "可選 · 例如 {example}"
 }

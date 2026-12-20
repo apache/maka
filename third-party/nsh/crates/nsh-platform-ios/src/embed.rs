@@ -151,13 +151,26 @@ pub unsafe extern "C" fn nsh_app_load_bundle(app: *mut NshApp, path: *const c_ch
             Bundle::read(path)
         };
         let bundle = read.map_err(|err| format!("cannot read bundle {}: {err}", path.display()))?;
-        app.view.set_asset_base(
-            path.parent()
-                .map(|dir| AssetBase::Directory(dir.join("assets"))),
-        );
+        let dir = path.parent().unwrap_or(Path::new(""));
+        let (bundle, assets) = launch(bundle, dir, app.view.support_dir().as_deref());
+        app.view.set_asset_base(Some(AssetBase::Directory(assets)));
         app.view.load(bundle);
         Ok(())
     }))
+}
+
+/// What a bundle in `dir` runs, and where its assets are: when it ships an
+/// updater configuration (`assets/nsh-updater.json`), the packaged apps'
+/// launcher picks a newer signed package it downloaded
+/// (`nsh_engine::updates::launch`: next, trying, current, on trial until it
+/// proves healthy); otherwise the bundle and `dir/assets`, as before.
+fn launch(bundle: Bundle, dir: &Path, support_dir: Option<&Path>) -> (Bundle, std::path::PathBuf) {
+    let assets = dir.join("assets");
+    if !assets.join("nsh-updater.json").is_file() {
+        return (bundle, assets);
+    }
+    let launch = nsh_engine::updates::launch(bundle, dir, support_dir, &crate::host_profile());
+    (launch.bundle, launch.assets)
 }
 
 /// What the apps `app` loads are granted at most: JSON in the form of
@@ -393,6 +406,26 @@ pub unsafe extern "C" fn nsh_app_set_locale(app: *mut NshApp, tag: *const c_char
     status(locale.map(|locale| app.view.set_locale(locale)))
 }
 
+/// The embedding app's appearance, which stands in for the system's: 1
+/// light, 2 dark, anything else follows the system's again (UIKit's
+/// `UIUserInterfaceStyle` values). An appearance the app sets itself still
+/// wins. Applies at once and to every app loaded later.
+///
+/// # Safety
+///
+/// `app` must come from [`nsh_app_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_app_set_appearance(app: *mut NshApp, appearance: u32) {
+    use nsh_core::platform::Appearance;
+    // SAFETY: guaranteed by the caller.
+    let app = unsafe { &*app };
+    app.view.set_appearance(match appearance {
+        1 => Appearance::Light,
+        2 => Appearance::Dark,
+        _ => Appearance::System,
+    });
+}
+
 /// The embedding app's text size relative to the default (1.0), which
 /// stands in for Dynamic Type's; 0 (or less) follows the system's again.
 /// Applies at once and to every app loaded later.
@@ -406,6 +439,22 @@ pub unsafe extern "C" fn nsh_app_set_font_scale(app: *mut NshApp, scale: f32) {
     let app = unsafe { &*app };
     app.view
         .set_font_scale((scale.is_finite() && scale > 0.0).then_some(scale));
+}
+
+/// Draws the app `scale` times as large as the platform's points (1.0, the
+/// default), as an app's interface zoom does: lengths and text grow
+/// together and the app lays out in a window `scale` times smaller. Held
+/// to 0.5–3; a value that is not finite and positive is 1.0. Applies at
+/// once and to every app loaded later.
+///
+/// # Safety
+///
+/// `app` must come from [`nsh_app_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_app_set_ui_scale(app: *mut NshApp, scale: f32) {
+    // SAFETY: guaranteed by the caller.
+    let app = unsafe { &*app };
+    app.view.set_ui_scale(scale);
 }
 
 /// Registers a font file (TrueType, OpenType, WOFF or WOFF2) the host
@@ -701,6 +750,19 @@ pub unsafe extern "C" fn nsh_trust_destroy(trust: *mut NshTrust) {
     }
 }
 
+/// What this build offers signed packages (Swift `NshTrust.hostProfile`):
+/// its host profile ([`crate::host_profile()`], the one
+/// [`nsh_trust_open_package`] checks packages against) as JSON, the form
+/// `nsh_engine::package::HostProfile` serializes to, for the service an app
+/// gets packages from. Free it with [`nsh_string_free`]. Any thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_host_profile() -> *mut c_char {
+    let json =
+        serde_json::to_string(&crate::host_profile()).expect("a host profile serializes to JSON");
+    // JSON escapes control characters, so it has no NUL.
+    CString::new(json).expect("JSON has no NUL").into_raw()
+}
+
 /// A verified package, ready to run (opaque to C).
 pub struct NshPackage {
     bundle: Bundle,
@@ -735,8 +797,9 @@ pub unsafe extern "C" fn nsh_trust_open_package(
         let bytes =
             std::fs::read(path).map_err(|err| format!("cannot read package {path}: {err}"))?;
         let mut store = trust.store.lock().expect("trust");
-        let loaded = nsh_engine::load_package(&mut store, &bytes, &trust.packages)
-            .map_err(|err| format!("refused package: {err}"))?;
+        let loaded =
+            nsh_engine::load_package(&mut store, &bytes, &trust.packages, &crate::host_profile())
+                .map_err(|err| format!("refused package: {err}"))?;
         let app = loaded.app;
         let c = |s: String| CString::new(s).unwrap_or_default();
         Ok(NshPackage {
@@ -1758,7 +1821,8 @@ mod tests {
     }
 
     /// A Swift host cannot call `set_ui_sets`: a part missing from the
-    /// default fails every app that imports it.
+    /// default (what the official SDK serves) fails every app that imports
+    /// it.
     #[test]
     fn the_sdk_serves_every_part_of_nsh_base() {
         let exports = |sets: &[nsh_core::element::Registry]| {
@@ -1768,7 +1832,7 @@ mod tests {
                 .map(|spec| spec.export.clone())
                 .collect::<std::collections::BTreeSet<_>>()
         };
-        let served = exports(&crate::ui_sets());
+        let served = exports(&crate::default_ui_sets());
         assert_eq!(served, exports(&[nsh_base::registry()]));
         for name in [
             "TextView",
@@ -1779,5 +1843,60 @@ mod tests {
         ] {
             assert!(served.contains(name), "{name} is not served");
         }
+    }
+
+    /// What Swift gets is the profile packages are checked against, in the
+    /// form the package tooling reads, with the parts the SDK serves.
+    #[test]
+    fn the_host_profile_crosses_as_json() {
+        let json = super::nsh_host_profile();
+        // SAFETY: a string from `nsh_host_profile`, freed below.
+        let text = unsafe { CStr::from_ptr(json) }.to_str().unwrap().to_owned();
+        // SAFETY: as above, not used afterwards.
+        unsafe { super::nsh_string_free(json) };
+        let profile: nsh_engine::package::HostProfile = serde_json::from_str(&text).unwrap();
+        assert_eq!(profile, crate::host_profile());
+        assert_eq!(profile.runtime, nsh_engine::package::RUNTIME_VERSION);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for key in ["runtime", "nshm", "parts"] {
+            assert!(value.get(key).is_some(), "{key}: {text}");
+        }
+        #[cfg(feature = "plot")]
+        assert!(profile.parts.contains("plot"), "{text}");
+    }
+
+    /// A bundle without an updater configuration loads as before: its own
+    /// code and the `assets` next to it.
+    #[test]
+    fn a_bundle_without_an_updater_config_runs_as_shipped() {
+        let dir = std::env::temp_dir().join(format!("nsh-embed-launch-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        let (bundle, assets) = super::launch(
+            nsh_engine::Bundle::source("1".into()),
+            &dir,
+            Some(&dir.join("support")),
+        );
+        assert_eq!(assets, dir.join("assets"));
+        assert!(bundle.updater_config.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bundle shipping `nsh-updater.json` goes through the packaged apps'
+    /// launcher, which hands the app its configuration (`nsh/updater`) and
+    /// runs it when nothing newer was downloaded.
+    #[test]
+    fn a_bundle_with_an_updater_config_runs_through_the_launcher() {
+        let dir = std::env::temp_dir().join(format!("nsh-embed-launch-ota-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        let config = br#"{"id":"com.example.embedded","version":"1.0.0","build":1}"#;
+        std::fs::write(dir.join("assets/nsh-updater.json"), config).unwrap();
+        let (bundle, assets) = super::launch(
+            nsh_engine::Bundle::source("1".into()),
+            &dir,
+            Some(&dir.join("support")),
+        );
+        assert_eq!(assets, dir.join("assets"));
+        assert_eq!(bundle.updater_config.as_deref(), Some(&config[..]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

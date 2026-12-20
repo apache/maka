@@ -18,7 +18,7 @@
  */
 use super::*;
 use regex::{Regex, RegexBuilder};
-use rusqlite::{ToSql, params, params_from_iter};
+use rusqlite::params;
 
 const FIND_BATCH: u32 = 64;
 /// Request-local verification work, shared across historical tree sections.
@@ -158,104 +158,19 @@ pub(crate) fn find_index(
                 && (input.include_internal || !seg.is_thinking)
         })
         .collect();
-    // Wide global postings cost more than walking a session's ordered rows.
-    let (skip_indexed, candidate_ids) = if input.after.is_none()
-        && let Some(expression) = terms::find_expression(&input.query, input.case_sensitive)
-    {
-        let mut statement = c.prepare_cached(
-            "SELECT rowid FROM agent_recall_terms WHERE agent_recall_terms MATCH ? LIMIT ?",
-        )?;
-        let raw_rowids = statement
-            .query_map(params![expression, FIND_BATCH + 1], |row| {
-                row.get::<_, i64>(0)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        if raw_rowids.is_empty() {
-            if unsealed.is_empty() {
-                check(stop)?;
-                return Ok((
-                    FindPage {
-                        matches: Vec::new(),
-                        next_after: None,
-                    },
-                    None,
-                ));
-            }
-            (true, None)
-        } else if raw_rowids.len() <= FIND_BATCH as usize {
-            let mut ids = Vec::new();
-            let mut block_ids = Vec::new();
-            for rowid in raw_rowids {
-                if rowid < 0 {
-                    ids.push(-rowid);
-                } else {
-                    block_ids.push(rowid);
-                }
-            }
-            if !block_ids.is_empty() {
-                let mut expand = c.prepare_cached(
-                    "SELECT id FROM agent_recall_messages INDEXED BY agent_recall_messages_block
-                     WHERE block_id IN (SELECT value FROM json_each(?1)) AND namespace_id = ?2",
-                )?;
-                let expanded = expand
-                    .query_map(params![serde_json::to_string(&block_ids)?, ns_id], |r| {
-                        r.get::<_, i64>(0)
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                ids.extend(expanded);
-            }
-            if ids.is_empty() {
-                if unsealed.is_empty() {
-                    check(stop)?;
-                    return Ok((
-                        FindPage {
-                            matches: Vec::new(),
-                            next_after: None,
-                        },
-                        None,
-                    ));
-                }
-                (true, None)
-            } else {
-                let extra =
-                    index::superseded_rows_for_targets(c, ns_id, &ids, cut.through_sequence)?;
-                ids.extend(extra);
-                ids.sort_unstable();
-                ids.dedup();
-                (false, Some(ids))
-            }
-        } else {
-            (false, None)
-        }
-    } else {
-        (false, None)
-    };
-    // Fetch headers before bodies, keeping one oversized source from multiplying
-    // memory with the next 64 sources. The first row may itself exceed the budget.
-    let headers = if skip_indexed {
-        Vec::new()
-    } else {
+    let headers = {
         let visible = if input.include_internal {
             ""
         } else {
             " AND d.internal=0"
         };
-        let source = if candidate_ids.is_some() {
-            "json_each(?7) candidate CROSS JOIN agent_recall_messages d ON d.id=candidate.value"
-        } else {
-            "agent_recall_messages d"
-        };
         let mut statement = c.prepare_cached(&format!(
-            r#"SELECT d.sequence,d.ordinal,COALESCE(d.body_ref_end-COALESCE(d.body_ref_start,0),d.body_bytes) FROM {source}
+            r#"SELECT d.sequence,d.ordinal,COALESCE(d.body_ref_end-COALESCE(d.body_ref_start,0),d.body_bytes) FROM agent_recall_messages d
              CROSS JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
              WHERE d.namespace_id=?1 AND d.sequence<=?2 AND (d.sequence,d.ordinal)>(?3,?4)
                AND h.admission_sequence>?5 AND (d.body_ref_sequence IS NULL OR d.body_ref_sequence>?2){visible} AND d.role<>'"compaction"'
              ORDER BY d.sequence,d.ordinal LIMIT ?6"#
         ))?;
-        let encoded = candidate_ids
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
         let bounds = params![
             ns_id,
             number(cut.through_sequence)?,
@@ -265,21 +180,13 @@ pub(crate) fn find_index(
             FIND_BATCH + 1
         ];
         statement
-            .query_map(
-                params_from_iter(
-                    bounds
-                        .iter()
-                        .copied()
-                        .chain(encoded.as_ref().map(|ids| ids as &dyn ToSql)),
-                ),
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            )?
+            .query_map(bounds, |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
             .collect::<Result<Vec<_>, _>>()?
     };
 
@@ -327,6 +234,7 @@ pub(crate) fn find_index(
     let mut statement = c.prepare_cached(
         "SELECT maka_content_text(body,body_encoding),maka_content_text(fields_json,fields_encoding),body_ref_sequence,body_ref_start,body_ref_end,block_id,block_slot FROM agent_recall_messages WHERE namespace_id=? AND sequence=? AND ordinal=?"
     )?;
+    let mut blocks = blocks::BlockReader::default();
     for entry in entries {
         check(stop)?;
         match entry {
@@ -351,7 +259,7 @@ pub(crate) fn find_index(
                 let (mut body, fields_json) = if let (Some(block_id), Some(block_slot)) =
                     (row.get::<_, Option<i64>>(5)?, row.get::<_, Option<i64>>(6)?)
                 {
-                    let slot = blocks::load_slot(c, block_id, block_slot)?;
+                    let slot = blocks.slot(c, block_id, block_slot)?;
                     (slot.body, slot.fields_json)
                 } else {
                     (row.get::<_, String>(0)?, row.get::<_, String>(1)?)
@@ -365,7 +273,15 @@ pub(crate) fn find_index(
                     if unsigned(ref_seq)? <= cut.through_sequence {
                         continue;
                     }
-                    body = index::resolve_body_ref(c, ns_id, seq, ref_seq, ref_start, ref_end)?;
+                    body = index::resolve_body_ref(
+                        c,
+                        ns_id,
+                        seq,
+                        ref_seq,
+                        ref_start,
+                        ref_end,
+                        &mut blocks,
+                    )?;
                 }
                 for span in fields {
                     if span.internal && !input.include_internal {

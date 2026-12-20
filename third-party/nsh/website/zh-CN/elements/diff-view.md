@@ -144,6 +144,92 @@ const files = signal<DiffFile[]>([]);
 <DiffView oldValue={before()} newValue={after()} ignoreWhitespace class="flex-1" />
 ```
 
+<a id="your-own-highlighting"></a>
+
+## 应用自己的高亮
+
+`decorations` 用应用自己的高亮器给任一侧文本中的范围着色：TextMate 或 VS Code 主题的颜色、语言服务器的语义记号、应用标出的某个符号。一个装饰就是 [`Editor`](./editor.md#decorations) 的装饰再加上 `side`：`"old"` 或 `"new"`，表示 `range` 按哪一侧的文本计算。行从 0 开始计，列按 UTF-16 码元计，和 JS 字符串及 `Editor` 一样。装饰的 `class` 和 `style` 设置范围内文本的样式；`lineClass` 和 `lineStyle` 设置它在这一侧所覆盖各行的样式，盖在改动底色之上、文本之下。`token` 按内置高亮给这类记号的颜色给文本着色（`comment`、`keyword`、`string`、`number`、`title`、`attr`、`built`、`deletion`）。`highlighting={false}` 关闭内置高亮器：文本不再解析，只由装饰着色。
+
+```tsx tabs
+import { DiffView, type DiffDecoration } from "nsh/base";
+
+// `highlight` 代表应用的高亮器：给出每个记号的行、列和颜色。
+function colored(side: "old" | "new", text: string): DiffDecoration[] {
+  return highlight(text).map((t) => ({
+    side,
+    range: { start: { line: t.line, column: t.start }, end: { line: t.line, column: t.end } },
+    style: { color: t.color },
+  }));
+}
+
+<DiffView
+  oldValue={OLD}
+  newValue={NEW}
+  highlighting={false}
+  decorations={[...colored("old", OLD), ...colored("new", NEW)]}
+  class="flex-1"
+/>
+```
+
+```rust tabs
+use nsh_base::{
+    DiffDecoration, DiffSide, diff_view,
+    editor::{EditorPosition, EditorRange},
+};
+use nsh_core::{element::StyleRefinement, prelude::*};
+
+const OLD: &str = "fn total(prices: &[u32]) -> u32 {\n    prices.iter().sum()\n}\n";
+const NEW: &str = "fn total(prices: &[u64]) -> u64 {\n    prices.iter().copied().sum()\n}\n";
+
+fn review() -> impl IntoElement {
+    // 新文本第一行的 `fn`，紫色。
+    let range = EditorRange::new(EditorPosition::new(0, 0), EditorPosition::new(0, 2));
+    let keyword = DiffDecoration::new(DiffSide::New, range)
+        .style(StyleRefinement::default().text_color(rgb(0xc678dd)));
+    diff_view()
+        .old_value(OLD)
+        .new_value(NEW)
+        .highlighting(false)
+        .decorations(vec![keyword])
+        .flex_1()
+}
+```
+
+- **重叠。** 装饰重叠时，最内层的那个优先：开始得晚的优先，其次是更短的，再其次是列表中靠后的。它的 `token` 生效，它的 class 和 style 盖在其他装饰之上。
+- **改动的单词**在装饰的颜色下保留底色（`wordAdded`、`wordDeleted`）。装饰的 `bg-*` 会盖住这层底色。
+- **统一布局。** 删除的行显示旧侧的装饰，其余各行显示新侧的装饰，因为未改动的行显示的是新文本。
+- **按行列，不按文字。** 折叠和展开行不影响装饰。文本变化后，装饰仍作用在新文本的同一行同一列上，所以换文本时请一并给出新文本的装饰。
+- **超出范围。** 超过行尾的列止于行尾，超过最后一行的范围不起作用。结束在后面某行第 0 列的范围止于前一行，和 `Editor` 相同。
+- **补丁。** 显示 `patch` 时，装饰用 `path` 指明文件（`files()` 给出的 `path`），`range` 按该文件的行计算：第 `n` 行就是行号为 `n + 1` 的那一行。视图只显示文件中各 hunk 的行，其他行上的装饰不起作用。补丁中没有 `path` 的装饰不起作用；显示两段文本时不读取 `path`。
+- **行的尺寸不变。** `DiffView` 按同一字体的列宽测量各行，所以装饰不设字体、不显示标签，也没有行号栏标记和概览标尺标记：`Editor` 装饰中的这些字段不在 `DiffDecoration` 里。
+
+<a id="decorating-the-lines-in-view"></a>
+
+### 只装饰视野中的行
+
+给长文件整个加装饰（两侧的每个 token）会得到一个长到无法传递的列表，所以应用改为只装饰视野中的行。`onVisibleRangeChange({ visibleRange })` 在视图完成布局时报告这些行，之后在它们变化时再报告：滚动、改变大小、切换布局、换了文本、展开或折叠了行或文件、一条批注完成了布局。滚动后视野中仍是同样的行时不报告。`visibleRange()` 给出同样的值。`DiffVisibleRange` 是 `{ old, new }`，每侧的行是若干段 `DiffVisibleLines`：`{ path?, start, end }`，即第 `start` 到第 `end` 行（都包含在内，从 0 开始）。只显示了一部分的行也算在内，前后不额外多给行。一段只包含连续的行：行之间有折叠的行、hunk 标题或文件标题时，就开始下一段，所以一段不会包含视图隐藏的行。显示 `patch` 时，一段的 `path` 指明它所在的文件，行号按该文件计算，与装饰相同。视图完成布局之前，两个列表都是空的。
+
+```tsx
+let decorations = signal<DiffDecoration[]>([]);
+
+// `colors(side, start, end)` 代表应用的高亮器：这些行的装饰。
+function decorate({ visibleRange }: { visibleRange: DiffVisibleRange }) {
+  decorations.set([
+    ...visibleRange.old.flatMap((run) => colors("old", run.start, run.end)),
+    ...visibleRange.new.flatMap((run) => colors("new", run.start, run.end)),
+  ]);
+}
+
+<DiffView
+  oldValue={OLD}
+  newValue={NEW}
+  highlighting={false}
+  decorations={decorations()}
+  onVisibleRangeChange={decorate}
+  class="flex-1"
+/>
+```
+
 <a id="collapsed-lines"></a>
 
 ## 折叠的行
@@ -226,13 +312,14 @@ function Proposal(props: { file: string; current: string; proposed: string; onAp
 
 ## 方法
 
-`ref={diff}` 提供视图的方法（`DiffViewRef`）。返回值的方法（`hunks()`、`stats()`）在 JS 中返回一个 `Promise`，所以要 `await` 它们：`const changes = await diff.hunks()`。要在界面上显示的统计数字，由 `onStatsChange` 在变化时报告。方法收到差异中没有的改动、分隔处或文件时什么也不改变，并在日志中记一条警告，写明方法和那个值。在视图首次布局之前（例如挂载时对 ref 的 effect 里）调用 `goToHunk` 和 `scrollToFile`，会在视图有了尺寸后直接滚动过去（不带动画）；以最后一次调用为准，`setScrollOffset` 会取消尚未执行的那次。
+`ref={diff}` 提供视图的方法（`DiffViewRef`）。返回值的方法（`hunks()`、`stats()`）在 JS 中返回一个 `Promise`，所以要 `await` 它们：`const changes = await diff.hunks()`。要在界面上显示的统计数字，由 `onStatsChange` 在变化时报告。方法收到差异中没有的改动、分隔处或文件时什么也不改变，并在日志中记一条警告，写明方法和那个值。在视图首次布局之前（例如挂载时对 ref 的 effect 里）调用 `goToHunk`、`scrollToFile` 和 `revealLine`，会在视图有了尺寸后直接滚动过去（不带动画）；以最后一次调用为准，`setScrollOffset` 会取消尚未执行的那次。
 
 | 方法 | 说明 |
 |---|---|
 | `hunks()` | `Promise<DiffHunk[]>`：所有改动，按顺序。 |
 | `stats()` | `Promise<DiffStats>`：`{ added, deleted, hunks }`，新增和删除的行数，以及改动的数量。 |
 | `goToHunk(index)` | 把第 `index` 处改动滚动到视野中，它的第一行在顶部。 |
+| `revealLine(side, line, options?)` | 把一侧第 `line` 行（从 0 开始）滚动到视野中，先展开遮住它的部分（见[显示某一行](#revealing-a-line)）。 |
 | `revertHunk(index)` | 把第 `index` 处改动的旧行放回新文本，并报告两段文本（`onChange`）。 |
 | `acceptHunk(index)` | 让第 `index` 处改动的新行成为旧文本的内容，并报告两段文本（`onChange`）。 |
 | `expand(gap, direction?, lines?)` | 显示分隔行 `gap` 隐藏的行：`"all"`（默认），或者 `lines` 行（默认 20 行），`"up"` 或 `"down"`。 |
@@ -253,6 +340,7 @@ function Proposal(props: { file: string; current: string; proposed: string; onAp
 | `hunkBounds()` | `Promise<DiffHunkBounds[]>`：每处改动在行中的位置，按顺序（见[概览标尺](#an-overview-ruler)）。 |
 | `scrollOffset()` | `Promise<Point>`：行滚动了多远（`x` 为 0）。 |
 | `setScrollOffset(offset)` | 立即把行滚动到 `offset.y`（最多滚到行的末尾），就像拖动的滑块跟随指针那样。 |
+| `visibleRange()` | `Promise<DiffVisibleRange>`：每侧在视野中的行（见[只装饰视野中的行](#decorating-the-lines-in-view)）。 |
 
 视图停在上次跳转到的改动时，`nextHunk()` 和 `previousHunk()` 从那处改动继续，否则从视图顶部算起，所以靠近末尾、无法滚动到顶部的改动也会被数到。上一处和下一处改动的按钮，以及来自 `onStatsChange` 的统计数字：
 
@@ -268,6 +356,44 @@ const stats = signal<DiffStats>({ added: 0, deleted: 0, hunks: 0 });
   <Button onPress={() => diff.nextHunk()}><Text>Next</Text></Button>
 </View>
 <DiffView ref={diff} oldValue={before()} newValue={after()} onStatsChange={(e) => stats.set(e.stats)} class="flex-1" />
+```
+
+<a id="revealing-a-line"></a>
+
+### 显示某一行
+
+`revealLine(side, line, options?)`（Rust 为 `reveal_line(side, line, Some(options))`）把旧文本或新文本的某一行带到视野中，就像应用的查找功能跳到各个匹配处那样。`line` 从 0 开始计数，与装饰的范围相同。`options` 是一个 `DiffRevealOptions`：
+
+- `vertical` 决定这一行在视口中的位置：`"nearest"`（默认）只在这一行没有完整显示时才滚动，并把它带到它越过的那一边；`"start"`、`"center"` 和 `"end"` 把它放在顶部、中间或底部，最多滚到行的尽头。这些值与视图的 `reveal` 相同。
+- `animated`（默认 `true`）让滚动带动画，与 `goToHunk` 一样。
+- `path` 指明这一行所在的 `patch` 文件（`files()` 给出的 `path`）。这时行号在该文件中计数：第 `n` 行就是编号为 `n + 1` 的那一行。补丁只显示各个 hunk 中的行，所以该文件的其他行不会被显示，没有 `path` 的行也不会。两段文本时不读取 `path`。
+
+这一行按照它布局后的位置放置：折行和它上方的批注都计算在内，它下方的批注不算作这一行的一部分。位于折叠的未改动行中的行会先显示出来：它所在的分隔行从较近的一端展开（第一处改动上方的分隔行向上展开，最后一处改动下方的分隔行向下展开，与按下它们时的展开方向相同），直到这一行连同它之外的 `contextLines` 行都显示出来。补丁中已折叠文件里的行会展开该文件（由 `onFileToggle` 报告）。超出该侧最后一行的行，或补丁中没有显示的行，什么也不改变，并在日志中记一条警告。
+
+```tsx tabs
+// 应用的查找：新文本一侧每个匹配所在的行，从 0 开始。
+let diff!: DiffViewRef;
+const matches = signal<number[]>([]);
+const current = signal(0);
+
+function show(index: number) {
+  current.set(index);
+  diff.revealLine("new", matches()[index], { vertical: "center" });
+}
+
+<DiffView ref={diff} oldValue={before()} newValue={after()} class="flex-1" />
+```
+
+```rust tabs
+use nsh_base::{DiffRevealOptions, DiffSide, DiffView, DiffViewApi};
+use nsh_core::prelude::*;
+
+fn show(diff: ComponentRef<DiffView>, line: u32) {
+    if let Some(api) = diff.api::<DiffViewApi>() {
+        let options = DiffRevealOptions::default().vertical(ScrollAlignment::Center);
+        api.reveal_line(DiffSide::New, line, Some(options));
+    }
+}
 ```
 
 ### 不挂载视图直接统计
@@ -529,6 +655,8 @@ const drafting = signal<DiffLineRange | null>(null);
 | `renderAnnotation` | `.render_annotation(..)` | `(annotation: DiffAnnotation) => JSX.Element` | | 在所在行的下方绘制一条批注。 |
 | `renderAddAnnotation` | `.render_add_annotation(..)` | `(range: DiffLineRange) => JSX.Element` | | 应用用来添加批注的控件，在指针所在行和最后一个选中行旁边。 |
 | `renderFileHeader` | `.render_file_header(..)` | `(file: DiffFile) => JSX.Element` | | 绘制补丁中每个文件的标题，高一行。 |
+| `decorations` | `.decorations(..)` | `DiffDecoration[]` | `[]` | 应用为任一侧文本设置样式的范围：`{ side, range, path?, class?, style?, token?, lineClass?, lineStyle? }`（[应用自己的高亮](#your-own-highlighting)）。 |
+| `highlighting` | `.highlighting(..)` | `boolean` | `true` | 内置的语法高亮；关闭后不解析文本（[应用自己的高亮](#your-own-highlighting)）。 |
 | `classes` | `.classes(..)` | `DiffViewClasses` | `{}` | 按部件的 Tailwind 类。 |
 | `styles` | `.styles(..)` | `DiffViewStyles` | `{}` | 按部件的内联样式，优先于类。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | | 视图的盒子。 |
@@ -546,6 +674,7 @@ const drafting = signal<DiffLineRange | null>(null);
 | `onFileToggle` | `.on_file_toggle(\|file: &DiffFile\| ..)` | 补丁中的一个文件被折叠或展开（通过它的标题或 ref）：`{ file }`，现在的 `DiffFile`。 |
 | `onScroll` | `.on_scroll(\|e: &DiffViewEvent\| ..)` | 行滚动了，或者行或视口的尺寸变了：`{ offset, contentSize, size }`，与 `Scroll` 的相同（Rust 中为 `DiffViewEvent::Scroll(offset, content_size, size)`）。视图完成布局时触发一次，之后其中任何一项变化时再触发。 |
 | `onHunkBoundsChange` | `.on_hunk_bounds_change(\|bounds: &Vec<DiffHunkBounds>\| ..)` | 改动在行中的位置变了：`{ hunkBounds }`，即 `hunkBounds()` 给出的列表。视图完成布局时触发一次，之后每当某处改动移动或改变大小时再触发，无论行的总高度是否变化，用于概览标尺的标记。 |
+| `onVisibleRangeChange` | `.on_visible_range_change(\|range: &DiffVisibleRange\| ..)` | 视野中的行变了：`{ visibleRange }`，即 `visibleRange()` 给出的值。视图完成布局时触发一次，之后每当滚动、改变大小或行的变化改变了这些行时再触发，同样的行不会报告两次。 |
 
 <a id="related"></a>
 

@@ -443,9 +443,12 @@ impl Directory {
             let rest =
                 gix::path::from_bstr(rest.as_bstr()).map_err(|_| error("files_invalid_path"))?;
             let full = dunce::canonicalize(home)?.join(rest);
-            let relative = full
-                .strip_prefix(&self.anchors[0].path)
-                .map_err(|_| error("files_invalid_path"))?;
+            let relative = crate::scoped::relative_to_captured(
+                &full,
+                &self.anchors[0].path,
+                &self.anchors[0].directory,
+            )
+            .ok_or_else(|| error("files_invalid_path"))?;
             if relative.as_os_str().is_empty() {
                 return Ok(None);
             }
@@ -778,5 +781,60 @@ fn to_verbatim_path(path: &Path) -> Option<PathBuf> {
             Some(out.into())
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_path_resolves_workspace_subpath_and_rejects_outside_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("Home");
+        let workspace = home.join("Desktop").join("Project");
+        let private_root = temp.path().join("private");
+        let control = temp.path().join("control");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::create_dir_all(&private_root).unwrap();
+        std::fs::create_dir_all(&control).unwrap();
+
+        let (canonical, observation) = crate::directory::capture(&workspace).unwrap();
+        let cancel = AtomicBool::new(false);
+        let dir = Directory::open(
+            &canonical,
+            &observation,
+            &private_root,
+            &control,
+            None,
+            None,
+            &cancel,
+        )
+        .unwrap();
+
+        let exact = WorkspacePath::from_bytes(b"~/Desktop/Project/src").unwrap();
+        assert_eq!(
+            dir.home_path(&exact, &home)
+                .unwrap()
+                .map(|p| String::from_utf8(p.bytes().unwrap()).unwrap()),
+            Some("src".to_owned())
+        );
+
+        let root_ref = WorkspacePath::from_bytes(b"~/Desktop/Project").unwrap();
+        assert_eq!(dir.home_path(&root_ref, &home).unwrap(), None);
+
+        let outside = WorkspacePath::from_bytes(b"~/Desktop").unwrap();
+        assert!(dir.home_path(&outside, &home).is_err());
+
+        #[cfg(windows)]
+        {
+            let mixed_case = WorkspacePath::from_bytes(b"~/desktop/project/src").unwrap();
+            assert_eq!(
+                dir.home_path(&mixed_case, &home)
+                    .unwrap()
+                    .map(|p| String::from_utf8(p.bytes().unwrap()).unwrap()),
+                Some("src".to_owned())
+            );
+        }
     }
 }

@@ -46253,6 +46253,13 @@ export const contracts: {
                 format: 'uint64',
                 minimum: 0,
               },
+              tool_before: {
+                description:
+                  'Continue the older tool-message scan at the returned exclusive row boundary.',
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
               limit: {
                 description:
                   'An explicit caller-selected result budget; omission retains all matching results.',
@@ -46290,6 +46297,11 @@ export const contracts: {
                 },
               },
               nextFactsAfter: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
+              nextToolBefore: {
                 type: ['integer', 'null'],
                 format: 'uint64',
                 minimum: 0,
@@ -75543,9 +75555,40 @@ export const contracts: {
                 format: 'uint64',
                 minimum: 0,
               },
+              link: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentRoomLink',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
             },
             additionalProperties: false,
             required: ['through', 'revision'],
+            $defs: {
+              AgentRoomLink: {
+                type: 'object',
+                properties: {
+                  kind: {
+                    $ref: '#/$defs/AgentRoomLinkKind',
+                  },
+                  rttMs: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'rttMs'],
+              },
+              AgentRoomLinkKind: {
+                type: 'string',
+                enum: ['direct', 'relay'],
+              },
+            },
           },
           resources: {},
         },

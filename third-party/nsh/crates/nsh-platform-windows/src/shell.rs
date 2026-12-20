@@ -23,8 +23,8 @@ use std::cell::Cell;
 
 use nsh_core::{
     desktop::{
-        Backdrop, CloseReason, ProgressState, ResizeEdge, TitleBarOptions, TitleBarStyle,
-        WindowAttributes, WindowControl, WindowFrameStyle, WindowKind, WindowLevel,
+        Backdrop, CloseReason, ProgressState, ResizeEdge, TitleBarControls, TitleBarOptions,
+        TitleBarStyle, WindowAttributes, WindowControl, WindowFrameStyle, WindowKind, WindowLevel,
         WindowPointerEvents, WindowProgress, WindowRequest,
     },
     geometry::{Edges, Points, Size},
@@ -177,8 +177,12 @@ impl Attrs {
 }
 
 /// The caption buttons a hidden title bar draws, from the right: close,
-/// maximize (when it can), minimize (when it can).
+/// maximize (when it can), minimize (when it can); none when the app draws
+/// its own (`controls: "app"`).
 pub(crate) fn caption_buttons(attrs: &Attrs) -> Vec<u32> {
+    if attrs.title_bar.controls == TitleBarControls::App {
+        return Vec::new();
+    }
     let mut buttons = vec![HTCLOSE];
     if attrs.can_maximize() {
         buttons.push(HTMAXBUTTON);
@@ -219,6 +223,27 @@ pub(crate) fn styles(kind: WindowKind, attrs: &Attrs, owned: bool) -> (u32, u32)
     };
     if attrs.resizable {
         style |= WS_THICKFRAME.0;
+    }
+    if attrs.frameless()
+        && attrs.shadow
+        && !attrs.transparent
+        && matches!(
+            kind,
+            WindowKind::Normal | WindowKind::Dialog | WindowKind::Panel
+        )
+    {
+        // DWM gives a window without a frame style no shadow, rounded
+        // corners or border. `WS_CAPTION` (not `WS_THICKFRAME`, which
+        // would let Snap resize it) keeps them; `WM_NCCALCSIZE` still
+        // makes the whole window client area, and the hit test and
+        // `SC_SIZE` keep it from being resized. Windows also animates
+        // only a captioned window as it is maximized, restored and
+        // minimized: a normal one is an overlapped window then, as one
+        // with a hidden title bar.
+        style |= WS_CAPTION.0;
+        if kind == WindowKind::Normal {
+            style &= !WS_POPUP.0;
+        }
     }
     if attrs.minimizable {
         style |= WS_MINIMIZEBOX.0;
@@ -554,6 +579,10 @@ pub(crate) struct Shell {
     /// The material is the zoomed one's ([`set_material`]): square
     /// corners, no border over the screen's edges.
     pub(crate) zoomed_material: Cell<bool>,
+    /// The system backdrop was set while the window was hidden: DWM keeps
+    /// an opaque fallback for it until it is set again on the shown window
+    /// ([`shown`]).
+    pub(crate) backdrop_hidden: Cell<bool>,
 }
 
 impl Shell {
@@ -574,6 +603,7 @@ impl Shell {
             closing: Cell::new(false),
             title_bar: Cell::new(None),
             zoomed_material: Cell::new(false),
+            backdrop_hidden: Cell::new(false),
         }
     }
 
@@ -639,6 +669,13 @@ pub(crate) fn shown(hwnd: HWND) {
     let attrs = shell.attrs();
     if attrs.progress.is_some() {
         set_progress(hwnd, attrs.progress);
+    }
+    if shell.backdrop_hidden.replace(false) && system_backdrop(attrs.backdrop) != Backdrop::None {
+        // A backdrop set (or tinted dark) on the hidden window shows as
+        // DWM's opaque gray fallback: the frame and backdrop set again on
+        // the shown window bring the live material (#6706).
+        crate::window::frame_changed(hwnd);
+        refresh_backdrop(hwnd);
     }
 }
 
@@ -938,6 +975,7 @@ fn set_material(hwnd: HWND, attrs: &Attrs) {
     let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
     if let Some(shell) = crate::window::shell(hwnd) {
         shell.zoomed_material.set(zoomed);
+        mark_hidden_backdrop(&shell, hwnd);
     }
 }
 
@@ -977,6 +1015,7 @@ fn refresh_backdrop(hwnd: HWND) {
     let Some(shell) = crate::window::shell(hwnd) else {
         return;
     };
+    mark_hidden_backdrop(&shell, hwnd);
     for kind in backdrop_refresh(system_backdrop(shell.attrs().backdrop)) {
         // SAFETY: an i32-sized attribute value; fails quietly where the
         // system lacks it.
@@ -989,6 +1028,22 @@ fn refresh_backdrop(hwnd: HWND) {
             )
         };
     }
+}
+
+/// Notes a system backdrop set on hidden window `hwnd`, for [`shown`].
+fn mark_hidden_backdrop(shell: &Shell, hwnd: HWND) {
+    // SAFETY: a plain query on a live window.
+    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    shell.backdrop_hidden.set(backdrop_needs_show(
+        system_backdrop(shell.attrs().backdrop),
+        visible,
+    ));
+}
+
+/// Whether a system backdrop `backdrop` set while the window is (or is
+/// not) `visible` has to be set again once it is shown.
+fn backdrop_needs_show(backdrop: Backdrop, visible: bool) -> bool {
+    !visible && backdrop != Backdrop::None
 }
 
 /// The `DWMWA_SYSTEMBACKDROP_TYPE` values that set system backdrop
@@ -1138,6 +1193,10 @@ fn request_attention(hwnd: HWND, critical: bool) {
         uCount: if critical { 0 } else { 3 },
         dwTimeout: 0,
     };
+    // A headless app has no taskbar button to flash.
+    if crate::headless::is_enabled() {
+        return;
+    }
     // SAFETY: a valid structure for a live window.
     let _ = unsafe { FlashWindowEx(&info) };
 }
@@ -1150,6 +1209,66 @@ mod tests {
     };
 
     use super::*;
+
+    /// A frameless window that cannot be resized keeps DWM's shadow,
+    /// corners and border (#6329): a frame style, yet all client area and
+    /// no resize border.
+    #[test]
+    fn a_frameless_fixed_window_keeps_its_shadow_and_stays_fixed() {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                GetClientRect, GetWindowRect, HTCLIENT, SW_SHOWNOACTIVATE, SendMessageW,
+                ShowWindow, WM_NCHITTEST,
+            },
+        };
+        let surface = Surface::new(Default::default());
+        let hwnd = crate::window::create(&surface, "NSH #6329", (360, 240), None, false).unwrap();
+        let mut diff = WindowAttributes::default();
+        diff.frame = Some(WindowFrameStyle::None);
+        diff.resizable = Some(false);
+        diff.shadow = Some(true);
+        apply(&surface, hwnd, &diff);
+        // SAFETY: plain calls and queries on the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // Kept open a while to look at (`NSH_TEST_HOLD_MS`).
+            if let Ok(ms) = std::env::var("NSH_TEST_HOLD_MS") {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+                };
+                let end = std::time::Instant::now()
+                    + std::time::Duration::from_millis(ms.parse().unwrap());
+                while std::time::Instant::now() < end {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            assert_ne!(style & WS_CAPTION.0, 0, "a frame style for the shadow");
+            assert_eq!(style & WS_THICKFRAME.0, 0, "no resize border");
+            let (mut outer, mut inner) = (RECT::default(), RECT::default());
+            let _ = GetWindowRect(hwnd, &mut outer);
+            let _ = GetClientRect(hwnd, &mut inner);
+            assert_eq!(outer.right - outer.left, inner.right, "no frame width");
+            assert_eq!(outer.bottom - outer.top, inner.bottom, "no caption");
+            // The edges and corners answer the client area: nothing resizes.
+            for (x, y) in [
+                (outer.left, outer.top),
+                (outer.right - 1, outer.bottom - 1),
+                (outer.left, (outer.top + outer.bottom) / 2),
+                ((outer.left + outer.right) / 2, outer.bottom - 1),
+            ] {
+                let at = LPARAM(((y as u16 as isize) << 16) | x as u16 as isize);
+                let code = SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(at)).0 as u32;
+                assert_eq!(code, HTCLIENT, "({x}, {y})");
+            }
+            let _ = DestroyWindow(hwnd);
+        }
+    }
 
     #[test]
     fn a_hidden_window_takes_and_leaves_the_topmost_levels() {
@@ -1215,6 +1334,20 @@ mod tests {
     }
 
     #[test]
+    fn a_frameless_normal_window_keeps_its_caption_for_the_animations() {
+        let mut attrs = Attrs::of_kind(WindowKind::Normal);
+        attrs.frame = WindowFrameStyle::None;
+        let (style, _) = styles(WindowKind::Normal, &attrs, false);
+        assert_eq!(style & WS_CAPTION.0, WS_CAPTION.0);
+        assert_eq!(style & WS_POPUP.0, 0);
+
+        attrs.transparent = true;
+        let (style, _) = styles(WindowKind::Normal, &attrs, false);
+        assert_ne!(style & WS_POPUP.0, 0, "see-through: no caption");
+        assert_eq!(style & WS_CAPTION.0, 0);
+    }
+
+    #[test]
     fn attributes_change_the_styles() {
         let mut attrs = Attrs::of_kind(WindowKind::Normal);
         let mut diff = WindowAttributes::default();
@@ -1223,6 +1356,20 @@ mod tests {
         let (style, _) = styles(WindowKind::Normal, &attrs, false);
         assert_eq!(style & (WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0), 0);
         assert_ne!(style & WS_MINIMIZEBOX.0, 0);
+
+        // Frameless and not resizable, with a shadow: a frame style for
+        // DWM's shadow, corners and border, but no resize border.
+        let mut diff = WindowAttributes::default();
+        diff.frame = Some(WindowFrameStyle::None);
+        attrs.merge(&diff);
+        let (style, _) = styles(WindowKind::Normal, &attrs, false);
+        assert_ne!(style & WS_CAPTION.0, 0, "keeps the shadow");
+        assert_eq!(style & WS_THICKFRAME.0, 0, "not resizable");
+        let mut diff = WindowAttributes::default();
+        diff.shadow = Some(false);
+        attrs.merge(&diff);
+        let (style, _) = styles(WindowKind::Normal, &attrs, false);
+        assert_eq!(style & (WS_CAPTION.0 | WS_THICKFRAME.0), 0, "bare");
 
         // An owned window asked into the taskbar.
         let mut dialog = Attrs::of_kind(WindowKind::Dialog);
@@ -1304,6 +1451,16 @@ mod tests {
                 [backdrop_type(Backdrop::None), backdrop_type(backdrop)]
             );
         }
+    }
+
+    #[test]
+    fn a_backdrop_set_while_hidden_is_set_again_when_shown() {
+        // #6706: a dark popover opened hidden showed DWM's opaque fallback.
+        for backdrop in [Backdrop::Window, Backdrop::Sidebar, Backdrop::Popover] {
+            assert!(backdrop_needs_show(backdrop, false));
+            assert!(!backdrop_needs_show(backdrop, true));
+        }
+        assert!(!backdrop_needs_show(Backdrop::None, false));
     }
 
     #[test]
@@ -1485,5 +1642,21 @@ mod tests {
             caption_buttons(&Attrs::default()),
             vec![HTCLOSE, HTMAXBUTTON, HTMINBUTTON]
         );
+    }
+
+    #[test]
+    fn app_drawn_controls_draw_no_caption_buttons() {
+        let shell = Shell::new(WindowKind::Normal);
+        let mut bar = TitleBarOptions::default();
+        bar.style = TitleBarStyle::Hidden;
+        bar.controls = TitleBarControls::App;
+        let mut diff = WindowAttributes::default();
+        diff.title_bar = Some(bar);
+        shell.merge(&diff);
+        let attrs = shell.attrs();
+        assert!(attrs.hidden_title_bar());
+        assert!(caption_buttons(&attrs).is_empty());
+        // The buttons' meaning stays: the app's own close still asks.
+        assert!(attrs.closable && attrs.minimizable && attrs.can_maximize());
     }
 }

@@ -85,13 +85,14 @@ pub trait ListLayout: Sized {
     /// Stays at the end of its content while it is within `threshold` of
     /// it, as the content grows or the viewport shrinks (a reply
     /// streaming into the last row, the keyboard showing); scrolled further
-    /// up, what is visible stays where it is (TS:
+    /// up, what is visible stays where it is. `None` disables
+    /// end-following (TS:
     /// `maintainVisibleContentPosition={{ autoscrollToBottomThreshold }}`).
     /// For lists that are not [`Self::inverted`], which keep their distance
     /// from the end anyway.
-    fn follow_end(self, threshold: impl IntoReactive<Points>) -> Self {
-        self.layout(threshold, |c, threshold: Points| {
-            c.follow_end = Some(threshold.0.max(0.0));
+    fn follow_end(self, threshold: impl IntoReactive<Option<Points>>) -> Self {
+        self.layout(threshold, |c, threshold: Option<Points>| {
+            c.follow_end = threshold.map(|t| t.0.max(0.0));
         })
     }
 
@@ -587,7 +588,7 @@ pub(crate) fn viewable_range(p: &EventPayload, first: &str, last: &str) -> Optio
     Some((get(first)?, get(last)?))
 }
 
-fn viewable(p: &EventPayload) -> Option<Cow<'_, ViewableItems>> {
+pub(crate) fn viewable(p: &EventPayload) -> Option<Cow<'_, ViewableItems>> {
     let range = |first, last| viewable_range(p, first, last).map(|(f, l)| (f as usize, l as usize));
     Some(Cow::Owned(ViewableItems {
         viewable: range("first", "last"),

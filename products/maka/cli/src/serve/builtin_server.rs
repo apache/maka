@@ -51,6 +51,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 const CONFIG_FILE: &str = "maka-server-builtin.json";
+const DEFAULT_BUILTIN_QUIC_PORT: u16 = 7842;
 pub(super) const STATE_SUBDIR: &str = "maka-server";
 const ADMIN_TOKEN_FILE: &str = "builtin-admin.token";
 
@@ -250,7 +251,10 @@ pub(super) async fn load_config(root: &Path) -> Result<BuiltinServerConfig, Host
             }
             Ok(config)
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BuiltinServerConfig::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BuiltinServerConfig {
+            quic_port: Some(DEFAULT_BUILTIN_QUIC_PORT),
+            ..BuiltinServerConfig::default()
+        }),
         Err(error) => Err(error.into()),
     }
 }
@@ -496,6 +500,78 @@ pub(super) fn validate_config(config: &mut BuiltinServerConfig) -> Result<(), St
     Ok(())
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+pub(super) fn is_own_relay_url(
+    config: &BuiltinServerConfig,
+    host_entries: &[(String, BuiltinServerAddressKind)],
+    url: &str,
+) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.port_or_known_default() != Some(config.relay_port) {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(|h| h.trim_matches(['[', ']'])) else {
+        return false;
+    };
+    if is_loopback_host(host) {
+        return true;
+    }
+    let matches_opt = |value: Option<&str>| {
+        value
+            .map(|item| item.trim().trim_matches(['[', ']']))
+            .is_some_and(|item| item.eq_ignore_ascii_case(host))
+    };
+    matches_opt(config.bind_ip.as_deref())
+        || matches_opt(config.advertise_host.as_deref())
+        || config.extra_hosts.iter().any(|item| {
+            item.trim()
+                .trim_matches(['[', ']'])
+                .eq_ignore_ascii_case(host)
+        })
+        || host_entries
+            .iter()
+            .any(|(entry, _)| entry.trim_matches(['[', ']']).eq_ignore_ascii_case(host))
+}
+
+pub(super) fn is_own_relay_with_addresses(
+    config: &BuiltinServerConfig,
+    addresses: &[BuiltinServerAddress],
+    detected: &[String],
+    url: &str,
+) -> bool {
+    let mut entries: Vec<(String, BuiltinServerAddressKind)> = addresses
+        .iter()
+        .map(|addr| (addr.host.clone(), addr.kind))
+        .collect();
+    entries.extend(
+        detected
+            .iter()
+            .map(|host| (host.clone(), BuiltinServerAddressKind::Lan)),
+    );
+    is_own_relay_url(config, &entries, url)
+}
+
+pub(super) async fn detected_network_addresses(config: &BuiltinServerConfig) -> Vec<String> {
+    if effective_bind_ip(config).is_ok_and(|ip| ip.is_unspecified()) {
+        tokio::task::spawn_blocking(detect_reachable_addresses)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|addr| addr.host)
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 pub(super) struct StartedBuiltin {
     pub(super) status: BuiltinServerStatus,
     pub(super) membership: Membership,
@@ -697,7 +773,28 @@ pub(super) async fn start(
         web_ui: config.web_enabled.then(embedded_web_assets),
         allow_insecure_http,
     };
-    let (server, ready) = MakaServer::bind_with_control_relays(options, relays).await?;
+    let mut own_host_entries = host_entries.clone();
+    own_host_entries.extend(
+        detected
+            .iter()
+            .map(|addr| (addr.host.clone(), BuiltinServerAddressKind::Lan)),
+    );
+    let control_relays: Vec<maka_remote_transport::Relay> = relays
+        .iter()
+        .filter(|relay| {
+            if is_own_relay_url(&config, &own_host_entries, relay.url()) {
+                log::warn!(
+                    "ignoring public relay {} because it points to the built-in Maka Server's own relay",
+                    relay.url()
+                );
+                false
+            } else {
+                true
+            }
+        })
+        .cloned()
+        .collect();
+    let (server, ready) = MakaServer::bind_with_control_relays(options, &control_relays).await?;
 
     // Connect the local Host over the server's loopback HTTP API listener (always bound on
     // 127.0.0.1:0 in HTTPS mode, or the local bind address in HTTP mode) so local sync survives
@@ -734,7 +831,7 @@ pub(super) async fn start(
         (ready.server_url.clone(), None, trust)
     };
 
-    let membership = match enroll_builtin_local(
+    let mut membership = match enroll_builtin_local(
         owner,
         identity,
         &server,
@@ -755,6 +852,7 @@ pub(super) async fn start(
             return Err(error);
         }
     };
+    membership.builtin_control_relays = control_relays;
 
     // Verify the local Host can reach the bound loopback API before committing configuration.
     let probe_result = match membership.client().await {
@@ -793,6 +891,13 @@ pub(super) async fn start(
         .collect();
     let has_relay_auth_token = config.relay_auth_token.is_some();
     let instance_id = uuid::Uuid::new_v4().to_string();
+    let mut config = config;
+    if let Some(addr) = ready.api_https_addr.or(ready.api_http_addr) {
+        config.api_port = addr.port();
+    }
+    if let Some(addr) = ready.relay_https_addr.or(ready.relay_http_addr) {
+        config.relay_port = addr.port();
+    }
     let status = BuiltinServerStatus {
         config,
         has_relay_auth_token,
@@ -1075,5 +1180,27 @@ mod tests {
         let entries = resolve_host_entries(&config, bind_ip, true, &[]);
         let hosts: Vec<&str> = entries.iter().map(|(h, _)| h.as_str()).collect();
         assert_eq!(hosts, vec!["proxy.maka.example"]);
+    }
+
+    #[tokio::test]
+    async fn load_config_defaults_quic_port_only_when_missing_on_disk() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let fresh = load_config(dir.path()).await.unwrap();
+        assert!(!fresh.enabled);
+        assert_eq!(fresh.quic_port, Some(DEFAULT_BUILTIN_QUIC_PORT));
+
+        let stopped_without_quic = BuiltinServerConfig {
+            enabled: false,
+            quic_port: None,
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.path().join(CONFIG_FILE),
+            serde_json::to_vec(&stopped_without_quic).unwrap(),
+        )
+        .unwrap();
+        let reloaded = load_config(dir.path()).await.unwrap();
+        assert!(!reloaded.enabled);
+        assert_eq!(reloaded.quic_port, None);
     }
 }

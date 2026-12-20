@@ -7,6 +7,7 @@ use rquickjs::{Ctx, Error, Module, Result, Value, object::Accessor, qjs};
 mod bounds;
 mod console;
 pub(crate) mod declarations;
+mod encoding;
 mod os;
 #[cfg(any(target_arch = "wasm32", test))]
 mod path;
@@ -136,31 +137,52 @@ fn init_buffer(cx: &Ctx<'_>) -> Result<()> {
         .map(|name| own_property(cx, name))
         .collect::<Result<_>>()?;
     quickjs_jit_stdlib::buffer::init(cx)?;
+    encoding::install(cx)?;
     bounds::guard_buffer(cx)?;
     // LLRT URL helper classes are registered once; public constructors remain NSH's.
     #[cfg(not(target_arch = "wasm32"))]
     quickjs_jit_stdlib::url::init(cx)?;
     for property in saved {
-        property.restore(cx)?;
+        property.restore()?;
     }
     Ok(())
 }
 
 /// A global's own property as it was: its descriptor (or none).
-struct OwnProperty {
+struct OwnProperty<'a, 'js> {
+    cx: &'a Ctx<'js>,
     atom: qjs::JSAtom,
     descriptor: Option<qjs::JSPropertyDescriptor>,
 }
 
+impl Drop for OwnProperty<'_, '_> {
+    fn drop(&mut self) {
+        let raw = self.cx.as_raw().as_ptr();
+        // SAFETY: `self.cx` is live; `self` owns the atom and any descriptor values.
+        unsafe {
+            if let Some(d) = self.descriptor.take() {
+                qjs::JS_FreeValue(raw, d.value);
+                qjs::JS_FreeValue(raw, d.getter);
+                qjs::JS_FreeValue(raw, d.setter);
+            }
+            qjs::JS_FreeAtom(raw, self.atom);
+        }
+    }
+}
+
 /// Global `name`'s own property, without calling its getter.
-fn own_property(cx: &Ctx<'_>, name: &'static str) -> Result<OwnProperty> {
+fn own_property<'a, 'js>(cx: &'a Ctx<'js>, name: &'static str) -> Result<OwnProperty<'a, 'js>> {
     let raw = cx.as_raw().as_ptr();
     let name = std::ffi::CString::new(name).expect("no NUL in a global's name");
     // SAFETY: a live context; the global and the descriptor's values are
-    // owned here (freed by `restore`).
+    // owned here (freed by `Drop`).
     unsafe {
         let global = qjs::JS_GetGlobalObject(raw);
         let atom = qjs::JS_NewAtom(raw, name.as_ptr());
+        if atom == qjs::JS_ATOM_NULL {
+            qjs::JS_FreeValue(raw, global);
+            return Err(Error::Exception);
+        }
         let mut descriptor = std::mem::zeroed::<qjs::JSPropertyDescriptor>();
         let found = qjs::JS_GetOwnProperty(raw, &mut descriptor, global, atom);
         qjs::JS_FreeValue(raw, global);
@@ -169,19 +191,19 @@ fn own_property(cx: &Ctx<'_>, name: &'static str) -> Result<OwnProperty> {
             return Err(Error::Exception);
         }
         Ok(OwnProperty {
+            cx,
             atom,
             descriptor: (found == 1).then_some(descriptor),
         })
     }
 }
 
-impl OwnProperty {
+impl OwnProperty<'_, '_> {
     /// Puts the property back as it was (deleting it when there was none).
-    fn restore(self, cx: &Ctx<'_>) -> Result<()> {
-        let raw = cx.as_raw().as_ptr();
-        // SAFETY: a live context; the descriptor's values and the atom are
-        // owned by `self` and freed here, after the definition took its own
-        // references.
+    fn restore(self) -> Result<()> {
+        let raw = self.cx.as_raw().as_ptr();
+        // SAFETY: a live context; `Drop` frees the descriptor's values and the
+        // atom after `JS_DefineProperty` took its own references.
         unsafe {
             let global = qjs::JS_GetGlobalObject(raw);
             let result = match self.descriptor {
@@ -196,7 +218,7 @@ impl OwnProperty {
                         & (qjs::JS_PROP_CONFIGURABLE
                             | qjs::JS_PROP_ENUMERABLE
                             | qjs::JS_PROP_WRITABLE) as i32;
-                    let r = qjs::JS_DefineProperty(
+                    qjs::JS_DefineProperty(
                         raw,
                         global,
                         self.atom,
@@ -204,15 +226,10 @@ impl OwnProperty {
                         d.getter,
                         d.setter,
                         flags | has | kind,
-                    );
-                    qjs::JS_FreeValue(raw, d.value);
-                    qjs::JS_FreeValue(raw, d.getter);
-                    qjs::JS_FreeValue(raw, d.setter);
-                    r
+                    )
                 }
                 None => qjs::JS_DeleteProperty(raw, global, self.atom, 0),
             };
-            qjs::JS_FreeAtom(raw, self.atom);
             qjs::JS_FreeValue(raw, global);
             if result < 0 {
                 Err(Error::Exception)

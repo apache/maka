@@ -55,6 +55,7 @@ downloads: verify off the UI thread, then run on it.
 ```java
 NshTrust trust = new NshTrust(new File(getFilesDir(), "nsh"));
 trust.addRoot(rootPublicKey);                    // root.pub from `nsh keygen`
+String profile = NshTrust.getHostProfile();      // JSON: send it where packages come from
 NshPackage pkg = trust.openPackage(downloaded);  // throws NshPackage.RefusedException
 runOnUiThread(() -> nsh.runPackage(pkg));
 ```

@@ -2326,7 +2326,14 @@ impl Input {
         // on a sink they would show over the editor's own drawing.
         let tint = match is_sink(&config) {
             true => Some(UIColor::clearColor()),
-            false => config.caret_color.or(config.selection_color).map(ui_color),
+            // The handles are drawn in it too: a selection color made
+            // opaque, as the other phones' handles (`handle_color`).
+            false => config
+                .caret_color
+                .or(config
+                    .selection_color
+                    .map(nsh_core::selection::handle_color))
+                .map(ui_color),
         };
         match &self.editor {
             Editor::Line(field) => {

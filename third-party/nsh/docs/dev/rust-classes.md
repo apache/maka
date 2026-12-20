@@ -212,8 +212,11 @@ For that, two choices of the first version change:
 ## What crosses
 
 - **Arguments and results** are the module functions' types (`JsValue`: numbers, `bool`, strings, `Option`, `Vec`,
-  `JsonValue`, `#[derive(JsObject)]` structs, `#[derive(PropEnum)]` enums), so classes and modules share one set of
-  conversions and TypeScript types (`Arg` and `Ret` over them); a trailing `Option` parameter is optional.
+  `BTreeMap<String, V>`, `HashMap<String, V>`, `JsonValue`, `#[derive(JsObject)]` structs, `#[derive(PropEnum)]`
+  enums), so classes and modules share one set of conversions and TypeScript types (`Arg` and `Ret` over them); a
+  trailing `Option` parameter is optional. `BTreeMap<String, V>` and `HashMap<String, V>` (`HashMap<String, V, S>`)
+  cross as `Record<string, V>`, a plain object: a returned `HashMap`'s key order is unspecified, while `BTreeMap`
+  gives sorted keys, except that JS always lists integer-like keys (`"2"`, `"10"`) first in numeric order.
   `Vec<u8>` is bytes: a `Uint8Array` (a `Buffer` too), copied in the call (`u8` is no `JsValue`, so it never
   overlaps the arrays); `SystemTime` is a `Date`. `#[prop(exact)]` on a `JsObject` struct refuses other own keys
   (options, where a typo must not pass), and `#[prop(skip_none)]` on an `Option` field leaves it out when `None`

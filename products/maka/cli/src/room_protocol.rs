@@ -43,7 +43,7 @@ use maka_remote_pairing::{
 };
 use maka_remote_transport::{
     PeerEndpoint, PeerStream, ROOM_ALPN, Result, RoomConnection, host::HostPeerTransport,
-    room_recv, room_recv_limited, room_send,
+    room_link_metrics, room_recv, room_recv_limited, room_send,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -715,11 +715,16 @@ impl RoomClient {
     }
 }
 
-pub struct View {
-    io: PeerStream,
+pub struct View<R = PeerStream> {
+    io: R,
     first: Option<Watermark>,
 }
-impl View {
+impl<R: tokio::io::AsyncRead + Unpin> View<R> {
+    #[cfg(test)]
+    pub(super) fn from_reader(io: R, first: Option<Watermark>) -> Self {
+        Self { io, first }
+    }
+
     pub async fn next(&mut self) -> Result<Watermark> {
         if let Some(first) = self.first.take() {
             return Ok(first);

@@ -219,52 +219,90 @@ type LocalReturnMeta = (i64, u64, String, usize, [u8; 32]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FtsMode {
     Immediate,
-    /// Defer `agent_recall_terms` writes to a single bulk `INSERT ... SELECT` after
+    /// Defer legacy FTS writes to a single bulk `INSERT ... SELECT` after
     /// message rows settle. Inside a migration `SAVEPOINT`, interleaving FTS5 writes
     /// with `INSERT ... ON CONFLICT` / `UPDATE` / `DELETE` forces SQLite's
     /// `fts5SavepointMethod` to flush and merge the FTS5 hash table on every row.
     Deferred,
 }
 
-/// Deferred `agent_recall_terms` FTS5 mutation collected inside a per-request
-/// savepoint and flushed once per outer commit batch outside all savepoints.
+pub(crate) struct Postings {
+    pub(super) id: i64,
+    ascii_fold: bool,
+    words: String,
+    grams: Option<String>,
+}
+
+impl Postings {
+    pub(super) fn new(id: i64, body: &str, conversation: bool) -> Self {
+        let folded = fold(body);
+        Self {
+            id,
+            ascii_fold: folded.eq_ignore_ascii_case(body),
+            words: terms::words(body),
+            grams: conversation.then(|| terms::grams(&folded)),
+        }
+    }
+
+    pub(super) fn insert_meta(&self, c: &Connection) -> Result<bool, StoreError> {
+        let inserted = c
+            .prepare_cached(
+                r#"INSERT INTO agent_recall_meta(id,ns_id,turn_seq,at,flags,block_id,block_slot)
+               SELECT id,namespace_id,(SELECT sequence FROM agent_recall_messages first
+                       WHERE first.namespace_id=d.namespace_id AND first.turn=d.turn
+                       ORDER BY sequence,ordinal LIMIT 1),at,
+                      CASE role WHEN '"tool_call"' THEN 1 WHEN '"tool_result"' THEN 2 ELSE 0 END
+                      + 4*(1-transcript_visible) + 8*?2,block_id,block_slot
+               FROM agent_recall_messages d WHERE id=?1 AND body_bytes>0 AND internal=0
+                 AND body_ref_sequence IS NULL AND role<>'"compaction"'
+               ON CONFLICT(id) DO NOTHING"#,
+            )?
+            .execute(params![self.id, self.ascii_fold])?;
+        Ok(inserted != 0)
+    }
+
+    pub(super) fn insert_terms(&self, c: &Connection) -> Result<(), StoreError> {
+        if !self.words.is_empty() {
+            c.prepare_cached("INSERT INTO agent_recall_word_terms(rowid,words) VALUES(?,?)")?
+                .execute(params![self.id, self.words])?;
+        }
+        if let Some(grams) = &self.grams {
+            c.prepare_cached("INSERT INTO agent_recall_conv_grams(rowid,grams) VALUES(?,?)")?
+                .execute(params![self.id, grams])?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) enum PendingFtsOp {
     Delete(i64),
-    Insert { rowid: i64, folded: String },
+    Insert(Postings),
     PackRun { namespace_id: i64, run: String },
 }
 
-fn fts_unsealed_rowid(c: &Connection, rowid: i64) -> Result<i64, StoreError> {
-    let has_blocks: bool = c
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_recall_blocks')",
-        )?
-        .query_row([], |r| r.get(0))?;
-    Ok(if has_blocks { -rowid } else { rowid })
+impl PendingFtsOp {
+    fn apply(&self, c: &Connection) -> Result<(), StoreError> {
+        match self {
+            Self::Delete(rowid) => {
+                c.prepare_cached("DELETE FROM agent_recall_meta WHERE id=?")?
+                    .execute([rowid])?;
+            }
+            Self::Insert(postings) => {
+                if postings.insert_meta(c)? {
+                    postings.insert_terms(c)?;
+                }
+            }
+            Self::PackRun { namespace_id, run } => {
+                blocks::pack_terminated_run(c, *namespace_id, run)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn flush_pending_fts(c: &Connection, ops: &mut Vec<PendingFtsOp>) -> Result<(), StoreError> {
-    if ops.is_empty() {
-        return Ok(());
-    }
     for op in ops.drain(..) {
-        match op {
-            PendingFtsOp::Delete(rowid) => {
-                let key = fts_unsealed_rowid(c, rowid)?;
-                c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?
-                    .execute([key])?;
-            }
-            PendingFtsOp::Insert { rowid, folded } => {
-                if !folded.is_empty() {
-                    let key = fts_unsealed_rowid(c, rowid)?;
-                    c.prepare_cached("INSERT INTO agent_recall_terms(rowid,grams) VALUES(?,?)")?
-                        .execute(params![key, terms::grams(&folded)])?;
-                }
-            }
-            PendingFtsOp::PackRun { namespace_id, run } => {
-                let _ = super::blocks::pack_terminated_run(c, namespace_id, &run)?;
-            }
-        }
+        op.apply(c)?;
     }
     Ok(())
 }
@@ -287,47 +325,11 @@ impl FtsSink<'_> {
         matches!(self, Self::Deferred)
     }
 
-    fn delete(&mut self, c: &Connection, rowid: i64) -> Result<(), StoreError> {
+    fn submit(&mut self, c: &Connection, op: PendingFtsOp) -> Result<(), StoreError> {
         match self {
-            Self::Immediate => {
-                let key = fts_unsealed_rowid(c, rowid)?;
-                c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?
-                    .execute([key])?;
-            }
+            Self::Immediate => op.apply(c)?,
             Self::Deferred => {}
-            Self::Collect(ops) => ops.push(PendingFtsOp::Delete(rowid)),
-        }
-        Ok(())
-    }
-
-    fn insert(&mut self, c: &Connection, rowid: i64, folded: String) -> Result<(), StoreError> {
-        if folded.is_empty() {
-            return Ok(());
-        }
-        match self {
-            Self::Immediate => {
-                let key = fts_unsealed_rowid(c, rowid)?;
-                c.prepare_cached("INSERT INTO agent_recall_terms(rowid,grams) VALUES(?,?)")?
-                    .execute(params![key, terms::grams(&folded)])?;
-            }
-            Self::Deferred => {}
-            Self::Collect(ops) => ops.push(PendingFtsOp::Insert { rowid, folded }),
-        }
-        Ok(())
-    }
-
-    fn pack_run(
-        &mut self,
-        c: &Connection,
-        namespace_id: i64,
-        run: String,
-    ) -> Result<(), StoreError> {
-        match self {
-            Self::Immediate => {
-                let _ = super::blocks::pack_terminated_run(c, namespace_id, &run)?;
-            }
-            Self::Deferred => {}
-            Self::Collect(ops) => ops.push(PendingFtsOp::PackRun { namespace_id, run }),
+            Self::Collect(ops) => ops.push(op),
         }
         Ok(())
     }
@@ -594,6 +596,7 @@ impl RebuildState {
             owner,
             session,
             message,
+            true,
             layout,
             &mut FtsSink::from_mode(self.fts_mode),
         )?;
@@ -958,7 +961,7 @@ fn supersede_completed_cell(
                            ref_end: usize,
                            fts: &mut FtsSink<'_>|
      -> Result<(), StoreError> {
-        fts.delete(c, row_id)?;
+        fts.submit(c, PendingFtsOp::Delete(row_id))?;
         let start_i64 = ref_start
             .map(|s| i64::try_from(s).map_err(|_| invalid("body_ref_start overflow")))
             .transpose()?;
@@ -1107,7 +1110,7 @@ fn clear_superseded_local_return(
                              loc_seq: u64,
                              fts: &mut FtsSink<'_>|
      -> Result<(), StoreError> {
-        fts.delete(c, row_id)?;
+        fts.submit(c, PendingFtsOp::Delete(row_id))?;
         match layout {
             MessageLayout::Current => {
                 c.prepare_cached(
@@ -1601,7 +1604,7 @@ fn seal_live_external_segments(
             }],
             origin: None,
         };
-        insert_raw(c, &spec.owner, &spec.session_id, message, layout, fts)?;
+        insert_raw(c, &spec.owner, &spec.session_id, message, true, layout, fts)?;
         match current_ns {
             Some(ns_id) => {
                 c.prepare_cached(
@@ -1651,6 +1654,7 @@ pub(crate) fn resolve_body_ref(
     ref_sequence: i64,
     ref_start: Option<i64>,
     ref_end: Option<i64>,
+    blocks: &mut blocks::BlockReader,
 ) -> Result<String, StoreError> {
     let end =
         usize::try_from(ref_end.ok_or_else(|| invalid("corrupt body_ref missing end offset"))?)
@@ -1672,7 +1676,7 @@ pub(crate) fn resolve_body_ref(
             .optional()?
             .ok_or_else(|| invalid("body_ref target row missing; explicit rebuild required"))?;
         let full: Vec<u8> = match (target.1, target.2) {
-            (Some(bid), Some(bslot)) => super::blocks::load_slot(c, bid, bslot)?.body.into_bytes(),
+            (Some(bid), Some(bslot)) => blocks.slot(c, bid, bslot)?.body.into_bytes(),
             _ => target.0,
         };
         let slice = full
@@ -1741,36 +1745,6 @@ pub(crate) fn resolve_body_ref(
         ));
     }
     Ok(scratch.body)
-}
-
-/// Given a sparse FTS5 candidate list, include any superseded row id within `<= max_sequence`
-/// whose explicit `body_ref_sequence` target matched FTS5 at `sequence > max_sequence`.
-pub(super) fn superseded_rows_for_targets(
-    c: &Connection,
-    ns_id: crate::namespace::NamespaceId,
-    target_ids: &[i64],
-    max_sequence: u64,
-) -> Result<Vec<i64>, StoreError> {
-    if target_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let encoded = serde_json::to_string(target_ids)?;
-    let mut stmt = c.prepare_cached(
-        "SELECT DISTINCT loc.id
-         FROM json_each(?1) candidate
-         CROSS JOIN agent_recall_messages target ON target.id = candidate.value
-         JOIN agent_recall_messages loc
-           ON loc.namespace_id = target.namespace_id
-          AND loc.body_ref_sequence = target.sequence
-         WHERE target.namespace_id = ?2 AND target.sequence > ?3
-           AND loc.sequence <= ?3",
-    )?;
-    let rows = stmt
-        .query_map(params![encoded, ns_id, number(max_sequence)?], |row| {
-            row.get::<_, i64>(0)
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
 }
 
 #[derive(Clone)]
@@ -2149,113 +2123,88 @@ fn encode_recall_inline(raw: &str) -> Result<(Vec<u8>, i64), StoreError> {
 pub(super) fn populate_all_fts_terms(c: &Connection) -> Result<(), StoreError> {
     use rusqlite::functions::FunctionFlags;
 
-    let has_body_encoding: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_recall_messages') WHERE name = 'body_encoding')",
-        [],
-        |r| r.get(0),
-    )?;
     const FN_NAME: &str = "maka_v59_recall_grams";
-    let (arity, insert_res) = if has_body_encoding {
-        c.create_scalar_function(
-            FN_NAME,
-            2,
-            FunctionFlags::SQLITE_UTF8
-                | FunctionFlags::SQLITE_DETERMINISTIC
-                | FunctionFlags::SQLITE_INNOCUOUS,
-            |ctx| {
-                let enc = ctx.get::<i64>(1)?;
-                let body = maka_event_log::content::decode_inline_text(ctx.get_raw(0), enc)
-                    .map_err(|err| {
-                        rusqlite::Error::UserFunctionError(Box::new(std::io::Error::other(
-                            err.to_string(),
-                        )))
-                    })?;
-                let folded = fold(&body);
-                Ok(terms::grams(&folded))
-            },
-        )?;
-        let has_blocks: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_recall_blocks')",
-            [],
-            |r| r.get(0),
-        )?;
-        let res = if has_blocks {
-            // Pack terminated runs into solid blocks + positive FTS5 entries, then index
-            // any remaining live unsealed rows under negative -id rowids.
-            let terminated: Vec<(i64, String)> = {
-                let mut stmt = c.prepare(
-                    "SELECT DISTINCT m.namespace_id, m.run
-                     FROM agent_recall_messages m
-                     JOIN agent_runs r ON r.run = m.run
-                     WHERE m.block_id IS NULL AND r.terminal IS NOT NULL",
-                )?;
-                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<rusqlite::Result<_>>()?
-            };
-            let mut pack_res = Ok(0usize);
-            for (ns_id, run) in terminated {
-                if let Err(err) = super::blocks::pack_terminated_run(c, ns_id, &run) {
-                    pack_res = Err(rusqlite::Error::UserFunctionError(Box::new(
-                        std::io::Error::other(err.to_string()),
-                    )));
-                    break;
-                }
-            }
-            pack_res.and_then(|_| {
-                c.execute(
-                    "INSERT INTO agent_recall_terms(rowid, grams)
-                     SELECT -id, maka_v59_recall_grams(body, body_encoding)
-                     FROM agent_recall_messages
-                     WHERE block_id IS NULL AND body_bytes > 0",
-                    [],
-                )
-            })
-        } else {
-            c.execute(
-                "INSERT INTO agent_recall_terms(rowid, grams)
-                 SELECT id, maka_v59_recall_grams(body, body_encoding)
-                 FROM agent_recall_messages
-                 WHERE body_bytes > 0",
-                [],
-            )
-        };
-        (2, res)
-    } else {
-        c.create_scalar_function(
-            FN_NAME,
-            1,
-            FunctionFlags::SQLITE_UTF8
-                | FunctionFlags::SQLITE_DETERMINISTIC
-                | FunctionFlags::SQLITE_INNOCUOUS,
-            |ctx| {
-                let body = ctx.get_raw(0).as_str()?;
-                let folded = fold(body);
-                Ok(terms::grams(&folded))
-            },
-        )?;
-        let res = c.execute(
-            "INSERT INTO agent_recall_terms(rowid, grams)
+    c.create_scalar_function(
+        FN_NAME,
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| {
+            let body = ctx.get_raw(0).as_str()?;
+            let folded = fold(body);
+            Ok(terms::grams(&folded))
+        },
+    )?;
+    let res = c.execute(
+        "INSERT INTO agent_recall_terms(rowid, grams)
              SELECT id, maka_v59_recall_grams(body)
              FROM agent_recall_messages
              WHERE body != ''",
-            [],
-        );
-        (1, res)
-    };
-    let remove_res = c.remove_function(FN_NAME, arity);
-    insert_res?;
+        [],
+    );
+    let remove_res = c.remove_function(FN_NAME, 1);
+    res?;
     remove_res?;
+    Ok(())
+}
+
+fn transcript_visible(fact: &Fact) -> bool {
+    match fact {
+        Fact::ModelInterrupted { .. } => false,
+        Fact::OperationObserved { reply, .. }
+        | Fact::Cell {
+            event: CellEvent::ChildObserved { reply, .. },
+        } => maka_agent_facts::operation::has_recorded_settlement(reply),
+        Fact::Cell { event } => matches!(
+            event,
+            CellEvent::ChildPrepared { .. }
+                | CellEvent::ChildRejected { .. }
+                | CellEvent::ChildResultRecorded { .. }
+                | CellEvent::LocalChildReturned { .. }
+        ),
+        _ => true,
+    }
+}
+
+pub(crate) fn migrate_transcript_visibility(c: &Connection) -> Result<(), StoreError> {
+    let mut source = c.prepare(
+        "SELECT d.id, maka_content_bytes(b.payload,b.encoding)
+         FROM agent_session_history h
+         JOIN agent_recall_messages d ON d.namespace_id=h.namespace_id AND d.sequence=h.sequence AND d.run=h.run
+         JOIN agent_facts f ON f.sequence=h.sequence
+         JOIN contents b ON b.id=f.body_content_id
+         WHERE h.kind='operation_observed' OR (h.kind='cell' AND h.tool_use_id IS NOT NULL AND NOT h.tool_start)
+         ORDER BY h.sequence",
+    )?;
+    let mut hide = c.prepare("UPDATE agent_recall_messages SET transcript_visible=0 WHERE id=?")?;
+    let mut rows = source.query([])?;
+    while let Some(row) = rows.next()? {
+        let recorded: RecordedFact = serde_json::from_slice(&row.get::<_, Vec<u8>>(1)?)?;
+        if !transcript_visible(&recorded.fact) {
+            hide.execute([row.get::<_, i64>(0)?])?;
+        }
+    }
     Ok(())
 }
 
 fn insert(
     c: &Connection,
     spec: &RunSpec,
+    fact: &RecordedFact,
     message: Message,
     layout: MessageLayout,
     fts: &mut FtsSink<'_>,
 ) -> Result<i64, StoreError> {
-    insert_raw(c, &spec.owner, &spec.session_id, message, layout, fts)
+    insert_raw(
+        c,
+        &spec.owner,
+        &spec.session_id,
+        message,
+        transcript_visible(&fact.fact),
+        layout,
+        fts,
+    )
 }
 
 fn insert_raw(
@@ -2263,6 +2212,7 @@ fn insert_raw(
     owner_val: &RunOwner,
     session_id: &str,
     mut message: Message,
+    transcript_visible: bool,
     layout: MessageLayout,
     fts: &mut FtsSink<'_>,
 ) -> Result<i64, StoreError> {
@@ -2285,7 +2235,7 @@ fn insert_raw(
         MessageLayout::Current => Some(crate::namespace::ensure_id(c, &owner, session_id)?),
         MessageLayout::LegacyV58OwnerSession | MessageLayout::LegacyV55Folded => None,
     };
-    let folded = if !fts.is_deferred() || layout == MessageLayout::LegacyV55Folded {
+    let folded = if layout == MessageLayout::LegacyV55Folded {
         fold(&message.body)
     } else {
         String::new()
@@ -2306,7 +2256,7 @@ fn insert_raw(
                 .optional()?,
         };
         if let Some(id) = previous {
-            fts.delete(c, id)?;
+            fts.submit(c, PendingFtsOp::Delete(id))?;
         }
     }
     let run = message.run.to_string();
@@ -2332,16 +2282,18 @@ fn insert_raw(
                      namespace_id,sequence,ordinal,run,turn,message,at,role,
                      body,body_encoding,body_bytes,
                      attachments,references_json,references_encoding,
-                     fields_json,fields_encoding,origin_json,internal
+                     fields_json,fields_encoding,origin_json,internal,transcript_visible
                  )
-                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(namespace_id,sequence,ordinal) DO UPDATE SET
                    message=excluded.message,
+                   block_id=NULL,block_slot=NULL,
                    body=excluded.body,body_encoding=excluded.body_encoding,body_bytes=excluded.body_bytes,
                    attachments=excluded.attachments,
                    references_json=excluded.references_json,references_encoding=excluded.references_encoding,
                    fields_json=excluded.fields_json,fields_encoding=excluded.fields_encoding,
-                   origin_json=excluded.origin_json,internal=excluded.internal
+                   origin_json=excluded.origin_json,internal=excluded.internal,
+                   transcript_visible=excluded.transcript_visible
                  RETURNING id",
             )?
             .query_row(
@@ -2364,6 +2316,7 @@ fn insert_raw(
                     fields_enc,
                     origin,
                     internal,
+                    transcript_visible,
                 ],
                 |r| r.get(0),
             )?
@@ -2431,7 +2384,17 @@ fn insert_raw(
                 |r| r.get(0),
             )?,
     };
-    fts.insert(c, id, folded)?;
+    if !fts.is_deferred()
+        && !internal
+        && message.role != Role::Compaction
+        && !message.body.is_empty()
+    {
+        let conversation = matches!(message.role, Role::User | Role::Assistant | Role::Failure);
+        fts.submit(
+            c,
+            PendingFtsOp::Insert(Postings::new(id, &message.body, conversation)),
+        )?;
+    }
     Ok(id)
 }
 
@@ -2489,6 +2452,7 @@ fn project(
 
     let mut fts = match pending_fts {
         Some(ops) => FtsSink::Collect(ops),
+        None if layout == MessageLayout::LegacyV55Folded => FtsSink::Deferred,
         None => FtsSink::from_mode(
             state
                 .as_deref()
@@ -2581,7 +2545,13 @@ fn project(
                         && let Some(ns_id) =
                             crate::namespace::find_owner_id(c, &spec.owner, &spec.session_id)?
                     {
-                        fts.pack_run(c, ns_id.as_i64(), fact.run.to_string())?;
+                        fts.submit(
+                            c,
+                            PendingFtsOp::PackRun {
+                                namespace_id: ns_id.as_i64(),
+                                run: fact.run.to_string(),
+                            },
+                        )?;
                     }
                 }
             }
@@ -2633,6 +2603,7 @@ fn project(
                         insert(
                             c,
                             spec,
+                            fact,
                             input_message(
                                 spec,
                                 fact,
@@ -2659,7 +2630,7 @@ fn project(
                                 spec.input.clone(),
                             );
                             indexed.origin = source.message.origin;
-                            insert(c, spec, indexed, layout, &mut fts)?;
+                            insert(c, spec, fact, indexed, layout, &mut fts)?;
                         }
                     }
                 }
@@ -2668,7 +2639,7 @@ fn project(
                     row.role = Role::User;
                     row.body = source;
                     row.references.push(spec.input.clone());
-                    insert(c, spec, row, layout, &mut fts)?;
+                    insert(c, spec, fact, row, layout, &mut fts)?;
                 }
                 RunInput::Continuation { .. }
                 | RunInput::CheckpointHandoff { .. }
@@ -2729,7 +2700,7 @@ fn project(
             })?;
             message.references.push(output.clone());
             let body_copy = message.body.clone();
-            insert(c, spec, message, layout, &mut fts)?;
+            insert(c, spec, fact, message, layout, &mut fts)?;
             if mode == ProjectionMode::CompactV58
                 && let Some((cell, cell_result_ref)) = completed_cell
             {
@@ -2787,7 +2758,7 @@ fn project(
                 .references
                 .extend(returned.artifacts.into_iter().map(|a| a.payload));
             let body_copy = message.body.clone();
-            let row_id = insert(c, spec, message, layout, &mut fts)?;
+            let row_id = insert(c, spec, fact, message, layout, &mut fts)?;
             if mode == ProjectionMode::CompactV58 {
                 if let Some((cell, digest)) = completed_cell {
                     supersede_completed_cell(
@@ -2850,7 +2821,7 @@ fn project(
                         layout,
                     )?;
                     let body_copy = message.body.clone();
-                    insert(c, spec, message, layout, &mut fts)?;
+                    insert(c, spec, fact, message, layout, &mut fts)?;
                     if mode == ProjectionMode::CompactV58
                         && let Some(digest) = completed_digest
                     {
@@ -2885,7 +2856,7 @@ fn project(
                         .references
                         .extend(returned.artifacts.into_iter().map(|a| a.payload));
                     let body_copy = message.body.clone();
-                    insert(c, spec, message, layout, &mut fts)?;
+                    insert(c, spec, fact, message, layout, &mut fts)?;
                     if mode == ProjectionMode::CompactV58 {
                         if let Some((cell, digest)) = completed_cell {
                             supersede_completed_cell(
@@ -3186,7 +3157,7 @@ fn project(
                         layout,
                     )?;
                     let body_len = message.body.len();
-                    let row_id = insert(c, spec, message, layout, &mut fts)?;
+                    let row_id = insert(c, spec, fact, message, layout, &mut fts)?;
                     if let Some(rebuild_state) = state {
                         rebuild_state.completed_cells.insert(
                             (fact.run, *cell, result.digest.clone()),
@@ -3274,7 +3245,7 @@ fn project(
             }
         }
     }
-    insert(c, spec, message, layout, &mut fts)?;
+    insert(c, spec, fact, message, layout, &mut fts)?;
     Ok(())
 }
 
@@ -3623,7 +3594,7 @@ fn index_sources_with_layout(
                     reference,
                 );
                 indexed.origin = message.message.origin;
-                insert(c, spec, indexed, layout, fts)?;
+                insert(c, spec, fact, indexed, layout, fts)?;
             }
         }
         return Ok(());
@@ -3673,7 +3644,7 @@ fn index_sources_with_layout(
                 reference,
             );
             indexed.origin = message.message.origin;
-            insert(c, spec, indexed, layout, fts)?;
+            insert(c, spec, fact, indexed, layout, fts)?;
         }
         if let Some(next) = page.next {
             after = Some(next);
@@ -3752,38 +3723,14 @@ pub(super) fn rebuild_session(
     match layout {
         MessageLayout::Current => {
             if let Some(ns_id) = crate::namespace::find_id(c, owner, session)? {
-                let has_blocks: bool = c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_recall_blocks')",
-                    [],
-                    |r| r.get(0),
+                c.execute(
+                    "DELETE FROM agent_recall_messages WHERE namespace_id=?",
+                    [ns_id],
                 )?;
-                if has_blocks {
-                    c.execute(
-                        "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT -id FROM agent_recall_messages WHERE namespace_id=? AND block_id IS NULL)",
-                        [ns_id],
-                    )?;
-                    c.execute(
-                        "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT id FROM agent_recall_blocks WHERE namespace_id=?)",
-                        [ns_id],
-                    )?;
-                    c.execute(
-                        "DELETE FROM agent_recall_messages WHERE namespace_id=?",
-                        [ns_id],
-                    )?;
-                    c.execute(
-                        "DELETE FROM agent_recall_blocks WHERE namespace_id=?",
-                        [ns_id],
-                    )?;
-                } else {
-                    c.execute(
-                        "DELETE FROM agent_recall_terms WHERE rowid IN(SELECT id FROM agent_recall_messages WHERE namespace_id=?)",
-                        [ns_id],
-                    )?;
-                    c.execute(
-                        "DELETE FROM agent_recall_messages WHERE namespace_id=?",
-                        [ns_id],
-                    )?;
-                }
+                c.execute(
+                    "DELETE FROM agent_recall_blocks WHERE namespace_id=?",
+                    [ns_id],
+                )?;
             }
         }
         MessageLayout::LegacyV58OwnerSession | MessageLayout::LegacyV55Folded => {
@@ -3842,9 +3789,13 @@ pub(super) fn rebuild_session_rows(
     if layout == MessageLayout::Current && current_ns.is_none() {
         return Ok(());
     }
-    let fts_mode = state
-        .as_deref()
-        .map_or(FtsMode::Immediate, RebuildState::fts_mode);
+    let fts_mode = if layout == MessageLayout::LegacyV55Folded {
+        FtsMode::Deferred
+    } else {
+        state
+            .as_deref()
+            .map_or(FtsMode::Immediate, RebuildState::fts_mode)
+    };
     let mut after = 0i64;
     let mut cached_spec: Option<(i64, RunSpec)> = None;
     loop {

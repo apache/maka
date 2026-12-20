@@ -1303,64 +1303,13 @@ fn commit_freeze_in_tx(
         return Ok(FreezeOutcome::SkippedBusy);
     }
 
-    // Preserve fact_id and transcript_only visibility on Recall rows before dropping hot
-    // agent_session_history so cross-session RecallStore::search reads archived sessions
-    // without thawing and matches live transcript_only semantics.
-    let freeze_recall_sql = format!(
-        "UPDATE agent_recall_messages
-         SET fact_id = COALESCE(fact_id, (
-                 SELECT h.fact_id FROM agent_session_history h
-                 WHERE h.namespace_id = agent_recall_messages.namespace_id
-                   AND h.sequence = agent_recall_messages.sequence
-                   AND h.run = agent_recall_messages.run
-             )),
-             transcript_visible = CASE WHEN EXISTS(
-                 SELECT 1 FROM agent_session_history h
-                 WHERE h.namespace_id = agent_recall_messages.namespace_id
-                   AND h.sequence = agent_recall_messages.sequence
-                   AND h.run = agent_recall_messages.run
-                   AND h.kind <> 'model_interrupted'{}
-             ) THEN 1 ELSE 0 END
-         WHERE namespace_id = ?1",
-        crate::session_history::source_tree::TRANSCRIPT_CELL_SQL
-    );
-    c.prepare_cached(&freeze_recall_sql)?.execute([ns_id])?;
-    let settlement_candidates: Vec<(i64, i64)> = {
-        let mut stmt = c.prepare_cached(
-            "SELECT d.id, d.sequence
-             FROM agent_recall_messages d
-             JOIN agent_session_history h
-               ON h.namespace_id = d.namespace_id AND h.sequence = d.sequence AND h.run = d.run
-             WHERE d.namespace_id = ?1
-               AND d.transcript_visible = 1
-               AND (
-                   h.kind = 'operation_observed'
-                   OR (
-                       h.kind = 'cell' AND NOT h.tool_start
-                       AND (
-                           SELECT json_extract(maka_content_text(b.payload, b.encoding), '$.fact.event.kind')
-                           FROM agent_facts f
-                           JOIN contents b ON b.id = f.body_content_id
-                           WHERE f.sequence = h.sequence
-                       ) = 'child_observed'
-                   )
-               )",
-        )?;
-        stmt.query_map([ns_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?
-    };
-    if !settlement_candidates.is_empty() {
-        let mut hide = c.prepare_cached(
-            "UPDATE agent_recall_messages SET transcript_visible = 0 WHERE id = ?1",
-        )?;
-        for (row_id, seq) in settlement_candidates {
-            if let Ok(seq_u64) = u64::try_from(seq)
-                && !crate::recall::query::operation_receipt_settled(c, seq_u64)?
-            {
-                hide.execute([row_id])?;
-            }
-        }
-    }
+    c.prepare_cached(
+        "UPDATE agent_recall_messages AS d SET fact_id=h.fact_id
+         FROM agent_session_history h
+         WHERE d.namespace_id=?1 AND h.namespace_id=d.namespace_id
+           AND h.sequence=d.sequence AND h.run=d.run AND d.fact_id IS NULL",
+    )?
+    .execute([ns_id])?;
 
     // Enqueue all content IDs referenced by these runs for deferred GC (shared blobs survive
     // because content_references still tracks other live runs, artifacts, and snapshots).

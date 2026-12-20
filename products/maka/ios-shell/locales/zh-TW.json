@@ -979,5 +979,7 @@
   "Leave Room": "退出房間",
   "Room owner": "房主",
   "Guest agent": "訪客助理",
-  "Guest": "訪客"
+  "Guest": "訪客",
+  "Direct": "直連",
+  "Relay": "中繼"
 }

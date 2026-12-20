@@ -225,6 +225,15 @@ impl Desktop {
         assert!(error.is_none(), "native UI failed: {error:?}");
     }
 
+    async fn next_event(&self) {
+        let wake = self.wake.notified();
+        if let Some(deadline) = self.platform.next_deadline() {
+            let _ = tokio::time::timeout_at(deadline.into(), wake).await;
+        } else {
+            wake.await;
+        }
+    }
+
     async fn until<T>(&self, stage: &str, mut read: impl FnMut() -> Option<T>) -> T {
         tokio::time::timeout(super::support::WAIT_TIMEOUT, async {
             loop {
@@ -233,9 +242,7 @@ impl Desktop {
                     return value;
                 }
                 tokio::task::yield_now().await;
-                // A key sent before focus lands is lost and produces no wake, so
-                // a read that sends keys has to run again on its own.
-                let _ = tokio::time::timeout(Duration::from_millis(50), self.wake.notified()).await;
+                self.next_event().await;
             }
         })
         .await
@@ -266,7 +273,7 @@ impl Desktop {
                 self.pump();
                 tokio::select! {
                     value = &mut future => return value,
-                    () = self.wake.notified() => {}
+                    () = self.next_event() => {}
                 }
             }
         })
@@ -726,17 +733,18 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     std::fs::create_dir_all(&nested_workspace).unwrap();
     let desktop = Desktop::open(&fixture, &fixture.address).await;
     desktop.new_draft().await;
-    desktop.attach(&path).await;
     desktop.type_text("UNSENT_LOCAL_ONLY").await;
+    desktop.key("right", false);
+    desktop.control("Send message").await;
+    desktop.attach(&path).await;
+    desktop.control("Send message").await;
     let (folders, mut requests) = tokio::sync::mpsc::channel(1);
     desktop.host.handle("workspace.chooseFolder", move |call| {
         folders.try_send(call).unwrap();
     });
     desktop.tab_out_of_composer().await;
     desktop.press("Choose composer workspace").await;
-    desktop.control("Choose another folder…").await;
-    desktop.key("end", false);
-    desktop.key("enter", false);
+    desktop.press("Choose another folder…").await;
     let request = desktop
         .wait("native folder picker was not requested", requests.recv())
         .await
@@ -746,6 +754,7 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     request.resolve(json!(nested_workspace));
     desktop.target_after(None).await;
     assert_eq!(desktop.copy_input().await, "UNSENT_LOCAL_ONLY");
+    desktop.key("right", false);
     desktop.tab_out_of_composer().await;
     desktop.press("Choose composer workspace").await;
     desktop

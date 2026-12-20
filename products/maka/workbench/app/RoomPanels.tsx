@@ -36,7 +36,9 @@ import { InteractionAction } from './InteractionComposer';
 import { ModalDialog, DialogHeader, DialogFooter } from './ModalDialog';
 import { tr } from './locale';
 import {
+  formatRoomLatency,
   formatRoomPreviewText,
+  type RoomLink,
   roomAvatarColor,
   roomAvatarInitial,
   roomDeliveryReasonKey,
@@ -140,8 +142,21 @@ function BreathingWaitingDot() {
 }
 
 /** Single-line header controls: overlapping member avatars, overlay Pins & Search popovers, and actions menu. */
+function roomLinkTone(link: RoomLink) {
+  if (link.rttMs <= 100) return C.success;
+  if (link.rttMs <= 250) return C.warning;
+  return C.danger;
+}
+
+function roomLinkLabel(link: RoomLink) {
+  const path = link.kind === 'direct' ? tr('Direct') : tr('Relay');
+  return `${path} · ${formatRoomLatency(link.rttMs)}`;
+}
+
 export function RoomHeaderControls(props: {
   guest?: boolean;
+  hostName?: string;
+  link?: () => RoomLink | null;
   sessionId: string;
   host: Host;
   members(): readonly AgentRoomMember[];
@@ -163,8 +178,55 @@ export function RoomHeaderControls(props: {
   const headerBtnSize = () => (touch || narrow() ? 34 : 26);
   const overflowCount = () => Math.max(0, activeMembers().length - 5);
 
+  const guestLink = () => (props.guest ? (props.link?.() ?? null) : null);
+
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+      <If when={guestLink()}>
+        {(link) => (
+          <Button
+            accessibilityLabel={
+              props.hostName
+                ? `${props.hostName} · ${roomLinkLabel(link())}`
+                : roomLinkLabel(link())
+            }
+            tooltip={textTooltip(() =>
+              props.hostName
+                ? `${props.hostName} · ${roomLinkLabel(link())}`
+                : roomLinkLabel(link()),
+            )}
+            onPress={props.onOpenMembers}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 5,
+              height: 22,
+              paddingHorizontal: 8,
+              marginRight: 4,
+              borderRadius: radius(PILL),
+              backgroundColor: C.surface,
+              borderWidth: lineWidth(),
+              borderColor: C.lineSoft,
+            }}
+            surface="filled"
+            fill={C.surface}
+            focusStyle={quietFocusStyle()}
+          >
+            <View
+              accessibilityElementsHidden
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: 3,
+                backgroundColor: roomLinkTone(link()),
+              }}
+            />
+            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              {narrow() ? formatRoomLatency(link().rttMs) : roomLinkLabel(link())}
+            </Text>
+          </Button>
+        )}
+      </If>
       {/* On narrow screens collapse avatar stack to a compact member count pill so the Room title stays readable */}
       <If
         when={narrow()}
@@ -873,6 +935,8 @@ export function RoomEmptySeating(props: {
 /** Modal for managing Room roster: add existing sessions, remove members, or add from a Role. */
 export function RoomMembersModal(props: {
   guest?: boolean;
+  hostName?: string;
+  link?: () => RoomLink | null;
   localOwner?: boolean;
   sessionId: string;
   workspacePath: string | undefined;
@@ -1062,6 +1126,42 @@ export function RoomMembersModal(props: {
     <ModalDialog size="form" dismissOnBackdrop onCancel={props.onClose}>
       <DialogHeader title={tr('Room members')} />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
+        <If when={props.guest && (props.hostName || props.link?.())}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              paddingHorizontal: 10,
+              paddingVertical: 7,
+              borderRadius: radius(8),
+              backgroundColor: C.raised,
+            }}
+          >
+            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              {props.hostName ? tr('Hosted by {name}', { name: props.hostName }) : tr('Connection')}
+            </Text>
+            <If when={props.link?.()}>
+              {(link) => (
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <View
+                    accessibilityElementsHidden
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: 3,
+                      backgroundColor: roomLinkTone(link()),
+                    }}
+                  />
+                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                    {roomLinkLabel(link())}
+                  </Text>
+                </View>
+              )}
+            </If>
+          </View>
+        </If>
         <If when={props.localOwner}>
           <RoomInvites
             members={props.members}

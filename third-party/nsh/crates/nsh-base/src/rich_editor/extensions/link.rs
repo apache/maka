@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::rich_editor::{
     commands::{BoxCommand, command, tiptap},
     extensions::history::is_history_transaction,
-    model::{Attrs, Fragment, MarkType, Node, Slice, utf16_len},
+    model::{Attrs, Fragment, Mark, MarkType, Node, Slice, utf16_len},
     state::{
         ClickEvent, EditorState, Plugin, PluginKey, PluginSpec, Transaction, TransactionOrigin,
     },
@@ -800,9 +800,11 @@ struct ClickLink {
     options: LinkOptions,
 }
 
+const CLICK_KEY: &str = "handleClickLink";
+
 impl PluginSpec for ClickLink {
     fn key(&self) -> PluginKey {
-        PluginKey::new("handleClickLink")
+        PluginKey::new(CLICK_KEY)
     }
 
     fn handle_click(
@@ -868,11 +870,7 @@ impl PluginSpec for ClickLink {
 
 /// The link mark of type `ty` at `pos` in `doc` and the range of the text
 /// it covers around `pos`.
-pub fn link_at(
-    doc: &Node,
-    pos: usize,
-    ty: &MarkType,
-) -> Option<(crate::rich_editor::model::Mark, usize, usize)> {
+pub fn link_at(doc: &Node, pos: usize, ty: &MarkType) -> Option<(Mark, usize, usize)> {
     let resolved = doc.resolve(pos).ok()?;
     let parent = resolved.parent();
     let start = resolved.start(resolved.depth);
@@ -884,6 +882,18 @@ pub fn link_at(
         .flat_map(|n| n.marks().iter())
         .find(|m| &m.ty == ty)?
         .clone();
+    let (from, to) = link_range_for_mark(parent, start, pos, &mark)?;
+    Some((mark, from, to))
+}
+
+/// The range of the contiguous children of `parent` around `pos` that carry
+/// `mark`. `start` is the position where `parent`'s content starts.
+fn link_range_for_mark(
+    parent: &Node,
+    start: usize,
+    pos: usize,
+    mark: &Mark,
+) -> Option<(usize, usize)> {
     // The children around `pos` carrying the same mark.
     let mut spans = Vec::new();
     let mut offset = start;
@@ -909,7 +919,60 @@ pub fn link_at(
         }
         to = *e;
     }
-    Some((mark, from, to))
+    Some((from, to))
+}
+
+/// The position to use for a press on a link at `pos`, when `contains` accepts
+/// the drawn range of the link after or before it. A press in the trailing
+/// half of a link's last glyph maps to the boundary after the link; when
+/// another link starts there, step back onto the last character or atom of
+/// the link before it so [`link_at`] opens that link.
+pub(crate) fn click_pos(
+    state: &EditorState,
+    pos: usize,
+    contains: impl Fn(usize, usize) -> bool,
+) -> Option<usize> {
+    let Some(options) = link_options(state) else {
+        return Some(pos);
+    };
+    let ty = state.schema().mark_type(&options.mark)?;
+    let resolved = state.doc().resolve(pos).ok()?;
+    let parent = resolved.parent();
+    let start = resolved.start(resolved.depth);
+    let after = resolved.node_after();
+    let before = resolved.node_before();
+    let after_mark = after
+        .as_ref()
+        .and_then(|node| node.marks().iter().find(|mark| mark.ty == ty));
+    if let Some((from, to)) =
+        after_mark.and_then(|mark| link_range_for_mark(parent, start, pos, mark))
+        && contains(from, to)
+    {
+        return Some(pos);
+    }
+    let before = before.as_ref()?;
+    let before_mark = before
+        .marks()
+        .iter()
+        .find(|mark| mark.ty == ty)
+        .filter(|mark| after_mark != Some(*mark))?;
+    let (from, to) = link_range_for_mark(parent, start, pos, before_mark)?;
+    if !contains(from, to) {
+        return None;
+    }
+    if after_mark.is_none() {
+        return Some(pos);
+    }
+    let step = before
+        .text()
+        .and_then(|text| text.chars().next_back())
+        .map_or(before.node_size(), char::len_utf16);
+    pos.checked_sub(step)
+}
+
+/// Whether `plugin` is the link click handler installed by [`link`].
+pub(crate) fn is_click_plugin(plugin: &Plugin) -> bool {
+    plugin.key().name() == CLICK_KEY
 }
 
 /// The key of the plugin keeping the link options in the state, where the

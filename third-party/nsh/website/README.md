@@ -102,15 +102,16 @@ demo: guide-getting-started     # optional; a demo from demos/<name>.tsx
 
 - **Quote values that contain `: `** (a colon and a space), or YAML fails to
   parse the file and the build stops. `bun run test` names such files.
-- **Sidebar order**: `index` first, then by `order` (missing = 999), then
+- **Sidebar order**: `index` first, then by `group` (the order of `GROUPS` in
+  `src/lib/docs-taxonomy.ts`), then by integer `order` (missing = 999), then
   alphabetically by title. Chinese pages sort by their English counterpart,
   so both locales list pages in the same order; the Chinese labels are the
   Chinese titles. A Chinese page keeps the same `order`, `group` and `demo`
   as its English page (`tests/content.test.ts`).
-- **Groups**: a section's pages can be listed under group headings
-  (`group:`, a key of `GROUPS` in `src/lib/sections.ts`; the Guide uses
-  them). A group is a run of consecutive pages, so keep a group's `order`
-  values together.
+- **Groups**: a section's pages are listed under group headings (`group:`, a
+  key of `GROUPS` in `src/lib/docs-taxonomy.ts`; both the Docs sidebar and
+  `/llms.txt` share this taxonomy). Give each page in `docs/` an explicit
+  group and unique integer `order` (steps of 10 within its group).
 - **Elements** list the primitives (`group: primitives`), then the base
   components (`group: base`), as the gallery's Elements does. A primitive
   takes an `order` (steps of 10, from the simplest); a base component takes
@@ -144,11 +145,19 @@ demo: guide-getting-started     # optional; a demo from demos/<name>.tsx
   ```
   ````
 
-  The `.md` endpoints and `llms-full.txt` print the fences as plain
-  consecutive blocks (`src/lib/remark-code-tabs.js`).
+  A tab that is not a language names itself with `tab="…"`, as the ways
+  to install on the Installation page (`sh tabs tab="Homebrew"`). Named
+  tabs take their label's width and are not remembered.
 
-Each page is also served as Markdown at its URL plus `.md`; `/llms.txt`
-lists every page and `/llms-full.txt` holds all English pages.
+  The `.md` endpoints and `llms-full.txt` print the fences as plain
+  consecutive blocks, a named one under its name in bold
+  (`src/lib/remark-code-tabs.js`).
+
+Each page is also served as clean Markdown at its URL plus `.md` (HTML wrappers
+stripped, `<details>` unwrapped so single-page fetches stay self-contained);
+`/llms.txt` lists every page grouped by the same sidebar taxonomy and
+`/llms-full.txt` holds all English pages in reading order with compact
+`data-llms-summary` folding.
 
 ## Deployment
 

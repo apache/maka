@@ -143,6 +143,16 @@ fn OptionsHarness() -> impl IntoElement {
         .child(button("blink").on_press(move || blink.update(|v| *v = !*v)))
         .child(button("move").on_press(move || api().write_bytes(b"\x1b[C")))
         .child(button("query").on_press(move || api().write_bytes(b"\x1b[6n")))
+        .child(button("launch").on_press(move || {
+            let term = api();
+            term.write_bytes(b"$ pwd\r\n/work\r\n$ hx main.rs\r\n");
+            term.write_bytes(b"\x1b[?1049h\x1b[Hmain.rs\r\nfn ");
+            term.write_bytes(b"\x1b[>1u\x1b[=1;1umain() {}");
+            term.write_bytes(b"\x1b[?2;1;0S\x1b[>6n\x1b[=6n\x1b[6n");
+        }))
+        .child(button("quit").on_press(move || {
+            api().write_bytes(b"\x1b[?1049l\x1b[<u$ ls\x1b[6n");
+        }))
         .child(button("history").on_press(move || {
             api().write((0..30).map(|i| format!("line{i}\r\n")).collect());
         }))
@@ -174,6 +184,25 @@ fn start_options() -> Headless {
     let mut app = Headless::start(config).unwrap();
     app.wait_for("id:open").unwrap();
     app
+}
+
+#[test]
+fn full_screen_program_queries_preserve_the_display_and_shell_prompt() {
+    let mut app = start_options();
+    app.press("id:open").unwrap();
+    app.press("id:launch").unwrap();
+    app.wait_for("text:fn main() {}").unwrap();
+    assert!(app.shows("main.rs"));
+    assert!(!app.shows("$ hx main.rs"));
+    assert!(app.shows("Sent [<ESC>[2;13R]"));
+
+    app.press("id:quit").unwrap();
+    app.wait_for("text:$ ls").unwrap();
+    assert!(app.shows("$ pwd"));
+    assert!(app.shows("/work"));
+    assert!(app.shows("$ hx main.rs"));
+    assert!(!app.shows("fn main() {}"));
+    assert!(app.shows("Sent [<ESC>[2;13R<ESC>[4;5R]"));
 }
 
 #[test]

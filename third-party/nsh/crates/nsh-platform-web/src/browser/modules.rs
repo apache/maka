@@ -53,7 +53,14 @@ impl Modules {
                 let first = new(format!("m\0{specifier}\0{}", spec.name));
                 let mut functions = Vec::new();
                 for f in &spec.functions {
-                    if !new(format!("f\0{specifier}\0{}\0{}", spec.name, f.name)) {
+                    let kind = if f.getter {
+                        "get"
+                    } else if f.setter {
+                        "set"
+                    } else {
+                        "fn"
+                    };
+                    if !new(format!("f\0{specifier}\0{}\0{}\0{kind}", spec.name, f.name)) {
                         continue;
                     }
                     let id = {
@@ -66,6 +73,7 @@ impl Modules {
                     function.set("id", &Value::number(id as f64))?;
                     function.set("name", &Value::string(f.name)?)?;
                     function.set("getter", &Value(if f.getter { 3 } else { 2 }))?;
+                    function.set("setter", &Value(if f.setter { 3 } else { 2 }))?;
                     function.set("promise", &Value(if f.promises() { 3 } else { 2 }))?;
                     functions.push(function);
                 }

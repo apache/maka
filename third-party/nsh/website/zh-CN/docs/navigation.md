@@ -1,8 +1,8 @@
 ---
 title: 导航
 description: 用 createNavStack、NavStack 和 NavPage 构建原生导航栈，各平台的标题栏，用 popOnBack 把用户留在当前页面，对话框，以及 Android 返回键。
-order: 41
-group: ui
+order: 40
+group: interaction
 ---
 
 # 导航
@@ -258,7 +258,7 @@ pub fn routes() -> Signal<Routes> {
 | `ios={{ headerRightSystemItem }}` | `"add" \| "done" \| "close" \| "edit" \| "compose" \| "search" \| "share" \| "trash" \| "save" \| "cancel"` | | iOS：在标题栏末尾显示 UIKit 自带的按钮（系统的外观、图标或文字），代替 `headerRight` 的视图；按下它就是按下 `headerRight` 里第一个可按的视图，所以那里要放一个。Android 照常显示 `headerRight`。 |
 | `ios={{ headerLeftSystemItem }}` | 同 `headerRightSystemItem` | | iOS：同上，放在标题栏开头，按下即按下 `headerLeft`。 |
 | `ios={{ headerRightSymbol }}` | `string` | | iOS：在标题栏末尾显示 UIKit 自带的按钮，图标是该名称的 SF Symbol（如 `"slider.horizontal.3"`），代替 `headerRight` 的视图；按下它就是按下 `headerRight` 里第一个可按的视图，VoiceOver 读的也是那个视图的标签。`headerRightSystemItem` 优先；SF Symbols 里没有的名称照常显示 `headerRight`。Android 照常显示 `headerRight`。 |
-| `ios={{ zoomTransition }}` | `string` | | iOS 18 及以上：页面从下层页面里带这个 `sharedElement` / `sharedBounds` 键的视图放大进入，返回时缩回到它，与 UIKit 的 `preferredTransition = .zoom` 相同；滑动返回和捏合都跟手。没有正在显示的对应视图、更早的 iOS 和其他平台上，页面按 `animation` 转场。 |
+| `ios={{ zoomTransition }}` | `string` | | iOS 18 及以上：页面从下层页面里、在页面的 `sharedScope` 中带这个 `sharedElement` / `sharedBounds` 键的视图放大进入，返回时缩回到它，与 UIKit 的 `preferredTransition = .zoom` 相同；滑动返回和捏合都跟手。没有正在显示的对应视图、更早的 iOS 和其他平台上，页面按 `animation` 转场。 |
 | `ios={{ headerLeftSymbol }}` | `string` | | iOS：同上，放在标题栏开头，按下即按下 `headerLeft`。 |
 | `ios={{ headerRightItems }}` | `HeaderItem[]` | | iOS：在标题栏末尾显示多个 UIKit 按钮（第一个在最右侧）。每个按钮展示 `systemItem`、`symbol` 或 `label` 之一（没有系统项和图标时，`label` 是按钮标题；否则是 VoiceOver 标签）；`symbol` 按钮可再加 `title`，显示在同一个按钮里图标的后面（没设 `label` 时 VoiceOver 读它）。iOS 26 起相邻按钮共用一块玻璃胶囊；`sharesBackground: false` 让按钮单独一块（更早的 iOS 忽略它）。`badge` 是按钮角上的角标：一段文字，例如 `"3"` 或 `"New"`，或者 `""` 表示没有文字的角标，即一个小圆点；不设置（默认）则不显示（iOS 26 起；更早的版本在 SF Symbols 有对应角标变体时，让图标按钮显示该变体，例如 `bell` 显示 `bell.badge`，角标为红色，其他按钮不显示角标）。可设可选的 `key`（更新时保持同一个 `UIBarButtonItem`；也是它的无障碍标识，测试用 `id:<key>` 按它）、`disabled`、`onPress`（没有菜单时）和 `menu`（`nsh/desktop` 的 [`MenuItem`](../modules/nsh-desktop.md#menu-items)：`onSelect`、`destructive`、`inline`、`symbol`）。非空列表优先于 `headerRightSystemItem` / `headerRightSymbol`，且不把 `headerRight` 的视图放进 iOS 标题栏（Android、桌面和 Web 仍用 `headerRight` 作后备）。空列表表示未设置。 |
 | `ios={{ headerLeftItems }}` | `HeaderItem[]` | | iOS：同上，在标题栏开头（第一个在最左侧，有返回按钮时排在它后面）；非空列表优先于 `headerLeftSystemItem` / `headerLeftSymbol`，且不把 `headerLeft` 的视图放进 iOS 标题栏。 |
@@ -267,7 +267,7 @@ pub fn routes() -> Signal<Routes> {
 | `headerBackTitle` | `string` | | 返回到本页面的返回按钮上的文字（iOS；Android 的向上箭头把它读给屏幕阅读器）。 |
 | `animation` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | 页面进入和离开的方式。 |
 | `statusBar` | `{ foreground?, hidden?, animated? }` | | iOS 和 Android：页面在最上层时的状态栏（[状态栏](../modules/nsh-base.md#status-bar)）。 |
-| `popOnSwipe` | `boolean` | `true` | 交互式返回手势（iOS 侧滑返回、Android 预测性返回）会返回。返回按钮无论如何都会返回。 |
+| `popOnSwipe` | `boolean` | `true` | 交互式返回手势（iOS 侧滑返回、Android 预测性返回）会返回，页面跟随手指（见[跟随返回手势](#跟随返回手势)）。返回按钮无论如何都会返回。 |
 | `popOnBack` | `boolean` | `true` | 每一种返回方式都会弹出页面：返回按钮、Android 返回键、桌面的返回键、浏览器的返回按钮和侧滑。 |
 | `onBackPress` | `() => void` | | 用户在页面上按了返回，无论 `popOnBack` 是否让它弹出。 |
 | `onDismiss` | `() => void` | | 用户弹出了页面；路由已被移除。 |
@@ -301,6 +301,8 @@ pub fn routes() -> Signal<Routes> {
   }}
 />
 ```
+
+在 TSX 里，菜单展开后，即使你更新或清空了 `headerLeftItems` 或 `headerRightItems`，用户选中菜单项时仍会调用原来那个菜单项的 `onSelect`。页面销毁后，尚未送达的选择不会再触发回调。
 
 在 Rust 里用 `nsh_core::element::header::HeaderItem` 和 `nsh_core::element::desktop::MenuItem` 构建同样的列表：
 
@@ -710,7 +712,11 @@ pub fn editor() -> impl IntoElement {
 
 ### 跟随返回手势
 
-在 Android 14 及更高版本上，返回手势会在手指移动时报告进度（预测性返回）。应用自己移动的视图，例如抽屉或底部面板，可以跟随它：Rust
+在 Android 14 及更高版本上，返回手势会在手指移动时报告进度（预测性返回）。导航栈自己跟随它：顶层页面随手指滑出一段距离；
+设了 `animation="fade"` 或 `"shared"` 的页面则随手指淡出，`"shared"` 页面的共享元素同时移回它们来自的视图
+（见[共享元素转场](../elements/nav-stack.md#共享元素转场)）。松手后弹出从手指停下的位置继续完成；取消则让页面回到原处。
+
+应用自己移动的视图，例如抽屉或底部面板，也可以跟随它：Rust
 中用 `on_back_progress`，TSX 中用 `BackHandler.on("progress", listener)`。每一步带有 `phase`（`start`、`move`、`end`、
 `cancel`）、从 0 到 1 的 `progress`，以及滑动开始的屏幕边缘 `edge`（`left` 或 `right`）。`end` 之后紧接着是返回操作，你的返回监听器像上面那样收到它；
 `cancel` 之后把视图放回原处。注册了进度监听器时，导航栈把手势交给应用，不再预览弹出；对话框接管的手势不会报告。和返回监听器一样，只在视图打开时监听：

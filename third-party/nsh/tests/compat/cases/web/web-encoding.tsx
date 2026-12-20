@@ -3,6 +3,7 @@
 // (forgiving base64). Each check is a line `<name>=<result>` its script
 // expects.
 import { Text, View, signal } from "nsh";
+import { Buffer } from "buffer";
 
 const out: string[] = [];
 const lines = signal<string[]>([]);
@@ -74,6 +75,10 @@ async function run() {
   await check("dec.unknownLabel", () => new TextDecoder("x-nope"));
   await check("dec.utf16le", () => new TextDecoder("utf-16le").decode(new Uint8Array([0x68, 0, 0x69, 0])));
   await check("dec.utf16be", () => new TextDecoder("utf-16be").decode(new Uint8Array([0, 0x68, 0, 0x69])));
+  await check("buffer.utf16be", () => {
+    const bytes = Buffer.from([0, 65, 0x4e, 0x2d]);
+    return [bytes.toString("utf16be"), bytes.toString("utf-16be")];
+  });
   await check("dec.windows1252", () => units(new TextDecoder("latin1").decode(new Uint8Array([0x41, 0x80, 0xe9]))));
   await check("dec.roundTrip", () => dec.decode(enc.encode("héllo wörld 😀")) === "héllo wörld 😀");
 

@@ -514,13 +514,6 @@ pub(crate) fn clear() {
     }
 }
 
-pub(crate) fn has_selection(surface: &Surface) -> bool {
-    CURRENT.with_borrow(|c| {
-        c.as_ref()
-            .is_some_and(|c| c.surface == surface.key() && c.area.attached() && !c.model.is_empty())
-    })
-}
-
 pub(crate) fn clear_surface(surface: &Surface) {
     if let Some(current) = take(surface.key(), None) {
         end(current);
@@ -576,19 +569,20 @@ pub(crate) fn end_batch(surface: &Rc<Surface>) {
 
 /// A press anywhere in the window at `(x, y)` (root coordinates), before
 /// the views get it: ends the area's selection when the press is outside
-/// it.
+/// it, in another window, or on a modal above it.
 pub(crate) fn window_pressed(surface: &Surface, x: f32, y: f32) {
     let Some(current) = take(surface.key(), None) else {
         return;
     };
-    let inside = current
-        .area
-        .to_root()
-        .and_then(|m| m.unproject(x, y))
-        .is_some_and(|(lx, ly)| {
-            let s = current.area.state();
-            lx >= 0.0 && ly >= 0.0 && lx < s.frame.size.width.0 && ly < s.frame.size.height.0
-        });
+    let inside = crate::navigation::in_input_scope(surface, &current.area)
+        && current
+            .area
+            .to_root()
+            .and_then(|m| m.unproject(x, y))
+            .is_some_and(|(lx, ly)| {
+                let s = current.area.state();
+                lx >= 0.0 && ly >= 0.0 && lx < s.frame.size.width.0 && ly < s.frame.size.height.0
+            });
     if inside {
         put(current);
     } else {
@@ -919,6 +913,19 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
     crate::chrome::popup_actions(surface, items);
 }
 
+/// True when the current area of `surface`'s active window and modal scope
+/// has a selection, which [`key`] copies. Only looks: nothing is taken out
+/// or reported.
+pub(crate) fn has_selection(surface: &Surface) -> bool {
+    CURRENT.with_borrow(|c| {
+        c.as_ref().is_some_and(|c| {
+            c.surface == surface.key()
+                && !c.model.is_empty()
+                && crate::navigation::in_input_scope(surface, &c.area)
+        })
+    })
+}
+
 /// Keys for the current area's selection (Ctrl+C / Ctrl+Insert, Ctrl+A,
 /// Escape); true when handled.
 pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
@@ -930,13 +937,14 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         return false;
     }
     let key = surface.key();
-    let Some(current) = take(key, None) else {
+    let Some((area, empty)) = CURRENT.with_borrow(|c| {
+        c.as_ref()
+            .filter(|c| c.surface == key)
+            .map(|c| (c.area.clone(), c.model.is_empty()))
+    }) else {
         return false;
     };
-    let area = current.area.clone();
-    let (attached, empty) = (area.attached(), current.model.is_empty());
-    put(current);
-    if !attached {
+    if !crate::navigation::in_input_scope(surface, &area) {
         return false;
     }
     let ctrl = event.modifiers.ctrl && !event.modifiers.alt;
@@ -1017,5 +1025,160 @@ mod tests {
         })
         .join()
         .expect("isolated selectable_view teardown thread panicked");
+    }
+
+    #[test]
+    fn area_selection_keys_and_presses_stay_scoped_to_window_and_modal() {
+        std::thread::spawn(|| {
+            use nsh_core::{ModalAnimation, ModalConfig, TextLayout, ViewKind};
+
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+            let _ = crate::app_window::tests::open_test_window(surface, 8, None);
+            let win7 = crate::app_window::root_view(surface, 7).unwrap();
+
+            let area = NshView::new(70, ViewKind::View);
+            area.state_mut().props.selectable_view = true;
+            area.state_mut().frame = rect(10.0, 10.0, 120.0, 40.0);
+            area.insert_before(&win7, None);
+
+            let text = NshView::new(71, ViewKind::Text);
+            text.state_mut().frame = rect(0.0, 0.0, 100.0, 20.0);
+            text.insert_before(&area, None);
+            let content = Arc::new(AttributedText {
+                text: "Selected area text".into(),
+                ..Default::default()
+            });
+            crate::text::set(
+                &text,
+                &content,
+                &TextLayout(Arc::new(())),
+                rect(0.0, 0.0, 100.0, 20.0),
+            );
+
+            let key_down = |vk: u16, ctrl: bool| KeyEvent {
+                vk,
+                down: true,
+                repeat: false,
+                modifiers: crate::input::Modifiers {
+                    ctrl,
+                    ..Default::default()
+                },
+                scan: 0,
+                extended: false,
+                sys: false,
+                translated: false,
+                time: None,
+            };
+            let range = || text.state().text.as_ref().unwrap().area_range.get();
+            let full_len = content.text.encode_utf16().count() as u32;
+
+            // 1. Even with an empty current area (e.g. after clicking in window 7),
+            //    Ctrl+A in window 8 must not select window 7's area.
+            CURRENT.set(Some(Current::new(surface.key(), area.clone())));
+            {
+                let _win8 = crate::app_window::enter(surface, 8);
+                assert!(!has_selection(surface));
+                assert!(!key(surface, &key_down(0x41, true))); // Ctrl+A
+                assert_eq!(range(), None);
+            }
+
+            // 2. With an active selection in window 7, keys in window 8 must not act on it.
+            select_all(surface.key(), &area);
+            assert_eq!(range(), Some((0, full_len)));
+            {
+                let _win8 = crate::app_window::enter(surface, 8);
+                assert!(!has_selection(surface));
+                assert!(!key(surface, &key_down(0x1B, false))); // Escape
+                assert!(!key(surface, &key_down(0x41, true))); // Ctrl+A
+                assert!(!key(surface, &key_down(0x43, true))); // Ctrl+C
+                assert_eq!(range(), Some((0, full_len)));
+            }
+
+            // 3. Keys inside a modal over window 7 must not act on the area behind it,
+            //    and clicking the modal at overlapping coordinates clears the obscured area.
+            let modal = NshView::new(72, ViewKind::Modal);
+            modal.state_mut().frame = rect(0.0, 0.0, 400.0, 300.0);
+            crate::navigation::modal_config(
+                surface,
+                &modal,
+                &ModalConfig {
+                    window: 7,
+                    animation: ModalAnimation::None,
+                    ..Default::default()
+                },
+            );
+            crate::navigation::present(surface, &modal);
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                assert!(!has_selection(surface));
+                assert!(!key(surface, &key_down(0x1B, false))); // Escape
+                assert!(!key(surface, &key_down(0x41, true))); // Ctrl+A
+                assert!(!key(surface, &key_down(0x43, true))); // Ctrl+C
+                assert_eq!(range(), Some((0, full_len)));
+
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(range(), None);
+                assert!(CURRENT.with_borrow(|c| c.is_none()));
+
+                // A selectable area inside the modal itself still works normally.
+                let modal_area = NshView::new(73, ViewKind::View);
+                modal_area.state_mut().props.selectable_view = true;
+                modal_area.state_mut().frame = rect(10.0, 10.0, 120.0, 40.0);
+                modal_area.insert_before(&modal, None);
+                let modal_text = NshView::new(74, ViewKind::Text);
+                modal_text.state_mut().frame = rect(0.0, 0.0, 100.0, 20.0);
+                modal_text.insert_before(&modal_area, None);
+                crate::text::set(
+                    &modal_text,
+                    &content,
+                    &TextLayout(Arc::new(())),
+                    rect(0.0, 0.0, 100.0, 20.0),
+                );
+                select_all(surface.key(), &modal_area);
+                assert!(has_selection(surface));
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(
+                    modal_text.state().text.as_ref().unwrap().area_range.get(),
+                    Some((0, full_len))
+                );
+                assert!(key(surface, &key_down(0x1B, false)));
+                assert_eq!(
+                    modal_text.state().text.as_ref().unwrap().area_range.get(),
+                    None
+                );
+            }
+            crate::navigation::dismiss(surface, &modal);
+
+            // 4. Back in window 7 with no modal: inside press keeps it, overlapping press in window 8 ends it.
+            select_all(surface.key(), &area);
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                assert!(has_selection(surface));
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(range(), Some((0, full_len)));
+            }
+            {
+                let _win8 = crate::app_window::enter(surface, 8);
+                window_pressed(surface, 20.0, 20.0);
+                assert_eq!(range(), None);
+                assert!(CURRENT.with_borrow(|c| c.is_none()));
+            }
+
+            // 5. In window 7, Escape clears and Ctrl+A selects all.
+            select_all(surface.key(), &area);
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                assert!(key(surface, &key_down(0x1B, false)));
+                assert_eq!(range(), None);
+                assert!(key(surface, &key_down(0x41, true)));
+                assert_eq!(range(), Some((0, full_len)));
+            }
+
+            drop(app);
+        })
+        .join()
+        .expect("isolated selectable_view scoping thread panicked");
     }
 }

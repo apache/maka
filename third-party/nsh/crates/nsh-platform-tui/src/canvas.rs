@@ -35,7 +35,6 @@ use ratatui_core::{
 };
 use ratatui_widgets::canvas::{Canvas, Painter, Shape};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use self::path::{Dash, IDENTITY, Matrix, Outline, apply, distance, mean_scale, multiply};
 use crate::{
@@ -225,7 +224,7 @@ pub(crate) fn draw(
     // shows no dots, so its digits never read as part of a line.
     for label in &labels {
         let row = label.run.cells.top;
-        let width: i32 = label.text.graphemes(true).map(|g| g.width() as i32).sum();
+        let width = crate::text_width(label.text) as i32;
         let left = label.run.cells.left;
         for column in [left - 1, left + width] {
             if (0..i32::from(visible.width)).contains(&column)
@@ -245,7 +244,7 @@ pub(crate) fn draw(
         for grapheme in label.text.graphemes(true) {
             let text = crate::control::cell_text(grapheme);
             let column = label.run.cells.left.saturating_add(offset);
-            offset = offset.saturating_add(text.width() as i32);
+            offset = offset.saturating_add(crate::grapheme_width(&text) as i32);
             if !(0..i32::from(visible.width)).contains(&column) {
                 continue;
             }
@@ -843,7 +842,7 @@ impl<'a> Replay<'a> {
         let mut text_end = 0;
         let mut width_cells = 0;
         for (start, grapheme) in text.grapheme_indices(true) {
-            let width = grapheme.width();
+            let width = crate::grapheme_width(grapheme);
             if width_cells + width > max_cells {
                 break;
             }

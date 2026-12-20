@@ -270,6 +270,16 @@ pub(crate) fn utf16_offset(buffer: &Buffer, offset: usize) -> u32 {
     u32::try_from(units).unwrap_or(u32::MAX)
 }
 
+/// The primary selection's start and end as UTF-16 code unit offsets into
+/// the text.
+pub(crate) fn selection_utf16(st: &State) -> (u32, u32) {
+    let selection = st.selections.primary();
+    (
+        utf16_offset(&st.buffer, selection.start()),
+        utf16_offset(&st.buffer, selection.end()),
+    )
+}
+
 /// The byte offset of UTF-16 offset `units`: past the end, the end; inside
 /// a surrogate pair, the start of its character.
 pub(crate) fn byte_offset(buffer: &Buffer, units: u32) -> usize {
@@ -361,7 +371,7 @@ impl Ed {
         effect(move || {
             ed.props.soft_wrap.get();
             if !first.replace(false) {
-                ed.scroll_x.set(px(0.0));
+                untracked(|| ed.scroll_x.set(px(0.0)));
             }
         });
         let ed = self.clone();
@@ -723,6 +733,7 @@ mod tests {
         let font = Font {
             family: "monospace".into(),
             size: px(13.0),
+            weight: FontWeight::NORMAL,
             line_height: px(20.0),
         };
         let measure: Rc<dyn Fn(&str) -> Points> =
@@ -859,6 +870,40 @@ mod tests {
         for offset in [0, 1, 5, 6, 7, buffer.len()] {
             assert_eq!(byte_offset(&buffer, utf16_offset(&buffer, offset)), offset);
         }
+    }
+
+    #[test]
+    fn selection_utf16_uses_the_primary_selection() {
+        let mut st = state("aé中😀z");
+        assert_eq!(selection_utf16(&st), (0, 0));
+        st.selections = Selections::single(Selection::new(0, 1));
+        assert_eq!(selection_utf16(&st), (0, 1));
+        st.selections = Selections::single(Selection::new(1, 3));
+        assert_eq!(selection_utf16(&st), (1, 2));
+        st.selections = Selections::single(Selection::new(3, 6));
+        assert_eq!(selection_utf16(&st), (2, 3));
+        st.selections = Selections::single(Selection::new(6, 10));
+        assert_eq!(selection_utf16(&st), (3, 5));
+        st.selections = Selections::single(Selection::new(10, 3));
+        assert_eq!(selection_utf16(&st), (2, 5));
+        st.selections = Selections::new(
+            vec![
+                Selection::new(0, 1),
+                Selection::new(10, 6),
+                Selection::new(1, 6),
+            ],
+            2,
+        );
+        assert_eq!(selection_utf16(&st), (1, 3));
+        st.selections = Selections::new(
+            vec![
+                Selection::new(0, 1),
+                Selection::new(10, 6),
+                Selection::new(1, 6),
+            ],
+            1,
+        );
+        assert_eq!(selection_utf16(&st), (3, 5));
     }
 
     #[test]

@@ -90,6 +90,7 @@ pub struct Placement {
     /// Its own corner radii in pixels (clockwise from the top left) when
     /// it clips its content, else zeros.
     pub radii: [f32; 4],
+    pub(crate) continuous: bool,
     /// The opacity it is drawn with (its own and its ancestors').
     pub alpha: f32,
 }
@@ -781,6 +782,7 @@ mod tests {
             size: (100, 50),
             clip: r(0.0, 0.0, 200.0, 120.0),
             radii: [8.0; 4],
+            continuous: false,
             alpha: 1.0,
         }
     }
@@ -804,6 +806,20 @@ mod tests {
         assert!(!c.topmost());
         c.backdrops_placed(&[card()]);
         assert!(c.topmost());
+        assert!(c.has_backdrops());
+        // Change only the curve, then move the same clip and switch back.
+        let smooth = Placement {
+            continuous: true,
+            ..card()
+        };
+        c.backdrops_placed(&[smooth]);
+        assert!(c.has_backdrops());
+        c.backdrops_placed(&[Placement {
+            matrix: Matrix3x2::translation(20.0, 10.0),
+            ..smooth
+        }]);
+        assert!(c.has_backdrops());
+        c.backdrops_placed(&[card()]);
         assert!(c.has_backdrops());
         let other = other_device();
         // SAFETY: plain calls on the test's own device and window.
@@ -879,6 +895,7 @@ mod tests {
             size: (100, 50),
             clip: r(0.0, 0.0, 1.0, 1.0),
             radii: [0.0; 4],
+            continuous: false,
             alpha: 1.0,
         };
         let b = p.bounds();

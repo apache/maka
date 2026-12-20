@@ -30,9 +30,12 @@ use windows::{
     Win32::{
         Foundation::{HWND, RECT},
         Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
-        System::Ole::*,
+        System::{
+            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+            Ole::*,
+        },
         UI::{
-            Accessibility::{IAccessible, IUIAutomationElement},
+            Accessibility::{CUIAutomation, IAccessible, IUIAutomation, IUIAutomationElement},
             HiDpi::{GetDpiForSystem, GetDpiForWindow},
             Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
@@ -289,17 +292,27 @@ fn runtime_id(element: &IUIAutomationElement) -> windows::core::Result<Vec<i32>>
         result
     }
 }
+fn focused_runtime_id() -> Option<HandleId> {
+    // SAFETY: `uia::walk_tree` initializes COM on this thread before returning UIA nodes.
+    unsafe {
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let focused = automation.GetFocusedElement().ok()?;
+        runtime_id(&focused).ok()
+    }
+}
 pub(super) fn elements(id: &Identity) -> Result<Vec<Element>> {
-    Ok(uia::walk_tree(id.id, None)
-        .nodes
+    let nodes = uia::walk_tree(id.id, None).nodes;
+    let focused_id = (!nodes.is_empty()).then(focused_runtime_id).flatten();
+    Ok(nodes
         .into_iter()
         .filter_map(|n| {
             if n.element_ptr == 0 {
                 return None;
             }
-            // SAFETY: Each walk node owns one COM reference, including non-actionable labels.
+            // SAFETY: `n.is_msaa` tags whether `element_ptr` owns an `IAccessible` or `IUIAutomationElement`.
             let element = unsafe {
-                if n.msaa_role.is_some() {
+                if n.is_msaa {
                     drop(IAccessible::from_raw(n.element_ptr as _));
                     return None;
                 }
@@ -324,6 +337,9 @@ pub(super) fn elements(id: &Identity) -> Result<Vec<Element>> {
             } else {
                 return None;
             };
+            let focused = focused_id
+                .as_ref()
+                .is_some_and(|focused| handle.as_ref() == Some(focused));
             Some(Element {
                 handle,
                 bounds: [x, y, r - x, b - y],
@@ -333,7 +349,7 @@ pub(super) fn elements(id: &Identity) -> Result<Vec<Element>> {
                 checked,
                 secure: n.is_password == Some(true),
                 enabled: n.enabled != Some(false),
-                focused: n.focused == Some(true),
+                focused,
             })
         })
         .collect())

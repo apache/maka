@@ -1,7 +1,7 @@
 ---
 title: 嵌入现有应用
 description: "在现有 iOS、Android、macOS、Windows、Linux 或 GPUI 应用的局部界面中显示 NSH 应用：用哪个宿主视图、运行 TSX 还是 Rust 根组件，以及各平台的步骤。"
-order: 10.5
+order: 20
 group: platforms
 ---
 

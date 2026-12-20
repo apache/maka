@@ -735,3 +735,64 @@ test('countBotOpenChoices sums local count with connected remote open choices an
     3,
   );
 });
+
+test('mergeMultiComputerSidebar preserves literal backslashes on POSIX remote paths and handles Windows remote paths', () => {
+  const posixBackslash = makeSession('s-posix-bs', {
+    updatedAt: 2000,
+    workspace: { path: '/home/alice/reports\\draft', projectId: null },
+  });
+  const winDrive = makeSession('s-win-drive', {
+    updatedAt: 1900,
+    workspace: { path: 'C:\\Users\\Alice\\repo\\', projectId: null },
+  });
+  const winUnc = makeSession('s-win-unc', {
+    updatedAt: 1800,
+    workspace: { path: '\\\\server\\share\\team-app', projectId: null },
+  });
+
+  const merged = mergeMultiComputerSidebar({
+    localRootId: 'root-local',
+    roots: [localRoot, wslRoot, remoteRoot],
+    localGroups: [],
+    localSessionsById: new Map(),
+    localWorkspaceLabel: (ws) => ws.path,
+    remoteRows: [
+      {
+        ref: { rootId: 'root-wsl', sessionId: 's-posix-bs', kind: 'agent' },
+        session: posixBackslash,
+        mirrored: false,
+      },
+      {
+        ref: { rootId: 'root-remote', sessionId: 's-win-drive', kind: 'agent' },
+        session: winDrive,
+        mirrored: true,
+      },
+      {
+        ref: { rootId: 'root-remote', sessionId: 's-win-unc', kind: 'agent' },
+        session: winUnc,
+        mirrored: true,
+      },
+    ],
+    remoteProjectGroups: [],
+    repoIdentity: () => null,
+    computerFilter: null,
+    sortMode: 'recent',
+    filter: 'all',
+  });
+
+  assert.equal(
+    merged.entriesByKey.get(remoteRowKey({ rootId: 'root-wsl', sessionId: 's-posix-bs' }))
+      ?.projectLabel,
+    'reports\\draft',
+  );
+  assert.equal(
+    merged.entriesByKey.get(remoteRowKey({ rootId: 'root-remote', sessionId: 's-win-drive' }))
+      ?.projectLabel,
+    'repo',
+  );
+  assert.equal(
+    merged.entriesByKey.get(remoteRowKey({ rootId: 'root-remote', sessionId: 's-win-unc' }))
+      ?.projectLabel,
+    'team-app',
+  );
+});

@@ -190,10 +190,10 @@ async fn scenario(relay: Option<RelayEndpoint>, own_server: bool) {
     let home = RoomHome::new(host.clone(), data.clone(), owner.clone());
     let guest = GuestRooms::new(guest_store.data_writer().unwrap(), a.root.clone());
     let (send, _recv) = HostPeerTransport::ingress();
-    let (routes, serving) = if let Some(route) = relay {
+    let (routes, serving) = if let Some(ref route) = relay {
         let transport = home
             .attach(
-                HostPeerTransport::bind(&host, &[Relay::new(&route, None, None).unwrap()], true)
+                HostPeerTransport::bind(&host, &[Relay::new(route, None, None).unwrap()], true)
                     .await
                     .unwrap(),
             )
@@ -309,6 +309,24 @@ async fn scenario(relay: Option<RelayEndpoint>, own_server: bool) {
     }]);
     data.write(rooms.post_statement(hello)).await.unwrap();
     while view.next().await.unwrap().through < 1 {}
+    {
+        use futures_util::StreamExt as _;
+        use maka_agent_api::contract::RoomLinkKind;
+        use maka_agent_native::RoomNetwork as _;
+        let mut watched = guest.watch(&id);
+        let wm = watched.next().await.unwrap().unwrap();
+        assert!(wm.through >= 1);
+        let link = wm.link.expect("watchRoom should report live link metrics");
+        assert_eq!(
+            link.kind,
+            if relay.is_some() {
+                RoomLinkKind::Relay
+            } else {
+                RoomLinkKind::Direct
+            }
+        );
+        assert!(link.rtt_ms < 5_000, "unexpected RTT: {} ms", link.rtt_ms);
+    }
     let request = |r| peer.request(&id, r);
     let (mut send_post, mut recv_post) = peer.0.open_bi().await.unwrap();
     maka_remote_transport::room_send(
