@@ -511,10 +511,8 @@ export function ImageViewer(props: {
                     : [tr('Loading image…')]),
               ].join(' · ')}
             </Text>
-            <If when={error() || copyError()}>
-              <Text style={{ ...captionTextStyle, color: DARK.danger }}>
-                {copyError() || error()}
-              </Text>
+            <If when={error()}>
+              <Text style={{ ...captionTextStyle, color: DARK.danger }}>{error()}</Text>
             </If>
           </View>
           <Each of={controls()} key={(item) => item.id}>
@@ -607,6 +605,23 @@ export function ImageViewer(props: {
             { pointerEvents: 'box-none' },
           ]}
         >
+          <If when={copyError()}>
+            <View
+              style={{
+                maxWidth: '100%',
+                marginBottom: 8,
+                paddingHorizontal: 12,
+                paddingVertical: 8,
+                borderRadius: radius(8),
+                backgroundColor: DARK.raised,
+                pointerEvents: 'none',
+              }}
+            >
+              <Text role="alert" style={{ ...captionTextStyle, color: DARK.danger }}>
+                {copyError()}
+              </Text>
+            </View>
+          </If>
           <View
             style={{
               maxWidth: '100%',
