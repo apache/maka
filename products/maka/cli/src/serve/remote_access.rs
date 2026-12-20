@@ -2050,14 +2050,6 @@ mod tests {
         use maka_event_log::root::{RootNamespaces, RootOwner};
         use maka_host_runtime::application::host::remote_access::BuiltinServerBindMode;
 
-        fn free_port() -> u16 {
-            std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port()
-        }
-
         let root_dir = tempfile::tempdir().unwrap();
         let owner = Arc::new(
             RootOwner::create(
@@ -2074,18 +2066,24 @@ mod tests {
         let state_a = dir_a.path().join("server-a");
         let state_b = dir_b.path().join("server-b");
 
-        let config_a = BuiltinServerConfig {
-            enabled: true,
-            bind_mode: BuiltinServerBindMode::Network,
-            advertise_host: Some("127.0.0.1".into()),
-            api_port: free_port(),
-            relay_port: free_port(),
-            state_dir: Some(state_a.to_string_lossy().into_owned()),
-            ..Default::default()
+        let start = async |state: &std::path::Path| {
+            let config = BuiltinServerConfig {
+                enabled: true,
+                bind_mode: BuiltinServerBindMode::Network,
+                advertise_host: Some("127.0.0.1".into()),
+                api_port: 0,
+                relay_port: 0,
+                state_dir: Some(state.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            let started = builtin_server::start(&owner, &identity, config, &stop, &[])
+                .await
+                .unwrap();
+            let mut bound = started.status.config.clone();
+            builtin_server::validate_config(&mut bound).unwrap();
+            (started, bound)
         };
-        let started_a = builtin_server::start(&owner, &identity, config_a.clone(), &stop, &[])
-            .await
-            .unwrap();
+        let (started_a, config_a) = start(&state_a).await;
         let started_a = commit_builtin_launch(owner.clone(), started_a, &config_a, &config_a, true)
             .await
             .unwrap();
@@ -2125,18 +2123,7 @@ mod tests {
         // Stop A (mirroring interactive Apply), start brand-new self-signed Server B in dir_b.
         started_a.handle.stop().await.unwrap();
 
-        let config_b = BuiltinServerConfig {
-            enabled: true,
-            bind_mode: BuiltinServerBindMode::Network,
-            advertise_host: Some("127.0.0.1".into()),
-            api_port: free_port(),
-            relay_port: free_port(),
-            state_dir: Some(state_b.to_string_lossy().into_owned()),
-            ..Default::default()
-        };
-        let mut started_b = builtin_server::start(&owner, &identity, config_b.clone(), &stop, &[])
-            .await
-            .unwrap();
+        let (mut started_b, config_b) = start(&state_b).await;
         assert!(
             started_b.staged_tls.is_some(),
             "new self-signed directory B must stage a fresh TLS certificate"
@@ -2176,9 +2163,7 @@ mod tests {
         assert!(!err.config_disarmed);
 
         // Rollback starts and commits Server A again.
-        let restored_a = builtin_server::start(&owner, &identity, config_a.clone(), &stop, &[])
-            .await
-            .unwrap();
+        let (restored_a, config_a) = start(&state_a).await;
         let restored_a =
             commit_builtin_launch(owner.clone(), restored_a, &config_a, &config_a, true)
                 .await

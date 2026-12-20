@@ -19,14 +19,13 @@
 
 use super::*;
 use crate::executor::CatalogRead;
-use maka_agent_api::contract::{
-    ModelChoice, ModelRead, ModelResult, ModelsCursor, ModelsPage, ModelsRead,
-};
+use crate::remote_inference::protocol::Discovery;
+use maka_agent_api::contract::{ModelChoice, ModelResult, ModelsCursor, ModelsPage, ModelsRead};
 use maka_agent_facts::executor::{BackendPreference, Effort, Selection, Settings};
 use maka_agent_ports::executor::Error as ExecutorError;
 
 impl Owner {
-    pub(super) async fn native_choices(&self) -> Result<Vec<ModelChoice>, String> {
+    pub(crate) async fn native_choices(&self) -> Result<Vec<ModelChoice>, String> {
         let snapshot = self
             .catalog
             .snapshot
@@ -84,7 +83,7 @@ impl Owner {
         }
         Ok(choices)
     }
-    pub(super) async fn external_choices(
+    pub(crate) async fn external_choices(
         &self,
         requested_runtime: Option<&str>,
         read: CatalogRead,
@@ -337,90 +336,74 @@ impl Owner {
     }
     pub async fn model(
         &self,
-        input: ModelRead,
+        backend: &BackendPreference,
         cancellation: &CancellationToken,
     ) -> Result<ModelResult, String> {
         if cancellation.is_cancelled() {
             return Err(ExecutorError::Cancelled.to_string());
         }
-        let find_match = |choices: Vec<ModelChoice>| {
-            choices.into_iter().find(|choice| {
-                same_model(&choice.selection, &input.backend)
-                    || choice
-                        .aliases
-                        .iter()
-                        .any(|alias| same_model(alias, &input.backend))
-            })
+        let matches = |choice: &ModelChoice| {
+            same_model(&choice.selection, backend)
+                || choice
+                    .aliases
+                    .iter()
+                    .any(|alias| same_model(alias, backend))
         };
-        if let Some(host_root_id) = input.backend.host_root_id() {
-            let Some(router) = self.remote_inference.router() else {
-                return Ok(ModelResult::Unavailable {
-                    message: "Remote host routing is unavailable".into(),
-                    temporary: true,
-                });
-            };
-            let peer = router
+        if let Some(root_id) = backend.host_root_id() {
+            let Some(peer) = self
+                .remote_inference
                 .peers()
                 .into_iter()
-                .find(|p| p.root_id == host_root_id);
-            let host_name = peer
-                .as_ref()
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| host_root_id.chars().take(8).collect());
-            if peer.as_ref().is_none_or(|p| !p.online) {
+                .find(|p| p.online && p.root_id == root_id)
+            else {
                 return Ok(ModelResult::Unavailable {
-                    message: format!("Remote host '{host_name}' is offline"),
+                    message: format!(
+                        "Remote host '{}' is offline",
+                        root_id.chars().take(8).collect::<String>()
+                    ),
                     temporary: true,
                 });
-            }
-            if let Some(cached) = self.remote_inference.cached_catalog_fresh(host_root_id) {
-                let all: Vec<ModelChoice> =
-                    cached.native.into_iter().chain(cached.external).collect();
-                if let Some(choice) = find_match(all) {
-                    return Ok(ModelResult::Ready {
-                        choice: Box::new(choice),
-                    });
-                }
-            }
-            let fetched = tokio::time::timeout(
-                Duration::from_secs(4),
-                crate::remote_inference::model::fetch_peer_catalog(
-                    &router,
-                    host_root_id,
-                    &host_name,
-                    true,
-                ),
-            )
-            .await;
-            return match fetched {
-                Ok(Ok(catalog)) => {
-                    self.remote_inference
-                        .store_catalog(host_root_id.to_owned(), catalog.clone());
-                    let all: Vec<ModelChoice> =
-                        catalog.native.into_iter().chain(catalog.external).collect();
-                    match find_match(all) {
-                        Some(choice) => Ok(ModelResult::Ready {
-                            choice: Box::new(choice),
-                        }),
-                        None => Ok(ModelResult::Unavailable {
-                            message: format!(
-                                "Selected model is no longer shared by remote host '{host_name}'"
-                            ),
-                            temporary: false,
-                        }),
-                    }
-                }
-                Ok(Err(error)) => Ok(ModelResult::Unavailable {
-                    message: format!("Remote host '{host_name}' is unavailable: {error}"),
-                    temporary: true,
-                }),
-                Err(_) => Ok(ModelResult::Unavailable {
-                    message: format!("Remote host '{host_name}' timed out"),
-                    temporary: true,
-                }),
             };
+            let mut catalog = self
+                .remote_inference
+                .catalog(self, &peer, true)
+                .expect("online peer");
+            let name = &peer.name;
+            let external = matches!(backend, BackendPreference::Executor { .. });
+            let resolve = catalog.wait_for(|snapshot| {
+                snapshot.as_ref().is_some_and(|page| {
+                    !external
+                        || page.discovery != Discovery::Refreshing
+                        || page.choices.iter().any(matches)
+                })
+            });
+            let reason = tokio::select! {
+                () = cancellation.cancelled() => return Err(ExecutorError::Cancelled.to_string()),
+                result = tokio::time::timeout(Duration::from_secs(4), resolve) => match result {
+                    Ok(Ok(snapshot)) => {
+                        let page = snapshot.as_ref().expect("resolved catalog");
+                        if let Some(choice) = page.choices.iter().find(|c| matches(c)) {
+                            return Ok(ModelResult::Ready { choice: Box::new(choice.clone()) });
+                        }
+                        if !external || page.discovery == Discovery::Ready {
+                            return Ok(ModelResult::Unavailable {
+                                message: format!("Selected model is no longer shared by remote host '{name}'"),
+                                temporary: false,
+                            });
+                        }
+                        "external agent discovery failed"
+                    }
+                    Ok(Err(_)) => "catalog unavailable",
+                    Err(_) => "timed out",
+                }
+            };
+            return Ok(ModelResult::Unavailable {
+                message: format!("Remote host '{name}': {reason}"),
+                temporary: true,
+            });
         }
-        let (matched, discovery_failed) = match &input.backend {
+        let find_match = |choices: Vec<ModelChoice>| choices.into_iter().find(matches);
+        let (matched, discovery_failed) = match backend {
             BackendPreference::Model { .. } => (find_match(self.native_choices().await?), false),
             BackendPreference::Executor { selection } if selection.executor == "external" => {
                 match selection.settings.runtime.as_deref() {
@@ -469,19 +452,22 @@ impl Owner {
     }
 
     fn remote_choices(&self, refresh: bool) -> (Vec<ModelChoice>, bool) {
-        let Some(router) = self.remote_inference.router() else {
-            return (Vec::new(), false);
-        };
-        let (choices, refreshing, work) = self
+        let mut choices = Vec::new();
+        let mut refreshing = false;
+        for peer in self
             .remote_inference
-            .all_cached_catalogs(router.peers(), refresh);
-        for peer in work {
-            self.workers
-                .spawn(self.remote_inference.clone().refresh_catalog(
-                    router.clone(),
-                    peer,
-                    self.stop.clone(),
-                ));
+            .peers()
+            .into_iter()
+            .filter(|p| p.online)
+        {
+            if let Some(rx) = self.remote_inference.catalog(self, &peer, refresh) {
+                if let Some(page) = rx.borrow().as_ref() {
+                    choices.extend_from_slice(&page.choices);
+                    refreshing |= page.discovery == Discovery::Refreshing;
+                } else {
+                    refreshing = true;
+                }
+            }
         }
         (choices, refreshing)
     }

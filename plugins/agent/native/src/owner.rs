@@ -378,7 +378,7 @@ pub(crate) struct Owner {
     producer_gate: Arc<Mutex<()>>,
     recoverable_close: std::sync::atomic::AtomicBool,
     stop: CancellationToken,
-    retiring: CancellationToken,
+    pub(crate) retiring: CancellationToken,
 }
 impl Owner {
     pub(super) fn execution_contains_session(&self, session: &str) -> bool {
@@ -928,27 +928,6 @@ impl Owner {
 
     pub(crate) fn local_external_owner(&self) -> Option<Arc<crate::executor::external::External>> {
         self.executors.local_external_owner()
-    }
-
-    pub(crate) async fn local_native_choices(&self) -> Result<Vec<ModelChoice>, String> {
-        self.native_choices().await
-    }
-
-    pub(crate) async fn local_external_choices(
-        &self,
-        refresh: bool,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<ModelChoice>, String> {
-        let read = if refresh {
-            crate::executor::CatalogRead::Refresh
-        } else {
-            crate::executor::CatalogRead::Snapshot
-        };
-        let (choices, _, _) = self
-            .external_choices(None, read, cancellation)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(choices)
     }
 
     #[allow(clippy::too_many_arguments)]
