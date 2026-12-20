@@ -444,6 +444,7 @@ export function createRoleSettings(
         void loadModels(true);
         return;
       }
+      if (!restart && page?.next && modelPage()?.revision !== result.revision) return;
       modelPage.set(result);
       models.set([...(restart ? [] : models()), ...result.choices]);
       if (restart && result.refreshing && typeof host.subscribe === 'function') {
