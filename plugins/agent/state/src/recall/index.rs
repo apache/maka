@@ -32,7 +32,7 @@ use maka_agent_facts::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn body_digest(body: &str) -> [u8; 32] {
     Sha256::digest(body.as_bytes()).into()
@@ -378,11 +378,180 @@ impl FtsSink<'_> {
     }
 }
 
-/// In-memory session state during rebuild / migration 60 with bounded RAM:
-/// - `completed_cells` and `local_returns` keep only compact metadata (no full body strings)
-///   and remove entries as soon as settled.
-/// - `open_deltas` buffers only currently active streaming continuations and flushes + drops
-///   each segment on `MessageEnd`, non-delta task events, `ExternalTaskClosed`, or `RunTerminated`.
+const REPLAY_PACKER_MAX_OPEN_RUNS: usize = 8;
+
+struct PendingMutableRow {
+    run: String,
+    dialog: bool,
+    slot: blocks::BlockSlot,
+}
+
+struct LastPushedRow {
+    id: i64,
+    run: String,
+    dialog: bool,
+}
+
+struct ReplayPacker {
+    namespace: i64,
+    terminal_runs: HashSet<String>,
+    dialog: blocks::Pack<i64>,
+    tool: BTreeMap<String, blocks::Pack<i64>>,
+    pending_mutable: HashMap<i64, PendingMutableRow>,
+    last_pushed: Option<LastPushedRow>,
+    new_blocks: Vec<i64>,
+}
+
+impl ReplayPacker {
+    fn new(namespace: i64, terminal_runs: HashSet<String>) -> Self {
+        Self {
+            namespace,
+            terminal_runs,
+            dialog: blocks::Pack::default(),
+            tool: BTreeMap::new(),
+            pending_mutable: HashMap::new(),
+            last_pushed: None,
+            new_blocks: Vec::new(),
+        }
+    }
+
+    fn is_terminal(&self, run: &str) -> bool {
+        self.terminal_runs.contains(run)
+    }
+
+    fn push(
+        &mut self,
+        c: &Connection,
+        id: i64,
+        run: &str,
+        dialog: bool,
+        slot: blocks::BlockSlot,
+    ) -> Result<(), StoreError> {
+        if dialog {
+            if self.dialog.full(&slot)
+                && let Some(block_id) = self.dialog.flush_pointers(c, self.namespace)?
+            {
+                self.new_blocks.push(block_id);
+            }
+            self.dialog.push(id, run, slot);
+        } else {
+            if !self.tool.contains_key(run)
+                && self.tool.len() >= REPLAY_PACKER_MAX_OPEN_RUNS
+                && let Some(evict_run) = self.tool.keys().next().cloned()
+                && let Some(mut pack) = self.tool.remove(&evict_run)
+                && let Some(block_id) = pack.flush_pointers(c, self.namespace)?
+            {
+                self.new_blocks.push(block_id);
+            }
+            let pack = self.tool.entry(run.to_owned()).or_default();
+            if pack.full(&slot)
+                && let Some(block_id) = pack.flush_pointers(c, self.namespace)?
+            {
+                self.new_blocks.push(block_id);
+            }
+            pack.push(id, run, slot);
+        }
+        self.last_pushed = Some(LastPushedRow {
+            id,
+            run: run.to_owned(),
+            dialog,
+        });
+        Ok(())
+    }
+
+    fn pin_mutable(&mut self, id: i64) {
+        let Some(last) = self.last_pushed.take() else {
+            return;
+        };
+        if last.id != id {
+            self.last_pushed = Some(last);
+            return;
+        }
+        let popped = if last.dialog {
+            self.dialog.pop()
+        } else if let Some(pack) = self.tool.get_mut(&last.run) {
+            let item = pack.pop();
+            if pack.is_empty() {
+                self.tool.remove(&last.run);
+            }
+            item
+        } else {
+            None
+        };
+        if let Some((popped_id, slot)) = popped {
+            debug_assert_eq!(popped_id, id);
+            self.pending_mutable.insert(
+                id,
+                PendingMutableRow {
+                    run: last.run,
+                    dialog: last.dialog,
+                    slot,
+                },
+            );
+        }
+    }
+
+    fn mutable_slot(&self, id: i64) -> Option<&blocks::BlockSlot> {
+        self.pending_mutable.get(&id).map(|row| &row.slot)
+    }
+
+    fn settle_mutable(
+        &mut self,
+        c: &Connection,
+        id: i64,
+        clear_body: bool,
+    ) -> Result<(), StoreError> {
+        let Some(mut row) = self.pending_mutable.remove(&id) else {
+            return Ok(());
+        };
+        if clear_body {
+            row.slot.body.clear();
+        }
+        self.push(c, id, &row.run, row.dialog, row.slot)
+    }
+
+    fn flush_run(&mut self, c: &Connection, run: &str) -> Result<(), StoreError> {
+        let mut run_mutable: Vec<i64> = self
+            .pending_mutable
+            .iter()
+            .filter_map(|(&id, row)| (row.run == run).then_some(id))
+            .collect();
+        run_mutable.sort_unstable();
+        for id in run_mutable {
+            self.settle_mutable(c, id, false)?;
+        }
+        if let Some(mut pack) = self.tool.remove(run)
+            && let Some(block_id) = pack.flush_pointers(c, self.namespace)?
+        {
+            self.new_blocks.push(block_id);
+        }
+        Ok(())
+    }
+
+    fn drain_pending_mutable(&mut self, c: &Connection) -> Result<(), StoreError> {
+        let mut ids: Vec<i64> = self.pending_mutable.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            self.settle_mutable(c, id, false)?;
+        }
+        Ok(())
+    }
+
+    fn flush_all(&mut self, c: &Connection) -> Result<(), StoreError> {
+        self.drain_pending_mutable(c)?;
+        if let Some(block_id) = self.dialog.flush_pointers(c, self.namespace)? {
+            self.new_blocks.push(block_id);
+        }
+        let tool_packs = std::mem::take(&mut self.tool);
+        for (_, mut pack) in tool_packs {
+            if let Some(block_id) = pack.flush_pointers(c, self.namespace)? {
+                self.new_blocks.push(block_id);
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct RebuildState {
     legacy_evidenced: HashSet<String>,
     evidenced: HashSet<String>,
@@ -390,6 +559,7 @@ pub(super) struct RebuildState {
     completed_cells: HashMap<CompletedCellKey, (i64, String, usize)>,
     local_returns: HashMap<(RunId, String), LocalReturnMeta>,
     open_deltas: HashMap<DeltaKey, OpenDeltaSegment>,
+    replay_packer: Option<ReplayPacker>,
 }
 
 #[expect(
@@ -550,7 +720,34 @@ impl RebuildState {
             completed_cells: HashMap::new(),
             local_returns: HashMap::new(),
             open_deltas: HashMap::new(),
+            replay_packer: None,
         }
+    }
+
+    fn enable_replay_packer(&mut self, namespace: i64, terminal_runs: HashSet<String>) {
+        self.replay_packer = Some(ReplayPacker::new(namespace, terminal_runs));
+    }
+
+    fn pin_mutable(&mut self, id: i64) {
+        if let Some(packer) = self.replay_packer.as_mut() {
+            packer.pin_mutable(id);
+        }
+    }
+
+    fn mutable_slot(&self, id: i64) -> Option<&blocks::BlockSlot> {
+        self.replay_packer.as_ref()?.mutable_slot(id)
+    }
+
+    fn settle_mutable(
+        &mut self,
+        c: &Connection,
+        id: i64,
+        clear_body: bool,
+    ) -> Result<(), StoreError> {
+        if let Some(packer) = self.replay_packer.as_mut() {
+            packer.settle_mutable(c, id, clear_body)?;
+        }
+        Ok(())
     }
 
     fn fts_mode(&self) -> FtsMode {
@@ -561,10 +758,11 @@ impl RebuildState {
         self.completed_cells.clear();
         self.local_returns.clear();
         self.open_deltas.clear();
+        self.replay_packer = None;
     }
 
     fn emit_sealed_segment(
-        &self,
+        &mut self,
         c: &Connection,
         owner: &RunOwner,
         session: &str,
@@ -627,6 +825,7 @@ impl RebuildState {
             layout,
             false,
             &mut FtsSink::from_mode(self.fts_mode),
+            self.replay_packer.as_mut(),
         )?;
         Ok(())
     }
@@ -795,6 +994,17 @@ impl RebuildState {
         to_emit.sort_by_key(|(_, seg)| seg.continuation.as_ref().map_or(0, |d| d.sequence));
         for (key, seg) in to_emit {
             self.emit_sealed_segment(c, owner, session, key, seg, layout)?;
+        }
+        self.flush_replay_run(c, &run.to_string())
+    }
+
+    fn flush_replay_run(&mut self, c: &Connection, run: &str) -> Result<(), StoreError> {
+        if let Ok(run_id) = serde_json::from_value::<RunId>(Value::String(run.to_owned())) {
+            self.completed_cells.retain(|(r, _, _), _| *r != run_id);
+            self.local_returns.retain(|(r, _), _| *r != run_id);
+        }
+        if let Some(packer) = self.replay_packer.as_mut() {
+            packer.flush_run(c, run)?;
         }
         Ok(())
     }
@@ -1029,9 +1239,12 @@ fn supersede_completed_cell(
             return Ok(());
         };
         if completed_len == 0 || completed_len > outer_body.len() {
+            state.settle_mutable(c, row_id, false)?;
             return Ok(());
         }
-        let completed: Option<(String, String)> = if layout == MessageLayout::Current {
+        let completed: Option<(String, String)> = if let Some(slot) = state.mutable_slot(row_id) {
+            Some((slot.body.clone(), slot.fields_json.clone()))
+        } else if layout == MessageLayout::Current {
             c.prepare_cached(
                 "SELECT maka_content_text(body, body_encoding), maka_content_text(fields_json, fields_encoding)
                  FROM agent_recall_messages WHERE id = ?1",
@@ -1043,12 +1256,16 @@ fn supersede_completed_cell(
                 .query_row([row_id], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?
         };
-        if let Some((completed_body, fields_json)) = completed
+        let superseded = if let Some((completed_body, fields_json)) = completed
             && let Some((ref_start, ref_end)) = coverage_span(&completed_body, &fields_json)?
             && !is_protected_from_pruning(c, &owner_json, row_id, &fact_id, Some(state))?
         {
             apply_supersede(row_id, ref_start, ref_end, fts)?;
-        }
+            true
+        } else {
+            false
+        };
+        state.settle_mutable(c, row_id, superseded)?;
         return Ok(());
     }
     let rows: Vec<(i64, String, String, String)> = match layout {
@@ -1199,12 +1416,16 @@ fn clear_superseded_local_return(
         else {
             return Ok(());
         };
-        if prior_len == body.len()
+        let cleared = if prior_len == body.len()
             && prior_hash == body_digest(body)
             && !is_protected_from_pruning(c, &owner_json, row_id, &fact_id, Some(state))?
         {
             clear_and_repoint(row_id, loc_seq, fts)?;
-        }
+            true
+        } else {
+            false
+        };
+        state.settle_mutable(c, row_id, cleared)?;
         return Ok(());
     }
     let rows: Vec<(i64, i64, String)> = match layout {
@@ -1647,6 +1868,7 @@ fn seal_live_external_segments(
             layout,
             false,
             fts,
+            None,
         )?;
         match current_ns {
             Some(ns_id) => {
@@ -2238,6 +2460,7 @@ fn insert(
     message: Message,
     layout: MessageLayout,
     fts: &mut FtsSink<'_>,
+    packer: Option<&mut ReplayPacker>,
 ) -> Result<i64, StoreError> {
     insert_raw(
         c,
@@ -2247,9 +2470,14 @@ fn insert(
         layout,
         false,
         fts,
+        packer,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "message persistence threads layout, FTS sink, and optional replay block packer"
+)]
 fn insert_raw(
     c: &Connection,
     (owner_val, session_id): (&RunOwner, &str),
@@ -2258,6 +2486,7 @@ fn insert_raw(
     layout: MessageLayout,
     visible_receipt: bool,
     fts: &mut FtsSink<'_>,
+    packer: Option<&mut ReplayPacker>,
 ) -> Result<i64, StoreError> {
     if message.fields.is_empty() {
         message.fields.push(FieldSpan {
@@ -2313,11 +2542,12 @@ fn insert_raw(
         .map(|o| serde_json::to_string(&o))
         .transpose()?;
     let internal = !visible_receipt && message.fields.iter().all(|f| f.internal);
+    let dialog = blocks::is_dialog_message(message.role, internal);
     let id: i64 = match layout {
         MessageLayout::Current => {
             let namespace = current_ns.expect("current layout namespace");
             if let FtsSink::Replay { preserve_dialog: true } = fts
-                && matches!(message.role, Role::User | Role::Assistant | Role::Failure)
+                && dialog
                 && let Some(id) = c.prepare_cached(
                     "SELECT id FROM agent_recall_messages WHERE namespace_id=? AND sequence=? AND ordinal=?",
                 )?.query_row(params![namespace, seq, ordinal], |r| r.get(0)).optional()?
@@ -2326,53 +2556,112 @@ fn insert_raw(
             }
             let body_bytes = i64::try_from(message.body.len())
                 .map_err(|_| invalid("Recall body exceeds SQLite range"))?;
-            let (body_blob, body_enc) = encode_recall_inline(&message.body)?;
-            let (fields_blob, fields_enc) = encode_recall_inline(&fields)?;
-            let (refs_blob, refs_enc) = encode_recall_inline(&references)?;
-            c.prepare_cached(
-                "INSERT INTO agent_recall_messages(
-                     namespace_id,sequence,ordinal,run,turn,message,at,role,
-                     body,body_encoding,body_bytes,
-                     attachments,references_json,references_encoding,
-                     fields_json,fields_encoding,origin_json,internal,transcript_visible
-                 )
-                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                 ON CONFLICT(namespace_id,sequence,ordinal) DO UPDATE SET
-                   run=excluded.run,turn=excluded.turn,message=excluded.message,at=excluded.at,role=excluded.role,
-                   block_id=NULL,block_slot=NULL,
-                   body_ref_sequence=NULL,body_ref_start=NULL,body_ref_end=NULL,
-                   body=excluded.body,body_encoding=excluded.body_encoding,body_bytes=excluded.body_bytes,
-                   attachments=excluded.attachments,
-                   references_json=excluded.references_json,references_encoding=excluded.references_encoding,
-                   fields_json=excluded.fields_json,fields_encoding=excluded.fields_encoding,
-                   origin_json=excluded.origin_json,internal=excluded.internal,
-                   transcript_visible=excluded.transcript_visible
-                 RETURNING id",
-            )?
-            .query_row(
-                params![
-                    namespace,
-                    seq,
-                    ordinal,
-                    run,
-                    message.turn_id,
-                    message.message_id,
-                    timestamp,
-                    role,
-                    body_blob,
-                    body_enc,
-                    body_bytes,
-                    attachments,
-                    refs_blob,
-                    refs_enc,
-                    fields_blob,
-                    fields_enc,
-                    origin,
-                    internal,
-                    transcript_visible,
-                ],
-                |r| r.get(0),
-            )?
+            if let Some(packer) = packer
+                && packer.is_terminal(&run)
+            {
+                // Avoid writing large inline payloads into agent_recall_messages during replay:
+                // SQLite does not merge leaf pages when pack clears them back to X'', leaving
+                // multi-gigabyte intra-page slack.
+                let id: i64 = c
+                    .prepare_cached(
+                        "INSERT INTO agent_recall_messages(
+                             namespace_id,sequence,ordinal,run,turn,message,at,role,
+                             body,body_encoding,body_bytes,
+                             attachments,references_json,references_encoding,
+                             fields_json,fields_encoding,origin_json,internal,transcript_visible
+                         )
+                         VALUES(?,?,?,?,?,?,?,?,X'',0,?,?,'[]',0,'[]',0,?,?,?)
+                         ON CONFLICT(namespace_id,sequence,ordinal) DO UPDATE SET
+                           run=excluded.run,turn=excluded.turn,message=excluded.message,at=excluded.at,role=excluded.role,
+                           block_id=NULL,block_slot=NULL,
+                           body_ref_sequence=NULL,body_ref_start=NULL,body_ref_end=NULL,
+                           body=X'',body_encoding=0,body_bytes=excluded.body_bytes,
+                           attachments=excluded.attachments,
+                           references_json='[]',references_encoding=0,
+                           fields_json='[]',fields_encoding=0,
+                           origin_json=excluded.origin_json,internal=excluded.internal,
+                           transcript_visible=excluded.transcript_visible
+                         RETURNING id",
+                    )?
+                    .query_row(
+                        params![
+                            namespace,
+                            seq,
+                            ordinal,
+                            run,
+                            message.turn_id,
+                            message.message_id,
+                            timestamp,
+                            role,
+                            body_bytes,
+                            attachments,
+                            origin,
+                            internal,
+                            transcript_visible,
+                        ],
+                        |r| r.get(0),
+                    )?;
+                packer.push(
+                    c,
+                    id,
+                    &run,
+                    dialog,
+                    blocks::BlockSlot {
+                        body: message.body.clone(),
+                        fields_json: fields.clone(),
+                        references_json: references.clone(),
+                    },
+                )?;
+                id
+            } else {
+                let (body_blob, body_enc) = encode_recall_inline(&message.body)?;
+                let (fields_blob, fields_enc) = encode_recall_inline(&fields)?;
+                let (refs_blob, refs_enc) = encode_recall_inline(&references)?;
+                c.prepare_cached(
+                    "INSERT INTO agent_recall_messages(
+                         namespace_id,sequence,ordinal,run,turn,message,at,role,
+                         body,body_encoding,body_bytes,
+                         attachments,references_json,references_encoding,
+                         fields_json,fields_encoding,origin_json,internal,transcript_visible
+                     )
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     ON CONFLICT(namespace_id,sequence,ordinal) DO UPDATE SET
+                       run=excluded.run,turn=excluded.turn,message=excluded.message,at=excluded.at,role=excluded.role,
+                       block_id=NULL,block_slot=NULL,
+                       body_ref_sequence=NULL,body_ref_start=NULL,body_ref_end=NULL,
+                       body=excluded.body,body_encoding=excluded.body_encoding,body_bytes=excluded.body_bytes,
+                       attachments=excluded.attachments,
+                       references_json=excluded.references_json,references_encoding=excluded.references_encoding,
+                       fields_json=excluded.fields_json,fields_encoding=excluded.fields_encoding,
+                       origin_json=excluded.origin_json,internal=excluded.internal,
+                       transcript_visible=excluded.transcript_visible
+                     RETURNING id",
+                )?
+                .query_row(
+                    params![
+                        namespace,
+                        seq,
+                        ordinal,
+                        run,
+                        message.turn_id,
+                        message.message_id,
+                        timestamp,
+                        role,
+                        body_blob,
+                        body_enc,
+                        body_bytes,
+                        attachments,
+                        refs_blob,
+                        refs_enc,
+                        fields_blob,
+                        fields_enc,
+                        origin,
+                        internal,
+                        transcript_visible,
+                    ],
+                    |r| r.get(0),
+                )?
+            }
         }
         MessageLayout::LegacyV58OwnerSession => c
             .prepare_cached(
@@ -2446,15 +2735,9 @@ fn insert_raw(
         && message.role != Role::Compaction
         && !message.body.is_empty()
     {
-        let conversation = matches!(message.role, Role::User | Role::Assistant | Role::Failure);
         fts.submit(
             c,
-            PendingFtsOp::Insert(Postings::new(
-                id,
-                &message.body,
-                &message.fields,
-                conversation,
-            )?),
+            PendingFtsOp::Insert(Postings::new(id, &message.body, &message.fields, dialog)?),
         )?;
     }
     Ok(id)
@@ -2473,6 +2756,7 @@ fn project(
     layout: MessageLayout,
     mut state: Option<&mut RebuildState>,
     pending_fts: Option<&mut Vec<PendingFtsOp>>,
+    skip_admission_ordinals: &[u64],
 ) -> Result<(), StoreError> {
     if spec.schema_version != SCHEMA_VERSION
         || fact.schema_version != SCHEMA_VERSION
@@ -2674,50 +2958,75 @@ fn project(
                     ..
                 } => {
                     if source_messages.is_empty() {
-                        let message_id = match &spec.trigger {
-                            Trigger::Message { message_id } => message_id.clone(),
-                            _ => fact.id.to_string(),
-                        };
-                        insert(
-                            c,
-                            spec,
-                            fact,
-                            input_message(
+                        if !skip_admission_ordinals.contains(&0) {
+                            let message_id = match &spec.trigger {
+                                Trigger::Message { message_id } => message_id.clone(),
+                                _ => fact.id.to_string(),
+                            };
+                            insert(
+                                c,
                                 spec,
                                 fact,
-                                sequence,
-                                0,
-                                message_id,
-                                content,
-                                spec.input.clone(),
-                            ),
-                            layout,
-                            &mut fts,
-                        )?;
+                                input_message(
+                                    spec,
+                                    fact,
+                                    sequence,
+                                    0,
+                                    message_id,
+                                    content,
+                                    spec.input.clone(),
+                                ),
+                                layout,
+                                &mut fts,
+                                state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                            )?;
+                        }
                     } else {
                         for (ordinal, source) in source_messages.into_iter().enumerate() {
                             source.validate().map_err(invalid)?;
+                            let ordinal = u64::try_from(ordinal)
+                                .map_err(|_| invalid("Recall source ordinal overflow"))?;
+                            if skip_admission_ordinals.contains(&ordinal) {
+                                continue;
+                            }
                             let mut indexed = input_message(
                                 spec,
                                 fact,
                                 sequence,
-                                u64::try_from(ordinal)
-                                    .map_err(|_| invalid("Recall source ordinal overflow"))?,
+                                ordinal,
                                 source.message.message_id,
                                 source.message.content,
                                 spec.input.clone(),
                             );
                             indexed.origin = source.message.origin;
-                            insert(c, spec, fact, indexed, layout, &mut fts)?;
+                            insert(
+                                c,
+                                spec,
+                                fact,
+                                indexed,
+                                layout,
+                                &mut fts,
+                                state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                            )?;
                         }
                     }
                 }
                 RunInput::Code { source } => {
-                    let mut row = message;
-                    row.role = Role::User;
-                    row.body = source;
-                    row.references.push(spec.input.clone());
-                    insert(c, spec, fact, row, layout, &mut fts)?;
+                    if !skip_admission_ordinals.contains(&0) {
+                        let mut row = message;
+                        row.role = Role::User;
+                        row.body = source;
+                        row.references.push(spec.input.clone());
+                        insert(
+                            c,
+                            spec,
+                            fact,
+                            row,
+                            layout,
+                            &mut fts,
+                            state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                        )?;
+                    }
                 }
                 RunInput::Continuation { .. }
                 | RunInput::CheckpointHandoff { .. }
@@ -2779,7 +3088,15 @@ fn project(
             })?;
             message.references.push(output.clone());
             let body_copy = message.body.clone();
-            insert(c, spec, fact, message, layout, &mut fts)?;
+            insert(
+                c,
+                spec,
+                fact,
+                message,
+                layout,
+                &mut fts,
+                state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+            )?;
             if compact && let Some((cell, cell_result_ref)) = completed_cell {
                 supersede_completed_cell(
                     c,
@@ -2835,8 +3152,20 @@ fn project(
                 .references
                 .extend(returned.artifacts.into_iter().map(|a| a.payload));
             let body_copy = message.body.clone();
-            let row_id = insert(c, spec, fact, message, layout, &mut fts)?;
+            let is_local_return = matches!(fact.fact, Fact::LocalToolReturned { .. });
+            let row_id = insert(
+                c,
+                spec,
+                fact,
+                message,
+                layout,
+                &mut fts,
+                state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+            )?;
             if compact {
+                if is_local_return && let Some(rebuild_state) = state.as_deref_mut() {
+                    rebuild_state.pin_mutable(row_id);
+                }
                 if let Some((cell, digest)) = completed_cell {
                     supersede_completed_cell(
                         c,
@@ -2895,7 +3224,15 @@ fn project(
                     });
                     cell_final(c, fact.run, cell, evidence, &mut message, compact, layout)?;
                     let body_copy = message.body.clone();
-                    insert(c, spec, fact, message, layout, &mut fts)?;
+                    insert(
+                        c,
+                        spec,
+                        fact,
+                        message,
+                        layout,
+                        &mut fts,
+                        state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                    )?;
                     if compact && let Some(digest) = completed_digest {
                         supersede_completed_cell(
                             c, spec, fact.run, cell, &digest, sequence, &body_copy, false, state,
@@ -2928,7 +3265,15 @@ fn project(
                         .references
                         .extend(returned.artifacts.into_iter().map(|a| a.payload));
                     let body_copy = message.body.clone();
-                    insert(c, spec, fact, message, layout, &mut fts)?;
+                    insert(
+                        c,
+                        spec,
+                        fact,
+                        message,
+                        layout,
+                        &mut fts,
+                        state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                    )?;
                     if compact {
                         if let Some((cell, digest)) = completed_cell {
                             supersede_completed_cell(
@@ -3055,7 +3400,7 @@ fn project(
             | Output::ThinkingDelta { message_id, text } => {
                 let thinking = matches!(output, Output::ThinkingDelta { .. });
                 if compact && let Fact::ExternalTaskObserved { task, .. } = &fact.fact {
-                    if let Some(rebuild_state) = state {
+                    if let Some(rebuild_state) = state.as_deref_mut() {
                         if !rebuild_state
                             .legacy_evidenced
                             .contains(&fact.id.to_string())
@@ -3247,8 +3592,17 @@ fn project(
                         layout,
                     )?;
                     let body_len = message.body.len();
-                    let row_id = insert(c, spec, fact, message, layout, &mut fts)?;
+                    let row_id = insert(
+                        c,
+                        spec,
+                        fact,
+                        message,
+                        layout,
+                        &mut fts,
+                        state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                    )?;
                     if let Some(rebuild_state) = state {
+                        rebuild_state.pin_mutable(row_id);
                         rebuild_state.completed_cells.insert(
                             (fact.run, *cell, result.digest.clone()),
                             (row_id, fact.id.to_string(), body_len),
@@ -3377,6 +3731,7 @@ fn project(
         layout,
         visible_receipt,
         &mut fts,
+        state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
     )?;
     Ok(())
 }
@@ -3430,9 +3785,14 @@ pub(crate) fn index_fact_in_batch(
         MessageLayout::Current,
         None,
         Some(pending_fts),
+        &[],
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fact indexing threads layout, optional rebuild state, and already-indexed queue ordinals"
+)]
 pub(super) fn index_fact_with_state(
     c: &Connection,
     spec: &RunSpec,
@@ -3441,13 +3801,24 @@ pub(super) fn index_fact_with_state(
     preloaded_ref: Option<ContentRef>,
     layout: MessageLayout,
     state: Option<&mut RebuildState>,
+    skip_admission_ordinals: &[u64],
 ) -> Result<(), StoreError> {
-    index_fact_with_sink(c, spec, fact, sequence, preloaded_ref, layout, state, None)
+    index_fact_with_sink(
+        c,
+        spec,
+        fact,
+        sequence,
+        preloaded_ref,
+        layout,
+        state,
+        None,
+        skip_admission_ordinals,
+    )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "fact indexing threads layout, optional rebuild state, and FTS batch sink"
+    reason = "fact indexing threads layout, optional rebuild state, FTS batch sink, and queue ordinals"
 )]
 fn index_fact_with_sink(
     c: &Connection,
@@ -3458,6 +3829,7 @@ fn index_fact_with_sink(
     layout: MessageLayout,
     state: Option<&mut RebuildState>,
     pending_fts: Option<&mut Vec<PendingFtsOp>>,
+    skip_admission_ordinals: &[u64],
 ) -> Result<(), StoreError> {
     match project(
         c,
@@ -3468,6 +3840,7 @@ fn index_fact_with_sink(
         layout,
         state,
         pending_fts,
+        skip_admission_ordinals,
     ) {
         Ok(()) => {
             if layout == MessageLayout::Current {
@@ -3535,7 +3908,7 @@ pub(crate) fn index_sources_in_batch(
     index_step_sources: bool,
     pending_fts: &mut Vec<PendingFtsOp>,
 ) -> Result<(), StoreError> {
-    index_sources_with_layout(
+    let _ = index_sources_with_layout(
         c,
         spec,
         fact,
@@ -3543,9 +3916,15 @@ pub(crate) fn index_sources_in_batch(
         index_step_sources,
         MessageLayout::Current,
         &mut FtsSink::Collect(pending_fts),
-    )
+        None,
+    )?;
+    Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "source projection threads layout, FTS sink, and optional replay block packer"
+)]
 fn index_sources_with_layout(
     c: &Connection,
     spec: &RunSpec,
@@ -3554,12 +3933,14 @@ fn index_sources_with_layout(
     index_step_sources: bool,
     layout: MessageLayout,
     fts: &mut FtsSink<'_>,
-) -> Result<(), StoreError> {
+    mut packer: Option<&mut ReplayPacker>,
+) -> Result<Vec<u64>, StoreError> {
     match &fact.fact {
         Fact::RunAdmitted { .. } | Fact::ExternalTaskPrepared { .. } => {}
         Fact::StepPrepared { .. } if index_step_sources => {}
-        _ => return Ok(()),
+        _ => return Ok(Vec::new()),
     }
+    let mut indexed_ordinals = Vec::new();
     // On legacy pre-v60 schemas (migrations 55/60, strictly pre-v62), resolve consumed queue
     // sources directly from agent_queue_events / agent_history_queue_requests / agent_queue_content_pins
     // with the exact same strict validation enforced by session_history::sql::sources.
@@ -3730,10 +4111,11 @@ fn index_sources_with_layout(
                     reference,
                 );
                 indexed.origin = message.message.origin;
-                insert(c, spec, fact, indexed, layout, fts)?;
+                insert(c, spec, fact, indexed, layout, fts, packer.as_deref_mut())?;
+                indexed_ordinals.push(position as u64);
             }
         }
-        return Ok(());
+        return Ok(indexed_ordinals);
     }
     let cut = crate::session_history::capture_at(c, &spec.owner, &spec.session_id, Some(sequence))?;
     let mut after = None;
@@ -3780,7 +4162,8 @@ fn index_sources_with_layout(
                 reference,
             );
             indexed.origin = message.message.origin;
-            insert(c, spec, fact, indexed, layout, fts)?;
+            insert(c, spec, fact, indexed, layout, fts, packer.as_deref_mut())?;
+            indexed_ordinals.push(source.position);
         }
         if let Some(next) = page.next {
             after = Some(next);
@@ -3788,7 +4171,7 @@ fn index_sources_with_layout(
             break;
         }
     }
-    Ok(())
+    Ok(indexed_ordinals)
 }
 
 pub(super) fn rebuild(
@@ -3856,26 +4239,79 @@ pub(crate) fn migrate_external_effect_observations(c: &Connection) -> Result<(),
     Ok(())
 }
 
+fn flush_postings_batch(c: &Connection, postings: &mut Vec<Postings>) -> Result<(), StoreError> {
+    if postings.is_empty() {
+        return Ok(());
+    }
+    let mut inserted = Vec::with_capacity(postings.len());
+    for posting in postings.drain(..) {
+        if posting.insert_meta(c)? {
+            inserted.push(posting);
+        }
+    }
+    for posting in inserted {
+        posting.insert_terms(c)?;
+    }
+    Ok(())
+}
+
 fn finalize_deferred_session_fts(
     c: &Connection,
     namespace: i64,
     preserve_dialog_through: i64,
+    packed_blocks: &[i64],
 ) -> Result<(), StoreError> {
-    let mut read = c.prepare_cached(
+    let mut postings = Vec::with_capacity(64);
+    if !packed_blocks.is_empty() {
+        let mut reader = blocks::BlockReader::default();
+        let block_sql = format!(
+            r#"SELECT d.id, d.block_slot, ({})
+               FROM agent_recall_messages d
+               WHERE d.block_id = ?1 AND d.block_id IS NOT NULL
+                 AND d.internal = 0 AND d.body_bytes > 0
+                 AND d.body_ref_sequence IS NULL AND d.role <> '"compaction"'
+                 AND NOT EXISTS (SELECT 1 FROM agent_recall_meta m WHERE m.id = d.id)
+               ORDER BY d.block_slot"#,
+            blocks::DIALOG_PREDICATE_D_SQL
+        );
+        for &block_id in packed_blocks {
+            let block_rows: Vec<(i64, i64, bool)> = c
+                .prepare_cached(&block_sql)?
+                .query_map([block_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (id, block_slot, dialog) in block_rows {
+                let slot = reader.get(c, block_id, block_slot)?;
+                postings.push(Postings::new(
+                    id,
+                    &slot.body,
+                    &serde_json::from_str::<Vec<FieldSpan>>(&slot.fields_json)?,
+                    dialog,
+                )?);
+                if postings.len() >= postings.capacity() {
+                    flush_postings_batch(c, &mut postings)?;
+                }
+            }
+        }
+        flush_postings_batch(c, &mut postings)?;
+    }
+    let loose_sql = format!(
         r#"WITH loose AS MATERIALIZED (
-               SELECT id FROM agent_recall_messages
-               WHERE namespace_id=?1 AND internal=0 AND block_id IS NULL
-                 AND body_bytes>0 AND body_ref_sequence IS NULL AND role<>'"compaction"'
-                 AND (id>?2 OR role NOT IN ('"user"','"assistant"','"failure"'))
-               ORDER BY id
+               SELECT d.id FROM agent_recall_messages d
+               WHERE d.namespace_id=?1 AND d.internal=0 AND d.block_id IS NULL
+                 AND d.body_bytes>0 AND d.body_ref_sequence IS NULL AND d.role<>'"compaction"'
+                 AND (d.id>?2 OR NOT ({}))
+                 AND NOT EXISTS (SELECT 1 FROM agent_recall_meta m WHERE m.id = d.id)
+               ORDER BY d.id
            )
            SELECT d.id,maka_content_text(d.body,d.body_encoding),
                   maka_content_text(d.fields_json,d.fields_encoding),
-                  d.role IN ('"user"','"assistant"','"failure"')
+                  ({})
            FROM loose CROSS JOIN agent_recall_messages d ON d.id=loose.id"#,
-    )?;
+        blocks::DIALOG_PREDICATE_D_SQL,
+        blocks::DIALOG_PREDICATE_D_SQL
+    );
+    let mut read = c.prepare_cached(&loose_sql)?;
     let mut rows = read.query(params![namespace, preserve_dialog_through])?;
-    let mut postings = Vec::with_capacity(64);
     loop {
         while postings.len() < postings.capacity() {
             let Some(row) = rows.next()? else { break };
@@ -3889,18 +4325,16 @@ fn finalize_deferred_session_fts(
         if postings.is_empty() {
             break;
         }
-        let mut inserted = Vec::with_capacity(postings.len());
-        for posting in postings.drain(..) {
-            if posting.insert_meta(c)? {
-                inserted.push(posting);
-            }
-        }
-        for posting in inserted {
-            posting.insert_terms(c)?;
-        }
+        flush_postings_batch(c, &mut postings)?;
     }
     blocks::pack_replayed_session(c, namespace, preserve_dialog_through)
 }
+
+const TOUCHED_BLOCKS_SQL: &str = "SELECT DISTINCT d.block_id
+     FROM temp.recall_replay_stale s
+     CROSS JOIN agent_recall_messages d ON d.id = s.id
+     WHERE d.block_id IS NOT NULL
+     ORDER BY d.block_id";
 
 pub(crate) fn rebuild_deferred_session(
     c: &Connection,
@@ -3926,8 +4360,15 @@ pub(crate) fn rebuild_deferred_session(
         )?
         .query_map(params![namespace, owner], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    let terminal_runs: HashSet<String> = c
+        .prepare_cached(
+            "SELECT run FROM agent_runs WHERE owner=?1 AND session=?2 AND terminal IS NOT NULL",
+        )?
+        .query_map(params![owner, session], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     let mut state = RebuildState::new_deferred_fts(legacy_evidenced, active_evidenced);
     state.fts_mode = FtsMode::Replay { preserve_dialog };
+    state.enable_replay_packer(namespace, terminal_runs);
     let preserve_dialog_through = if preserve_dialog {
         c.query_row(
             "SELECT COALESCE(MAX(id),0) FROM agent_recall_messages",
@@ -3937,24 +4378,6 @@ pub(crate) fn rebuild_deferred_session(
     } else {
         0
     };
-    let dialog_filter = if preserve_dialog {
-        r#"AND role NOT IN ('"user"','"assistant"','"failure"')"#
-    } else {
-        ""
-    };
-    c.execute_batch("CREATE TEMP TABLE IF NOT EXISTS recall_replay_stale(id INTEGER PRIMARY KEY)")?;
-    c.execute(
-        &format!("INSERT INTO temp.recall_replay_stale SELECT id FROM agent_recall_messages WHERE namespace_id=? {dialog_filter}"),
-        [namespace],
-    )?;
-    c.execute(
-        "DELETE FROM agent_recall_meta WHERE id IN (SELECT id FROM temp.recall_replay_stale)",
-        [],
-    )?;
-    c.execute(
-        "DELETE FROM agent_recall_tool_stages WHERE id IN (SELECT id FROM temp.recall_replay_stale)",
-        [],
-    )?;
     let tool_only = preserve_dialog
         && !needs_catch_up_session(c, owner, session, None)?
         && !c.query_row(
@@ -3963,6 +4386,32 @@ pub(crate) fn rebuild_deferred_session(
             params![owner, session, namespace],
             |r| r.get::<_, bool>(0),
         )?;
+    let stale_filter = if !preserve_dialog {
+        String::new()
+    } else if tool_only {
+        format!("AND role NOT IN ({})", blocks::DIALOG_ROLES_SQL)
+    } else {
+        format!("AND NOT ({})", blocks::DIALOG_PREDICATE_SQL)
+    };
+    c.execute_batch("CREATE TEMP TABLE IF NOT EXISTS recall_replay_stale(id INTEGER PRIMARY KEY)")?;
+    c.execute(
+        &format!("INSERT INTO temp.recall_replay_stale SELECT id FROM agent_recall_messages WHERE namespace_id=? {stale_filter}"),
+        [namespace],
+    )?;
+    // Force SQLite to drive from the small temp table instead of scanning the global
+    // agent_recall_messages_block partial index across every namespace.
+    let touched_blocks: Vec<i64> = c
+        .prepare_cached(TOUCHED_BLOCKS_SQL)?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    c.execute(
+        "DELETE FROM agent_recall_meta WHERE id IN (SELECT id FROM temp.recall_replay_stale)",
+        [],
+    )?;
+    c.execute(
+        "DELETE FROM agent_recall_tool_stages WHERE id IN (SELECT id FROM temp.recall_replay_stale)",
+        [],
+    )?;
     if !tool_only {
         for table in ["agent_recall_heads", "agent_recall_gaps"] {
             c.execute(
@@ -3989,12 +4438,40 @@ pub(crate) fn rebuild_deferred_session(
         [],
     )?;
     c.execute("DELETE FROM temp.recall_replay_stale", [])?;
+    let mut packer = state
+        .replay_packer
+        .take()
+        .expect("replay packer enabled for deferred session rebuild");
+    packer.drain_pending_mutable(c)?;
+    if !touched_blocks.is_empty() {
+        let mut reader = blocks::BlockReader::default();
+        let surviving_sql = format!(
+            "SELECT id, run, block_slot, ({})
+             FROM agent_recall_messages
+             WHERE block_id = ?1 AND block_id IS NOT NULL
+             ORDER BY block_slot",
+            blocks::DIALOG_PREDICATE_SQL
+        );
+        for old_block_id in touched_blocks {
+            let surviving: Vec<(i64, String, i64, bool)> = c
+                .prepare_cached(&surviving_sql)?
+                .query_map([old_block_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for (id, run, block_slot, dialog) in surviving {
+                let slot = reader.slot(c, old_block_id, block_slot)?;
+                packer.push(c, id, &run, dialog, slot)?;
+            }
+        }
+    }
+    packer.flush_all(c)?;
     c.execute(
         "DELETE FROM agent_recall_blocks WHERE namespace_id=? AND NOT EXISTS
-         (SELECT 1 FROM agent_recall_messages WHERE block_id=agent_recall_blocks.id)",
+         (SELECT 1 FROM agent_recall_messages WHERE block_id=agent_recall_blocks.id AND block_id IS NOT NULL)",
         [namespace],
     )?;
-    finalize_deferred_session_fts(c, namespace, preserve_dialog_through)
+    finalize_deferred_session_fts(c, namespace, preserve_dialog_through, &packer.new_blocks)
 }
 
 pub(super) fn rebuild_session_rows(
@@ -4034,20 +4511,26 @@ fn rebuild_session_rows_filtered(
     let mut after = 0i64;
     let mut cached_spec: Option<(i64, RunSpec)> = None;
     loop {
-        let headers: Vec<(i64, i64, String, Vec<u8>)> = match current_ns {
+        let headers: Vec<(i64, i64, String, Vec<u8>, String, String)> = match current_ns {
             Some(ns_id) => {
                 let sql = if tool_only {
-                    "SELECT h.sequence, r.spec_content_id, b.content_sha256, maka_content_bytes(b.payload, b.encoding)
+                    "SELECT h.sequence, r.spec_content_id, b.content_sha256,
+                            CASE WHEN h.kind = 'run_terminated' THEN X''
+                                 ELSE maka_content_bytes(b.payload, b.encoding) END,
+                            h.kind, h.run
                      FROM agent_session_history h
                      JOIN agent_facts f ON f.sequence = h.sequence
                      JOIN agent_run_specs r ON r.run = h.run
                      JOIN contents b ON b.id = f.body_content_id
                      WHERE h.namespace_id = ? AND h.sequence > ?
-                       AND (h.tool_use_id IS NOT NULL OR h.kind IN ('cell', 'context_compacted'))
+                       AND (h.tool_use_id IS NOT NULL
+                            OR h.kind IN ('cell', 'context_compacted', 'run_terminated'))
                      ORDER BY h.sequence
                      LIMIT 256"
                 } else {
-                    "SELECT h.sequence, r.spec_content_id, b.content_sha256, maka_content_bytes(b.payload, b.encoding)
+                    "SELECT h.sequence, r.spec_content_id, b.content_sha256,
+                            maka_content_bytes(b.payload, b.encoding),
+                            h.kind, h.run
                      FROM agent_session_history h
                      JOIN agent_facts f ON f.sequence = h.sequence
                      JOIN agent_run_specs r ON r.run = h.run
@@ -4058,13 +4541,20 @@ fn rebuild_session_rows_filtered(
                 };
                 c.prepare_cached(sql)?
                     .query_map(params![ns_id, after], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
                     })?
                     .collect::<Result<_, _>>()?
             }
             None => c
                 .prepare_cached(
-                    "SELECT h.sequence, r.spec_content_id, b.content_sha256, b.payload
+                    "SELECT h.sequence, r.spec_content_id, b.content_sha256, b.payload, h.kind, h.run
                      FROM agent_session_history h
                      JOIN agent_facts f ON f.sequence = h.sequence
                      JOIN agent_run_specs r ON r.run = h.run
@@ -4074,14 +4564,28 @@ fn rebuild_session_rows_filtered(
                      LIMIT 256",
                 )?
                 .query_map(params![owner, session, after], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
                 })?
                 .collect::<Result<_, _>>()?,
         };
         if headers.is_empty() {
             break;
         }
-        for (sequence, spec_id, digest, bytes) in headers {
+        for (sequence, spec_id, digest, bytes, kind, run) in headers {
+            if tool_only && kind == "run_terminated" {
+                if let Some(rebuild_state) = state.as_deref_mut() {
+                    rebuild_state.flush_replay_run(c, &run)?;
+                }
+                after = sequence;
+                continue;
+            }
             if cached_spec.as_ref().is_none_or(|(id, _)| *id != spec_id) {
                 let spec_bytes: Vec<u8> = c.query_row(
                     if layout == MessageLayout::Current {
@@ -4106,17 +4610,8 @@ fn rebuild_session_rows_filtered(
             };
             let fact: RecordedFact = serde_json::from_slice(&bytes)?;
             let seq_u64 = unsigned(sequence)?;
-            index_fact_with_state(
-                c,
-                spec,
-                &fact,
-                seq_u64,
-                Some(body_ref),
-                layout,
-                state.as_deref_mut(),
-            )?;
-            if !tool_only {
-                index_sources_with_layout(
+            if !tool_only && matches!(fact.fact, Fact::RunAdmitted { .. }) {
+                let skip_ordinals = index_sources_with_layout(
                     c,
                     spec,
                     &fact,
@@ -4124,7 +4619,41 @@ fn rebuild_session_rows_filtered(
                     true,
                     layout,
                     &mut FtsSink::from_mode(fts_mode),
+                    state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
                 )?;
+                index_fact_with_state(
+                    c,
+                    spec,
+                    &fact,
+                    seq_u64,
+                    Some(body_ref),
+                    layout,
+                    state.as_deref_mut(),
+                    &skip_ordinals,
+                )?;
+            } else {
+                index_fact_with_state(
+                    c,
+                    spec,
+                    &fact,
+                    seq_u64,
+                    Some(body_ref),
+                    layout,
+                    state.as_deref_mut(),
+                    &[],
+                )?;
+                if !tool_only {
+                    let _ = index_sources_with_layout(
+                        c,
+                        spec,
+                        &fact,
+                        seq_u64,
+                        true,
+                        layout,
+                        &mut FtsSink::from_mode(fts_mode),
+                        state.as_deref_mut().and_then(|s| s.replay_packer.as_mut()),
+                    )?;
+                }
             }
             after = sequence;
         }
@@ -4413,4 +4942,339 @@ pub(crate) fn catch_up_owner_step(
         changed: step.changed,
         has_more: step.has_more || sessions.len() > 1,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::cells::{CellObservation, CellOutput, SessionPublication};
+    use maka_event_log::{ROOT_MIGRATIONS, content};
+    use serde_json::json;
+
+    fn open_migrated_memory_db() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        maka_event_log::content::register_sql_functions(&c).unwrap();
+        c.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let catalog: Vec<_> = ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        maka_event_log::migration::run(&c, &catalog).unwrap();
+        c
+    }
+
+    #[test]
+    fn touched_blocks_query_drives_from_temp_stale_table() {
+        let c = open_migrated_memory_db();
+        c.execute_batch("CREATE TEMP TABLE recall_replay_stale(id INTEGER PRIMARY KEY)")
+            .unwrap();
+        let plan: Vec<String> = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {TOUCHED_BLOCKS_SQL}"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let joined = plan.join(
+            "
+",
+        );
+        assert!(
+            joined.contains("SCAN s"),
+            "TOUCHED_BLOCKS_SQL must drive from temp.recall_replay_stale:
+{joined}"
+        );
+        assert!(
+            joined.contains("SEARCH d USING INTEGER PRIMARY KEY"),
+            "TOUCHED_BLOCKS_SQL must probe agent_recall_messages by rowid:
+{joined}"
+        );
+        assert!(
+            !joined.contains("agent_recall_messages_block"),
+            "TOUCHED_BLOCKS_SQL must not scan the global block partial index:
+{joined}"
+        );
+    }
+
+    #[test]
+    fn tool_only_replay_flushes_background_cell_pending_mutable_at_run_terminated() {
+        let c = open_migrated_memory_db();
+        let owner: RunOwner = serde_json::from_value(json!({
+            "deployment": "00000000-0000-0000-0000-000000000001",
+            "namespace": ["00000000-0000-0000-0000-000000000002"]
+        }))
+        .unwrap();
+        let owner_json = serde_json::to_string(&owner).unwrap();
+        let session = "ma_bg_cell_run_flush";
+        fn put_json<T: serde::Serialize>(c: &Connection, value: &T) -> (i64, ContentRef) {
+            let bytes = serde_json::to_vec(value).unwrap();
+            let digest = maka_agent_facts::artifact::content_digest(&bytes);
+            let cid = content::put(c, &digest, &bytes).unwrap();
+            (
+                cid,
+                ContentRef {
+                    digest,
+                    bytes: bytes.len() as u64,
+                },
+            )
+        }
+        let ns_id = crate::namespace::ensure_id(&c, &owner_json, session)
+            .unwrap()
+            .as_i64();
+        let (_, empty_ref) = put_json(&c, &json!({}));
+
+        let mut seq = 1i64;
+        let mut terminal_runs = HashSet::new();
+        let mut expected_failure_row_id = None;
+        for run_idx in 0..3usize {
+            let run = RunId::new();
+            let run_str = run.to_string();
+            terminal_runs.insert(run_str.clone());
+            let spec: RunSpec = serde_json::from_value(json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "sessionId": session,
+                "turnId": format!("turn-{run_idx}"),
+                "owner": owner,
+                "origin": { "kind": "local" },
+                "trigger": { "kind": "message", "message_id": format!("m-{run_idx}") },
+                "workspace": "/tmp",
+                "permissionBasis": {
+                    "boundaryRevision": 1,
+                    "binding": { "id": "00000000-0000-0000-0000-000000000003", "permissionEpoch": 1 }
+                },
+                "permissionCeiling": {
+                    "sandbox": { "kind": "disabled" },
+                    "approval": { "kind": "never" }
+                },
+                "backend": {
+                    "kind": "model",
+                    "binding": {
+                        "host_root_id": null,
+                        "connection_id": "conn-1",
+                        "connection_slug": "fixture",
+                        "model": "fixture"
+                    },
+                    "descriptor": empty_ref
+                },
+                "collaboration": "agent",
+                "language": "en",
+                "toolDiscovery": false,
+                "systemPrompt": empty_ref,
+                "toolSelection": empty_ref,
+                "input": empty_ref,
+                "budget": { "retries": 2 }
+            }))
+            .unwrap();
+            let (spec_cid, _) = put_json(&c, &spec);
+            c.execute(
+                "INSERT INTO agent_run_specs(run, schema_version, owner, session, spec_content_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![run_str, SCHEMA_VERSION, owner_json, session, spec_cid],
+            )
+            .unwrap();
+            let term_label = if run_idx == 2 { "failed" } else { "completed" };
+            c.execute(
+                "INSERT INTO agent_runs(
+                     run, schema_version, owner, session, admission_sequence, local, revision,
+                     control_version, stopped, terminal, tokens, retries, cancelled_by_risk, replans
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 1, 1, 1, 0, ?6, 0, 0, 0, '[]')",
+                params![
+                    run_str,
+                    SCHEMA_VERSION,
+                    owner_json,
+                    session,
+                    seq,
+                    term_label
+                ],
+            )
+            .unwrap();
+
+            let adm_seq = seq;
+            let cell = CellId::new();
+            let (result_cid, result_ref) = put_json(
+                &c,
+                &CellObservation::Completed {
+                    cell_id: cell,
+                    content: vec![CellOutput::Text {
+                        text: format!("bg-cell-output-{run_idx}"),
+                    }],
+                    result: Value::Null,
+                },
+            );
+            let completed_fact = RecordedFact {
+                schema_version: SCHEMA_VERSION,
+                id: FactId::new(),
+                run,
+                revision: 1,
+                at: UnixMillis(1_000 + seq),
+                fact: Fact::Cell {
+                    event: CellEvent::Completed {
+                        cell,
+                        result: result_ref,
+                        publication: SessionPublication {
+                            values: Default::default(),
+                            loaded_tools: None,
+                        },
+                    },
+                },
+            };
+            let (completed_cid, _) = put_json(&c, &completed_fact);
+            c.execute(
+                "INSERT INTO agent_facts(sequence, id, run, revision, schema_version, at, body_content_id)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)",
+                params![
+                    seq,
+                    completed_fact.id.to_string(),
+                    run_str,
+                    SCHEMA_VERSION,
+                    completed_fact.at.0,
+                    completed_cid
+                ],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO agent_content_pins(run, content_id) VALUES (?1, ?2)",
+                params![run_str, result_cid],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO agent_history_content_refs(run, content_id, first_sequence) VALUES (?1, ?2, ?3)",
+                params![run_str, result_cid, seq],
+            )
+            .unwrap();
+            let digest_bytes = [run_idx as u8; 32];
+            c.execute(
+                "INSERT INTO agent_session_history(
+                     namespace_id, sequence, run, admission_sequence, kind,
+                     prefix_digest, tool_start, opening_message, fact_id, result_source, historical
+                 ) VALUES (?1, ?2, ?3, ?4, 'cell', ?5, 0, 0, ?6, 0, 0)",
+                params![
+                    ns_id,
+                    seq,
+                    run_str,
+                    adm_seq,
+                    &digest_bytes[..],
+                    completed_fact.id.to_string()
+                ],
+            )
+            .unwrap();
+            seq += 1;
+
+            let term_fact = RecordedFact {
+                schema_version: SCHEMA_VERSION,
+                id: FactId::new(),
+                run,
+                revision: 2,
+                at: UnixMillis(1_000 + seq),
+                fact: Fact::RunTerminated {
+                    terminal: if run_idx == 2 {
+                        Terminal::Failed
+                    } else {
+                        Terminal::Completed
+                    },
+                    diagnostic: (run_idx == 2).then(|| "original-failure-dialog".into()),
+                },
+            };
+            let (term_cid, _) = put_json(&c, &term_fact);
+            c.execute(
+                "INSERT INTO agent_facts(sequence, id, run, revision, schema_version, at, body_content_id)
+                 VALUES (?1, ?2, ?3, 2, ?4, ?5, ?6)",
+                params![
+                    seq,
+                    term_fact.id.to_string(),
+                    run_str,
+                    SCHEMA_VERSION,
+                    term_fact.at.0,
+                    term_cid
+                ],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO agent_session_history(
+                     namespace_id, sequence, run, admission_sequence, kind,
+                     prefix_digest, tool_start, opening_message, fact_id, result_source, historical
+                 ) VALUES (?1, ?2, ?3, ?4, 'run_terminated', ?5, 0, 0, ?6, 0, 0)",
+                params![
+                    ns_id,
+                    seq,
+                    run_str,
+                    adm_seq,
+                    &digest_bytes[..],
+                    term_fact.id.to_string()
+                ],
+            )
+            .unwrap();
+            if run_idx == 2 {
+                let failure_blk = blocks::insert_block(
+                    &c,
+                    ns_id,
+                    &run_str,
+                    &[blocks::BlockSlot {
+                        body: "original-failure-dialog".into(),
+                        fields_json: "[]".into(),
+                        references_json: "[]".into(),
+                    }],
+                )
+                .unwrap();
+                c.execute(
+                    r#"INSERT INTO agent_recall_messages(
+                           namespace_id, sequence, ordinal, run, turn, message, at, role,
+                           body, body_encoding, body_bytes,
+                           attachments, references_json, references_encoding,
+                           fields_json, fields_encoding, origin_json, internal, transcript_visible,
+                           block_id, block_slot
+                       ) VALUES (?1, ?2, 0, ?3, 'turn-2', 'fail-msg', 1010, '"failure"',
+                                 X'', 0, 23, '[]', '[]', 0, '[]', 0, NULL, 0, 1, ?4, 0)"#,
+                    params![ns_id, seq, run_str, failure_blk],
+                )
+                .unwrap();
+                expected_failure_row_id = Some((c.last_insert_rowid(), failure_blk));
+            }
+            seq += 1;
+        }
+
+        c.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS recall_replay_stale(id INTEGER PRIMARY KEY);
+             DELETE FROM temp.recall_replay_stale;",
+        )
+        .unwrap();
+        let mut state = RebuildState::new_deferred_fts(HashSet::new(), HashSet::new());
+        state.fts_mode = FtsMode::Replay {
+            preserve_dialog: true,
+        };
+        state.enable_replay_packer(ns_id, terminal_runs);
+
+        rebuild_session_rows_filtered(
+            &c,
+            &owner,
+            &owner_json,
+            session,
+            MessageLayout::Current,
+            true,
+            Some(&mut state),
+        )
+        .unwrap();
+
+        let packer = state.replay_packer.as_ref().unwrap();
+        assert!(
+            packer.pending_mutable.is_empty(),
+            "tool_only replay must flush pending_mutable at each run_terminated boundary"
+        );
+        assert!(
+            packer.tool.is_empty(),
+            "tool_only replay must flush per-run tool packs at each run_terminated boundary"
+        );
+        assert!(state.completed_cells.is_empty());
+        assert_eq!(packer.new_blocks.len(), 3);
+
+        let (failure_id, failure_blk) = expected_failure_row_id.unwrap();
+        let current_blk: i64 = c
+            .query_row(
+                "SELECT block_id FROM agent_recall_messages WHERE id=?1",
+                [failure_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(current_blk, failure_blk);
+    }
 }

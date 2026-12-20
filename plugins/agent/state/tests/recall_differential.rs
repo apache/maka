@@ -1285,6 +1285,10 @@ async fn upgrade_mixed_blocks(blocks_per_run: usize) -> (Fixture, Connection) {
         .unwrap();
     c.execute("DELETE FROM agent_recall_stage_backfill", [])
         .unwrap();
+    c.execute_batch(include_str!(
+        "../migrations/0108_recall_repack_zombie_blocks.sql"
+    ))
+    .unwrap();
     (fx, c)
 }
 
@@ -2210,5 +2214,1030 @@ async fn generated_facts_define_recall_visibility_at_each_storage_boundary() {
         .unwrap();
     let tree = SourceTree::snapshot(&historical).await.unwrap();
     assert_corpus_navigation(&recall, &cut, completed, &probes, Some(&tree)).await;
+    fx.finish().await;
+}
+
+async fn append_heavy_tool_run(
+    fx: &Fixture,
+    session: &str,
+    turn_id: &str,
+    run_idx: usize,
+    tool_pairs: usize,
+    payload_bytes: usize,
+    at_ms: u64,
+) -> (RunId, String) {
+    use maka_agent_facts::{
+        artifact::ToolReturn,
+        durable::{AcceptedResult, ToolKey},
+        tool_call::ToolSettlement,
+        tool_output::{
+            AcceptedToolResult, DurableToolProjection, ReturnedToolResult, StoredToolResult,
+            ToolOutput,
+        },
+    };
+
+    let (run, head, claim) = fx
+        .admit_user_turn(session, turn_id, &format!("heavy-user-{run_idx}"), at_ms)
+        .await;
+    let step = StepId::new();
+    let surface = blob(&CompositionSurface {
+        system_prompt: None,
+        tools: Vec::new(),
+        sources: Vec::new(),
+    });
+    let request = blob(&step_spec(
+        step,
+        surface.reference().clone(),
+        fx.empty.reference().clone(),
+    ));
+    let attempt = ModelAttemptId::new();
+    let thinking_marker = format!("heavy-thinking-run-{run_idx}");
+    let mut changes = vec![
+        Change::new(
+            Fact::StepPrepared {
+                step,
+                request: request.reference().clone(),
+                adjudications: Vec::new(),
+            },
+            UnixMillis((at_ms + 1) as i64),
+        ),
+        Change::new(
+            Fact::ModelAttemptPrepared { attempt, step },
+            UnixMillis((at_ms + 2) as i64),
+        ),
+        Change::new(
+            Fact::ModelAttemptAdmitted {
+                attempt,
+                upstream: json!({}),
+            },
+            UnixMillis((at_ms + 3) as i64),
+        ),
+        Change::new(
+            Fact::ModelObserved {
+                attempt,
+                index: 0,
+                continuation: None,
+                part: ModelPart::Text {
+                    text_kind: TextKind::Thinking,
+                    text: format!("{thinking_marker} internal reasoning").into(),
+                    provider_options: None,
+                },
+            },
+            UnixMillis((at_ms + 4) as i64),
+        ),
+    ];
+    let mut blobs = vec![surface, request];
+    let mut next_ts = at_ms + 5;
+    let mut obs_index = 1u64;
+    let pad = "payload_word ".repeat((payload_bytes / 13).max(1));
+    let mut tool_calls = Vec::with_capacity(tool_pairs);
+    for i in 0..tool_pairs {
+        let call_id = format!("call-{run_idx}-{i}");
+        let marker = format!("heavy_tool_{run_idx}_{i}");
+        let arg_text = format!("{marker} {pad}");
+        let part: ModelPart = wire(json!({
+            "kind": "tool_call",
+            "call": {
+                "id": call_id,
+                "name": "shell",
+                "input": { "kind": "json", "data": { "cmd": arg_text } },
+                "provider_executed": false
+            }
+        }));
+        changes.push(Change::new(
+            Fact::ModelObserved {
+                attempt,
+                index: obs_index,
+                continuation: None,
+                part,
+            },
+            UnixMillis(next_ts as i64),
+        ));
+        obs_index += 1;
+        next_ts += 1;
+        tool_calls.push((call_id, marker));
+    }
+    changes.push(Change::new(
+        Fact::ModelObserved {
+            attempt,
+            index: obs_index,
+            continuation: None,
+            part: ModelPart::Text {
+                text_kind: TextKind::Text,
+                text: format!("heavy-assistant-answer-{run_idx}").into(),
+                provider_options: None,
+            },
+        },
+        UnixMillis(next_ts as i64),
+    ));
+    next_ts += 1;
+    changes.push(Change::new(
+        Fact::ModelClosed {
+            attempt,
+            outcome: Outcome::Success,
+            diagnostic: None,
+            usage: ModelUsage::default(),
+            protocol: json!({}),
+        },
+        UnixMillis(next_ts as i64),
+    ));
+    next_ts += 1;
+    changes.push(Change::new(
+        Fact::ModelCleanupObserved {
+            attempt,
+            cleanup: OperationCleanup::Confirmed,
+        },
+        UnixMillis(next_ts as i64),
+    ));
+    next_ts += 1;
+    for (call_id, marker) in tool_calls {
+        let tool_key = ToolKey {
+            attempt,
+            call: call_id,
+        };
+        changes.push(Change::new(
+            wire(json!({
+                "kind": "tool_decided",
+                "tool": tool_key,
+                "decision": {
+                    "kind": "approved",
+                    "input": fx.empty.reference(),
+                    "resources": [],
+                    "display": {},
+                    "semantics": "parallel"
+                }
+            })),
+            UnixMillis(next_ts as i64),
+        ));
+        next_ts += 1;
+        changes.push(Change::new(
+            Fact::ToolAdmitted {
+                tool: tool_key.clone(),
+            },
+            UnixMillis(next_ts as i64),
+        ));
+        next_ts += 1;
+        let result_body = format!("result_{marker} {pad}");
+        let returned = blob(&ToolReturn {
+            schema_version: SCHEMA_VERSION,
+            artifacts: Vec::new(),
+            body: StoredToolResult::Inline(Box::new(ReturnedToolResult {
+                output: ToolOutput::Json(json!({ "text": result_body })),
+                projection: DurableToolProjection::Text {
+                    text: result_body.clone(),
+                },
+                is_error: false,
+                loaded_tools: Default::default(),
+                display_budget_chars: None,
+            })),
+        });
+        let accepted = blob(&AcceptedToolResult::Local {
+            result: returned.reference().clone(),
+        });
+        changes.push(Change::new(
+            Fact::LocalToolReturned {
+                tool: tool_key.clone(),
+                result: returned.reference().clone(),
+                is_error: false,
+                settlement: ToolSettlement::Returned,
+                cell_observation: None,
+            },
+            UnixMillis(next_ts as i64),
+        ));
+        next_ts += 1;
+        changes.push(Change::new(
+            Fact::ToolResultAccepted {
+                tool: tool_key,
+                result: accepted.reference().clone(),
+                outcome: AcceptedResult::Succeeded,
+            },
+            UnixMillis(next_ts as i64),
+        ));
+        next_ts += 1;
+        blobs.push(returned);
+        blobs.push(accepted);
+    }
+    let head = fx
+        .store
+        .append(&claim, head, changes, blobs)
+        .await
+        .unwrap()
+        .head;
+    fx.terminate(&claim, head, next_ts).await;
+    (run, thinking_marker)
+}
+
+#[tokio::test]
+async fn stage_backfill_repacks_internal_thinking_without_zombie_blocks() {
+    let fx = Fixture::open().await;
+    let session = "ma_thinking_stage_backfill";
+    fx.create_session(session, 1_000).await;
+
+    let mut thinking_markers = Vec::new();
+    for run_idx in 0..3usize {
+        let (_, marker) = append_heavy_tool_run(
+            &fx,
+            session,
+            &format!("turn-{run_idx}"),
+            run_idx,
+            12,
+            256,
+            2_000 + (run_idx as u64) * 500,
+        )
+        .await;
+        thinking_markers.push(marker);
+    }
+
+    let warmup = fx.recall("ma_thinking_");
+    let _ = run_search(&warmup, query_for("heavy-assistant-answer-0")).await;
+    drop(warmup);
+
+    let db_path = fx._temp.path().join("root").join("runtime-rust.sqlite");
+    let owner_json = serde_json::to_string(&fx.owner).unwrap();
+    let data = fx.root.data_writer().unwrap();
+
+    for clear_head in [false, true] {
+        let (old_dialog_blocks, old_tool_blocks, ns_id) = {
+            let c = Connection::open(&db_path).unwrap();
+            let ns_id: i64 = c
+                .query_row(
+                    "SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2",
+                    params![owner_json, session],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let dialog_blocks: BTreeSet<i64> = c
+                .prepare(
+                    r#"SELECT DISTINCT block_id FROM agent_recall_messages
+                       WHERE namespace_id=?1 AND block_id IS NOT NULL
+                         AND internal=0 AND role IN ('"user"','"assistant"','"failure"')"#,
+                )
+                .unwrap()
+                .query_map([ns_id], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let tool_blocks: BTreeSet<i64> = c
+                .prepare(
+                    r#"SELECT DISTINCT block_id FROM agent_recall_messages
+                       WHERE namespace_id=?1 AND block_id IS NOT NULL
+                         AND NOT (internal=0 AND role IN ('"user"','"assistant"','"failure"'))"#,
+                )
+                .unwrap()
+                .query_map([ns_id], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(!dialog_blocks.is_empty());
+            assert!(!tool_blocks.is_empty());
+            assert!(
+                dialog_blocks.is_disjoint(&tool_blocks),
+                "dialog and non-dialog rows must not share blocks"
+            );
+            if clear_head {
+                c.execute(
+                    "DELETE FROM agent_recall_heads WHERE owner=?1 AND session=?2",
+                    params![owner_json, session],
+                )
+                .unwrap();
+            }
+            c.execute("DELETE FROM agent_recall_stage_backfill", [])
+                .unwrap();
+            c.execute(
+                "INSERT INTO agent_recall_stage_backfill VALUES (0, ?1)",
+                [ns_id],
+            )
+            .unwrap();
+            (dialog_blocks, tool_blocks, ns_id)
+        };
+
+        while maka_agent_state::recall::backfill_step(&data)
+            .await
+            .unwrap()
+        {}
+
+        {
+            let c = Connection::open(&db_path).unwrap();
+            let remaining_blocks: BTreeSet<i64> = c
+                .prepare("SELECT id FROM agent_recall_blocks WHERE namespace_id=?1")
+                .unwrap()
+                .query_map([ns_id], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            for old_tool in &old_tool_blocks {
+                assert!(
+                    !remaining_blocks.contains(old_tool),
+                    "zombie old tool block {old_tool} survived stage backfill (clear_head={clear_head})"
+                );
+            }
+            for old_dialog in &old_dialog_blocks {
+                assert!(
+                    remaining_blocks.contains(old_dialog),
+                    "existing dialog block {old_dialog} must be preserved (clear_head={clear_head})"
+                );
+            }
+            let loose_rows: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM agent_recall_messages WHERE namespace_id=?1 AND block_id IS NULL",
+                    [ns_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(loose_rows, 0);
+            let sparse_blocks: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM (
+                         SELECT block_id, COUNT(*) AS cnt, MAX(block_slot) AS max_slot
+                         FROM agent_recall_messages
+                         WHERE namespace_id=?1 AND block_id IS NOT NULL
+                         GROUP BY block_id
+                     ) WHERE max_slot + 1 <> cnt",
+                    [ns_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(sparse_blocks, 0);
+            let fk_errors: i64 = c
+                .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(fk_errors, 0);
+        }
+
+        let recall = fx.recall("ma_thinking_");
+        let history = SessionHistory::new(data.clone(), fx.owner.clone(), session.into());
+        let cut = history.capture().await.unwrap();
+        let stop = CancellationToken::new();
+        for (run_idx, marker) in thinking_markers.iter().enumerate() {
+            let found = recall
+                .find_page(
+                    cut.clone(),
+                    Find {
+                        after: None,
+                        query: marker.clone(),
+                        case_sensitive: true,
+                        whole_word: false,
+                        include_internal: true,
+                    },
+                    stop.clone(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                !found.matches.is_empty(),
+                "internal thinking row {marker} must stay readable after stage backfill (clear_head={clear_head})"
+            );
+            let hidden = recall
+                .find_page(
+                    cut.clone(),
+                    Find {
+                        after: None,
+                        query: marker.clone(),
+                        case_sensitive: true,
+                        whole_word: false,
+                        include_internal: false,
+                    },
+                    stop.clone(),
+                )
+                .await
+                .unwrap();
+            assert!(hidden.matches.is_empty());
+
+            let batch = run_search(
+                &recall,
+                query_for(&format!("heavy-assistant-answer-{run_idx}")),
+            )
+            .await;
+            assert_no_gaps(&batch);
+            assert_eq!(batch.hits.len(), 1);
+
+            let tool_batch = run_search(
+                &recall,
+                query_for(&format!("result_heavy_tool_{run_idx}_0")),
+            )
+            .await;
+            assert_no_gaps(&tool_batch);
+            assert_eq!(tool_batch.hits.len(), 1);
+        }
+        drop(recall);
+    }
+
+    drop(data);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn stage_backfill_avoids_message_btree_page_bloat_on_dbstat() {
+    let fx = Fixture::open().await;
+    let session = "ma_dbstat_bloat_check";
+    fx.create_session(session, 1_000).await;
+
+    for run_idx in 0..8usize {
+        append_heavy_tool_run(
+            &fx,
+            session,
+            &format!("turn-{run_idx}"),
+            run_idx,
+            60,
+            3_072,
+            2_000 + (run_idx as u64) * 1_000,
+        )
+        .await;
+    }
+
+    let warmup = fx.recall("ma_dbstat_");
+    let _ = run_search(&warmup, query_for("heavy-assistant-answer-0")).await;
+    drop(warmup);
+
+    let db_path = fx._temp.path().join("root").join("runtime-rust.sqlite");
+    let owner_json = serde_json::to_string(&fx.owner).unwrap();
+    let data = fx.root.data_writer().unwrap();
+
+    let (pages_before, pgsize_before, unused_before, ns_id) = {
+        let c = Connection::open(&db_path).unwrap();
+        c.execute_batch("VACUUM;").unwrap();
+        let ns_id: i64 = c
+            .query_row(
+                "SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2",
+                params![owner_json, session],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (pages, pgsize, unused): (i64, i64, i64) = c
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(pgsize), 0), COALESCE(SUM(unused), 0)
+                 FROM dbstat WHERE name='agent_recall_messages'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let row_count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM agent_recall_messages WHERE namespace_id=?1",
+                [ns_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(row_count >= 1_400, "expected >= 1400 rows, got {row_count}");
+        assert!(pages >= 10, "expected multi-page table, got {pages} pages");
+        c.execute("DELETE FROM agent_recall_stage_backfill", [])
+            .unwrap();
+        c.execute(
+            "INSERT INTO agent_recall_stage_backfill VALUES (0, ?1)",
+            [ns_id],
+        )
+        .unwrap();
+        (pages, pgsize, unused, ns_id)
+    };
+
+    while maka_agent_state::recall::backfill_step(&data)
+        .await
+        .unwrap()
+    {}
+
+    {
+        let c = Connection::open(&db_path).unwrap();
+        let (pages_after, pgsize_after, unused_after): (i64, i64, i64) = c
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(pgsize), 0), COALESCE(SUM(unused), 0)
+                 FROM dbstat WHERE name='agent_recall_messages'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(
+            pages_after <= pages_before + 4,
+            "stage_backfill must not split agent_recall_messages B-tree pages: before=({pages_before} pages, {pgsize_before}B, {unused_before}B unused), after=({pages_after} pages, {pgsize_after}B, {unused_after}B unused)"
+        );
+        assert!(
+            unused_after * 5 < pgsize_after,
+            "agent_recall_messages unused slack must stay below 20%: before=({pages_before} pages, {unused_before}B), after=({pages_after} pages, {pgsize_after}B, {unused_after}B unused)"
+        );
+        let loose_rows: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM agent_recall_messages WHERE namespace_id=?1 AND block_id IS NULL",
+                [ns_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(loose_rows, 0);
+    }
+
+    let recall = fx.recall("ma_dbstat_");
+    let batch = run_search(&recall, query_for("result_heavy_tool_7_59")).await;
+    assert_no_gaps(&batch);
+    assert_eq!(batch.hits.len(), 1);
+    drop(recall);
+    drop(data);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn v108_repack_reclaims_zombie_blocks_from_legacy_v107_databases() {
+    let fx = Fixture::open().await;
+    let session = "ma_v108_zombie_repack";
+    fx.create_session(session, 1_000).await;
+
+    let mut thinking_markers = Vec::new();
+    for run_idx in 0..4usize {
+        let (_, marker) = append_heavy_tool_run(
+            &fx,
+            session,
+            &format!("turn-{run_idx}"),
+            run_idx,
+            25,
+            2_048,
+            2_000 + (run_idx as u64) * 1_000,
+        )
+        .await;
+        thinking_markers.push(marker);
+    }
+
+    let warmup = fx.recall("ma_v108_");
+    let _ = run_search(&warmup, query_for("heavy-assistant-answer-0")).await;
+    drop(warmup);
+
+    let db_path = fx._temp.path().join("root").join("runtime-rust.sqlite");
+    let owner_json = serde_json::to_string(&fx.owner).unwrap();
+    let data = fx.root.data_writer().unwrap();
+
+    let (zombie_ids, orphan_id, healthy_dialog_ids, healthy_new_tool_ids, bytes_before) = {
+        let c = Connection::open(&db_path).unwrap();
+        let ns_id: i64 = c
+            .query_row(
+                "SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2",
+                params![owner_json, session],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let dialog_ids: BTreeSet<i64> = c
+            .prepare(
+                r#"SELECT DISTINCT block_id FROM agent_recall_messages
+                   WHERE namespace_id=?1 AND block_id IS NOT NULL
+                     AND internal=0 AND role IN ('"user"','"assistant"','"failure"')"#,
+            )
+            .unwrap()
+            .query_map([ns_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let zombie_candidates: Vec<(i64, String, i64, i64, Option<i64>, Vec<u8>)> = c
+            .prepare(
+                r#"SELECT b.id, b.run, b.tag, b.encoding, b.logical_bytes, b.payload
+                   FROM agent_recall_blocks b
+                   WHERE b.namespace_id=?1
+                     AND EXISTS (
+                         SELECT 1 FROM agent_recall_messages m
+                         WHERE m.block_id=b.id AND m.internal=1 AND m.role='"assistant"'
+                     )
+                     AND EXISTS (
+                         SELECT 1 FROM agent_recall_messages m
+                         WHERE m.block_id=b.id AND m.role IN ('"tool_call"','"tool_result"')
+                     )"#,
+            )
+            .unwrap()
+            .query_map([ns_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            zombie_candidates.len() >= 4,
+            "expected >= 4 mixed tool+thinking blocks, got {}",
+            zombie_candidates.len()
+        );
+
+        let insert_raw_block = |c: &Connection, ns_id: i64, run: &str, bodies: &[String]| -> i64 {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&(bodies.len() as u32).to_le_bytes());
+            for body in bodies {
+                for field in [body.as_str(), "[]", "[]"] {
+                    let bytes = field.as_bytes();
+                    raw.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    raw.extend_from_slice(bytes);
+                }
+            }
+            let digest = Sha256::digest(&raw);
+            let tag = i64::from(u32::from_le_bytes([
+                digest[0], digest[1], digest[2], digest[3],
+            ]));
+            c.execute(
+                "INSERT INTO agent_recall_blocks(namespace_id, run, tag, encoding, logical_bytes, payload)
+                 VALUES(?1, ?2, ?3, 0, NULL, ?4)",
+                params![ns_id, run, tag, raw],
+            )
+            .unwrap();
+            c.last_insert_rowid()
+        };
+
+        let mut zombie_ids = BTreeSet::new();
+        let mut new_tool_ids = BTreeSet::new();
+        let first_run = zombie_candidates[0].1.clone();
+        for (old_id, run, _tag, _enc, _logical, _payload) in zombie_candidates {
+            zombie_ids.insert(old_id);
+            let tool_rows: Vec<(i64, i64)> = c
+                .prepare(
+                    r#"SELECT id, body_bytes FROM agent_recall_messages
+                       WHERE block_id=?1 AND NOT (internal=1 AND role='"assistant"')
+                       ORDER BY block_slot"#,
+                )
+                .unwrap()
+                .query_map([old_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let bodies: Vec<String> = tool_rows
+                .iter()
+                .map(|&(id, body_bytes)| {
+                    format!(
+                        "repacked-tool-{id}-{}",
+                        "t".repeat(body_bytes.clamp(0, 64) as usize)
+                    )
+                })
+                .collect();
+            let new_id = insert_raw_block(&c, ns_id, &run, &bodies);
+            new_tool_ids.insert(new_id);
+            for (slot_idx, &(row_id, _)) in tool_rows.iter().enumerate() {
+                c.execute(
+                    "UPDATE agent_recall_messages SET block_id=?1, block_slot=?2 WHERE id=?3",
+                    params![new_id, slot_idx as i64, row_id],
+                )
+                .unwrap();
+            }
+        }
+        let orphan_id = insert_raw_block(&c, ns_id, &first_run, &["orphan".repeat(1024)]);
+
+        let bytes_before: i64 = c
+            .query_row(
+                "SELECT COALESCE(SUM(length(payload)), 0) FROM agent_recall_blocks WHERE namespace_id=?1",
+                [ns_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        c.execute_batch(
+            "DROP TABLE agent_recall_block_repack;
+             DELETE FROM _sqlx_migrations WHERE version=108;",
+        )
+        .unwrap();
+        c.execute_batch(include_str!(
+            "../migrations/0108_recall_repack_zombie_blocks.sql"
+        ))
+        .unwrap();
+
+        let still_present: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM agent_recall_blocks WHERE id=?1",
+                [orphan_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(still_present, 1);
+        assert!(
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_recall_block_repack)",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+        );
+        (
+            zombie_ids,
+            orphan_id,
+            dialog_ids,
+            new_tool_ids,
+            bytes_before,
+        )
+    };
+
+    while maka_agent_state::recall::backfill_step(&data)
+        .await
+        .unwrap()
+    {}
+
+    {
+        let c = Connection::open(&db_path).unwrap();
+        let ns_id: i64 = c
+            .query_row(
+                "SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2",
+                params![owner_json, session],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_recall_block_repack)",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+        );
+        let remaining: BTreeSet<i64> = c
+            .prepare("SELECT id FROM agent_recall_blocks WHERE namespace_id=?1")
+            .unwrap()
+            .query_map([ns_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!remaining.contains(&orphan_id));
+        for z in &zombie_ids {
+            assert!(
+                !remaining.contains(z),
+                "v108 repack must retire zombie block {z}"
+            );
+        }
+        for d in &healthy_dialog_ids {
+            assert!(
+                remaining.contains(d),
+                "v108 repack must leave healthy dialog block {d} untouched"
+            );
+        }
+        for t in &healthy_new_tool_ids {
+            assert!(
+                remaining.contains(t),
+                "v108 repack must leave healthy full tool block {t} untouched"
+            );
+        }
+        let bytes_after: i64 = c
+            .query_row(
+                "SELECT COALESCE(SUM(length(payload)), 0) FROM agent_recall_blocks WHERE namespace_id=?1",
+                [ns_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            bytes_after * 10 < bytes_before * 7,
+            "v108 repack must reclaim zombie block payload bytes: before={bytes_before}, after={bytes_after}"
+        );
+        let fk_errors: i64 = c
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_errors, 0);
+    }
+
+    let recall = fx.recall("ma_v108_");
+    let history = SessionHistory::new(data.clone(), fx.owner.clone(), session.into());
+    let cut = history.capture().await.unwrap();
+    let stop = CancellationToken::new();
+    for (run_idx, marker) in thinking_markers.iter().enumerate() {
+        let mut after = None;
+        let mut matched = false;
+        loop {
+            let page = recall
+                .find_page(
+                    cut.clone(),
+                    Find {
+                        after,
+                        query: marker.clone(),
+                        case_sensitive: true,
+                        whole_word: false,
+                        include_internal: true,
+                    },
+                    stop.clone(),
+                )
+                .await
+                .unwrap();
+            if !page.matches.is_empty() {
+                matched = true;
+                break;
+            }
+            let Some(next) = page.next_after else {
+                break;
+            };
+            after = Some(next);
+        }
+        assert!(
+            matched,
+            "migrated internal thinking row {marker} must stay readable after v108 repack"
+        );
+        let batch = run_search(
+            &recall,
+            query_for(&format!("heavy-assistant-answer-{run_idx}")),
+        )
+        .await;
+        assert_no_gaps(&batch);
+        assert_eq!(batch.hits.len(), 1);
+    }
+    drop(recall);
+    drop(data);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn full_replay_queued_run_admitted_packs_without_duplicate_dead_slots() {
+    use maka_agent_facts::{
+        input::{DeliveredMessage, MessageInput, RunInput},
+        message::{
+            MessageDisposition, MessageOrigin, Placement as SubmittedPlacement, RootSourceMessage,
+        },
+    };
+    use maka_agent_state::{
+        Admission,
+        queue::{
+            Consume, Placement as QueuePlacement, PreparedRequest, QueueCommand, QueueEdit,
+            RequestId,
+        },
+    };
+
+    let fx = Fixture::open().await;
+    let session = "ma_queued_full_replay";
+    fx.create_session(session, 1_000).await;
+
+    let origin = MessageOrigin::Session {
+        execution: maka_agent_facts::durable::ExecutionIdentity {
+            session_id: "ma_caller_session".into(),
+            turn_id: "turn-caller".into(),
+            run_id: RunId::new(),
+        },
+        hop_count: Some(1),
+    };
+    let prompt_text = "queued-opening-needle-9417";
+    let input_text = MessageInput::from(prompt_text.to_string());
+    let msg_id = format!("m-queued-{}", Uuid::new_v4());
+    let source_msg = RootSourceMessage {
+        message: DeliveredMessage {
+            message_id: msg_id.clone(),
+            submitted_content_digest: input_text.content_digest().unwrap(),
+            content: input_text.clone(),
+            origin: Some(origin.clone()),
+        },
+        unprepared_content: input_text.clone(),
+        submitted_placement: SubmittedPlacement::NextTurn,
+        disposition: MessageDisposition::Followup,
+        submitted_intent: None,
+        from_channel: false,
+    };
+    let source_blob = ContentBlob::json(&source_msg).unwrap();
+    let expected_source_ref = source_blob.reference().clone();
+    let run_input = ContentBlob::json(&RunInput::Message {
+        content: input_text,
+        request_fingerprint: None,
+        source_messages: vec![source_msg],
+    })
+    .unwrap();
+    assert_ne!(
+        expected_source_ref.digest,
+        run_input.reference().digest,
+        "queue source digest must differ from RunInput digest to verify canonical source projection"
+    );
+
+    let mut spec = fx.spec(session, "turn-queued-0", run_input.reference().clone());
+    spec.trigger = maka_agent_facts::durable::Trigger::Message {
+        message_id: msg_id.clone(),
+    };
+    let queue = fx.store.queue();
+    let rev = queue.revision(session.into()).await.unwrap();
+    let req_id = RequestId(msg_id.clone());
+    queue
+        .execute(
+            session.into(),
+            QueueCommand {
+                id: FactId::new(),
+                at: UnixMillis(1_500),
+                expected_revision: rev,
+                edit: QueueEdit::Enqueue {
+                    placement: QueuePlacement::Followup,
+                    request: Box::new(PreparedRequest {
+                        id: req_id.clone(),
+                        message_id: msg_id.clone(),
+                        enqueue_memory_epoch: None,
+                        source: expected_source_ref.clone(),
+                        resources: run_input.reference().clone(),
+                        spec: spec.clone(),
+                        required_tools: Default::default(),
+                    }),
+                },
+            },
+            vec![run_input.clone(), source_blob.clone(), fx.empty.clone()],
+        )
+        .await
+        .unwrap();
+
+    let run = RunId::new();
+    let consumed_rev = queue.revision(session.into()).await.unwrap();
+    let head = fx
+        .store
+        .admit(
+            Admission::with_identity(
+                run,
+                spec,
+                UnixMillis(2_000),
+                vec![run_input, fx.empty.clone()],
+            )
+            .with_queue(Consume {
+                session: session.into(),
+                expected_revision: consumed_rev,
+                requests: vec![req_id],
+            }),
+        )
+        .await
+        .unwrap()
+        .head;
+    let claim = fx.store.claim(run).await.unwrap();
+    let head = fx
+        .append_assistant_text(&claim, head, "queued-assistant-reply-9417", 2_100)
+        .await;
+    fx.terminate(&claim, head, 2_200).await;
+
+    let recall = fx.recall("ma_queued_");
+    let _ = run_search(&recall, query_for("queued-assistant-reply-9417")).await;
+    recall.rebuild(session.into()).await.unwrap();
+
+    let db_path = fx._temp.path().join("root").join("runtime-rust.sqlite");
+    let owner_json = serde_json::to_string(&fx.owner).unwrap();
+    {
+        let c = Connection::open(&db_path).unwrap();
+        let ns_id: i64 = c
+            .query_row(
+                "SELECT id FROM agent_namespaces WHERE owner=?1 AND session=?2",
+                params![owner_json, session],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let blocks: Vec<(i64, i64, Option<i64>, Vec<u8>)> = c
+            .prepare(
+                "SELECT id, encoding, logical_bytes, payload
+                 FROM agent_recall_blocks WHERE namespace_id=?1",
+            )
+            .unwrap()
+            .query_map([ns_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!blocks.is_empty());
+        let mut opening_refs_json = None;
+        for (block_id, encoding, logical_bytes, payload) in blocks {
+            let raw = maka_event_log::content::decode(payload, encoding, logical_bytes).unwrap();
+            let slot_count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as i64;
+            let live_count: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM agent_recall_messages WHERE block_id=?1 AND block_id IS NOT NULL",
+                    [block_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                slot_count, live_count,
+                "block {block_id} has dead duplicate slots after full replay: slot_count={slot_count}, live_count={live_count}"
+            );
+
+            let mut cursor = 4usize;
+            for slot_idx in 0..slot_count {
+                let mut take = || {
+                    let len =
+                        u32::from_le_bytes(raw[cursor..cursor + 4].try_into().unwrap()) as usize;
+                    cursor += 4;
+                    let s = std::str::from_utf8(&raw[cursor..cursor + len])
+                        .unwrap()
+                        .to_owned();
+                    cursor += len;
+                    s
+                };
+                let body = take();
+                let _fields = take();
+                let refs = take();
+                if body.contains(prompt_text) {
+                    assert_eq!(slot_idx, 0);
+                    opening_refs_json = Some(refs);
+                }
+            }
+        }
+        let refs_json =
+            opening_refs_json.expect("queued opening message must be packed in a block");
+        assert!(
+            refs_json.contains(&expected_source_ref.digest),
+            "queued opening message must preserve queue source ContentRef, got: {refs_json}"
+        );
+        let origin_json: Option<String> = c
+            .query_row(
+                r#"SELECT origin_json FROM agent_recall_messages
+                   WHERE namespace_id=?1 AND role='"user"' AND ordinal=0"#,
+                [ns_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let stored_origin: MessageOrigin =
+            serde_json::from_str(&origin_json.expect("origin_json preserved")).unwrap();
+        assert_eq!(stored_origin, origin);
+    }
+
+    let hit = run_search(&recall, query_for(prompt_text)).await;
+    assert_no_gaps(&hit);
+    assert_eq!(hit.hits.len(), 1);
+    drop(recall);
     fx.finish().await;
 }

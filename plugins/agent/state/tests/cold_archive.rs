@@ -2354,7 +2354,8 @@ async fn v107_repairs_hot_and_frozen_recall_without_reviving_slimmed_traces() {
             DROP TRIGGER agent_recall_meta_stage;
             DROP TABLE agent_recall_tool_stages;
             DROP TABLE agent_recall_stage_backfill;
-            DELETE FROM _sqlx_migrations WHERE version=107;",
+            DROP TABLE agent_recall_block_repack;
+            DELETE FROM _sqlx_migrations WHERE version IN (107, 108);",
         )
         .unwrap();
         assert_eq!(trace_count(&c), 0);
@@ -2390,7 +2391,7 @@ async fn v107_repairs_hot_and_frozen_recall_without_reviving_slimmed_traces() {
             c.query_row("SELECT MAX(version) FROM _sqlx_migrations", [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
-            107
+            108
         );
         assert!(
             c.query_row(

@@ -425,6 +425,10 @@
       "plugins/agent/state/migrations/0107_recall_tool_stages.sql": {
         "version": 107,
         "sha384": "e49ee47a786470d08a38a88e480180bb09985bfcb5480276bdc95e02da708e2e084e61fd03198aa046ea9bb2f69521b0"
+      },
+      "plugins/agent/state/migrations/0108_recall_repack_zombie_blocks.sql": {
+        "version": 108,
+        "sha384": "63e3017053e1c4d67ee064bcbd14ea2987843c424a6dbe44b1edd290d210b78ec988feeda659adf16672645001335aaf"
       }
     },
     "checkpoint-repository": {
