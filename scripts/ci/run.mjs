@@ -814,7 +814,8 @@ export function executor(
       await node(['scripts/rust/product.mjs', 'test']);
       await check('notices');
     } else if (id === 'nsh') {
-      await runSuites(['native', 'docs', 'web-text', 'bootstrap', 'browser'], async (stage) => {
+      const stages = ['native', 'docs', 'web-text', 'bootstrap', 'browser', 'mouse-browser'];
+      await runSuites(stages, async (stage) => {
         if (stage === 'native') await nextest(id);
         else if (stage === 'docs')
           await cargo(['test', ...suites.nsh.cargoArgs, '--doc', '--no-fail-fast']);
@@ -833,15 +834,19 @@ export function executor(
             '--',
             '--check',
           ]);
-        else
+        else if (stage === 'browser')
           await node([
             '--test',
             'third-party/nsh/crates/nsh-platform-web/web/nsh.test.mjs',
             'third-party/nsh/crates/nsh-platform-web/web/browser/dom.test.mjs',
             'third-party/nsh/crates/nsh-platform-web/web/mouse.test.mjs',
-            'third-party/nsh/crates/nsh-platform-web/web/mouse-browser.test.mjs',
             'third-party/nsh/crates/nsh-platform-web/web/local-time.test.mjs',
             'third-party/nsh/crates/nsh-platform-web/web/touch-browser.test.mjs',
+          ]);
+        else
+          await node([
+            '--test',
+            'third-party/nsh/crates/nsh-platform-web/web/mouse-browser.test.mjs',
           ]);
       });
     } else if (!['native', 'native-build'].includes(id)) {
