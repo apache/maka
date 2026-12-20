@@ -249,12 +249,13 @@ impl Transport for Network {
             url.set_scheme(scheme)
                 .map_err(|_| Error::Adapter("invalid model WebSocket scheme".into()))?;
             let request_headers = headers(request.headers)?;
+            const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
             let socket = maka_network::connect_websocket(
                 &self.policy,
                 self.policy.client_builder(),
                 url.as_str(),
                 request_headers,
-                usize::MAX,
+                MAX_WEBSOCKET_MESSAGE_BYTES,
             )
             .await
             .map_err(|error| match error {

@@ -7808,6 +7808,7 @@ version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "flate2",
  "futures-util",
  "h2",
  "hyper",
@@ -7841,7 +7842,10 @@ name = "maka-network"
 version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
+ "flate2",
  "futures-util",
+ "getrandom 0.4.4",
  "http-body-util",
  "hyper",
  "hyper-util",

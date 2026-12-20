@@ -29,7 +29,9 @@ pub use tls_config::TlsConfigCache;
 mod tunnel;
 mod websocket;
 pub use policy::Policy;
-pub use websocket::{Socket, connect_websocket};
+pub use websocket::{
+    DeflateCompressor, DeflateConfig, MIN_COMPRESS_BYTES, OFFER_HEADER, Socket, connect_websocket,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
