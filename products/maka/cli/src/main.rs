@@ -145,6 +145,7 @@ fn main() -> std::process::ExitCode {
     if let Some(exit) = maka_computer_use::extension_browser_host::bootstrap() {
         return exit;
     }
+    maka_computer_use::desktop::enable_process_dpi_awareness();
     if let Some(exit) = maka_computer_use::cursor::bootstrap() {
         return exit;
     }

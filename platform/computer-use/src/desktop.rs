@@ -24,6 +24,14 @@ use std::{path::PathBuf, sync::OnceLock};
 mod bridge;
 #[cfg(all(feature = "native-desktop", target_os = "macos"))]
 pub(crate) mod worker;
+
+/// Configure process-wide Per-Monitor V2 DPI awareness on Windows before
+/// starting desktop/cursor helpers or host threads. No-op on other platforms.
+pub fn enable_process_dpi_awareness() {
+    #[cfg(all(windows, feature = "native-desktop"))]
+    steps::enable_process_dpi_awareness();
+}
+
 pub fn bootstrap() -> Option<std::process::ExitCode> {
     #[cfg(all(feature = "native-desktop", target_os = "macos"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(worker::ENTRY)) {
