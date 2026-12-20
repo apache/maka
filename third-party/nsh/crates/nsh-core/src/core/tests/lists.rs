@@ -1420,6 +1420,17 @@ fn spare_list_cells_waiting_for_a_paced_bind_show_when_it_lands() {
 }
 
 #[test]
+fn follow_end_survives_a_viewport_growth_before_the_next_scroll_report() {
+    let (mut c, last) = list_following_its_end(false);
+    c.apply(style_op(2, &[("height", StyleValue::Number(444.0))]))
+        .unwrap();
+    let resize = c.commit().unwrap();
+    let at = scrolled(&resize, 4600.0).min(4556.0);
+    let (_, grow) = last_row_resized(&mut c, last, 200.0);
+    assert_eq!(at + grow.iter().sum::<f32>(), 4706.0);
+}
+
+#[test]
 fn follow_end_survives_an_unreported_shrink() {
     let (mut c, last) = list_following_its_end(false);
     let (_, shrink) = last_row_resized(&mut c, last, 10.0);
@@ -1601,6 +1612,59 @@ fn rows_arriving_as_the_viewport_grows_keep_the_list_at_its_end() {
         "content {content}, scroll {scroll}, frame {frame}: the content grows first, \
          the scroll lands before the viewport grows"
     );
+}
+
+#[test]
+fn follow_end_tracks_streaming_growth_during_a_label_animation() {
+    let (mut c, last) = list_following_its_end(false);
+    let label = |width| {
+        [
+            ("width", StyleValue::Number(width)),
+            ("height", StyleValue::Number(20.0)),
+        ]
+    };
+    apply(&mut c, styled_view(3, last, &label(40.0)));
+    c.commit();
+    apply(
+        &mut c,
+        vec![
+            Op::Command {
+                id: 3,
+                command: Command::LayoutAnimation(crate::LayoutAnimation::LINEAR),
+            },
+            style_op(3, &label(90.0)),
+        ],
+    );
+    assert_eq!(last_row_resized(&mut c, last, 200.0).1, [150.0]);
+    assert_eq!(last_row_resized(&mut c, last, 220.0).1, [20.0]);
+}
+
+#[test]
+fn follow_end_distinguishes_an_opening_panel_from_a_growing_preview() {
+    for initial in [0.0, 6.0] {
+        let (mut c, last) = list_following_its_end(false);
+        apply(
+            &mut c,
+            styled_view(3, last, &[("height", StyleValue::Number(initial))]),
+        );
+        c.commit();
+        apply(
+            &mut c,
+            vec![
+                Op::Command {
+                    id: 3,
+                    command: Command::LayoutAnimation(crate::LayoutAnimation::LINEAR),
+                },
+                style_op(3, &[("height", StyleValue::Number(initial + 150.0))]),
+            ],
+        );
+        let by = last_row_resized(&mut c, last, 200.0).1;
+        if initial == 0.0 {
+            assert!(by.is_empty());
+        } else {
+            assert_eq!(by, [150.0]);
+        }
+    }
 }
 
 #[test]

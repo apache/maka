@@ -1997,7 +1997,9 @@ async fn desktop_quotes_a_message_into_the_current_session() {
             desktop.controls("Remove quote").is_empty().then_some(())
         })
         .await;
-    follow_up.delta("Here is a concrete example.").await;
+    follow_up
+        .delta("<details><summary>Concrete example</summary>Here is a concrete example.</details>")
+        .await;
     desktop.finish_turn(follow_up).await;
 
     // A single-line user message with a session-reference token renders via read-only
@@ -2007,20 +2009,21 @@ async fn desktop_quotes_a_message_into_the_current_session() {
     desktop.type_text(token_msg).await;
     desktop.press("Send message").await;
     let mut token_reply = desktop.request(&mut fixture).await;
-    token_reply.delta("Checked.").await;
+    token_reply
+        .delta("<details><summary>Token checked</summary>Checked.</details>")
+        .await;
     desktop.finish_turn(token_reply).await;
-    // Native traversal order need not match transcript order. Re-locate the
-    // token row between the last two replies after the draft changes height.
     let token_action = |label: &str| {
-        let mut replies = desktop.controls("Copy message");
-        replies.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
-        let [.., _, previous, last] = replies.as_slice() else {
+        let [previous] = desktop.controls("▸ Concrete example")[..] else {
+            return None;
+        };
+        let [last] = desktop.controls("▸ Token checked")[..] else {
             return None;
         };
         desktop
             .controls(label)
             .into_iter()
-            .find(|bounds| bounds.top() > previous.bottom() && bounds.bottom() < last.top())
+            .find(|bounds| bounds.top() >= previous.bottom() && bounds.bottom() <= last.top())
     };
     desktop
         .until("the token user message action row did not appear", || {
