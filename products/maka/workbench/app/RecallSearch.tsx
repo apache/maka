@@ -75,13 +75,14 @@ type Request = {
   signature: string;
   stream: { next(): Promise<AgentRecallPage | null>; close(): Promise<void> } | null;
   closing: Promise<void> | null;
+  reading: boolean;
 };
-type Answer = { request: Request; page: AgentRecallPage };
+type Answer = { request: Request; results: Result[]; gaps: string[] };
 type SearchState =
   | { kind: 'empty' }
   | { kind: 'loading'; request: Request }
   | { kind: 'failed'; request: Request; error: UiText }
-  | { kind: 'ready'; request: Request; page: AgentRecallPage };
+  | ({ kind: 'ready' } & Answer);
 type Result =
   | { kind: 'title'; session: AgentSession }
   | { kind: 'passage'; passage: AgentRecallPassage };
@@ -98,6 +99,7 @@ type Row =
   | { id: string; kind: 'gap'; reason: string };
 type Selection = { request: number; index: number };
 const SEARCH_PAUSE_MS = 250;
+const LEADING_TITLES = 3;
 
 function excerptRuns(passage: AgentRecallPassage) {
   const runs: { text: string; matched: boolean }[] = [];
@@ -163,23 +165,7 @@ export function RecallSearch(props: {
     const current = state();
     return current.kind === 'ready' ? current : null;
   });
-  const results = computed<Result[]>(() => {
-    const current = answer();
-    return current
-      ? [
-          // Within one conversation a title match only names the open one.
-          ...(current.request.sessionId === null ? current.page.titles : []).map(
-            (session): Result => ({ kind: 'title', session }),
-          ),
-          ...current.page.passages.map(
-            (passage): Result => ({
-              kind: 'passage',
-              passage,
-            }),
-          ),
-        ]
-      : [];
-  });
+  const results = () => answer()?.results ?? [];
   const rows = computed<Row[]>(() => {
     const current = answer();
     if (!current) return [];
@@ -194,7 +180,7 @@ export function RecallSearch(props: {
           within: current.request.sessionId !== null,
         }),
       ),
-      ...current.page.gaps.map(
+      ...current.gaps.map(
         (reason, index): Row => ({
           id: `${current.request.id}:gap:${index}`,
           kind: 'gap',
@@ -204,13 +190,12 @@ export function RecallSearch(props: {
     ];
   });
   const index = () => Math.min(selected(), Math.max(0, results().length - 1));
-  const partial = () => {
-    const current = state();
-    return current.kind === 'ready' && (!current.page.complete || current.page.gaps.length > 0);
-  };
+  const partial = () => Boolean(answer()?.gaps.length);
   const read = async (request: Request) => {
+    if (request.reading || request.closing) return;
+    request.reading = true;
     try {
-      request.stream = await host.subscribe('agent', 'recall', {
+      request.stream ??= await host.subscribe('agent', 'recall', {
         terms: request.terms,
         session_id: request.sessionId,
       });
@@ -218,8 +203,21 @@ export function RecallSearch(props: {
       const page = await request.stream.next();
       if (!alive || wanted !== request) return;
       if (page === null) throw new UiError('Conversation search ended without a result.');
-      state.set({ kind: 'ready', request, page });
-      if (page.titles.length || page.passages.length || page.gaps.length)
+      const previous = answer();
+      const titles =
+        request.sessionId === null
+          ? page.titles.map((session): Result => ({ kind: 'title', session }))
+          : [];
+      const items = [
+        ...(previous?.results ?? []),
+        ...titles.slice(0, LEADING_TITLES),
+        ...page.passages.map((passage): Result => ({ kind: 'passage', passage })),
+        ...titles.slice(LEADING_TITLES),
+      ];
+      if (page.complete || page.gaps.length) void release(request);
+      request.reading = false;
+      state.set({ kind: 'ready', request, results: items, gaps: page.gaps });
+      if (!previous && (items.length || page.gaps.length))
         list?.scrollToIndex({ index: 0, animated: false });
     } catch (reason) {
       if (alive && wanted === request)
@@ -228,9 +226,14 @@ export function RecallSearch(props: {
           request,
           error: errorText(reason, 'Could not search conversations.'),
         });
-    } finally {
       await release(request);
+    } finally {
+      if (!alive || wanted !== request) await release(request);
     }
+  };
+  const loadMore = () => {
+    const current = answer();
+    if (current && wanted === current.request) void read(current.request);
   };
   const search = (text: string, retry = false) => {
     if (!alive || opening()) return;
@@ -242,7 +245,7 @@ export function RecallSearch(props: {
     if (!retry && signature === wanted?.signature) return;
     cancel();
     wanted = terms
-      ? { id: ++sequence, terms, sessionId, signature, stream: null, closing: null }
+      ? { id: ++sequence, terms, sessionId, signature, stream: null, closing: null, reading: false }
       : null;
     batch(() => {
       state.set(wanted ? { kind: 'loading', request: wanted } : { kind: 'empty' });
@@ -416,6 +419,7 @@ export function RecallSearch(props: {
         else={
           <List
             each={rows()}
+            onLoadMore={loadMore}
             estimatedItemSize={128}
             ref={(node) => {
               list = node;

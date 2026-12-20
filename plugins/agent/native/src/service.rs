@@ -715,7 +715,7 @@ impl Handler for Agent {
                 })
             }
             "recall" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(owner.recall.query(decode(input)?, context.scope()).await?)
+                encode(owner.recall.query(decode(input)?, &context).await?)
             }),
             "imports" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.imports(decode(input)?, context.scope()).await?)

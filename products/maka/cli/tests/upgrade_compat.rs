@@ -1205,6 +1205,31 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     |row| row.get(0),
                 )
                 .unwrap();
+            if has_runs > 0 && versions.contains(&105) {
+                let inconsistent: i64 = conn.query_row(
+                    "WITH source AS MATERIALIZED (
+                       SELECT d.transcript_visible AS visible, h.kind, h.tool_use_id, h.tool_start,
+                              maka_content_text(b.payload,b.encoding) AS body
+                       FROM agent_recall_messages d
+                       JOIN agent_session_history h ON h.sequence=d.sequence AND h.namespace_id=d.namespace_id AND h.run=d.run
+                       JOIN agent_facts f ON f.sequence=h.sequence
+                       JOIN contents b ON b.id=f.body_content_id
+                       WHERE h.kind IN ('cell','operation_observed','model_interrupted')
+                     )
+                     SELECT count(*) FROM source WHERE visible <> CASE
+                       WHEN kind='model_interrupted' THEN 0
+                       WHEN kind='operation_observed' THEN body->>'$.fact.reply.receipt.outcome.kind' IS NOT 'unresolved'
+                       WHEN tool_use_id IS NULL THEN 0
+                       WHEN tool_start THEN 1
+                       WHEN body->>'$.fact.event.kind'='child_observed' THEN body->>'$.fact.event.reply.receipt.outcome.kind' IS NOT 'unresolved'
+                       ELSE body->>'$.fact.event.kind' IN ('child_rejected','child_result_recorded','local_child_returned') END",
+                    [], |row| row.get(0)
+                ).unwrap();
+                assert_eq!(
+                    inconsistent, 0,
+                    "v105 Recall visibility differs from live transcript facts on {rel}"
+                );
+            }
             if has_runs > 0 && versions.contains(&100) {
                 let (rev, msg_rev): (i64, i64) = conn
                     .query_row(

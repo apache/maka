@@ -594,6 +594,7 @@ impl RebuildState {
             owner,
             session,
             message,
+            true,
             layout,
             &mut FtsSink::from_mode(self.fts_mode),
         )?;
@@ -1601,7 +1602,7 @@ fn seal_live_external_segments(
             }],
             origin: None,
         };
-        insert_raw(c, &spec.owner, &spec.session_id, message, layout, fts)?;
+        insert_raw(c, &spec.owner, &spec.session_id, message, true, layout, fts)?;
         match current_ns {
             Some(ns_id) => {
                 c.prepare_cached(
@@ -1651,6 +1652,7 @@ pub(crate) fn resolve_body_ref(
     ref_sequence: i64,
     ref_start: Option<i64>,
     ref_end: Option<i64>,
+    blocks: &mut blocks::BlockReader,
 ) -> Result<String, StoreError> {
     let end =
         usize::try_from(ref_end.ok_or_else(|| invalid("corrupt body_ref missing end offset"))?)
@@ -1672,7 +1674,7 @@ pub(crate) fn resolve_body_ref(
             .optional()?
             .ok_or_else(|| invalid("body_ref target row missing; explicit rebuild required"))?;
         let full: Vec<u8> = match (target.1, target.2) {
-            (Some(bid), Some(bslot)) => super::blocks::load_slot(c, bid, bslot)?.body.into_bytes(),
+            (Some(bid), Some(bslot)) => blocks.slot(c, bid, bslot)?.body.into_bytes(),
             _ => target.0,
         };
         let slice = full
@@ -2248,14 +2250,62 @@ pub(super) fn populate_all_fts_terms(c: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn transcript_visible(fact: &Fact) -> bool {
+    match fact {
+        Fact::ModelInterrupted { .. } => false,
+        Fact::OperationObserved { reply, .. }
+        | Fact::Cell {
+            event: CellEvent::ChildObserved { reply, .. },
+        } => maka_agent_facts::operation::has_recorded_settlement(reply),
+        Fact::Cell { event } => matches!(
+            event,
+            CellEvent::ChildPrepared { .. }
+                | CellEvent::ChildRejected { .. }
+                | CellEvent::ChildResultRecorded { .. }
+                | CellEvent::LocalChildReturned { .. }
+        ),
+        _ => true,
+    }
+}
+
+pub(crate) fn migrate_transcript_visibility(c: &Connection) -> Result<(), StoreError> {
+    let mut source = c.prepare(
+        "SELECT d.id, maka_content_bytes(b.payload,b.encoding)
+         FROM agent_session_history h
+         JOIN agent_recall_messages d ON d.namespace_id=h.namespace_id AND d.sequence=h.sequence AND d.run=h.run
+         JOIN agent_facts f ON f.sequence=h.sequence
+         JOIN contents b ON b.id=f.body_content_id
+         WHERE h.kind='operation_observed' OR (h.kind='cell' AND h.tool_use_id IS NOT NULL AND NOT h.tool_start)
+         ORDER BY h.sequence",
+    )?;
+    let mut hide = c.prepare("UPDATE agent_recall_messages SET transcript_visible=0 WHERE id=?")?;
+    let mut rows = source.query([])?;
+    while let Some(row) = rows.next()? {
+        let recorded: RecordedFact = serde_json::from_slice(&row.get::<_, Vec<u8>>(1)?)?;
+        if !transcript_visible(&recorded.fact) {
+            hide.execute([row.get::<_, i64>(0)?])?;
+        }
+    }
+    Ok(())
+}
+
 fn insert(
     c: &Connection,
     spec: &RunSpec,
+    fact: &RecordedFact,
     message: Message,
     layout: MessageLayout,
     fts: &mut FtsSink<'_>,
 ) -> Result<i64, StoreError> {
-    insert_raw(c, &spec.owner, &spec.session_id, message, layout, fts)
+    insert_raw(
+        c,
+        &spec.owner,
+        &spec.session_id,
+        message,
+        transcript_visible(&fact.fact),
+        layout,
+        fts,
+    )
 }
 
 fn insert_raw(
@@ -2263,6 +2313,7 @@ fn insert_raw(
     owner_val: &RunOwner,
     session_id: &str,
     mut message: Message,
+    transcript_visible: bool,
     layout: MessageLayout,
     fts: &mut FtsSink<'_>,
 ) -> Result<i64, StoreError> {
@@ -2332,16 +2383,17 @@ fn insert_raw(
                      namespace_id,sequence,ordinal,run,turn,message,at,role,
                      body,body_encoding,body_bytes,
                      attachments,references_json,references_encoding,
-                     fields_json,fields_encoding,origin_json,internal
+                     fields_json,fields_encoding,origin_json,internal,transcript_visible
                  )
-                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(namespace_id,sequence,ordinal) DO UPDATE SET
                    message=excluded.message,
                    body=excluded.body,body_encoding=excluded.body_encoding,body_bytes=excluded.body_bytes,
                    attachments=excluded.attachments,
                    references_json=excluded.references_json,references_encoding=excluded.references_encoding,
                    fields_json=excluded.fields_json,fields_encoding=excluded.fields_encoding,
-                   origin_json=excluded.origin_json,internal=excluded.internal
+                   origin_json=excluded.origin_json,internal=excluded.internal,
+                   transcript_visible=excluded.transcript_visible
                  RETURNING id",
             )?
             .query_row(
@@ -2364,6 +2416,7 @@ fn insert_raw(
                     fields_enc,
                     origin,
                     internal,
+                    transcript_visible,
                 ],
                 |r| r.get(0),
             )?
@@ -2633,6 +2686,7 @@ fn project(
                         insert(
                             c,
                             spec,
+                            fact,
                             input_message(
                                 spec,
                                 fact,
@@ -2659,7 +2713,7 @@ fn project(
                                 spec.input.clone(),
                             );
                             indexed.origin = source.message.origin;
-                            insert(c, spec, indexed, layout, &mut fts)?;
+                            insert(c, spec, fact, indexed, layout, &mut fts)?;
                         }
                     }
                 }
@@ -2668,7 +2722,7 @@ fn project(
                     row.role = Role::User;
                     row.body = source;
                     row.references.push(spec.input.clone());
-                    insert(c, spec, row, layout, &mut fts)?;
+                    insert(c, spec, fact, row, layout, &mut fts)?;
                 }
                 RunInput::Continuation { .. }
                 | RunInput::CheckpointHandoff { .. }
@@ -2729,7 +2783,7 @@ fn project(
             })?;
             message.references.push(output.clone());
             let body_copy = message.body.clone();
-            insert(c, spec, message, layout, &mut fts)?;
+            insert(c, spec, fact, message, layout, &mut fts)?;
             if mode == ProjectionMode::CompactV58
                 && let Some((cell, cell_result_ref)) = completed_cell
             {
@@ -2787,7 +2841,7 @@ fn project(
                 .references
                 .extend(returned.artifacts.into_iter().map(|a| a.payload));
             let body_copy = message.body.clone();
-            let row_id = insert(c, spec, message, layout, &mut fts)?;
+            let row_id = insert(c, spec, fact, message, layout, &mut fts)?;
             if mode == ProjectionMode::CompactV58 {
                 if let Some((cell, digest)) = completed_cell {
                     supersede_completed_cell(
@@ -2850,7 +2904,7 @@ fn project(
                         layout,
                     )?;
                     let body_copy = message.body.clone();
-                    insert(c, spec, message, layout, &mut fts)?;
+                    insert(c, spec, fact, message, layout, &mut fts)?;
                     if mode == ProjectionMode::CompactV58
                         && let Some(digest) = completed_digest
                     {
@@ -2885,7 +2939,7 @@ fn project(
                         .references
                         .extend(returned.artifacts.into_iter().map(|a| a.payload));
                     let body_copy = message.body.clone();
-                    insert(c, spec, message, layout, &mut fts)?;
+                    insert(c, spec, fact, message, layout, &mut fts)?;
                     if mode == ProjectionMode::CompactV58 {
                         if let Some((cell, digest)) = completed_cell {
                             supersede_completed_cell(
@@ -3186,7 +3240,7 @@ fn project(
                         layout,
                     )?;
                     let body_len = message.body.len();
-                    let row_id = insert(c, spec, message, layout, &mut fts)?;
+                    let row_id = insert(c, spec, fact, message, layout, &mut fts)?;
                     if let Some(rebuild_state) = state {
                         rebuild_state.completed_cells.insert(
                             (fact.run, *cell, result.digest.clone()),
@@ -3274,7 +3328,7 @@ fn project(
             }
         }
     }
-    insert(c, spec, message, layout, &mut fts)?;
+    insert(c, spec, fact, message, layout, &mut fts)?;
     Ok(())
 }
 
@@ -3623,7 +3677,7 @@ fn index_sources_with_layout(
                     reference,
                 );
                 indexed.origin = message.message.origin;
-                insert(c, spec, indexed, layout, fts)?;
+                insert(c, spec, fact, indexed, layout, fts)?;
             }
         }
         return Ok(());
@@ -3673,7 +3727,7 @@ fn index_sources_with_layout(
                 reference,
             );
             indexed.origin = message.message.origin;
-            insert(c, spec, indexed, layout, fts)?;
+            insert(c, spec, fact, indexed, layout, fts)?;
         }
         if let Some(next) = page.next {
             after = Some(next);

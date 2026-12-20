@@ -413,6 +413,10 @@
       "plugins/agent/state/migrations/0104_rename_bot_session_title.sql": {
         "version": 104,
         "sha384": "9d5e605c1433eeeb3b08642e0963c96434dd52dd2a363ed5fb1410b60b296846e0c05a3fa8647f003cf9be28b6c9d50d"
+      },
+      "plugins/agent/state/migrations/0105_recall_transcript_visibility.sql": {
+        "version": 105,
+        "sha384": "7ea0804b15f6bb7cbb169e1268bb9f51ea3a2204d1a838e55cd3bbdf9230ba58da856cc635be9bfeb671e98e0f9fe15c"
       }
     },
     "checkpoint-repository": {

@@ -882,6 +882,12 @@ async fn fixed_point_same_turn_deduplicates_rows() {
     assert_no_gaps(&batch);
     assert_eq!(batch.hits.len(), 1);
     assert_eq!(batch.hits[0].anchor.turn_id, "t-dedup");
+    assert!(batch.hits[0].has_more_after);
+    assert_eq!(batch.hits[0].messages.len(), 1);
+    assert_eq!(
+        batch.hits[0].messages[0].message_id,
+        batch.hits[0].anchor.message_id
+    );
     assert_eq!(
         batch.hits[0].anchor.body, "dedup_needle user line",
         "same-turn dedup must keep the higher-ranked row"
@@ -902,6 +908,7 @@ async fn fixed_point_same_turn_deduplicates_rows() {
     query.transcript_only = true;
     let transcript = run_search(&recall, query).await;
     assert_no_gaps(&transcript);
+    assert!(transcript.hits[0].messages.is_empty());
     assert_eq!(
         hit_keys(&transcript),
         BTreeSet::from([("ma_dedup".to_string(), "t-dedup".to_string())])

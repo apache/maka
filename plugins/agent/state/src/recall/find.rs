@@ -327,6 +327,7 @@ pub(crate) fn find_index(
     let mut statement = c.prepare_cached(
         "SELECT maka_content_text(body,body_encoding),maka_content_text(fields_json,fields_encoding),body_ref_sequence,body_ref_start,body_ref_end,block_id,block_slot FROM agent_recall_messages WHERE namespace_id=? AND sequence=? AND ordinal=?"
     )?;
+    let mut blocks = blocks::BlockReader::default();
     for entry in entries {
         check(stop)?;
         match entry {
@@ -351,7 +352,7 @@ pub(crate) fn find_index(
                 let (mut body, fields_json) = if let (Some(block_id), Some(block_slot)) =
                     (row.get::<_, Option<i64>>(5)?, row.get::<_, Option<i64>>(6)?)
                 {
-                    let slot = blocks::load_slot(c, block_id, block_slot)?;
+                    let slot = blocks.slot(c, block_id, block_slot)?;
                     (slot.body, slot.fields_json)
                 } else {
                     (row.get::<_, String>(0)?, row.get::<_, String>(1)?)
@@ -365,7 +366,15 @@ pub(crate) fn find_index(
                     if unsigned(ref_seq)? <= cut.through_sequence {
                         continue;
                     }
-                    body = index::resolve_body_ref(c, ns_id, seq, ref_seq, ref_start, ref_end)?;
+                    body = index::resolve_body_ref(
+                        c,
+                        ns_id,
+                        seq,
+                        ref_seq,
+                        ref_start,
+                        ref_end,
+                        &mut blocks,
+                    )?;
                 }
                 for span in fields {
                     if span.internal && !input.include_internal {
