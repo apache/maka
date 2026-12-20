@@ -617,7 +617,7 @@ async fn tier2_stale_trace_pruning_slims_recall_blocks_and_keeps_conversation_se
     let run_str = run.to_string();
 
     // Seed agent_recall_messages with conversation rows + heavy tool_result/tool_call/internal rows
-    // and pack them into agent_recall_blocks + agent_recall_terms.
+    // and pack them into agent_recall_blocks.
     struct SeedRecall {
         owner_json: String,
         session: String,
@@ -664,11 +664,15 @@ async fn tier2_stale_trace_pruning_slims_recall_blocks_and_keeps_conversation_se
                         internal,
                     ],
                 )?;
-                let id = c.last_insert_rowid();
-                c.execute(
-                    "INSERT INTO agent_recall_terms(rowid, grams) VALUES(?1, ?2)",
-                    rusqlite::params![-id, body],
-                )?;
+                if role == r#""tool_call""# || role == r#""tool_result""# {
+                    let id = c.last_insert_rowid();
+                    c.execute("INSERT INTO agent_recall_meta(id,ns_id,turn_seq,at,flags) VALUES(?,?,1,?,?)",
+                        rusqlite::params![id,ns_id,self.t0,if role==r#""tool_call""# {1}else{2}])?;
+                    c.execute(
+                        "INSERT INTO agent_recall_word_terms(rowid,words) VALUES(?,?)",
+                        rusqlite::params![id, body],
+                    )?;
+                }
             }
             Ok(maka_event_log::writeback::Prepared {
                 value: ns_id,
@@ -733,19 +737,19 @@ async fn tier2_stale_trace_pruning_slims_recall_blocks_and_keeps_conversation_se
             )?;
             assert_eq!(block_count, 1);
 
-            // Check FTS5: surviving conversation block must have postings, old loose negative rowids must be gone.
-            let loose_fts: i64 = c.query_row(
-                "SELECT COUNT(*) FROM agent_recall_terms WHERE rowid < 0",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(loose_fts, 0);
-            let block_fts: i64 = c.query_row(
-                "SELECT COUNT(*) FROM agent_recall_terms WHERE rowid > 0",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(block_fts, 1);
+            for table in ["agent_recall_word_terms", "agent_recall_conv_grams"] {
+                let keys: Vec<i64> = c
+                    .prepare(&format!("SELECT rowid FROM {table} ORDER BY rowid"))?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let survivors: Vec<i64> = c
+                    .prepare(
+                        "SELECT id FROM agent_recall_messages WHERE namespace_id=? ORDER BY id",
+                    )?
+                    .query_map([self.0], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                assert_eq!(keys, survivors);
+            }
             Ok(())
         }
     }
@@ -1340,11 +1344,6 @@ async fn cold_archived_session_recall_search_works_without_thaw_and_removal_clea
                     fields.as_bytes(),
                 ],
             )?;
-            let msg_id = c.last_insert_rowid();
-            c.execute(
-                "INSERT INTO agent_recall_terms(rowid, grams) VALUES(?1, ?2)",
-                rusqlite::params![-msg_id, body],
-            )?;
             c.execute(
                 r#"INSERT INTO agent_recall_messages(
                      namespace_id, sequence, ordinal, run, turn, message, at, role,
@@ -1361,11 +1360,6 @@ async fn cold_archived_session_recall_search_works_without_thaw_and_removal_clea
                     23i64,
                     br#"[{"field":"body","start":0,"end":23,"internal":false}]"#.as_slice(),
                 ],
-            )?;
-            let tool_msg_id = c.last_insert_rowid();
-            c.execute(
-                "INSERT INTO agent_recall_terms(rowid, grams) VALUES(?1, ?2)",
-                rusqlite::params![-tool_msg_id, "pruned_tool_noise_zebra"],
             )?;
             c.execute(
                 "INSERT OR IGNORE INTO agent_catalog_messages(owner, session, sequence, message, at, preview)
@@ -1439,6 +1433,7 @@ async fn cold_archived_session_recall_search_works_without_thaw_and_removal_clea
                 until: None,
                 exclude: None,
                 limit: Some(10),
+                tool_before: None,
                 transcript_only: true,
             },
             0,
@@ -1872,6 +1867,15 @@ async fn unknown_tool_outcomes_search_consistently_across_live_and_snapshot() {
     let data = fx.root.data_writer().unwrap();
     let session = "ma_test_unknown_tool_outcome_search";
     let t0 = 1_700_000_000_000u64;
+    fx.root
+        .create_session(
+            session,
+            "fp-unknown",
+            &json!({"title":"Unknown","labels":[],"pinned":false}),
+            t0,
+        )
+        .await
+        .unwrap();
     let (run, head, claim) = fx.admit_at(session, t0).await;
 
     let step = StepId::new();
@@ -1891,7 +1895,10 @@ async fn unknown_tool_outcomes_search_consistently_across_live_and_snapshot() {
     let provider_unknown_blob =
         ContentBlob::json(&AcceptedToolResult::ProviderOutcomeUnknown).unwrap();
     let outcome_unknown_blob = ContentBlob::json(&AcceptedToolResult::OutcomeUnknown {
-        diagnostic: "tool-timeout-8027".into(),
+        diagnostic: format!(
+            "tool-timeout-8027 content_packs parseXMLReader #8316 性能优化 {}",
+            "hello ".repeat(10240)
+        ),
     })
     .unwrap();
     let local_unknown_blob = ContentBlob::json(&maka_agent_facts::artifact::ToolReturn {
@@ -2063,6 +2070,54 @@ async fn unknown_tool_outcomes_search_consistently_across_live_and_snapshot() {
         .await
         .unwrap();
 
+    let recall =
+        maka_agent_state::recall::RecallStore::new(data.clone(), fx.owner.clone(), "ma_".into())
+            .unwrap();
+    for term in [
+        "content_packs",
+        "packs",
+        "parse",
+        "XML",
+        "reader",
+        "#8316",
+        "8316",
+        "能优",
+        "hello",
+        "nt_pa",
+        "优",
+    ] {
+        let batch = recall
+            .search(
+                maka_agent_state::recall::SearchQuery {
+                    terms: vec![term.into()],
+                    session_id: None,
+                    since: None,
+                    until: None,
+                    exclude: None,
+                    limit: Some(1),
+                    transcript_only: false,
+                    tool_before: None,
+                },
+                0,
+                0,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert!(batch.gaps.is_empty(), "{:?}", batch.gaps);
+        if matches!(term, "nt_pa" | "优") {
+            assert!(batch.hits.is_empty(), "{term}");
+        } else {
+            assert_eq!(batch.hits.len(), 1, "{term}");
+            let hit = &batch.hits[0];
+            if term == "hello" {
+                assert_eq!(hit.anchor.role, maka_agent_state::recall::Role::User);
+            } else {
+                assert_eq!(hit.anchor.role, maka_agent_state::recall::Role::ToolResult);
+                assert!(hit.score > 0.0 && hit.score < 0.55);
+            }
+        }
+    }
     let history = SessionHistory::new(data, fx.owner.clone(), session.into());
     let cut = history.capture().await.unwrap();
     let stop = tokio_util::sync::CancellationToken::new();

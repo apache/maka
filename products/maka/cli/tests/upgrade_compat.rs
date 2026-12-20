@@ -1205,6 +1205,33 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     |row| row.get(0),
                 )
                 .unwrap();
+            if has_runs > 0 && versions.contains(&106) {
+                let (pending, legacy): (bool, bool) = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agent_recall_backfill),
+                            EXISTS(SELECT 1 FROM sqlite_schema WHERE name='agent_recall_terms')",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(legacy, pending, "v106 Recall cutover on {rel}");
+                let inconsistent:i64=conn.query_row(
+                    r#"SELECT COUNT(*) FROM agent_recall_messages d
+                       LEFT JOIN agent_recall_meta m ON m.id=d.id
+                       WHERE CASE WHEN m.id IS NULL THEN ?1=0 AND d.body_bytes>0
+                            AND d.role<>'"compaction"' AND d.internal=0 AND d.body_ref_sequence IS NULL
+                         ELSE m.ns_id<>d.namespace_id OR m.at<>d.at OR ((m.flags&4)=0)<>d.transcript_visible
+                            OR m.block_id IS NOT d.block_id OR m.block_slot IS NOT d.block_slot
+                            OR d.internal<>0 OR d.body_bytes=0 OR d.role='"compaction"' OR d.body_ref_sequence IS NOT NULL
+                         END"#,[pending],|r|r.get(0)).unwrap();
+                assert_eq!(inconsistent, 0, "v106 Recall metadata on {rel}");
+                for table in ["agent_recall_word_terms", "agent_recall_conv_grams"] {
+                    let orphaned:i64=conn.query_row(&format!(
+                        "SELECT COUNT(*) FROM {table} f LEFT JOIN agent_recall_meta m ON m.id=f.rowid WHERE m.id IS NULL"),
+                        [],|r|r.get(0)).unwrap();
+                    assert_eq!(orphaned, 0, "v106 orphan postings in {table} on {rel}");
+                }
+            }
             if has_runs > 0 && versions.contains(&105) {
                 let inconsistent: i64 = conn.query_row(
                     "WITH source AS MATERIALIZED (

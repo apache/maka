@@ -46253,6 +46253,13 @@ export const contracts: {
                 format: 'uint64',
                 minimum: 0,
               },
+              tool_before: {
+                description:
+                  'Continue the older tool-message scan at the returned exclusive row boundary.',
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
               limit: {
                 description:
                   'An explicit caller-selected result budget; omission retains all matching results.',
@@ -46290,6 +46297,11 @@ export const contracts: {
                 },
               },
               nextFactsAfter: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
+              nextToolBefore: {
                 type: ['integer', 'null'],
                 format: 'uint64',
                 minimum: 0,
