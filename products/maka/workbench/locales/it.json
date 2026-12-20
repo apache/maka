@@ -4789,5 +4789,18 @@
   "Default: {name}": "Predefinito: {name}",
   "Paste invitation link or code": "Incolla link o codice di invito",
   "e.g. {example}": "es. {example}",
-  "Optional · e.g. {example}": "Facoltativo · es. {example}"
+  "Optional · e.g. {example}": "Facoltativo · es. {example}",
+  "A command is still running in this terminal pane.": "In questo riquadro del terminale è ancora in esecuzione un comando.",
+  "Close running terminal?": "Chiudere il terminale in esecuzione?",
+  "Find in terminal": "Trova nel terminale",
+  "No results": "Nessun risultato",
+  "Open shell here": "Apri shell qui",
+  "Paste": "Incolla",
+  "Restart": "Riavvia",
+  "Restore Pane": "Ripristina riquadro",
+  "Scroll to bottom": "Scorri in fondo",
+  "Select All": "Seleziona tutto",
+  "Split Down": "Dividi in basso",
+  "Split Right": "Dividi a destra",
+  "Zoom Pane": "Ingrandisci riquadro"
 }

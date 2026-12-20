@@ -4789,5 +4789,18 @@
   "Default: {name}": "預設：{name}",
   "Paste invitation link or code": "貼上邀請連結或邀請碼",
   "e.g. {example}": "例如 {example}",
-  "Optional · e.g. {example}": "選填 · 例如 {example}"
+  "Optional · e.g. {example}": "選填 · 例如 {example}",
+  "A command is still running in this terminal pane.": "此終端機窗格中仍有指令正在執行。",
+  "Close running terminal?": "關閉正在執行的終端機？",
+  "Find in terminal": "在終端機中尋找",
+  "No results": "沒有結果",
+  "Open shell here": "在此目錄開啟 Shell",
+  "Paste": "貼上",
+  "Restart": "重新啟動",
+  "Restore Pane": "還原分割窗格",
+  "Scroll to bottom": "捲動到底部",
+  "Select All": "全選",
+  "Split Down": "向下分割",
+  "Split Right": "向右分割",
+  "Zoom Pane": "放大分割窗格"
 }

@@ -4789,5 +4789,18 @@
   "Default: {name}": "默认：{name}",
   "Paste invitation link or code": "粘贴邀请链接或邀请码",
   "e.g. {example}": "例如 {example}",
-  "Optional · e.g. {example}": "可选 · 例如 {example}"
+  "Optional · e.g. {example}": "可选 · 例如 {example}",
+  "A command is still running in this terminal pane.": "此终端分屏中仍有命令正在运行。",
+  "Close running terminal?": "关闭正在运行的终端？",
+  "Find in terminal": "在终端中查找",
+  "No results": "无结果",
+  "Open shell here": "在此目录打开 Shell",
+  "Paste": "粘贴",
+  "Restart": "重启",
+  "Restore Pane": "还原分屏",
+  "Scroll to bottom": "回到底部",
+  "Select All": "全选",
+  "Split Down": "向下分屏",
+  "Split Right": "向右分屏",
+  "Zoom Pane": "放大分屏"
 }

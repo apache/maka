@@ -77,18 +77,47 @@ impl Processes {
         )
         .await?;
         let workspace = captured.workspace;
-        let (command, source, pty) = tokio::task::spawn_blocking(move || match input.command {
-            Some(source) => captured
-                .executor
-                .command_pipes(&source)
-                .map(|command| (command, source, false)),
-            None => captured
-                .executor
-                .interactive_pty()
-                .map(|(source, command)| (command, source, true)),
-        })
-        .await
-        .map_err(failed)??;
+        let requested_cwd = input.cwd;
+        let (command, source, pty, launch_cwd) =
+            tokio::task::spawn_blocking(move || match input.command {
+                Some(source) => {
+                    let cwd = captured.executor.cwd().to_string_lossy().into_owned();
+                    captured
+                        .executor
+                        .command_pipes(&source)
+                        .map(|command| (command, source, false, cwd))
+                }
+                None => {
+                    let base = captured.executor.cwd().to_path_buf();
+                    let requested = requested_cwd
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|raw| {
+                            let p = std::path::Path::new(raw);
+                            if p.is_absolute() {
+                                p.to_path_buf()
+                            } else {
+                                base.join(p)
+                            }
+                        });
+                    if let Some(candidate) = requested
+                        && let Ok((canonical, source, command)) =
+                            captured.executor.interactive_pty_in(&candidate)
+                    {
+                        let cwd_str = canonical.to_string_lossy().into_owned();
+                        Ok((command, source, true, cwd_str))
+                    } else {
+                        let cwd_str = base.to_string_lossy().into_owned();
+                        captured
+                            .executor
+                            .interactive_pty()
+                            .map(|(source, command)| (command, source, true, cwd_str))
+                    }
+                }
+            })
+            .await
+            .map_err(failed)??;
         let current = self
             .terminal_session(&input.session_id, true, context)
             .await?
@@ -127,7 +156,7 @@ impl Processes {
                 basis: configuration.permission_basis(),
                 sandbox,
             },
-            cwd: configuration.workspace.path,
+            cwd: launch_cwd,
             command: source,
             started_at: at,
             updated_at: at,

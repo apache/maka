@@ -4789,5 +4789,18 @@
   "Default: {name}": "По умолчанию: {name}",
   "Paste invitation link or code": "Вставьте ссылку или код приглашения",
   "e.g. {example}": "напр., {example}",
-  "Optional · e.g. {example}": "Необязательно · напр., {example}"
+  "Optional · e.g. {example}": "Необязательно · напр., {example}",
+  "A command is still running in this terminal pane.": "В этой панели терминала всё ещё выполняется команда.",
+  "Close running terminal?": "Закрыть запущенный терминал?",
+  "Find in terminal": "Поиск в терминале",
+  "No results": "Нет результатов",
+  "Open shell here": "Открыть оболочку здесь",
+  "Paste": "Вставить",
+  "Restart": "Перезапустить",
+  "Restore Pane": "Восстановить панель",
+  "Scroll to bottom": "Прокрутить вниз",
+  "Select All": "Выбрать всё",
+  "Split Down": "Разделить вниз",
+  "Split Right": "Разделить вправо",
+  "Zoom Pane": "Развернуть панель"
 }
