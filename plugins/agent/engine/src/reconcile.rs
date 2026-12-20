@@ -57,7 +57,7 @@ pub(crate) struct ModelLevel {
     pub baseline: Option<maka_agent_facts::context::CompactedContext>,
     pub compaction: CompactionLevel,
     pub failure: Option<maka_agent_facts::context::ModelFailureProtocol>,
-    pub fallback_available: bool,
+    pub fallback_availability: maka_agent_facts::model::retry_transport::FallbackAvailability,
     pub codex: bool,
 }
 pub(crate) enum CleanupAction {
@@ -1936,7 +1936,7 @@ fn fallback_provider_failure<'a>(
         return None;
     }
     let model = model.filter(|m| {
-        m.fallback_available
+        m.fallback_availability.can_fallback()
             && m.request.as_ref().is_some_and(|r| {
                 r.accounting.purpose == maka_agent_facts::context::ModelPurpose::Main
             })
@@ -1969,9 +1969,11 @@ fn select_retry_or_fallback(
     } else {
         view.retry_phase
     };
-    if fallback_provider_failure(view, id, attempt, model, phase)
-        .is_some_and(|f| f.reason().is_immediate_transport_failure() || !view.can_charge_retry(id))
-    {
+    if fallback_provider_failure(view, id, attempt, model, phase).is_some_and(|f| {
+        (f.reason().is_immediate_transport_failure()
+            && model.is_some_and(|m| m.fallback_availability.allows_immediate_fallback()))
+            || !view.can_charge_retry(id)
+    }) {
         return if attempt.admission.is_none()
             || attempt.cleanup == maka_plugin_core::operation::OperationCleanup::Confirmed
         {
@@ -2635,12 +2637,12 @@ mod tests {
                 });
                 due
             }
-            fn act(
+            fn act_with_fallback(
                 &self,
                 at: i64,
                 step: StepId,
                 fail: Option<ProviderFailure>,
-                fb: bool,
+                fallback_availability: maka_agent_facts::model::retry_transport::FallbackAvailability,
             ) -> &'static str {
                 let (j, d) = (serde_json::to_string(&self.1).unwrap(), &self.1.digest);
                 let req = serde_json::from_str(&format!(
@@ -2650,7 +2652,7 @@ mod tests {
                     handoff: None,
                     request: Some(req),
                     baseline: None,
-                    fallback_available: fb,
+                    fallback_availability,
                     codex: false,
                     input: RunInput::Message {
                         content: MessageInput::from("hi"),
@@ -2676,6 +2678,25 @@ mod tests {
                     Action::Terminate(Terminal::Failed) => "fail",
                     _ => "other",
                 }
+            }
+            fn act(
+                &self,
+                at: i64,
+                step: StepId,
+                fail: Option<ProviderFailure>,
+                fb: bool,
+            ) -> &'static str {
+                use maka_agent_facts::model::retry_transport::FallbackAvailability as FA;
+                self.act_with_fallback(
+                    at,
+                    step,
+                    fail,
+                    if fb {
+                        FA::WarmIdlePrimary
+                    } else {
+                        FA::Unavailable
+                    },
+                )
             }
         }
 
@@ -2819,5 +2840,67 @@ mod tests {
             phase: Fallback,
         });
         assert_eq!(p.0.retry_phase, Fallback);
+
+        use maka_agent_facts::model::retry_transport::FallbackAvailability as FA;
+        // DeferredImmediatePrimary stays on Primary for an isolated transient drop when budget remains,
+        // but still falls back when budget.retries == 0 or once Primary retry budget is exhausted.
+        let mut d = S::new(9);
+        let (st, a) = d.step();
+        d.fail(a, false, Rec::FrozenRetrySafe { not_before: None });
+        assert_eq!(
+            d.act_with_fallback(
+                d.2 + 1,
+                st,
+                Some(err(Reason::StreamTruncated, true, false)),
+                FA::DeferredImmediatePrimary
+            ),
+            "c:p"
+        );
+
+        let mut z = S::new(0);
+        let (st, a) = z.step();
+        z.fail(a, false, Rec::FrozenRetrySafe { not_before: None });
+        assert_eq!(
+            z.act_with_fallback(
+                z.2 + 1,
+                st,
+                Some(err(Reason::StreamTruncated, true, false)),
+                FA::DeferredImmediatePrimary
+            ),
+            "fb"
+        );
+
+        let mut ex = S::new(1);
+        let (st, a1) = ex.step();
+        ex.end(
+            a1,
+            closed(a1, Outcome::Error, Some("429")),
+            Some(Rec::FrozenRetrySafe { not_before: None }),
+        );
+        assert_eq!(
+            ex.act_with_fallback(
+                ex.2 + 1,
+                st,
+                Some(err(Reason::RateLimit, true, false)),
+                FA::DeferredImmediatePrimary
+            ),
+            "c:p"
+        );
+        ex.2 = ex.charge(a1, Primary);
+        let a2 = ex.admit(st);
+        ex.end(
+            a2,
+            closed(a2, Outcome::Error, Some("429")),
+            Some(Rec::FrozenRetrySafe { not_before: None }),
+        );
+        assert_eq!(
+            ex.act_with_fallback(
+                ex.2 + 1,
+                st,
+                Some(err(Reason::RateLimit, true, false)),
+                FA::DeferredImmediatePrimary
+            ),
+            "fb"
+        );
     }
 }

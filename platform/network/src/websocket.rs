@@ -77,8 +77,10 @@ pub async fn connect_websocket(
         .await?;
     let headers = response.headers();
     let accept = derive_accept_key(key.as_bytes());
-    if response.status() != StatusCode::SWITCHING_PROTOCOLS
-        || headers.get_all(header::SEC_WEBSOCKET_ACCEPT).iter().count() != 1
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        return Err(Error::UpgradeRejected(response.status().as_u16()));
+    }
+    if headers.get_all(header::SEC_WEBSOCKET_ACCEPT).iter().count() != 1
         || headers
             .get(header::SEC_WEBSOCKET_ACCEPT)
             .is_none_or(|value| value.as_bytes() != accept.as_bytes())

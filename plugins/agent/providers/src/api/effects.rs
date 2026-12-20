@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{ApiProvider, Configuration, Selection, route};
+use super::{ApiProvider, Selection, route};
 use maka_agent_facts::configuration::ModelInfo;
 use maka_agent_ports::model::Credentials;
 use maka_agent_ports::model::{ProviderKind, RequestCompression};
@@ -45,7 +45,7 @@ pub(super) async fn verify(
     request: Verification,
     context: Context,
 ) -> Result<(), Error> {
-    let configuration = Configuration::read(&request.connection.configuration)?;
+    let configuration = provider.configuration(&request.connection.configuration)?;
     let route = route::resolve(
         &Selection {
             provider: provider.id,

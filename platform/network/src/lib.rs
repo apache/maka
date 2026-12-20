@@ -41,6 +41,8 @@ pub enum Error {
     MissingCredentials,
     #[error("outbound HTTP headers cannot be represented")]
     InvalidHeaders,
+    #[error("WebSocket upgrade rejected (HTTP {0})")]
+    UpgradeRejected(u16),
     #[error("invalid WebSocket upgrade response")]
     InvalidUpgrade,
     #[error("outbound redirect limit")]

@@ -257,7 +257,17 @@ impl Transport for Network {
                 usize::MAX,
             )
             .await
-            .map_err(|_| Error::Adapter("model WebSocket connection failed".into()))?;
+            .map_err(|error| match error {
+                maka_network::Error::UpgradeRejected(status) => Error::Http {
+                    status,
+                    message: Some("WebSocket upgrade rejected".into()),
+                },
+                maka_network::Error::InvalidUpgrade => {
+                    Error::Adapter("invalid WebSocket upgrade response".into())
+                }
+                maka_network::Error::Transport(error) => failure(error),
+                other => Error::Adapter(format!("model WebSocket connection failed: {other}")),
+            })?;
             Ok(Arc::new(Connection::new(socket)) as Arc<dyn Socket>)
         })
     }
@@ -298,7 +308,7 @@ impl Drop for Body {
 }
 fn response_error(error: reqwest::Error) -> http::Error {
     match failure(error) {
-        Error::Provider(_) => http::Error::Failed("model HTTP stream interrupted".into()),
+        Error::Provider(failure) => http::Error::Failed(failure.message().to_owned()),
         _ => http::Error::Invalid("invalid model HTTP stream".into()),
     }
 }
@@ -413,9 +423,20 @@ fn transient_h2(error: &h2::Error) -> bool {
 
 fn transport_cause(mut error: &(dyn std::error::Error + 'static)) -> (bool, String) {
     let mut transient = false;
+    let mut hyper_timeout = None;
     loop {
-        if let Some(error) = error.downcast_ref::<hyper::Error>() {
-            transient |= error.is_closed() || error.is_incomplete_message() || error.is_timeout();
+        if let Some(hyper_error) = error.downcast_ref::<hyper::Error>() {
+            transient |= hyper_error.is_closed()
+                || hyper_error.is_incomplete_message()
+                || hyper_error.is_timeout();
+            // hyper timeout variants (e.g. KeepAliveTimedOut) wrap a generic
+            // TimedOut leaf ("operation timed out"); keep the specific cause.
+            if hyper_error.is_timeout() {
+                hyper_timeout = Some(match std::error::Error::source(hyper_error) {
+                    Some(cause) => format!("{hyper_error}: {cause}"),
+                    None => hyper_error.to_string(),
+                });
+            }
         }
         // h2::Error does not implement Error::source(), so inspect its inner I/O
         // and peer reset/GOAWAY causes directly before the chain terminates.
@@ -437,7 +458,12 @@ fn transport_cause(mut error: &(dyn std::error::Error + 'static)) -> (bool, Stri
         };
         match next {
             Some(next) => error = next,
-            None => return (transient, error.to_string()),
+            None => {
+                return (
+                    transient,
+                    hyper_timeout.unwrap_or_else(|| error.to_string()),
+                );
+            }
         }
     }
 }
@@ -474,6 +500,14 @@ pub(super) fn failure(error: reqwest::Error) -> Error {
         || source_transient
         || (error.is_connect() && transient_connect_proxy(&detail))
     {
+        let detail = if error.is_connect()
+            && error.is_timeout()
+            && !detail.to_ascii_lowercase().contains("connect")
+        {
+            format!("connect timeout: {detail}")
+        } else {
+            detail
+        };
         Error::Provider(ProviderFailure::new(
             ProviderFailureReason::Network,
             format!("model HTTP transport interrupted: {detail}"),
@@ -762,6 +796,101 @@ mod tests {
         );
         drop(client);
         connections.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http2_keepalive_timeout_during_request_preserves_keepalive_diagnostic() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut preface = [0u8; 24];
+            stream.read_exact(&mut preface).await.unwrap();
+            write_h2_frame(&mut stream, FRAME_SETTINGS, 0, 0, &[]).await;
+            // Acknowledge SETTINGS and accept the request headers, then stay silent
+            // (no response headers and no PING ACK) so hyper fires KeepAliveTimedOut.
+            while let Some((kind, flags, _sid, _payload)) = read_h2_frame(&mut stream).await {
+                if kind == FRAME_SETTINGS && flags & FLAG_ACK == 0 {
+                    write_h2_frame(&mut stream, FRAME_SETTINGS, FLAG_ACK, 0, &[]).await;
+                } else if kind == FRAME_HEADERS {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let connections = maka_network::ConnectionTasks::default();
+        let client = connections
+            .client_builder(maka_network::Policy::default().client_builder())
+            .http2_prior_knowledge()
+            .http2_keep_alive_interval(Duration::from_millis(40))
+            .http2_keep_alive_timeout(Duration::from_millis(60))
+            .build()
+            .unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            client
+                .post(format!("http://{addr}/v1/responses"))
+                .body("hello")
+                .send(),
+        )
+        .await
+        .expect("silent H2 peer must time out via keepalive PING")
+        .expect_err("silent H2 peer must fail");
+
+        let classified = failure(err);
+        assert!(
+            matches!(
+                classified,
+                Error::Provider(ref pf)
+                    if pf.reason() == ProviderFailureReason::Network
+                        && pf.replay_safe()
+                        && pf.message().contains("keep-alive timed out")
+                        && !pf.message().ends_with("operation timed out")
+            ),
+            "expected keep-alive timed out diagnostic, got {classified:?}"
+        );
+        drop(client);
+        connections.close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_connect_timeout_preserves_connect_timeout_diagnostic() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            // Hold TCP open without replying to TLS ClientHello so connect_timeout fires.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = maka_network::Policy::default()
+            .client_builder()
+            .connect_timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.get(format!("https://{addr}/v1/responses")).send(),
+        )
+        .await
+        .expect("connect timeout test should finish promptly")
+        .expect_err("silent TLS peer must trigger connect timeout");
+
+        let classified = failure(err);
+        assert!(
+            matches!(
+                classified,
+                Error::Provider(ref pf)
+                    if pf.reason() == ProviderFailureReason::Network
+                        && pf.replay_safe()
+                        && pf.message().contains("connect timeout")
+                        && !pf.message().contains("http2 keep-alive")
+            ),
+            "expected connect timeout diagnostic, got {classified:?}"
+        );
         server.abort();
     }
 }
