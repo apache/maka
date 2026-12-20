@@ -2369,7 +2369,7 @@ pub(crate) fn flush_focused_in(surface: &Surface, window: NodeId) {
 }
 
 /// Whether the focused field currently has an active IME composition.
-#[cfg(test)]
+#[cfg(any(test, feature = "terminal"))]
 pub(crate) fn composing_focused(surface: &Surface) -> bool {
     focused(surface).is_some_and(|view| composing_view(surface, &view))
 }

@@ -74,7 +74,8 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if types_secret(surface, window, event, keystroke) {
         return false;
     }
-    let editing = crate::text_input::focused_in(surface, window).is_some();
+    let field = crate::text_input::focused_in(surface, window);
+    let editing = field.is_some();
     // Return and Space press a focused control: a binding of the focus
     // takes them first, any other leaves them to the control
     // (`crate::keyboard::activate`).
@@ -92,7 +93,21 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         let m = event.modifiers;
         let is_unmatched_shifted_copy =
             found == KeyMatch::None && m.ctrl && m.shift && !m.alt && !m.meta && event.vk == 0x43;
-        if (matches!(found, KeyMatch::Fire(_)) && is_text_command(event))
+        let focus_binding = found
+            .fired()
+            .is_some_and(|id| table.bindings().iter().any(|b| b.id == id && b.for_focus));
+        let document_copy = focus_binding
+            && event.vk == 0x43
+            && field.is_some_and(|view| {
+                view.state()
+                    .props
+                    .accessibility
+                    .value
+                    .as_ref()
+                    .and_then(|value| value.text_selection)
+                    .is_some_and(|(start, end)| start != end)
+            });
+        if (matches!(found, KeyMatch::Fire(_)) && is_text_command(event) && !document_copy)
             || is_unmatched_shifted_copy
         {
             let done =
@@ -102,10 +117,8 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             }
             return done;
         }
-        let edits = match found.fired() {
-            Some(id) => table.bindings().iter().any(|b| b.id == id && b.for_focus),
-            None => !crate::keyboard::holds_shortcut(event),
-        };
+        let edits =
+            focus_binding || (found.fired().is_none() && !crate::keyboard::holds_shortcut(event));
         if edits && !is_text_command(event) {
             crate::text::clear_selected();
             crate::selectable_view::clear();

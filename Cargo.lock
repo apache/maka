@@ -2153,7 +2153,7 @@ dependencies = [
 [[package]]
 name = "cua-cursor-motion"
 version = "0.79.1"
-source = "git+https://github.com/maka-agent/cua?rev=0d3b6af66273a91e510d766a5932b5ca23a19935#0d3b6af66273a91e510d766a5932b5ca23a19935"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 dependencies = [
  "serde",
 ]
@@ -2161,7 +2161,7 @@ dependencies = [
 [[package]]
 name = "cua-driver-contract"
 version = "0.79.1"
-source = "git+https://github.com/maka-agent/cua?rev=0d3b6af66273a91e510d766a5932b5ca23a19935#0d3b6af66273a91e510d766a5932b5ca23a19935"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -2172,7 +2172,7 @@ dependencies = [
 [[package]]
 name = "cua-driver-core"
 version = "0.79.1"
-source = "git+https://github.com/maka-agent/cua?rev=0d3b6af66273a91e510d766a5932b5ca23a19935#0d3b6af66273a91e510d766a5932b5ca23a19935"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2193,7 +2193,7 @@ dependencies = [
  "keyring",
  "libc",
  "memmap2",
- "quickjs-jit 0.14.2",
+ "quickjs-jit",
  "regex",
  "regorus",
  "rustix 1.1.6",
@@ -2223,7 +2223,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 [[package]]
 name = "cursor-overlay"
 version = "0.79.1"
-source = "git+https://github.com/maka-agent/cua?rev=0d3b6af66273a91e510d766a5932b5ca23a19935#0d3b6af66273a91e510d766a5932b5ca23a19935"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 dependencies = [
  "anyhow",
  "cua-cursor-motion",
@@ -9358,7 +9358,7 @@ checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 [[package]]
 name = "nom"
 version = "1.2.4"
-source = "git+https://github.com/maka-agent/cua?rev=0d3b6af66273a91e510d766a5932b5ca23a19935#0d3b6af66273a91e510d766a5932b5ca23a19935"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 
 [[package]]
 name = "nom"
@@ -9663,7 +9663,7 @@ dependencies = [
  "nsh-core",
  "nsh-i18n",
  "percent-encoding",
- "quickjs-jit 0.15.1",
+ "quickjs-jit",
  "quickjs-jit-stdlib",
  "rustc-hash 2.1.3",
  "rustls",
@@ -11619,7 +11619,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "platform-linux"
 version = "0.79.1"
-source = "git+https://github.com/maka-agent/cua?rev=0d3b6af66273a91e510d766a5932b5ca23a19935#0d3b6af66273a91e510d766a5932b5ca23a19935"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -11665,7 +11665,7 @@ dependencies = [
 [[package]]
 name = "platform-macos"
 version = "0.79.1"
-source = "git+https://github.com/maka-agent/cua?rev=0d3b6af66273a91e510d766a5932b5ca23a19935#0d3b6af66273a91e510d766a5932b5ca23a19935"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -11706,7 +11706,7 @@ dependencies = [
 [[package]]
 name = "platform-windows"
 version = "0.79.1"
-source = "git+https://github.com/maka-agent/cua?rev=0d3b6af66273a91e510d766a5932b5ca23a19935#0d3b6af66273a91e510d766a5932b5ca23a19935"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12141,32 +12141,12 @@ dependencies = [
 
 [[package]]
 name = "quickjs-jit"
-version = "0.14.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5f4423709e8709eb3ee02d23b30fba4cc6f3ab0ee90c3fc08edfb968b3c8b73"
-dependencies = [
- "quickjs-jit-core 0.14.2",
-]
-
-[[package]]
-name = "quickjs-jit"
 version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8785d02f2ad7be9e60ce9173f3c2cc2cafc0701ec1e1b6e163c162a6ac017d8f"
 dependencies = [
- "quickjs-jit-core 0.15.1",
+ "quickjs-jit-core",
  "quickjs-jit-macro",
-]
-
-[[package]]
-name = "quickjs-jit-core"
-version = "0.14.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3dbd3a4da98e06d0bbc0f65a4719155b7923461194c3b26860b87e1568aff09"
-dependencies = [
- "hashbrown 0.17.1",
- "quickjs-jit-sys 0.14.2",
- "relative-path",
 ]
 
 [[package]]
@@ -12178,7 +12158,7 @@ dependencies = [
  "async-lock",
  "half",
  "hashbrown 0.17.1",
- "quickjs-jit-sys 0.15.1",
+ "quickjs-jit-sys",
  "relative-path",
 ]
 
@@ -12192,7 +12172,7 @@ dependencies = [
  "indexmap 2.14.2",
  "proc-macro-crate",
  "proc-macro2",
- "quickjs-jit-core 0.15.1",
+ "quickjs-jit-core",
  "quote",
  "syn 3.0.10",
 ]
@@ -12237,7 +12217,7 @@ dependencies = [
  "pbkdf2",
  "phf 0.14.0",
  "pkcs8",
- "quickjs-jit 0.15.1",
+ "quickjs-jit",
  "rand 0.10.3",
  "rsa",
  "ryu",
@@ -12254,15 +12234,6 @@ dependencies = [
  "windows-sys 0.61.2",
  "x25519-dalek",
  "zstd 0.14.5",
-]
-
-[[package]]
-name = "quickjs-jit-sys"
-version = "0.14.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44983d24261238e3db9f543729c1ec806dc199f7dd360560699498608ff7cfb8"
-dependencies = [
- "cc",
 ]
 
 [[package]]
@@ -18175,7 +18146,7 @@ dependencies = [
 [[package]]
 name = "zbus"
 version = "5.19.0"
-source = "git+https://github.com/maka-agent/cua?rev=0d3b6af66273a91e510d766a5932b5ca23a19935#0d3b6af66273a91e510d766a5932b5ca23a19935"
+source = "git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7"
 dependencies = [
  "async-broadcast",
  "async-executor",

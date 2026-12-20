@@ -876,13 +876,10 @@ quantette@0.6.0		X										X
 quick-error@2.0.1		X										X							
 quick-xml@0.41.0												X							
 quick-xml@0.42.0												X							
-quickjs-jit-core@0.14.2												X							
 quickjs-jit-core@0.15.1												X							
 quickjs-jit-macro@0.15.1												X							
 quickjs-jit-stdlib@0.15.1		X																	
-quickjs-jit-sys@0.14.2												X							
 quickjs-jit-sys@0.15.1												X							
-quickjs-jit@0.14.2												X							
 quickjs-jit@0.15.1												X							
 quote-use-macros@0.9.0												X							
 quote-use@0.9.0												X							

@@ -14139,7 +14139,7 @@ DEALINGS IN THE SOFTWARE.
 
 cua-cursor-motion@0.79.1 (MIT); authors declared by package: trycua
 
-git+https://github.com/maka-agent/cua?rev=0d3b6af66273a91e510d766a5932b5ca23a19935#0d3b6af66273a91e510d766a5932b5ca23a19935 :: LICENSE
+git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7 :: LICENSE
 
 MIT License
 
@@ -14175,12 +14175,12 @@ platform-macos@0.79.1 (MIT)
 platform-windows@0.79.1 (MIT)
 zbus@5.19.0 (MIT); authors declared by package: Zeeshan Ali Khan <zeeshanak@gnome.org>
 
-git+https://github.com/maka-agent/cua?rev=0d3b6af66273a91e510d766a5932b5ca23a19935#0d3b6af66273a91e510d766a5932b5ca23a19935
+git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7
 
 Cua Driver Rust SDK and its workspace crates
 Source: https://github.com/trycua/cua
 Fork: https://github.com/maka-agent/cua
-Revision: 0d3b6af66273a91e510d766a5932b5ca23a19935
+Revision: 619e28b5fdc5b4d124194c6e968ff7267f0f54e7
 The pinned fork tracks upstream Cua Driver 0.79.1, retains Maka's active
 browser-extension, cursor-overlay, and desktop adaptations, and omits the
 optional LGPL-2.1-or-later KDE keystate Wayland protocol.
@@ -27356,7 +27356,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 nom@1.2.4 (MIT); authors declared by package: contact@geoffroycouprie.com
 
-git+https://github.com/maka-agent/cua?rev=0d3b6af66273a91e510d766a5932b5ca23a19935#0d3b6af66273a91e510d766a5932b5ca23a19935 :: LICENSE
+git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7 :: LICENSE
 
 Copyright (c) 2015 Geoffroy Couprie
 
@@ -38459,18 +38459,13 @@ SOFTWARE.
 
 ================================================================================
 
-quickjs-jit-core@0.14.2 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>, K. <kayo@illumium.org>
 quickjs-jit-core@0.15.1 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>, K. <kayo@illumium.org>
 quickjs-jit-macro@0.15.1 (MIT); authors declared by package: K. <kayo@illumium.org>, Mees Delzenne <mees.delzenne@gmail.com>
-quickjs-jit-sys@0.14.2 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>
 quickjs-jit-sys@0.15.1 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>
-quickjs-jit@0.14.2 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>, K. <kayo@illumium.org>
 quickjs-jit@0.15.1 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>, K. <kayo@illumium.org>
 
-https://crates.io/api/v1/crates/quickjs-jit/0.14.2/download :: LICENSE
 https://crates.io/api/v1/crates/quickjs-jit/0.15.1/download :: LICENSE
 https://raw.githubusercontent.com/longbridge/quickjs-jit/43132269fd04c91ea79c63e68210e7aff7adb203/LICENSE
-https://raw.githubusercontent.com/longbridge/rquickjs/c4d75b659ee2ef3e510e222203607b988fba494a/LICENSE
 
 MIT License
 
@@ -38514,10 +38509,8 @@ Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
 ================================================================================
 
-quickjs-jit-sys@0.14.2 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>
 quickjs-jit-sys@0.15.1 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>
 
-https://crates.io/api/v1/crates/quickjs-jit-sys/0.14.2/download :: vendor/wasi-libc/NOTICE.md
 https://crates.io/api/v1/crates/quickjs-jit-sys/0.15.1/download :: vendor/wasi-libc/NOTICE.md
 
 # Vendored wasi-libc
@@ -38549,11 +38542,9 @@ then re-run `sh scripts/vendor-wasm-libc.sh` from the repo root.
 
 ================================================================================
 
-quickjs-jit-sys@0.14.2 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>
 quickjs-jit-sys@0.15.1 (MIT); authors declared by package: Mees Delzenne <mees.delzenne@gmail.com>
 v8x@149.4.0-rc.4 (MIT OR Apache-2.0); authors declared by package: Divy Srivastava <me@littledivy.com>
 
-https://crates.io/api/v1/crates/quickjs-jit-sys/0.14.2/download :: quickjs/LICENSE
 https://crates.io/api/v1/crates/quickjs-jit-sys/0.15.1/download :: quickjs/LICENSE
 https://crates.io/api/v1/crates/v8x/149.4.0-rc.4/download :: vendor/quickjs-ng/LICENSE
 
@@ -52007,7 +51998,7 @@ zbus_xml@5.2.1 (MIT); authors declared by package: Zeeshan Ali Khan <zeeshanak@g
 zvariant@5.15.1 (MIT); authors declared by package: Zeeshan Ali Khan <zeeshanak@gnome.org>
 zvariant_derive@5.15.1 (MIT); authors declared by package: Zeeshan Ali Khan <zeeshanak@gnome.org>
 
-git+https://github.com/maka-agent/cua?rev=0d3b6af66273a91e510d766a5932b5ca23a19935#0d3b6af66273a91e510d766a5932b5ca23a19935 :: LICENSE
+git+https://github.com/maka-agent/cua?rev=619e28b5fdc5b4d124194c6e968ff7267f0f54e7#619e28b5fdc5b4d124194c6e968ff7267f0f54e7 :: LICENSE
 https://crates.io/api/v1/crates/zbus_macros/5.19.0/download :: LICENSE
 https://crates.io/api/v1/crates/zbus_names/4.3.5/download :: LICENSE
 https://crates.io/api/v1/crates/zbus_xml/5.2.1/download :: LICENSE
