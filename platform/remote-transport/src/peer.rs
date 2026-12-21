@@ -21,7 +21,7 @@ use crate::{ROOM_ALPN, ROOM_ALPN_V2, Result, TlsTrust, tls};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
     Watcher,
-    dns::{DnsResolver, FallbackMode},
+    dns::DnsResolver,
     endpoint::{
         ConnectError, ConnectOptions, ConnectingError, Connection, ConnectionError,
         QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
@@ -287,12 +287,7 @@ impl PeerEndpoint {
             } else {
                 RelayMode::Custom(map.clone())
             })
-            .dns_resolver(
-                DnsResolver::builder()
-                    .with_system_defaults()
-                    .with_fallback_mode(FallbackMode::Never)
-                    .build(),
-            )
+            .dns_resolver(DnsResolver::custom(crate::dns::SystemResolver::default()))
             .ca_tls_config(tls::ca_config(trust_by_name));
         if relay_only {
             builder = builder.clear_ip_transports();

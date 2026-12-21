@@ -17,6 +17,7 @@
  * under the License.
  */
 
+mod dns;
 mod peer;
 mod room;
 #[cfg(feature = "server-api-client")]

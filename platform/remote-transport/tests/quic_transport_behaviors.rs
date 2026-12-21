@@ -1026,7 +1026,7 @@ async fn lagged_revocation_receiver_closes_even_unrelated_connections() {
 #[tokio::test]
 async fn http_and_https_listeners_share_the_same_relay() {
     timeout(DEADLINE, async {
-        let tls = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let tls = RelayTls::self_signed(vec!["localhost".into()]).unwrap();
         let addr = "127.0.0.1:0".parse().unwrap();
         let relay = RelayServer::bind(Some(addr), Some(addr), None, Some(&tls), None)
             .await
@@ -1044,7 +1044,7 @@ async fn http_and_https_listeners_share_the_same_relay() {
             .unwrap()
         };
         let https = route(
-            format!("https://{}", relay.https_addr().unwrap()),
+            format!("https://localhost:{}", relay.https_addr().unwrap().port()),
             relay.cert_sha256().map(hex::encode),
         );
         let http = route(format!("http://{}", relay.http_addr().unwrap()), None);
