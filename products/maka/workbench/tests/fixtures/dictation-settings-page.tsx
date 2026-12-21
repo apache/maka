@@ -25,20 +25,63 @@ import type {
   UiHost,
   UiViewProps,
 } from '../../../../../packages/plugin-sdk/src/workbench';
-import type { SettingsViewInput } from '../../../../../packages/plugin-sdk/src/workbench-views';
+import type {
+  SettingsPageInput,
+  SettingsPageNavigation,
+  SettingsViewInput,
+} from '../../../../../packages/plugin-sdk/src/workbench-views';
+import { activate as activateQuickDictation } from '../../../../../plugins/application/dictation/ui';
 import { activate } from '../../../../../plugins/settings/settings/ui';
 import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
+
+function QuickToolsFixture() {
+  const nav = signal<SettingsPageNavigation<unknown> | null>(null);
+  const activated = activateQuickDictation({} as unknown as UiContext<UiHost, JSX.Element>);
+  const prefs = activated.exports?.preferences;
+  if (prefs?.kind !== 'settings') {
+    throw new Error('Missing quick dictation preferences export');
+  }
+  const pageInput: SettingsPageInput = {
+    settings: {
+      attach(next) {
+        nav.set(next);
+        return () => {
+          if (nav() === next) nav.set(null);
+        };
+      },
+    },
+  };
+  return (
+    <View style={{ flex: 1 }}>
+      <Text>{`quick-title:${nav()?.title() ?? ''}`}</Text>
+      <View style={{ flex: 1 }}>
+        {prefs.render({ input: pageInput } as unknown as UiViewProps<JSX.Element>)}
+      </View>
+    </View>
+  );
+}
 
 function Fixture() {
   installWorkbenchLocaleCatalog();
   currentLocale.set('en');
 
+  if (host.dictationStoragePrefix().startsWith('quick-')) {
+    return <QuickToolsFixture />;
+  }
+
   const application = {
     pendingSettings: async () => [],
     refresh: async () => {},
     async query(endpoint: string, method: string, input?: unknown) {
-      if (endpoint === 'settings' && (method === 'connections' || method === 'providers')) {
+      if (
+        (endpoint === 'settings' &&
+          (method === 'connections' ||
+            method === 'providers' ||
+            method === 'connection' ||
+            method === 'credentialStatus')) ||
+        (endpoint === 'authentication' && method === 'provider')
+      ) {
         return host.query(endpoint, method, input ?? {});
       }
       if (endpoint === 'settings' && method === 'assistantPreferences') {

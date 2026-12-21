@@ -30,8 +30,12 @@ use serde_json::{Value, json};
 
 #[derive(Default)]
 struct DictationHostState {
+    storage_prefix: Option<String>,
     revision: u64,
     include_loopback_choice: bool,
+    include_openai_choice: bool,
+    fail_connections_query: bool,
+    created_connection_credential_configured: bool,
     allow_loopback: bool,
     target_connection_id: String,
     target_protocol: String,
@@ -67,8 +71,17 @@ impl DictationTestHost {
         vec![]
     }
 
+    pub fn pending_settings(&self) -> Vec<Value> {
+        vec![]
+    }
+
     pub fn dictation_storage_prefix(&self) -> String {
-        "test-dictation:".into()
+        self.state
+            .lock()
+            .unwrap()
+            .storage_prefix
+            .clone()
+            .unwrap_or_else(|| "test-dictation:".into())
     }
 
     pub fn dictation_microphones(&self) -> Vec<Value> {
@@ -79,33 +92,148 @@ impl DictationTestHost {
         false
     }
 
-    pub fn query(&self, endpoint: String, method: String, _input: Value) -> Result<Value, String> {
+    pub fn query(&self, endpoint: String, method: String, input: Value) -> Result<Value, String> {
         {
             let mut state = self.state.lock().unwrap();
             state.query_log.push(format!("{endpoint}.{method}"));
         }
         if endpoint == "settings" && method == "connections" {
+            let state = self.state.lock().unwrap();
+            if state.fail_connections_query {
+                return Err("catalog offline".into());
+            }
             return Ok(json!({
                 "kind": "page",
                 "revision": 7,
-                "connections": [],
+                "connections": [{
+                    "basis": { "connectionId": "conn-ds", "revision": 1 },
+                    "slug": "deepseek",
+                    "name": "Existing DeepSeek Connection",
+                    "provider": {
+                        "name": "deepseek",
+                        "namespace": "builtin",
+                        "version": "1.0.0"
+                    },
+                    "enabled": true,
+                    "enabledModelCount": 1
+                }],
                 "defaultTarget": null,
                 "next": null
             }));
         }
         if endpoint == "settings" && method == "providers" {
             return Ok(json!({
-                "providers": [{
-                    "customEndpoint": false,
-                    "identity": {
-                        "name": "openai",
+                "providers": [
+                    {
+                        "customEndpoint": false,
+                        "identity": {
+                            "name": "openai",
+                            "namespace": "builtin",
+                            "version": "1.0.0"
+                        },
+                        "label": "OpenAI",
+                        "authentication": [{ "label": "API Key", "interactive": false }]
+                    },
+                    {
+                        "customEndpoint": true,
+                        "identity": {
+                            "name": "openai-compatible",
+                            "namespace": "builtin",
+                            "version": "1.0.0"
+                        },
+                        "label": "OpenAI Compatible",
+                        "authentication": [{ "label": "API Key", "interactive": false }]
+                    }
+                ],
+                "next": null
+            }));
+        }
+        if endpoint == "authentication" && method == "provider" {
+            let name = input
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("openai");
+            let is_compat = name == "openai-compatible";
+            return Ok(json!({
+                "identity": {
+                    "name": name,
+                    "namespace": "builtin",
+                    "version": "1.0.0"
+                },
+                "descriptor": {
+                    "label": if is_compat { "OpenAI Compatible" } else { "OpenAI" },
+                    "customEndpoint": is_compat,
+                    "anonymous": false,
+                    "authentication": [{ "id": "api-key", "label": "API Key", "interactive": false }],
+                    "configurationSchema": {
+                        "type": "object",
+                        "properties": {
+                            "baseUrl": { "type": "string" }
+                        }
+                    },
+                    "configurationDefaults": {
+                        "baseUrl": if is_compat { "" } else { "https://api.openai.com/v1" }
+                    }
+                }
+            }));
+        }
+        if endpoint == "settings" && method == "connection" {
+            let id = input
+                .get("connectionId")
+                .and_then(Value::as_str)
+                .unwrap_or("conn-local");
+            let is_local = id == "conn-local";
+            let rev = if is_local {
+                1
+            } else if self
+                .state
+                .lock()
+                .unwrap()
+                .created_connection_credential_configured
+            {
+                2
+            } else {
+                1
+            };
+            return Ok(json!({
+                "kind": "ready",
+                "target": {
+                    "connectionId": id,
+                    "revision": rev,
+                    "slug": if is_local { "local-whisper" } else { "openai" },
+                    "provider": {
+                        "name": if is_local { "openai-compatible" } else { "openai" },
                         "namespace": "builtin",
                         "version": "1.0.0"
                     },
-                    "label": "OpenAI",
-                    "authentication": [{ "label": "API Key", "interactive": false }]
-                }],
-                "next": null
+                    "configuration": {
+                        "baseUrl": if is_local { "http://127.0.0.1:8000/v1" } else { "https://api.openai.com/v1" }
+                    }
+                },
+                "name": if is_local { "Local Whisper" } else { "OpenAI" },
+                "enabled": true,
+                "models": [],
+                "editing": {
+                    "enabledModelIds": [],
+                    "discoveredModelIds": [],
+                    "modelOverrides": {},
+                    "requestBodyOverlay": null
+                }
+            }));
+        }
+        if endpoint == "settings" && method == "credentialStatus" {
+            let configured = self
+                .state
+                .lock()
+                .unwrap()
+                .created_connection_credential_configured;
+            return Ok(json!({
+                "kind": "status",
+                "status": {
+                    "locator": input.get("locator").cloned().unwrap_or(Value::Null),
+                    "configured": configured,
+                    "revision": if configured { json!(1) } else { Value::Null }
+                }
             }));
         }
         if endpoint == "settings" && method == "dictationStatus" {
@@ -149,8 +277,24 @@ impl DictationTestHost {
                 }));
             }
 
-            let is_local = state.target_connection_id == "conn-local";
-            let resolved = if is_local {
+            if state.include_openai_choice {
+                choices.push(json!({
+                    "name": "OpenAI",
+                    "providerName": "openai",
+                    "basis": { "connectionId": "conn-openai", "revision": 2 },
+                    "supportedProtocols": ["openai_audio_transcriptions"],
+                    "defaultProtocol": "openai_audio_transcriptions",
+                    "defaultModel": "gpt-4o-mini-transcribe",
+                    "audioDestination": "remote_endpoint",
+                    "endpointHost": "api.openai.com",
+                    "hasCredential": true,
+                    "apiKeyRequired": true,
+                    "ready": true,
+                    "blockedReason": null
+                }));
+            }
+
+            let resolved = if state.target_connection_id == "conn-local" {
                 json!({
                     "connectionId": "conn-local",
                     "name": "Local Whisper",
@@ -162,6 +306,19 @@ impl DictationTestHost {
                     "endpointHost": "127.0.0.1:8000",
                     "ready": loopback_ready,
                     "blockedReason": blocked_reason
+                })
+            } else if state.target_connection_id == "conn-openai" {
+                json!({
+                    "connectionId": "conn-openai",
+                    "name": "OpenAI",
+                    "providerName": "openai",
+                    "basis": { "connectionId": "conn-openai", "revision": 2 },
+                    "protocol": state.target_protocol,
+                    "model": state.target_model,
+                    "audioDestination": "remote_endpoint",
+                    "endpointHost": "api.openai.com",
+                    "ready": true,
+                    "blockedReason": null
                 })
             } else {
                 json!({
@@ -203,7 +360,63 @@ impl DictationTestHost {
         endpoint: String,
         method: String,
         input: Value,
+        _secret: Option<String>,
     ) -> Result<Value, String> {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.query_log.push(format!("mutate:{endpoint}.{method}"));
+        }
+        if endpoint == "settings" && method == "create" {
+            let mut state = self.state.lock().unwrap();
+            let provider_name = input["connection"]["provider"]["name"]
+                .as_str()
+                .unwrap_or("openai");
+            let is_compat = provider_name == "openai-compatible";
+            let id = if is_compat {
+                state.include_loopback_choice = true;
+                "conn-local"
+            } else {
+                state.include_openai_choice = true;
+                "conn-openai"
+            };
+            return Ok(json!({
+                "operationId": "op-create",
+                "reply": {
+                    "receipt": {
+                        "kind": "recorded",
+                        "outcome": {
+                            "kind": "returned",
+                            "result": {
+                                "kind": "success",
+                                "value": {
+                                    "kind": "committed",
+                                    "connection": { "connectionId": id, "revision": 1 }
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        if endpoint == "settings" && method == "saveCredential" {
+            let mut state = self.state.lock().unwrap();
+            state.created_connection_credential_configured = true;
+            return Ok(json!({
+                "operationId": "op-cred",
+                "reply": {
+                    "receipt": {
+                        "kind": "recorded",
+                        "outcome": {
+                            "kind": "returned",
+                            "result": {
+                                "kind": "success",
+                                "value": { "kind": "saved" }
+                            }
+                        }
+                    }
+                }
+            }));
+        }
         if endpoint == "settings" && method == "updateAssistantPreferences" {
             let mut state = self.state.lock().unwrap();
             let expected_revision = input.get("expectedRevision").and_then(Value::as_u64);
@@ -327,6 +540,16 @@ fn cloud_only_dictation_hides_loopback_toggle_and_protocol_row() {
     }));
     let mut app = dictation_settings_app(Arc::clone(&state));
     app.wait_for("text:Enable dictation").unwrap();
+
+    // Entering Settings -> Dictation must issue exactly one settings.dictationStatus query.
+    let initial_status_queries = state
+        .lock()
+        .unwrap()
+        .query_log
+        .iter()
+        .filter(|entry| entry.as_str() == "settings.dictationStatus")
+        .count();
+    assert_eq!(initial_status_queries, 1);
 
     // Dictation search items live under Dictation, no longer duplicated under General.
     assert!(app.shows("general-has-dictation:false"));
@@ -454,13 +677,14 @@ fn revision_zero_baseline_still_detects_concurrent_conflict() {
     state.lock().unwrap().revision = 1;
 
     // Saving must send expectedRevision = 0 (not treat 0 as falsy), trigger revision_conflict,
-    // preserve the dirty draft, and surface the conflict notice.
+    // preserve the dirty draft, and surface the conflict notice WITHOUT a Retry button.
     app.press("role:button[Save dictation settings]").unwrap();
     app.wait_for(
         "text:Dictation settings were updated elsewhere. Review your changes and save again.",
     )
     .unwrap();
     assert!(app.shows("Discard changes"));
+    assert!(!app.shows("Retry"));
     let final_state = state.lock().unwrap();
     assert_eq!(final_state.seen_expected_revisions, vec![Some(0)]);
     assert_eq!(final_state.target_model.as_deref(), Some("whisper-1"));
@@ -502,4 +726,93 @@ fn add_connection_from_dictation_loads_catalog_revision_before_opening_providers
         conn_idx < prov_idx,
         "expected settings.connections before settings.providers, got: {log:?}"
     );
+}
+
+#[test]
+fn quick_tools_add_connection_hides_connection_list_on_load_failure() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("quick-fail:".into()),
+        revision: 1,
+        fail_connections_query: true,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Add a connection").unwrap();
+
+    // Clicking Add a connection when catalog load fails must show the problem view under
+    // "Add connection" and NEVER expose the full Models ConnectionList.
+    app.press("text:Add a connection").unwrap();
+    app.wait_for("text:quick-title:Add connection").unwrap();
+    app.wait_for("text:Retry").unwrap();
+    assert!(!app.shows("Existing DeepSeek Connection"));
+}
+
+#[test]
+fn quick_tools_add_connection_saves_keyless_loopback_and_selects_it() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("quick-loopback:".into()),
+        revision: 1,
+        include_loopback_choice: false,
+        allow_loopback: false,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Add a connection").unwrap();
+
+    // Open Add a connection from Quick Tools -> pick OpenAI Compatible and enter loopback Base URL.
+    app.press("text:Add a connection").unwrap();
+    app.wait_for("text:OpenAI Compatible").unwrap();
+    assert!(!app.shows("Existing DeepSeek Connection"));
+    app.press("text:OpenAI Compatible").unwrap();
+    app.wait_for("label:Base URL").unwrap();
+    app.type_text("label:Base URL", "http://127.0.0.1:8000/v1")
+        .unwrap();
+
+    // Save WITHOUT entering an API key (credential.configured remains false).
+    // Keyless loopback endpoint must still trigger connectionSaved, return to Dictation,
+    // refresh dictationStatus, and auto-select conn-local.
+    app.press("role:button[Save connection]").unwrap();
+    app.wait_for("text:quick-title:Dictation").unwrap();
+    app.wait_for("text:Local · 127.0.0.1:8000").unwrap();
+    let final_state = state.lock().unwrap();
+    assert_eq!(final_state.target_connection_id, "conn-local");
+    assert!(!final_state.created_connection_credential_configured);
+}
+
+#[test]
+fn quick_tools_add_connection_saves_cloud_with_key_and_selects_it() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("quick-cloud:".into()),
+        revision: 1,
+        include_openai_choice: false,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Add a connection").unwrap();
+
+    app.press("text:Add a connection").unwrap();
+    app.wait_for("text:OpenAI").unwrap();
+    app.press("text:OpenAI").unwrap();
+    app.wait_for("label:API key").unwrap();
+    app.type_text("label:API key", "sk-test-1234").unwrap();
+    app.press("role:button[Save connection]").unwrap();
+
+    // Returns to Quick Tools Dictation, refreshes dictationStatus, and selects the new conn-openai.
+    app.wait_for("text:quick-title:Dictation").unwrap();
+    app.wait_for("text:Cloud · api.openai.com").unwrap();
+    let final_state = state.lock().unwrap();
+    assert_eq!(final_state.target_connection_id, "conn-openai");
+    assert!(final_state.created_connection_credential_configured);
 }

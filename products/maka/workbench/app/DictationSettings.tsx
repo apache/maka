@@ -142,20 +142,24 @@ export function createDictationDraft() {
       baselineRevision(),
       currentStatus?.revision,
     );
-    const outcome = await dictation.saveTextFields(
-      {
-        ...(isOpenAiProtocol() ? { model: model() } : {}),
-        language: language(),
-        prompt: prompt(),
-      },
-      expectedRevision,
-    );
-    if (outcome.kind === 'committed') {
-      reset();
-    } else if (outcome.kind === 'conflict') {
-      // Advance baselineRevision to the freshly fetched revision so the user's next
-      // explicit Save after reviewing the conflict targets the current server state.
-      baselineRevision.set(dictation.status()?.revision ?? expectedRevision);
+    try {
+      const outcome = await dictation.saveTextFields(
+        {
+          ...(isOpenAiProtocol() ? { model: model() } : {}),
+          language: language(),
+          prompt: prompt(),
+        },
+        expectedRevision,
+      );
+      if (outcome.kind === 'committed') {
+        reset();
+      } else if (outcome.kind === 'conflict') {
+        // Advance baselineRevision to the freshly fetched revision so the user's next
+        // explicit Save after reviewing the conflict targets the current server state.
+        baselineRevision.set(dictation.status()?.revision ?? expectedRevision);
+      }
+    } catch {
+      // saveTextFields records the save error state and never rethrows; keep draft.save() safe.
     }
   };
 
@@ -178,14 +182,14 @@ export type DictationDraft = ReturnType<typeof createDictationDraft>;
 export function DictationSettings(props: {
   draft?: DictationDraft;
   addConnection?: () => void;
+  managedLifecycle?: boolean;
 }): JSX.Element {
   const draft = props.draft ?? createDictationDraft();
   const advancedOpen = signal(false);
 
-  void dictation
-    .initialize()
-    .then(() => dictation.refresh())
-    .catch((reason) => dictation.error.set(String(reason)));
+  if (!props.managedLifecycle) {
+    void dictation.refresh().catch(() => {});
+  }
 
   effect(() => {
     draft.syncFromServer();
@@ -339,7 +343,7 @@ export function DictationSettings(props: {
                   placeholder={tr('Choose a model connection')}
                   disabled={busy()}
                   change={(value) => {
-                    if (value === selectedConnectionId()) return;
+                    if (value === selectedConnectionId() && policy().target !== null) return;
                     draft.confirm.leave(() => void dictation.selectConnection(value));
                   }}
                 />
@@ -420,7 +424,14 @@ export function DictationSettings(props: {
         </If>
 
         <If when={!!dictation.error()}>
-          <SettingsProblem message={dictation.error()} retry={() => void dictation.refresh()} />
+          <SettingsProblem
+            message={dictation.error()}
+            retry={
+              dictation.errorKind() === 'load'
+                ? () => void dictation.refresh().catch(() => {})
+                : undefined
+            }
+          />
         </If>
       </SettingsBody>
 

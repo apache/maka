@@ -45,6 +45,7 @@ export type DictationTextDraft = {
 };
 
 export type LocalPreference = 'enabled' | 'listenOnOpen' | 'microphone';
+export type DictationErrorKind = 'load' | 'save' | null;
 export type TextSaveOutcome = { kind: 'committed' } | { kind: 'conflict' } | { kind: 'rejected' };
 
 export type DiscreteCommitOutcome = {
@@ -159,6 +160,30 @@ export function isLoopbackDestination(
   destination: DictationAudioDestination | null | undefined,
 ): boolean {
   return destination === 'host_loopback';
+}
+
+const IPV4_LOOPBACK_RE =
+  /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
+
+/**
+ * Returns true when `baseUrl` is an HTTP(S) URL targeting the local loopback
+ * interface (`localhost`, `127.0.0.0/8`, or `::1`), matching backend
+ * `is_loopback_url` so keyless local endpoints can be saved and selected.
+ */
+export function isLoopbackBaseUrl(baseUrl: string | null | undefined): boolean {
+  if (typeof baseUrl !== 'string') return false;
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'localhost' || host === '::1' || host === '[::1]' || IPV4_LOOPBACK_RE.test(host)
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -405,8 +430,41 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
   const loading = signal(false);
   const busy = signal(false);
   const error = signal('');
+  const errorKind = signal<DictationErrorKind>(null);
+  const committedListeners = new Set<(revision: number) => void>();
   let initialization: Promise<void> | undefined;
   let generation = 0;
+  let inFlightRefresh: Promise<DictationStatus | null> | null = null;
+
+  const setError = (message: string, kind: Exclude<DictationErrorKind, null>) => {
+    error.set(message);
+    errorKind.set(kind);
+  };
+
+  const clearError = () => {
+    error.set('');
+    errorKind.set(null);
+  };
+
+  const subscribeCommittedRevision = (listener: (revision: number) => void) => {
+    committedListeners.add(listener);
+    return () => {
+      committedListeners.delete(listener);
+    };
+  };
+
+  const notifyCommittedRevision = (revision: number) => {
+    for (const listener of committedListeners) {
+      listener(revision);
+    }
+  };
+
+  const syncRevision = (nextRevision: number) => {
+    const current = rawStatus();
+    if (current && nextRevision > current.revision) {
+      rawStatus.set({ ...current, revision: nextRevision });
+    }
+  };
 
   const prefix = () => host.dictationStoragePrefix();
   const initialize = () =>
@@ -419,7 +477,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
         .then((v) => legacyConnection.set(normalizeOptionalText(v) ?? '')),
     ])
       .then(() => {})
-      .catch((e) => error.set(String(e))));
+      .catch((e) => setError(String(e), 'load')));
 
   const retireLegacyConnection = () => {
     if (!legacyConnection()) return;
@@ -443,38 +501,51 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
   const fetchStatus = async (): Promise<DictationStatus> =>
     (await host.query('settings', 'dictationStatus', {})) as DictationStatus;
 
-  const refresh = async (): Promise<DictationStatus | null> => {
-    await initialize();
-    const run = ++generation;
-    loading.set(true);
-    try {
-      const next = await fetchStatus();
-      if (run === generation) {
-        const effective = applyHostStatus(next);
-        error.set('');
-        return effective;
-      }
-      return applyLegacyConnectionFallback(next, legacyConnection());
-    } catch (reason) {
-      if (run === generation) error.set(String(reason));
-      throw reason;
-    } finally {
-      if (run === generation) loading.set(false);
+  const refresh = (options?: { force?: boolean }): Promise<DictationStatus | null> => {
+    if (inFlightRefresh && !options?.force) {
+      return inFlightRefresh;
     }
+    const run = ++generation;
+    let task: Promise<DictationStatus | null> | null = null;
+    task = (async (): Promise<DictationStatus | null> => {
+      await initialize();
+      loading.set(true);
+      try {
+        const next = await fetchStatus();
+        if (run === generation) {
+          const effective = applyHostStatus(next);
+          clearError();
+          return effective;
+        }
+        return applyLegacyConnectionFallback(next, legacyConnection());
+      } catch (reason) {
+        if (run === generation) setError(String(reason), 'load');
+        throw reason;
+      } finally {
+        if (run === generation) loading.set(false);
+        if (inFlightRefresh === task) inFlightRefresh = null;
+      }
+    })();
+    inFlightRefresh = task;
+    return task;
   };
 
   const commitPolicy = async (
     expectedRevision: number,
     value: DictationPolicy,
   ): Promise<SettingsPreferencesUpdated> => {
+    inFlightRefresh = null;
     const { reply } = (await host.settingsMutation('settings', 'updateAssistantPreferences', {
       expectedRevision,
       mutation: { kind: 'dictation', value },
     })) as { reply: unknown };
     const response = extractMutationValue(reply);
-    if (response.kind === 'committed' && value.target !== null && value.target !== undefined) {
-      // Retire legacy per-device connection key only AFTER Host policy records an explicit target.
-      retireLegacyConnection();
+    if (response.kind === 'committed') {
+      if (value.target !== null && value.target !== undefined) {
+        // Retire legacy per-device connection key only AFTER Host policy records an explicit target.
+        retireLegacyConnection();
+      }
+      notifyCommittedRevision(response.revision);
     }
     return response;
   };
@@ -488,7 +559,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       if (field === 'enabled') enabled.set(value === 'true');
       else if (field === 'listenOnOpen') listenOnOpen.set(value === 'true');
       else microphone.set(value);
-      error.set('');
+      clearError();
       if (field === 'enabled' && value === 'true') {
         await refresh();
       }
@@ -504,18 +575,22 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
    */
   const patchDiscreteField = async (
     computePatch: (latest: DictationStatus) => DictationPolicyPatch | null,
+    needsFresh?: (latest: DictationStatus) => boolean,
   ): Promise<DiscreteCommitOutcome | null> => {
     if (busy()) throw new Error(tr('Dictation settings are being saved.'));
     busy.set(true);
     try {
       await initialize();
       let latest = rawStatus() ?? (await fetchStatus());
+      if (needsFresh?.(latest)) {
+        latest = await fetchStatus();
+      }
       let hadConflict = false;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const patch = computePatch(latest);
         if (!patch) {
           applyHostStatus(latest);
-          error.set('');
+          clearError();
           return null;
         }
         const previousRevision = latest.revision;
@@ -524,7 +599,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
         if (result.kind === 'committed') {
           const refreshed = await fetchStatus();
           const effective = applyHostStatus(refreshed);
-          error.set('');
+          clearError();
           return {
             previousRevision,
             committedRevision: result.revision,
@@ -538,13 +613,13 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
           applyHostStatus(latest);
           continue;
         }
-        error.set(tr('Could not save dictation settings.'));
+        setError(tr('Could not save dictation settings.'), 'save');
         return null;
       }
-      error.set(tr('Dictation settings were updated elsewhere. Try again.'));
+      setError(tr('Dictation settings were updated elsewhere. Try again.'), 'save');
       return null;
     } catch (reason) {
-      error.set(String(reason));
+      setError(String(reason), 'save');
       throw reason;
     } finally {
       busy.set(false);
@@ -552,11 +627,14 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
   };
 
   const selectConnection = (connectionId: string) =>
-    patchDiscreteField((latest) => {
-      const choice = latest.choices.find((item) => item.basis.connectionId === connectionId);
-      if (!choice) return null;
-      return { target: buildConnectionTarget(choice, latest.policy.target) };
-    });
+    patchDiscreteField(
+      (latest) => {
+        const choice = latest.choices.find((item) => item.basis.connectionId === connectionId);
+        if (!choice) return null;
+        return { target: buildConnectionTarget(choice, latest.policy.target) };
+      },
+      (latest) => !latest.choices.some((item) => item.basis.connectionId === connectionId),
+    );
 
   const setAllowLoopback = (allowLoopback: boolean) =>
     patchDiscreteField(() => ({ allowLoopback }));
@@ -565,7 +643,8 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
    * Multi-field text save (model, language, prompt) against the revision the user
    * edited from. Never blindly replays on revision_conflict: refreshes the latest
    * snapshot and returns { kind: 'conflict' } so the caller keeps the user's draft
-   * and surfaces an explicit conflict notice.
+   * and surfaces an explicit conflict notice. Never rethrows IPC errors so UI
+   * fire-and-forget callers cannot trigger unhandled Promise rejections.
    */
   const saveTextFields = async (
     fields: {
@@ -575,7 +654,10 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
     },
     expectedRevision: number,
   ): Promise<TextSaveOutcome> => {
-    if (busy()) throw new Error(tr('Dictation settings are being saved.'));
+    if (busy()) {
+      setError(tr('Dictation settings are being saved.'), 'save');
+      return { kind: 'rejected' };
+    }
     busy.set(true);
     try {
       await initialize();
@@ -611,20 +693,21 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       const refreshed = await fetchStatus();
       applyHostStatus(refreshed);
       if (result.kind === 'committed') {
-        error.set('');
+        clearError();
         return { kind: 'committed' };
       }
       if (result.kind === 'revision_conflict') {
-        error.set(
+        setError(
           tr('Dictation settings were updated elsewhere. Review your changes and save again.'),
+          'save',
         );
         return { kind: 'conflict' };
       }
-      error.set(tr('Could not save dictation settings.'));
+      setError(tr('Could not save dictation settings.'), 'save');
       return { kind: 'rejected' };
     } catch (reason) {
-      error.set(String(reason));
-      throw reason;
+      setError(String(reason), 'save');
+      return { kind: 'rejected' };
     } finally {
       busy.set(false);
     }
@@ -636,7 +719,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       await storage.setItem(prefix() + 'enabled', 'true');
       enabled.set(true);
     }
-    await refresh();
+    await refresh({ force: true });
     await selectConnection(connectionId);
   };
 
@@ -656,18 +739,21 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
     loading,
     busy,
     error,
+    errorKind,
     initialize,
     refresh,
+    syncRevision,
+    subscribeCommittedRevision,
     saveLocal: (field: LocalPreference, value: string) =>
-      saveLocal(field, value).catch((e) => error.set(String(e))),
+      saveLocal(field, value).catch((e) => setError(String(e), 'save')),
     selectConnection: (connectionId: string): Promise<DiscreteCommitOutcome | null> =>
       selectConnection(connectionId).catch((e) => {
-        error.set(String(e));
+        setError(String(e), 'save');
         return null;
       }),
     setAllowLoopback: (allowed: boolean): Promise<DiscreteCommitOutcome | null> =>
       setAllowLoopback(allowed).catch((e) => {
-        error.set(String(e));
+        setError(String(e), 'save');
         return null;
       }),
     saveTextFields,
@@ -675,7 +761,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
     async recordingConnection(): Promise<ConnectionVersionBasis | undefined> {
       await initialize();
       if (!enabled()) throw new Error(tr('Dictation is off'));
-      const latest = await refresh();
+      const latest = await refresh({ force: true });
       if (!enabled()) throw new Error(tr('Dictation is off'));
       if (!latest) throw new Error(tr('Choose a transcription connection in Dictation settings.'));
       const outcome = resolveRecordingTarget(

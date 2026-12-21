@@ -38,7 +38,9 @@ import {
   supportsDictation,
 } from '../../../products/maka/workbench/app/dictationPreferences';
 import { createHost, uiHost } from '../../../products/maka/workbench/app/host';
+import { SettingsSkeleton } from '../../../products/maka/workbench/app/Loading';
 import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
+import { SettingsBody, SettingsProblem } from '../../../products/maka/workbench/app/SettingsPage';
 import { createModelSettings } from '../../../products/maka/workbench/app/settings';
 import { createSettingsOperations } from '../../../products/maka/workbench/app/settingsOperations';
 
@@ -66,25 +68,57 @@ function Preferences(props: UiViewProps<JSX.Element>) {
   const input = props.input as SettingsPageInput | undefined;
   const draft = createDictationDraft();
   const adding = signal(false);
+  const addLoading = signal(false);
+  const addError = signal('');
+  let addGeneration = 0;
   const host = createHost(uiHost);
   const operations = createSettingsOperations(host);
-  const finishAdding = () => {
+  const finishAdding = (refreshAfter = true) => {
+    addGeneration += 1;
     adding.set(false);
+    addLoading.set(false);
+    addError.set('');
     form.deactivate();
-    void preferences.refresh().catch((reason) => preferences.error.set(String(reason)));
+    if (refreshAfter) {
+      void preferences.refresh({ force: true }).catch(() => {});
+    }
   };
   const form = createModelSettings(host, operations, adding, undefined, undefined, (id) => {
-    finishAdding();
-    void preferences.selectConnection(id);
+    finishAdding(false);
+    void (async () => {
+      try {
+        await preferences.refresh({ force: true });
+        await preferences.selectConnection(id);
+      } catch {
+        // preferences.refresh/selectConnection already records error state.
+      }
+    })();
+    return true;
   });
 
   const openAddConnection = async () => {
+    const gen = ++addGeneration;
+    addError.set('');
     adding.set(false);
     form.reset();
     adding.set(true);
-    await form.loadConnections();
-    if (!adding() || form.revision() === null) return;
-    form.newConnection();
+    addLoading.set(true);
+    try {
+      await form.loadConnections();
+      if (gen !== addGeneration || !adding()) return;
+      if (form.revision() === null) {
+        addError.set(
+          form.error() || tr('Refresh the connection catalog before creating a connection.'),
+        );
+        return;
+      }
+      form.newConnection();
+    } catch (reason) {
+      if (gen !== addGeneration || !adding()) return;
+      addError.set(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (gen === addGeneration) addLoading.set(false);
+    }
   };
 
   const parent = input?.settings;
@@ -94,10 +128,21 @@ function Preferences(props: UiViewProps<JSX.Element>) {
         title: () => (adding() ? tr('Add connection') : tr('Dictation')),
         nested: () => adding(),
         navigation: () =>
-          adding() ? form.navigation() : draft.confirm.asking() ? 'discard' : 'dictation',
+          adding()
+            ? form.page() === 'connections'
+              ? 'add-connection-loading'
+              : form.navigation()
+            : draft.confirm.asking()
+              ? 'discard'
+              : 'dictation',
         busy: () => operations.navigationBusy() || preferences.busy(),
         leave: (next) => {
           if (adding()) {
+            if (form.page() === 'connections') {
+              finishAdding();
+              next();
+              return;
+            }
             form.leave(() => {
               finishAdding();
               next();
@@ -108,6 +153,10 @@ function Preferences(props: UiViewProps<JSX.Element>) {
         },
         back: () => {
           if (adding()) {
+            if (form.page() === 'connections') {
+              finishAdding();
+              return false;
+            }
             if (
               form.discardTarget() ||
               form.confirmation() ||
@@ -127,6 +176,7 @@ function Preferences(props: UiViewProps<JSX.Element>) {
   }
 
   cleanup(() => {
+    addGeneration += 1;
     draft.confirm.clear();
     form.deactivate();
   });
@@ -136,7 +186,21 @@ function Preferences(props: UiViewProps<JSX.Element>) {
       when={adding()}
       else={<DictationSettings draft={draft} addConnection={() => void openAddConnection()} />}
     >
-      <ConnectionSettings owner={form} />
+      <If
+        when={form.page() !== 'connections'}
+        else={
+          <SettingsBody>
+            <If when={addLoading()}>
+              <SettingsSkeleton rows={4} />
+            </If>
+            <If when={!addLoading() && !!addError()}>
+              <SettingsProblem message={addError()} retry={() => void openAddConnection()} />
+            </If>
+          </SettingsBody>
+        }
+      >
+        <ConnectionSettings owner={form} />
+      </If>
     </If>
   );
 }

@@ -26,6 +26,7 @@ import {
   buildConnectionTarget,
   createDictationPreferences,
   hasRelevantLoopback,
+  isLoopbackBaseUrl,
   isTextDraftDirty,
   nextBaselineAfterLocalDiscreteCommit,
   resolveExpectedTextRevision,
@@ -746,4 +747,188 @@ test('Scenario 4: retiring the legacy device key happens only after Host records
   assert.deepEqual(basis, openai.basis);
   assert.deepEqual(storageFromHost.removed, ['dictation:connection']);
   assert.equal(storageFromHost.map.has('dictation:connection'), false);
+});
+
+test('isLoopbackBaseUrl matches loopback HTTP(S) endpoints and rejects remote or malformed URLs', () => {
+  for (const ok of [
+    'http://127.0.0.1:8000/v1',
+    'http://127.0.0.1/v1',
+    'http://127.1.2.3:9000',
+    'http://localhost:8080/v1',
+    'https://LOCALHOST:8443/v1',
+    'http://[::1]:8000/v1',
+  ]) {
+    assert.equal(isLoopbackBaseUrl(ok), true, `expected loopback: ${ok}`);
+  }
+  for (const bad of [
+    '',
+    '   ',
+    null,
+    undefined,
+    'not a url',
+    'ftp://127.0.0.1/v1',
+    'https://api.openai.com/v1',
+    'https://127.0.0.1.evil.com/v1',
+    'http://localhost.evil.com/v1',
+  ]) {
+    assert.equal(isLoopbackBaseUrl(bad), false, `expected non-loopback: ${String(bad)}`);
+  }
+});
+
+test('selectConnection refreshes stale cached choices so a newly created connection is selected', async () => {
+  const ds = deepseekChoice();
+  const local = loopbackChoice();
+  const host = makeMockHost({
+    initialStatus: {
+      revision: 1,
+      policy: {
+        target: {
+          kind: 'connection',
+          connectionId: 'conn-ds',
+          protocol: 'deepseek_tools_asr',
+          model: null,
+        },
+        allowLoopback: false,
+        language: null,
+        prompt: null,
+      },
+      choices: [ds],
+      resolved: null,
+    },
+  });
+  const prefs = createDictationPreferences({
+    host,
+    storage: makeMemoryStorage({ 'dictation:enabled': 'true' }),
+    signal: makeSignal,
+    tr: (k) => k,
+    extractMutationValue: (reply) => reply,
+  });
+
+  // Prime stale cache containing only DeepSeek.
+  await prefs.refresh();
+  assert.equal(prefs.choices().length, 1);
+
+  // Another view creates conn-local in Host; cached choices in prefs do not yet contain it.
+  host.status = {
+    ...host.status,
+    choices: [ds, local],
+  };
+
+  // selectConnection must re-fetch dictationStatus instead of silently returning null.
+  const outcome = await prefs.selectConnection('conn-local');
+  assert.equal(outcome?.committedRevision, 2);
+  assert.equal(prefs.policy().target?.connectionId, 'conn-local');
+});
+
+test('revision sync notifies subscribers on commit and syncRevision advances revision monotonically', async () => {
+  const ds = deepseekChoice();
+  const host = makeMockHost({
+    initialStatus: {
+      revision: 2,
+      policy: {
+        target: {
+          kind: 'connection',
+          connectionId: 'conn-ds',
+          protocol: 'deepseek_tools_asr',
+          model: null,
+        },
+        allowLoopback: false,
+        language: null,
+        prompt: null,
+      },
+      choices: [ds],
+      resolved: null,
+    },
+  });
+  const prefs = createDictationPreferences({
+    host,
+    storage: makeMemoryStorage({ 'dictation:enabled': 'true' }),
+    signal: makeSignal,
+    tr: (k) => k,
+    extractMutationValue: (reply) => reply,
+  });
+  const committed = [];
+  const unsubscribe = prefs.subscribeCommittedRevision((rev) => committed.push(rev));
+
+  await prefs.refresh();
+  assert.equal(prefs.status()?.revision, 2);
+
+  // Another settings page commits revision 4 -> syncRevision advances local status revision.
+  host.status = { ...host.status, revision: 4 };
+  prefs.syncRevision(4);
+  prefs.syncRevision(3); // Never regresses.
+  assert.equal(prefs.status()?.revision, 4);
+
+  // Dictation commit targets revision 4 -> succeeds at revision 5 and notifies listeners.
+  const outcome = await prefs.setAllowLoopback(true);
+  assert.equal(outcome?.committedRevision, 5);
+  assert.deepEqual(committed, [5]);
+
+  unsubscribe();
+  await prefs.setAllowLoopback(false);
+  assert.deepEqual(committed, [5]);
+});
+
+test('refresh deduplicates concurrent in-flight queries and distinguishes load vs save errorKind', async () => {
+  let queryCount = 0;
+  let resolveQuery;
+  const ds = deepseekChoice();
+  const baseStatus = {
+    revision: 1,
+    policy: {
+      target: {
+        kind: 'connection',
+        connectionId: 'conn-ds',
+        protocol: 'deepseek_tools_asr',
+        model: null,
+      },
+      allowLoopback: false,
+      language: null,
+      prompt: null,
+    },
+    choices: [ds],
+    resolved: null,
+  };
+  let failNextQuery = false;
+  const host = {
+    dictationStoragePrefix: () => 'dictation:',
+    legacyDictationKey: () => false,
+    query: async () => {
+      queryCount += 1;
+      if (failNextQuery) throw new Error('network down');
+      return new Promise((resolve) => {
+        resolveQuery = () => resolve(structuredClone(baseStatus));
+      });
+    },
+    settingsMutation: async () => {
+      throw new Error('ipc write failed');
+    },
+  };
+  const prefs = createDictationPreferences({
+    host,
+    storage: makeMemoryStorage({ 'dictation:enabled': 'true' }),
+    signal: makeSignal,
+    tr: (k) => k,
+    extractMutationValue: (reply) => reply,
+  });
+
+  // Two concurrent refresh() calls share one IPC request.
+  const p1 = prefs.refresh();
+  const p2 = prefs.refresh();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(queryCount, 1);
+  resolveQuery();
+  await Promise.all([p1, p2]);
+  assert.equal(prefs.errorKind(), null);
+
+  // saveTextFields catches IPC rejection without throwing and marks errorKind = 'save'.
+  const saveOutcome = await prefs.saveTextFields({ language: 'en', prompt: null }, 1);
+  assert.equal(saveOutcome.kind, 'rejected');
+  assert.equal(prefs.errorKind(), 'save');
+  assert.match(prefs.error(), /ipc write failed/);
+
+  // refresh failure marks errorKind = 'load'.
+  failNextQuery = true;
+  await assert.rejects(() => prefs.refresh({ force: true }), /network down/);
+  assert.equal(prefs.errorKind(), 'load');
 });

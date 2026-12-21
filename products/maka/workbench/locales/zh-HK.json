@@ -125,7 +125,6 @@
   "Delete /{name}? This cannot be undone.": "確定刪除 /{name}？此操作無法還原。",
   "Delete discovery plan?": "刪除此計劃？",
   "Details": "詳細資料",
-  "Dictation uses the API key from this connection.": "聽寫使用此連線的 API 密鑰。",
   "Diff truncated; {count} binary or large files omitted.": "差異已截斷，省略了 {count} 個二進制或超大檔案。",
   "Disable Host plugin": "停用 Host 插件",
   "Disable plugin": "停用插件",
