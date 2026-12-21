@@ -963,8 +963,7 @@ export function SettingsSelect(props: {
             style={{
               ...interactiveTransition(),
               minHeight: terminal ? 16 : 28,
-              paddingLeft: terminal ? 0 : 10,
-              paddingRight: terminal ? 0 : 6,
+              paddingHorizontal: terminal ? 0 : 10,
               borderRadius: terminal ? radius(8) : radius(PILL),
               backgroundColor: terminal ? undefined : C.cardRaised,
               flexDirection: 'row',
