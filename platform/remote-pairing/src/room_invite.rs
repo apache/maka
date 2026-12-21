@@ -18,8 +18,9 @@
  */
 
 use crate::{
-    DeviceIdentity, PairingError, RelayEndpoint, has_control_characters, parse_peer_id,
-    validate_pairing_name,
+    DeviceIdentity, DevicePublicKey, PairingError, RELAY_GRANT_PREFIX, RelayEndpoint,
+    RelayGrantScope, has_control_characters, parse_peer_id, parse_relay_grant_claims,
+    valid_relay_bearer, validate_pairing_name,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -48,10 +49,43 @@ impl RoomMode {
     }
 }
 
+/// A relay route in a Room invite or guest membership, optionally carrying a scoped
+/// mrg1 relay grant (RoomInvite in invites, peer-bound RoomMember once joined).
+/// Keeps generic RelayEndpoint credential-free and structurally rejects raw root secrets.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoomRelayRoute {
+    #[serde(flatten)]
+    pub endpoint: RelayEndpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_grant: Option<String>,
+}
+
+impl fmt::Debug for RoomRelayRoute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RoomRelayRoute")
+            .field("endpoint", &self.endpoint)
+            .field(
+                "relay_grant",
+                &self.relay_grant.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
+impl From<RelayEndpoint> for RoomRelayRoute {
+    fn from(endpoint: RelayEndpoint) -> Self {
+        Self {
+            endpoint,
+            relay_grant: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoomRoutes {
-    pub relays: Vec<RelayEndpoint>,
+    pub relays: Vec<RoomRelayRoute>,
     pub direct_addrs: Vec<SocketAddr>,
 }
 
@@ -61,13 +95,49 @@ fn unicast(ip: IpAddr) -> bool {
 }
 
 impl RoomRoutes {
+    pub fn from_endpoints(relays: Vec<RelayEndpoint>, direct_addrs: Vec<SocketAddr>) -> Self {
+        Self {
+            relays: relays.into_iter().map(RoomRelayRoute::from).collect(),
+            direct_addrs,
+        }
+    }
+
+    pub fn has_grants(&self) -> bool {
+        self.relays.iter().any(|route| route.relay_grant.is_some())
+    }
+
+    pub fn stripped_grants(&self) -> Self {
+        Self {
+            relays: self
+                .relays
+                .iter()
+                .map(|route| RoomRelayRoute {
+                    endpoint: route.endpoint.clone(),
+                    relay_grant: None,
+                })
+                .collect(),
+            direct_addrs: self.direct_addrs.clone(),
+        }
+    }
+
+    /// Compare route identities (endpoints + direct addresses) while ignoring rotated relay grants.
+    pub fn same_route_endpoints(&self, other: &Self) -> bool {
+        self.direct_addrs == other.direct_addrs
+            && self.relays.len() == other.relays.len()
+            && self
+                .relays
+                .iter()
+                .zip(other.relays.iter())
+                .all(|(a, b)| a.endpoint == b.endpoint)
+    }
+
     pub fn validate(&self) -> Result<(), PairingError> {
         use PairingError::Field;
         if self.relays.is_empty() && self.direct_addrs.is_empty() {
             return Err(Field("routes"));
         }
         for relay in &self.relays {
-            let url = relay.validate()?.url;
+            let url = relay.endpoint.validate()?.url;
             if url.query().is_some()
                 || match url.host() {
                     Some(url::Host::Ipv4(ip)) => !unicast(ip.into()),
@@ -77,6 +147,13 @@ impl RoomRoutes {
             {
                 return Err(Field("relay.url"));
             }
+            if let Some(grant) = &relay.relay_grant
+                && (!grant.starts_with(RELAY_GRANT_PREFIX)
+                    || !valid_relay_bearer(grant)
+                    || parse_relay_grant_claims(grant).is_err())
+            {
+                return Err(Field("relay.relayGrant"));
+            }
         }
         for addr in &self.direct_addrs {
             if addr.port() == 0
@@ -84,6 +161,37 @@ impl RoomRoutes {
                 || matches!(addr, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.flowinfo() != 0)
             {
                 return Err(Field("directAddrs"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_invite(&self) -> Result<(), PairingError> {
+        use PairingError::Field;
+        self.validate()?;
+        for route in &self.relays {
+            if let Some(grant) = &route.relay_grant {
+                let claims =
+                    parse_relay_grant_claims(grant).map_err(|_| Field("relay.relayGrant"))?;
+                if claims.scope != RelayGrantScope::RoomInvite || claims.sub.is_some() {
+                    return Err(Field("relay.relayGrant"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_member(&self, expected_peer: &DevicePublicKey) -> Result<(), PairingError> {
+        use PairingError::Field;
+        self.validate()?;
+        for route in &self.relays {
+            if let Some(grant) = &route.relay_grant {
+                let claims =
+                    parse_relay_grant_claims(grant).map_err(|_| Field("relay.relayGrant"))?;
+                if claims.scope != RelayGrantScope::RoomMember || claims.sub != Some(*expected_peer)
+                {
+                    return Err(Field("relay.relayGrant"));
+                }
             }
         }
         Ok(())
@@ -190,6 +298,6 @@ impl RoomInvite {
         hex::decode_to_slice(&self.invite_id, &mut [0; 16]).map_err(|_| Field("inviteId"))?;
         hex::decode_to_slice(&self.redeem_secret, &mut [0; 32])
             .map_err(|_| Field("redeemSecret"))?;
-        self.routes.validate()
+        self.routes.validate_invite()
     }
 }

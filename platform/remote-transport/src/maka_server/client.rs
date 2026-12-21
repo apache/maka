@@ -509,6 +509,17 @@ impl MakaServerClient {
             .await
     }
 
+    pub async fn mint_host_relay_grant(
+        &self,
+        host_token: &str,
+        request: &HostRelayGrantRequest,
+    ) -> Result<HostRelayGrantResponse> {
+        validate_bearer(host_token)?;
+        self.active()
+            .post_json("/api/v1/host/relay-grant", host_token, request)
+            .await
+    }
+
     pub async fn directory(&self, token: &str) -> Result<ServerDirectorySnapshot> {
         validate_bearer(token)?;
         let active = self.active();

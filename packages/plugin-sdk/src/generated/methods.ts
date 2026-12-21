@@ -6260,6 +6260,7 @@ export interface ServiceMethods {
         directOnly: boolean;
         membershipId?: string | null;
         sessionId?: string | null;
+        needsRouteRefresh?: boolean;
       };
     };
     previewSpreadsheet: {

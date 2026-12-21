@@ -3732,12 +3732,19 @@ function App(
       </If>
       <HostProvider value={appHost}>
         <RoomJoin
-          initialWorkspace={() => {
+          roots={roots}
+          activeRootId={rootId}
+          localRootId={localRootId}
+          initialWorkspace={(targetRootId) => {
             const current = checkout();
-            return current?.rootId === localRootId ? current.path : undefined;
+            return current?.rootId === targetRootId ? current.path : undefined;
           }}
-          defaultName={() => roots().find((root) => root.rootId === localRootId)?.name ?? ''}
-          open={(id) => openSessionOn(localRootId, id, { kind: 'room' })}
+          resolveHost={async (targetRootId) => {
+            if (platform.os !== 'web' && targetRootId === localRootId) return appHost;
+            const scoped = await scopeRoot(targetRootId);
+            return createHost(scoped as unknown as typeof uiHost);
+          }}
+          open={(targetRootId, id) => openSessionOn(targetRootId, id, { kind: 'room' })}
         />
         <Each of={picker() ? [picker()!] : []} key={(choice) => choice.instance}>
           {(choice) => {

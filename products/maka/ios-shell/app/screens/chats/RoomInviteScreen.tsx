@@ -101,16 +101,36 @@ function InvitationPreview(props: Invitation & { rootId: string; busy(value: boo
   const work = settingsWork(rootId, props.active);
   const rpc = settingsRpc(rootId, work.writeGeneration);
   const preview = resource(() => rpc.query('agent', 'previewRoomInvite', { uri }));
+  let routeRefreshStarted = false;
   effect(() => {
     const room = preview();
-    if (room?.sessionId && room.membershipId && props.active())
-      props.open({
-        rootId,
-        title: room.title,
-        hostName: room.hostName,
-        sessionId: room.sessionId,
-        membershipId: room.membershipId,
-      });
+    if (!room?.sessionId || !room.membershipId || !props.active()) return;
+    if (room.needsRouteRefresh) {
+      if (routeRefreshStarted) return;
+      routeRefreshStarted = true;
+      props.busy(true);
+      void work
+        .run(async () => {
+          const joined = await rpc.mutate('agent', 'joinRoom', {
+            uri,
+            name: name().trim() || room.hostName || 'iOS',
+          });
+          void refreshJoinedRooms(rootId);
+          if (work.canWrite())
+            props.open({ rootId, title: room.title, hostName: room.hostName, ...joined });
+        })
+        .finally(() => {
+          props.busy(false);
+        });
+      return;
+    }
+    props.open({
+      rootId,
+      title: room.title,
+      hostName: room.hostName,
+      sessionId: room.sessionId,
+      membershipId: room.membershipId,
+    });
   });
   const join = async () => {
     const room = preview();

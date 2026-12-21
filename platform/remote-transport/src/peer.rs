@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use crate::{ROOM_ALPN, Result, TlsTrust, tls};
+use crate::{ROOM_ALPN, ROOM_ALPN_V2, Result, TlsTrust, tls};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
     Watcher,
@@ -90,6 +90,10 @@ impl Relay {
         &self.public.url
     }
 
+    pub fn endpoint(&self) -> &RelayEndpoint {
+        &self.public
+    }
+
     pub fn has_auth_token(&self) -> bool {
         self.secret.is_some()
     }
@@ -106,8 +110,7 @@ impl Relay {
         self.grant_exp_unix_secs
     }
 
-    #[cfg(feature = "relay-server")]
-    pub(crate) fn relay_secret(&self) -> Option<&RelaySecret> {
+    pub fn relay_secret(&self) -> Option<&RelaySecret> {
         self.secret.as_ref()
     }
 
@@ -203,13 +206,17 @@ impl PeerEndpoint {
         Self::bind_alpn(identity, &[], false, alpns).await
     }
 
-    pub async fn bind_room(identity: &DeviceIdentity, routes: &RoomRoutes) -> Result<Self> {
+    pub fn room_relays(routes: &RoomRoutes) -> Result<Vec<Relay>> {
         routes.validate()?;
-        let relays = routes
+        routes
             .relays
             .iter()
-            .map(|route| Relay::new(route, None, None))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|route| Relay::new(&route.endpoint, None, route.relay_grant.clone()))
+            .collect()
+    }
+
+    pub async fn bind_room(identity: &DeviceIdentity, routes: &RoomRoutes) -> Result<Self> {
+        let relays = Self::room_relays(routes)?;
         Self::bind(identity, &relays, routes.direct_addrs.is_empty()).await
     }
 
@@ -297,22 +304,55 @@ impl PeerEndpoint {
         Ok(self.endpoint.connect(target, alpn).await?)
     }
 
-    pub async fn connect_room(&self, peer_id: &str, routes: &RoomRoutes) -> Result<Connection> {
+    fn is_alpn_rejected(error: &(dyn std::error::Error + 'static)) -> bool {
+        let mut cursor: Option<&(dyn std::error::Error + 'static)> = Some(error);
+        while let Some(current) = cursor {
+            let msg = current.to_string().to_ascii_lowercase();
+            if msg.contains("error 120:")
+                || msg.contains("no application protocol")
+                || msg.contains("doesn't support any known protocol")
+                || msg.contains("0x178")
+            {
+                return true;
+            }
+            cursor = current.source();
+        }
+        false
+    }
+
+    pub async fn connect_room_alpn(
+        &self,
+        peer_id: &str,
+        routes: &RoomRoutes,
+        alpn: &[u8],
+    ) -> Result<Connection> {
         let key = parse_peer_id(peer_id)?;
         let mut target = EndpointAddr::new(EndpointId::from_bytes(key.as_bytes())?)
             .with_addrs(routes.direct_addrs.iter().copied().map(TransportAddr::Ip));
         for route in &routes.relays {
-            let url = route.url.parse::<RelayUrl>()?;
-            if self.routes.get(&url) != Some(route) {
+            let url = route.endpoint.url.parse::<RelayUrl>()?;
+            if self.routes.get(&url) != Some(&route.endpoint) {
                 return Err("room relay does not match the configured endpoint".into());
             }
             target = target.with_relay_url(url);
         }
-        let dial = self.connect_addr(target, ROOM_ALPN);
+        let dial = self.connect_addr(target, alpn);
         if routes.direct_addrs.is_empty() {
             self.with_relay_auth(dial).await
         } else {
             dial.await
+        }
+    }
+
+    pub async fn connect_room(&self, peer_id: &str, routes: &RoomRoutes) -> Result<Connection> {
+        match self.connect_room_alpn(peer_id, routes, ROOM_ALPN_V2).await {
+            Ok(conn) => Ok(conn),
+            Err(error)
+                if !self.has_relay_auth_denied() && Self::is_alpn_rejected(error.as_ref()) =>
+            {
+                self.connect_room_alpn(peer_id, routes, ROOM_ALPN).await
+            }
+            Err(error) => Err(error),
         }
     }
 

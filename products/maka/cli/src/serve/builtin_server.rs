@@ -858,6 +858,14 @@ pub(super) async fn start(
         }
     };
     membership.builtin_public_relays = public_relays;
+    if let Some(http_addr) = ready.relay_http_addr
+        && ready.relay_https_addr.is_some()
+        && !ready.relay_urls.is_empty()
+    {
+        membership.builtin_local_relay_url = Some(format!("http://{http_addr}/"));
+        membership.builtin_room_relays = ready.relay_urls.clone();
+        membership.builtin_room_relays_authenticated = config.relay_auth_token.is_some();
+    }
 
     // Verify the local Host can reach the bound loopback API before committing configuration.
     let probe_result = match membership.client_for_host(identity).await {
