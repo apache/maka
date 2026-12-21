@@ -397,7 +397,7 @@ export function PromptTemplatesSettings(props: {
           </View>
           <SettingsSection>
             <SettingsSwitch
-              label={tr('Pin to Bot bar')}
+              label={tr('Pin to Baka bar')}
               checked={Boolean(editor()?.pinned)}
               disabled={saving()}
               onPress={() => updateDraft({ pinned: !(editor()?.pinned ?? false) })}

@@ -38,10 +38,10 @@ use std::{
 use block2::RcBlock;
 use nsh_core::{
     AttributedText, Bounds, Color, EventKind, EventPayload, NodeId, PayloadValue, Point, Points,
-    geometry::{bounds, point, px, size},
+    geometry::{Percentage, bounds, point, px, size},
     selection::{
-        Handle, KeptRows, SelectionModel, SelectionTexts, TextPosition, autoscroll_step, marker_of,
-        reading_order, reorder,
+        Handle, KeptRows, SelectionModel, SelectionTexts, TextPosition, autoscroll_step,
+        handle_color, highlight_color, marker_of, reading_order, reorder,
     },
 };
 use nsh_engine::EngineControl;
@@ -66,8 +66,9 @@ use objc2_ui_kit::{
 
 use crate::{native_view::NshView, text_view::TextView};
 
-/// The opacity UIKit highlights a selection with, of the tint.
-const HIGHLIGHT_ALPHA: f64 = 0.2;
+/// The opacity UIKit highlights a selection with, of the tint (an opaque
+/// `selectionColor`; a translucent one is drawn as written).
+const HIGHLIGHT_ALPHA: Percentage = Percentage(0.2);
 /// A handle's knob (diameter) and stem (width).
 const KNOB: CGFloat = 11.0;
 const STEM: CGFloat = 2.0;
@@ -338,12 +339,6 @@ fn has_press_target(area: &UIView, location: CGPoint) -> bool {
         current = v.superview();
     }
     false
-}
-
-/// `color` at `alpha` of its opacity.
-fn faded(color: Color, alpha: f64) -> Color {
-    let a = (color.0 & 0xff) as f64 * alpha;
-    Color((color.0 & !0xff) | a.round().clamp(0.0, 255.0) as u32)
 }
 
 /// The last callback's selection and its position, including ancestor scrolling.
@@ -1338,7 +1333,7 @@ impl AreaResponder {
                 let color = e.text.selection_color.unwrap_or(tint);
                 e.view.set_area_highlight(Some((
                     (range.start as usize, range.end as usize),
-                    faded(color, HIGHLIGHT_ALPHA),
+                    highlight_color(color, HIGHLIGHT_ALPHA),
                 )));
                 now.push(e.view.clone());
             }
@@ -1429,8 +1424,22 @@ impl AreaResponder {
             return;
         };
         self.make_handles(&area);
-        let tint = self.superview().and_then(|a| a.tintColor());
         let texts = self.ivars().texts.borrow();
+        // Both in the start's text's color made opaque, as Android's; else
+        // the area's tint as UIKit gives it, which follows the appearance.
+        let tint = match texts
+            .entries
+            .get(start.text)
+            .and_then(|e| e.text.selection_color)
+        {
+            Some(color) => {
+                let (r, g, b, a) = handle_color(color).to_f64();
+                Some(objc2_ui_kit::UIColor::colorWithRed_green_blue_alpha(
+                    r, g, b, a,
+                ))
+            }
+            None => self.superview().and_then(|a| a.tintColor()),
+        };
         for (view, role) in self.ivars().handles.borrow().iter() {
             let (at, trailing) = match role.get() {
                 Handle::Start => (start, false),
@@ -1740,9 +1749,19 @@ mod tests {
     }
 
     #[test]
-    fn faded_keeps_the_color() {
-        assert_eq!(faded(Color(0x0a84ffff), 0.2), Color(0x0a84ff33));
-        assert_eq!(faded(Color(0x0a84ff00), 0.2), Color(0x0a84ff00));
+    fn the_highlight_tints_an_opaque_color_and_keeps_a_translucent_one() {
+        assert_eq!(
+            highlight_color(Color(0x0a84ffff), HIGHLIGHT_ALPHA),
+            Color(0x0a84ff33)
+        );
+        assert_eq!(
+            highlight_color(Color(0x0a84ff80), HIGHLIGHT_ALPHA),
+            Color(0x0a84ff80)
+        );
+        assert_eq!(
+            highlight_color(Color(0x0a84ff00), HIGHLIGHT_ALPHA),
+            Color(0x0a84ff00)
+        );
     }
 
     #[test]

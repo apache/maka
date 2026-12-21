@@ -21,11 +21,15 @@ base-full = []
 # asks for the shader gate (`nsh_feature_shader`) the first time it shows a
 # shader.
 rust-parts = ["nsh-base/web-gates"]
+# Loads parts of the app's own UI sets on demand (`ui_set_parts_on_demand`)
+# when Rust code makes one of their components only by name. A TSX app's
+# runtime calls it from a gate of its own (`nsh_feature_app_parts`), which
+# `nsh package` leaves out, with what it reaches, when no such part stays.
+app-parts = []
 # A Rust app's runtime that also loads parts of the app's own UI sets on
-# demand (`ui_set_parts_on_demand`): `nsh` enables it only for an app that
-# makes one of its own components only by name, so that the others link
-# none of it.
-rust-app-parts = ["rust-parts"]
+# demand: `nsh` enables it only for an app that makes one of its own
+# components only by name, so that the others link none of it.
+rust-app-parts = ["rust-parts", "app-parts"]
 # TSX apps, evaluated by the browser's JavaScript engine, with every base and
 # standard module. Without `browser-core` the module runs a Rust app only
 # (`nsh_start_rust`, `rust_app!`).
@@ -63,8 +67,9 @@ crate-type = ["cdylib", "rlib"]
 # `imagesize-gate`: `imagesize` comes from the gate `nsh_feature_imagesize`.
 # `fs-gate`: `fs/promises` comes from the gate `nsh_std_fs`.
 # `audio-gate`: `Sound` and `AudioPlayer` come from `nsh_feature_audio`.
+# `media-session-gate`: `MediaSession` comes from `nsh_feature_media_session`.
 # `webview-no-downloads`: browser `<iframe>` web views never report or stage native downloads.
-nsh-core = { workspace = true, features = ["glsl", "woff-gate", "url-host", "imagesize-gate", "fs-gate", "audio-gate", "webview-no-downloads"] }
+nsh-core = { workspace = true, features = ["glsl", "woff-gate", "url-host", "imagesize-gate", "fs-gate", "audio-gate", "media-session-gate", "webview-no-downloads"] }
 nsh-engine.workspace = true
 nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
 nsh-bundler = { workspace = true, optional = true }

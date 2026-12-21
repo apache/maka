@@ -79,8 +79,7 @@ const ROOM_PLAIN_TEXT =
   'Room one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty';
 const ROOM_AGENT_TEXT =
   'Agent **bold** mercury venus earth mars jupiter saturn uranus neptune pluto ceres eris haumea makemake mercury venus earth mars jupiter saturn uranus neptune';
-const BOT_TEXT =
-  'Bot apple banana cherry date elderberry fig grape honeydew kiwi lemon mango nectarine orange papaya quince raspberry strawberry tangerine';
+const BOT_TEXT = 'Bot apple banana cherry date elderberry fig grape honeydew kiwi lemon mango';
 
 mount(() => {
   installWorkbenchLocaleCatalog();
@@ -609,7 +608,7 @@ mount(() => {
               }),
             );
           } else {
-            resolved.push(exportMessageFromBotMessage(entry.message, { botLabel: 'Maka' }));
+            resolved.push(exportMessageFromBotMessage(entry.message, { botLabel: 'Baka' }));
           }
         }
         return resolved;
@@ -627,9 +626,9 @@ mount(() => {
 
     return (
       <View style={{ padding: 16, gap: 16, width: 700 }}>
+        <Text>{`bot-side:${botActionState()}|opened=${botOpenedSide()}|active=${botActiveTurn()}`}</Text>
         <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
           <Text>{`export-state:${exportState()}|toast:${toastState()}`}</Text>
-          <Text>{`bot-side:${botActionState()}|opened=${botOpenedSide()}|active=${botActiveTurn()}`}</Text>
           <Button
             accessibilityLabel="Toggle bot side notes"
             onPress={() => botShowSideNotes.set(!botShowSideNotes())}

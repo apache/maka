@@ -8,7 +8,8 @@ use super::{
     host,
 };
 use crate::{
-    EdgeInsets, EventKind, KeyboardDismissMode, KeyboardTaps, Prop, ScrollProp, SnapAlignment,
+    EdgeInsets, EventKind, FadingEdge, KeyboardDismissMode, KeyboardTaps, Prop, ScrollProp,
+    SnapAlignment,
     geometry::{Point, Points},
 };
 
@@ -141,6 +142,16 @@ pub trait Scrollable: Element {
     fn scrollbar_inset(mut self, insets: impl IntoReactive<EdgeInsets>) -> Self {
         host::bind_prop(self.node(), insets, |insets| {
             Prop::Scroll(ScrollProp::ScrollbarInset(insets))
+        });
+        self
+    }
+
+    /// How far the content fades out at the ends of the axis where more of
+    /// it lies beyond, the scroll indicator left whole (TS:
+    /// `fadingEdgeLength`). [`FadingEdge::both`] for both ends.
+    fn fading_edge_length(mut self, fade: impl IntoReactive<FadingEdge>) -> Self {
+        host::bind_prop(self.node(), fade, |fade| {
+            Prop::Scroll(ScrollProp::FadingEdge(fade))
         });
         self
     }

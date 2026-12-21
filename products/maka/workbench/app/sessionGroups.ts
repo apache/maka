@@ -18,14 +18,43 @@
  */
 
 import type { Host, Input, Output } from './host';
+import {
+  createSessionGroupCreationCache,
+  executeAssignSessionToLogicalGroup,
+  executeDeleteLogicalSessionGroup,
+  executeRenameLogicalSessionGroup,
+  hasDuplicateGroupName,
+  normalizeSessionGroupName,
+  pickPrimaryGroupForName,
+  resolveCreateGroupTargetRoot,
+  validateUniqueGroupName,
+  type GroupHostTarget,
+  type LogicalSessionGroup,
+  type MultiHostGroupMutationSummary,
+  type SessionGroup,
+  type SessionGroupBacking,
+  type SessionGroupCreationCache,
+} from './sessionGroupCore';
 import { errorMessage, message as uiMessage, UiError } from './text';
 
-export type SessionGroup = Output<'agent', 'sessionGroups'>['groups'][number];
+export {
+  createSessionGroupCreationCache,
+  hasDuplicateGroupName,
+  normalizeSessionGroupName,
+  pickPrimaryGroupForName,
+  resolveCreateGroupTargetRoot,
+  type GroupHostTarget,
+  type LogicalSessionGroup,
+  type MultiHostGroupMutationSummary,
+  type SessionGroup,
+  type SessionGroupBacking,
+  type SessionGroupCreationCache,
+};
 export type SessionGroupsView = Output<'agent', 'sessionGroups'>;
 export type SessionGroupChange = Input<'agent', 'changeSessionGroup'>;
 export type SessionGroupResult = Output<'agent', 'changeSessionGroup'>;
 
-type GroupControlHost = Pick<
+export type GroupControlHost = Pick<
   Host,
   'control' | 'pendingControls' | 'recoverControl' | 'dismissControl'
 >;
@@ -121,4 +150,50 @@ export async function assignSessionToGroup(
   if (result.kind === 'session_updated') return;
   if (result.kind === 'not_found') throw new UiError('Group or conversation not found.');
   throw new UiError('Could not update the conversation group.');
+}
+
+const groupOps = {
+  create: createSessionGroup,
+  rename: renameSessionGroup,
+  remove: deleteSessionGroup,
+  assign: assignSessionToGroup,
+  uiError: (key: Parameters<typeof uiMessage>[0], values?: Parameters<typeof uiMessage>[1]) =>
+    new UiError(key, values),
+};
+
+export function assertUniqueGroupName(
+  groups: readonly Pick<SessionGroup, 'id' | 'name'>[],
+  rawName: string,
+  excludeGroupIds?: string | ReadonlySet<string>,
+): string {
+  return validateUniqueGroupName(groups, rawName, groupOps.uiError, excludeGroupIds);
+}
+
+export function assignSessionToLogicalGroup(options: {
+  targetRootId: string;
+  sessionId: string;
+  targetGroup: { readonly name: string; readonly backing: readonly SessionGroupBacking[] } | null;
+  existingRootGroups: readonly SessionGroup[];
+  hostForRoot(rootId: string): Promise<GroupControlHost> | GroupControlHost;
+  creationCache?: SessionGroupCreationCache;
+}) {
+  return executeAssignSessionToLogicalGroup(options, groupOps);
+}
+
+export function renameLogicalSessionGroup(options: {
+  group: LogicalSessionGroup;
+  rawName: string;
+  roots: readonly GroupHostTarget[];
+  groupsByRoot: ReadonlyMap<string, readonly SessionGroup[]>;
+  hostForRoot(rootId: string): Promise<GroupControlHost> | GroupControlHost;
+}) {
+  return executeRenameLogicalSessionGroup(options, groupOps);
+}
+
+export function deleteLogicalSessionGroup(options: {
+  group: LogicalSessionGroup;
+  roots: readonly GroupHostTarget[];
+  hostForRoot(rootId: string): Promise<GroupControlHost> | GroupControlHost;
+}) {
+  return executeDeleteLogicalSessionGroup(options, groupOps);
 }

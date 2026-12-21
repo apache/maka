@@ -20,7 +20,9 @@
 mod membership;
 mod update;
 
-pub(super) use membership::{BuiltinLocalEnrollment, Membership, enroll, enroll_builtin_local};
+pub(super) use membership::{
+    BuiltinLocalEnrollment, Membership, RelayRefresh, RoamOutcome, enroll, enroll_builtin_local,
+};
 
 use clap::{Args, Subcommand, ValueEnum};
 use maka_host_runtime::{
@@ -237,15 +239,33 @@ fn parse_peer(value: &str) -> Result<ServerPeerId, maka_remote_pairing::PairingE
 pub(super) struct ServerUp {
     #[arg(long)]
     state_dir: PathBuf,
+    /// External relay used for the native control API and peer connections.
+    #[arg(long)]
+    relay: Vec<String>,
+    #[arg(long, requires = "relay")]
+    relay_cert_sha256: Option<String>,
+    /// Root Bearer secret for external --relay endpoints used to mint scoped peer grants.
+    #[arg(
+        long,
+        requires = "relay",
+        conflicts_with = "control_relay_auth_token_env"
+    )]
+    control_relay_auth_token: Option<String>,
+    /// Environment variable containing the root Bearer secret for external --relay endpoints.
+    #[arg(long, requires = "relay", conflicts_with = "control_relay_auth_token")]
+    control_relay_auth_token_env: Option<String>,
     /// Plain HTTP relay listener.
     #[arg(long)]
     http: Option<SocketAddr>,
     /// HTTPS relay listener.
     #[arg(long)]
     https: Option<SocketAddr>,
-    /// UDP listener for QUIC address discovery.
+    /// UDP listener for QUIC address discovery (defaults to port 7842 on the --https bind IP when --https is set, or an ephemeral port when --https uses :0).
     #[arg(long, requires = "https")]
     quic: Option<SocketAddr>,
+    /// Disable default QUIC address discovery when --https is enabled.
+    #[arg(long, conflicts_with = "quic")]
+    no_quic: bool,
     /// Loopback HTTP control API listener. Defaults to the next port for HTTP-only.
     #[arg(long)]
     api_http: Option<SocketAddr>,
@@ -358,14 +378,17 @@ pub(super) struct MirrorSessionsArgs {
 
 #[derive(Args)]
 pub(super) struct HostJoin {
-    server_url: String,
+    #[arg(required_unless_present = "invite_link")]
+    server_url: Option<String>,
+    #[arg(long, conflicts_with_all=["server_url","token","token_stdin"])]
+    invite_link: Option<String>,
     /// Additional Maka Server addresses (repeatable).
     #[arg(long = "alt-url")]
     server_urls: Vec<String>,
     /// Invitation token.
     #[arg(
         long,
-        required_unless_present = "token_stdin",
+        required_unless_present_any = ["token_stdin","invite_link"],
         conflicts_with = "token_stdin"
     )]
     token: Option<String>,
@@ -516,6 +539,9 @@ impl ServerCommand {
                     if let Some(pin) = admin_pin.as_ref().or(invite.cert_sha256.as_ref()) {
                         query.append_pair("pin", pin);
                     }
+                }
+                if let Some(profile) = &invite.profile {
+                    profile.append_to(&mut link)?;
                 }
                 #[derive(serde::Serialize)]
                 #[serde(rename_all = "camelCase")]
@@ -843,6 +869,10 @@ impl ServerCommand {
 }
 
 impl ServerUp {
+    fn effective_quic(&self) -> Option<SocketAddr> {
+        crate::relay::resolve_quic_addr(self.https, self.quic, self.no_quic)
+    }
+
     async fn run(mut self) -> Result<(), HostError> {
         if self.http.is_none() && self.https.is_none() {
             self.http = Some(([127, 0, 0, 1], 3340).into());
@@ -862,6 +892,7 @@ impl ServerUp {
                 self.api_http = Some(api);
             }
         }
+        self.quic = self.effective_quic();
 
         let cancel = CancellationToken::new();
         let _signals = crate::signals::watch(cancel.clone())?;
@@ -894,7 +925,28 @@ impl ServerUp {
             tickets: self.web_tickets.unwrap_or(defaults.tickets),
             host_offers: self.web_host_offers.unwrap_or(defaults.host_offers),
         };
-        let (server, ready) = MakaServer::bind(MakaServerConfig {
+        let control_relay_auth_token = match self.control_relay_auth_token_env {
+            Some(name) => Some(std::env::var(&name).map_err(|error| {
+                format!("cannot read control relay Bearer token from {name}: {error}")
+            })?),
+            None => self.control_relay_auth_token,
+        };
+        let relays = self
+            .relay
+            .into_iter()
+            .map(|url| {
+                maka_remote_transport::Relay::new(
+                    &maka_remote_pairing::RelayEndpoint {
+                        url,
+                        quic_port: None,
+                        cert_sha256: self.relay_cert_sha256.clone(),
+                    },
+                    None,
+                    control_relay_auth_token.clone(),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let options = MakaServerConfig {
             state_dir: self.state_dir,
             relay_http: self.http,
             relay_https: self.https,
@@ -915,8 +967,8 @@ impl ServerUp {
             updates,
             web_ui: self.web.then(embedded_web_assets),
             allow_insecure_http: self.allow_insecure_http,
-        })
-        .await?;
+        };
+        let (server, ready) = MakaServer::bind_with_control_relays(options, &relays).await?;
         let initialize_host = async {
             let mut event = serde_json::to_value(&ready)?;
             event["kind"] = "ready".into();
@@ -1039,14 +1091,26 @@ impl HostJoin {
         use crate::host_client::HostClient;
         use std::io::ErrorKind;
 
-        let (trust, allow_insecure_http) = self.trust.read_server_trust().await?;
+        let mut trust = self.trust;
+        let (server_url, server_urls, invite) = if let Some(uri) = self.invite_link {
+            let link = maka_remote_transport::ServerInvitation::parse(&uri)?;
+            trust.cert_sha256 = link.cert_sha256;
+            (link.server_url, link.server_urls, link.token)
+        } else {
+            (
+                self.server_url.expect("required by clap"),
+                self.server_urls,
+                match self.token {
+                    Some(token) => token,
+                    None => read_join_token().await?,
+                },
+            )
+        };
+        let (trust, allow_insecure_http) = trust.read_server_trust().await?;
         let request = JoinServer {
-            server_url: self.server_url,
-            server_urls: self.server_urls,
-            invite: match self.token {
-                Some(token) => token,
-                None => read_join_token().await?,
-            },
+            server_url,
+            server_urls,
+            invite,
             name: self.name,
             trust,
             no_mirror: self.no_mirror,
@@ -1108,7 +1172,125 @@ pub(super) async fn read_join_token() -> Result<String, HostError> {
 
 #[cfg(test)]
 mod tests {
+    use super::ServerUp;
     use clap::{Parser, error::ErrorKind};
+    use std::net::SocketAddr;
+
+    #[derive(Parser)]
+    struct TestServerUp {
+        #[command(flatten)]
+        up: ServerUp,
+    }
+
+    fn parse_server_up_quic(args: &[&str]) -> Result<Option<SocketAddr>, ErrorKind> {
+        let base = ["--state-dir", "state"];
+        let cli_result = crate::args::Cli::try_parse_from(
+            ["maka", "server", "up"]
+                .into_iter()
+                .chain(base)
+                .chain(args.iter().copied()),
+        );
+        let parsed = TestServerUp::try_parse_from(
+            ["up"].into_iter().chain(base).chain(args.iter().copied()),
+        );
+        match (cli_result, parsed) {
+            (Ok(_), Ok(test)) => Ok(test.up.effective_quic()),
+            (Err(cli_err), Err(test_err)) => {
+                assert_eq!(cli_err.kind(), test_err.kind());
+                Err(cli_err.kind())
+            }
+            (cli, test) => panic!(
+                "Cli and TestServerUp parse results diverged: cli={:?}, test={:?}",
+                cli.err(),
+                test.err()
+            ),
+        }
+    }
+
+    #[test]
+    fn server_up_quic_defaults_and_overrides() {
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "0.0.0.0:443",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Ok(Some("0.0.0.0:7842".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "[::]:443",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Ok(Some("[::]:7842".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "[fe80::1%3]:443",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Ok(Some("[fe80::1%3]:7842".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "127.0.0.1:0",
+                "--self-signed",
+                "--tls-san",
+                "127.0.0.1"
+            ]),
+            Ok(Some("127.0.0.1:0".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "0.0.0.0:443",
+                "--no-quic",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "0.0.0.0:443",
+                "--quic",
+                "0.0.0.0:8443",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Ok(Some("0.0.0.0:8443".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "0.0.0.0:443",
+                "--quic",
+                "0.0.0.0:8443",
+                "--no-quic",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Err(ErrorKind::ArgumentConflict)
+        );
+        assert_eq!(
+            parse_server_up_quic(&["--http", "127.0.0.1:3340"]),
+            Ok(None)
+        );
+        assert_eq!(parse_server_up_quic(&[]), Ok(None));
+    }
 
     #[test]
     fn host_join_requires_exactly_one_token_source() {

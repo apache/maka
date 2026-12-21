@@ -189,6 +189,13 @@ export function SessionInspector(props: {
   const selectedWorktree = () => props.activeWorktree?.() ?? null;
   const effectivePath = () => selectedWorktree() ?? props.workspacePath ?? '';
   const openSources = () => props.sources?.() ?? [];
+  const hasWorkspaceTab = () =>
+    Boolean(effectivePath()) ||
+    openSources().length > 0 ||
+    props.openFiles !== undefined ||
+    props.openChanges !== undefined ||
+    props.openLaunchpad !== undefined ||
+    props.openPullRequest !== undefined;
 
   // Lock the opening tab once so background asset scanning never hijacks an active Workspace view.
   const activeTab = signal<InspectorTab>(
@@ -1251,7 +1258,9 @@ export function SessionInspector(props: {
           }}
         >
           <InspectorTabButton id="assets" label={tr('Assets')} count={() => props.links().length} />
-          <InspectorTabButton id="workspace" label={tr('Workspace')} />
+          <If when={hasWorkspaceTab()}>
+            <InspectorTabButton id="workspace" label={tr('Workspace')} />
+          </If>
         </View>
       </View>
       <View style={{ height: 1, backgroundColor: C.lineSoft, flexShrink: 0 }} />
@@ -1268,7 +1277,10 @@ export function SessionInspector(props: {
           style={{ flexShrink: 1, minHeight: 0 }}
         >
           <View onLayout={({ bounds }) => contentHeight.set(bounds.size.height)}>
-            <If when={activeTab() === 'assets'} else={<WorkspaceTabContent />}>
+            <If
+              when={!hasWorkspaceTab() || activeTab() === 'assets'}
+              else={<WorkspaceTabContent />}
+            >
               <AssetsTabContent />
             </If>
           </View>

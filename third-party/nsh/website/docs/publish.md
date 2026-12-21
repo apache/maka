@@ -1,7 +1,7 @@
 ---
 title: Publishing
 description: "Publishing an NSH app to app stores: App Store Connect and TestFlight for iOS, Google Play for Android, Flathub for Linux and the Microsoft Store for Windows, with identity and listing from nsh.json, store credentials and release CI."
-order: 18.5
+order: 20
 group: publishing
 ---
 

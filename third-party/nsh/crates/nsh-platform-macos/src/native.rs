@@ -55,8 +55,9 @@ use std::{
 
 use block2::RcBlock;
 use nsh_core::{
-    Bounds, Command, EventKind, EventPayload, JsonValue, NativeProps, NodeId, PayloadValue, Points,
-    ResizeMode, Size, VideoProps, ViewKind, WebInput, WebKey, WebProps, WebSource,
+    Bounds, Command, EventKind, EventPayload, FocusDirection, JsonValue, NativeProps, NodeId,
+    PayloadValue, Points, ResizeMode, Size, VideoProps, ViewKind, WebInput, WebKey, WebProps,
+    WebSource,
     access::WebMedia,
     geometry::Point,
     webview::{WebViewOperation, WebViewRequest},
@@ -140,6 +141,23 @@ pub trait NativeComponent {
     fn set_animated_color(&mut self, name: &str, argb: u32) {
         self.set_prop(name, Some(&JsonValue::from(argb)));
     }
+
+    /// NSH's keyboard focus landed on the component's view (only a
+    /// `focusable` element is a stop): Tab reached it (`Forward`: focus its
+    /// first control), Shift+Tab (`Backward`: its last), or the app or a
+    /// click did (`Programmatic`). Returns whether it moved the keyboard
+    /// focus into a view of its own (`makeFirstResponder:` on a subview of
+    /// [`Self::view`]); NSH's focus stays on the component meanwhile. By
+    /// default it declines, and its view keeps the focus.
+    fn focus(&mut self, direction: FocusDirection) -> bool {
+        let _ = direction;
+        false
+    }
+
+    /// NSH's keyboard focus left the component's view (and the views in
+    /// it): Tab moved on, another view took the focus, or the element went
+    /// away.
+    fn blur(&mut self) {}
 }
 
 /// What a component can tell its app. Cheap to clone; usable from any
@@ -148,6 +166,8 @@ pub trait NativeComponent {
 pub struct ComponentContext {
     id: NodeId,
     control: EngineControl,
+    /// Its surface's key ([`Surface::with_key`]).
+    surface: u64,
 }
 
 impl std::fmt::Debug for ComponentContext {
@@ -176,6 +196,31 @@ impl ComponentContext {
     pub fn set_size(&self, width: f32, height: f32) {
         self.control
             .set_component_size(self.id, Size::new(Points(width), Points(height)));
+    }
+
+    /// Moves NSH's keyboard focus to the stop after the component's view,
+    /// as Tab from that view does: for a component whose own controls take
+    /// Tab, once its last control passes it on.
+    pub fn focus_next(&self) {
+        self.focus_beside(false);
+    }
+
+    /// Moves NSH's keyboard focus to the stop before the component's view,
+    /// as Shift+Tab from that view does: once its first control passes it
+    /// back.
+    pub fn focus_previous(&self) {
+        self.focus_beside(true);
+    }
+
+    /// On the main queue's next turn: the component may call from any
+    /// thread, and from its own callbacks.
+    fn focus_beside(&self, backward: bool) {
+        let (key, id) = (self.surface, self.id);
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            if let Some(surface) = Surface::with_key(key) {
+                focus_beside(&surface, id, backward);
+            }
+        });
     }
 }
 
@@ -363,6 +408,18 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
 pub(crate) fn deleted(surface: &Rc<Surface>, view: &NshView) {
     surface.native.waiting.borrow_mut().remove(&view.id());
     let host = surface.native.hosts.borrow_mut().remove(&view.id());
+    // A component that has the focus hears it go with it.
+    let had_focus = FOCUSED.with_borrow(|f| {
+        f.as_ref()
+            .is_some_and(|f| f.surface == surface.key() && f.id == view.id())
+    });
+    if had_focus {
+        FOCUSED.take();
+        if let Some(Host::Component(Some(mut component))) = host {
+            component.blur();
+        }
+        return;
+    }
     drop(host);
 }
 
@@ -715,6 +772,19 @@ fn spare_web_later(key: u64) {
     });
 }
 
+/// Lets Safari's Web Inspector reach the page of `web` in development
+/// hosts only, never in packaged apps (macOS 13.3 on; earlier systems have
+/// no switch and keep WebKit's default, off).
+fn set_inspectable(web: &AnyObject) {
+    // SAFETY: WebKit's documented API, sent only where it exists.
+    unsafe {
+        let responds: bool = msg_send![web, respondsToSelector: objc2::sel!(setInspectable:)];
+        if responds {
+            let _: () = msg_send![web, setInspectable: Bool::new(cfg!(feature = "dev"))];
+        }
+    }
+}
+
 /// Makes a spare `WKWebView` ([`SpareWeb`]) unless there is one.
 fn make_spare_web() {
     if WEB_SPARE.with(|s| s.borrow().is_some()) || !webkit() {
@@ -780,6 +850,20 @@ fn apply_props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) {
     }
 }
 
+/// Whether a web view's node background is opaque, so the `WKWebView`
+/// draws its own background (#6196).
+fn opaque_background(color: nsh_core::Color) -> bool {
+    color.0 & 0xff == 0xff
+}
+
+/// The node of `view` changed its style: a web view follows its
+/// background ([`WebHost::sync_background`]).
+pub(crate) fn style_changed(surface: &Surface, view: &NshView) {
+    if let Some(Host::Web(web)) = surface.native.hosts.borrow().get(&view.id()) {
+        web.sync_background();
+    }
+}
+
 /// `Component`.
 pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) {
     let factory = surface.native.components.borrow().factory(name);
@@ -790,6 +874,7 @@ pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) 
     let made = factory(ComponentContext {
         id: view.id(),
         control,
+        surface: surface.key(),
     });
     fill(view, &made.view());
     surface
@@ -1182,6 +1267,160 @@ pub(crate) fn component_animated(
             _ => {}
         }
         put_component(surface, id, component);
+    }
+}
+
+// --- Keyboard focus -----------------------------------------------------------------
+
+/// The component that has NSH's keyboard focus: its view is the first
+/// responder, or a view in it is (`handed`).
+struct Focused {
+    surface: u64,
+    id: NodeId,
+    view: Retained<NSView>,
+    /// The component moved the focus into a view of its own: its view
+    /// keeps `focus:` until the focus leaves them all.
+    handed: bool,
+}
+
+thread_local! {
+    /// How the keyboard focus moves now: Tab sets it around its move
+    /// ([`moving_focus`]); anything else is the app's or a click's.
+    static DIRECTION: Cell<FocusDirection> = const { Cell::new(FocusDirection::Programmatic) };
+    static FOCUSED: RefCell<Option<Focused>> = const { RefCell::new(None) };
+    /// The component view whose component is moving the focus into its
+    /// own views ([`NativeComponent::focus`]): its resigning is no blur.
+    static HANDING_IN: Cell<Option<NodeId>> = const { Cell::new(None) };
+}
+
+/// Runs `f`, a move of the keyboard focus, as one in `direction`.
+pub(crate) fn moving_focus<R>(direction: FocusDirection, f: impl FnOnce() -> R) -> R {
+    let was = DIRECTION.replace(direction);
+    let result = f();
+    DIRECTION.set(was);
+    result
+}
+
+/// Whether `view` resigns the first responder to a view of its component
+/// ([`NativeComponent::focus`]): it keeps NSH's focus.
+pub(crate) fn handing_in(view: &NshView) -> bool {
+    HANDING_IN.get() == Some(view.id()) && view.kind() == ViewKind::Native
+}
+
+/// Whether `view` holds NSH's keyboard focus through its component's own
+/// views.
+pub(crate) fn holds_focus(view: &NshView) -> bool {
+    FOCUSED.with_borrow(|f| {
+        f.as_ref()
+            .is_some_and(|f| f.handed && *f.view == *view.ns())
+    })
+}
+
+/// The first responder of `window` (or of the overlay panel that has its
+/// focus) changed through nsh ([`crate::popup::make_first_responder`]):
+/// a component whose view or views it left blurs, and one whose view it
+/// reached is asked to focus a control of its own.
+pub(crate) fn responder_changed(window: &NSWindow) {
+    let responder = crate::popup::focus_window(window).firstResponder();
+    let view = responder
+        .as_ref()
+        .and_then(|r| r.downcast_ref::<NSView>())
+        .map(Retained::from);
+    focus_moved(view.as_deref());
+    let Some(view) = view.and_then(|v| NshView::from_ns(&v)) else {
+        return;
+    };
+    if view.kind() != ViewKind::Native
+        || FOCUSED.with_borrow(|f| f.as_ref().is_some_and(|f| *f.view == *view.ns()))
+    {
+        return;
+    }
+    let Some(surface) = view.surface() else {
+        return;
+    };
+    let Some(mut component) = take_component(&surface, view.id()) else {
+        return;
+    };
+    FOCUSED.set(Some(Focused {
+        surface: surface.key(),
+        id: view.id(),
+        view: Retained::from(view.ns()),
+        handed: false,
+    }));
+    let was = HANDING_IN.replace(Some(view.id()));
+    let moved = component.focus(DIRECTION.get());
+    HANDING_IN.set(was);
+    put_component(&surface, view.id(), component);
+    // What the first responder is now decides, whatever was returned.
+    let handed = view.ns().window().is_some_and(|window| {
+        crate::popup::focus_window(&window)
+            .firstResponder()
+            .and_then(|r| r.downcast::<NSView>().ok())
+            .is_some_and(|r| *r != *view.ns() && r.isDescendantOf(view.ns()))
+    });
+    if moved != handed {
+        log::debug!(
+            "native component {}: focus() returned {moved}, focus inside: {handed}",
+            view.id()
+        );
+    }
+    FOCUSED.with_borrow_mut(|f| {
+        if let Some(f) = f.as_mut()
+            && *f.view == *view.ns()
+        {
+            f.handed = handed;
+        }
+    });
+}
+
+/// The keyboard focus moved to `to`: the focused component blurs if `to`
+/// is neither its view nor in it. Its view, which kept `focus:` while the
+/// component's own views had the focus, reports its blur then.
+pub(crate) fn focus_moved(to: Option<&NSView>) {
+    let left = FOCUSED.with_borrow(|f| {
+        f.as_ref()
+            .is_some_and(|f| !to.is_some_and(|to| *to == *f.view || to.isDescendantOf(&f.view)))
+    });
+    if !left {
+        return;
+    }
+    let Some(focused) = FOCUSED.take() else {
+        return;
+    };
+    let Some(surface) = Surface::with_key(focused.surface) else {
+        return;
+    };
+    if let Some(mut component) = take_component(&surface, focused.id) {
+        component.blur();
+        put_component(&surface, focused.id, component);
+    }
+    if focused.handed
+        && let Some(view) = NshView::from_ns(&focused.view)
+    {
+        crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, false);
+        surface.event(focused.id, EventKind::Blur, EventPayload::None);
+    }
+}
+
+/// [`ComponentContext::focus_next`] / [`ComponentContext::focus_previous`]
+/// on the main thread: Tab from the component's view, past the views in
+/// it.
+fn focus_beside(surface: &Rc<Surface>, id: NodeId, backward: bool) {
+    let view = match surface.mounter.try_borrow() {
+        Ok(mounter) => mounter.views.get(&id).cloned(),
+        // A batch is being applied: after it.
+        Err(_) => {
+            let key = surface.key();
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                if let Some(surface) = Surface::with_key(key) {
+                    focus_beside(&surface, id, backward);
+                }
+            });
+            return;
+        }
+    };
+    if let Some(view) = view {
+        crate::text_input::tab_out(surface, view.ns(), backward);
     }
 }
 
@@ -2672,7 +2911,9 @@ impl WebHost {
             crate::surface::quiet(|| fill(&view, as_view(&spare.web)));
         }
         self.config = Some(spare.config);
+        set_inspectable(&spare.web);
         self.web = Some(spare.web);
+        self.sync_background();
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
         spare_web_later(self.surface);
         true
@@ -2762,8 +3003,65 @@ impl WebHost {
                 Some(web)
             }
         });
+        if let Some(web) = &web {
+            set_inspectable(web);
+        }
         self.web = web;
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
+        self.sync_background();
+    }
+
+    /// Lets the `WKWebView` draw its own backing when its node's
+    /// `backgroundColor` is opaque, in that color, as on Linux and Windows:
+    /// an opaque web view composites as an opaque layer (#6196). Any other
+    /// background keeps it transparent, showing the node's view behind.
+    fn sync_background(&self) {
+        let (Some(web), Some(view)) = (
+            &self.web,
+            self.holder.load().and_then(|v| NshView::from_ns(&v)),
+        ) else {
+            return;
+        };
+        let color = view.state().style().background_color;
+        let opaque = opaque_background(color);
+        // SAFETY: WebKit's documented API (`drawsBackground` by key, as
+        // when the web view is made; `underPageBackgroundColor` since
+        // macOS 12).
+        unsafe {
+            let draws: bool = {
+                let v: Retained<AnyObject> =
+                    msg_send![web, valueForKey: &*NSString::from_str("drawsBackground")];
+                msg_send![&v, boolValue]
+            };
+            if draws != opaque {
+                let Some(number) = class(c"NSNumber") else {
+                    return;
+                };
+                let flag: Retained<AnyObject> = msg_send![number, numberWithBool: opaque];
+                let _: () = msg_send![
+                    web,
+                    setValue: &*flag,
+                    forKey: &*NSString::from_str("drawsBackground")
+                ];
+            }
+            if opaque {
+                let responds: bool = msg_send![
+                    web,
+                    respondsToSelector: objc2::sel!(setUnderPageBackgroundColor:)
+                ];
+                if responds {
+                    let c = color.0;
+                    let f = |shift: u32| f64::from((c >> shift) & 0xff) / 255.0;
+                    let ns = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
+                        f(24),
+                        f(16),
+                        f(8),
+                        1.0,
+                    );
+                    let _: () = msg_send![web, setUnderPageBackgroundColor: &*ns];
+                }
+            }
+        }
     }
 
     /// Whether `view` is its `WKWebView`.
@@ -2789,6 +3087,7 @@ impl WebHost {
             self.make(p);
         }
         let Some(web) = &self.web else { return };
+        self.sync_background();
         if !p.javascript_enabled {
             self.handler.ivars().evaluations.scripts_disabled();
         }
@@ -3177,6 +3476,15 @@ fn key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_draws_background_only_when_opaque() {
+        assert!(opaque_background(nsh_core::Color(0xffffffff)));
+        assert!(opaque_background(nsh_core::Color(0x123456ff)));
+        assert!(!opaque_background(nsh_core::Color(0xffffff00)));
+        assert!(!opaque_background(nsh_core::Color(0xffffff80)));
+        assert!(!opaque_background(nsh_core::Color(0)));
+    }
 
     #[test]
     fn locates_sources() {

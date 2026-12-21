@@ -563,6 +563,12 @@ impl OutputSink for RemoteOutputSink {
     }
 }
 
+fn local_runtime_path(resolved: &Path) -> PathBuf {
+    maka_sandbox::policy_path_from_resolved(resolved)
+        .map(|path| path.into_owned())
+        .unwrap_or_else(|_| resolved.to_path_buf())
+}
+
 fn remote_scratch_cwd(
     root_dir: &Path,
     source_root: &str,
@@ -576,7 +582,9 @@ fn remote_scratch_cwd(
     hash.update(b"\0");
     hash.update(runtime.as_bytes());
     let digest = hex::encode(hash.finalize());
-    root_dir.join("remote-external-cwd").join(&digest[..24])
+    local_runtime_path(root_dir)
+        .join("remote-external-cwd")
+        .join(&digest[..24])
 }
 
 fn remote_workspace_guidance(work_host_name: &str, workspace_path: &str) -> String {
@@ -622,7 +630,7 @@ async fn receive_remote_attachments<R: tokio::io::AsyncRead + Unpin>(
             }
             res = reader.read_chunked_file(&path) => res?,
         };
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = local_runtime_path(&path).to_string_lossy().into_owned();
         if meta.is_image {
             images.push(serde_json::json!({
                 "path": path_str,
@@ -762,7 +770,7 @@ pub(crate) async fn handle_external_stream(
     );
 
     let state_root = match owner.store.owned_root() {
-        Ok(root) => root.canonical_path().to_path_buf(),
+        Ok(root) => local_runtime_path(root.canonical_path()),
         Err(error) => {
             let _ = tx
                 .send(ExternalServerFrame::Failed {
@@ -1055,4 +1063,93 @@ pub(crate) async fn handle_external_stream(
     let _ = writer_task.await;
     let _ = policy_guard.await;
     let _ = remove_materialized_dir(&turn_attachments_dir);
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_scratch_cwd_and_local_runtime_path_strip_windows_verbatim_prefix() {
+        let verbatim_root = Path::new(r"\\?\C:\Users\alice\AppData\Local\maka");
+        assert_eq!(
+            local_runtime_path(verbatim_root),
+            PathBuf::from(r"C:\Users\alice\AppData\Local\maka")
+        );
+        let verbatim_unc = Path::new(r"\\?\UNC\server\share\maka");
+        assert_eq!(
+            local_runtime_path(verbatim_unc),
+            PathBuf::from(r"\\server\share\maka")
+        );
+        let cwd = remote_scratch_cwd(verbatim_root, "peer-1", "sess-1", "claude");
+        let cwd_str = cwd.to_string_lossy();
+        assert!(
+            !cwd_str.starts_with(r"\\?\"),
+            "scratch cwd leaked verbatim prefix: {cwd_str}"
+        );
+        assert!(cwd_str.starts_with(r"C:\Users\alice\AppData\Local\maka\remote-external-cwd\"));
+    }
+
+    #[tokio::test]
+    async fn receive_remote_attachments_strips_windows_verbatim_prefix_from_emitted_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let src_img = temp.path().join("src.png");
+        let src_doc = temp.path().join("src.txt");
+        std::fs::write(&src_img, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&src_doc, b"hello attachment").unwrap();
+
+        let canonical_dest = std::fs::canonicalize(temp.path()).unwrap().join("recv");
+        assert!(canonical_dest.to_string_lossy().starts_with(r"\\?\"));
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let src_img_clone = src_img.clone();
+        let src_doc_clone = src_doc.clone();
+        let writer_task = tokio::spawn(async move {
+            let mut client = client;
+            write_chunked_file(&mut client, &src_img_clone)
+                .await
+                .unwrap();
+            write_chunked_file(&mut client, &src_doc_clone)
+                .await
+                .unwrap();
+        });
+
+        let manifests = vec![
+            RemoteAttachmentManifest {
+                name: "shot.png".into(),
+                mime_type: "image/png".into(),
+                is_image: true,
+            },
+            RemoteAttachmentManifest {
+                name: "notes.txt".into(),
+                mime_type: "text/plain".into(),
+                is_image: false,
+            },
+        ];
+        let mut reader = FrameReader::new(server);
+        let cancel = CancellationToken::new();
+        let (images, files, materialized) =
+            receive_remote_attachments(&mut reader, &canonical_dest, &manifests, &cancel)
+                .await
+                .unwrap();
+        writer_task.await.unwrap();
+
+        assert_eq!(images.len(), 1);
+        let img_path = images[0]["path"].as_str().unwrap();
+        assert!(
+            !img_path.starts_with(r"\\?\"),
+            "image path leaked verbatim prefix: {img_path}"
+        );
+        assert!(Path::new(img_path).is_file());
+
+        assert_eq!(files.len(), 1);
+        let file_path = files[0]["path"].as_str().unwrap();
+        assert!(
+            !file_path.starts_with(r"\\?\"),
+            "file path leaked verbatim prefix: {file_path}"
+        );
+        assert_eq!(materialized.len(), 1);
+        assert_eq!(materialized[0].path, file_path);
+        assert!(Path::new(file_path).is_file());
+    }
 }

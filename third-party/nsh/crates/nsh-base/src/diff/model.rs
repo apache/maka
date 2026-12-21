@@ -270,6 +270,40 @@ impl DiffModel {
         (ra, rb)
     }
 
+    /// A model of `old` and `new` whose changes are `blocks`, those of a patch ([`FilePatch::blocks`](super::patch::FilePatch::blocks)):
+    /// each block's lines are diffed alone, as [`DiffModel::compute`] does, to
+    /// leave out the lines both sides have in it. The lines between blocks
+    /// are equal, so no diff runs over them.
+    pub(crate) fn within(old: &str, new: &str, blocks: &[Hunk]) -> DiffModel {
+        let mut model = DiffModel::joined(old, new, Vec::new());
+        let mut hunks = Vec::with_capacity(blocks.len());
+        // A malformed patch can count a line the text does not have.
+        let clamp =
+            |lines: &Range<usize>, count: usize| lines.start.min(count)..lines.end.min(count);
+        for block in blocks {
+            let block = Hunk {
+                old: clamp(&block.old, model.old_lines),
+                new: clamp(&block.new, model.new_lines),
+            };
+            if block.old.is_empty() && block.new.is_empty() {
+                continue;
+            }
+            if block.old.is_empty() || block.new.is_empty() {
+                hunks.push(block);
+                continue;
+            }
+            let before = &old[lines_span(old, &model.old_starts, block.old.clone())];
+            let after = &new[lines_span(new, &model.new_starts, block.new.clone())];
+            let input = InternedInput::new(before, after);
+            hunks.extend(diff_hunks(&input).into_iter().map(|hunk| Hunk {
+                old: hunk.old.start + block.old.start..hunk.old.end + block.old.start,
+                new: hunk.new.start + block.new.start..hunk.new.end + block.new.start,
+            }));
+        }
+        model.hunks = hunks;
+        model
+    }
+
     /// A model of `old` and `new` whose hunks are given, not computed: the
     /// hunks of several files' models, moved to where each file's lines
     /// start in the joined texts (`files::join`).

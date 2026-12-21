@@ -202,7 +202,8 @@ pub fn ColorPicker(props: ColorPickerProps, cx: Scope<ColorPickerEvent>) -> impl
         reported.with(Vec::clear);
         let now = model.get_untracked();
         if packed != Color::from(now.hsla()).0 {
-            model.set(now.follow(value));
+            let next = now.follow(value);
+            untracked(|| model.set(next));
         }
     });
     provide_context(Picker {
@@ -903,13 +904,37 @@ pub struct ColorFieldProps {
 #[component]
 pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let picker = Picker::find("ColorField");
+    let disabled = move || props.disabled.get() || picker.disabled();
     // What the user is typing, until the field is left.
     let draft = signal(None::<String>);
+    // Whether this draft already published a `Change` (channel fields apply
+    // each typed number live), so dropping it still owes a `ChangeEnd`.
+    let live = stored(false);
     let take = move || {
+        live.replace(false);
         let text = draft.get_untracked();
-        draft.set(None);
+        if text.is_some() {
+            draft.set(None);
+        }
         text
     };
+    let field = element_ref();
+    let focused = stored(false);
+    // Drop any pending draft and keyboard focus when disabled so a subsequent
+    // blur/submit cannot commit stale text and re-enabling shows the real color.
+    effect(move || {
+        if disabled() {
+            // A channel draft was already applied and reported as `Change`;
+            // close that edit with its `ChangeEnd` before discarding it.
+            let published = live.get();
+            if take().is_some() && published {
+                picker.end();
+            }
+            if focused.replace(false) {
+                field.blur();
+            }
+        }
+    });
     let pair = move || {
         props
             .channel
@@ -927,6 +952,9 @@ pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoEleme
         let Some(text) = take() else {
             return;
         };
+        if untracked(disabled) {
+            return;
+        }
         if untracked(pair).is_none()
             && let Some(color) = parse(&text)
         {
@@ -935,6 +963,7 @@ pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoEleme
         picker.end();
     };
     input()
+        .element_ref(&field)
         .value(move || draft.get().unwrap_or_else(written))
         .placeholder(move || {
             props
@@ -949,20 +978,37 @@ pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoEleme
         })
         .auto_correct(false)
         .auto_capitalize(AutoCapitalize::None)
-        .readonly(move || props.disabled.get() || picker.disabled())
-        .disabled(move || props.disabled.get() || picker.disabled())
+        .readonly(disabled)
+        .disabled(disabled)
         .optional_label(props.accessibility_label)
         .accessibility_described_by_target(props.accessibility_described_by)
+        .on_focus(move || {
+            if untracked(disabled) {
+                field.blur();
+                return;
+            }
+            focused.replace(true);
+        })
         .on_change(move |text: &str| {
+            if untracked(disabled) {
+                return;
+            }
             draft.set(Some(text.to_owned()));
             if let Some((space, channel)) = untracked(pair)
                 && let Ok(v) = text.trim().parse::<f64>()
                 && v.is_finite()
             {
-                picker.set(picker.now().with_channel(space, channel, v));
+                let before = picker.now();
+                picker.set(before.with_channel(space, channel, v));
+                if picker.now() != before {
+                    live.replace(true);
+                }
             }
         })
-        .on_blur(commit)
+        .on_blur(move || {
+            focused.replace(false);
+            commit();
+        })
         .on_submit(move |_: &str| commit())
 }
 

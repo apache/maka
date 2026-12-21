@@ -149,13 +149,17 @@ import type {
   DataTableSort,
   DialogProps,
   DiffAnnotation,
+  DiffDecoration,
   DiffFile,
   DiffHunk,
   DiffLineRange,
+  DiffRevealOptions,
   DiffSeparator,
   DiffStats,
   DiffViewProps,
   DiffViewRef,
+  DiffVisibleLines,
+  DiffVisibleRange,
   DockAreaLayout,
   DockNode,
   DockRegion,
@@ -400,7 +404,8 @@ Values chosen from a list of items, as a select's list, filtered by typing into 
 one, or with `multiple` several, a choice then
 toggling the item while the list stays open. The value is an array the app owns (`value`, `onChange`) or leaves to
 the combobox (`defaultValue`); `onConfirm` tells it as the list closes. The query can be the app's (`query`,
-`onQueryChange`), a footer shows below the rows and a clear button empties the value. See
+`onQueryChange`), with `filterable={false}` and `loading` for a search the app answers itself; a footer shows below
+the rows and a clear button empties the value. See
 [Combobox](../elements/combobox.md).
 
 ### Calendar

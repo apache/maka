@@ -85,13 +85,19 @@ export type SessionLink = {
   rootId?: string;
   sessionId: string;
   inChat: boolean;
+  binding?: string;
 };
 
 type DeepLink =
   | SessionLink
+  | { target: 'roomInvite'; uri: string }
   | { target: 'chats' | 'pending' | 'settings' | 'scan' }
   | { target: 'server'; invitation: ServerInvite };
 const deepLinkRequest = signal<DeepLink | null>(null);
+
+export function openNotification(target: { rootId: string; sessionId: string; binding: string }) {
+  deepLinkRequest.set({ target: 'session', ...target, inChat: false });
+}
 
 export const currentDeepLink = () => deepLinkRequest();
 export const clearDeepLink = () => deepLinkRequest.set(null);
@@ -362,10 +368,6 @@ function applySnapshot(next: HostStateSnapshot) {
     }
     syncReconnect(prev === null);
   });
-
-  if (next.pendingPairUri) {
-    handleIncomingUrl(next.pendingPairUri);
-  }
 }
 
 export function isValidPairUri(raw: string): boolean {
@@ -384,7 +386,16 @@ function sessionLink(url: string, sourceRoot?: string): SessionLink | undefined 
     };
 }
 
-export function openChatLink(url: string, rootId: string, preview: (path: string) => void) {
+export function openChatLink(
+  url: string,
+  ...workspace: [] | [rootId: string, preview: (path: string) => void]
+) {
+  if (url.startsWith('maka://room-invite/')) return handleIncomingUrl(url);
+  if (!workspace.length) {
+    if (!/^maka:/i.test(url)) void openUrl(url);
+    return;
+  }
+  const [rootId, preview] = workspace;
   const link = sessionLink(url, rootId);
   if (link) return deepLinkRequest.set(link);
   if (/^maka:/i.test(url)) return;
@@ -420,6 +431,10 @@ export function handleIncomingUrl(url: string) {
   }
   if (currentDeepLink()?.target === 'session') clearDeepLink();
   const trimmed = url.trim();
+  if (trimmed.startsWith('maka://room-invite/')) {
+    deepLinkRequest.set({ target: 'roomInvite', uri: trimmed });
+    return;
+  }
   if (trimmed.startsWith('maka://pair/')) {
     pairingError.set(null);
     incomingPairUri.set(trimmed);
@@ -906,8 +921,9 @@ export function startHostPool() {
 
   setInterval(refreshDirectory, 15_000);
   void bootstrap().then(
-    (initial) => {
+    ({ pendingUri, ...initial }) => {
       applySnapshot(initial);
+      if (pendingUri) handleIncomingUrl(pendingUri);
       bootstrapped.set(true);
       refreshDirectory();
     },

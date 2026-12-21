@@ -877,8 +877,9 @@ pub(crate) fn root_tab(view: &UIView, target: &EventTarget, presses: &NSSet<UIPr
 
 /// Moves the focus from `view` (a focused view, or the root with no view
 /// focused) to the next or previous stop of its window or modal, wrapping
-/// around. True when another stop took the focus.
-fn tab_from(view: &UIView, target: &EventTarget, backward: bool) -> bool {
+/// around. True when another stop took the focus. A native component
+/// reached hears the direction ([`crate::component::NativeComponent::focus`]).
+pub(crate) fn tab_from(view: &UIView, target: &EventTarget, backward: bool) -> bool {
     let Some(window) = view.window() else {
         return false;
     };
@@ -904,7 +905,12 @@ fn tab_from(view: &UIView, target: &EventTarget, backward: bool) -> bool {
         if std::ptr::eq::<UIView>(&*stops[next], view) {
             return false;
         }
-        if stops[next].becomeFirstResponder() {
+        let direction = if backward {
+            nsh_core::FocusDirection::Backward
+        } else {
+            nsh_core::FocusDirection::Forward
+        };
+        if crate::component::moving_focus(direction, || stops[next].becomeFirstResponder()) {
             request_focus(&stops[next]);
             return true;
         }

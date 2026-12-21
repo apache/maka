@@ -1,8 +1,8 @@
 ---
 title: Accessibility
 description: Making apps work with VoiceOver and TalkBack - labels, roles, states, values, custom actions, grouping and hiding, announcements and focus, text size, and reduced motion.
-order: 48
-group: ui
+order: 120
+group: interaction
 ---
 
 # Accessibility
@@ -13,7 +13,7 @@ NSH renders with native views, so the platforms' assistive technologies (VoiceOv
 
 - **Text is read.** A text element is an accessibility element whose label is its text. A view without a label is read as the texts inside it.
 - **Links and inline views inside text are reached one by one.** With VoiceOver on iOS and macOS, each span of a text that takes presses (a nested `<Text onPress>`, a Markdown link) is a link of its own that activating presses, and the Links rotor moves between them; each inline view inside a text is an element of its own, read in its place in the sentence. On iOS, a text you give a label, a role or a press of its own stays one element.
-- **Pressable views are elements.** A view with a press or long press handler (`.on_press`, `onPress`) is an accessibility element by default, and activating it (double tap with VoiceOver or TalkBack) presses it.
+- **Pressable views are elements.** A view with a press or long press handler (`.on_press`, `onPress`) is an accessibility element by default, and activating it (double tap with VoiceOver or TalkBack) presses it. `.accessible(false)` (`accessible={false}`) makes such a view no element when its presses are reached another way, such as a text area drawn by the app that places a caret: what it holds is still read.
 - **Inputs are text fields**, with their placeholder, value and keyboard.
 - **Text follows the user's size setting.** See [Text size](#text-size).
 
@@ -349,6 +349,8 @@ view()
 
 A labelled container stays a container: the label of a `"list"`, `"listbox"`, `"group"`, `"toolbar"`, `"radiogroup"`, `"tablist"`, `"navigation"`, `"region"` or `"dialog"` names what the screen reader moves into, and the elements inside are still reached one by one. VoiceOver also says where a list starts and ends. Make the container accessible only when it should be read as a whole.
 
+A button is read as one element, as on the web, where a button's content is presentational. A view with the `"button"` role (or one that takes presses) reads the texts inside it as its name; with an `accessibilityLabel`, the label is its name and those texts are not read at all. Buttons nested inside it stay elements of their own. So in a clickable card that holds other buttons, either leave out the label, so its texts name it, or put everything the user needs to hear in the label.
+
 Hide what adds nothing: decorative images, dividers, an icon next to a text that already says the same.
 
 ```tsx
@@ -363,7 +365,7 @@ In Rust, the prelude reports the user's settings and talks to the screen reader:
 
 | Member | Description |
 |---|---|
-| `screenReaderEnabled()` | Whether VoiceOver or TalkBack runs (reactive). |
+| `screenReaderEnabled()` | Whether a screen reader runs (reactive): VoiceOver, TalkBack, and on Windows one that sets the system's screen reader flag (Narrator, NVDA, JAWS). |
 | `reduceMotion()` | Whether the user asked for less motion (reactive). |
 | `announce(message)` | The screen reader reads `message`. |
 | `setAccessibilityFocus(ref)` | Moves the screen reader's focus to a view. |

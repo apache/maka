@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { shouldShowCurrentWorkspaceScope } from '../../../../plugins/agent/conversations/ui/botWorkspaceUi';
 import { delayed } from './delayed';
 import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } from './Loading';
 import {
@@ -90,8 +91,11 @@ import type { UiHost } from '../../../../packages/plugin-sdk/src/workbench.js';
 import { ComputerFilterPopover, type WorkspaceBrowserFleet } from './ComputerFilterPopover';
 import { scopeRoot } from './rootClient';
 import {
+  buildLogicalSessionGroups,
   buildSessionSubtitle,
+  collectLogicalGroupUnreadTargets,
   collectMultiComputerBotWorkers,
+  countBotOpenChoices,
   collectMultiComputerUnreadTargets,
   collectRemoteProjectUnreadTargets,
   hasAnyBotUnread,
@@ -105,6 +109,7 @@ import {
   type UnifiedSidebarGroup,
 } from './sidebarMultiComputer';
 import { sessionKey, type ScopedSessionRef } from './scopedRoots';
+import { pathBasename, splitPathSegments } from './pathUtils';
 import { ProjectMenuItems } from './ProjectActions';
 import type { SidebarProjectRemoveTarget } from './projectRegistration';
 import { SessionActions } from './SessionActions';
@@ -115,7 +120,18 @@ import {
   SessionGroupRenameDialog,
   SessionMoveToGroupDialog,
 } from './SessionGroupActions';
-import { assignSessionToGroup } from './sessionGroups';
+import {
+  assignSessionToLogicalGroup,
+  createSessionGroup,
+  createSessionGroupCreationCache,
+  deleteLogicalSessionGroup,
+  renameLogicalSessionGroup,
+  resolveCreateGroupTargetRoot,
+  type GroupControlHost,
+  type LogicalSessionGroup,
+  type MultiHostGroupMutationSummary,
+  type SessionGroup,
+} from './sessionGroups';
 import { evaluateAutoLoad, type AutoLoadRequest } from './scopedRoots';
 import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
 
@@ -187,6 +203,8 @@ export type WorkspaceBrowserProps = {
     label?: string,
   ): Promise<void>;
   newConversation(expectedSessionId: string | null): void;
+  /** Opens the external conversation importer, optionally scoped to a project/computer. */
+  importConversation?(options?: { cwd?: string; workspacePath?: string; rootId?: string }): void;
   /** Registers a project directory from the sidebar without switching sessions. */
   addProject?(): void;
   /** Whether a project registration or native folder dialog is currently in flight. */
@@ -207,6 +225,8 @@ export type WorkspaceBrowserProps = {
   botSession?(): string | null | undefined;
   /** The conversations the Bot created; the running and waiting ones show under its entry. */
   botWorkers?(): readonly AgentSession[];
+  /** Count of open Bot action items (choices + waiting workers) for the local root. */
+  botOpenChoicesCount?(): number;
   /** Waiting (and currently viewed sticky) children eligible to bubble under their parent. */
   bubbledChildren?(): readonly AgentSession[];
   /** Pin a selected bubble row in place until the user navigates away. */
@@ -503,6 +523,23 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       excludeRootId: botSelected() ? fleet.activeRootId() : null,
     });
   });
+  const botOpenChoiceCount = computed(() => {
+    const fleet = props.fleet;
+    const localFromProp = props.botOpenChoicesCount?.();
+    if (!fleet) return localFromProp ?? 0;
+    const localCount =
+      localFromProp ??
+      (fleet.localRootId !== null
+        ? (fleet.catalog.botStates().get(fleet.localRootId)?.openChoiceCount ?? 0)
+        : 0);
+    return countBotOpenChoices({
+      localRootId: fleet.localRootId,
+      localOpenChoiceCount: localCount,
+      roots: fleet.roots(),
+      botStates: fleet.catalog.botStates(),
+      computerFilter: fleet.computerFilter(),
+    });
+  });
   // Running and waiting first-hand work of the Bot across connected computers, waiting first;
   // the open one stays while it is open. The rest are on each Bot's page.
   const botWorkersSummary = computed<{
@@ -577,10 +614,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const addingProject = () => Boolean(props.addingProject?.());
   const setMoreFeaturesOpen = (open: boolean) => moreFeaturesOpen.set(open);
   const groupDialog = signal<
-    | { kind: 'create' }
-    | { kind: 'rename'; group: BrowserSessionGroup }
-    | { kind: 'delete'; group: BrowserSessionGroup }
-    | { kind: 'move'; sessionId: string; currentGroupId: string | null }
+    | { kind: 'create'; targetRootId: string | null }
+    | { kind: 'rename'; group: LogicalSessionGroup }
+    | { kind: 'delete'; group: LogicalSessionGroup }
+    | {
+        kind: 'move';
+        targetRootId: string | null;
+        sessionId: string;
+        currentGroupId: string | null;
+      }
     | null
   >(null);
   const groupBusyCount = signal(0);
@@ -694,13 +736,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         browser.projects().find((project) => project.reference.id === scope.projectId)?.name ??
         tr('Project')
       );
-    return (
-      visibleSessions()[0]?.workspace.path.split('/').filter(Boolean).at(-1) ?? tr('Workspace')
-    );
+    const firstPath = visibleSessions()[0]?.workspace.path;
+    return (firstPath ? splitPathSegments(firstPath).at(-1) : undefined) ?? tr('Workspace');
   };
   const scopes = computed(() => [
     { id: 'all', title: tr('All workspaces'), detail: '', scope: { kind: 'all' } as BrowserScope },
-    ...(props.selected()
+    ...(shouldShowCurrentWorkspaceScope(props.selected(), botSelected())
       ? [
           {
             id: 'workspace',
@@ -742,13 +783,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   type SessionDropTarget =
     | { kind: 'pin' }
     | { kind: 'unpin' }
-    | { kind: 'group'; groupId: string }
+    | { kind: 'group'; groupKey: string }
     | { kind: 'ungroup' }
     | { kind: 'row'; sessionId: string };
   type ResolvedDropTarget =
     | { kind: 'pin'; label: string }
     | { kind: 'unpin'; label: string }
-    | { kind: 'group'; groupId: string; label: string }
+    | { kind: 'group'; groupKey: string; logicalGroup: LogicalSessionGroup; label: string }
     | { kind: 'ungroup'; label: string };
   const draggingGroupedSession = signal(false);
   const hasMultipleComputers = () => {
@@ -760,7 +801,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     props.fleet ? props.fleet.roots().some((root) => root.kind === 'local') : true;
   const localWorkspaceLabel = (workspace: { projectId?: string | null; path: string }) => {
     const project = workspace.projectId ? projectsById().get(workspace.projectId) : undefined;
-    return project?.name ?? (workspace.path.split('/').filter(Boolean).at(-1) || workspace.path);
+    return project?.name ?? (pathBasename(workspace.path) || workspace.path);
   };
   const localGroups = computed(() => {
     const raw = desktopSidebarGroups(visibleSessions(), browser.projects(), bubbledChildren(), {
@@ -779,10 +820,98 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             ? tr('Ungrouped')
             : group.customGroup
               ? group.customGroup.name
-              : (group.project?.name ??
-                (group.path!.split('/').filter(Boolean).at(-1) || group.path!));
+              : (group.project?.name ?? (pathBasename(group.path!) || group.path!));
       return { ...group, name };
     });
+  });
+  const remoteSessionGroupsMap = computed<ReadonlyMap<string, readonly SessionGroup[]>>(() => {
+    const fleet = props.fleet;
+    if (!fleet) return new Map();
+    const map = new Map<string, readonly SessionGroup[]>();
+    for (const [rId, state] of fleet.catalog.sessionGroups()) {
+      map.set(rId, state.groups);
+    }
+    return map;
+  });
+  const groupsByRootMap = computed<ReadonlyMap<string, readonly SessionGroup[]>>(() => {
+    const map = new Map<string, readonly SessionGroup[]>();
+    const fleet = props.fleet;
+    if (!fleet) {
+      map.set('', browser.sessionGroups());
+      return map;
+    }
+    if (fleet.localRootId !== null) {
+      map.set(fleet.localRootId, browser.sessionGroups());
+    }
+    for (const [rId, list] of remoteSessionGroupsMap()) {
+      map.set(rId, list);
+    }
+    if (fleet.localRootId === null) {
+      const activeId = fleet.activeRootId();
+      if (activeId && !map.has(activeId)) {
+        map.set(activeId, browser.sessionGroups());
+      }
+    }
+    return map;
+  });
+  const availableLogicalGroups = computed<LogicalSessionGroup[]>(() => {
+    const fleet = props.fleet;
+    if (!fleet) {
+      return browser.sessionGroups().map((cg) => {
+        const backing = { rootId: '', groupId: cg.id, name: cg.name };
+        return { key: `root::${cg.id}`, name: cg.name, backing: [backing], primary: backing };
+      });
+    }
+    return buildLogicalSessionGroups({
+      localRootId: fleet.localRootId,
+      activeRootId: fleet.activeRootId(),
+      roots: fleet.roots(),
+      localGroups: browser.sessionGroups(),
+      remoteSessionGroups: remoteSessionGroupsMap(),
+      computerFilter: fleet.computerFilter(),
+    });
+  });
+  const allSessionGroupsLoaded = computed(() => {
+    const fleet = props.fleet;
+    if (!fleet) return browser.sessionGroupsLoaded();
+    const filterRoot = fleet.computerFilter();
+    if (filterRoot !== null) {
+      if (fleet.localRootId !== null && filterRoot === fleet.localRootId) {
+        return browser.sessionGroupsLoaded();
+      }
+      if (!isFleetRootConnected(filterRoot)) return true;
+      const state = fleet.catalog.sessionGroups().get(filterRoot);
+      return state ? state.loaded || state.error !== undefined : false;
+    }
+    if (fleet.localRootId !== null && !browser.sessionGroupsLoaded()) return false;
+    for (const r of fleet.roots()) {
+      if (fleet.localRootId !== null && r.rootId === fleet.localRootId) continue;
+      if (!r.connected || !r.endpoints.includes('agent')) continue;
+      const state = fleet.catalog.sessionGroups().get(r.rootId);
+      if (state && !state.loaded && state.error === undefined) return false;
+    }
+    return true;
+  });
+  const activeSessionGroupsError = computed(() => {
+    const fleet = props.fleet;
+    if (!fleet) return browser.sessionGroupsError();
+    const filterRoot = fleet.computerFilter();
+    if (filterRoot !== null) {
+      if (fleet.localRootId !== null && filterRoot === fleet.localRootId) {
+        return browser.sessionGroupsError();
+      }
+      const err = fleet.catalog.sessionGroups().get(filterRoot)?.error;
+      return err ? renderText(errorText(err, 'Could not load conversations.')) : '';
+    }
+    if (fleet.localRootId !== null && browser.sessionGroupsError()) {
+      return browser.sessionGroupsError();
+    }
+    for (const state of fleet.catalog.sessionGroups().values()) {
+      if (state.error !== undefined) {
+        return renderText(errorText(state.error, 'Could not load conversations.'));
+      }
+    }
+    return browser.sessionGroupsError();
   });
   const unifiedSidebar = computed(() => {
     const fleet = props.fleet;
@@ -803,19 +932,40 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         ...g,
         checkouts: [],
         headerComputer: null,
+        logicalGroup: g.customGroup
+          ? {
+              key: `root::${g.customGroup.id}`,
+              name: g.customGroup.name,
+              backing: [{ rootId: '', groupId: g.customGroup.id, name: g.customGroup.name }],
+              primary: { rootId: '', groupId: g.customGroup.id, name: g.customGroup.name },
+            }
+          : null,
         remoteOnly: false,
       }));
       return { groups, entriesByKey: entries };
     }
     const useFleetData = hasMultipleComputers() || fleet.localRootId === null;
+    const combinedRemoteRows = (() => {
+      if (!useFleetData) return [];
+      const baseRows = fleet.catalog.merged().rows;
+      if (!sortByGroup()) return baseRows;
+      const extraGrouped = fleet.catalog.groupedRows();
+      if (extraGrouped.length === 0) return baseRows;
+      const seen = new Set(baseRows.map((row) => remoteRowKey(row.ref)));
+      const missing = extraGrouped.filter((row) => !seen.has(remoteRowKey(row.ref)));
+      return missing.length > 0 ? [...baseRows, ...missing] : baseRows;
+    })();
     const merged = mergeMultiComputerSidebar({
       localRootId: fleet.localRootId,
       activeRootId: fleet.activeRootId(),
       roots: fleet.roots(),
       localGroups: localGroups(),
+      localCustomGroups: browser.sessionGroups(),
+      remoteSessionGroups: useFleetData ? remoteSessionGroupsMap() : undefined,
+      showEmptyUngrouped: sortByGroup() && draggingGroupedSession(),
       localSessionsById: sessionsById(),
       localWorkspaceLabel,
-      remoteRows: useFleetData ? fleet.catalog.merged().rows : [],
+      remoteRows: combinedRemoteRows,
       remoteProjectGroups: useFleetData ? fleet.catalog.groups() : [],
       repoIdentity: (rId, p) => fleet.catalog.repoIdentity(rId, p),
       computerFilter: fleet.computerFilter(),
@@ -885,46 +1035,146 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     }
     return map;
   });
+  const groupCreationCache = createSessionGroupCreationCache();
+  cleanup(() => groupCreationCache.clear());
+  const hostForRoot = async (targetRootId: string | null): Promise<Host> => {
+    const fleet = props.fleet;
+    if (
+      !fleet ||
+      targetRootId === null ||
+      targetRootId === '' ||
+      targetRootId === fleet.localRootId
+    ) {
+      return host;
+    }
+    const scopedApplication = await scopeRoot(targetRootId);
+    return createHost(scopedApplication as unknown as UiHost);
+  };
+  const isGroupTargetRootOnline = (targetRootId: string | null): boolean => {
+    const fleet = props.fleet;
+    if (!fleet || targetRootId === null || targetRootId === '') return !props.connectionLost();
+    if (fleet.localRootId !== null && targetRootId === fleet.localRootId) {
+      return !props.connectionLost();
+    }
+    return isFleetRootConnected(targetRootId);
+  };
+  const createTargetRootId = (): string | null => {
+    const fleet = props.fleet;
+    if (!fleet) return null;
+    return resolveCreateGroupTargetRoot({
+      computerFilter: fleet.computerFilter(),
+      localRootId: fleet.localRootId,
+      activeRootId: fleet.activeRootId(),
+      roots: fleet.roots(),
+    });
+  };
+  const canCreateGroup = () => {
+    const fleet = props.fleet;
+    if (!fleet) return !props.connectionLost();
+    const targetId = createTargetRootId();
+    return targetId !== null && isGroupTargetRootOnline(targetId);
+  };
+  const reportMultiHostGroupSummary = (
+    kind: 'rename' | 'delete',
+    summary: MultiHostGroupMutationSummary,
+  ) => {
+    if (summary.offlineRootNames.length > 0) {
+      toast.show({
+        id: 'workbench.session-group-offline-skipped',
+        tone: 'warning',
+        message: tr(
+          kind === 'rename'
+            ? 'Renamed on online computers. Skipped offline: {computers}.'
+            : 'Deleted on online computers. Skipped offline: {computers}.',
+          { computers: summary.offlineRootNames.join(', ') },
+        ),
+      });
+    }
+    if (summary.failed.length > 0) {
+      toast.show({
+        id: 'workbench.session-group-partial-error',
+        tone: 'danger',
+        message: tr('Updated some computers, but failed on: {computers}.', {
+          computers: summary.failed.map((item) => item.rootName).join(', '),
+        }),
+      });
+    }
+  };
+  const canDragEntry = (entry: UnifiedSessionEntry): boolean => {
+    if (entry.session.archived || entry.session.kind !== 'agent' || groupBusy()) return false;
+    if (entry.isLocal) return !props.connectionLost();
+    return !entry.mirrored && isFleetRootConnected(entry.ref.rootId);
+  };
   const resolveDropTarget = (data: SessionDropTarget): ResolvedDropTarget | null => {
     if (data.kind === 'pin') return { kind: 'pin', label: tr('Pinned') };
     if (data.kind === 'unpin') return { kind: 'unpin', label: tr('Unpin') };
     if (data.kind === 'ungroup') return { kind: 'ungroup', label: tr('Ungrouped') };
     if (data.kind === 'group') {
-      const target = browser.sessionGroups().find((item) => item.id === data.groupId);
-      return target ? { kind: 'group', groupId: target.id, label: target.name } : null;
+      const target = groupsById().get(data.groupKey);
+      return target?.logicalGroup
+        ? {
+            kind: 'group',
+            groupKey: target.key,
+            logicalGroup: target.logicalGroup,
+            label: target.name,
+          }
+        : null;
     }
     if (!sortByGroup()) return null;
     const enclosing = sessionGroupById().get(data.sessionId);
     if (!enclosing) return null;
     if (enclosing.pinned) return { kind: 'pin', label: tr('Pinned') };
-    if (enclosing.customGroup) {
+    if (enclosing.logicalGroup) {
       return {
         kind: 'group',
-        groupId: enclosing.customGroup.id,
-        label: enclosing.customGroup.name,
+        groupKey: enclosing.key,
+        logicalGroup: enclosing.logicalGroup,
+        label: enclosing.name,
       };
     }
     if (enclosing.key === 'ungrouped') return { kind: 'ungroup', label: tr('Ungrouped') };
     return null;
   };
-  const runGroupAssignment = (
-    session: AgentSession,
-    groupId: string | null,
+  const changeEntryPin = async (entry: UnifiedSessionEntry, kind: 'pin' | 'unpin') => {
+    if (entry.isLocal) {
+      await props.changeSession(
+        { kind, session: sessionActionTarget(entry.session) },
+        props.selected(),
+      );
+      return;
+    }
+    const scoped = await hostForRoot(entry.ref.rootId);
+    await performSessionAction(
+      async (method, input) =>
+        unwrapControlReceipt(method, (await scoped.control(method, input)).reply),
+      { kind, session: sessionActionTarget(entry.session) },
+    );
+    props.fleet?.catalog.refresh();
+  };
+  const runEntryGroupAssignment = (
+    entry: UnifiedSessionEntry,
+    targetGroup: LogicalSessionGroup | null,
+    expandGroupKey: string | null,
     unpinFirst: boolean,
   ) => {
     void (async () => {
       groupBusyCount.set(groupBusyCount() + 1);
       try {
-        if (unpinFirst && session.pinned) {
-          await props.changeSession(
-            { kind: 'unpin', session: sessionActionTarget(session) },
-            props.selected(),
-          );
+        if (unpinFirst && entry.session.pinned) {
+          await changeEntryPin(entry, 'unpin');
         }
-        await assignSessionToGroup(host, session.id, groupId);
-        if (groupId !== null && collapsed().has(`custom:${groupId}`)) {
+        const targetRootId = entry.ref.rootId;
+        await assignSessionToLogicalGroup({
+          targetRootId,
+          sessionId: entry.ref.sessionId,
+          targetGroup,
+          existingRootGroups: groupsByRootMap().get(targetRootId) ?? [],
+          hostForRoot: (id): Promise<GroupControlHost> => hostForRoot(id),
+          creationCache: groupCreationCache,
+        });
+        if (expandGroupKey !== null && collapsed().has(expandGroupKey)) {
           const next = new Set(collapsed());
-          next.delete(`custom:${groupId}`);
+          next.delete(expandGroupKey);
           collapsed.set(next);
         }
       } catch (reason) {
@@ -938,48 +1188,62 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       }
     })();
   };
-  const sessionDrop = createDropSession<AgentSession, SessionDropTarget>({
-    canDrop: (session, target) => {
-      if (session.archived || props.connectionLost() || groupBusy()) return false;
+  const sessionDrop = createDropSession<UnifiedSessionEntry, SessionDropTarget>({
+    canDrop: (entry, target) => {
+      if (!canDragEntry(entry)) return false;
       const resolved = resolveDropTarget(target.data);
       if (!resolved) return false;
-      if (resolved.kind === 'pin') return !session.pinned;
-      if (resolved.kind === 'unpin') return session.pinned;
+      if (resolved.kind === 'pin') return !entry.session.pinned;
+      if (resolved.kind === 'unpin') return entry.session.pinned;
       if (resolved.kind === 'group') {
-        return session.pinned || (session.groupId ?? null) !== resolved.groupId;
+        const currentGid = entry.session.groupId ?? null;
+        const alreadyInGroup =
+          currentGid !== null &&
+          resolved.logicalGroup.backing.some(
+            (b) => b.rootId === entry.ref.rootId && b.groupId === currentGid,
+          );
+        return entry.session.pinned || !alreadyInGroup;
       }
-      return session.pinned || Boolean(session.groupId);
+      return entry.session.pinned || Boolean(entry.session.groupId);
     },
     onHoverDwell: (target) => {
       const resolved = resolveDropTarget(target.data);
       if (resolved?.kind !== 'group') return false;
-      const key = `custom:${resolved.groupId}`;
+      const key = resolved.groupKey;
       if (!collapsed().has(key)) return false;
       const next = new Set(collapsed());
       next.delete(key);
       collapsed.set(next);
       return true;
     },
-    onDrop: (session, target) => {
+    onDrop: (entry, target) => {
       const resolved = resolveDropTarget(target.data);
       if (!resolved) return;
       if (resolved.kind === 'pin' || resolved.kind === 'unpin') {
-        void props.changeSession(
-          { kind: resolved.kind, session: sessionActionTarget(session) },
-          props.selected(),
-        );
+        void changeEntryPin(entry, resolved.kind).catch((reason) => {
+          toast.show({
+            id: 'workbench.session-group-error',
+            tone: 'danger',
+            message: renderText(errorText(reason, 'Could not update the conversation.')),
+          });
+        });
         return;
       }
       if (resolved.kind === 'group') {
-        runGroupAssignment(session, resolved.groupId, session.pinned);
+        runEntryGroupAssignment(
+          entry,
+          resolved.logicalGroup,
+          resolved.groupKey,
+          entry.session.pinned,
+        );
         return;
       }
-      runGroupAssignment(session, null, session.pinned);
+      runEntryGroupAssignment(entry, null, null, entry.session.pinned);
     },
   });
   effect(() => {
     const active = sessionDrop.state();
-    draggingGroupedSession.set(Boolean(active?.item.groupId));
+    draggingGroupedSession.set(Boolean(active?.item.session.groupId));
   });
   holdSidebarHover(
     () => addingProject() || Boolean(props.projectActionBusy?.()) || sessionDrop.state() !== null,
@@ -989,9 +1253,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     const target = sessionDrop.state()?.target;
     return target ? resolveDropTarget(target.data) : null;
   });
-  const hoveredCustomGroupId = () => {
+  const hoveredCustomGroupKey = () => {
     const resolved = activeResolvedDropTarget();
-    return resolved?.kind === 'group' ? resolved.groupId : null;
+    return resolved?.kind === 'group' ? resolved.groupKey : null;
   };
   const hoveredUngrouped = () => activeResolvedDropTarget()?.kind === 'ungroup';
   const renderedSessionIds = computed(() =>
@@ -1025,7 +1289,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     const items: string[] = [];
     const includeProjectsSection = showProjectsSection();
     const includeGroupsSection = showGroupsSection();
-    const hasCustomGroups = browser.sessionGroups().length > 0;
+    const hasCustomGroups = groups().some((group) => Boolean(group.customGroup));
     let projectsSectionInserted = false;
     let groupsSectionInserted = false;
     for (const group of groups()) {
@@ -1037,10 +1301,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         items.push('section:groups');
         if (
           !hasCustomGroups &&
-          browser.sessionGroupsLoaded() &&
+          allSessionGroupsLoaded() &&
           !browser.loading() &&
           !browser.error() &&
-          !browser.sessionGroupsError()
+          !activeSessionGroupsError()
         ) {
           items.push('empty:groups');
         }
@@ -1069,10 +1333,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       items.push('section:groups');
       if (
         !hasCustomGroups &&
-        browser.sessionGroupsLoaded() &&
+        allSessionGroupsLoaded() &&
         !browser.loading() &&
         !browser.error() &&
-        !browser.sessionGroupsError()
+        !activeSessionGroupsError()
       )
         items.push('empty:groups');
     }
@@ -1168,6 +1432,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   // demand (scroll-to-end or underfilled viewport) so large collapsed/capped projects never
   // stall NSH List's onLoadMore on an unchanged row count.
   effect(() => {
+    if (!sortByGroup()) return;
+    const releaseLocal = browser.acquireGroupedSessions();
+    const releaseRemote = props.fleet?.catalog.acquireGroupedSessions();
+    return () => {
+      releaseLocal();
+      releaseRemote?.();
+    };
+  });
+  effect(() => {
     const fleet = props.fleet;
     if (!fleet) return;
     fleet.catalog.setFilter(browser.filter());
@@ -1259,6 +1532,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       sidebarPreferences.isPinned('bot') ||
       botSelected() ||
       botUnread() ||
+      botOpenChoiceCount() > 0 ||
       activeBotWorkers().length > 0);
   const showAutomationsNav = () =>
     (props.openAutomations !== undefined || props.fleet?.openAutomationsOn !== undefined) &&
@@ -1274,7 +1548,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const optionalFeatures = computed<
     Array<{
       id: SidebarFeature;
-      icon: 'bot' | 'activity' | 'rooms' | 'globe';
+      icon: 'baka' | 'activity' | 'rooms' | 'globe';
       label: string;
       disabled: boolean;
       open(): void;
@@ -1284,8 +1558,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       ? [
           {
             id: 'bot' as const,
-            icon: 'bot' as const,
-            label: tr('Maka Bot'),
+            icon: 'baka' as const,
+            label: tr('Baka'),
             disabled: props.switching(),
             open: () => {
               setMoreFeaturesOpen(false);
@@ -1373,67 +1647,122 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       </If>
       <If when={roomsSwitch()}>{props.modeSwitch?.()}</If>
       <View style={{ gap: platform.idiom === 'terminal' ? 8 : 2 }}>
-        <Button
-          accessibilityLabel={tr('New conversation')}
-          ref={(node) => {
-            if (platform.idiom === 'terminal') return;
-            navigationTarget = node;
-            focusBrowser();
-          }}
-          disabled={props.switching()}
-          onPress={() => {
-            const fleet = props.fleet;
-            if (fleet) {
-              const filter = fleet.computerFilter();
-              if (
-                filter &&
-                (filter !== fleet.localRootId || fleet.activeRootId() !== fleet.localRootId)
-              ) {
-                fleet.newConversationOn(filter);
-                return;
-              }
-              const connectedRoots = fleet
-                .roots()
-                .filter((r) => r.connected && r.endpoints.includes('agent'));
-              if (filter === null && (connectedRoots.length > 1 || fleet.localRootId === null)) {
-                fleet.newConversationMulti();
-                return;
-              }
-            }
-            inputAction(props.newConversation, props.selected())();
-          }}
-          style={{
-            // On the desktop a raised control a step out of the sidebar; its ring is drawn, so
-            // its icon stays on the rows' lane.
-            ...raisedControlStyle(),
-            borderRadius: radius(8),
-            paddingHorizontal: 8,
-            height: navigationRowHeight(),
-            flexDirection: 'row',
-            gap: 8,
-            paddingVertical: 8,
-            alignItems: 'center',
-          }}
-          hoverStyle={
-            platform.idiom === 'terminal'
-              ? { backgroundColor: C.pressed }
-              : { backgroundColor: layered(C.sheet, 'quiet') }
-          }
-          activeStyle={
-            platform.idiom === 'terminal'
-              ? { backgroundColor: C.pressed }
-              : { backgroundColor: layered(C.sheet, 'press') }
-          }
-          focusStyle={
-            platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
-          }
-          disabledStyle={controlDisabledStyle}
-        >
-          <Icon name="squarePen" color={C.secondary} />
-          <Text style={{ color: navText(), fontSize: fontSizes.body }}>
-            {tr('New conversation')}
-          </Text>
-        </Button>
+        {(() => {
+          const importHovered = signal(false);
+          return (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <Button
+                accessibilityLabel={tr('New conversation')}
+                ref={(node) => {
+                  if (platform.idiom === 'terminal') return;
+                  navigationTarget = node;
+                  focusBrowser();
+                }}
+                disabled={props.switching()}
+                onPress={() => {
+                  const fleet = props.fleet;
+                  if (fleet) {
+                    const filter = fleet.computerFilter();
+                    if (
+                      filter &&
+                      (filter !== fleet.localRootId || fleet.activeRootId() !== fleet.localRootId)
+                    ) {
+                      fleet.newConversationOn(filter);
+                      return;
+                    }
+                    const connectedRoots = fleet
+                      .roots()
+                      .filter((r) => r.connected && r.endpoints.includes('agent'));
+                    if (
+                      filter === null &&
+                      (connectedRoots.length > 1 || fleet.localRootId === null)
+                    ) {
+                      fleet.newConversationMulti();
+                      return;
+                    }
+                  }
+                  inputAction(props.newConversation, props.selected())();
+                }}
+                style={{
+                  // On the desktop a raised control a step out of the sidebar; its ring is drawn, so
+                  // its icon stays on the rows' lane.
+                  ...raisedControlStyle(),
+                  flex: 1,
+                  minWidth: 0,
+                  borderRadius: radius(8),
+                  paddingHorizontal: 8,
+                  height: navigationRowHeight(),
+                  flexDirection: 'row',
+                  gap: 8,
+                  paddingVertical: 8,
+                  alignItems: 'center',
+                }}
+                hoverStyle={
+                  platform.idiom === 'terminal'
+                    ? { backgroundColor: C.pressed }
+                    : { backgroundColor: layered(C.sheet, 'quiet') }
+                }
+                activeStyle={
+                  platform.idiom === 'terminal'
+                    ? { backgroundColor: C.pressed }
+                    : { backgroundColor: layered(C.sheet, 'press') }
+                }
+                focusStyle={
+                  platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
+                }
+                disabledStyle={controlDisabledStyle}
+              >
+                <Icon name="squarePen" color={C.secondary} />
+                <Text
+                  style={[
+                    { color: navText(), fontSize: fontSizes.body, flex: 1, minWidth: 0 },
+                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                  ]}
+                >
+                  {tr('New conversation')}
+                </Text>
+              </Button>
+              <If when={Boolean(props.importConversation)}>
+                <Button
+                  testID="sidebar-import-conversation"
+                  surface="subtle"
+                  accessibilityLabel={tr('Import conversation…')}
+                  tooltip={textTooltip(() => tr('Import conversation…'))}
+                  disabled={props.switching()}
+                  onMouseEnter={() => importHovered.set(true)}
+                  onMouseLeave={() => importHovered.set(false)}
+                  onPress={() => props.importConversation?.()}
+                  style={{
+                    width: 32,
+                    height: 32,
+                    flexShrink: 0,
+                    borderRadius: radius(8),
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                  hoverStyle={
+                    platform.idiom === 'terminal'
+                      ? { backgroundColor: C.pressed }
+                      : { backgroundColor: stateLayer('quiet') }
+                  }
+                  activeStyle={
+                    platform.idiom === 'terminal'
+                      ? { backgroundColor: C.pressed }
+                      : { backgroundColor: stateLayer('press') }
+                  }
+                  focusStyle={
+                    platform.idiom === 'terminal'
+                      ? { backgroundColor: C.pressed }
+                      : quietFocusStyle()
+                  }
+                  disabledStyle={controlDisabledStyle}
+                >
+                  <Icon name="download" color={importHovered() ? C.secondary : C.muted} />
+                </Button>
+              </If>
+            </View>
+          );
+        })()}
         <If when={platform.idiom === 'terminal'}>
           <Button
             accessibilityLabel={tr('Choose workspace scope')}
@@ -1502,7 +1831,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         </Button>
         <If when={showBotNav()}>
           <Button
-            accessibilityLabel={tr('Maka Bot')}
+            accessibilityLabel={tr('Baka')}
             disabled={props.switching()}
             onPress={inputAction((origin: string | null) => openBotNav(origin), props.selected())}
             style={{
@@ -1525,18 +1854,47 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             }
             disabledStyle={controlDisabledStyle}
           >
-            <Icon name="bot" color={botSelected() ? C.text : C.secondary} filled={botSelected()} />
-            <Text style={[selectedNavText(botSelected()), { flex: 1 }]}>{tr('Maka Bot')}</Text>
-            <If when={botUnread()}>
+            <Icon name="baka" color={botSelected() ? C.text : C.secondary} filled={botSelected()} />
+            <Text style={[selectedNavText(botSelected()), { flex: 1 }]}>{tr('Baka')}</Text>
+            <If
+              when={botOpenChoiceCount() > 0}
+              else={
+                <If when={botUnread()}>
+                  <View
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: 3,
+                      backgroundColor: C.accent,
+                      flexShrink: 0,
+                    }}
+                  />
+                </If>
+              }
+            >
               <View
                 style={{
-                  width: 6,
-                  height: 6,
-                  borderRadius: 3,
-                  backgroundColor: C.accent,
+                  minWidth: 18,
+                  height: 18,
+                  paddingHorizontal: 5,
+                  borderRadius: 9,
+                  backgroundColor: C.warning,
+                  alignItems: 'center',
+                  justifyContent: 'center',
                   flexShrink: 0,
                 }}
-              />
+              >
+                <Text
+                  style={{
+                    color: C.onAction,
+                    fontSize: 11,
+                    fontWeight: fontWeights.semibold,
+                    lineHeight: 14,
+                  }}
+                >
+                  {String(botOpenChoiceCount())}
+                </Text>
+              </View>
             </If>
           </Button>
           <Each of={shownBotWorkers()} key={(worker) => worker.key}>
@@ -1618,7 +1976,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             <View style={{ height: navigationRowHeight(), paddingLeft: nestInset }}>
               <GuideLine last={() => true} height={navigationRowHeight} />
               <Button
-                accessibilityLabel={tr('{count} more in Maka Bot', { count: moreBotWorkers() })}
+                accessibilityLabel={tr('{count} more in Baka', { count: moreBotWorkers() })}
                 disabled={props.switching()}
                 onPress={inputAction(
                   (origin: string | null) => openBotNav(origin),
@@ -1963,7 +2321,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           Boolean(
             browser.error() ||
               browser.projectError() ||
-              (sortByGroup() && browser.sessionGroupsError()),
+              (sortByGroup() && activeSessionGroupsError()),
           )
         }
       >
@@ -1973,7 +2331,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           message={String(
             browser.error() ||
               browser.projectError() ||
-              (sortByGroup() ? browser.sessionGroupsError() : ''),
+              (sortByGroup() ? activeSessionGroupsError() : ''),
           )}
           action={{ label: tr('Refresh'), onPress: inputAction(refresh, null) }}
         />
@@ -1997,7 +2355,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           !choosingWorkspace() &&
           browser.filter() === 'all' &&
           Boolean(sessionDrop.state()) &&
-          !sessionDrop.state()!.item.pinned &&
+          !sessionDrop.state()!.item.session.pinned &&
           !hasPinned()
         }
       >
@@ -2083,16 +2441,51 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   Boolean(
                     browser.error() ||
                       browser.projectError() ||
-                      (sortByGroup() && browser.sessionGroupsError()),
+                      (sortByGroup() && activeSessionGroupsError()),
                   )
                 }
                 else={
                   <If when={!browser.loading()} else={<SidebarListSkeleton />}>
-                    <Text style={{ color: C.muted }}>
-                      {browser.filter() === 'archived'
-                        ? tr('No archived conversations.')
-                        : tr('No conversations yet.')}
-                    </Text>
+                    <View style={{ alignItems: 'center', gap: 10 }}>
+                      <Text style={{ color: C.muted }}>
+                        {browser.filter() === 'archived'
+                          ? tr('No archived conversations.')
+                          : tr('No conversations yet.')}
+                      </Text>
+                      <If
+                        when={browser.filter() !== 'archived' && Boolean(props.importConversation)}
+                      >
+                        <Button
+                          testID="sidebar-empty-import-conversation"
+                          surface="subtle"
+                          accessibilityLabel={tr('Import conversation…')}
+                          disabled={props.switching()}
+                          onPress={() => props.importConversation?.()}
+                          style={{
+                            ...controlStyle(),
+                            height: 32,
+                            paddingHorizontal: 12,
+                            borderRadius: radius(8),
+                            borderWidth: lineWidth(),
+                            borderColor: C.lineSoft,
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 6,
+                          }}
+                        >
+                          <Icon name="download" size={14} color={C.secondary} />
+                          <Text
+                            style={{
+                              fontSize: fontSizes.secondary,
+                              color: C.secondary,
+                              fontWeight: fontWeights.medium,
+                            }}
+                          >
+                            {tr('Import conversation…')}
+                          </Text>
+                        </Button>
+                      </If>
+                    </View>
                   </If>
                 }
               >
@@ -2103,7 +2496,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   title={String(
                     browser.error() ||
                       browser.projectError() ||
-                      (sortByGroup() ? browser.sessionGroupsError() : ''),
+                      (sortByGroup() ? activeSessionGroupsError() : ''),
                   )}
                   retry={inputAction(refresh, null)}
                   retryLabel={tr('Refresh browser')}
@@ -2315,8 +2708,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       <Button
                         accessibilityLabel={tr('New group')}
                         tooltip={textTooltip(() => tr('New group'))}
-                        disabled={props.connectionLost() || groupBusy()}
-                        onPress={() => groupDialog.set({ kind: 'create' })}
+                        disabled={!canCreateGroup() || groupBusy()}
+                        onPress={() =>
+                          groupDialog.set({ kind: 'create', targetRootId: createTargetRootId() })
+                        }
                         style={{
                           width: 32,
                           height: 28,
@@ -2486,53 +2881,80 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     );
                   }
                   if (initialGroup.customGroup) {
-                    const customId = initialGroup.customGroup.id;
+                    const customGroupKey = initialGroup.key;
                     const open = () => !collapsed().has(group().key);
                     const afterGroupsSection = () =>
                       rowIds()[rowIds().indexOf(key()) - 1] === 'section:groups';
-                    const groupUnread = () =>
-                      hasLocalSurface()
-                        ? projectUnreadSessions(group(), [
-                            ...unreadSummary().sessions,
-                            ...sessionsById().values(),
-                          ])
-                        : [];
-                    const groupRemoteUnread = (): FleetMarkReadTarget[] => {
-                      if (hasLocalSurface()) return [];
-                      const targets = remoteUnreadInGroup(group());
-                      const activeRootId = props.fleet?.activeRootId() ?? null;
-                      if (!activeRootId || !isFleetRootConnected(activeRootId)) return targets;
-                      const seen = new Set(
-                        targets.map((target) => `${target.rootId}\0${target.sessionId}`),
-                      );
-                      for (const session of projectUnreadSessions(group(), [
+                    const logicalUnreadTargets = () => {
+                      const logical = group().logicalGroup;
+                      const localCandidates = [
                         ...unreadSummary().sessions,
                         ...sessionsById().values(),
-                      ])) {
-                        const key = `${activeRootId}\0${session.id}`;
-                        if (seen.has(key)) continue;
-                        seen.add(key);
-                        targets.push({
-                          kind: 'session',
-                          rootId: activeRootId,
-                          sessionId: session.id,
+                      ];
+                      if (!logical) {
+                        return {
+                          localSessions: hasLocalSurface()
+                            ? projectUnreadSessions(group(), localCandidates)
+                            : [],
+                          remoteTargets: remoteUnreadInGroup(group()),
+                        };
+                      }
+                      const fleet = props.fleet;
+                      if (!fleet) {
+                        return collectLogicalGroupUnreadTargets({
+                          logicalGroup: logical,
+                          localRootId: '',
+                          localCandidates,
+                          remoteCandidates: [],
+                          isRootConnected: () => false,
                         });
                       }
-                      return targets;
+                      const activeRootId = fleet.activeRootId();
+                      const webActiveRows =
+                        fleet.localRootId === null && activeRootId
+                          ? localCandidates.map((session) => ({
+                              ref: {
+                                rootId: activeRootId,
+                                sessionId: session.id,
+                                kind: 'agent' as const,
+                              },
+                              session,
+                            }))
+                          : [];
+                      return collectLogicalGroupUnreadTargets({
+                        logicalGroup: logical,
+                        localRootId: fleet.localRootId,
+                        localCandidates,
+                        remoteCandidates: [
+                          ...fleet.catalog.unreadSessions(),
+                          ...fleet.catalog.merged().rows,
+                          ...fleet.catalog.groupedRows(),
+                          ...webActiveRows,
+                        ],
+                        isRootConnected: isFleetRootConnected,
+                      });
                     };
+                    const groupUnread = () => logicalUnreadTargets().localSessions;
+                    const groupRemoteUnread = (): FleetMarkReadTarget[] =>
+                      logicalUnreadTargets().remoteTargets;
                     const groupHasUnread = () => group().sessions.some((id) => unreadIds().has(id));
                     const canMarkRead = () =>
                       (Boolean(props.markSessionsRead) && groupUnread().length > 0) ||
                       (Boolean(props.fleet?.markReadTargets) && groupRemoteUnread().length > 0);
-                    const customDropHovered = () => hoveredCustomGroupId() === customId;
-                    const currentGroupObj = () =>
-                      browser.sessionGroups().find((item) => item.id === customId) ?? null;
+                    const customDropHovered = () => hoveredCustomGroupKey() === customGroupKey;
+                    const currentLogicalGroup = (): LogicalSessionGroup | null =>
+                      group().logicalGroup ?? null;
+                    const hasOnlineBacking = () => {
+                      const logical = currentLogicalGroup();
+                      if (!logical) return false;
+                      return logical.backing.some((entry) => isGroupTargetRootOnline(entry.rootId));
+                    };
                     const row = (
                       <View
                         ref={sessionDrop.registerTarget(
-                          `drop:custom:${customId}`,
-                          { kind: 'group', groupId: customId },
-                          { label: initialGroup.customGroup.name, priority: 20, clip: 'list' },
+                          `drop:custom:${customGroupKey}`,
+                          { kind: 'group', groupKey: customGroupKey },
+                          { label: initialGroup.name, priority: 20, clip: 'list' },
                         )}
                         style={{
                           flexDirection: 'row',
@@ -2594,7 +3016,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     );
                     return (
                       <ContextMenu
-                        disabled={props.switching() || props.connectionLost() || groupBusy()}
+                        disabled={
+                          props.switching() ||
+                          groupBusy() ||
+                          (!hasOnlineBacking() && !canMarkRead())
+                        }
                         offset={4}
                         margin={8}
                         popupStyle={floatingStyle()}
@@ -2606,6 +3032,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           markReadDisabled={
                             isMarkingRead() || (groupUnread().length > 0 && props.connectionLost())
                           }
+                          renameDisabled={!hasOnlineBacking()}
+                          deleteDisabled={!hasOnlineBacking()}
                           onMarkRead={() => {
                             const localTargets = groupUnread();
                             const remoteTargets = groupRemoteUnread();
@@ -2615,11 +3043,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             }
                           }}
                           onRename={() => {
-                            const target = currentGroupObj();
+                            const target = currentLogicalGroup();
                             if (target) groupDialog.set({ kind: 'rename', group: target });
                           }}
                           onDelete={() => {
-                            const target = currentGroupObj();
+                            const target = currentLogicalGroup();
                             if (!target) return;
                             groupDialog.set({ kind: 'delete', group: target });
                           }}
@@ -2713,7 +3141,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     ((Boolean(props.markSessionsRead) && groupUnread().length > 0) ||
                       (Boolean(props.fleet?.markReadTargets) && groupRemoteUnread().length > 0));
                   const hasMenu = () =>
-                    projectRow() && (canCreate() || canMarkRead() || canRename() || canRemove());
+                    projectRow() &&
+                    (canCreate() ||
+                      Boolean(props.importConversation) ||
+                      canMarkRead() ||
+                      canRename() ||
+                      canRemove());
                   const dropId = `drop:group:${group().key}`;
                   const groupDropHovered = () =>
                     isDropTargetHovered(dropId) ||
@@ -3034,6 +3467,27 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             props.fleet?.newConversationOn(remoteCheckout.rootId, remoteCheckout);
                           }
                         }}
+                        onImport={
+                          props.importConversation
+                            ? () => {
+                                const targetWorkspace = workspace();
+                                const projectPath =
+                                  group().project?.path ??
+                                  connectedCheckouts()[0]?.path ??
+                                  (targetWorkspace?.kind === 'directory'
+                                    ? targetWorkspace.path
+                                    : undefined);
+                                const rootId = group().remoteOnly
+                                  ? connectedCheckouts()[0]?.rootId
+                                  : undefined;
+                                props.importConversation?.({
+                                  cwd: projectPath,
+                                  workspacePath: projectPath,
+                                  rootId,
+                                });
+                              }
+                            : undefined
+                        }
                         onMarkRead={() => {
                           const localTargets = groupUnread();
                           const remoteTargets = groupRemoteUnread();
@@ -3077,11 +3531,18 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 const menuItems = () => {
                   if (isRemote()) {
                     const remoteEntry = entry()!;
-                    const canMoveWebActive =
-                      props.fleet?.localRootId === null &&
-                      remoteEntry.ref.rootId === props.fleet.activeRootId() &&
+                    const canGroupRemote =
+                      platform.idiom !== 'terminal' &&
+                      canActRemote() &&
+                      remoteEntry.session.kind === 'agent' &&
                       !remoteEntry.session.archived &&
                       !nestedRows().has(key());
+                    const remoteCurrentGroupId =
+                      remoteEntry.session.groupId ??
+                      (props.fleet?.localRootId === null &&
+                      remoteEntry.ref.rootId === props.fleet.activeRootId()
+                        ? (sessionsById().get(remoteEntry.session.id)?.groupId ?? null)
+                        : null);
                     return (
                       <SessionMenuItems
                         session={sessionActionTarget(remoteEntry.session)}
@@ -3104,17 +3565,22 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         }
                         markReadDisabled={isMarkingRead()}
                         onMoveToGroup={
-                          canMoveWebActive && platform.idiom !== 'terminal'
+                          canGroupRemote
                             ? () =>
                                 groupDialog.set({
                                   kind: 'move',
-                                  sessionId: remoteEntry.session.id,
-                                  currentGroupId:
-                                    sessionsById().get(remoteEntry.session.id)?.groupId ?? null,
+                                  targetRootId: remoteEntry.ref.rootId,
+                                  sessionId: remoteEntry.ref.sessionId,
+                                  currentGroupId: remoteCurrentGroupId,
                                 })
                             : undefined
                         }
-                        groupActionDisabled={props.connectionLost() || groupBusy()}
+                        onRemoveFromGroup={
+                          canGroupRemote && Boolean(remoteCurrentGroupId)
+                            ? () => runEntryGroupAssignment(remoteEntry, null, null, false)
+                            : undefined
+                        }
+                        groupActionDisabled={groupBusy()}
                       />
                     );
                   }
@@ -3148,6 +3614,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           ? () =>
                               groupDialog.set({
                                 kind: 'move',
+                                targetRootId:
+                                  entry()?.ref.rootId ?? props.fleet?.localRootId ?? null,
                                 sessionId: current.id,
                                 currentGroupId: current.groupId ?? null,
                               })
@@ -3158,7 +3626,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         !current.archived &&
                         !nestedRows().has(key()) &&
                         Boolean(current.groupId)
-                          ? () => runGroupAssignment(current, null, false)
+                          ? () => {
+                              const currentEntry = entry();
+                              if (currentEntry)
+                                runEntryGroupAssignment(currentEntry, null, null, false);
+                            }
                           : undefined
                       }
                       groupActionDisabled={props.connectionLost() || groupBusy()}
@@ -3259,7 +3731,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 const row = (
                   <View
                     ref={
-                      isRemote()
+                      isRemote() && !canActRemote()
                         ? undefined
                         : sessionDrop.registerTarget(
                             `drop:row:${key()}`,
@@ -3307,18 +3779,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     >
                       <View
                         {...sessionDrop.draggableProps(
-                          () => localSession()!,
+                          () => entry()!,
                           () => ({
                             label: session()?.title || tr('Untitled conversation'),
                             icon: 'conversation',
                             disabled:
-                              isRemote() ||
-                              !localSession() ||
-                              localSession()!.archived ||
+                              !entry() ||
+                              !canDragEntry(entry()!) ||
                               isBubble() ||
-                              browser.filter() !== 'all' ||
-                              props.connectionLost() ||
-                              groupBusy(),
+                              browser.filter() !== 'all',
                           }),
                         )}
                         style={{ flex: 1, minWidth: 0, flexDirection: 'row' }}
@@ -3352,7 +3821,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   return parentLabel
                                     ? tr('From {title}', { title: parentLabel })
                                     : botWorker()
-                                      ? tr('From {title}', { title: tr('Maka Bot') })
+                                      ? tr('From {title}', { title: tr('Baka') })
                                       : undefined;
                                 })
                           }
@@ -3377,7 +3846,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             justifyContent: 'center',
                             gap: isTwoLine() ? 2 : 0,
                             borderRadius: radius(8),
-                            opacity: sessionDrop.state()?.item.id === key() ? 0.35 : 1,
+                            opacity: sessionDrop.state()?.item.key === key() ? 0.35 : 1,
                             backgroundColor:
                               platform.idiom === 'terminal'
                                 ? highlightedId() === key()
@@ -3432,7 +3901,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               </Text>
                             </If>
                             <If when={platform.idiom !== 'terminal' && botWorker()}>
-                              <Icon name="bot" color={C.muted} />
+                              <Icon name="baka" color={C.muted} />
                             </If>
                             <If when={platform.idiom === 'terminal' && session()?.hasUnread}>
                               <Icon name="unread" color={C.accentText} />
@@ -3540,8 +4009,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               {session() && branchCaption(session()!)
                                 ? `${branchCaption(session()!)} · `
                                 : ''}
-                              {session()?.workspace.path.split('/').filter(Boolean).at(-1) ||
-                                session()?.workspace.path}
+                              {session()?.workspace.path
+                                ? pathBasename(session()!.workspace.path)
+                                : undefined}
                             </Text>
                           </If>
                         </Button>
@@ -3854,39 +4324,125 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           const dialog = item();
           const closeDialog = () => groupDialog.set(null);
           if (dialog.kind === 'create') {
+            const targetId = dialog.targetRootId;
             return (
               <SessionGroupCreateDialog
-                blocked={() => props.connectionLost() || groupBusy()}
+                existingGroups={() => {
+                  const hostGroups = groupsByRootMap().get(targetId ?? '') ?? [];
+                  if (props.fleet && props.fleet.computerFilter() === null) {
+                    return [
+                      ...hostGroups,
+                      ...availableLogicalGroups().map((g) => ({ id: g.key, name: g.name })),
+                    ];
+                  }
+                  return hostGroups;
+                }}
+                onCreate={async (trimmedName) => {
+                  const targetHost = await hostForRoot(targetId);
+                  return createSessionGroup(targetHost, trimmedName);
+                }}
+                blocked={() => !isGroupTargetRootOnline(targetId) || groupBusy()}
                 close={closeDialog}
               />
             );
           }
           if (dialog.kind === 'rename') {
+            const logical = dialog.group;
             return (
               <SessionGroupRenameDialog
-                group={dialog.group}
-                blocked={() => props.connectionLost() || groupBusy()}
+                group={{ id: logical.primary.groupId, name: logical.name }}
+                onRename={
+                  props.fleet
+                    ? async (trimmedName) => {
+                        const summary = await renameLogicalSessionGroup({
+                          group: logical,
+                          rawName: trimmedName,
+                          roots: props.fleet!.roots(),
+                          groupsByRoot: groupsByRootMap(),
+                          hostForRoot: (id): Promise<GroupControlHost> => hostForRoot(id),
+                        });
+                        for (const id of summary.updatedRootIds)
+                          groupCreationCache.invalidateRoot(id);
+                        reportMultiHostGroupSummary('rename', summary);
+                      }
+                    : undefined
+                }
+                existingGroups={props.fleet ? undefined : () => groupsByRootMap().get('') ?? []}
+                blocked={() => groupBusy()}
                 close={closeDialog}
               />
             );
           }
           if (dialog.kind === 'delete') {
+            const logical = dialog.group;
             return (
               <SessionGroupDeleteDialog
-                group={dialog.group}
-                blocked={() => props.connectionLost() || groupBusy()}
+                group={{ id: logical.primary.groupId, name: logical.name }}
+                onDelete={
+                  props.fleet
+                    ? async () => {
+                        const summary = await deleteLogicalSessionGroup({
+                          group: logical,
+                          roots: props.fleet!.roots(),
+                          hostForRoot: (id): Promise<GroupControlHost> => hostForRoot(id),
+                        });
+                        for (const id of summary.updatedRootIds)
+                          groupCreationCache.invalidateRoot(id);
+                        reportMultiHostGroupSummary('delete', summary);
+                      }
+                    : undefined
+                }
+                blocked={() => groupBusy()}
                 close={closeDialog}
               />
             );
           }
+          const targetId = dialog.targetRootId ?? '';
+          const moveLogicalGroups = () => availableLogicalGroups();
+          const currentLogicalKey = () => {
+            if (dialog.currentGroupId === null) return null;
+            const match = moveLogicalGroups().find((g) =>
+              g.backing.some((b) => b.rootId === targetId && b.groupId === dialog.currentGroupId),
+            );
+            return match?.key ?? dialog.currentGroupId;
+          };
           return (
             <SessionMoveToGroupDialog
               sessionId={dialog.sessionId}
-              currentGroupId={dialog.currentGroupId}
-              groups={() => browser.sessionGroups()}
-              groupsLoaded={() => browser.sessionGroupsLoaded()}
-              groupsError={() => browser.sessionGroupsError()}
-              blocked={() => props.connectionLost() || groupBusy()}
+              currentGroupId={currentLogicalKey()}
+              groups={() => moveLogicalGroups().map((g) => ({ id: g.key, name: g.name }))}
+              existingTargetHostGroups={() => groupsByRootMap().get(targetId) ?? []}
+              onAssign={async (selectedKey) => {
+                const targetLogical =
+                  selectedKey === null
+                    ? null
+                    : (moveLogicalGroups().find((g) => g.key === selectedKey) ?? null);
+                await assignSessionToLogicalGroup({
+                  targetRootId: targetId,
+                  sessionId: dialog.sessionId,
+                  targetGroup: targetLogical,
+                  existingRootGroups: groupsByRootMap().get(targetId) ?? [],
+                  hostForRoot: (id): Promise<GroupControlHost> => hostForRoot(id),
+                  creationCache: groupCreationCache,
+                });
+              }}
+              onCreateAndAssign={async (trimmedName) => {
+                const targetHost = await hostForRoot(targetId);
+                const created = await createSessionGroup(targetHost, trimmedName);
+                await assignSessionToLogicalGroup({
+                  targetRootId: targetId,
+                  sessionId: dialog.sessionId,
+                  targetGroup: {
+                    name: created.name,
+                    backing: [{ rootId: targetId, groupId: created.id, name: created.name }],
+                  },
+                  existingRootGroups: groupsByRootMap().get(targetId) ?? [],
+                  hostForRoot: () => targetHost,
+                });
+              }}
+              groupsLoaded={() => allSessionGroupsLoaded()}
+              groupsError={() => activeSessionGroupsError()}
+              blocked={() => !isGroupTargetRootOnline(dialog.targetRootId) || groupBusy()}
               close={closeDialog}
             />
           );

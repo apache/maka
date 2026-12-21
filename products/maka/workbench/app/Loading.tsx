@@ -43,7 +43,15 @@ import {
 } from './agentLoader';
 import { STREAM_TOKENS, subscribeStreamFrame } from './streamPacing';
 import { StreamText } from './StreamText';
-import { durations, easeOut, C, captionTextStyle, radius } from './ui';
+import {
+  durations,
+  easeOut,
+  C,
+  captionTextStyle,
+  DISCLOSURE_GAP,
+  DISCLOSURE_LEADING_SLOT,
+  radius,
+} from './ui';
 import { Icon } from './Icon';
 
 export function LoadingIndicator(props: { label?: string; size?: number; color?: string }) {
@@ -689,7 +697,7 @@ function WaitIndicatorBody(props: {
       style={{
         flexDirection: 'row',
         alignItems: 'center',
-        gap: 8,
+        gap: DISCLOSURE_GAP,
         ...(props.style ?? {}),
         opacity,
         transform: [{ scale }],
@@ -699,7 +707,26 @@ function WaitIndicatorBody(props: {
         when={platform.idiom === 'terminal'}
         else={
           <>
-            <AgentLoader state={props.state} labelSize={props.labelSize} surface={props.surface} />
+            <View
+              style={{
+                width: DISCLOSURE_LEADING_SLOT,
+                height: DISCLOSURE_LEADING_SLOT,
+                flexShrink: 0,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <AgentLoader
+                state={props.state}
+                size={Math.min(
+                  DISCLOSURE_LEADING_SLOT,
+                  Math.round(props.labelSize * LOADER_TOKENS.sizeRatio),
+                )}
+                labelSize={props.labelSize}
+                nudgeY={0}
+                surface={props.surface}
+              />
+            </View>
             <If
               when={props.state() === 'thinking' || props.state() === 'working'}
               else={

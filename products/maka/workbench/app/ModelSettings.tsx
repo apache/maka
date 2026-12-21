@@ -38,6 +38,7 @@ import {
   type JSX,
 } from 'nsh';
 import { TitleBar } from 'nsh/base';
+import { supportsDictation } from './dictationPreferences';
 import type {
   UiContext,
   UiContributionRef,
@@ -101,6 +102,7 @@ import {
 
 const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> = {
   general: 'settings',
+  dictation: 'mic',
   connections: 'cpu',
   memory: 'thinking',
   roles: 'bot',
@@ -155,6 +157,9 @@ export function ModelSettings(props: {
           (localTarget ||
             (item.id !== 'remote-access' && item.id !== 'system-permissions') ||
             !sameValue(item.instance.instance, props.context.instance)) &&
+          (item.id !== 'dictation' ||
+            !sameValue(item.instance.instance, props.context.instance) ||
+            supportsDictation()) &&
           (item.id !== 'system-permissions' ||
             !sameValue(item.instance.instance, props.context.instance) ||
             (platform.os === 'macos' && platform.idiom !== 'terminal')),
@@ -243,6 +248,8 @@ export function ModelSettings(props: {
   const anchor = signal<AnchorRequest | null>(null);
   const highlight = (id: string) => anchor.set({ id, finish: () => anchor.set(null) });
   const setAnchorHighlight = (id: string | null) => (id ? highlight(id) : anchor.set(null));
+  const initialAnchor = props.input.page?.split('#')[1];
+  if (initialAnchor) highlight(initialAnchor);
   const resultNodes = new Map<string, ViewRef>();
   const catalog = computed(() =>
     pages().flatMap((item) => {

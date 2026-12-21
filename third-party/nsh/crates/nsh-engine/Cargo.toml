@@ -86,7 +86,8 @@ windows = { workspace = true, optional = true, features = ["Win32_Graphics_Direc
 nsh-core = { workspace = true, features = ["shader"] }
 # The typed API check reads the crate's public API.
 syn = { workspace = true, features = ["visit"] }
-nsh-base = { workspace = true, features = ["editor", "highlight", "plot", "rich-editor", "term"] }
+# Every part, for the host profile's tests.
+nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "plot", "rich-editor", "term"] }
 # The host's shared data in `nativeModule`'s tests.
 tokio = { workspace = true, features = ["sync"] }
 nsh-bundler = { workspace = true, features = ["bundle"] }
@@ -102,3 +103,7 @@ tokio-tungstenite.workspace = true
 [[test]]
 name = "engine"
 required-features = ["js"]
+
+# Apple: a layer the GPU views' bench shows frames on from the render thread.
+[target.'cfg(target_vendor = "apple")'.dev-dependencies]
+objc2-quartz-core.workspace = true

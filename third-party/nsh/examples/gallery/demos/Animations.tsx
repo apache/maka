@@ -1,8 +1,8 @@
-import { type Bounds, Canvas, type CanvasRenderingContext2D, cleanup, computed, type JSX, Scroll, signal, Text, View, type ViewRef } from "nsh";
+import { type Bounds, Canvas, type CanvasRenderingContext2D, cleanup, computed, Image, type JSX, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { Animated, type AnimatedNode, type CompositeAnimation, createAnimatedValue, createMotion, Easing, LayoutAnimation, type LayoutAnimationConfig, type MotionName, type MotionPreset, type MotionSpec, motions } from "nsh";
 import { Button as BaseButton, Tab, Tabs } from "nsh/base";
 import { Icon } from "../icons";
-import { alpha, Badge, Button, Caption, Card, colors, DemoPage, finish, isDark, Legend, mono, type Palette, radius, Segmented, tabPress, TERMINAL_GAP, terminal, tints } from "../ui";
+import { alpha, Badge, Button, Caption, Card, colors, DemoPage, emptySurface, finish, isDark, Legend, mono, type Palette, type PhotoName, photoUrl, radius, Segmented, tabPress, TERMINAL_GAP, terminal, tints } from "../ui";
 
 /** The tones of the demos' dots and tiles (call in a reactive scope). */
 const tones = () => [colors.accent, colors.info, colors.warn, colors.danger, colors.up];
@@ -1355,49 +1355,111 @@ function ScopedLayout() {
   );
 }
 
-/** A tile of a grid opening as a large view and going back
- * (`sharedElement`): the view that comes starts where its pair showed. */
+/** A photo of a grid opening as a large view and going back: the tile is a
+ * card (`sharedBounds`) holding its photo (`sharedElement`), so the photo
+ * flies as one picture, the card's bounds and corners move with it, and the
+ * caption crossfades. How the content follows the moving card is
+ * `sharedResize`: laid out at both ends (the default), clipped, or scaled. */
 function SharedElements() {
   const open = signal<number | null>(null);
+  const resize = signal<"layout" | "clip" | "scale">("layout");
   const spring = { type: "spring", stiffness: 380, damping: 39 } as const;
+  const photos: { name: PhotoName; caption: string }[] = [
+    { name: "liftoff", caption: "Liftoff" },
+    { name: "moon", caption: "Moon" },
+    { name: "sunrise", caption: "Sunrise" },
+    { name: "booster", caption: "Booster" },
+  ];
+  const notes = {
+    layout: "The content moves from one layout to the other",
+    clip: "The content is clipped to the moving card",
+    scale: "The content scales with the moving card",
+  } as const;
+  // Both ends show the photo at the same URL: the large view decodes the
+  // bytes its tile already loaded, so even the first open flies with the
+  // photo rather than an empty frame.
   const tile = (id: number, large: boolean) => (
     <View
       testID={large ? "shared-large" : `shared-tile-${id}`}
-      sharedElement={`tile-${id}`}
+      sharedBounds={`tile-${id}`}
       sharedTransition={spring}
+      sharedResize={resize()}
       onPress={() => open.set(large ? null : id)}
       style={{
-        height: large ? 160 : 64,
-        flexGrow: 1,
-        flexBasis: large ? undefined : 0,
-        borderRadius: large ? 16 : 12,
+        flex: 1,
+        borderRadius: large ? 16 : 10,
         borderCurve: "continuous",
-        padding: 10,
-        ...toneFill(tones()[id % tones().length]),
+        overflow: "hidden",
+        justifyContent: "flex-end",
+        padding: large ? 14 : 6,
+        backgroundColor: colors.raised,
       }}
     >
-      <Text style={{ fontSize: large ? 22 : 13, fontWeight: "700", color: onTone() }}>{`Photo ${id}`}</Text>
+      <Image sharedElement={`tile-photo-${id}`} sharedTransition={spring} src={photoUrl(photos[id].name)} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, objectFit: "cover" }} />
+      <View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundImage: "linear-gradient(0deg, rgba(0,0,0,0.55) 0%, rgba(0,0,0,0) 70%)" }} />
+      <Text style={{ fontSize: large ? 22 : 11, fontWeight: "700", color: "#ffffff" }}>{photos[id].caption}</Text>
+      {large ? <Text style={{ fontSize: 13, color: "rgba(255,255,255,0.86)" }}>Tap to close</Text> : null}
     </View>
   );
   // Each tile keeps its own slot: opening one leaves the others where
-  // they are, instead of re-rendering the row and nudging them.
+  // they are, instead of re-rendering the row and nudging them. The slot
+  // takes its share of the row and a frame in it the 2:1 shape from that
+  // width (on the flexed slot itself, the height would follow the tile's
+  // content instead of `aspectRatio`).
   const slot = (id: number) => {
     const shown = computed(() => open() !== id);
-    return <View style={{ height: 64, flexGrow: 1, flexBasis: 0, flexDirection: "row" }}>{shown() ? tile(id, false) : null}</View>;
+    return (
+      <View style={{ flexGrow: 1, flexBasis: 0 }}>
+        <View style={{ aspectRatio: 2, flexDirection: "row" }}>{shown() ? tile(id, false) : null}</View>
+      </View>
+    );
   };
   return (
-    <Card icon="mobile" title="Shared element" subtitle="A tile opens into the large view and goes back" right={<Badge label="sharedElement" tone="accent" />}>
-      <View style={{ height: 160 }}>
-        {open() === null ? (
-          <View style={{ flex: 1, borderRadius: 16, borderWidth: 1, borderStyle: "dashed", borderColor: colors.border, alignItems: "center", justifyContent: "center" }}>
-            <Text style={{ fontSize: 13, color: colors.muted }}>Tap a photo</Text>
-          </View>
-        ) : (
-          <View style={{ flex: 1, flexDirection: "row" }}>{tile(open()!, true)}</View>
-        )}
+    <Card icon="mobile" title="Shared element" subtitle="A photo opens into the large view and goes back" right={<Badge label="sharedBounds + sharedElement" tone="accent" />}>
+      <Segmented
+        size="small"
+        options={[
+          { value: "layout", label: "Layout" },
+          { value: "clip", label: "Clip" },
+          { value: "scale", label: "Scale" },
+        ]}
+        value={resize()}
+        onChange={(v) => resize.set(v)}
+      />
+      <View style={{ aspectRatio: 2, flexDirection: "row" }}>
+        <SharedStage id="shared-stage" empty={open() === null} label="Tap a photo" />
+        {open() === null ? null : tile(open()!, true)}
       </View>
-      <View style={{ flexDirection: "row", gap: 8 }}>{[1, 2, 3, 4].map(slot)}</View>
+      <View style={{ flexDirection: "row", gap: 8 }}>{[0, 1, 2, 3].map(slot)}</View>
+      <Caption label={notes[resize()]} note={`sharedResize="${resize()}"`} />
     </Card>
+  );
+}
+
+/** Where a large view opens: a dashed outline with a hint that fades out
+ * as the view opens over it and back in as it goes. */
+function SharedStage(props: { id: string; empty: boolean; label: string }) {
+  return (
+    <View
+      testID={props.id}
+      accessibilityElementsHidden={!props.empty}
+      style={{
+        position: "absolute",
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        ...emptySurface(),
+        borderRadius: 16,
+        alignItems: "center",
+        justifyContent: "center",
+        opacity: props.empty ? 1 : 0,
+        transitionProperty: "opacity",
+        transitionDuration: 220,
+      }}
+    >
+      <Text style={{ fontSize: 13, color: colors.muted }}>{props.label}</Text>
+    </View>
   );
 }
 
@@ -1446,6 +1508,70 @@ function SharedBounds() {
   );
 }
 
+/** The same photos in two rows, each row a scope of its own
+ * (`sharedScope`): both rows key a photo alike, and it opens out of the
+ * row it was tapped in and goes back into that one. */
+function SharedScopes() {
+  const open = signal<{ scope: string; name: PhotoName } | null>(null);
+  const spring = { type: "spring", stiffness: 380, damping: 39 } as const;
+  const rows: { scope: string; label: string; names: PhotoName[] }[] = [
+    { scope: "recent", label: "Recent", names: ["liftoff", "moon", "booster", "arc"] },
+    { scope: "favorites", label: "Favorites", names: ["moon", "arc", "sunrise", "liftoff"] },
+  ];
+  const label = () => rows.find((r) => r.scope === open()?.scope)?.label ?? "";
+  const photo = (scope: string, name: PhotoName, large: boolean) => (
+    <View
+      testID={large ? "scope-large" : `scope-${scope}-${name}`}
+      sharedElement={`photo-${name}`}
+      sharedTransition={spring}
+      onPress={() => open.set(large ? null : { scope, name })}
+      style={{
+        height: large ? 160 : 56,
+        flexGrow: 1,
+        flexBasis: large ? undefined : 0,
+        borderRadius: large ? 16 : 10,
+        borderCurve: "continuous",
+        overflow: "hidden",
+        backgroundColor: colors.raised,
+      }}
+    >
+      {/* One URL at both ends, as in the shared element demo. */}
+      <Image src={photoUrl(name)} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, objectFit: "cover" }} />
+      {/* Part of the large photo, so it moves with it from the tile.
+          Over the photo in either scheme: a scrim, as a photo's caption. */}
+      {large ? (
+        <View style={{ position: "absolute", left: 10, top: 10, height: 22, paddingHorizontal: 9, borderRadius: 11, justifyContent: "center", backgroundColor: alpha("#000000", 0.5) }}>
+          <Text style={{ fontSize: 12, fontWeight: "600", color: "#ffffff" }}>{`From ${label()}`}</Text>
+        </View>
+      ) : null}
+    </View>
+  );
+  // Each photo keeps its own slot, as in the shared element demo.
+  const slot = (scope: string, name: PhotoName) => {
+    const shown = computed(() => open()?.scope !== scope || open()?.name !== name);
+    return <View style={{ height: 56, flexGrow: 1, flexBasis: 0, flexDirection: "row" }}>{shown() ? photo(scope, name, false) : null}</View>;
+  };
+  return (
+    <Card icon="mobile" title="Shared scope" subtitle="The same photo opens out of the row you tap" right={<Badge label="sharedScope" tone="accent" />}>
+      <View style={{ height: 160 }}>
+        <SharedStage id="scope-stage" empty={open() === null} label="Tap a photo in either row" />
+        {open() === null ? null : (
+          // The large view takes the scope of the row it opened from.
+          <View sharedScope={open()!.scope} style={{ flex: 1, flexDirection: "row" }}>
+            {photo(open()!.scope, open()!.name, true)}
+          </View>
+        )}
+      </View>
+      {rows.map((row) => (
+        <View sharedScope={row.scope} style={{ gap: 6 }}>
+          <Caption label={row.label} note={`sharedScope="${row.scope}"`} />
+          <View style={{ flexDirection: "row", gap: 8 }}>{row.names.map((name) => slot(row.scope, name))}</View>
+        </View>
+      ))}
+    </Card>
+  );
+}
+
 export function Animations() {
-  return <DemoPage cards={[Hero, MotionPresets, StaggeredEntrance, Keyframes, Aurora, EasingPlot, EasingRace, Composition, Springs, Interpolations, HidingHeader, BoundedDrag, Layout, ScopedLayout, SharedElements, SharedBounds]} />;
+  return <DemoPage cards={[Hero, MotionPresets, StaggeredEntrance, Keyframes, Aurora, EasingPlot, EasingRace, Composition, Springs, Interpolations, HidingHeader, BoundedDrag, Layout, ScopedLayout, SharedElements, SharedBounds, SharedScopes]} />;
 }

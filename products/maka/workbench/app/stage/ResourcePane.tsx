@@ -23,6 +23,7 @@ import {
   fontScale,
   inputAction,
   keymap,
+  platform,
   Scroll,
   signal,
   Text,
@@ -49,7 +50,7 @@ import { ReviewBatchBar, SymbolLocationsDrawer } from '../ReviewComposer';
 import { basenameLabel } from '../reviewState';
 import { StageLaunchpad } from '../StageLaunchpad';
 import { Terminal } from '../Terminal';
-import { AgentTerminals, PersonalTerminals } from '../Terminals';
+import { AgentTerminals, PersonalTerminals, TerminalCloseConfirmDialog } from '../Terminals';
 import {
   Button,
   bodyTextStyle,
@@ -70,6 +71,7 @@ import {
 } from '../ui';
 import { WorkspaceFiles } from '../WorkspaceFiles';
 import type { WorkspaceFileTarget } from '../workspaceFileState';
+import { isLaunchpadWorkspaceAllowed } from './launchpadCore';
 import type { Resources, StageSectionTab } from './resources';
 
 /** Bind Stage plugin shortcuts once for any host surface (Conversations or Rooms). */
@@ -79,22 +81,35 @@ export function bindStageShortcuts(
         stages(): readonly import('../../../../../packages/plugin-sdk/src/index.js').UiContributionRef[];
       }
     | undefined,
-  resources: Pick<Resources, 'openPluginStage'>,
+  resources: Pick<Resources, 'openPluginStage' | 'toggleTerminal'>,
   options?: { active?: () => boolean; sessionId?: () => string | null },
 ) {
   effect(() => {
-    if (!runtime) return;
     const bindings: (() => void)[] = [];
-    for (const item of runtime.stages()) {
-      if (item.declaration.kind === 'stage' && item.declaration.shortcut) {
-        bindings.push(
-          keymap.bind(item.declaration.shortcut, () => {
-            if (options?.active && !options.active()) return;
-            const sid = options?.sessionId ? options.sessionId() : undefined;
-            if (options?.sessionId && !sid) return;
-            resources.openPluginStage(item, sid ? { sessionId: sid } : undefined);
-          }),
-        );
+    bindings.push(
+      keymap.bind(
+        'ctrl+`',
+        () => {
+          if (options?.active && !options.active()) return;
+          const sid = options?.sessionId ? options.sessionId() : null;
+          if (!sid) return;
+          resources.toggleTerminal(sid);
+        },
+        { when: 'always', overFocused: true },
+      ),
+    );
+    if (runtime) {
+      for (const item of runtime.stages()) {
+        if (item.declaration.kind === 'stage' && item.declaration.shortcut) {
+          bindings.push(
+            keymap.bind(item.declaration.shortcut, () => {
+              if (options?.active && !options.active()) return;
+              const sid = options?.sessionId ? options.sessionId() : undefined;
+              if (options?.sessionId && !sid) return;
+              resources.openPluginStage(item, sid ? { sessionId: sid } : undefined);
+            }),
+          );
+        }
       }
     }
     cleanup(() => {
@@ -162,8 +177,31 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
         { when: 'notEditing' },
       ),
     );
-    cleanup(keymap.bind('mod+[', () => resources.goBack()));
-    cleanup(keymap.bind('mod+]', () => resources.goForward()));
+    const historyOptions = platform.os === 'macos' ? undefined : ({ when: 'notEditing' } as const);
+    cleanup(keymap.bind('mod+[', () => resources.goBack(), historyOptions));
+    cleanup(keymap.bind('mod+]', () => resources.goForward(), historyOptions));
+  });
+
+  const canCloseActiveWithShortcut = platform.os !== 'web' && platform.idiom !== 'terminal';
+  const closeTabTooltip = (name: () => string, active: () => boolean) =>
+    textTooltip(() => {
+      const label = tr('Close {name}', { name: name() });
+      return canCloseActiveWithShortcut && active() ? shortcut(label, 'mod+w') : label;
+    }, 'bottom');
+
+  effect(() => {
+    if (
+      !canCloseActiveWithShortcut ||
+      !resources.shown() ||
+      resources.blocked() ||
+      hasOpenModalSurface(!props.docked) ||
+      resources.imageViewer() !== null ||
+      resources.overlays().length > 0
+    )
+      return;
+    // Keep default `overFocused: false` so a focused Terminal on Windows/Linux retains `Ctrl+W`
+    // via its own `for_focus` binding instead of closing the tab.
+    return keymap.bind('mod+w', () => resources.closeActive(closeTarget), { when: 'always' });
   });
 
   effect(() => {
@@ -478,10 +516,34 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                             >
                               {meta().label}
                             </Text>
+                            <If
+                              when={
+                                sec() === 'terminals' &&
+                                !selected() &&
+                                resources.terminals.attention() !== null
+                              }
+                            >
+                              <View
+                                testID="terminal-tab-attention-dot"
+                                style={{
+                                  width: 6,
+                                  height: 6,
+                                  borderRadius: 3,
+                                  flexShrink: 0,
+                                  backgroundColor:
+                                    resources.terminals.attention() === 'danger'
+                                      ? C.danger
+                                      : resources.terminals.attention() === 'success'
+                                        ? C.success
+                                        : C.accent,
+                                }}
+                              />
+                            </If>
                           </Button>
                         </View>
                         <Button
                           accessibilityLabel={tr('Close {name}', { name: meta().label })}
+                          tooltip={closeTabTooltip(() => meta().label, selected)}
                           onPress={inputAction(resources.closeSection, {
                             sessionId,
                             section: sec(),
@@ -633,10 +695,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                           accessibilityLabel={tr('Close {name}', {
                             name: tab().title,
                           })}
-                          tooltip={textTooltip(
-                            () => tr('Close {name}', { name: tab().title }),
-                            'bottom',
-                          )}
+                          tooltip={closeTabTooltip(() => tab().title, selected)}
                           style={{
                             width: 22,
                             height: 22,
@@ -770,6 +829,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
       <If when={resources.active() === 'launchpad'}>
         <StageLaunchpad
           sessionId={sessionId}
+          hideWorkspaceTools={resources.hideWorkspaceTools(sessionId)}
           reviewStore={resources.reviewStore}
           openTerminals={showTerminals('terminals')}
           openAgentTerminals={showTerminals('agent-terminals')}
@@ -817,27 +877,86 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
         </View>
       </If>
 
-      <If when={personal() || agent()}>
-        <View testID="terminal-page" style={{ flex: 1, minHeight: 0, padding: 8, gap: 4 }}>
-          <If when={personal()}>
-            <PersonalTerminals
-              model={resources.terminals}
-              cwd={resources.directory()}
-              open={resources.showTerminal}
-            />
-          </If>
-          <If when={agent() && !terminal()}>
+      {/* Personal Terminal workspace: kept mounted across Stage tab switches for zero flicker */}
+      <If when={resources.openSections().includes('terminals')}>
+        <View
+          testID="terminal-page"
+          style={{
+            flex: 1,
+            minHeight: 0,
+            padding: 8,
+            display: personal() ? 'flex' : 'none',
+          }}
+        >
+          <PersonalTerminals
+            model={resources.terminals}
+            cwd={resources.directory()}
+            active={personal}
+            openFile={(target, cwd, line, column) => {
+              if (sessionId !== null) {
+                resources.openTerminalFile(sessionId, target, cwd, line, column);
+              }
+            }}
+            askAgent={
+              sessionId !== null && resources.canPrompt()
+                ? (quote) => {
+                    resources.deliverPrompt(sessionId, { quotes: [quote] }, 'insert');
+                  }
+                : undefined
+            }
+          />
+        </View>
+      </If>
+
+      <TerminalCloseConfirmDialog model={resources.terminals} />
+
+      {/* Agent Commands inventory & live output viewer */}
+      <If when={agent()}>
+        <View testID="agent-terminal-page" style={{ flex: 1, minHeight: 0, padding: 8, gap: 4 }}>
+          <If when={!terminal() || !terminal()!.agentOwned()}>
             <AgentTerminals
               model={resources.terminals}
               running={resources.runningAgentTerminals()}
               finished={resources.finishedAgentTerminals()}
               open={resources.showTerminal}
+              openShellInDir={
+                sessionId !== null ? (cwd) => resources.openShellInDir(sessionId, cwd) : undefined
+              }
             />
           </If>
-          <Each of={terminal() ? [terminal()!] : []} key={(model) => model.target.ref}>
+          <Each
+            of={terminal() && terminal()!.agentOwned() ? [terminal()!] : []}
+            key={(model) => model.target.ref}
+          >
             {(item) => {
               const model = item();
-              return <Terminal model={model} back={resources.terminals.clearAgent} />;
+              return (
+                <Terminal
+                  model={model}
+                  back={resources.terminals.clearAgent}
+                  actions={{
+                    fontSize: resources.terminals.fontSize,
+                    optionAsAlt: resources.terminals.optionAsAlt,
+                    zoomIn: resources.terminals.zoomIn,
+                    zoomOut: resources.terminals.zoomOut,
+                    resetZoom: resources.terminals.resetZoom,
+                    split: () => {},
+                    newTab: () => {},
+                    closePane: resources.terminals.clearAgent,
+                    openFile: (target, cwd, line, column) => {
+                      if (sessionId !== null) {
+                        resources.openTerminalFile(sessionId, target, cwd, line, column);
+                      }
+                    },
+                    askAgent:
+                      sessionId !== null && resources.canPrompt()
+                        ? (quote) => {
+                            resources.deliverPrompt(sessionId, { quotes: [quote] }, 'insert');
+                          }
+                        : undefined,
+                  }}
+                />
+              );
             }}
           </Each>
         </View>
@@ -854,7 +973,13 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               <View style={{ flex: 1, minHeight: 0 }}>
                 {rt.renderStage(current.contribution, {
                   sessionId: tabSessionId,
-                  workspaceDirectory: resources.directory,
+                  workspaceDirectory: () =>
+                    resources.hideWorkspaceTools(tabSessionId) ? undefined : resources.directory(),
+                  workspaceAvailable: () =>
+                    isLaunchpadWorkspaceAllowed(
+                      tabSessionId,
+                      resources.hideWorkspaceTools(tabSessionId),
+                    ),
                   tabKey: current.tabKey,
                   params: current.params,
                   active: () => resources.shown() && resources.active() === current.instance,
@@ -941,6 +1066,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                   navigation={resources.fileNavigation(current.model.target, current.sessionId)}
                   canAsk={resources.canPrompt}
                   selectionAsk={{
+                    insideDialog: !props.docked,
                     mode: () => resources.selectionAskMode(current.sessionId, current.instance),
                     get viewChat() {
                       return resources.fullscreen()

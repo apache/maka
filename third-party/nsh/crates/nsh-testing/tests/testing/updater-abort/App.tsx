@@ -1,11 +1,10 @@
 import { mount, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
-import { downloadUpdate } from "nsh/updater";
+import { downloadUpdate, restartToPackage } from "nsh/updater";
 
-/** What `downloadUpdate` with `options` came to. */
-function downloaded(options: Parameters<typeof downloadUpdate>[1]) {
+function outcome(operation: Promise<void>) {
   const shown = signal("waiting");
-  downloadUpdate(null, options).then(
+  operation.then(
     () => shown.set("resolved"),
     (e: Error & { code?: string }) => shown.set(`${e.name} ${e.code}`),
   );
@@ -14,13 +13,15 @@ function downloaded(options: Parameters<typeof downloadUpdate>[1]) {
 
 function App() {
   // An aborted signal rejects before anything else.
-  const aborted = downloaded({ signal: AbortSignal.abort() });
+  const aborted = outcome(downloadUpdate(null, { signal: AbortSignal.abort() }));
   // A live one is listened to; no update was found, so the call rejects as without it.
-  const live = downloaded({ signal: new AbortController().signal });
+  const live = outcome(downloadUpdate(null, { signal: new AbortController().signal }));
+  const restart = outcome(restartToPackage());
   return (
     <View>
       <Text>{`aborted: ${aborted()}`}</Text>
       <Text>{`live: ${live()}`}</Text>
+      <Text>{`restart: ${restart()}`}</Text>
     </View>
   );
 }

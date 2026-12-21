@@ -71,7 +71,7 @@ export function Palette(props: {
   const matches = computed(() => {
     const needle = query().toLowerCase().trim();
     return props.commands.filter((entry) =>
-      `${entry.title} ${entry.detail ?? ''}`.toLowerCase().includes(needle),
+      `${entry.title} ${entry.detail ?? ''} /${entry.trigger ?? ''}`.toLowerCase().includes(needle),
     );
   });
   const index = () => Math.min(selected(), Math.max(0, matches().length - 1));

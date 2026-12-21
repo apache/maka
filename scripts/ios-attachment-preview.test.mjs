@@ -191,6 +191,13 @@ test('chat links keep workspace files in the source session and web links in the
   assert.deepEqual(web, ['tel:12345', 'https://example.org/movie.mp4']);
   assert.equal(currentDeepLink().rootId, 'root');
   assert.equal(currentDeepLink().sessionId, 'other');
+  const uri = 'maka://room-invite/example';
+  open(uri);
+  assert.deepEqual(currentDeepLink(), { target: 'roomInvite', uri });
+  openChatLink('maka://session/private');
+  assert.deepEqual(currentDeepLink(), { target: 'roomInvite', uri });
+  openChatLink('maka://room-invite/joined');
+  assert.equal(currentDeepLink().uri, 'maka://room-invite/joined');
 });
 
 test('workspace movies pin range versions and revalidate the path when reopened', async (t) => {

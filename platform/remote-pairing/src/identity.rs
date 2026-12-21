@@ -41,16 +41,20 @@ pub fn parse_peer_id(id: &str) -> Result<DevicePublicKey, PairingError> {
     if id.bytes().any(|b| b.is_ascii_uppercase()) || hex::decode_to_slice(id, &mut bytes).is_err() {
         return Err(PairingError::PeerId);
     }
-    let key = VerifyingKey::from_bytes(&bytes).map_err(|_| PairingError::PeerId)?;
-    if key.is_weak() || key.to_edwards().compress().to_bytes() != bytes {
-        return Err(PairingError::PeerId);
-    }
-    Ok(DevicePublicKey(key))
+    DevicePublicKey::from_bytes(&bytes)
 }
 
 const ENROLLMENT_DOMAIN: &[u8] = b"maka.server.enrollment.v1\0";
 
 impl DevicePublicKey {
+    pub fn from_bytes(bytes: &[u8; 32]) -> Result<Self, PairingError> {
+        let key = VerifyingKey::from_bytes(bytes).map_err(|_| PairingError::PeerId)?;
+        if key.is_weak() || key.to_edwards().compress().to_bytes() != *bytes {
+            return Err(PairingError::PeerId);
+        }
+        Ok(Self(key))
+    }
+
     /// Verify a Maka Server enrollment proof against this transport identity.
     pub fn verify_enrollment(
         &self,
@@ -79,6 +83,7 @@ impl DevicePublicKey {
     }
 }
 
+#[derive(Clone)]
 pub struct DeviceIdentity(Zeroizing<[u8; 32]>);
 
 impl DeviceIdentity {

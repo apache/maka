@@ -202,8 +202,8 @@ function ClipboardHistory(props: {
         ...(input.stageBotDraft && canSendEntryToBot(entry)
           ? [
               {
-                icon: 'bot' as const,
-                title: tr('Send to Maka Bot'),
+                icon: 'baka' as const,
+                title: tr('Send to Baka'),
                 shortcut: 'mod+shift+enter',
                 run: () => void sendToBot(entry),
               },

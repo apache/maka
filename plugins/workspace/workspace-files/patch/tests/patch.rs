@@ -73,6 +73,18 @@ fn eof_targets_final_occurrence_and_rejects_backtracking() {
 }
 
 #[test]
+fn replacing_a_blank_line_requires_a_match() {
+    let diff = "@@\n-\n+end\n*** End of File";
+    assert_eq!(update("a\n\n", diff), "a\nend\n");
+    for source in ["a\n", "a\r\n", "a", ""] {
+        assert!(try_update(source, diff).is_err(), "{source:?}");
+    }
+    assert!(try_update("a\nb\n", "@@ a\n-\n+end").is_err());
+    assert!(try_update("a\nb\n", "@@\n a\n-\n+end").is_err());
+    assert!(try_update("a\nb\n", "@@\n a\n \n+end").is_err());
+}
+
+#[test]
 fn additions_and_removals_do_not_shift_later_chunks() {
     assert_eq!(
         update("a\nb\nc\n", "@@\n+tail\n@@\n a\n-b\n-c\n+B"),

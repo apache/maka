@@ -211,7 +211,7 @@ impl StreamClock {
     }
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     static STREAM_CLOCK: RefCell<StreamClock> = RefCell::new(StreamClock::new());
 }
 

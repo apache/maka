@@ -397,6 +397,17 @@ impl<'js> HostInput for Js<'js> {
     fn node(&self) -> Option<NodeId> {
         self.0.node()
     }
+
+    fn json(&self) -> Option<nsh_core::JsonValue> {
+        to_json(&self.0).ok()
+    }
+
+    fn callback(&self) -> Option<std::rc::Rc<dyn nsh_core::element::CallbackHandle>> {
+        use nsh_core::element::JsHost;
+        let host =
+            super::REACTIVE.with(|slot| slot.borrow().as_ref().map(|r| r.bindings.clone()))?;
+        host.callback(super::bindings::raw((self.0).0.0))
+    }
 }
 
 /// The op setting prop `name` to `value`: a style, a registered native
@@ -1128,7 +1139,8 @@ fn decode_composite(
     })
 }
 
-/// Deepest nesting of a value sent to a native component.
+/// Deepest nesting of a value sent to a native component (enforced in `values.js` op 54).
+#[allow(dead_code)]
 const JSON_DEPTH: usize = 64;
 /// Most entries (array items, object fields) in such a value.
 pub(crate) const JSON_ENTRIES: usize = 1 << 20;
@@ -1137,27 +1149,7 @@ pub(crate) const JSON_ENTRIES: usize = 1 << 20;
 /// functions and symbols become `null`, non-finite numbers too). Values
 /// nested deeper than [`JSON_DEPTH`] or larger than [`JSON_ENTRIES`] throw.
 pub(crate) fn to_json<'js>(value: &Value<'js>) -> compat::Result<nsh_core::JsonValue> {
-    let mut entries = 0;
-    json(value, 0, &mut entries)
-}
-
-fn json<'js>(
-    value: &Value<'js>,
-    depth: usize,
-    entries: &mut usize,
-) -> compat::Result<nsh_core::JsonValue> {
     use nsh_core::JsonValue as J;
-    let too_big = |cx: &Ctx<'js>| {
-        Exception::throw_range(
-            cx,
-            &format!(
-                "a native component value is nested deeper than {JSON_DEPTH} or has more than {JSON_ENTRIES} entries"
-            ),
-        )
-    };
-    if depth > JSON_DEPTH {
-        return Err(too_big(value.ctx()));
-    }
     Ok(match value.type_of() {
         Type::Bool => J::Bool(value.as_bool().unwrap_or(false)),
         Type::Float => {
@@ -1175,36 +1167,10 @@ fn json<'js>(
                 .transpose()?
                 .unwrap_or_default(),
         ),
-        Type::Array => {
-            let array = value.as_array().expect("array");
-            let mut out = Vec::with_capacity(array.len());
-            for item in array.iter::<Value>() {
-                *entries += 1;
-                if *entries > JSON_ENTRIES {
-                    return Err(too_big(value.ctx()));
-                }
-                out.push(json(&item?, depth + 1, entries)?);
-            }
-            J::Array(out)
-        }
-        Type::Object => {
-            let object = value.as_object().expect("object");
-            let mut out = serde_json::Map::new();
-            for entry in object.props::<String, Value>() {
-                let (key, item) = entry?;
-                *entries += 1;
-                if *entries > JSON_ENTRIES {
-                    return Err(too_big(value.ctx()));
-                }
-                if matches!(
-                    item.type_of(),
-                    Type::Undefined | Type::Function | Type::Symbol
-                ) {
-                    continue;
-                }
-                out.insert(key, json(&item, depth + 1, entries)?);
-            }
-            J::Object(out)
+        Type::Array | Type::Object => {
+            let bytes = value.0.to_json_bytes(JSON_ENTRIES)?;
+            serde_json::from_slice(&bytes)
+                .map_err(|e| Exception::throw_type(value.ctx(), &e.to_string()))?
         }
         _ => J::Null,
     })

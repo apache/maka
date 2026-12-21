@@ -45,7 +45,8 @@ import java.util.List;
  * </pre>
  *
  * <p>It prints a {@code PASS} or {@code FAIL} line for each check, and {@code ok} when all pass. The bug it covers is
- * Android 15's: run it on API 35 or later.
+ * Android 15's: run it on API 35 or later. On API 26 or 27 (no {@code PrecomputedText}) the same checks cover that
+ * asking for carets, hits and ranges does not name the class: it threw {@code NoClassDefFoundError} there.
  */
 public final class SelectionGeometryTest extends android.app.Instrumentation {
     private static final String TEXT =
@@ -157,6 +158,8 @@ public final class SelectionGeometryTest extends android.app.Instrumentation {
     private static String compare(TextLayouts.Prepared prepared) {
         android.text.Layout drawn = (android.text.Layout) TextLayouts.layout(prepared, 160, 400);
         android.text.Layout g = TextLayouts.geometry(drawn);
+        // Android 8 lays out without a PrecomputedText: the drawn layout answers itself.
+        if (android.os.Build.VERSION.SDK_INT < 28) return g == drawn ? null : "the geometry layout is a " + g.getClass().getSimpleName();
         if (!(g instanceof TextLayouts.SameLines)) return "the geometry layout is a " + g.getClass().getSimpleName();
         if (TextLayouts.geometry(drawn) != g) return "the geometry layout is made again";
         android.text.Layout again = prepared.build(new android.text.SpannableString(drawn.getText()), drawn.getWidth());

@@ -75,6 +75,8 @@ mod compaction;
 pub use compaction::*;
 mod system_prompt;
 pub use system_prompt::*;
+mod room_invites;
+pub use room_invites::*;
 mod session_tools;
 pub use session_tools::*;
 
@@ -1185,7 +1187,16 @@ pub enum DeliveryFact {
         attempt_id: maka_agent_facts::durable::ModelAttemptId,
         /// The model/executor completed; this says nothing about tool business success.
         completed: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interrupted: bool,
     },
+    /// Primary streaming transport fell back to HTTP for subsequent attempts in this run.
+    TransportFallback {
+        step_id: maka_agent_facts::durable::StepId,
+        attempt_id: maka_agent_facts::durable::ModelAttemptId,
+    },
+    /// Stop or cancellation was requested for this run.
+    StopRequested,
     PartCommitted {
         step_id: maka_agent_facts::durable::StepId,
         attempt_id: maka_agent_facts::durable::ModelAttemptId,
@@ -1369,6 +1380,16 @@ pub struct Run {
     pub run_id: maka_agent_facts::durable::RunId,
     pub turn_id: String,
     pub state: RunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RunRecovery>,
+}
+/// Live recovery state while an active run is retrying after an interruption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentRunRecovery")]
+pub enum RunRecovery {
+    Interrupted,
+    TransportFallback,
 }
 /// Execution kind frozen at admission, independent of the next-turn preference.
 #[derive(Clone, Copy, Debug, Serialize, JsonSchema, Deserialize)]
@@ -1744,6 +1765,8 @@ pub struct HistoryLandmarks {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentHistoryLandmark")]
 pub struct HistoryLandmark {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_reply: Option<RoomReply>,
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<u64>")]
     pub imported_turn: Option<maka_agent_facts::history_snapshot::ImportedTurnOrdinal>,
     pub order: HistoryOrder,
@@ -2581,6 +2604,10 @@ pub fn contract() -> Contract {
                     method::<BotChoiceRespond, BotChoiceRespondResult>(MethodMode::Mutation),
                 ),
                 (
+                    "dismissBotChoice".into(),
+                    method::<BotChoiceDismiss, BotChoiceDismissResult>(MethodMode::Mutation),
+                ),
+                (
                     "botOutbox".into(),
                     method::<BotOutboxRead, BotOutbox>(MethodMode::Query),
                 ),
@@ -2683,6 +2710,15 @@ pub fn contract() -> Contract {
                     "history".into(),
                     method::<History, HistoryPage>(MethodMode::Query),
                 ),
+                ("roomInvites".into(), method::<RoomStateRead, RoomInvites>(MethodMode::Query)),
+                ("createRoomInvite".into(), method::<CreateRoomInvite, RoomInviteCreated>(MethodMode::Mutation)),
+                ("revokeRoomInvite".into(), method::<RevokeRoomInvite, bool>(MethodMode::Mutation)),
+                ("previewRoomInvite".into(), method::<PreviewRoomInvite, RoomInvitePreview>(MethodMode::Query)),
+                ("joinRoom".into(), method::<JoinRoom, RoomJoined>(MethodMode::Mutation)),
+                ("leaveRoom".into(), method::<RoomStateRead, bool>(MethodMode::Mutation)),
+                ("joinedRooms".into(), method::<JoinedRoomsRead, JoinedRooms>(MethodMode::Query)),
+                ("roomPost".into(), method::<PostToRoom, SendResult>(MethodMode::Mutation)),
+                ("watchRoom".into(), method::<RoomStateRead, RoomWatermark>(MethodMode::Subscription)),
                 (
                     "roomState".into(),
                     method::<RoomStateRead, RoomStateView>(MethodMode::Query),
@@ -3175,4 +3211,12 @@ mod compatibility_tests {
             .check_accepts(&current)
             .expect("older full Agent@1 import snapshot must accept additive output field");
     }
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "AgentRoomReply")]
+pub struct RoomReply {
+    pub session_id: String,
+    pub message_id: String,
 }

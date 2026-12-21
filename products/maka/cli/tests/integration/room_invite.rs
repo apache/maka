@@ -1,0 +1,2575 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use crate::{host_support::Sandbox, peer_access::open_stored_host};
+use maka_agent_facts::{
+    artifact::{Artifact, ArtifactKind, ArtifactSource, content_digest, upload_artifact_id},
+    attachment::{AttachmentKind, AttachmentRef, StorageRef},
+    durable::{RunOwner, UnixMillis},
+    room::{RoomActor, RoomAuthor, RoomPosition},
+};
+use maka_agent_state::{
+    artifacts::{ArtifactStore, SessionScope, Upload},
+    room::{Post, RoomStore},
+};
+use maka_cli::room_protocol::{GuestRooms, RoomClient, RoomHome, RoomRequest};
+use maka_event_log::{
+    ROOT_MIGRATIONS, RootStore,
+    root::{RootNamespaces, RootOwner},
+};
+use maka_host_runtime::application::host::Host;
+use maka_remote_pairing::{
+    RelayEndpoint,
+    room_invite::{RoomMode, RoomRoutes},
+};
+use maka_remote_transport::{
+    Relay, TlsTrust,
+    host::HostPeerTransport,
+    maka_server::{
+        HeartbeatRequest, MakaServer, MakaServerClient, MakaServerConfig, ServerUpdates,
+    },
+    server::{RelayServer, RelayTls},
+};
+use serde_json::json;
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+async fn machine(sandbox: &Sandbox) -> (Arc<Host>, Arc<RootStore>) {
+    let path = sandbox.root.clone();
+    let root = tokio::task::spawn_blocking(move || {
+        let ns = RootNamespaces {
+            ownership: path.with_file_name("owners"),
+            control: path.with_file_name("control"),
+        };
+        RootOwner::create(&path, &ns).unwrap()
+    })
+    .await
+    .unwrap();
+    let migrations: Vec<_> = ROOT_MIGRATIONS
+        .iter()
+        .chain(maka_agent_state::MIGRATIONS)
+        .copied()
+        .collect();
+    let store = Arc::new(RootStore::open(Arc::new(root), &migrations).await.unwrap());
+    (open_stored_host(store.clone()).await, store)
+}
+
+#[tokio::test]
+async fn direct_udp_room_invite() {
+    timeout(Duration::from_secs(60), scenario(None, false))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn public_relay_only_room_invite() {
+    let tls = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let relay = RelayServer::bind(
+        None,
+        Some("127.0.0.1:0".parse().unwrap()),
+        None,
+        Some(&tls),
+        None,
+    )
+    .await
+    .unwrap();
+    let endpoint = RelayEndpoint {
+        url: format!("https://{}", relay.https_addr().unwrap()),
+        cert_sha256: Some(hex::encode(tls.cert_sha256())),
+        quic_port: None,
+    };
+    timeout(Duration::from_secs(60), scenario(Some(endpoint), false))
+        .await
+        .unwrap();
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn guest_keeps_own_directory_online() {
+    timeout(Duration::from_secs(60), scenario(None, true))
+        .await
+        .unwrap();
+}
+
+async fn scenario(relay: Option<RelayEndpoint>, own_server: bool) {
+    let a = Sandbox::new().await.unwrap();
+    let b = Sandbox::new().await.unwrap();
+    let (guest_host, guest_store) = machine(&a).await;
+    let (host, store) = machine(&b).await;
+    let directory = tempfile::tempdir().unwrap();
+    let stop = CancellationToken::new();
+    let own = if own_server {
+        let addr = Some("127.0.0.1:0".parse().unwrap());
+        let tls = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let trust = TlsTrust::LeafSha256(tls.cert_sha256());
+        let (server, ready) = MakaServer::bind(MakaServerConfig {
+            state_dir: directory.path().into(),
+            relay_http: None,
+            api_http: None,
+            relay_https: addr,
+            api_https: addr,
+            quic: None,
+            advertise_host: None,
+            extra_advertise_hosts: vec![],
+            credentials: Some(tls),
+            publish_pin: true,
+            relay_auth_token: Some("private-a".into()),
+            admin_token: None,
+            notify_webhook: None,
+            limits: Default::default(),
+            web_origins: vec![],
+            web_limits: Default::default(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            updates: ServerUpdates::Development,
+            web_ui: None,
+            allow_insecure_http: false,
+        })
+        .await
+        .unwrap();
+        let client = MakaServerClient::new(&ready.server_url, trust).unwrap();
+        let joined = server
+            .join_local_host(
+                guest_host.device_identity(),
+                guest_host.root_id().parse().unwrap(),
+                "Guest".into(),
+            )
+            .await
+            .unwrap();
+        let private = Relay::new(&ready.relay_urls[0], None, Some("private-a".into())).unwrap();
+        let transport_a = HostPeerTransport::bind(&guest_host, &[private], true)
+            .await
+            .unwrap()
+            .require_directory_grant(client.clone(), joined.host_token.clone())
+            .unwrap();
+        let urls = transport_a.wait_for_relay().await.unwrap();
+        client
+            .heartbeat(
+                &joined.host_token,
+                &HeartbeatRequest {
+                    relay_urls: urls.clone(),
+                    capabilities: vec!["native-peer".into()],
+                    since_revision: None,
+                },
+            )
+            .await
+            .unwrap();
+        let (send_a, _recv_a) = HostPeerTransport::ingress();
+        let serving_a = tokio::spawn(transport_a.serve(send_a, stop.clone(), |_, _| {}));
+
+        Some((server, client, joined, urls, serving_a, _recv_a))
+    } else {
+        None
+    };
+    let owner = RunOwner {
+        deployment: host.source().deployment,
+        namespace: serde_json::from_value(json!([Uuid::new_v4()])).unwrap(),
+    };
+    let data = store.data_writer().unwrap();
+    let rooms = RoomStore::new(data.clone(), owner.clone());
+    let home = RoomHome::new(host.clone(), data.clone(), owner.clone());
+    let guest = GuestRooms::new(guest_store.data_writer().unwrap(), a.root.clone());
+    let (send, _recv) = HostPeerTransport::ingress();
+    let (routes, serving) = if let Some(ref route) = relay {
+        let transport = home
+            .attach(
+                HostPeerTransport::bind(&host, &[Relay::new(route, None, None).unwrap()], true)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+        let relays = transport.wait_for_relay().await.unwrap();
+        assert!(transport.dialer().addr().ip_addrs().next().is_none());
+        (
+            RoomRoutes::from_endpoints(relays, vec![]),
+            tokio::spawn(transport.serve(send, stop.clone(), |_, _| {})),
+        )
+    } else {
+        home.bind_direct(stop.clone()).await.unwrap()
+    };
+    for (id, title, incognito) in [
+        ("s_room", "Workshop", false),
+        ("s_other", "Other", false),
+        ("s_private", "Hidden", true),
+    ] {
+        let config =
+            json!({"title":title,"incognito":incognito,"kind":"room","labels":[],"pinned":false});
+        store.create_session(id, id, &config, 1000).await.unwrap();
+        data.write(rooms.create_statement(id.into())).await.unwrap();
+    }
+    let expires = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 120_000;
+    let issue = |room| {
+        home.issue(
+            room,
+            "Home",
+            RoomMode::Collaborate,
+            routes.clone(),
+            1,
+            expires,
+        )
+    };
+    assert!(issue("s_private").await.is_err());
+    let uri = issue("s_room").await.unwrap();
+    assert_eq!(guest.preview(&uri).await.unwrap(), "Workshop");
+    let id = guest.join(&uri, "Ada", None).await.unwrap();
+    let peer = guest.connection(&id).await.unwrap();
+    let mut view = peer.subscribe(&id).await.unwrap();
+    let mut changes = guest_store
+        .data_writer()
+        .unwrap()
+        .subscribe_changes()
+        .unwrap();
+    store
+        .update_session_metadata("s_room", 1, |config: &mut serde_json::Value| {
+            config["title"] = json!("Renamed");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    while guest.joined(&id).await.unwrap().unwrap().room_title != "Renamed" {
+        changes.changed().await.unwrap();
+    }
+    let post = |room: &str, id: &str, text: &str| Post {
+        session: room.into(),
+        id: id.into(),
+        at: UnixMillis(2000),
+        author: RoomAuthor::Human,
+        content: text.into(),
+        reply_to: None,
+        mentions: vec![],
+        deliveries: vec![],
+        published_evidence: vec![],
+    };
+    data.write(rooms.post_statement(post("s_other", "rm_hidden", "orchid private")))
+        .await
+        .unwrap();
+    let mut hello = post("s_room", "rm_first", "orchid hello");
+    let bytes = b"sample";
+    let file = ArtifactStore::new(data.clone())
+        .upload(Upload::new(
+            SessionScope {
+                owner,
+                session: "s_room".into(),
+            },
+            "upload-note".into(),
+            "note".into(),
+            Artifact {
+                id: upload_artifact_id("s_room", "note"),
+                session_id: "s_room".into(),
+                turn_id: "upload_note".into(),
+                created_at: 1900,
+                name: "note.txt".into(),
+                kind: ArtifactKind::File,
+                size_bytes: bytes.len() as u64,
+                mime_type: Some("text/plain".into()),
+                summary: Some(content_digest(bytes)),
+                source: ArtifactSource::UserUpload,
+            },
+            bytes.to_vec(),
+        ))
+        .await
+        .unwrap()
+        .artifact;
+    hello.content.attachments = Some(vec![AttachmentRef {
+        kind: AttachmentKind::from_metadata("text/plain", &file.name),
+        name: file.name,
+        mime_type: file.mime_type.unwrap(),
+        bytes: file.size_bytes,
+        storage_ref: StorageRef::SessionFile {
+            session_id: file.session_id,
+            relative_path: file.id,
+        },
+    }]);
+    data.write(rooms.post_statement(hello)).await.unwrap();
+    while view.next().await.unwrap().through < 1 {}
+    {
+        use futures_util::StreamExt as _;
+        use maka_agent_api::contract::RoomLinkKind;
+        use maka_agent_native::RoomNetwork as _;
+        let mut watched = guest.watch(&id);
+        let wm = watched.next().await.unwrap().unwrap();
+        assert!(wm.through >= 1);
+        let link = wm.link.expect("watchRoom should report live link metrics");
+        assert_eq!(
+            link.kind,
+            if relay.is_some() {
+                RoomLinkKind::Relay
+            } else {
+                RoomLinkKind::Direct
+            }
+        );
+        assert!(link.rtt_ms < 5_000, "unexpected RTT: {} ms", link.rtt_ms);
+    }
+    let request = |r| peer.request(&id, r);
+    let (mut send_post, mut recv_post) = peer.0.open_bi().await.unwrap();
+    maka_remote_transport::room_send(
+        &mut send_post,
+        &json!({
+            "kind":"request", "membershipId":id,
+            "request":{"kind":"post","text":"guest reply","mentions":[],
+              "caller":{"kind":"human"},"execution":{"sessionId":"s_other"}}
+        }),
+    )
+    .await
+    .unwrap();
+    let posted: serde_json::Value = maka_remote_transport::room_recv(&mut recv_post)
+        .await
+        .unwrap();
+    assert_eq!(
+        posted["Ok"]["items"][0]["author"],
+        format!("guest_human_{id}")
+    );
+    let page = request(tail()).await.unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].text, "guest reply");
+    let reply = page.items[0].id.clone();
+    assert_eq!(page.before.as_ref(), Some(&reply));
+    let saved = rooms.get("s_room", &reply).await.unwrap().unwrap();
+    assert_eq!(saved.content.text, "guest reply");
+    assert_eq!(
+        saved.author,
+        RoomAuthor::GuestHuman {
+            membership_id: id.clone(),
+            display_name: "Ada".into()
+        }
+    );
+    let first = request(RoomRequest::Page {
+        through: None,
+        position: RoomPosition::Before {
+            message_id: reply.clone(),
+        },
+        limit: 1,
+    })
+    .await
+    .unwrap();
+    assert_eq!(first.items[0].text, "orchid hello");
+    assert_eq!(first.after.as_deref(), Some("rm_first"));
+    let next = request(RoomRequest::Page {
+        through: None,
+        position: RoomPosition::After {
+            message_id: first.after.unwrap(),
+        },
+        limit: 1,
+    })
+    .await
+    .unwrap();
+    assert_eq!(next.items[0].id, reply);
+    let found = request(RoomRequest::Search {
+        query: "orchid".into(),
+        limit: 10,
+    })
+    .await
+    .unwrap();
+    assert_eq!(found.items.len(), 1);
+    assert_eq!(found.items[0].id, "rm_first");
+    let react = |remove| RoomRequest::React {
+        message_id: "rm_first".into(),
+        emoji: "👍".into(),
+        remove,
+    };
+    request(react(false)).await.unwrap();
+    assert_eq!(
+        rooms
+            .get("s_room", "rm_first")
+            .await
+            .unwrap()
+            .unwrap()
+            .reactions[0]
+            .emoji,
+        "👍"
+    );
+    request(react(true)).await.unwrap();
+    assert!(
+        rooms
+            .get("s_room", "rm_first")
+            .await
+            .unwrap()
+            .unwrap()
+            .reactions
+            .is_empty()
+    );
+    for forbidden in [
+        RoomRequest::Edit {
+            message_id: "rm_first".into(),
+            text: "changed".into(),
+        },
+        RoomRequest::Delete {
+            message_id: "rm_first".into(),
+        },
+        say("[@outside](maka://session/s_other)"),
+        RoomRequest::Post {
+            text: "outside".into(),
+            mentions: vec!["s_other".into()],
+            reply_to: None,
+        },
+        RoomRequest::Page {
+            through: None,
+            position: RoomPosition::Message {
+                message_id: "rm_hidden".into(),
+            },
+            limit: 1,
+        },
+    ] {
+        assert!(request(forbidden).await.is_err());
+    }
+    assert_eq!(request(tail()).await.unwrap().through, 2);
+    assert!(peer.request("s_other", tail()).await.is_err());
+    let attachment = &first.items[0].attachments[0].id;
+    assert_eq!(
+        peer.attachment(&id, "rm_first", attachment).await.unwrap(),
+        b"sample"
+    );
+    data.write(rooms.delete_message_statement(
+        "s_room".into(),
+        "rm_first".into(),
+        RoomActor::Human,
+        UnixMillis(3000),
+    ))
+    .await
+    .unwrap();
+    assert!(peer.attachment(&id, "rm_first", attachment).await.is_err());
+    assert_eq!(request(tail()).await.unwrap().items[0].text, "guest reply");
+    let second = home
+        .issue(
+            "s_other",
+            "Home",
+            RoomMode::ChatOnly,
+            routes.clone(),
+            1,
+            expires,
+        )
+        .await
+        .unwrap();
+    for (session, private) in [("s_bot", false), ("s_secret", true)] {
+        guest_store
+            .create_session(
+                session,
+                session,
+                &json!({"title":"Ada’s bot","incognito":private}),
+                1000,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        guest
+            .join(&second, "Ada", Some("s_secret".into()))
+            .await
+            .is_err()
+    );
+    let other = guest
+        .join(&second, "Ada", Some("s_bot".into()))
+        .await
+        .unwrap();
+    let live = guest.connection(&other).await.unwrap();
+    assert_eq!(peer.0.stable_id(), live.0.stable_id());
+    let projection = live.request(&other, tail()).await.unwrap();
+    assert!(
+        projection
+            .members
+            .iter()
+            .any(|m| m.name == "Ada’s bot" && m.id == format!("guest_agent_{other}"))
+    );
+    assert!(
+        !serde_json::to_string(&projection)
+            .unwrap()
+            .contains("s_bot")
+    );
+    let mut active = peer.subscribe(&id).await.unwrap();
+    assert_eq!(active.next().await.unwrap().through, 2);
+    let stranger = maka_remote_transport::PeerEndpoint::bind_room(
+        &maka_remote_pairing::DeviceIdentity::generate().unwrap(),
+        &routes,
+    )
+    .await
+    .unwrap();
+    let stranger_client = RoomClient(
+        stranger
+            .connect_room(&host.device_identity().public_key().to_string(), &routes)
+            .await
+            .unwrap(),
+    );
+    denied(&stranger_client, &id).await;
+    stranger.close().await;
+    home.kick(&id).await.unwrap();
+    assert!(active.next().await.is_err());
+    denied(&peer, &id).await;
+    if let Some((_, client, joined, urls, _, _)) = &own {
+        let snapshot = client.directory(&joined.host_token).await.unwrap();
+        assert_eq!(snapshot.hosts.len(), 1);
+        let entry = &snapshot.hosts[0];
+        assert!(entry.online);
+        assert_eq!(entry.root_id.to_string(), guest_host.root_id());
+        assert_eq!(&entry.relay_urls, urls);
+    }
+    assert!(host.list_peer_access().await.unwrap().is_empty());
+
+    assert_eq!(
+        live.request(&other, tail()).await.unwrap().items[0].text,
+        "orchid private"
+    );
+    let key = guest
+        .joined(&other)
+        .await
+        .unwrap()
+        .unwrap()
+        .key_file
+        .unwrap();
+    drop(guest);
+    let guest = GuestRooms::new(guest_store.data_writer().unwrap(), a.root.clone());
+    guest.resume().await.unwrap();
+    let live = guest.connection(&other).await.unwrap();
+    let sent = live
+        .request(
+            &other,
+            RoomRequest::Post {
+                text: format!("[@bot](maka://session/guest_agent_{other})"),
+                mentions: vec![format!("guest_agent_{other}")],
+                reply_to: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.items[0].mentions, [format!("guest_agent_{other}")]);
+    assert!(sent.items[0].deliveries.is_empty());
+    let mine = sent.items[0].id.clone();
+    let edited = live
+        .request(
+            &other,
+            RoomRequest::Edit {
+                message_id: mine.clone(),
+                text: "after restart".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited.items[0].text, "after restart");
+    live.request(&other, RoomRequest::Delete { message_id: mine })
+        .await
+        .unwrap();
+    let revoked = issue("s_room").await.unwrap();
+    let ticket =
+        maka_remote_pairing::room_invite::RoomInvite::parse(&revoked, expires - 1).unwrap();
+    home.revoke_invite(ticket.invite_id).await.unwrap();
+    assert!(live.preview(&revoked).await.is_err());
+    let single = issue("s_room").await.unwrap();
+    let keys = [
+        Uuid::new_v4().simple().to_string(),
+        Uuid::new_v4().simple().to_string(),
+    ];
+    let redeem = |index: usize| live.redeem(&single, &keys[index], "Ada", None);
+    let (left, right) = tokio::join!(redeem(0), redeem(1));
+    let (index, winner) = match (left, right) {
+        (Ok(joined), Err(_)) => (0, joined.membership_id),
+        (Err(_), Ok(joined)) => (1, joined.membership_id),
+        _ => panic!("single-use invite must admit exactly one join"),
+    };
+    assert_eq!(redeem(index).await.unwrap().membership_id, winner);
+    assert_eq!(
+        live.request(&winner, tail()).await.unwrap().items[0].text,
+        "guest reply"
+    );
+    assert_ne!(winner, id);
+    assert!(
+        live.request(
+            &winner,
+            RoomRequest::Delete {
+                message_id: reply.clone()
+            }
+        )
+        .await
+        .is_err()
+    );
+    if !own_server && routes.relays.is_empty() {
+        use maka_cli::room_protocol::{AgentHint, RoomMemberEvent};
+        let hint = || {
+            Some(AgentHint {
+                session_id: "s_agent".into(),
+                title: "External agent".into(),
+            })
+        };
+        let ticket = issue("s_room").await.unwrap();
+        let member = live
+            .redeem(&ticket, "offline", "Ada", hint())
+            .await
+            .unwrap()
+            .membership_id;
+        let mut events = live.events(&member).await.unwrap();
+        assert_eq!(
+            events.next().await.unwrap(),
+            RoomMemberEvent::Title("Renamed".into())
+        );
+        events.ack().await.unwrap();
+        let mention = |member: &str, id: &str| {
+            let mut msg = post("s_room", id, id);
+            msg.mentions.push(format!("guest_agent_{member}"));
+            rooms.post_statement(msg)
+        };
+        data.write(mention(&member, "rm_pending")).await.unwrap();
+        let wake = events.next().await.unwrap();
+        assert!(matches!(&wake,RoomMemberEvent::Wake{message_id,..} if message_id=="rm_pending"));
+        drop(events);
+        let mut replay = live.events(&member).await.unwrap();
+        assert_eq!(replay.next().await.unwrap(), wake);
+        drop(replay);
+        data.write(rooms.delete_message_statement(
+            "s_room".into(),
+            "rm_pending".into(),
+            RoomActor::Human,
+            UnixMillis(4000),
+        ))
+        .await
+        .unwrap();
+        data.write(mention(&member, "rm_new")).await.unwrap();
+        let mut stream = live.events(&member).await.unwrap();
+        assert!(
+            matches!(stream.next().await.unwrap(),RoomMemberEvent::Wake{message_id,..} if message_id=="rm_new")
+        );
+        drop(stream);
+        live.leave(&member).await.unwrap();
+        let ticket = issue("s_room").await.unwrap();
+        let fresh = live
+            .redeem(&ticket, "fresh", "Ada", hint())
+            .await
+            .unwrap()
+            .membership_id;
+        assert_ne!(member, fresh);
+        let mut stream = live.events(&fresh).await.unwrap();
+        assert_eq!(
+            stream.next().await.unwrap(),
+            RoomMemberEvent::Title("Renamed".into())
+        );
+        stream.ack().await.unwrap();
+        data.write(mention(&fresh, "rm_fresh")).await.unwrap();
+        assert!(
+            matches!(stream.next().await.unwrap(),RoomMemberEvent::Wake{message_id,..} if message_id=="rm_fresh")
+        );
+        stream.ack().await.unwrap();
+        assert_eq!(
+            live.events(&member).await.unwrap().next().await.unwrap(),
+            RoomMemberEvent::Revoked
+        );
+    }
+    home.kick(&winner).await.unwrap();
+    assert!(redeem(index).await.is_err());
+    while guest.joined(&id).await.unwrap().unwrap().state
+        != maka_agent_state::room::guest::JoinedState::Revoked
+    {
+        changes.changed().await.unwrap();
+    }
+    guest.leave(&other).await.unwrap();
+    assert!(!a.root.join(key).try_exists().unwrap());
+    denied(&live, &other).await;
+    stop.cancel();
+    serving.await.unwrap().unwrap();
+    if let Some((server, _, _, _, serving_a, _recv_a)) = own {
+        serving_a.await.unwrap().unwrap();
+        server.shutdown().await.unwrap();
+    }
+    host.shutdown().await.unwrap();
+    guest_host.shutdown().await.unwrap();
+}
+
+fn tail() -> RoomRequest {
+    RoomRequest::Page {
+        through: None,
+        position: RoomPosition::Tail,
+        limit: 1,
+    }
+}
+
+fn say(text: &str) -> RoomRequest {
+    RoomRequest::Post {
+        text: text.into(),
+        mentions: vec![],
+        reply_to: None,
+    }
+}
+
+async fn denied(peer: &RoomClient, id: &str) {
+    assert!(peer.request(id, tail()).await.is_err());
+    assert!(peer.request(id, say("revoked")).await.is_err());
+    assert!(peer.subscribe(id).await.is_err());
+}
+
+async fn agent(
+    client: &maka_host_runtime::application::host::Client,
+    method: &str,
+    input: serde_json::Value,
+) -> serde_json::Value {
+    crate::bot_watch::call(client, "agent", method, input, Default::default()).await
+}
+
+async fn room_output(sandbox: &Sandbox, args: &[&str]) -> std::process::Output {
+    crate::host_support::command(sandbox)
+        .unwrap()
+        .arg("room")
+        .args(args)
+        .arg("--root")
+        .arg(&sandbox.root)
+        .output()
+        .await
+        .unwrap()
+}
+
+async fn room_cli(sandbox: &Sandbox, args: &[&str]) -> serde_json::Value {
+    let output = room_output(sandbox, args).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn room_cli_invite_join_leave() {
+    use crate::host_support::Host as Process;
+    let a = Sandbox::new().await.unwrap();
+    let b = Sandbox::new().await.unwrap();
+    let roles = b.workspace.join(".maka/agents");
+    tokio::fs::create_dir_all(&roles).await.unwrap();
+    tokio::fs::write(
+        roles.join("reader.md"),
+        "---\nname: Reader\n---\nRead the discussion.",
+    )
+    .await
+    .unwrap();
+    let mut first = Process::spawn(&a).unwrap();
+    let mut second = Process::spawn(&b).unwrap();
+    let (mut home, _) = first.ready().await.unwrap();
+    let (mut guest, _) = second.ready().await.unwrap();
+    let created = agent(
+        &home,
+        "create",
+        json!({
+            "kind":"room", "title":"Workshop", "labels":[],
+            "workspace":{"kind":"directory","path":a.workspace}
+        }),
+    )
+    .await;
+    let room = created["session"]["id"].as_str().unwrap();
+    let now = || jiff::Timestamp::now().as_millisecond();
+    let before = now();
+    let invite = room_cli(
+        &a,
+        &[
+            "invite",
+            room,
+            "--mode",
+            "chat_only",
+            "--ttl-hours",
+            "2",
+            "--max-uses",
+            "4",
+        ],
+    )
+    .await;
+    let uri = invite["uri"].as_str().unwrap();
+    let issued = agent(&home, "roomInvites", json!({"sessionId":room})).await;
+    let saved = &issued["invites"][0];
+    assert_eq!(saved["inviteId"], invite["inviteId"]);
+    assert_eq!(saved["maxUses"], 4);
+    assert!((before..=now()).contains(&(saved["expiresAtMs"].as_i64().unwrap() - 7_200_000)));
+
+    for args in [
+        &["join", uri, "--new-role", "reader"][..],
+        &["join", uri, "--bot"],
+    ] {
+        let rejected = room_output(&b, args).await;
+        assert_eq!(rejected.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("chat_only"));
+    }
+    assert_eq!(
+        agent(&guest, "sessionList", json!({})).await["sessions"],
+        json!([])
+    );
+    assert!(agent(&guest, "botOutbox", json!({"limit":0})).await["sessionId"].is_null());
+
+    let visit = async |uri: &str, binding: &[&str], key: &str| {
+        let mut args = vec!["join", uri, "--name", "Ada"];
+        args.extend_from_slice(binding);
+        let joined = room_cli(&b, &args).await;
+        let mut list = agent(&guest, "joinedRooms", json!({})).await;
+        let entry = list["rooms"][0].take();
+        assert_eq!(entry["name"], "Ada");
+        assert_eq!(entry["roomId"], room);
+        assert_eq!(entry["sessionId"], joined["sessionId"]);
+        assert_eq!(entry["membershipId"], joined["membershipId"]);
+        if binding.contains(&"--new-role") {
+            assert_eq!(room_cli(&b, &args).await, joined);
+        }
+        assert_eq!(
+            room_cli(&b, &["leave", joined[key].as_str().unwrap()]).await,
+            true
+        );
+        assert_eq!(
+            agent(&guest, "joinedRooms", json!({})).await["rooms"],
+            json!([])
+        );
+        entry
+    };
+    let human = visit(uri, &[], "membershipId").await;
+    assert_eq!(human["mode"], "chat_only");
+    assert!(human.get("localSessionId").is_none());
+
+    let invite = room_cli(&a, &["invite", room, "--max-uses", "3"]).await;
+    let uri = invite["uri"].as_str().unwrap();
+    let created = visit(uri, &["--new-role", "reader"], "sessionId").await;
+    assert_eq!(created["mode"], "collaborate");
+    let local = created["localSessionId"].as_str().unwrap();
+    let read = agent(&guest, "sessionRead", json!({"sessionId":local})).await;
+    assert_eq!(read["session"]["roleSlug"], "reader");
+    let existing = visit(uri, &["--session", local], "sessionId").await;
+    assert_eq!(existing["localSessionId"], local);
+    let bound = visit(uri, &["--bot"], "membershipId").await;
+    let bot = agent(&guest, "botOutbox", json!({"limit":0})).await;
+    assert_eq!(bound["localSessionId"].as_str().unwrap(), bot["sessionId"]);
+
+    let ticket = room_cli(&a, &["invite", room]).await;
+    let link = ticket["uri"].as_str().unwrap();
+    let preview = agent(&guest, "previewRoomInvite", json!({"uri":link})).await;
+    assert_eq!(preview["title"], "Workshop");
+    let joined = room_cli(&b, &["join", link, "--name", "Lin"]).await;
+    let guest_id = format!("guest_human_{}", joined["membershipId"].as_str().unwrap());
+    let state = agent(&home, "roomState", json!({"sessionId":room})).await;
+    assert!(
+        state["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["sessionId"] == guest_id && m["title"] == "Lin")
+    );
+    let removed = agent(
+        &home,
+        "roomManage",
+        json!({
+            "sessionId":room, "action":{"kind":"remove_members","memberSessionIds":[guest_id]}
+        }),
+    )
+    .await;
+    assert_eq!(removed["removed"], json!([guest_id]));
+    first.quit(&mut home).await.unwrap();
+    second.quit(&mut guest).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bound_agent_and_bot_reply_from_real_hosts() {
+    use crate::{
+        bot_watch::{save_connection, upload_bytes, wait_completed},
+        host_support::Host as Process,
+    };
+    use maka_mock_ai::{
+        ControlPlaneConfig, FinishReason, MockAiBuilder, ModelEntry, NormalizedRequest,
+        NormalizedRole, TurnContext, TurnPlan, Usage,
+    };
+    let a = Sandbox::new().await.unwrap();
+    let b = Sandbox::new().await.unwrap();
+    let mut first = Process::spawn(&a).unwrap();
+    let mut second = Process::spawn(&b).unwrap();
+    let (mut home, _) = first.ready().await.unwrap();
+    let (mut guest, _) = second.ready().await.unwrap();
+    let outgoing = Arc::new(std::sync::Mutex::new(String::new()));
+    let upload = outgoing.clone();
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![
+                ModelEntry::simple("gpt-4.1"),
+                ModelEntry::simple("gpt-4.1-mini"),
+            ],
+            ..Default::default()
+        })
+        .handler_fn(move |req: &NormalizedRequest, _: &TurnContext| {
+            let plan = TurnPlan::new().with_usage(Usage::new(100, 10));
+            let Some(wake) = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == NormalizedRole::User)
+                .map(|m| &m.text)
+                .filter(|t| t.contains("Scope: room-only") && t.contains("fetch-and-reply"))
+            else {
+                return plan.push_text("done").finish(FinishReason::Stop);
+            };
+            let call = |id: &str, name: &str, args| {
+                plan.push_tool_call(id, name, args)
+                    .finish(FinishReason::ToolCalls)
+            };
+            let last = req.messages.last().unwrap();
+            let tool = last.tool_call_id.as_deref();
+            let parse = |prefix: &str| -> serde_json::Value {
+                let line = wake.lines().find_map(|s| s.strip_prefix(prefix)).unwrap();
+                serde_json::from_str(line.strip_suffix(')').unwrap()).unwrap()
+            };
+            match tool {
+                Some("pin") => {
+                    assert!(last.text.contains("pin-tail-verified"), "{}", last.text);
+                    let path = wake
+                        .lines()
+                        .find(|s| s.starts_with("Attachment "))
+                        .unwrap()
+                        .split_once(": ")
+                        .unwrap()
+                        .1;
+                    call("file", "Read", json!({"path":path}))
+                }
+                Some("file") => {
+                    assert!(last.text.contains("visible-on-demand"), "{}", last.text);
+                    let reply = parse("Reply with SessionSend(");
+                    call("room", "Read", json!({"path":reply["sessionId"]}))
+                }
+                Some("room") => {
+                    assert!(
+                        last.text.contains("fetch-and-reply")
+                            && last.text.contains("pin-tail-verified"),
+                        "{}",
+                        last.text
+                    );
+                    let mut reply = parse("Reply with SessionSend(");
+                    reply["message"] = json!("read-and-replied");
+                    reply["attachments"] = json!([*upload.lock().unwrap()]);
+                    call("reply", "SessionSend", reply)
+                }
+                Some("reply") => {
+                    assert!(last.text.contains("posted"), "{}", last.text);
+                    TurnPlan::new()
+                        .push_text("done")
+                        .with_usage(Usage::new(100, 10))
+                        .finish(FinishReason::Stop)
+                }
+                _ if req.tools.iter().any(|t| t.name == "SessionRead")
+                    || tool == Some("discover") =>
+                {
+                    call("pin", "SessionRead", parse("SessionRead("))
+                }
+                _ => call(
+                    "discover",
+                    "tool_search",
+                    json!({"query":"SessionRead SessionSend Read","limit":8}),
+                ),
+            }
+        })
+        .start()
+        .await
+        .unwrap();
+    let connection = save_connection(&guest, &server.base_url()).await;
+    let model =
+        json!({"kind":"model","connectionId":connection,"modelId":"gpt-4.1","thinkingLevel":null});
+    for bot in [true, false] {
+        let created = agent(
+            &home,
+            "create",
+            json!({
+                "kind": "room", "title": "Workshop", "labels": [],
+                "workspace": {"kind": "directory", "path": a.workspace}
+            }),
+        )
+        .await;
+        let room = created["session"]["id"].as_str().unwrap();
+        let pin = agent(
+            &home,
+            "send",
+            json!({"sessionId":room,"message":format!("{}pin-tail-verified","x".repeat(300))}),
+        )
+        .await;
+        agent(
+            &home,
+            "roomManage",
+            json!({"sessionId":room,"action":{"kind":"pin","messageId":pin["messageId"]}}),
+        )
+        .await;
+        let local = if bot {
+            let opened = agent(&guest, "openBot", json!({"title":"Room Bot"})).await;
+            let bot = opened["sessionId"].as_str().unwrap();
+            let start = agent(
+                &guest,
+                "send",
+                json!({"sessionId":bot,"message":"start","backend":model}),
+            )
+            .await;
+            wait_completed(&guest, bot, &start["messageId"]).await;
+            bot.to_owned()
+        } else {
+            let created = agent(
+                &guest,
+                "create",
+                json!({
+                    "title": "Room agent", "labels": [], "backend": model,
+                    "workspace": {"kind": "directory", "path": b.workspace}
+                }),
+            )
+            .await;
+            created["session"]["id"].as_str().unwrap().to_owned()
+        };
+        *outgoing.lock().unwrap() =
+            upload_bytes(&guest, &local, "answer.txt", b"uploaded-by-guest".to_vec()).await;
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 120_000;
+        let invite = agent(&home, "sessionManage", json!({
+            "sessionId": room,
+            "action": {"kind": "create_room_invite", "mode": "collaborate", "maxUses": 1, "expiresAtMs": expires}
+        })).await;
+        let joined = agent(
+            &guest,
+            "sessionManage",
+            json!({
+                "sessionId": local,
+                "action": {"kind": "join_room", "uri": invite["uri"], "name": "Ada"}
+            }),
+        )
+        .await;
+        let member = joined["membershipId"].as_str().unwrap();
+        let target = format!("guest_agent_{member}");
+        let list = agent(&guest, "sessionList", json!({"kind":"room"})).await;
+        assert!(
+            list["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["id"] == joined["sessionId"])
+        );
+        let file = upload_bytes(&home, room, "note.txt", b"visible-on-demand".to_vec()).await;
+        let sent = agent(&home, "send", json!({
+            "sessionId": room, "message": "fetch-and-reply", "mentions": [target], "attachments": [file]
+        })).await;
+        assert_eq!(sent["deliveries"][0]["kind"], "accepted", "{sent}");
+        let read = || agent(&home, "sessionRead", json!({"sessionId":room}));
+        let mut page = read().await;
+        for _ in 0..200 {
+            if page["transcript"]["items"][1]["deliveryStates"][0]["kind"] == "replied" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            page = read().await;
+        }
+        let items = &page["transcript"]["items"];
+        assert_eq!(items[1]["deliveryStates"][0]["kind"], "replied", "{items}");
+        assert_eq!(items[2]["text"], "read-and-replied");
+        assert_eq!(items[2]["author"]["kind"], "guest_agent");
+        assert_eq!(items[2]["author"]["membershipId"], member);
+        assert_eq!(items[2]["replyTo"], sent["messageId"]);
+        assert_eq!(items[2]["attachments"][0]["name"], "answer.txt");
+        let anchor = agent(
+            &guest,
+            "sessionRead",
+            json!({
+                "sessionId":joined["sessionId"], "messageId":pin["messageId"], "anchor":"at"
+            }),
+        )
+        .await;
+        assert_eq!(anchor["transcript"]["items"][0]["id"], pin["messageId"]);
+        assert!(
+            anchor["transcript"]["items"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("pin-tail-verified")
+        );
+        let before = agent(
+            &guest,
+            "sessionRead",
+            json!({
+                "sessionId":joined["sessionId"], "messageId":items[2]["id"], "anchor":"before"
+            }),
+        )
+        .await;
+        assert_eq!(before["transcript"]["items"][0]["id"], pin["messageId"]);
+        assert_eq!(before["transcript"]["items"][1]["id"], sent["messageId"]);
+        let cursor = before["transcript"]["afterCursor"]
+            .as_str()
+            .expect("before-reply page should expose an afterCursor");
+        let next = agent(
+            &guest,
+            "sessionRead",
+            json!({
+                "sessionId":joined["sessionId"], "cursor":cursor
+            }),
+        )
+        .await;
+        assert_eq!(next["transcript"]["items"][0]["id"], items[2]["id"]);
+        let found = agent(
+            &guest,
+            "sessionRead",
+            json!({"sessionId":joined["sessionId"],"searchQuery":"read-and-replied"}),
+        )
+        .await;
+        assert_eq!(found["transcript"]["items"][0]["id"], items[2]["id"]);
+        if bot {
+            second.quit(&mut guest).await.unwrap();
+            let withdrawn=agent(&home,"send",json!({"sessionId":room,"message":"withdrawn-secret","mentions":[target],"attachments":[file]})).await;
+            agent(&home,"roomManage",json!({"sessionId":room,"action":{"kind":"delete_message","messageId":withdrawn["messageId"]}})).await;
+            let offline = agent(
+                &home,
+                "send",
+                json!({"sessionId":room,"message":"offline-silent","mentions":[target]}),
+            )
+            .await;
+            second = Process::spawn(&b).unwrap();
+            guest = second.ready().await.unwrap().0;
+            let mut last = serde_json::Value::Null;
+            for _ in 0..200 {
+                let status = agent(
+                    &home,
+                    "sessionRead",
+                    json!({"sessionId":room,"messageId":offline["messageId"],"anchor":"at"}),
+                )
+                .await;
+                last = status["transcript"]["items"][0]["deliveryStates"][0]["kind"].clone();
+                if last == "silent" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(last, "silent");
+            let transcript = agent(&guest, "sessionRead", json!({"sessionId":local})).await;
+            let messages = transcript["transcript"]["items"].as_array().unwrap();
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|m| m["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("offline-silent")))
+                    .count(),
+                1,
+                "{transcript}"
+            );
+            assert!(!transcript.to_string().contains("withdrawn-secret"));
+            let history = agent(
+                &guest,
+                "history",
+                json!({"sessionId":local,"position":{"kind":"tail"}}),
+            )
+            .await;
+            let marks = agent(
+                &guest,
+                "historyLandmarks",
+                json!({"sessionId":local,"through":history["through"]}),
+            )
+            .await;
+            assert!(
+                marks["landmarks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|mark| mark["roomReply"]
+                        == json!({"sessionId":joined["sessionId"],"messageId":items[2]["id"]})
+                        && mark["label"].as_str().unwrap().contains("read-and-replied")),
+                "{marks}"
+            );
+        }
+        agent(
+            &guest,
+            "sessionManage",
+            json!({"sessionId":joined["sessionId"],"action":{"kind":"leave_room"}}),
+        )
+        .await;
+    }
+    first.quit(&mut home).await.unwrap();
+    second.quit(&mut guest).await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn scoped_room_grants_enforce_auth_survive_invite_expiry_and_relay_restart_and_wipe_on_kick()
+{
+    use maka_agent_state::room::guest::JoinedState;
+    use maka_cli::room_protocol::RoomGrantSource;
+    use maka_host_runtime::application::host::remote_access::PathSource;
+    use maka_remote_pairing::{
+        DeviceIdentity, ROOM_MEMBER_GRANT_BUCKET_SECS, ROOM_MEMBER_GRANT_MIN_TTL_SECS,
+        RelayGrantError, RelayGrantScope, RelaySecret, room_invite::RoomInvite,
+    };
+    use maka_remote_transport::PeerEndpoint;
+
+    timeout(Duration::from_secs(90), async {
+        let root_secret_str = "room-private-root-secret-must-never-leak-K";
+        let secret = RelaySecret::new(root_secret_str).unwrap();
+        let tls = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let relay_server = RelayServer::bind(
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Some(&tls),
+            Some(root_secret_str.into()),
+        )
+        .await
+        .unwrap();
+        let relay_addr = relay_server.https_addr().unwrap();
+        let endpoint = RelayEndpoint {
+            url: format!("https://{relay_addr}"),
+            cert_sha256: Some(hex::encode(tls.cert_sha256())),
+            quic_port: None,
+        };
+
+        let alice_sb = Sandbox::new().await.unwrap();
+        let bob_sb = Sandbox::new().await.unwrap();
+        let (alice_host, alice_store) = machine(&alice_sb).await;
+        let (_bob_host, bob_store) = machine(&bob_sb).await;
+
+        let owner = RunOwner {
+            deployment: alice_host.source().deployment,
+            namespace: serde_json::from_value(json!([Uuid::new_v4()])).unwrap(),
+        };
+        let alice_data = alice_store.data_writer().unwrap();
+        let alice_rooms = RoomStore::new(alice_data.clone(), owner.clone());
+        let room_cfg = json!({
+            "title": "Private Relay Room",
+            "incognito": false,
+            "kind": "room",
+            "labels": [],
+            "pinned": false
+        });
+        alice_store
+            .create_session("s_scoped", "s_scoped", &room_cfg, 1000)
+            .await
+            .unwrap();
+        alice_data
+            .write(alice_rooms.create_statement("s_scoped".into()))
+            .await
+            .unwrap();
+
+        let alice_relay = Relay::new(&endpoint, None, Some(root_secret_str.into())).unwrap();
+        let grants = RoomGrantSource::default();
+        grants.set_local_relays(std::slice::from_ref(&alice_relay));
+        let home = RoomHome::new(alice_host.clone(), alice_data.clone(), owner.clone())
+            .with_grants(grants.clone());
+        let stop = CancellationToken::new();
+        let (send, _recv) = HostPeerTransport::ingress();
+        let transport = home
+            .attach(
+                HostPeerTransport::bind(&alice_host, &[alice_relay], true)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+        let ready_relays = transport.wait_for_relay().await.unwrap();
+        alice_host.set_native_relays(PathSource::ManualPublic, ready_relays.clone()).unwrap();
+        let serving = tokio::spawn(transport.serve(send, stop.clone(), |_, _| {}));
+
+        // 1. Issue a short-lived (3s) Room invite; verify zero root secret K leakage and
+        // cryptographic RoomInvite grant claims.
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let invite_expires_ms = now_ms + 3_000;
+        let invite_routes = grants
+            .mint_invite_routes(ready_relays.clone(), vec![], invite_expires_ms)
+            .await
+            .unwrap();
+        let invite_uri = home
+            .issue(
+                "s_scoped",
+                "Alice",
+                RoomMode::Collaborate,
+                invite_routes,
+                2,
+                invite_expires_ms,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !invite_uri.contains(root_secret_str),
+            "invite URI must never contain raw root secret K"
+        );
+        let parsed_invite = RoomInvite::parse(&invite_uri, now_ms).unwrap();
+        let invite_grant = parsed_invite.routes.relays[0]
+            .relay_grant
+            .as_deref()
+            .expect("private relay invite must carry a scoped mrg1 grant");
+        assert!(invite_grant.starts_with("mrg1."));
+        let any_peer = DeviceIdentity::generate().unwrap().public_key();
+        let verified_invite = secret
+            .verify_grant(invite_grant, &any_peer, now_ms / 1000)
+            .unwrap();
+        assert_eq!(verified_invite.scope, RelayGrantScope::RoomInvite);
+        assert_eq!(verified_invite.sub, None);
+
+        // 2. Zero-config relay-only Guest Bob previews and joins without knowing K.
+        let bob_data = bob_store.data_writer().unwrap();
+        let bob = GuestRooms::new(bob_data.clone(), bob_sb.root.clone());
+        assert_eq!(
+            bob.preview(&invite_uri).await.unwrap(),
+            "Private Relay Room"
+        );
+        let membership_id = bob.join(&invite_uri, "Bob", None).await.unwrap();
+
+        // Wait for subscription connection to be ready and post a message.
+        let initial_post = bob
+            .connection(&membership_id)
+            .await
+            .unwrap()
+            .request(
+                &membership_id,
+                RoomRequest::Post {
+                    text: "hello via scoped grant".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial_post.items.len(), 1);
+
+        // 3. Verify Bob's persisted routes_json contains zero K and a peer-bound 29-30d RoomMember grant.
+        let bob_row = bob.joined(&membership_id).await.unwrap().unwrap();
+        assert!(
+            !bob_row.routes_json.contains(root_secret_str),
+            "guest SQLite routes_json must never contain raw root secret K"
+        );
+        let bob_routes: RoomRoutes = serde_json::from_str(&bob_row.routes_json).unwrap();
+        let member_grant = bob_routes.relays[0]
+            .relay_grant
+            .as_deref()
+            .expect("persisted guest routes must hold a peer-bound RoomMember grant");
+        assert_ne!(member_grant, invite_grant);
+        let bob_key_path = bob_sb.root.join(bob_row.key_file.as_deref().unwrap());
+        let bob_identity = DeviceIdentity::load_or_create(&bob_key_path).unwrap();
+        let bob_pub = bob_identity.public_key();
+        let verify_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let verified_member = secret
+            .verify_grant(member_grant, &bob_pub, verify_now)
+            .unwrap();
+        assert_eq!(verified_member.scope, RelayGrantScope::RoomMember);
+        assert_eq!(verified_member.sub, Some(bob_pub));
+        assert!(verified_member.exp_unix_secs >= verify_now + ROOM_MEMBER_GRANT_MIN_TTL_SECS - 60);
+        assert!(
+            verified_member.exp_unix_secs
+                <= verify_now + ROOM_MEMBER_GRANT_MIN_TTL_SECS + ROOM_MEMBER_GRANT_BUCKET_SECS + 60
+        );
+
+        // 4. Eve steals Bob's RoomMember grant and tries to connect to RelayServer -> rejected!
+        let eve = DeviceIdentity::generate().unwrap();
+        let eve_ep = PeerEndpoint::bind_room(&eve, &bob_routes).await.unwrap();
+        let eve_dial = timeout(
+            Duration::from_secs(10),
+            eve_ep.connect_room(&alice_host.device_identity().public_key().to_string(), &bob_routes),
+        )
+        .await;
+        assert!(
+            eve_dial.is_err() || eve_dial.unwrap().is_err(),
+            "Eve must not connect with Bob's peer-bound RoomMember grant"
+        );
+        assert!(
+            eve_ep.has_relay_auth_denied(),
+            "RelayServer must reject Eve with ServerDeniedAuth"
+        );
+        eve_ep.close().await;
+
+        // 5. Wait for the 3s RoomInvite grant to expire, then restart RelayServer on the same
+        // address + TLS + K and verify both live reconnect AND cold restart of Bob succeed.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let after_expiry = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(
+            secret.verify_grant(invite_grant, &bob_pub, after_expiry),
+            Err(RelayGrantError::Expired)
+        );
+        relay_server.shutdown().await.unwrap();
+        let restarted_relay = RelayServer::bind(
+            None,
+            Some(relay_addr),
+            None,
+            Some(&tls),
+            Some(root_secret_str.into()),
+        )
+        .await
+        .unwrap();
+
+        // First verify LIVE reconnect of the existing Bob instance (without dropping bob).
+        let mut live_reconnected = false;
+        for _ in 0..40 {
+            if let Ok(client) = bob.connection(&membership_id).await
+                && client
+                    .request(
+                        &membership_id,
+                        RoomRequest::Post {
+                            text: "live reconnect after invite expiry and relay restart".into(),
+                            mentions: vec![],
+                            reply_to: None,
+                        },
+                    )
+                    .await
+                    .is_ok()
+            {
+                live_reconnected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(
+            live_reconnected,
+            "existing live Guest Bob must reconnect using RoomMember grant after RoomInvite expires and RelayServer restarts"
+        );
+
+        // Next simulate a cold restart of Bob (fresh GuestRooms from the same SQLite + key directory).
+        drop(bob);
+        let bob_cold = GuestRooms::new(bob_data.clone(), bob_sb.root.clone());
+        bob_cold.resume().await.unwrap();
+        let mut reconnected = false;
+        for _ in 0..40 {
+            if let Ok(client) = bob_cold.connection(&membership_id).await
+                && client
+                    .request(
+                        &membership_id,
+                        RoomRequest::Post {
+                            text: "survived invite expiry and relay restart".into(),
+                            mentions: vec![],
+                            reply_to: None,
+                        },
+                    )
+                    .await
+                    .is_ok()
+            {
+                reconnected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(
+            reconnected,
+            "cold-restarted Guest Bob must reconnect using RoomMember grant after RoomInvite expires and RelayServer restarts"
+        );
+
+        // 6. Alice kicks Bob -> immediate rejection on already-open connection + revocation and wiped grants.
+        let open_client = bob_cold.connection(&membership_id).await.unwrap();
+        let mut bob_changes = bob_data.subscribe_changes().unwrap();
+        home.kick(&membership_id).await.unwrap();
+        let kicked_rpc = open_client
+            .request(
+                &membership_id,
+                RoomRequest::Post {
+                    text: "must be rejected immediately after kick".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                },
+            )
+            .await;
+        assert!(
+            kicked_rpc.is_err(),
+            "already-open connection must reject RPC immediately after Home kicks Guest"
+        );
+        while bob_cold.joined(&membership_id).await.unwrap().unwrap().state != JoinedState::Revoked {
+            bob_changes.changed().await.unwrap();
+        }
+        let revoked_row = bob_cold.joined(&membership_id).await.unwrap().unwrap();
+        assert_eq!(revoked_row.state, JoinedState::Revoked);
+        assert!(
+            !revoked_row.routes_json.contains("mrg1.")
+                && !revoked_row.routes_json.contains(root_secret_str),
+            "revoked guest row must strip all relay grants: {}",
+            revoked_row.routes_json
+        );
+        let revoked_routes: RoomRoutes = serde_json::from_str(&revoked_row.routes_json).unwrap();
+        assert!(!revoked_routes.has_grants());
+        for _ in 0..40 {
+            if !bob_key_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !bob_key_path.exists(),
+            "guest identity key file must be deleted after last room for Home is revoked"
+        );
+
+        // A revoked Guest that kept a copy of its DeviceIdentity and unexpired RoomMember
+        // grant must be rejected by Stream::Routes (no infinite 30-day grant renewal).
+        let revoked_ep = PeerEndpoint::bind_room(&bob_identity, &bob_routes)
+            .await
+            .unwrap();
+        let revoked_conn = revoked_ep
+            .connect_room(
+                &alice_host.device_identity().public_key().to_string(),
+                &bob_routes,
+            )
+            .await
+            .unwrap();
+        let revoked_refresh = maka_cli::room_protocol::RoomClient(revoked_conn)
+            .refresh_routes(&membership_id)
+            .await;
+        assert!(
+            revoked_refresh.is_err(),
+            "revoked Guest must never be allowed to mint a fresh RoomMember grant via Stream::Routes"
+        );
+        revoked_ep.close().await;
+
+        stop.cancel();
+        serving.await.unwrap().unwrap();
+        restarted_relay.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn joined_host_mints_room_grants_via_maka_server_without_local_root_secret() {
+    use maka_cli::room_protocol::RoomGrantSource;
+    use maka_host_runtime::application::host::remote_access::PathSource;
+    use maka_remote_pairing::{
+        DeviceIdentity, RelayGrantScope, RelaySecret, room_invite::RoomInvite,
+    };
+
+    timeout(Duration::from_secs(90), async {
+        let root_secret_str = "server-only-private-relay-secret-K";
+        let secret = RelaySecret::new(root_secret_str).unwrap();
+        let tls = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let relay_server = RelayServer::bind(
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Some(&tls),
+            Some(root_secret_str.into()),
+        )
+        .await
+        .unwrap();
+        let relay_endpoint = RelayEndpoint {
+            url: format!("https://{}", relay_server.https_addr().unwrap()),
+            cert_sha256: Some(hex::encode(tls.cert_sha256())),
+            quic_port: None,
+        };
+        let server_control_relay =
+            Relay::new(&relay_endpoint, None, Some(root_secret_str.into())).unwrap();
+
+        let server_dir = tempfile::tempdir().unwrap();
+        let server_tls = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let server_trust = TlsTrust::LeafSha256(server_tls.cert_sha256());
+        let server_addr = Some("127.0.0.1:0".parse().unwrap());
+        let server_cfg = MakaServerConfig {
+            state_dir: server_dir.path().into(),
+            relay_http: None,
+            api_http: None,
+            relay_https: server_addr,
+            api_https: server_addr,
+            quic: None,
+            advertise_host: None,
+            extra_advertise_hosts: vec![],
+            credentials: Some(server_tls),
+            publish_pin: true,
+            relay_auth_token: None,
+            admin_token: None,
+            notify_webhook: None,
+            limits: Default::default(),
+            web_origins: vec![],
+            web_limits: Default::default(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            updates: ServerUpdates::Development,
+            web_ui: None,
+            allow_insecure_http: false,
+        };
+        let (maka_server, ready) =
+            MakaServer::bind_with_control_relays(server_cfg, &[server_control_relay])
+                .await
+                .unwrap();
+        let server_client = MakaServerClient::new(&ready.server_url, server_trust).unwrap();
+
+        // Alice is a Joined Host: she does NOT possess root_secret_str locally, only her
+        // fleet grant from MakaServer and her host_token for POST /api/v1/host/relay-grant.
+        let alice_sb = Sandbox::new().await.unwrap();
+        let bob_sb = Sandbox::new().await.unwrap();
+        let (alice_host, alice_store) = machine(&alice_sb).await;
+        let (_bob_host, bob_store) = machine(&bob_sb).await;
+
+        let joined = maka_server
+            .join_local_host(
+                alice_host.device_identity(),
+                alice_host.root_id().parse().unwrap(),
+                "Alice Joined".into(),
+            )
+            .await
+            .unwrap();
+        let alice_fleet_grant = joined
+            .directory
+            .relay_grants
+            .get(&relay_endpoint.url)
+            .expect("MakaServer must issue a fleet grant for control relay")
+            .clone();
+        assert!(!alice_fleet_grant.contains(root_secret_str));
+        assert!(alice_fleet_grant.starts_with("mrg1."));
+
+        let owner = RunOwner {
+            deployment: alice_host.source().deployment,
+            namespace: serde_json::from_value(json!([Uuid::new_v4()])).unwrap(),
+        };
+        let alice_data = alice_store.data_writer().unwrap();
+        let alice_rooms = RoomStore::new(alice_data.clone(), owner.clone());
+        let room_cfg = json!({
+            "title": "Joined Host Room",
+            "incognito": false,
+            "kind": "room",
+            "labels": [],
+            "pinned": false
+        });
+        alice_store
+            .create_session("s_joined_host", "s_joined_host", &room_cfg, 1000)
+            .await
+            .unwrap();
+        alice_data
+            .write(alice_rooms.create_statement("s_joined_host".into()))
+            .await
+            .unwrap();
+
+        // Wire ONLY joined_server (no local relay secrets!) on Alice's RoomGrantSource.
+        let grants = RoomGrantSource::default();
+        grants.set_joined_server(Some((server_client.clone(), joined.host_token.clone())));
+        let home = RoomHome::new(alice_host.clone(), alice_data.clone(), owner.clone())
+            .with_grants(grants.clone());
+        let stop = CancellationToken::new();
+        let (send, _recv) = HostPeerTransport::ingress();
+        let alice_fleet_relay = Relay::new(&relay_endpoint, None, Some(alice_fleet_grant)).unwrap();
+        let transport = home
+            .attach(
+                HostPeerTransport::bind(&alice_host, &[alice_fleet_relay], true)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+        let ready_relays = transport.wait_for_relay().await.unwrap();
+        alice_host
+            .set_native_relays(PathSource::ServerDefault, ready_relays.clone())
+            .unwrap();
+        let serving = tokio::spawn(transport.serve(send, stop.clone(), |_, _| {}));
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let expires_ms = now_ms + 60_000;
+        let invite_routes = grants
+            .mint_invite_routes(ready_relays, vec![], expires_ms)
+            .await
+            .unwrap();
+        let invite_uri = home
+            .issue(
+                "s_joined_host",
+                "Alice Joined",
+                RoomMode::Collaborate,
+                invite_routes,
+                1,
+                expires_ms,
+            )
+            .await
+            .unwrap();
+        assert!(!invite_uri.contains(root_secret_str));
+        let parsed = RoomInvite::parse(&invite_uri, now_ms).unwrap();
+        let invite_grant = parsed.routes.relays[0]
+            .relay_grant
+            .as_deref()
+            .expect("Joined Host invite must receive RoomInvite grant from MakaServer");
+        let verified_invite = secret
+            .verify_grant(
+                invite_grant,
+                &DeviceIdentity::generate().unwrap().public_key(),
+                now_ms / 1000,
+            )
+            .unwrap();
+        assert_eq!(verified_invite.scope, RelayGrantScope::RoomInvite);
+
+        // Zero-config Guest Bob joins the Joined Host's Room and exchanges messages.
+        let bob_data = bob_store.data_writer().unwrap();
+        let bob = GuestRooms::new(bob_data, bob_sb.root.clone());
+        let membership_id = bob.join(&invite_uri, "Bob", None).await.unwrap();
+        let posted = bob
+            .connection(&membership_id)
+            .await
+            .unwrap()
+            .request(
+                &membership_id,
+                RoomRequest::Post {
+                    text: "hello joined host via server-minted grant".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(posted.items.len(), 1);
+        assert_eq!(
+            posted.items[0].text,
+            "hello joined host via server-minted grant"
+        );
+
+        let bob_row = bob.joined(&membership_id).await.unwrap().unwrap();
+        assert!(!bob_row.routes_json.contains(root_secret_str));
+        let bob_routes: RoomRoutes = serde_json::from_str(&bob_row.routes_json).unwrap();
+        let member_grant = bob_routes.relays[0]
+            .relay_grant
+            .as_deref()
+            .expect("Joined Host Redeem must mint RoomMember grant via MakaServer");
+        let bob_pub =
+            DeviceIdentity::load_or_create(&bob_sb.root.join(bob_row.key_file.as_deref().unwrap()))
+                .unwrap()
+                .public_key();
+        let verified_member = secret
+            .verify_grant(
+                member_grant,
+                &bob_pub,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .unwrap();
+        assert_eq!(verified_member.scope, RelayGrantScope::RoomMember);
+        assert_eq!(verified_member.sub, Some(bob_pub));
+
+        stop.cancel();
+        serving.await.unwrap().unwrap();
+        maka_server.shutdown().await.unwrap();
+        relay_server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn room_relay_switch_pushes_routes_online_and_recovers_offline_guest_via_new_invite() {
+    use maka_cli::room_protocol::RoomGrantSource;
+    use maka_host_runtime::application::host::remote_access::PathSource;
+    use maka_remote_pairing::{DeviceIdentity, RelayGrantScope, RelaySecret};
+
+    timeout(Duration::from_secs(90), async {
+        let secret_a_str = "relay-switch-secret-A";
+        let secret_b_str = "relay-switch-secret-B";
+        let secret_b = RelaySecret::new(secret_b_str).unwrap();
+        let tls_a = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let tls_b = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let relay_a_srv = RelayServer::bind(
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Some(&tls_a),
+            Some(secret_a_str.into()),
+        )
+        .await
+        .unwrap();
+        let relay_b_srv = RelayServer::bind(
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Some(&tls_b),
+            Some(secret_b_str.into()),
+        )
+        .await
+        .unwrap();
+        let ep_a = RelayEndpoint {
+            url: format!("https://{}", relay_a_srv.https_addr().unwrap()),
+            cert_sha256: Some(hex::encode(tls_a.cert_sha256())),
+            quic_port: None,
+        };
+        let ep_b = RelayEndpoint {
+            url: format!("https://{}", relay_b_srv.https_addr().unwrap()),
+            cert_sha256: Some(hex::encode(tls_b.cert_sha256())),
+            quic_port: None,
+        };
+        let relay_a = Relay::new(&ep_a, None, Some(secret_a_str.into())).unwrap();
+        let relay_b = Relay::new(&ep_b, None, Some(secret_b_str.into())).unwrap();
+
+        let alice_sb = Sandbox::new().await.unwrap();
+        let bob_sb = Sandbox::new().await.unwrap();
+        let carol_sb = Sandbox::new().await.unwrap();
+        let (alice_host, alice_store) = machine(&alice_sb).await;
+        let (_bob_host, bob_store) = machine(&bob_sb).await;
+        let (_carol_host, carol_store) = machine(&carol_sb).await;
+
+        let owner = RunOwner {
+            deployment: alice_host.source().deployment,
+            namespace: serde_json::from_value(json!([Uuid::new_v4()])).unwrap(),
+        };
+        let alice_data = alice_store.data_writer().unwrap();
+        let alice_rooms = RoomStore::new(alice_data.clone(), owner.clone());
+        let room_cfg = json!({
+            "title": "Relay Switch Room",
+            "incognito": false,
+            "kind": "room",
+            "labels": [],
+            "pinned": false
+        });
+        alice_store
+            .create_session("s_switch", "s_switch", &room_cfg, 1000)
+            .await
+            .unwrap();
+        alice_data
+            .write(alice_rooms.create_statement("s_switch".into()))
+            .await
+            .unwrap();
+
+        let grants = RoomGrantSource::default();
+        grants.set_local_relays(std::slice::from_ref(&relay_a));
+        let home = RoomHome::new(alice_host.clone(), alice_data.clone(), owner.clone())
+            .with_grants(grants.clone());
+        let stop_a = CancellationToken::new();
+        let (send_a, _recv_a) = HostPeerTransport::ingress();
+        let transport_a = home
+            .attach(
+                HostPeerTransport::bind(&alice_host, std::slice::from_ref(&relay_a), true)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+        let ready_a = transport_a.wait_for_relay().await.unwrap();
+        alice_host
+            .set_native_relays(PathSource::ManualPublic, ready_a.clone())
+            .unwrap();
+        let serving_a = tokio::spawn(transport_a.serve(send_a, stop_a.clone(), |_, _| {}));
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let invite_a_routes = grants
+            .mint_invite_routes(ready_a, vec![], now_ms + 60_000)
+            .await
+            .unwrap();
+        let invite_a = home
+            .issue(
+                "s_switch",
+                "Alice",
+                RoomMode::Collaborate,
+                invite_a_routes,
+                2,
+                now_ms + 60_000,
+            )
+            .await
+            .unwrap();
+
+        let bob_data = bob_store.data_writer().unwrap();
+        let bob_online = GuestRooms::new(bob_data.clone(), bob_sb.root.clone());
+        let bob_id = bob_online.join(&invite_a, "Bob", None).await.unwrap();
+        bob_online
+            .connection(&bob_id)
+            .await
+            .unwrap()
+            .request(
+                &bob_id,
+                RoomRequest::Post {
+                    text: "bob on relay A".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let carol_agent_cfg = json!({
+            "title": "Carol Agent",
+            "incognito": false,
+            "kind": "agent",
+            "labels": [],
+            "pinned": false
+        });
+        carol_store
+            .create_session("s_carol_agent", "s_carol_agent", &carol_agent_cfg, 1000)
+            .await
+            .unwrap();
+        let carol_data = carol_store.data_writer().unwrap();
+        let carol_initial = GuestRooms::new(carol_data.clone(), carol_sb.root.clone());
+        let carol_id = carol_initial
+            .join(&invite_a, "Carol", Some("s_carol_agent".into()))
+            .await
+            .unwrap();
+        // Wait until Bob's event stream is active on Home, then take Carol offline.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(carol_initial);
+
+        // Switch Alice from Relay A to Relay B: announce BEFORE stopping A!
+        grants
+            .announce_relays_before_stop(
+                Some(std::slice::from_ref(&relay_b)),
+                None,
+                vec![ep_b.clone()],
+            )
+            .await;
+        stop_a.cancel();
+        serving_a.await.unwrap().unwrap();
+        alice_host.stop_remote_path(PathSource::ManualPublic);
+        relay_a_srv.shutdown().await.unwrap();
+
+        let stop_b = CancellationToken::new();
+        let (send_b, _recv_b) = HostPeerTransport::ingress();
+        let transport_b = home
+            .attach(
+                HostPeerTransport::bind(&alice_host, std::slice::from_ref(&relay_b), true)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+        let ready_b = transport_b.wait_for_relay().await.unwrap();
+        alice_host
+            .set_native_relays(PathSource::ManualPublic, ready_b.clone())
+            .unwrap();
+        let serving_b = tokio::spawn(transport_b.serve(send_b, stop_b.clone(), |_, _| {}));
+
+        // Online Bob must have persisted Relay B's RoomMember grant and communicate over Relay B.
+        let mut bob_on_b = false;
+        for _ in 0..40 {
+            if let Ok(client) = bob_online.connection(&bob_id).await
+                && client
+                    .request(
+                        &bob_id,
+                        RoomRequest::Post {
+                            text: "bob auto-migrated to relay B".into(),
+                            mentions: vec![],
+                            reply_to: None,
+                        },
+                    )
+                    .await
+                    .is_ok()
+            {
+                bob_on_b = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(
+            bob_on_b,
+            "online Guest Bob must receive pre-stop Routes push and migrate to Relay B"
+        );
+        let bob_row = bob_online.joined(&bob_id).await.unwrap().unwrap();
+        assert!(bob_row.routes_json.contains(&ep_b.url));
+        assert!(!bob_row.routes_json.contains(secret_b_str));
+
+        // Offline Carol wakes up still pointing at dead Relay A; joining a new invite on Relay B
+        // must preserve her membership_id and refresh her routes to Relay B's RoomMember grant.
+        let carol_recovered = GuestRooms::new(carol_data, carol_sb.root.clone());
+        let now_b = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let invite_b_routes = grants
+            .mint_invite_routes(ready_b, vec![], now_b + 60_000)
+            .await
+            .unwrap();
+        let invite_b = home
+            .issue(
+                "s_switch",
+                "Alice",
+                RoomMode::Collaborate,
+                invite_b_routes,
+                1,
+                now_b + 60_000,
+            )
+            .await
+            .unwrap();
+        let preview_before = maka_agent_native::RoomNetwork::preview(&carol_recovered, &invite_b)
+            .await
+            .unwrap();
+        assert_eq!(
+            preview_before.membership_id.as_deref(),
+            Some(carol_id.as_str())
+        );
+        assert!(
+            preview_before.needs_route_refresh,
+            "previewRoomInvite must flag needsRouteRefresh=true when active room routes changed"
+        );
+        let rejoined_id = carol_recovered
+            .join(&invite_b, "Carol", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            rejoined_id, carol_id,
+            "re-joining via new invite must preserve existing membership_id"
+        );
+        let carol_row = carol_recovered.joined(&carol_id).await.unwrap().unwrap();
+        assert_eq!(
+            carol_row.local_session_id.as_deref(),
+            Some("s_carol_agent"),
+            "refreshing routes with session=None must preserve the existing bound local Agent"
+        );
+        let rebind_err = carol_recovered
+            .join(&invite_b, "Carol", Some("s_other_agent".into()))
+            .await;
+        assert!(
+            rebind_err.is_err(),
+            "explicitly passing a different local sessionId must still be rejected"
+        );
+        let carol_routes: RoomRoutes = serde_json::from_str(&carol_row.routes_json).unwrap();
+        assert_eq!(carol_routes.relays[0].endpoint.url, ep_b.url);
+        let carol_pub = DeviceIdentity::load_or_create(
+            &carol_sb.root.join(carol_row.key_file.as_deref().unwrap()),
+        )
+        .unwrap()
+        .public_key();
+        let verified = secret_b
+            .verify_grant(
+                carol_routes.relays[0].relay_grant.as_deref().unwrap(),
+                &carol_pub,
+                now_b / 1000,
+            )
+            .unwrap();
+        assert_eq!(verified.scope, RelayGrantScope::RoomMember);
+        assert_eq!(verified.sub, Some(carol_pub));
+        let carol_post = carol_recovered
+            .connection(&carol_id)
+            .await
+            .unwrap()
+            .request(
+                &carol_id,
+                RoomRequest::Post {
+                    text: "carol recovered on relay B".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(carol_post.items[0].text, "carol recovered on relay B");
+        let preview_after = maka_agent_native::RoomNetwork::preview(&carol_recovered, &invite_b)
+            .await
+            .unwrap();
+        assert_eq!(
+            preview_after.membership_id.as_deref(),
+            Some(carol_id.as_str())
+        );
+        assert!(
+            !preview_after.needs_route_refresh,
+            "previewRoomInvite must clear needsRouteRefresh once routes and live link match"
+        );
+
+        stop_b.cancel();
+        serving_b.await.unwrap().unwrap();
+        relay_b_srv.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn legacy_v1_home_interoperates_with_current_guest_rooms() {
+    use maka_agent_state::room::{guest::JoinedState, invite::MemberEvent};
+    use maka_remote_pairing::{DeviceIdentity, room_invite::RoomInvite};
+    use maka_remote_transport::{PeerEndpoint, ROOM_ALPN, room_recv_limited, room_send};
+    use tokio::io::join;
+
+    timeout(Duration::from_secs(30), async {
+        let legacy_home_id = DeviceIdentity::generate().unwrap();
+        let legacy_ep = PeerEndpoint::bind_direct(&legacy_home_id, vec![ROOM_ALPN.to_vec()])
+            .await
+            .unwrap();
+        let routes = RoomRoutes {
+            relays: vec![],
+            direct_addrs: legacy_ep.addr().ip_addrs().copied().collect(),
+        };
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let (_ticket, invite_uri) = RoomInvite::issue(
+            &legacy_home_id,
+            "s_legacy_v1".into(),
+            "Legacy Room".into(),
+            "Old Home".into(),
+            "r_legacy_home".into(),
+            RoomMode::ChatOnly,
+            routes,
+            now_ms + 60_000,
+            now_ms,
+        )
+        .unwrap();
+
+        let stop = CancellationToken::new();
+        let server_stop = stop.clone();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            loop {
+                let incoming = tokio::select! {
+                    () = server_stop.cancelled() => break,
+                    incoming = legacy_ep.accept() => match incoming {
+                        Some(incoming) => incoming,
+                        None => break,
+                    },
+                };
+                let Ok(conn) = incoming.await else {
+                    continue;
+                };
+                assert_eq!(conn.alpn(), ROOM_ALPN);
+                tokio::spawn(async move {
+                    while let Ok((send, recv)) = conn.accept_bi().await {
+                        let mut io = join(recv, send);
+                        let req: serde_json::Value =
+                            match room_recv_limited(&mut io, 1024 * 1024).await {
+                                Ok(v) => v,
+                                Err(_) => break,
+                            };
+                        match req.get("kind").and_then(|v| v.as_str()) {
+                            Some("redeem") => {
+                                // Legacy v1 wire format returns plain String membership_id.
+                                let resp: std::result::Result<String, serde_json::Value> =
+                                    Ok("m_legacy_v1".into());
+                                let _ = room_send(&mut io, &resp).await;
+                                let _ = io.shutdown().await;
+                            }
+                            Some("events") => {
+                                let _ = room_send(
+                                    &mut io,
+                                    &MemberEvent::Title("Renamed Legacy Room".into()),
+                                )
+                                .await;
+                                let _ = room_recv_limited::<_, ()>(&mut io, 16).await;
+                                let _ = room_send(&mut io, &MemberEvent::Revoked).await;
+                                let _ = room_recv_limited::<_, ()>(&mut io, 16).await;
+                                let _ = io.shutdown().await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+            legacy_ep.close().await;
+        });
+
+        let bob_sb = Sandbox::new().await.unwrap();
+        let (_bob_host, bob_store) = machine(&bob_sb).await;
+        let bob_data = bob_store.data_writer().unwrap();
+        let bob = GuestRooms::new(bob_data.clone(), bob_sb.root.clone());
+        let mut bob_changes = bob_data.subscribe_changes().unwrap();
+
+        let membership_id = bob.join(&invite_uri, "Bob", None).await.unwrap();
+        assert_eq!(membership_id, "m_legacy_v1");
+
+        while bob.joined(&membership_id).await.unwrap().unwrap().state != JoinedState::Revoked {
+            bob_changes.changed().await.unwrap();
+        }
+        let row = bob.joined(&membership_id).await.unwrap().unwrap();
+        assert_eq!(row.room_title, "Renamed Legacy Room");
+        assert_eq!(row.state, JoinedState::Revoked);
+
+        stop.cancel();
+        let _ = server.await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn builtin_dual_listener_bearer_https_relay_mints_and_serves_room_invites() {
+    use maka_cli::room_protocol::RoomGrantSource;
+    use maka_remote_pairing::{
+        DeviceIdentity, RelayGrantScope, RelaySecret, room_invite::RoomInvite,
+    };
+
+    timeout(Duration::from_secs(90), async {
+        let own_secret_str = "builtin-dual-listener-bearer-secret";
+        let secret = RelaySecret::new(own_secret_str).unwrap();
+        let server_dir = tempfile::tempdir().unwrap();
+        let server_tls = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let server_cfg = MakaServerConfig {
+            state_dir: server_dir.path().into(),
+            relay_http: Some("127.0.0.1:0".parse().unwrap()),
+            api_http: Some("127.0.0.1:0".parse().unwrap()),
+            relay_https: Some("127.0.0.1:0".parse().unwrap()),
+            api_https: Some("127.0.0.1:0".parse().unwrap()),
+            quic: None,
+            advertise_host: None,
+            extra_advertise_hosts: vec![],
+            credentials: Some(server_tls),
+            publish_pin: true,
+            relay_auth_token: Some(own_secret_str.into()),
+            admin_token: None,
+            notify_webhook: None,
+            limits: Default::default(),
+            web_origins: vec![],
+            web_limits: Default::default(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            updates: ServerUpdates::Builtin,
+            web_ui: None,
+            allow_insecure_http: false,
+        };
+        let (maka_server, ready) = MakaServer::bind_with_control_relays(server_cfg, &[])
+            .await
+            .unwrap();
+        let loopback_api_url = format!("http://{}/", ready.api_http_addr.unwrap());
+        let loopback_client = MakaServerClient::new(&loopback_api_url, TlsTrust::System).unwrap();
+        assert!(
+            ready
+                .relay_urls
+                .iter()
+                .all(|r| r.url.starts_with("https://")),
+            "external shareable relay_urls must be HTTPS: {:?}",
+            ready.relay_urls
+        );
+
+        let alice_sb = Sandbox::new().await.unwrap();
+        let bob_sb = Sandbox::new().await.unwrap();
+        let (alice_host, alice_store) = machine(&alice_sb).await;
+        let (_bob_host, bob_store) = machine(&bob_sb).await;
+
+        let joined = maka_server
+            .join_local_host(
+                alice_host.device_identity(),
+                alice_host.root_id().parse().unwrap(),
+                "Alice Builtin".into(),
+            )
+            .await
+            .unwrap();
+        let local_relay_ep = joined.relay_urls[0].clone();
+        assert!(
+            local_relay_ep.url.starts_with("http://127.0.0.1:"),
+            "local Built-in Host transport must connect via loopback HTTP: {}",
+            local_relay_ep.url
+        );
+        let local_relay = Relay::new(
+            &local_relay_ep,
+            None,
+            joined.directory.relay_auth_token.clone(),
+        )
+        .unwrap();
+
+        let owner = RunOwner {
+            deployment: alice_host.source().deployment,
+            namespace: serde_json::from_value(json!([Uuid::new_v4()])).unwrap(),
+        };
+        let alice_data = alice_store.data_writer().unwrap();
+        let alice_rooms = RoomStore::new(alice_data.clone(), owner.clone());
+        let room_cfg = json!({
+            "title": "Builtin Dual Listener Room",
+            "incognito": false,
+            "kind": "room",
+            "labels": [],
+            "pinned": false
+        });
+        alice_store
+            .create_session("s_dual", "s_dual", &room_cfg, 1000)
+            .await
+            .unwrap();
+        alice_data
+            .write(alice_rooms.create_statement("s_dual".into()))
+            .await
+            .unwrap();
+
+        let grants = RoomGrantSource::default();
+        grants.set_joined_server(Some((loopback_client.clone(), joined.host_token.clone())));
+        grants.set_server_relays(std::slice::from_ref(&local_relay));
+        let local_loopback_url = format!("http://{}/", ready.relay_http_addr.unwrap());
+        grants.set_server_room_relays(Some((local_loopback_url, ready.relay_urls.clone())), true);
+        let home = RoomHome::new(alice_host.clone(), alice_data.clone(), owner.clone())
+            .with_grants(grants.clone());
+        let stop = CancellationToken::new();
+        let (send, _recv) = HostPeerTransport::ingress();
+        let transport = home
+            .attach(
+                HostPeerTransport::bind(&alice_host, std::slice::from_ref(&local_relay), true)
+                    .await
+                    .unwrap()
+                    .require_directory_grant(loopback_client.clone(), joined.host_token.clone())
+                    .unwrap(),
+            )
+            .unwrap();
+        let _ready_local = transport.wait_for_relay().await.unwrap();
+        let serving = tokio::spawn(transport.serve(send, stop.clone(), |_, _| {}));
+
+        let shareable_relays = home.effective_room_relays();
+        assert_eq!(shareable_relays, ready.relay_urls);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let expires_ms = now_ms + 60_000;
+        let invite_routes = grants
+            .mint_invite_routes(shareable_relays, vec![], expires_ms)
+            .await
+            .unwrap();
+        let invite_uri = home
+            .issue(
+                "s_dual",
+                "Alice Builtin",
+                RoomMode::Collaborate,
+                invite_routes,
+                1,
+                expires_ms,
+            )
+            .await
+            .unwrap();
+        assert!(!invite_uri.contains(own_secret_str));
+        let parsed = RoomInvite::parse(&invite_uri, now_ms).unwrap();
+        assert_eq!(
+            parsed.routes.relays[0].endpoint.url,
+            ready.relay_urls[0].url
+        );
+        let invite_grant = parsed.routes.relays[0].relay_grant.as_deref().expect(
+            "dual-listener Built-in invite must include mrg1 grant for external HTTPS relay",
+        );
+        assert_eq!(
+            secret
+                .verify_grant(
+                    invite_grant,
+                    &DeviceIdentity::generate().unwrap().public_key(),
+                    now_ms / 1000,
+                )
+                .unwrap()
+                .scope,
+            RelayGrantScope::RoomInvite
+        );
+
+        let bob_data = bob_store.data_writer().unwrap();
+        let bob = GuestRooms::new(bob_data, bob_sb.root.clone());
+        let membership_id = bob.join(&invite_uri, "Bob", None).await.unwrap();
+        let posted = bob
+            .connection(&membership_id)
+            .await
+            .unwrap()
+            .request(
+                &membership_id,
+                RoomRequest::Post {
+                    text: "guest over HTTPS reached builtin host on loopback HTTP".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            posted.items[0].text,
+            "guest over HTTPS reached builtin host on loopback HTTP"
+        );
+        let bob_row = bob.joined(&membership_id).await.unwrap().unwrap();
+        let bob_routes: RoomRoutes = serde_json::from_str(&bob_row.routes_json).unwrap();
+        assert_eq!(bob_routes.relays[0].endpoint.url, ready.relay_urls[0].url);
+        assert!(!bob_row.routes_json.contains(own_secret_str));
+
+        stop.cancel();
+        serving.await.unwrap().unwrap();
+        maka_server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn builtin_with_unauthenticated_external_public_relay_keeps_external_relay_instead_of_own_https_relay()
+ {
+    use maka_cli::room_protocol::RoomGrantSource;
+    use maka_remote_pairing::room_invite::RoomInvite;
+
+    timeout(Duration::from_secs(90), async {
+        // External unauthenticated Public Relay A.
+        let relay_a_srv = RelayServer::bind(
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ep_a = RelayEndpoint {
+            url: format!("http://{}/", relay_a_srv.http_addr().unwrap()),
+            cert_sha256: None,
+            quic_port: None,
+        };
+        let relay_a = Relay::new(&ep_a, None, None).unwrap();
+
+        // Built-in Maka Server with its own dual listeners (loopback HTTP + Bearer HTTPS relay B)
+        // PLUS external unauthenticated Public Relay A in control_relays.
+        let server_dir = tempfile::tempdir().unwrap();
+        let server_tls = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let server_cfg = MakaServerConfig {
+            state_dir: server_dir.path().into(),
+            relay_http: Some("127.0.0.1:0".parse().unwrap()),
+            api_http: Some("127.0.0.1:0".parse().unwrap()),
+            relay_https: Some("127.0.0.1:0".parse().unwrap()),
+            api_https: Some("127.0.0.1:0".parse().unwrap()),
+            quic: None,
+            advertise_host: None,
+            extra_advertise_hosts: vec![],
+            credentials: Some(server_tls),
+            publish_pin: true,
+            relay_auth_token: Some("builtin-own-secret-B".into()),
+            admin_token: None,
+            notify_webhook: None,
+            limits: Default::default(),
+            web_origins: vec![],
+            web_limits: Default::default(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            updates: ServerUpdates::Builtin,
+            web_ui: None,
+            allow_insecure_http: false,
+        };
+        let (maka_server, ready) =
+            MakaServer::bind_with_control_relays(server_cfg, std::slice::from_ref(&relay_a))
+                .await
+                .unwrap();
+        let loopback_api_url = format!("http://{}/", ready.api_http_addr.unwrap());
+        let loopback_client = MakaServerClient::new(&loopback_api_url, TlsTrust::System).unwrap();
+
+        let alice_sb = Sandbox::new().await.unwrap();
+        let bob_sb = Sandbox::new().await.unwrap();
+        let (alice_host, alice_store) = machine(&alice_sb).await;
+        let (_bob_host, bob_store) = machine(&bob_sb).await;
+
+        // Local Built-in Host enrolls: because Relay A has no Bearer secret, server hands back
+        // Relay A on ServerDefault (and ManualPublic is deduplicated to empty).
+        let joined = maka_server
+            .join_local_host(
+                alice_host.device_identity(),
+                alice_host.root_id().parse().unwrap(),
+                "Alice Builtin External A".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(joined.relay_urls, vec![ep_a.clone()]);
+
+        let owner = RunOwner {
+            deployment: alice_host.source().deployment,
+            namespace: serde_json::from_value(json!([Uuid::new_v4()])).unwrap(),
+        };
+        let alice_data = alice_store.data_writer().unwrap();
+        let alice_rooms = RoomStore::new(alice_data.clone(), owner.clone());
+        let room_cfg = json!({
+            "title": "External Unauth Relay A Room",
+            "incognito": false,
+            "kind": "room",
+            "labels": [],
+            "pinned": false
+        });
+        alice_store
+            .create_session("s_ext_a", "s_ext_a", &room_cfg, 1000)
+            .await
+            .unwrap();
+        alice_data
+            .write(alice_rooms.create_statement("s_ext_a".into()))
+            .await
+            .unwrap();
+
+        let grants = RoomGrantSource::default();
+        grants.set_joined_server(Some((loopback_client.clone(), joined.host_token.clone())));
+        grants.set_server_relays(std::slice::from_ref(&relay_a));
+        let local_loopback_url = format!("http://{}/", ready.relay_http_addr.unwrap());
+        grants.set_server_room_relays(Some((local_loopback_url, ready.relay_urls.clone())), true);
+        let home = RoomHome::new(alice_host.clone(), alice_data.clone(), owner.clone())
+            .with_grants(grants.clone());
+        let stop = CancellationToken::new();
+        let (send, _recv) = HostPeerTransport::ingress();
+        let transport = home
+            .attach(
+                HostPeerTransport::bind(&alice_host, std::slice::from_ref(&relay_a), true)
+                    .await
+                    .unwrap()
+                    .require_directory_grant(loopback_client.clone(), joined.host_token.clone())
+                    .unwrap(),
+            )
+            .unwrap();
+        let _ready_a = transport.wait_for_relay().await.unwrap();
+        let serving = tokio::spawn(transport.serve(send, stop.clone(), |_, _| {}));
+
+        // effective_room_relays MUST keep external Relay A and MUST NOT substitute Built-in's own HTTPS relay B.
+        let effective = home.effective_room_relays();
+        assert_eq!(
+            effective,
+            vec![ep_a.clone()],
+            "external unauthenticated Public Relay A must not be overwritten with Built-in's own HTTPS relay B"
+        );
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let invite_routes = grants
+            .mint_invite_routes(effective, vec![], now_ms + 60_000)
+            .await
+            .unwrap();
+        let invite_uri = home
+            .issue(
+                "s_ext_a",
+                "Alice Builtin External A",
+                RoomMode::Collaborate,
+                invite_routes,
+                1,
+                now_ms + 60_000,
+            )
+            .await
+            .unwrap();
+        let parsed = RoomInvite::parse(&invite_uri, now_ms).unwrap();
+        assert_eq!(parsed.routes.relays[0].endpoint.url, ep_a.url);
+        assert!(parsed.routes.relays[0].relay_grant.is_none());
+
+        let bob_data = bob_store.data_writer().unwrap();
+        let bob = GuestRooms::new(bob_data, bob_sb.root.clone());
+        let membership_id = bob.join(&invite_uri, "Bob", None).await.unwrap();
+        let posted = bob
+            .connection(&membership_id)
+            .await
+            .unwrap()
+            .request(
+                &membership_id,
+                RoomRequest::Post {
+                    text: "joined via external unauthenticated relay A".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            posted.items[0].text,
+            "joined via external unauthenticated relay A"
+        );
+
+        // Wait for Bob's v2 event stream to attach on Relay A, then clear Public Relay A:
+        // pre-stop announcement must target Built-in's own external HTTPS relay B (not A).
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let fallback = grants
+            .builtin_external_room_relays()
+            .expect("Built-in Server must expose its own external HTTPS relay B as fallback");
+        assert_eq!(fallback, ready.relay_urls);
+        grants
+            .announce_relays_before_stop(Some(&[]), None, fallback)
+            .await;
+        let mut migrated = false;
+        for _ in 0..40 {
+            let row = bob.joined(&membership_id).await.unwrap().unwrap();
+            if let Ok(routes) = serde_json::from_str::<RoomRoutes>(&row.routes_json)
+                && routes
+                    .relays
+                    .first()
+                    .is_some_and(|r| r.endpoint.url == ready.relay_urls[0].url && r.relay_grant.is_some())
+            {
+                assert!(!row.routes_json.contains("builtin-own-secret-B"));
+                migrated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            migrated,
+            "clearing external Public Relay A must announce Built-in's own external HTTPS relay B to online Guest Bob before stop"
+        );
+
+        stop.cancel();
+        serving.await.unwrap().unwrap();
+        maka_server.shutdown().await.unwrap();
+        relay_a_srv.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

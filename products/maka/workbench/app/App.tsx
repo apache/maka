@@ -106,7 +106,6 @@ import {
   canDockPreview,
   isBrowserDocked,
   isCompactViewport,
-  sideCardWidth,
   sidePaneRoom,
   sidePaneVisible,
 } from './Workbench';
@@ -143,14 +142,18 @@ import { InteractionAction } from './InteractionComposer';
 import { registerDesktopLeaseSystemPermissionsOpener } from './desktopLeaseHost';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { createPlugins } from './plugins/registry';
-import { PluginInstances } from './plugins/RuntimeView';
+import { PluginInstances, registerPluginErrorRecovery } from './plugins/RuntimeView';
 import { MirrorBrowser } from './MirrorBrowser';
 import { ConnectComputer, RootEmptyState, WslActivationPanel } from './ComputerModals';
 import { SettingsComputerSwitcher, type WorkspaceBrowserFleet } from './ComputerFilterPopover';
 import { WorkspaceBrowser } from './WorkspaceBrowser';
 import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
-import { resolveMultiComputerTargetRoot, type FleetMarkReadTarget } from './sidebarMultiComputer';
+import {
+  resolveMultiComputerTargetRoot,
+  selectBotOnRoot,
+  type FleetMarkReadTarget,
+} from './sidebarMultiComputer';
 import {
   activateWsl,
   connectRoot,
@@ -178,6 +181,9 @@ import {
   type WslEnvironmentInfo,
 } from './scopedRoots';
 import { ensurePredictionPreferences } from './messagePrediction';
+import { RoomJoin } from './RoomJoin';
+import { openRoomJoin, roomInviteNavigation } from './roomInviteNavigation';
+import { subscribeRoomInviteLinks } from './roomInviteLinks';
 import { watchNotificationPress } from './notifications';
 import { errorText, renderText, UiError } from './text';
 import { collectUnread, runWithConcurrency } from './unread';
@@ -1128,17 +1134,17 @@ function App(
   // asked, then its conversation. One at a time; it stays with that conversation.
   type SideCard = {
     parent: string | null;
+    /** Optional vertical page coordinate (px) where the side chat was triggered. */
+    anchorTop?: number;
     /** Its conversation, once the question is asked. */
     pane: Signal<SidePane | null>;
     render(): JSX.Element;
   };
   const sideCard = signal<SideCard | null>(null);
-  const sideCardBudget = () =>
-    workspaceMode() === 'conversations' && sideCard() !== null ? sideCardWidth() : 0;
   const previewShown = () => preview()?.shown() ?? false;
   const previewFullscreen = () =>
     platform.idiom !== 'terminal' &&
-    canDockPreview(sideCardBudget()) &&
+    canDockPreview() &&
     (preview()?.shown() ?? false) &&
     (preview()?.fullscreen?.() ?? false);
   const closePreview = () => {
@@ -1151,17 +1157,15 @@ function App(
       workspaceMode() !== 'conversations' ||
       (preview()?.modalSuppressed() ?? false),
     focused: () => preview()?.focused() ?? false,
-    cardWidth: sideCardBudget,
     close: closePreview,
   });
   const sideRoom = () =>
     sidePaneRoom(
-      sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget()),
-      previewShown() && canDockPreview(sideCardBudget()),
-      sideCardBudget(),
+      sidebarExpanded() && canDockBrowser(previewShown()),
+      previewShown() && canDockPreview(),
     );
   const preferredSide = () => {
-    if (!previewShown() || !canDockPreview(sideCardBudget())) return -1;
+    if (!previewShown() || !canDockPreview()) return -1;
     const id = preview()?.selectionConversation?.()?.sessionId;
     return id ? sides().findIndex((pane) => pane.id() === id) : -1;
   };
@@ -1297,6 +1301,7 @@ function App(
       if (!closed || !alive || blocked()) return;
       const card: SideCard = {
         parent: selected(),
+        anchorTop: request.anchorTop,
         pane: signal<SidePane | null>(null),
         // The card stays as its question becomes a conversation.
         render: () => (
@@ -1432,7 +1437,7 @@ function App(
           sides.set(sides().filter((side) => side !== pane));
         } else {
           const room = sideRoom();
-          if (room === 0 && sidebarExpanded() && sidePaneRoom(true, false, sideCardBudget()) === 0)
+          if (room === 0 && sidebarExpanded() && sidePaneRoom(true, false) === 0)
             sidebarExpanded.set(false);
           const destination = Math.min(index, Math.max(0, room - 1));
           if (id !== original || index !== destination) {
@@ -1475,7 +1480,7 @@ function App(
               return reply.value;
             })();
       if (value.kind !== 'opened') {
-        throw new UiError('Bot could not be opened: {reason}', {
+        throw new UiError('Baka could not be opened: {reason}', {
           reason: value.reason ?? value.kind,
         });
       }
@@ -1695,12 +1700,19 @@ function App(
     if (isCompactViewport()) sidebarExpanded.set(false);
     void (async () => {
       try {
-        const botSessionId = await ensureBotSession(targetRootId);
-        if (!botSessionId || !current()) return;
-        const opened = await switchSelection(
-          { rootId: targetRootId, sessionId: botSessionId, kind: 'agent' },
+        const opened = await selectBotOnRoot({
+          rootId: targetRootId,
+          activeSessionId: () => {
+            const state = rootCatalog.botStates().get(targetRootId);
+            if (state) return state.activeSessionId;
+            return activeViewOwner()?.rootId === targetRootId
+              ? (session()?.activeBotSessionId?.() ?? null)
+              : null;
+          },
+          ensureBotSession,
+          switchSelection,
           current,
-        );
+        });
         if (opened && current() && target()?.rootId !== targetRootId) chooseTarget(targetRootId);
       } catch (reason) {
         if (alive) {
@@ -2148,14 +2160,13 @@ function App(
       expanded: sidebarExpanded(),
       previewShown: previewShown(),
       previewFullscreen: previewFullscreen(),
-      cardWidth: sideCardBudget(),
     });
   const whatsNewMobileDrawerOpen = () =>
     !settingsOpened() && isCompactViewport() && sidebarExpanded();
   const sidebarHover = createSidebarHover(
     () =>
       !sidebarExpanded() &&
-      canDockBrowser(previewShown(), sideCardBudget()) &&
+      canDockBrowser(previewShown()) &&
       conversationPaneVisible() &&
       !blocked(),
   );
@@ -2259,6 +2270,18 @@ function App(
     }
     apply();
   };
+  if (ownTitleBar)
+    cleanup(
+      subscribeRoomInviteLinks((uri) => {
+        mainWindow?.focus();
+        openRoomJoin(uri);
+      }),
+    );
+  effect(() => {
+    if (roomInviteNavigation()?.kind !== 'relay') return;
+    roomInviteNavigation.set(null);
+    openSettingsFor(localRootId, undefined, 'remote-access#relays');
+  });
   const closeSettings = () => {
     if (!alive || blocked()) return;
     navigationGeneration++;
@@ -2347,15 +2370,9 @@ function App(
     },
     sidebarShown: sidebarExpanded,
     ...(sidebarHover && { sidebarHover: sidebarHover.hover }),
-    sidebarDocked: () =>
-      canDockBrowser(
-        previewShown() && !previewFullscreen(),
-        previewFullscreen() ? 0 : sideCardBudget(),
-      ),
+    sidebarDocked: () => canDockBrowser(previewShown() && !previewFullscreen()),
     previewDocked: () =>
-      sideCardBudget() > 0 ||
-      (previewShown() && canDockPreview(sideCardBudget())) ||
-      Math.min(sideRoom(), sides().length) > 0,
+      (previewShown() && canDockPreview()) || Math.min(sideRoom(), sides().length) > 0,
     showSidebar() {
       if (blocked()) return;
       sidebarHover?.close();
@@ -2393,6 +2410,26 @@ function App(
   cleanup(
     registerDesktopLeaseSystemPermissionsOpener(() => {
       shell.openSettings(undefined, 'system-permissions');
+    }),
+  );
+  cleanup(
+    registerPluginErrorRecovery({
+      isRemote: () =>
+        platform.os !== 'web' &&
+        (settingsOpened()
+          ? activeSettingsRootId() !== null && activeSettingsRootId() !== localRootId
+          : rootId() !== localRootId),
+      switchToLocal: () => {
+        if (settingsOpened()) {
+          applySettingsComputer(localRootId);
+        } else {
+          void showLocal();
+        }
+      },
+      canOpenSettings: () => !settingsOpened(),
+      openSettings: () => {
+        openSettingsFor(platform.os !== 'web' ? localRootId : defaultSettingsRootId());
+      },
     }),
   );
   let trayLauncherControls: {
@@ -2575,7 +2612,7 @@ function App(
       previewDocked: () => {
         const index = sides().indexOf(pane);
         return (
-          (previewShown() && canDockPreview(sideCardBudget())) ||
+          (previewShown() && canDockPreview()) ||
           (index >= 0 && index + 1 < Math.min(sideRoom(), sides().length))
         );
       },
@@ -2964,7 +3001,7 @@ function App(
     projectError: () => '',
     setScope: () => {},
     setFilter: (next: 'all' | 'archived' | 'needs_you') => webEmptyFilter.set(next),
-    setGroupedSessionsActive: () => {},
+    acquireGroupedSessions: () => () => {},
     loadMore: async () => 'complete' as const,
     refresh: async () => rootCatalog.refresh(),
   };
@@ -3714,6 +3751,21 @@ function App(
         </ModalDialog>
       </If>
       <HostProvider value={appHost}>
+        <RoomJoin
+          roots={roots}
+          activeRootId={rootId}
+          localRootId={localRootId}
+          initialWorkspace={(targetRootId) => {
+            const current = checkout();
+            return current?.rootId === targetRootId ? current.path : undefined;
+          }}
+          resolveHost={async (targetRootId) => {
+            if (platform.os !== 'web' && targetRootId === localRootId) return appHost;
+            const scoped = await scopeRoot(targetRootId);
+            return createHost(scoped as unknown as typeof uiHost);
+          }}
+          open={(targetRootId, id) => openSessionOn(targetRootId, id, { kind: 'room' })}
+        />
         <Each of={picker() ? [picker()!] : []} key={(choice) => choice.instance}>
           {(choice) => {
             const { root, targets, instance } = choice();

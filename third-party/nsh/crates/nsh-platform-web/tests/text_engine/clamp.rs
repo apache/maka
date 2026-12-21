@@ -18,6 +18,181 @@ fn clamped(s: &str, max_lines: u32) -> AttributedText {
 }
 
 #[test]
+fn middle_retains_both_ends_as_the_box_changes() {
+    check_widths(EllipsizeMode::Middle, "ab…hi");
+}
+
+#[test]
+fn head_retains_the_suffix_as_the_box_changes() {
+    check_widths(EllipsizeMode::Head, "…fghi");
+}
+
+fn check_widths(mode: EllipsizeMode, expected: &str) {
+    let engine = WebTextEngine::default();
+    let w = engine
+        .measure(&engine.prepare(&clamped("x", 0)), None)
+        .width
+        .0;
+    let mut t = clamped("abcdefghi", 1);
+    t.ellipsize = mode;
+    let p = engine.prepare(&t);
+    for (width, want) in [
+        (5.0, expected),
+        (0.5, "…"),
+        (10.0, "abcdefghi"),
+        (5.0, expected),
+    ] {
+        let layout = engine.layout(&p, engine.measure(&p, Some(Points(width * w))));
+        let runs = &layout.downcast::<WebLayout>().unwrap().runs;
+        let shown: String = runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(shown, want);
+        assert_eq!(engine.lines(&layout)[0].end, 9);
+    }
+}
+
+#[test]
+fn a_middle_cut_keeps_the_suffix_style_link_and_original_offsets() {
+    let engine = WebTextEngine::default();
+    let w = engine
+        .measure(&engine.prepare(&clamped("x", 0)), None)
+        .width
+        .0;
+    let mut t = clamped("ab中文👩‍💻", 1);
+    t.ellipsize = EllipsizeMode::Middle;
+    let style = ResolvedTextStyle {
+        color: Color(0xff0000ff),
+        ..Default::default()
+    };
+    t.push("report.pdf", style);
+    let end = t.len_utf16();
+    t.links.push(TextLink {
+        start: end - 4,
+        end,
+        node: 2,
+        events: EventMask::default(),
+        focus_stop: true,
+    });
+    let p = engine.prepare(&t);
+    let layout = engine.layout(&p, engine.measure(&p, Some(Points(9.0 * w))));
+    let web = layout.downcast::<WebLayout>().unwrap();
+    assert_eq!(web.spoken_label(&t).as_deref(), Some("ab中文👩‍💻report.pdf"));
+    let suffix = web.runs.last().unwrap();
+    assert_eq!(suffix.text, ".pdf");
+    assert_eq!(suffix.start, Some(end - 4));
+    assert_eq!(web.styles[suffix.style as usize].style.color, style.color);
+    assert_eq!(suffix.links, [(0, 4, 0)]);
+    let at = |x| {
+        engine.hit_test(
+            &layout,
+            nsh_core::geometry::point(Points(x * w), Points(1.0)),
+        )
+    };
+    assert_eq!(at(4.0).offset, 4);
+    assert_eq!(at(5.0).offset, end - 4);
+    assert_eq!(
+        engine.caret_rect(&layout, at(5.0)).unwrap().left(),
+        Points(5.0 * w)
+    );
+    let mut boxes = Vec::new();
+    engine.range_rects(&layout, 4..end - 4, &mut boxes);
+    assert!(boxes.is_empty(), "the marker is not selectable");
+    engine.range_rects(&layout, end - 4..end, &mut boxes);
+    assert_eq!(boxes[0].left(), Points(5.0 * w));
+}
+
+#[test]
+fn suffixes_start_at_cluster_boundaries_and_keep_their_direction() {
+    let engine = WebTextEngine::default();
+    let w = engine
+        .measure(&engine.prepare(&clamped("x", 0)), None)
+        .width
+        .0;
+    for (input, expected) in [
+        ("longword👩‍💻z", "…z"),
+        ("longworde\u{301}z", "…z"),
+        ("longword👍🏻z", "…z"),
+        ("longword中文", "…中文"),
+        ("longwordאב", "…אב"),
+    ] {
+        let mut t = clamped(input, 1);
+        t.ellipsize = EllipsizeMode::Head;
+        let p = engine.prepare(&t);
+        let layout = engine.layout(&p, engine.measure(&p, Some(Points(3.0 * w))));
+        let runs = &layout.downcast::<WebLayout>().unwrap().runs;
+        assert_eq!(
+            runs.iter().map(|r| r.text.as_str()).collect::<String>(),
+            expected
+        );
+        assert_eq!(runs.last().unwrap().rtl, input.ends_with("אב"));
+    }
+}
+
+#[test]
+fn a_head_cut_does_not_move_a_retained_attachment_into_a_hidden_slot() {
+    let engine = WebTextEngine::default();
+    let mut t = clamped("", 1);
+    t.ellipsize = EllipsizeMode::Head;
+    let size = nsh_core::Size::new(Points(10.0), Points(10.0));
+    t.push_attachment(size, Default::default());
+    t.push("a long paragraph of words", Default::default());
+    t.push_attachment(size, Default::default());
+    let p = engine.prepare(&t);
+    let layout = engine.layout(&p, engine.measure(&p, Some(Points(40.0))));
+    assert!(matches!(&engine.attachments(&layout)[..], [None, Some(_)]));
+}
+
+#[test]
+fn a_middle_cut_inside_two_words_measures_only_their_edges() {
+    let engine = WebTextEngine::default();
+    let w = engine
+        .measure(&engine.prepare(&clamped("x", 0)), None)
+        .width
+        .0;
+    let input = format!(
+        "{} {} {}",
+        "a".repeat(80),
+        "word ".repeat(2000),
+        "b".repeat(80)
+    );
+    let mut t = clamped(&input, 1);
+    t.ellipsize = EllipsizeMode::Middle;
+    let p = engine.prepare(&t);
+    let size = engine.measure(&p, Some(Points(81.0 * w)));
+    crate::ffi::reset_measure_counts();
+    let layout = engine.layout(&p, size);
+    let runs = &layout.downcast::<WebLayout>().unwrap().runs;
+    assert_eq!(
+        runs.iter().map(|r| r.text.as_str()).collect::<String>(),
+        format!("{}…{}", "a".repeat(40), "b".repeat(40))
+    );
+    assert_eq!(runs.last().unwrap().start, Some(t.len_utf16() - 40));
+    // Two binary searches and the marker, independent of the hidden words.
+    assert!(crate::ffi::measure_counts().0 <= 17);
+}
+
+#[test]
+fn a_middle_cut_on_the_last_visible_line_preserves_rtl_order() {
+    let engine = WebTextEngine::default();
+    let w = engine
+        .measure(&engine.prepare(&clamped("x", 0)), None)
+        .width
+        .0;
+    let mut t = clamped("א\nאבגדהוזחט", 2);
+    t.rtl = true;
+    t.ellipsize = EllipsizeMode::Middle;
+    let p = engine.prepare(&t);
+    let layout = engine.layout(&p, engine.measure(&p, Some(Points(5.0 * w))));
+    let runs = &layout.downcast::<WebLayout>().unwrap().runs;
+    assert_eq!(
+        runs.iter().map(|r| r.text.as_str()).collect::<String>(),
+        "אאב…חט"
+    );
+    let suffix = runs.last().unwrap();
+    assert_eq!(suffix.start, Some(9));
+    assert!(suffix.rtl && suffix.x < runs[1].x);
+}
+
+#[test]
 fn clamped_last_line_is_cut_at_the_box() {
     let engine = WebTextEngine::default();
     // The stub measures every character equally wide.

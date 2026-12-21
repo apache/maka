@@ -31,6 +31,7 @@ use objc2_ui_kit::{
 
 use crate::{
     component::{ComponentContext, ComponentFactory, NativeComponent},
+    decor::PreviewBorder,
     system_menu_button::{Choose, Entry, elements, keep_item_order, parse_items},
 };
 
@@ -78,6 +79,8 @@ pub(crate) struct Ivars {
     interaction: RefCell<Option<(Retained<UIContextMenuInteraction>, Weak<UIView>)>>,
     /// The trigger the current menu is about: its preview.
     trigger: RefCell<Option<Weak<UIView>>>,
+    /// Temporary border stroke swapped onto the lifted trigger for iOS 26+.
+    preview_border: RefCell<Option<PreviewBorder>>,
     /// The opening the last configuration made, until its menu ends.
     opening: RefCell<Option<Rc<Opening>>>,
 }
@@ -216,14 +219,20 @@ define_class!(
             // turn, so JS always hears the choice before the dismissal. A
             // handler running later still is told at once, after it.
             let (context, opening, mtm) = (ivars.context.clone(), ivars.opening.take(), self.mtm());
+            let preview_border = Rc::new(RefCell::new(ivars.preview_border.take()));
             let close = move || {
                 let context = context.clone();
                 let opening = MainThreadBound::new(opening.clone(), mtm);
+                let preview_border = MainThreadBound::new(preview_border.clone(), mtm);
                 let ending = MainThreadBound::new(ending.clone(), mtm);
                 DispatchQueue::main().exec_async(move || {
                     let mtm = MainThreadMarker::new().expect("main queue");
                     let ending = ending.into_inner(mtm);
                     let opening = opening.into_inner(mtm);
+                    let preview_border = preview_border.into_inner(mtm);
+                    if let Some(border) = preview_border.borrow_mut().take() {
+                        border.restore();
+                    }
                     if let Some(opening) = opening {
                         opening.ended.set(true);
                         if let Some(choice) = opening.chosen.take() {
@@ -288,6 +297,7 @@ impl NshContextMenu {
             context,
             interaction: RefCell::default(),
             trigger: RefCell::default(),
+            preview_border: RefCell::default(),
             opening: RefCell::default(),
         });
         // SAFETY: UIView's designated initializer.
@@ -349,11 +359,18 @@ impl NshContextMenu {
     }
 
     fn detach(&self) {
+        self.restore_preview_border();
         if let Some((interaction, view)) = self.ivars().interaction.take()
             && let Some(view) = view.load()
         {
             // SAFETY: UIView's `removeInteraction:` with one it holds.
             let () = unsafe { msg_send![&*view, removeInteraction: &*interaction] };
+        }
+    }
+
+    fn restore_preview_border(&self) {
+        if let Some(border) = self.ivars().preview_border.take() {
+            border.restore();
         }
     }
 
@@ -372,6 +389,7 @@ impl NshContextMenu {
         let host = interaction.view()?;
         let (_, wrapper) = self.host()?;
         let trigger = drawn(trigger_at(&host, &wrapper, location)?);
+        self.restore_preview_border();
         ivars.trigger.replace(Some(Weak::from_retained(&trigger)));
         let mtm = self.mtm();
         let opening = Rc::new(Opening::default());
@@ -430,6 +448,18 @@ impl NshContextMenu {
     fn preview(&self) -> Option<Retained<UITargetedPreview>> {
         let trigger = self.ivars().trigger.borrow().as_ref()?.load()?;
         trigger.window()?;
+        if !self
+            .ivars()
+            .preview_border
+            .borrow()
+            .as_ref()
+            .is_some_and(|b| b.matches(&trigger))
+        {
+            self.restore_preview_border();
+            self.ivars()
+                .preview_border
+                .replace(PreviewBorder::take(&trigger));
+        }
         let mtm = self.mtm();
         let parameters = UIPreviewParameters::new(mtm);
         parameters.setVisiblePath(Some(&crate::decor::outline(&trigger)));

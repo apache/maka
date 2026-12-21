@@ -65,6 +65,7 @@ function backendSummary(role: RoleSummary): string {
   if (!role.backendDisplay) return tr('Follow default');
   return [
     role.backendDisplay.label,
+    role.backendDisplay.hostName,
     role.backendDisplay.sourceName,
     role.backendDisplay.thinkingLevel,
   ]
@@ -89,7 +90,7 @@ export function RoleSelect(props: {
   disabled?(): boolean;
   select(role: RoleSummary): void;
   clear(): void;
-  createFromCurrent(): void;
+  createFromCurrent?(): void;
 }) {
   const host = useHost();
   const open = signal(false);
@@ -355,26 +356,28 @@ export function RoleSelect(props: {
               </If>
             </View>
           </Scroll>
-          <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
-          <Button
-            accessibilityLabel={tr('New role from current settings')}
-            onPress={() => {
-              open.set(false);
-              props.createFromCurrent();
-            }}
-            style={{ ...menuRowStyle(), flexDirection: 'row', alignItems: 'center', gap: 6 }}
-            focusVisibleStyle={menuRowHoverStyle()}
-          >
-            <Icon name="plus" size={13} color={C.accentText} />
-            <Text
-              style={[
-                { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
-                { numberOfLines: 1, textOverflow: 'ellipsis' },
-              ]}
+          <If when={props.createFromCurrent}>
+            <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+            <Button
+              accessibilityLabel={tr('New role from current settings')}
+              onPress={() => {
+                open.set(false);
+                props.createFromCurrent?.();
+              }}
+              style={{ ...menuRowStyle(), flexDirection: 'row', alignItems: 'center', gap: 6 }}
+              focusVisibleStyle={menuRowHoverStyle()}
             >
-              {tr('New role from current settings')}
-            </Text>
-          </Button>
+              <Icon name="plus" size={13} color={C.accentText} />
+              <Text
+                style={[
+                  { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
+                  { numberOfLines: 1, textOverflow: 'ellipsis' },
+                ]}
+              >
+                {tr('New role from current settings')}
+              </Text>
+            </Button>
+          </If>
         </View>
 
         <If when={showPreview()}>
