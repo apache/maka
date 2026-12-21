@@ -153,7 +153,6 @@ fn select_line(app: &mut nsh_testing::Headless, line: &str) {
         Default::default(),
     )
     .unwrap();
-    app.wait_for(ASK).unwrap();
 }
 
 fn marked(app: &nsh_testing::Headless, span: &str) -> bool {
@@ -170,6 +169,12 @@ fn docx_keeps_file_actions_independent_of_the_text_question() {
     app.wait_for("text:Ask about this file").unwrap();
     assert!(!app.screen().matches(ASK).unwrap());
     select_line(&mut app, SECOND);
+    app.wait_for(FLOATING).unwrap();
+    assert!(!app.screen().matches(ASK).unwrap());
+    app.set_viewport(Size::new(px(704.), px(540.))).unwrap();
+    app.wait_for(ASK).unwrap();
+    app.wait_for("text:Ask about selection").unwrap();
+    assert!(!app.screen().matches(FLOATING).unwrap());
     let center = |target| {
         app.screen()
             .layout(target)
@@ -210,10 +215,10 @@ fn docx_enter_opens_the_question_and_escape_clears_only_the_active_selection() {
     let mut app = contract();
     let timeout = Duration::from_secs(2);
     select_line(&mut app, SECOND);
-    app.wait_for("text:Ask ↵").unwrap();
     app.wait_for("text:Ask").unwrap();
     app.press_key("escape").unwrap();
-    app.wait_for_gone(ASK, timeout).unwrap();
+    app.wait_for_gone(FLOATING, timeout).unwrap();
+    assert!(!app.screen().matches(ASK).unwrap());
     assert!(app.screen().matches(FILE).unwrap());
     select_line(&mut app, SECOND);
     app.press_key("enter").unwrap();
@@ -286,7 +291,7 @@ fn docx_marks_only_the_copied_text_in_title_link_table_and_following_paragraph()
     ] {
         let line = format!("text:{text}");
         select_line(&mut app, &line);
-        app.press(ASK).unwrap();
+        app.press(FLOATING).unwrap();
         app.wait_for("role:button[Add to Room draft]").unwrap();
         assert!(!app.screen().shows("Send"));
         assert!(marked(&app, &line), "{line}");
@@ -306,13 +311,16 @@ fn docx_checks_both_ends_when_scrolling_recycles_repeated_paragraphs() {
     app.press("text:Long contract").unwrap();
     app.wait_for(&row(3)).unwrap();
     select_line(&mut app, &row(3));
+    app.wait_for(FLOATING).unwrap();
     app.scroll("label:Word document preview", px(2400.))
         .unwrap();
     app.wait_for(&row(74)).unwrap();
+    app.wait_for(ASK).unwrap();
+    assert!(!app.screen().matches(FLOATING).unwrap());
     app.hold_keys("shift", true).unwrap();
     select_line(&mut app, &row(74));
     app.hold_keys("shift", false).unwrap();
-    app.press(ASK).unwrap();
+    app.press(FLOATING).unwrap();
     app.wait_for("text:Could not verify the entire selection. Select less text.")
         .unwrap();
     assert!(!app.screen().matches(INPUT).unwrap());
@@ -340,7 +348,7 @@ fn docx_rechecks_content_when_a_directory_hint_arrives_during_draft_insertion() 
         app.press("text:Workspace contract").unwrap();
         app.wait_for(SECOND).unwrap();
         select_line(&mut app, SECOND);
-        app.press(ASK).unwrap();
+        app.press(FLOATING).unwrap();
         app.type_text(INPUT, "Compare").unwrap();
         app.press("text:Hold").unwrap();
         app.press("role:button[Add to draft]").unwrap();
@@ -373,7 +381,7 @@ fn docx_cross_paragraph_quote_stops_on_replacement_and_preserves_unsent_text() {
     let dy = center("text:First term: 30 days.").y - center(SECOND).y;
     app.drag(SECOND, Point::new(px(-340.), dy), Default::default())
         .unwrap();
-    app.press(ASK).unwrap();
+    app.press(FLOATING).unwrap();
     app.press("role:button[Show excerpt]").unwrap();
     app.wait_for("text:First term: 30 days.\n\nSecond term: 30 days.")
         .unwrap();

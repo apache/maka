@@ -310,8 +310,8 @@ export function RichEditorDemo() {
   const revision = signal(editor.revision);
   const source = signal(editor.getMarkdown());
   const text = signal(editor.getText());
-  editor.on("revision", ({ revision: r }) => {
-    revision.set(r);
+  editor.on("revision", ({ revision: r }) => revision.set(r));
+  editor.on("update", () => {
     source.set(editor.getMarkdown());
     text.set(editor.getText());
   });

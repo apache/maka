@@ -365,6 +365,11 @@ enum RouteWait {
 /// click: the platforms' default double-click time.
 const CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
+/// How far a press may land from the last, along each axis, to count as
+/// its next click: GTK's default double-click distance, and the iOS
+/// backend's `CLICK_DISTANCE`.
+const CLICK_DISTANCE: f32 = 5.0;
+
 /// An app on a headless engine ([`start`]) and what it shows ([`Screen`]),
 /// driven by steps: press views, type into inputs, scroll, go back, wait
 /// for what it shows.
@@ -436,10 +441,10 @@ pub struct Headless {
     /// The color the user picks on the screen ([`Headless::on_screen_color`]).
     screen_color: Option<nsh_core::Hsla>,
     /// The paths the user picks in the open dialog
-    /// ([`Headless::on_pick_paths`]).
+    /// ([`Headless::on_open_dialog`]).
     picked_paths: Vec<std::path::PathBuf>,
     /// The path the user chooses in the save dialog
-    /// ([`Headless::on_pick_save_path`]).
+    /// ([`Headless::on_save_dialog`]).
     save_path: Option<std::path::PathBuf>,
     /// The URLs whose images fail to load ([`Headless::fail_images`]).
     failing_images: Vec<stub::Url>,
@@ -508,9 +513,10 @@ pub struct Headless {
     /// The embedding app's channel with the app (`EngineConfig::host`),
     /// which the test plays.
     host: nsh_engine::HostChannel,
-    /// The last press: its view and when, for counting a double press as
-    /// the platforms do ([`CLICK_INTERVAL`]).
-    last_press: Option<(NodeId, nsh_core::time::Instant, u32)>,
+    /// The last press: its view, when, where (in the root) and its click
+    /// count, for counting a double press as the platforms do
+    /// ([`CLICK_INTERVAL`], [`CLICK_DISTANCE`]).
+    last_press: Option<(NodeId, nsh_core::time::Instant, Point<Points>, u32)>,
     /// Where the app's `nsh/host` calls go (the web page's host).
     #[cfg(feature = "js")]
     host_calls: Option<HostCalls>,
@@ -1407,20 +1413,21 @@ impl Headless {
 
     /// The platform has file dialogs, a file manager and a trash
     /// ([`nsh_core::platform::Environment::file_requests`]), and the user
-    /// picks `paths` whenever the app shows the open dialog (`pick_paths`;
-    /// none cancels). Opening, revealing and trashing paths then succeed
-    /// without touching them (trashing says nowhere they went); every
-    /// request is in [`Screen::file_requests`].
-    pub fn on_pick_paths(&mut self, paths: Vec<std::path::PathBuf>) -> Result<(), String> {
+    /// picks `paths` whenever the app shows an open dialog
+    /// (`FileDialog::open_file` / `open_files` / `open_folder` /
+    /// `open_folders`; none cancels). Opening, revealing and trashing paths
+    /// then succeed without touching them (trashing says nowhere they went);
+    /// every request is in [`Screen::file_requests`].
+    pub fn on_open_dialog(&mut self, paths: Vec<std::path::PathBuf>) -> Result<(), String> {
         self.picked_paths = paths;
-        self.set_environment("onPickPaths", |env| env.file_requests = true)
+        self.set_environment("onOpenDialog", |env| env.file_requests = true)
     }
 
-    /// As [`Headless::on_pick_paths`], for the save dialog
-    /// (`pick_save_path`): the user chooses `path`; `None` cancels.
-    pub fn on_pick_save_path(&mut self, path: Option<std::path::PathBuf>) -> Result<(), String> {
+    /// As [`Headless::on_open_dialog`], for the save dialog
+    /// (`FileDialog::save_file`): the user chooses `path`; `None` cancels.
+    pub fn on_save_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), String> {
         self.save_path = path;
-        self.set_environment("onPickSavePath", |env| env.file_requests = true)
+        self.set_environment("onSaveDialog", |env| env.file_requests = true)
     }
 
     /// Leaves the picks steps ask for to the caller: a step returns with
@@ -1610,6 +1617,10 @@ impl Headless {
                     command: Command::SelectAll,
                 } => self.select_all_in(*id),
                 MountItem::Command {
+                    id,
+                    command: Command::SetSelection { start, end },
+                } => self.set_selection_in(*id, *start, *end),
+                MountItem::Command {
                     id: ROOT_ID,
                     command: Command::SetAppUrl(url),
                 } => self.set_page_url(url, false),
@@ -1798,6 +1809,15 @@ impl Headless {
             control.resize(size);
             control.set_environment(self.environment);
         }
+        // `windowSize()` is the app's primary window's size, as on a
+        // desktop platform; the hidden host's only while it shows none.
+        if let Some(windows) = &self.windows {
+            let size = windows.primary_size().unwrap_or(self.viewport);
+            if size != self.environment.window {
+                self.environment.window = size;
+                control.set_environment(self.environment);
+            }
+        }
     }
 
     /// A pointer acts in the window view `id` is in: the platform activates
@@ -1975,6 +1995,21 @@ impl Headless {
         Some(batch)
     }
 
+    /// Once the quiet window has elapsed, a finite animation can end only
+    /// on a frame or with another batch. On the system clock, passing the
+    /// elapsed deadline to `pump` would poll and flush the engine between
+    /// frames. A manual clock takes its frames immediately.
+    fn quiet_deadline(&self, quiet_at: Instant, end: Instant) -> Instant {
+        match self.animator.next_frame() {
+            Some(frame)
+                if frame > quiet_at && !self.clock.is_manual() && self.animator.finishing() =>
+            {
+                frame.min(end)
+            }
+            _ => quiet_at.min(end),
+        }
+    }
+
     /// Applies batches until none comes for `quiet` and no native
     /// animation that ends by itself runs, or for `limit` at most: false if
     /// the limit ended it.
@@ -1987,7 +2022,7 @@ impl Headless {
             if self.clock.is_manual() && self.clock.now() >= clock_end {
                 return false;
             }
-            match self.pump((last + quiet).min(end)) {
+            match self.pump(self.quiet_deadline(last + quiet, end)) {
                 Pumped::Batch => last = Instant::now(),
                 Pumped::Error | Pumped::Exited => return true,
                 Pumped::Timeout => {
@@ -2254,7 +2289,7 @@ impl Headless {
                 Some(at) if !framing => at,
                 _ => now + FRAME,
             };
-            match self.pump(wake.min(last + QUIET).min(end)) {
+            match self.pump(self.quiet_deadline(last + QUIET, wake.min(end))) {
                 Pumped::Batch => last = Instant::now(),
                 Pumped::Error | Pumped::Exited => return true,
                 Pumped::Timeout => {}
@@ -2411,13 +2446,38 @@ impl Headless {
     }
 
     /// The step `back`: goes back as the user does (a header's back button,
-    /// the back key): in the newest modal, else the whole screen, the
-    /// innermost stack that can go back tells its top page (`onBackPress`,
-    /// when it listens) and pops it (`onDismiss`) unless the page keeps the
-    /// user (`popOnBack={false}`); without one, the newest dialog gets a
-    /// close attempt (`onCancel`, reason `"cancel"`) and closes when
-    /// `closeOnEscape`. Fails when there is nothing to go back from.
+    /// the back key, or Escape on desktop OSes). On macOS, Windows, and Linux,
+    /// Escape keymap bindings (including open `<Overlay onCancel>` components
+    /// such as `Popover`, `Menu`, and `Select`) and a focused `closeOnEscape`
+    /// app window dismiss first, matching those native hosts (and TUI); on the
+    /// web, the real host runs `history.back()`, not Escape, so `back` goes
+    /// straight to navigation. Otherwise, in the newest modal, else the whole
+    /// screen, the innermost stack that can go back tells its top page
+    /// (`onBackPress`, when it listens) and pops it (`onDismiss`) unless the
+    /// page keeps the user (`popOnBack={false}`); without one, the newest
+    /// dialog gets a close attempt (`onCancel`, reason `"cancel"`) and closes
+    /// when `closeOnEscape`. Fails when there is nothing to go back from.
     pub fn back(&mut self) -> Result<(), String> {
+        self.step("back");
+        if matches!(self.environment.os, Os::MacOs | Os::Windows | Os::Linux)
+            && self.desktop_escape_back()
+        {
+            return self.done();
+        }
+        if !self.go_back(true) {
+            return Err(format!(
+                "{}; {}",
+                failure::NOTHING_TO_GO_BACK_FROM,
+                self.on_screen()
+            ));
+        }
+        self.done()
+    }
+
+    /// Runs [`Self::go_back`] as a settled `"back"` step without re-running
+    /// desktop Escape keymap/window checks (for callers like
+    /// `keyboard.press("escape")` that have already run them).
+    pub(super) fn back_step(&mut self) -> Result<(), String> {
         self.step("back");
         if !self.go_back(true) {
             return Err(format!(
@@ -2928,8 +2988,9 @@ impl Headless {
 
     /// A press at `at` in `view` (else the view's center), in that view
     /// and in the root, with the modifier keys held (`keyboard.down`). Presses on one view within
-    /// [`CLICK_INTERVAL`] of each other count up (`clicks` 2 is a double
-    /// press), as the platforms count them. `None` when the view has no
+    /// [`CLICK_INTERVAL`] and [`CLICK_DISTANCE`] of each other count up (`clicks` 2 is a double
+    /// press), as the platforms count them: a press elsewhere on the same view (another cell of a
+    /// canvas) is a first click. `None` when the view has no
     /// bounds.
     fn press_payload(&mut self, view: NodeId, at: Option<Point<Points>>) -> EventPayload {
         // In a terminal a press gives the stop it is on (or in) the
@@ -2953,14 +3014,6 @@ impl Headless {
         let Some(bounds) = self.screen.bounds_in_root(view) else {
             return EventPayload::None;
         };
-        let now = self.clock.now();
-        let clicks = match self.last_press {
-            Some((last, at, clicks)) if last == view && now.duration_since(at) < CLICK_INTERVAL => {
-                clicks + 1
-            }
-            _ => 1,
-        };
-        self.last_press = Some((view, now, clicks));
         let position = at.unwrap_or_else(|| {
             point(
                 Points(bounds.size.width.0 / 2.0),
@@ -2973,6 +3026,19 @@ impl Headless {
             .screen
             .point_in_root(view, position)
             .unwrap_or(bounds.origin + position);
+        let now = self.clock.now();
+        let clicks = match self.last_press {
+            Some((last, at, from, clicks))
+                if last == view
+                    && now.duration_since(at) < CLICK_INTERVAL
+                    && (page_position.x - from.x).abs().0 <= CLICK_DISTANCE
+                    && (page_position.y - from.y).abs().0 <= CLICK_DISTANCE =>
+            {
+                clicks + 1
+            }
+            _ => 1,
+        };
+        self.last_press = Some((view, now, page_position, clicks));
         EventPayload::Press(PressEvent {
             position,
             page_position,
@@ -3177,23 +3243,19 @@ impl Headless {
             return;
         }
         let mut text = nsh_core::text_edit::pasted(text, input.config.multiline);
-        // A whole selected text is replaced.
-        let kept = if input.selected_all {
-            0
-        } else {
-            char_len(&input.text)
-        };
+        // The selection is replaced.
+        let range = input.edit_range();
+        let kept = char_len(&input.text) - char_len(&input.text[range.clone()]);
         if let Some(max) = input.config.max_length {
             let room = (max as usize).saturating_sub(kept);
             text.truncate(clip_chars(&text, room).len());
         }
-        if text.is_empty() {
+        // Inserting nothing over a selection deletes it, as the platforms
+        // do (a terminal empties its hidden input this way).
+        if text.is_empty() && range.is_empty() {
             return;
         }
-        if std::mem::take(&mut input.selected_all) {
-            input.text.clear();
-        }
-        input.text.push_str(&text);
+        input.replace(range, &text);
         input.count += 1;
         let payload = EventPayload::Text {
             text: input.text.clone(),
@@ -3215,7 +3277,8 @@ impl Headless {
             return;
         };
         if !input.valued_while_composing {
-            input.text.push_str(&composed);
+            let range = input.edit_range();
+            input.replace(range, &composed);
             input.count += 1;
             let payload = EventPayload::Text {
                 text: input.text.clone(),
@@ -3383,12 +3446,9 @@ impl Headless {
         let Some(input) = self.screen.input_mut(id) else {
             return;
         };
-        // A whole selected text is replaced.
-        let kept = if input.selected_all {
-            0
-        } else {
-            char_len(&input.text)
-        };
+        // The selection is replaced.
+        let range = input.edit_range();
+        let kept = char_len(&input.text) - char_len(&input.text[range.clone()]);
         if input
             .config
             .max_length
@@ -3396,10 +3456,7 @@ impl Headless {
         {
             return;
         }
-        if std::mem::take(&mut input.selected_all) {
-            input.text.clear();
-        }
-        input.text.push(c);
+        input.replace(range, c.encode_utf8(&mut [0; 4]));
         input.count += 1;
         let payload = EventPayload::Text {
             text: input.text.clone(),
@@ -3426,13 +3483,34 @@ impl Headless {
         let Some(input) = self.screen.input_mut(id) else {
             return;
         };
-        input.selected_all = true;
-        let end = input.text.encode_utf16().count() as f64;
+        input.select_all();
+        self.report_selected(id);
+    }
+
+    /// `setSelection(start, end)` on input `id`: UTF-16 offsets of its text
+    /// are selected, so the next edit replaces them, reported as the
+    /// platforms report a selection.
+    fn set_selection_in(&mut self, id: NodeId, start: u32, end: u32) {
+        let Some(input) = self.screen.input_mut(id) else {
+            return;
+        };
+        input.select_utf16(start, end);
+        self.report_selected(id);
+    }
+
+    /// `onSelectionChange` of input `id` with what is selected in it.
+    fn report_selected(&self, id: NodeId) {
+        let Some(input) = self.screen.input(id) else {
+            return;
+        };
+        let range = input.edit_range();
+        let start = input.text[..range.start].encode_utf16().count() as f64;
+        let end = input.text[..range.end].encode_utf16().count() as f64;
         self.send(
             id,
             EventKind::SelectionChange,
             EventPayload::Map(vec![
-                ("start", PayloadValue::Number(0.0)),
+                ("start", PayloadValue::Number(start)),
                 ("end", PayloadValue::Number(end)),
             ]),
         );
@@ -3440,13 +3518,13 @@ impl Headless {
 
     /// The user's edit of input `id`: `onChangeText` with `payload` and
     /// the caret it leaves ([`Self::report_selection`]), in the order the
-    /// platform reports them. AppKit tells of the selection
-    /// (`textViewDidChangeSelection:`) before the text (`textDidChange:`),
-    /// so an app reads the caret against the text it set last, not against
-    /// the value it sets for this edit; GTK and Win32 report the text
-    /// first.
+    /// platform reports them. AppKit and UIKit tell of the selection
+    /// (`textViewDidChangeSelection:`) before the text (`textDidChange:`,
+    /// `textViewDidChange:`), so an app reads the caret against the text it
+    /// set last, not against the value it sets for this edit; Android, GTK
+    /// and Win32 report the text first.
     pub(crate) fn report_edit(&self, id: NodeId, payload: EventPayload) {
-        let selection_first = self.environment.os == Os::MacOs;
+        let selection_first = matches!(self.environment.os, Os::MacOs | Os::Ios);
         if selection_first {
             self.report_selection(id);
         }
@@ -3467,7 +3545,7 @@ impl Headless {
         let Some(input) = self.screen.input(id) else {
             return;
         };
-        let end = PayloadValue::Number(input.text.encode_utf16().count() as f64);
+        let end = PayloadValue::Number(input.caret_utf16() as f64);
         self.send(
             id,
             EventKind::SelectionChange,
@@ -3482,6 +3560,12 @@ impl Headless {
         let Some(input) = self.screen.input(id) else {
             return;
         };
+        // The platforms give a Return during a composition to the input
+        // method: it commits what is composed and submits nothing.
+        if input.composition.is_some() {
+            self.commit_composition(id);
+            return;
+        }
         let behavior = input.config.submit();
         let payload = EventPayload::Text {
             text: input.text.clone(),
@@ -3536,7 +3620,7 @@ impl Headless {
                 .map_or(Points::ZERO, |s| if s.horizontal { s.x } else { s.y })
         };
         let start = at(&self.screen);
-        let target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(id));
+        let mut target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(id));
         if (target - start).abs() < px(0.5) {
             return Err(format!(
                 "`{selector}` cannot scroll by {}: it is at {} of {}",
@@ -3550,11 +3634,13 @@ impl Headless {
             EventPayload::Scroll(s.map_or(Point::default(), |s| point(s.x, s.y)))
         };
         self.send(id, EventKind::ScrollDragStart, offset(&self.screen));
-        // The core may shift the offset meanwhile (`ScrollBy`): each frame
-        // moves on from where the view is.
+        // The core or the app may shift the offset meanwhile (`ScrollBy`,
+        // `scrollTo`): as under a finger, the drag's end moves with it.
         let mut frames = ((target - start).abs() / SCROLL_STEP).ceil() as usize * 2 + 10;
+        let mut set = start;
         loop {
             let now = at(&self.screen);
+            target = (target + now - set).clamp(Points::ZERO, self.screen.scroll_end(id));
             if (target - now).abs() < px(0.5) || frames == 0 {
                 break;
             }
@@ -3564,6 +3650,7 @@ impl Headless {
             } else {
                 (now - SCROLL_STEP).max(target)
             };
+            set = next;
             let Some(scroll) = self.screen.scroll_mut(id) else {
                 break;
             };
@@ -3766,6 +3853,51 @@ mod tests {
     }
 
     #[test]
+    fn a_long_animation_waits_for_frames_past_the_quiet_window() {
+        use nsh_core::animation::{AnimationOp, Driver, Easing};
+
+        let mut app = Headless::start(EngineConfig::new(crate::windowed_root::<Linked>())).unwrap();
+        app.first_render().unwrap();
+        let quiet_at = Instant::now();
+        let end = quiet_at + SETTLE;
+        assert_eq!(app.quiet_deadline(quiet_at, end), quiet_at);
+        // A progress bar that runs for the length of a song.
+        app.animator
+            .apply(&MountItem::Animation(AnimationOp::CreateValue {
+                node: 1,
+                value: 0.0,
+            }));
+        app.animator
+            .apply(&MountItem::Animation(AnimationOp::Start {
+                node: 1,
+                animation: 1,
+                driver: Driver::Timing {
+                    to: 1.0,
+                    duration_ms: 240_000.0,
+                    easing: Easing::Linear,
+                    delay_ms: 0.0,
+                    frame_rate: None,
+                },
+            }));
+        app.animator.tick(&mut app.screen);
+        let frame = app.animator.next_frame().unwrap();
+        assert!(frame > quiet_at);
+        assert_eq!(app.quiet_deadline(quiet_at, end), frame.min(end));
+        assert_eq!(app.quiet_deadline(quiet_at, quiet_at), quiet_at);
+
+        // Both ways of settling still respect their limits and leave the
+        // animation running for the next step.
+        let limit = QUIET + FRAME * 2;
+        let started = Instant::now();
+        assert!(!app.idle_on_system_clock(limit));
+        assert!(started.elapsed() >= limit);
+        let started = Instant::now();
+        assert!(!app.quiet(QUIET, limit));
+        assert!(started.elapsed() >= limit);
+        assert!(app.animator.finishing());
+    }
+
+    #[test]
     fn span_styles_are_read_by_test_id_or_text() {
         let mut app = Headless::start(EngineConfig::new(crate::windowed_root::<Linked>())).unwrap();
         app.first_render().unwrap();
@@ -3828,6 +3960,113 @@ mod tests {
             );
         }
         assert!(screen.span_style("text:after").unwrap().italic);
+    }
+
+    #[component]
+    fn TextBeforeSpanId() -> impl IntoElement {
+        view()
+            .child(text("price"))
+            .child(text("Amount: ").child(text("$10").test_id("price").italic()))
+    }
+
+    #[component]
+    fn SpanIdBeforeText() -> impl IntoElement {
+        view()
+            .child(text("Amount: ").child(text("$10").test_id("price").italic()))
+            .child(text("price"))
+    }
+
+    #[test]
+    fn span_style_prefers_test_id_across_text_views_over_text() {
+        for make_app in [
+            || Headless::start(EngineConfig::new(crate::windowed_root::<TextBeforeSpanId>())),
+            || Headless::start(EngineConfig::new(crate::windowed_root::<SpanIdBeforeText>())),
+        ] {
+            let mut app = make_app().unwrap();
+            app.first_render().unwrap();
+            let screen = app.screen();
+            assert!(screen.span_style("price").unwrap().italic);
+            assert!(screen.span_style("id:price").unwrap().italic);
+            assert!(!screen.span_style("text:price").unwrap().italic);
+        }
+    }
+
+    #[component]
+    fn TextBeforeEmptySpanId() -> impl IntoElement {
+        view()
+            .child(text("empty").italic())
+            .child(text("Other ").child(text("").test_id("empty")))
+    }
+
+    #[component]
+    fn EmptySpanIdBeforeText() -> impl IntoElement {
+        view()
+            .child(text("Other ").child(text("").test_id("empty")))
+            .child(text("empty").italic())
+    }
+
+    #[test]
+    fn span_style_prefers_empty_test_id_span_across_text_views_over_text() {
+        for make_app in [
+            || {
+                Headless::start(EngineConfig::new(crate::windowed_root::<
+                    TextBeforeEmptySpanId,
+                >()))
+            },
+            || {
+                Headless::start(EngineConfig::new(crate::windowed_root::<
+                    EmptySpanIdBeforeText,
+                >()))
+            },
+        ] {
+            let mut app = make_app().unwrap();
+            app.first_render().unwrap();
+            let screen = app.screen();
+            let err = screen.span_style("empty").unwrap_err();
+            assert!(
+                err.contains("has no characters"),
+                "expected empty-span error, got: {err}"
+            );
+            assert!(screen.span_style("text:empty").unwrap().italic);
+        }
+    }
+
+    #[component]
+    fn SpanStyleAmbiguityAndScope() -> impl IntoElement {
+        view()
+            .child(text("A ").child(text("$1").test_id("dup").italic()))
+            .child(text("B ").child(text("$2").test_id("dup")))
+            .child(text("plain"))
+            .child(text("plain"))
+            .child(view().test_id("card").child(text("dup").underline()))
+    }
+
+    #[test]
+    fn span_style_preserves_ambiguity_and_scope_fallback() {
+        let mut app = Headless::start(EngineConfig::new(crate::windowed_root::<
+            SpanStyleAmbiguityAndScope,
+        >()))
+        .unwrap();
+        app.first_render().unwrap();
+        let screen = app.screen();
+        let dup_err = screen.span_style("dup").unwrap_err();
+        assert!(
+            dup_err.contains("matches 2 spans"),
+            "expected 2 testID matches (excluding text view), got: {dup_err}"
+        );
+        let plain_err = screen.span_style("plain").unwrap_err();
+        assert!(
+            plain_err.contains("matches 2 spans"),
+            "expected 2 text matches, got: {plain_err}"
+        );
+        // Inside `id:card`, no span has `testID="dup"`, so fallback matches the text `"dup"`.
+        assert!(
+            screen
+                .span_style("id:card >> dup")
+                .unwrap()
+                .decoration
+                .underline
+        );
     }
 
     /// A count and a button that adds one.
@@ -3997,6 +4236,40 @@ mod tests {
         app.wait_for("text:seen: at 10 12 in 10 22").unwrap();
         app.press("id:pad").unwrap();
         app.wait_for("text:seen: at 40 20 in 40 30").unwrap();
+    }
+
+    /// A pad that shows the click count of the last press on it.
+    #[component]
+    fn ClickCount() -> impl IntoElement {
+        let seen = signal(0_u32);
+        view()
+            .child(view().test_id("pad").w(px(200.0)).h(px(40.0)).on(
+                EventKind::Press,
+                move |p: &EventPayload| {
+                    if let EventPayload::Press(e) = p {
+                        seen.set(e.clicks);
+                    }
+                },
+            ))
+            .child(text(move || format!("clicks: {}", seen.get())))
+    }
+
+    /// Two quick presses on one view count as a double press only when the
+    /// second lands near the first, as the platforms count them (GTK's
+    /// double-click distance): a press on another part of the same view (a
+    /// canvas's other cell) is a first click.
+    #[test]
+    fn a_quick_press_far_from_the_last_is_a_first_click() {
+        let mut config = EngineConfig::new(Root::of::<ClickCount>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press_at("id:pad", point(px(10.0), px(10.0))).unwrap();
+        app.wait_for("text:clicks: 1").unwrap();
+        app.press_at("id:pad", point(px(150.0), px(10.0))).unwrap();
+        assert!(app.shows("clicks: 1"), "{:?}", app.screen().texts());
+        app.press_at("id:pad", point(px(152.0), px(13.0))).unwrap();
+        assert!(app.shows("clicks: 2"), "{:?}", app.screen().texts());
     }
 
     #[component]
@@ -4208,6 +4481,101 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{os:?}: {e}"));
             }
         }
+    }
+
+    /// Two titled pages in a stack, the second over the first with a
+    /// button at the bar's end, and a page with a title item and one with
+    /// its header hidden.
+    #[component]
+    fn TitledPages() -> impl IntoElement {
+        let page = signal("message");
+        nsh_core::element::stack()
+            .flex_1()
+            .child(
+                nsh_core::element::screen()
+                    .title("Inbox")
+                    .child(text("inbox list")),
+            )
+            .child(dynamic(move || match page.get() {
+                "message" => nsh_core::element::screen()
+                    .title("Message")
+                    .header_right(
+                        view()
+                            .test_id("reply")
+                            .size(px(44.0))
+                            .on_press(move || page.set("titled")),
+                    )
+                    .child(text("message body"))
+                    .into_element(),
+                "titled" => nsh_core::element::screen()
+                    .title("Thread")
+                    .header_title(text("Thread item"))
+                    .child(
+                        view()
+                            .test_id("hide")
+                            .size(px(44.0))
+                            .on_press(move || page.set("bare")),
+                    )
+                    .into_element(),
+                _ => nsh_core::element::screen()
+                    .title("Bare")
+                    .header_visible(false)
+                    .child(text("bare body"))
+                    .into_element(),
+            }))
+    }
+
+    /// iOS's and Android's bars show a page's `title` themselves: headless
+    /// runs show it in the bar's row, a header on iOS (as its navigation
+    /// bar marks it) and plain text on Android, unless a title item stands
+    /// in for it or the header is hidden. Desktops show the page's own
+    /// header only.
+    #[test]
+    fn a_system_bar_shows_the_page_title() {
+        for os in [Os::Ios, Os::Android] {
+            let mut config = EngineConfig::new(Root::of::<TitledPages>());
+            config.viewport = Size::new(px(390.0), px(800.0));
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let screen = app.screen();
+            assert!(screen.shows("Message"), "{os:?}: {:?}", screen.texts());
+            assert!(!screen.shows("Inbox"), "{os:?}: {:?}", screen.texts());
+            assert_eq!(
+                screen.count("role:header[Message]").unwrap(),
+                usize::from(os == Os::Ios),
+                "{os:?}"
+            );
+            // In the bar's row, before the button at its end.
+            let title = screen.layout("text:Message").unwrap().expect("the title");
+            let reply = screen.layout("id:reply").unwrap().expect("the button");
+            assert_eq!(title.bounds.size.height, px(44.0), "{os:?}: {title:?}");
+            assert_eq!(title.bounds.origin.y, px(0.0), "{os:?}: {title:?}");
+            assert!(
+                title.bounds.origin.x + title.bounds.size.width <= reply.bounds.origin.x,
+                "{os:?}: {title:?} {reply:?}"
+            );
+            // A title item stands in for the bar's title.
+            app.press("id:reply").unwrap();
+            app.wait_for("Thread item").unwrap();
+            assert!(!app.shows("Thread"), "{os:?}: {:?}", app.screen().texts());
+            // A hidden header shows no title.
+            app.press("id:hide").unwrap();
+            app.wait_for("bare body").unwrap();
+            assert!(!app.shows("Bare"), "{os:?}: {:?}", app.screen().texts());
+            // Back on the first page, its title is in the bar.
+            app.back().unwrap();
+            app.wait_for("inbox list").unwrap();
+            assert!(app.shows("Inbox"), "{os:?}: {:?}", app.screen().texts());
+        }
+        let mut config = EngineConfig::new(crate::windowed_root::<TitledPages>());
+        config.viewport = Size::new(px(390.0), px(800.0));
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        assert!(app.shows("message body"), "{:?}", app.screen().texts());
+        assert!(!app.shows("Message"), "{:?}", app.screen().texts());
     }
 
     /// A press whose task finishes a turn later, with no time passing.
@@ -5266,6 +5634,44 @@ mod tests {
         );
     }
 
+    /// Rows whose app moves the list 1000 points on as it passes 100 and
+    /// 3000, as a chat does when older messages land above.
+    #[component]
+    fn ShiftedRows() -> impl IntoElement {
+        let rows = element_ref();
+        scroll()
+            .test_id("rows")
+            .flex_1()
+            .element_ref(&rows)
+            .on_scroll(move |e: &ScrollEvent| {
+                let y = e.offset.y.0;
+                if (100.0..200.0).contains(&y) || (3000.0..3100.0).contains(&y) {
+                    rows.scroll_to(point(px(0.0), e.offset.y + px(1000.0)), false);
+                }
+            })
+            .children((0..100).map(|i| view().h(px(50.0)).child(text(format!("Row {i}")))))
+    }
+
+    #[test]
+    fn a_drag_keeps_the_offset_the_app_moved_meanwhile() {
+        let mut app =
+            Headless::start(EngineConfig::new(crate::windowed_root::<ShiftedRows>())).unwrap();
+        app.first_render().unwrap();
+        let Pick::One(rows) = app
+            .screen()
+            .scroll_view(&Selector::parse("id:rows").unwrap())
+        else {
+            panic!("one list");
+        };
+        let y = |app: &Headless| app.screen().scroll(rows).unwrap().y;
+        // The drag moves 500 on its own, the app 1000 more.
+        app.scroll("id:rows", px(500.0)).unwrap();
+        assert_eq!(y(&app), px(1500.0));
+        // Not past the end: 2000 on its own and 1000 from the app pass it.
+        app.scroll("id:rows", px(2000.0)).unwrap();
+        assert_eq!(y(&app), app.screen().scroll_end(rows));
+    }
+
     /// A card that pans, a button, a pad listening to touches and a list
     /// that refreshes when pulled, saying what they heard.
     #[component]
@@ -6077,9 +6483,8 @@ mod tests {
             }))
     }
 
-    /// One Escape in a dialog's focused field closes the dialog on macOS,
-    /// Linux and the web, as native dialogs do; on Windows it only leaves
-    /// the field, and the next one closes the dialog.
+    /// One Escape in a dialog's focused field closes the dialog on the
+    /// desktops and the web, as native dialogs do.
     #[test]
     fn escape_in_a_dialogs_field_closes_the_dialog() {
         for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
@@ -6097,12 +6502,6 @@ mod tests {
             };
             assert_eq!(app.screen().focused(), Some(field), "{os:?}");
             app.press_key("escape").unwrap();
-            if os == Os::Windows {
-                app.wait(Duration::from_millis(100)).unwrap();
-                assert_eq!(app.screen().focused(), None, "{os:?}: the field is left");
-                assert_eq!(app.screen().count("id:field"), Ok(1), "{os:?}");
-                app.press_key("escape").unwrap();
-            }
             app.wait_for_gone("id:field", Duration::from_secs(2))
                 .unwrap_or_else(|e| panic!("{os:?}: {e}"));
         }
@@ -7038,8 +7437,7 @@ mod tests {
         view()
             .child(text(move || format!("Saved {}", saved.get())))
             .child(text("Save").on_press(move |_: &()| {
-                let dialog = nsh_core::file_dialog::SaveDialog::new().file_name("Untitled.md");
-                let path = pick_save_path(dialog);
+                let path = file_dialog().file_name("Untitled.md").save_file();
                 spawn(async move {
                     let path = match path.await {
                         Ok(Some(path)) => path,
@@ -7061,7 +7459,7 @@ mod tests {
         app.press("Save").unwrap();
         app.wait_for("Saved unavailable").unwrap();
         assert!(app.screen().file_requests().is_empty());
-        app.on_pick_save_path(None).unwrap();
+        app.on_save_dialog(None).unwrap();
         app.press("Save").unwrap();
         app.wait_for("Saved cancelled").unwrap();
         // Absolute on every OS the tests run on: reveal refuses the rest.
@@ -7070,7 +7468,7 @@ mod tests {
         } else {
             "/docs/a.md"
         };
-        app.on_pick_save_path(Some(docs.into())).unwrap();
+        app.on_save_dialog(Some(docs.into())).unwrap();
         app.press("Save").unwrap();
         app.wait_for(&format!("Saved {docs} true")).unwrap();
         let requests = app.screen().file_requests();
@@ -7312,7 +7710,12 @@ mod tests {
         nsh_core::element::desktop::window()
             .id("main")
             .default_size(Size::new(px(1280.0), px(820.0)))
-            .content(|| view().flex_1().test_id("root"))
+            .content(|| {
+                view().flex_1().test_id("root").child(text(|| {
+                    let size = nsh_core::element::window();
+                    format!("window {}x{}", size.width.0, size.height.0)
+                }))
+            })
     }
 
     /// Waits for view `selector` to be laid out at `want`, and fails with
@@ -7345,12 +7748,15 @@ mod tests {
         // No size given: the window's own default size.
         let mut app = start(false);
         laid_out_at(&mut app, "id:root", Size::new(px(1280.0), px(820.0)));
+        // `windowSize()` is that window's, not the hidden host's.
+        reports_window(&mut app, "window 1280x820");
 
         // A size given: the window is that size, as laid out and as the
         // platform reports it.
         let mut app = start(true);
         let viewport = Size::new(px(1440.0), px(1200.0));
         laid_out_at(&mut app, "id:root", viewport);
+        reports_window(&mut app, "window 1440x1200");
         let state = app.window_state("main").unwrap().unwrap();
         assert_eq!(state.content_bounds.size, viewport);
 
@@ -7358,6 +7764,17 @@ mod tests {
         let short = Size::new(px(1440.0), px(700.0));
         app.set_viewport(short).unwrap();
         laid_out_at(&mut app, "id:root", short);
+        reports_window(&mut app, "window 1440x700");
+    }
+
+    /// Waits for the app to show `want` (its `windowSize()`), and fails with
+    /// what it shows.
+    fn reports_window(app: &mut Headless, want: &str) {
+        let selector = format!("text:{want}");
+        let waited = app.wait_until(&selector, Duration::from_secs(2), |s| {
+            s.layout(&selector).ok().flatten().is_some()
+        });
+        assert!(waited.is_ok(), "the app does not show {want:?}");
     }
 
     /// `root` on Linux, the platform whose views get the keyboard focus
@@ -8290,6 +8707,21 @@ mod tests {
         app.wait_for("next true").unwrap();
     }
 
+    #[test]
+    fn shift_f10_opens_the_context_menu_on_windows() {
+        let mut config = EngineConfig::new(crate::windowed_root::<KeyDefaults>());
+        config.environment.os = nsh_core::platform::Os::Windows;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press_key("tab").unwrap();
+        app.wait_for("menu false").unwrap();
+        // As the Windows host does, Shift+F10 asks the view around the
+        // focus for its context menu.
+        app.press_key("shift+f10").unwrap();
+        app.wait_for("menu true").unwrap();
+    }
+
     /// A pad that disables itself on Delete while it has the keyboard
     /// focus, and a button that enables it again.
     #[component]
@@ -8775,6 +9207,43 @@ mod tests {
         )
         .unwrap();
         app.wait_for("Ends 3@6 4@6").unwrap();
+    }
+
+    /// A line wrapped into two texts, the second continuing the first
+    /// (`continues_text`, DiffView's soft wrap), in a selectable view.
+    #[component]
+    fn WrappedLine() -> impl IntoElement {
+        let copied = signal(String::new());
+        let area = element_ref();
+        view()
+            .flex_1()
+            .items_start()
+            .child(text("Select all").on_press(move || area.select_all()))
+            .child(
+                view()
+                    .selectable(true)
+                    .element_ref(&area)
+                    .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+                        copied.set(e.text.to_string());
+                    })
+                    .child(text("time zone "))
+                    .child(text("DEFAULT now()").continues_text(true)),
+            )
+            .child(text(move || format!("Copied [{}]", copied.get())))
+    }
+
+    /// The selected text joins a wrapped line's parts as the platforms'
+    /// copies do: with nothing between them, the space it wrapped at kept
+    /// (#6110).
+    #[test]
+    fn a_selection_joins_a_wrapped_lines_parts() {
+        let mut config = EngineConfig::new(crate::windowed_root::<WrappedLine>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press("Select all").unwrap();
+        app.wait_for("Copied [time zone DEFAULT now()]").unwrap();
     }
 
     /// A gate a stalled engine waits at until the test opens it (30 s at

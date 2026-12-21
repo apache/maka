@@ -36,7 +36,9 @@ import { matchComposerCommand } from '../../../../products/maka/workbench/app/co
 import {
   completionToken,
   fileInvocation,
+  isWindowsWorkspacePath,
   noteInvocation,
+  parseFileCompletionQuery,
   referenceEdit,
   sessionInvocation,
   validSelection,
@@ -68,12 +70,21 @@ import {
   matchPromptTemplates,
   matchSlashCommands,
   promptTemplateDetail,
+  promptHistorySearch,
   resolveSlashCompletionItems,
   type PendingTemplateInsert,
   type PromptTemplate,
 } from '../../../../products/maka/workbench/app/promptTemplatesCore';
 
-type Source = 'add' | 'references' | 'files' | 'skills' | 'commands' | 'prompts' | 'slash';
+type Source =
+  | 'add'
+  | 'references'
+  | 'files'
+  | 'skills'
+  | 'commands'
+  | 'prompts'
+  | 'history'
+  | 'slash';
 type Pending = NonNullable<ReturnType<NonNullable<ComposerViewInput['pending']>>>;
 type Owner = ComposerSession | Pending;
 const isSession = (owner: Owner): owner is ComposerSession => 'sessionId' in owner;
@@ -111,7 +122,7 @@ type Row = {
   disabled?: boolean;
   action: { read: number; id: string };
 } & (
-  | { kind: 'source'; source: 'files' | 'skills' | 'commands' | 'prompts' }
+  | { kind: 'source'; source: 'files' | 'skills' | 'commands' | 'prompts' | 'history' }
   | { kind: 'attachment' }
   | { kind: 'insert'; insert: string }
   | { kind: 'lazy-insert'; resolve(): Promise<string | null> }
@@ -146,7 +157,11 @@ export function createComposerCompletion(options: Options) {
   const caret = signal<Bounds | null>(null);
   const selection = signal<Selection>({ start: 0, end: 0 });
   const composing = () => !!editor()?.node.composing();
-  const explicit = signal<Source | null>(null);
+  const explicit = signal<
+    | Exclude<Source, 'history'>
+    | { owner: ComposerSession; search: ReturnType<typeof promptHistorySearch> }
+    | null
+  >(null);
   const query = signal('');
   const queryInput = signal<ComposerEditor | null>(null);
   const querySelection = signal<Selection>({ start: 0, end: 0 });
@@ -169,6 +184,25 @@ export function createComposerCompletion(options: Options) {
   let fileRead: FileRead | null = null;
   let directoryHint: { prefix: string; path: WorkspacePath } | null = null;
   let textVersion = 0;
+  let clearGeneration = 0;
+  const clearedDraft = signal<{ owner: ComposerSession; text: string; version: number } | null>(
+    null,
+  );
+  const forgetClearedDraft = () => {
+    clearGeneration++;
+    clearedDraft.set(null);
+  };
+  effect(() => {
+    const cleared = clearedDraft();
+    if (!cleared) return;
+    const draft = cleared.owner.draft();
+    if (
+      options.session() !== cleared.owner ||
+      cleared.owner.run() !== null ||
+      (draft !== '' && (draft !== cleared.text || cleared.version !== textVersion))
+    )
+      clearedDraft.set(null);
+  });
   let pendingCommand: {
     owner: Owner;
     text: string;
@@ -181,21 +215,8 @@ export function createComposerCompletion(options: Options) {
   const stopFile = () => {
     if (fileRead) void releaseFile(fileRead).catch(() => {});
   };
-  const fileQuery = (typed: string) => {
-    // `./` names the workspace root; `~` is resolved by the Host.
-    const value = typed === '.' ? '' : typed.replace(/^(\.\/)+/, '');
-    const slash = value === '~' ? value.length : value.lastIndexOf('/');
-    if (slash <= 0) return { query: value, directory: null };
-    const prefix = value.slice(0, slash);
-    if (directoryHint?.prefix === prefix)
-      return { query: value.slice(slash + 1), directory: directoryHint.path };
-    let binary = '';
-    for (const byte of new TextEncoder().encode(prefix)) binary += String.fromCharCode(byte);
-    return {
-      query: value.slice(slash + 1),
-      directory: { bytesBase64: btoa(binary) },
-    };
-  };
+  const fileQuery = (typed: string, workspacePath: string) =>
+    parseFileCompletionQuery(typed, directoryHint, isWindowsWorkspacePath(workspacePath));
 
   const owns = (read: Read) =>
     alive &&
@@ -289,6 +310,15 @@ export function createComposerCompletion(options: Options) {
     matchPromptTemplates(promptTemplates.composerTemplates(options.rootId), read.query).map(
       (template) => promptRow(read, template),
     );
+  const openHistory = (session: ComposerSession) => {
+    if (!alive || !options.active() || owner() !== session || !session.editable() || composing())
+      return;
+    const entries = session.promptHistory?.();
+    if (!entries?.length) return;
+    dismissed = null;
+    query.set('');
+    explicit.set({ owner: session, search: promptHistorySearch(entries) });
+  };
   const localRows = (read: Read): Row[] => {
     if (read.source === 'add')
       return [
@@ -336,6 +366,20 @@ export function createComposerCompletion(options: Options) {
           shortcut: '/',
           icon: 'snippet',
         }),
+        ...(isSession(read.owner) && read.owner.promptHistory?.().length
+          ? [
+              row(read, {
+                id: 'add:history',
+                kind: 'source',
+                source: 'history',
+                get title() {
+                  return tr('Prompt history');
+                },
+                shortcut: platform.os === 'web' ? undefined : keymap.label('ctrl+r'),
+                icon: 'search',
+              }),
+            ]
+          : []),
         ...options
           .commands()
           .filter((command) => command.trigger === 'goal')
@@ -360,6 +404,19 @@ export function createComposerCompletion(options: Options) {
           icon: 'command',
         }),
       ];
+    if (read.source === 'history') {
+      const snapshot = explicit();
+      if (!snapshot || typeof snapshot === 'string' || snapshot.owner !== read.owner) return [];
+      return snapshot.search(read.query).map(({ content, title, index }) =>
+        row(read, {
+          id: 'history:' + index,
+          kind: 'template',
+          content,
+          title,
+          icon: 'up',
+        }),
+      );
+    }
     if (read.source === 'commands') return commandRows(read);
     if (read.source === 'prompts') return promptRows(read);
     if (read.source === 'slash') {
@@ -490,13 +547,13 @@ export function createComposerCompletion(options: Options) {
                       return resolvedId ? sessionInvocation({ ...session, id: resolvedId }) : null;
                     },
                   }),
-              title: session.title || tr('Maka Bot'),
+              title: session.title || tr('Baka'),
               detail: session.rootName,
               get heading() {
-                return tr('Maka Bot');
+                return tr('Baka');
               },
               divider: index === 0 && groupIndex > 0,
-              icon: 'bot',
+              icon: 'baka',
             });
           }
           const room = group.kind === 'room';
@@ -654,6 +711,8 @@ export function createComposerCompletion(options: Options) {
       binding.sessionId !== sessionId(currentOwner) ||
       composing()
     ) {
+      const request = explicit();
+      if (request && typeof request !== 'string') explicit.set(null);
       hide();
       return;
     }
@@ -664,7 +723,12 @@ export function createComposerCompletion(options: Options) {
       return;
     }
     const context = { owner: currentOwner, editor: binding.node, text, selection: range };
-    const requested = explicit();
+    const request = explicit();
+    if (request && typeof request !== 'string' && request.owner !== currentOwner) {
+      close();
+      return;
+    }
+    const requested = request && typeof request !== 'string' ? 'history' : request;
     if (requested !== null) {
       pendingInsert = null;
     } else {
@@ -705,7 +769,7 @@ export function createComposerCompletion(options: Options) {
     const inputQuery = requested === null ? (token?.query ?? '') : query();
     const location =
       source === 'files' || source === 'references'
-        ? fileQuery(inputQuery)
+        ? fileQuery(inputQuery, currentOwner.workspace())
         : { query: inputQuery, directory: null };
     const read: Read = {
       serial: serial + 1,
@@ -835,6 +899,10 @@ export function createComposerCompletion(options: Options) {
       return;
     }
     if (item.kind === 'source') {
+      if (item.source === 'history') {
+        if (isSession(read.owner)) openHistory(read.owner);
+        return;
+      }
       dismissed = null;
       query.set('');
       explicit.set(item.source);
@@ -985,6 +1053,7 @@ export function createComposerCompletion(options: Options) {
       (read.source === 'slash' ||
         read.source === 'skills' ||
         read.source === 'prompts' ||
+        read.source === 'history' ||
         read.source === 'references')
     )
       unbind.push(target.bindKey('tab', select));
@@ -1010,7 +1079,11 @@ export function createComposerCompletion(options: Options) {
     drop: paste.drop,
     pasteFocus: paste.focus,
     pasteBlur: paste.blur,
-    clearDraft() {
+    clearedDraft(session: ComposerSession) {
+      const cleared = clearedDraft();
+      return cleared?.owner === session && session.draft() === '' ? cleared.text : null;
+    },
+    async clearDraft() {
       const owner = options.session();
       const target = editor();
       if (
@@ -1020,12 +1093,15 @@ export function createComposerCompletion(options: Options) {
         target.sessionId !== owner.sessionId ||
         !options.active() ||
         !owner.editable() ||
+        owner.run() !== null ||
         composing()
       )
         return;
       const text = owner.draft();
       if (!text) return;
-      target.node.replaceRange({
+      const version = textVersion;
+      const generation = ++clearGeneration;
+      const applied = target.node.replaceRange({
         start: 0,
         end: text.length,
         text: '',
@@ -1033,6 +1109,21 @@ export function createComposerCompletion(options: Options) {
         expectedSelection: selection(),
       });
       close();
+      try {
+        if (
+          (await applied) &&
+          generation === clearGeneration &&
+          owner.run() === null &&
+          alive &&
+          options.session() === owner &&
+          editor() === target &&
+          textVersion <= version + 1
+        )
+          clearedDraft.set({ owner, text, version });
+      } catch (reason) {
+        if (alive && options.session() === owner && editor() === target)
+          owner.attachments.reportError(reason);
+      }
     },
     anchor: () =>
       opened()?.explicit
@@ -1046,6 +1137,7 @@ export function createComposerCompletion(options: Options) {
     attach(sessionId: string | null, node: ComposerEditor) {
       directoryHint = null;
       pendingInsert = null;
+      forgetClearedDraft();
       editor.set({ sessionId, node });
       selection.set({ start: 0, end: 0 });
       caret.set(null);
@@ -1081,6 +1173,7 @@ export function createComposerCompletion(options: Options) {
         afterSelection: { start: afterCaret, end: afterCaret },
       };
     },
+    openHistory,
     toggleAdd(target: { owner: string | null }) {
       const currentOwner = owner();
       if (
@@ -1120,12 +1213,16 @@ export function createComposerCompletion(options: Options) {
     submit(owner: ComposerSession, event: { text: string }) {
       if (options.session() !== owner || !options.active() || composing()) return;
       if (submitCommand(owner, event.text)) return;
-      if (!loading()) owner.submit(event);
+      if (!loading()) {
+        forgetClearedDraft();
+        owner.submit(event);
+      }
     },
     send(action: SendAction) {
       const owner = options.session();
       if (!owner || !options.active() || owner.sessionId !== action.owner || composing()) return;
       if (!submitCommand(owner, action.text)) {
+        forgetClearedDraft();
         owner.sendRendered(action);
         editor()?.node.focus();
       }
@@ -1156,41 +1253,47 @@ export function createComposerCompletion(options: Options) {
     },
     acceptSelected,
     queryPlaceholder: () =>
-      opened()?.source === 'files'
-        ? tr('Search files…')
-        : opened()?.source === 'commands'
-          ? tr('Search commands…')
-          : opened()?.source === 'prompts'
-            ? tr('Search prompt templates…')
-            : tr('Search skills…'),
+      opened()?.source === 'history'
+        ? tr('Search recent prompts…')
+        : opened()?.source === 'files'
+          ? tr('Search files…')
+          : opened()?.source === 'commands'
+            ? tr('Search commands…')
+            : opened()?.source === 'prompts'
+              ? tr('Search prompt templates…')
+              : tr('Search skills…'),
     title: () =>
-      opened()?.source === 'add' || opened()?.source === 'references'
-        ? tr('Add to message')
-        : opened()?.source === 'files'
-          ? tr('Files')
-          : opened()?.source === 'commands'
-            ? tr('Commands')
-            : opened()?.source === 'prompts'
-              ? tr('Prompt templates')
-              : opened()?.source === 'slash'
-                ? tr('Commands, prompts, and skills')
-                : tr('Skills'),
+      opened()?.source === 'history'
+        ? tr('Prompt history')
+        : opened()?.source === 'add' || opened()?.source === 'references'
+          ? tr('Add to message')
+          : opened()?.source === 'files'
+            ? tr('Files')
+            : opened()?.source === 'commands'
+              ? tr('Commands')
+              : opened()?.source === 'prompts'
+                ? tr('Prompt templates')
+                : opened()?.source === 'slash'
+                  ? tr('Commands, prompts, and skills')
+                  : tr('Skills'),
     empty: () =>
-      opened()?.source === 'references'
-        ? tr('No matching references')
-        : opened()?.source === 'files'
-          ? tr('No matching files.')
-          : opened()?.source === 'commands'
-            ? tr('No matching commands.')
-            : opened()?.source === 'prompts'
-              ? promptTemplates.composerTemplates(options.rootId).length === 0
-                ? tr('No prompt templates yet.')
-                : tr('No matching prompt templates.')
-              : opened()?.source === 'slash'
-                ? tr('No matching commands, prompts, or skills.')
-                : owner()?.backend() === null || owner()?.modelDetails().kind !== 'ready'
-                  ? tr('Choose a model to browse skills.')
-                  : tr('No matching skills.'),
+      opened()?.source === 'history'
+        ? tr('No matches.')
+        : opened()?.source === 'references'
+          ? tr('No matching references')
+          : opened()?.source === 'files'
+            ? tr('No matching files.')
+            : opened()?.source === 'commands'
+              ? tr('No matching commands.')
+              : opened()?.source === 'prompts'
+                ? promptTemplates.composerTemplates(options.rootId).length === 0
+                  ? tr('No prompt templates yet.')
+                  : tr('No matching prompt templates.')
+                : opened()?.source === 'slash'
+                  ? tr('No matching commands, prompts, or skills.')
+                  : owner()?.backend() === null || owner()?.modelDetails().kind !== 'ready'
+                    ? tr('Choose a model to browse skills.')
+                    : tr('No matching skills.'),
   };
 }
 
@@ -1350,7 +1453,12 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                   <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', gap: 8 }}>
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.text, flexShrink: 0, maxWidth: '70%' },
+                        {
+                          ...captionTextStyle,
+                          color: C.text,
+                          flexShrink: 0,
+                          maxWidth: row().detail ? '70%' : '100%',
+                        },
                         { numberOfLines: 1 },
                       ]}
                     >
@@ -1388,13 +1496,18 @@ const commandIcons: Partial<Record<string, IconName>> = {
   resume: 'conversation',
   find: 'search',
   new: 'plus',
-  bot: 'bot',
+  bot: 'baka',
   workspace: 'folder',
   model: 'thinking',
   settings: 'settings',
+  memory: 'note',
+  skills: 'book',
+  agents: 'bot',
+  mcp: 'link',
   files: 'file',
   goal: 'goal',
   compact: 'compaction',
+  copy: 'copy',
   latest: 'latest',
   history: 'up',
   activity: 'activity',

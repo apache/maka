@@ -22,6 +22,8 @@ import test from 'node:test';
 import {
   completionToken,
   fileInvocation,
+  isWindowsWorkspacePath,
+  parseFileCompletionQuery,
   referenceEdit,
 } from '../../../../plugins/agent/composer/ui/composerCompletionSyntax.ts';
 
@@ -38,5 +40,59 @@ test('quoted file completion leaves the following line intact after a trailing b
       text.slice(0, edit.start) + edit.text + text.slice(edit.end),
       'Open @docs/README.md ' + suffix,
     );
+  }
+});
+
+test('parseFileCompletionQuery normalizes Windows backslashes for .\\, ~\\, and nested paths', () => {
+  const decode = (dir) => (dir ? Buffer.from(dir.bytesBase64, 'base64').toString('utf8') : null);
+
+  const rel = parseFileCompletionQuery('.\\src\\main', null, true);
+  assert.equal(rel.query, 'main');
+  assert.equal(decode(rel.directory), 'src');
+
+  const home = parseFileCompletionQuery('~\\Desktop\\proj', null, true);
+  assert.equal(home.query, 'proj');
+  assert.equal(decode(home.directory), '~/Desktop');
+
+  const homeRoot = parseFileCompletionQuery('~\\', null, true);
+  assert.equal(homeRoot.query, '');
+  assert.equal(decode(homeRoot.directory), '~');
+
+  const dotRoot = parseFileCompletionQuery('.\\', null, true);
+  assert.equal(dotRoot.query, '');
+  assert.equal(dotRoot.directory, null);
+
+  const hintPath = { bytesBase64: 'aGludA==' };
+  const hinted = parseFileCompletionQuery('src\\lib', { prefix: 'src', path: hintPath }, true);
+  assert.equal(hinted.query, 'lib');
+  assert.deepEqual(hinted.directory, hintPath);
+
+  // On Unix, backslashes stay literal filename characters.
+  const unixLiteral = parseFileCompletionQuery('reports\\draft/readme', null, false);
+  assert.equal(unixLiteral.query, 'readme');
+  assert.equal(decode(unixLiteral.directory), 'reports\\draft');
+});
+
+test('isWindowsWorkspacePath selects path rules from the workspace Host rather than client OS', () => {
+  const decode = (dir) => (dir ? Buffer.from(dir.bytesBase64, 'base64').toString('utf8') : null);
+
+  // Windows Host (local or remote from a non-Windows client): drive and UNC paths.
+  for (const workspace of ['C:\\Users\\Alice\\repo', 'D:/work/repo', '\\\\server\\share\\repo']) {
+    assert.equal(isWindowsWorkspacePath(workspace), true, workspace);
+    const parsed = parseFileCompletionQuery('src\\main', null, isWindowsWorkspacePath(workspace));
+    assert.equal(parsed.query, 'main');
+    assert.equal(decode(parsed.directory), 'src');
+  }
+
+  // POSIX Host (local or remote Linux/WSL from a Windows client): preserve literal backslashes.
+  for (const workspace of ['/home/alice/repo', '/Users/alice/repo', '']) {
+    assert.equal(isWindowsWorkspacePath(workspace), false, workspace);
+    const parsed = parseFileCompletionQuery(
+      'reports\\draft/file',
+      null,
+      isWindowsWorkspacePath(workspace),
+    );
+    assert.equal(parsed.query, 'file');
+    assert.equal(decode(parsed.directory), 'reports\\draft');
   }
 });

@@ -20,6 +20,8 @@ pub use crate::element::{
     Appearance,
     // Host elements and their settings.
     AutoCapitalize,
+    AuxClickButton,
+    AuxClickEvent,
     BackPhase,
     BackProgressEvent,
     BackdropMaterial,
@@ -29,6 +31,8 @@ pub use crate::element::{
     BoxShadow,
     CallCx,
     Callback,
+    // Typed events.
+    CanDrop,
     CanvasView,
     CaretEvent,
     Child,
@@ -54,6 +58,8 @@ pub use crate::element::{
     DialogCloser,
     DialogReply,
     DiffClamp,
+    DragEvent,
+    DragValue,
     EaseMode,
     // Native animation values.
     Easing,
@@ -68,7 +74,6 @@ pub use crate::element::{
     EventKind,
     EventPayload,
     Extrapolate,
-    // Typed events.
     FileDragEvent,
     FileDropEvent,
     FluentBuilder,
@@ -123,6 +128,7 @@ pub use crate::element::{
     MacOsBackdropBlending,
     MacOsBackdropMaterial,
     MacOsBackdropState,
+    MacOsViewProps,
     Measurement,
     Method,
     Methods,
@@ -219,6 +225,7 @@ pub use crate::element::{
     WebView,
     WheelDelta,
     WheelEvent,
+    WindowsViewProps,
     WritingDirection,
     asset,
     assets,
@@ -276,6 +283,11 @@ pub use crate::element::{
 pub use crate::element::{background, blocking};
 /// The app's host ([`crate::host_channel`]; TS: `nsh`'s `host`).
 pub use crate::element::{host_call, host_call_with, host_post, on_host_event};
+/// System file and folder dialogs, started with [`file_dialog()`] ([`crate::file_dialog`]; TS:
+/// `nsh/desktop`'s `FileDialog`).
+pub use crate::file_dialog::{FileDialog, FileFilter};
+/// System media controls ([`crate::media_session`]; TS: `nsh`'s `MediaSession`).
+pub use crate::media_session::{MediaMetadata, MediaSessionAction, MediaSessionPlaybackState};
 /// The app's page in the system's settings ([`crate::mobile`]).
 pub use crate::mobile::{app_settings_available, open_app_settings};
 pub use crate::{
@@ -284,24 +296,25 @@ pub use crate::{
         Reactive, ReadSignal, Resource, ResourceInfo, ResourceState, Scope, Signal, SignalEquals,
         Spawned, Stored, accent_color, after_answer, animate_layout, animated_value,
         announce_for_accessibility, app_info, app_url, apple_keys, batch, can_pick_screen_color,
-        catch_error, cleanup, clipboard_files, clipboard_has_image, clipboard_has_text,
-        clipboard_image, clipboard_text, close_all_notifications, close_notification, color,
-        component, component_ref, computed, dark, data_dir, dismiss_keyboard, dynamic, each,
-        effect, element_ref, engine_context, fetch, font_scale, fps_enabled, global, haptic,
-        horizontal_size_class, idiom, image_size, input_modality, is_catalyst, is_desktop,
-        key_label, keyboard_duration, keyboard_height, keystroke_label, lifecycle, locale,
-        locale_settings, log_file, measure_text, motion, move_to_trash, network,
-        next_app_url_change, next_frame, next_notification_press, next_open_files,
-        next_second_instance, next_url_scheme_open, next_url_scheme_open_for,
-        notification_permission, on_back_press, on_back_progress, on_key, on_key_char, on_key_with,
-        open_path, open_url, os, os_version, perf_stats, pick_files, pick_images, pick_paths,
-        pick_save_path, pick_screen_color, pixel_ratio, platform_name, prefetch_image,
-        provide_context, reads_active_descendants, reduce_motion, register_font,
+        catch_error, cleanup, clear_media_action_handler, clipboard_files, clipboard_has_image,
+        clipboard_has_text, clipboard_image, clipboard_text, close_all_notifications,
+        close_notification, color, component, component_ref, computed, dark, data_dir,
+        dismiss_keyboard, dynamic, each, effect, element_ref, engine_context, fetch, file_dialog,
+        font_scale, fps_enabled, global, haptic, horizontal_size_class, idiom, image_size,
+        input_modality, is_catalyst, is_desktop, key_label, keyboard_duration, keyboard_height,
+        keystroke_label, lifecycle, locale, locale_settings, log_file, measure_text,
+        media_metadata, media_playback_state, motion, move_to_trash, network, next_app_url_change,
+        next_frame, next_notification_press, next_open_files, next_open_text, next_second_instance,
+        next_url_scheme_open, next_url_scheme_open_for, notification_permission, on_back_press,
+        on_back_progress, on_key, on_key_char, on_key_with, open_path, open_url, os, os_version,
+        perf_stats, pick_files, pick_images, pick_screen_color, pixel_ratio, platform_name,
+        prefetch_image, provide_context, reads_active_descendants, reduce_motion, register_font,
         request_animation_frame, request_notification_permission, reserved_regions, resource,
         resource_with_value, reveal_path, round_to_nearest_pixel, run_on_main_thread, safe_area,
         screen_reader, set_app_url, set_app_url_with, set_badge, set_clipboard_image,
         set_clipboard_item, set_clipboard_text, set_color_scheme, set_font_scale, set_fps_enabled,
-        set_fps_mode, set_interval, set_timeout, set_tokens, shaders_available, show_notification,
+        set_fps_mode, set_interval, set_media_action_handler, set_media_metadata,
+        set_media_playback_state, set_timeout, set_tokens, shaders_available, show_notification,
         signal, signal_with, spawn, stored, text_metrics, timer, timer_until, tokens,
         try_apple_keys, try_global, try_os, untracked, use_context, vertical_size_class,
         wake_count, watch_scroll, web_evaluate_available, web_input_available, web_view_available,

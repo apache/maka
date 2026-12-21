@@ -158,10 +158,27 @@ export function createTableAsk(ask: SelectionAsk, source: Workbook | { csv(): Cs
     tr('Ask about {source}', {
       source: [ask.source, ...pageLabels(active()), range()?.address].join(' · '),
     });
-  const shortAddress = () => {
+  const buttonLabel = () => {
     const a = range()?.address ?? '';
-    return a.length > 14 ? a.slice(0, 13) + '…' : a;
+    return tr('Ask') + ' ' + (a.length > 14 ? a.slice(0, 13) + '…' : a) + ' ↵';
   };
+  const floatingWidth = signal(0);
+  const placement = computed(() => {
+    if (!canOpen() || !range()) return null;
+    const p = point();
+    if (!p || platform.idiom === 'terminal') return 'toolbar';
+    if (p.x < 0 || p.x > editor.width() || p.y < 0 || p.y > editor.height()) return 'toolbar';
+    return 'floating';
+  });
+  const button = (floating: boolean) => (
+    <ActionButton
+      label={buttonLabel()}
+      accessibilityLabel={label()}
+      icon={floating ? 'conversation' : undefined}
+      tone="primary"
+      onPress={open}
+    />
+  );
   return {
     bind(node: DataTableRef) {
       table = node;
@@ -221,16 +238,7 @@ export function createTableAsk(ask: SelectionAsk, source: Workbook | { csv(): Cs
     },
     classes,
     open,
-    toolbar: () => (
-      <If when={canOpen() && !!range()}>
-        <ActionButton
-          label={tr('Ask') + ' ' + shortAddress() + ' ↵'}
-          accessibilityLabel={label()}
-          tone="primary"
-          onPress={open}
-        />
-      </If>
-    ),
+    toolbar: () => <If when={placement() === 'toolbar'}>{button(false)}</If>,
     status: () => (
       <If when={!snapshot() && !!ask.delivery}>
         <If when={!!error() || (!!tableSelection() && !range())}>
@@ -243,15 +251,17 @@ export function createTableAsk(ask: SelectionAsk, source: Workbook | { csv(): Cs
     ),
     overlay: () => (
       <>
-        <If when={platform.idiom !== 'terminal' && !!point() && !!range() && canOpen()}>
-          <View tooltip={textTooltip(label)} style={{ position: 'absolute', ...anchor(82, 34) }}>
-            <ActionButton
-              label={tr('Ask')}
-              accessibilityLabel={label()}
-              icon="conversation"
-              tone="primary"
-              onPress={open}
-            />
+        <If when={placement() === 'floating'}>
+          <View
+            tooltip={textTooltip(label)}
+            onLayout={({ bounds }) => {
+              if (bounds.size.width > editor.width() || bounds.size.height > editor.height())
+                dock();
+              else floatingWidth.set(bounds.size.width);
+            }}
+            style={{ position: 'absolute', ...anchor(floatingWidth(), 34) }}
+          >
+            {button(true)}
           </View>
         </If>
         {editor.panel()}

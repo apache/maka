@@ -38,6 +38,11 @@ mod os;
 #[path = "windows.rs"]
 mod os;
 
+#[cfg(windows)]
+pub(super) fn enable_process_dpi_awareness() {
+    os::enable_process_dpi_awareness();
+}
+
 type Point = [i32; 2];
 #[derive(Clone, Copy, PartialEq)]
 struct Geometry {
@@ -177,16 +182,20 @@ impl Identity {
     fn check(&self) -> Result<()> {
         Ok(())
     }
-    fn geometry(&self) -> Result<Geometry> {
-        if self.id == 0 {
-            return os::screen();
-        }
+    fn check_generation(&self) -> Result<()> {
         if let Some(generation) = self.generation {
             ensure!(
                 os::process_instance_id(self.pid) == Some(generation),
                 "Window owner changed"
             );
         }
+        Ok(())
+    }
+    fn geometry(&self) -> Result<Geometry> {
+        if self.id == 0 {
+            return os::screen();
+        }
+        self.check_generation()?;
         os::geometry(self)
     }
     fn capture(&self, rect: Option<[u32; 4]>) -> Result<(Vec<u8>, Geometry, u32, u32)> {
@@ -235,10 +244,14 @@ impl preview::Capture for Identity {
         let id = self.clone();
         Box::pin(async move {
             a.authorize(PreviewSubject::Native, stop.clone()).await?;
-            let (jpeg, ..) = tokio::task::spawn_blocking(move || id.capture(None))
-                .await
-                .map_err(failed)?
-                .map_err(failed)?;
+            let (jpeg, ..) = tokio::task::spawn_blocking(move || {
+                #[cfg(windows)]
+                let _dpi = os::DpiAwarenessGuard::enter();
+                id.capture(None)
+            })
+            .await
+            .map_err(failed)?
+            .map_err(failed)?;
             a.authorize(PreviewSubject::Native, stop).await?;
             preview::normalize(jpeg).await
         })
@@ -253,12 +266,28 @@ impl preview::Capture for Identity {
         Box::pin(async move {
             a.authorize(PreviewSubject::Native, stop.clone()).await?;
             tokio::task::spawn_blocking(move || {
-                id.geometry().map_err(failed)?;
-                if stop.is_cancelled() {
-                    return Err(failed("Presentation cancelled"));
+                #[cfg(windows)]
+                let _dpi = os::DpiAwarenessGuard::enter();
+                #[cfg(windows)]
+                {
+                    if stop.is_cancelled() {
+                        return Err(failed("Presentation cancelled"));
+                    }
+                    if id.id != 0 {
+                        id.check_generation().map_err(failed)?;
+                        os::activate(&id).map_err(failed)?;
+                    }
+                    id.geometry().map_err(failed)?;
                 }
-                if id.id != 0 {
-                    os::activate(&id).map_err(failed)?
+                #[cfg(not(windows))]
+                {
+                    id.geometry().map_err(failed)?;
+                    if stop.is_cancelled() {
+                        return Err(failed("Presentation cancelled"));
+                    }
+                    if id.id != 0 {
+                        os::activate(&id).map_err(failed)?
+                    }
                 }
                 Ok(preview::PresentationResult::Requested {
                     details: json!({"pid":id.pid}),
@@ -724,6 +753,10 @@ impl Drop for HeldState {
 
 static DEVICE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 impl Desktop {
+    pub(super) fn emergency_stopped(&self) -> bool {
+        false
+    }
+
     pub(super) fn run(
         &mut self,
         mut request: DesktopRequest,
@@ -733,6 +766,8 @@ impl Desktop {
         epoch: NativeEpochId,
         cursor: &crate::cursor::Spec,
     ) -> Result<Value, ToolError> {
+        #[cfg(windows)]
+        let _dpi = os::DpiAwarenessGuard::enter();
         let rt = Handle::current();
         let cancel = cancel.child_token();
         let mut results = vec![];
@@ -1087,13 +1122,20 @@ impl Desktop {
         drop(held);
         drop(lock);
         #[cfg(windows)]
-        let stopped = monitor.map(|m| m.close()).transpose();
+        let (stopped, physical_stop) = match monitor {
+            Some((monitor, state)) => (Some(monitor.close()), state.get()),
+            None => (None, None),
+        };
         if let Err(e) = rt.block_on(self.cursor.remove(&cursor.id)) {
             tracing::warn!("Cursor cleanup failed: {e}")
         }
         releases.map_err(|e| ToolError::CleanupUnconfirmed(e.to_string()))?;
         #[cfg(windows)]
-        stopped.map_err(ToolError::CleanupUnconfirmed)?;
+        stopped.transpose().map_err(ToolError::CleanupUnconfirmed)?;
+        #[cfg(windows)]
+        let interrupt_stop = super::cancel_stop_reason(physical_stop, cancel.is_cancelled());
+        #[cfg(not(windows))]
+        let interrupt_stop = cancel.is_cancelled().then_some("cancelled");
         if let Err(e) = work {
             if let Some(cleanup @ ToolError::CleanupUnconfirmed(_)) = e.downcast_ref::<ToolError>()
             {
@@ -1101,16 +1143,16 @@ impl Desktop {
             }
             error = Some(e.to_string());
             unknown = sent.then_some(results.len());
-            stop.get_or_insert(if cancel.is_cancelled() {
-                "cancelled"
+            stop.get_or_insert(if let Some(reason) = interrupt_stop {
+                reason
             } else if target.is_none() {
                 "window_unavailable"
             } else {
                 "input_failed"
             });
         }
-        if cancel.is_cancelled() {
-            stop = Some("cancelled")
+        if let Some(reason) = interrupt_stop {
+            stop = Some(reason);
         }
         let executed = results.len();
         let mut reply =
@@ -1145,7 +1187,10 @@ impl Desktop {
             if closed {
                 preview.remove(epoch, &key);
                 self.current = None;
-            } else if !matches!(stop, Some("cancelled" | "denied" | "hand_over")) {
+            } else if !matches!(
+                stop,
+                Some("emergency" | "user_input" | "cancelled" | "denied" | "hand_over")
+            ) {
                 preview.register(
                     epoch,
                     key,

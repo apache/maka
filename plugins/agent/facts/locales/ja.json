@@ -99,7 +99,8 @@
     "modality_video": "動画",
     "prompt_modality_partial": "現在のモデルは{supported}をネイティブに扱えますが、{unsupported}には非対応です。",
     "prompt_modality_text_only": "現在のモデルはテキスト専用です（画像・音声・動画・PDF にはネイティブ非対応）。",
-    "worker_wake": "委任先の会話「{title}」（{worker}）の直近の実行（実行番号 {invocation}）が{outcome, select, completed {完了しました} failed {失敗しました} other {停止されました}}。最後のメッセージと、失敗した場合の理由（ある場合）を以下に添付しています。内容を確認してユーザーへ伝えるか追加の作業を委任するかを判断し、さらに詳しい内容が必要な場合のみ会話読み取りツールで会話を確認してください。"
+    "worker_wake": "委任先の会話「{title}」（{worker}）の直近の実行（実行番号 {invocation}）が{outcome, select, completed {完了しました} failed {失敗しました} other {停止されました}}。最後のメッセージと、失敗した場合の理由（ある場合）を以下に添付しています。内容を確認してユーザーへ伝えるか追加の作業を委任するかを判断し、さらに詳しい内容が必要な場合のみ会話読み取りツールで会話を確認してください。",
+    "room_reply": "Room から呼ばれたら、replyTo に元のメッセージ ID を指定して SessionSend でその Room に返信してください。SendUser は個人宛です。"
   },
   "discovery": {
     "investigation_focused": "承認済みの調査を 1 回実施してください。次の方向に絞って確認します：",
@@ -145,6 +146,10 @@
     "pause_automation": "自動化を一時停止",
     "resume_automation": "自動化を再開",
     "delete_automation": "自動化を削除",
+    "list_agent_roles": "ロールを一覧表示",
+    "read_agent_role": "ロールを読み込む",
+    "save_agent_role": "ロールを保存",
+    "delete_agent_role": "ロールを削除",
     "read_session": "セッションを読み取る",
     "read_file": "ファイルを読み取る",
     "write_file": "ファイルを書き込む",

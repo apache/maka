@@ -34,6 +34,8 @@ on:
       - "examples/bench/**"
       - "tests/compat/cases/layout/fonts/**"
       - "tests/compat/rust/app-dirs/native/**"
+      - "tests/compat/rust/generic-maps/native/**"
+      - "tests/compat/rust/tagged-enum/native/**"
       - "crates/nsh-platform-android/java/com/longbridge/nsh/Native.java"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -63,7 +65,7 @@ env:
   # whole pipeline), so its tests all run.
   PACKAGES: >-
     -p nsh-core -p nsh-macros -p nsh-js -p nsh-base -p nsh-engine
-    -p nsh-bundler -p nsh-package -p nsh-testing -p compat-app-dirs
+    -p nsh-bundler -p nsh-package -p nsh-testing -p compat-app-dirs -p compat-generic-maps -p compat-tagged-enum
     --features nsh-bundler/bundle,nsh-testing/bundle,nsh-testing/agent
 
 jobs:
@@ -94,7 +96,7 @@ jobs:
       # QuickJS is C (bindgen needs libclang); none of these crates needs a
       # platform backend.
       - name: Install clang
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang libclang-dev
 
       - name: Setup Rust
         if: runner.environment == 'github-hosted'

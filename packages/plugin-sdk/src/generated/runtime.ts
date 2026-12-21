@@ -1947,6 +1947,13 @@ export type ImageGenerationPolicy =
       connectionId: string;
       modelId: string;
     };
+export type DictationTarget = {
+  kind: 'connection';
+  connectionId: string;
+  protocol: DictationProtocol;
+  model?: string | null;
+};
+export type DictationProtocol = 'deepseek_tools_asr' | 'openai_audio_transcriptions';
 export type ProxyProtocol = 'http' | 'https' | 'socks5';
 export type CredentialLocator =
   | {
@@ -2043,6 +2050,10 @@ export type SettingsPreferencesMutation =
   | {
       kind: 'remote_model_sharing';
       value: RemoteModelSharingPolicy;
+    }
+  | {
+      kind: 'dictation';
+      value: DictationPolicy;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -2830,6 +2841,13 @@ export type AgentGoalChange =
       approval: AgentGoalApproval;
     }
   | {
+      kind: 'edit';
+      sessionId: string;
+      goalId: string;
+      revision: number;
+      objective: string;
+    }
+  | {
       kind: 'control';
       sessionId: string;
       goalId: string;
@@ -3604,6 +3622,10 @@ export type AgentImportLocation =
       kind: 'open_code';
       path: string;
       database: string;
+    }
+  | {
+      kind: 'antigravity';
+      path: string;
     };
 export type AgentImportRecordKind = 'user' | 'assistant' | 'tool_call' | 'tool_result' | 'note';
 export type AgentImportChange =
@@ -5017,6 +5039,20 @@ export type AgentRoomAuthor =
       kind: 'remote';
       rootId: string;
       sessionId: string;
+    }
+  | {
+      kind: 'remote_human';
+      rootId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+      displayName: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
+      displayName: string;
     };
 export type AgentDeliveryPage =
   | {
@@ -5248,6 +5284,14 @@ export type AgentRoomActor =
   | {
       kind: 'session';
       sessionId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
     };
 /**
  * Derived execution outcome for a Room mention delivery.
@@ -7531,6 +7575,7 @@ export interface SettingsAssistantPreferences {
   imageGenerationResolved?: SettingsImageGenerationChoice | null;
   storageLifecycle: StorageLifecyclePolicy;
   remoteModelSharing: RemoteModelSharingPolicy;
+  dictation: DictationPolicy;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -7578,6 +7623,12 @@ export interface RemoteModelSharingPolicy {
   enabled?: boolean;
   allowCoLocated?: boolean;
   shareExternalAgents?: boolean;
+}
+export interface DictationPolicy {
+  target?: DictationTarget | null;
+  allowLoopback?: boolean;
+  language?: string | null;
+  prompt?: string | null;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;
@@ -8509,6 +8560,10 @@ export interface RecallQuery {
    */
   facts_after?: number | null;
   /**
+   * Continue the older tool-message scan at the returned exclusive row boundary.
+   */
+  tool_before?: number | null;
+  /**
    * An explicit caller-selected result budget; omission retains all matching results.
    */
   limit?: number | null;
@@ -8519,6 +8574,7 @@ export interface RecallQuery {
 export interface AgentRecallPage {
   facts: RecallFact[];
   nextFactsAfter?: number | null;
+  nextToolBefore?: number | null;
   titles: AgentSession[];
   passages: AgentRecallPassage[];
   complete: boolean;
@@ -8651,6 +8707,7 @@ export interface AgentImportSourceRef {
 }
 export interface AgentImportQuery {
   text: string;
+  cwd?: string | null;
   includeArchived: boolean;
   cursor: string | null;
 }
@@ -8671,6 +8728,7 @@ export interface AgentImportEntry {
   cwd: string | null;
   updatedAt: number | null;
   archived: boolean;
+  importedSessionId: string | null;
 }
 export interface AgentImportPreview {
   selection: AgentImportSelection;
@@ -9371,6 +9429,7 @@ export interface TerminalStart {
    */
   command?: string | null;
   size?: TerminalSize | null;
+  cwd?: string | null;
 }
 export interface TerminalController {
   target: TerminalTarget;
@@ -9593,6 +9652,7 @@ export interface AgentHistoryLandmarks {
   landmarks: AgentHistoryLandmark[];
 }
 export interface AgentHistoryLandmark {
+  roomReply?: AgentRoomReply | null;
   importedTurn: number | null;
   order: HistoryOrder;
   lastOrder: HistoryOrder;
@@ -9604,6 +9664,11 @@ export interface AgentHistoryLandmark {
    * The Host's attribution of the Turn's opening message, when it generated it.
    */
   origin?: MessageOrigin | null;
+}
+export interface AgentRoomReply {
+  sessionId: string;
+  messageId: string;
+  [k: string]: unknown | undefined;
 }
 /**
  * Lexicographic tree order: original marker sequences followed by the leaf
@@ -9794,10 +9859,17 @@ export interface HistoryFoldedWork {
   messages: number;
   imageCount: number;
   images: HistoryWorkImage[];
+  slept?: boolean;
+  reportedWorker?: string | null;
+  reportedAttachments?: HistoryReportedAttachment[];
 }
 export interface HistoryWorkImage {
   position: HistoryRowAddress;
   image?: number | null;
+}
+export interface HistoryReportedAttachment {
+  attachmentId: string;
+  sessionId: string;
 }
 export interface HistoryWorkGroup {
   end: Cursor;
@@ -9828,6 +9900,9 @@ export interface HistoryWorkGroup {
   messages: number;
   imageCount: number;
   images: HistoryWorkImage[];
+  slept?: boolean;
+  reportedWorker?: string | null;
+  reportedAttachments?: HistoryReportedAttachment[];
 }
 export interface HistoryToolCall {
   /**

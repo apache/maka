@@ -571,7 +571,8 @@ fn docx_reads_from_the_source_session_and_delivers_only_to_the_display_session()
         Default::default(),
     )
     .unwrap();
-    app.press("role:button[Ask about selection]").unwrap();
+    app.press("role:button[Ask about selected text in shared.docx]")
+        .unwrap();
     app.type_text("label:Ask about this text…", "Explain")
         .unwrap();
     app.press("role:button[Open Default Stage]").unwrap();
@@ -588,7 +589,7 @@ fn pdf_reads_from_the_source_session_and_delivers_only_to_the_display_session() 
     app.press("role:button[Shared PDF]").unwrap();
     pdf_bridge::ready(&mut app);
     pdf_bridge::post(&mut app, pdf_bridge::selection(1, 1, 2));
-    app.press("role:button[Ask about selection · shared.pdf · Page 2]")
+    app.press("role:button[Ask about selected text in shared.pdf · Page 2]")
         .unwrap();
     app.type_text("label:Ask about this text…", "Explain")
         .unwrap();
@@ -603,7 +604,7 @@ fn pdf_asks_in_the_preview_dialog_and_keeps_the_quote_when_redocked() {
     app.press("role:button[Open PDF in Workbench]").unwrap();
     pdf_bridge::ready(&mut app);
     pdf_bridge::post(&mut app, pdf_bridge::selection(1, 1, 2));
-    app.press("role:button[Ask about selection · shared.pdf · Page 2]")
+    app.press("role:button[Ask about selected text in shared.pdf · Page 2]")
         .unwrap();
     app.type_text("label:Ask about this text…", "Keep this")
         .unwrap();
@@ -637,9 +638,9 @@ fn leaving_a_retained_pdf_clears_the_matching_viewer_selection() {
         &mut app,
         serde_json::json!({"type":"clear_selection","docId":1,"seq":1}),
     );
-    assert!(!app.shows(ask));
+    assert!(!app.screen().matches(ask).unwrap());
     pdf_bridge::post(&mut app, pdf_bridge::selection(1, 2, 3));
-    app.press("role:button[Ask about selection · shared.pdf · Page 3]")
+    app.press("role:button[Ask about selected text in shared.pdf · Page 3]")
         .unwrap();
     app.wait_for("text:Quoted · shared.pdf · Page 3").unwrap();
 }

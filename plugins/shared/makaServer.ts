@@ -65,6 +65,7 @@ export type ServerEnrollment = {
 export type ServerInviteRole = 'host' | 'device' | 'any';
 export type ServerInvite = Omit<ServerEnrollment, 'deviceName'> & {
   role?: ServerInviteRole;
+  displayUrl?: string;
 };
 
 const invitePrefix = 'maka://server/v1?';
@@ -75,28 +76,76 @@ export function parseServerInviteLink(raw: string): ServerInvite {
     throw new Error('Invalid Maka Server invitation link.');
   }
   const params = new URLSearchParams(link.slice(invitePrefix.length));
-  const serverUrl = params.get('url')?.trim() ?? '';
+  const httpUrl = params.get('url')?.trim() ?? '';
   const inviteToken = params.get('invite')?.trim() ?? '';
   const certSha256 = params.get('pin')?.trim() || undefined;
+  const controlPeerId = params.get('controlPeerId')?.trim() || '';
+  const controlRelaysRaw = params.get('controlRelays')?.trim() || '';
+  const relayGrantsRaw = params.get('relayGrants')?.trim() || '';
   const rawRole = params.get('role')?.trim().toLowerCase();
   const role: ServerInviteRole | undefined =
     rawRole === 'host' || rawRole === 'device' || rawRole === 'any' ? rawRole : undefined;
-  if (!serverUrl || !inviteToken) {
+
+  if (!inviteToken) {
     throw new Error('Invalid Maka Server invitation link.');
   }
-  const serverUrls: string[] = [serverUrl];
+  const hasControlPeer = Boolean(controlPeerId);
+  const hasControlRelays = Boolean(controlRelaysRaw);
+  if (hasControlPeer !== hasControlRelays) {
+    throw new Error('Invalid Maka Server invitation link.');
+  }
+
+  let serverUrl = httpUrl;
+  let displayUrl: string | undefined;
+  const serverUrls: string[] = [];
+  if (httpUrl) {
+    serverUrls.push(httpUrl);
+  }
   for (const alt of params.getAll('alt')) {
     const trimmed = alt.trim();
     if (trimmed && !serverUrls.includes(trimmed)) {
       serverUrls.push(trimmed);
     }
   }
+
+  if (hasControlPeer && hasControlRelays) {
+    let parsedRelays: unknown;
+    try {
+      parsedRelays = JSON.parse(controlRelaysRaw);
+    } catch {
+      throw new Error('Invalid Maka Server invitation link.');
+    }
+    if (!Array.isArray(parsedRelays) || parsedRelays.length === 0) {
+      throw new Error('Invalid Maka Server invitation link.');
+    }
+    const profileQuery = new URLSearchParams();
+    profileQuery.set('controlPeerId', controlPeerId);
+    profileQuery.set('controlRelays', controlRelaysRaw);
+    if (relayGrantsRaw) {
+      let parsedGrants: unknown;
+      try {
+        parsedGrants = JSON.parse(relayGrantsRaw);
+      } catch {
+        throw new Error('Invalid Maka Server invitation link.');
+      }
+      if (!parsedGrants || typeof parsedGrants !== 'object' || Array.isArray(parsedGrants)) {
+        throw new Error('Invalid Maka Server invitation link.');
+      }
+      profileQuery.set('relayGrants', relayGrantsRaw);
+    }
+    serverUrl = `${invitePrefix}${profileQuery.toString()}`;
+    displayUrl = httpUrl || `maka://${controlPeerId}/`;
+  } else if (!httpUrl) {
+    throw new Error('Invalid Maka Server invitation link.');
+  }
+
   return {
     serverUrl,
-    ...(serverUrls.length > 1 ? { serverUrls } : {}),
+    ...(serverUrls.length > (hasControlPeer ? 0 : 1) ? { serverUrls } : {}),
     inviteToken,
     ...(certSha256 ? { certSha256 } : {}),
     ...(role ? { role } : {}),
+    ...(displayUrl ? { displayUrl } : {}),
   };
 }
 

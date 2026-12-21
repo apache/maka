@@ -629,6 +629,10 @@ mod tests {
             base.contains("\"ESNext.Disposable\""),
             "`using` type-checks"
         );
+        assert!(
+            base.contains("\"allowImportingTsExtensions\": true"),
+            "explicit .ts/.tsx relative imports type-check"
+        );
         assert!(base.contains("./types/nsh/globals.d.ts"));
         fs::remove_dir_all(dir).unwrap();
     }

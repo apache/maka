@@ -25,35 +25,53 @@ use nsh_testing::{Host, HostOptions, StartHost};
 
 use crate::{
     android::{Sdk, adb},
+    headless::AndroidDevice,
     run::BUNDLE_ID,
 };
 
 /// How long the host may take to start and connect.
 const CONNECT: Duration = Duration::from_secs(90);
 
-/// Starts the apps tests open on `device` ([`crate::android::device`]),
-/// installing the development host there.
+/// Starts the apps tests open on `device` ([`crate::android::device`]), or
+/// with `headless` on one nothing shows ([`AndroidDevice::headless`]),
+/// installing the development host there; `fps` has each app log its
+/// performance monitor's readings ([`crate::run::ANDROID_FPS_EXTRA`]).
 pub(crate) fn starter(
     work: &Path,
+    fps: bool,
     device: Option<&str>,
+    headless: bool,
     release: bool,
 ) -> anyhow::Result<StartHost> {
     let sdk = Arc::new(Sdk::find()?);
-    let serial = crate::android::device(&sdk, device)?;
-    let abis = crate::android::dev_abis(&sdk, &serial)?;
+    let device = Arc::new(if headless {
+        AndroidDevice::headless(&sdk, device)?
+    } else {
+        AndroidDevice::connected(&sdk, device)?
+    });
+    // The steps reach the app's views only on a screen that shows them: a
+    // locked one fails every step as "not on screen". Checked before the
+    // host is built, so a lock only the user can open stops the run at once.
+    if crate::android::wake(&sdk, &device.serial)? {
+        anyhow::bail!(crate::android::locked_message(&device.serial));
+    }
+    // Runs at the same time build and install one host.
+    let _lock = crate::rust_app::lock_file(&work.join("android.lock"))?;
+    let abis = crate::android::dev_abis(&sdk, &device.serial)?;
     // Tests of many apps share the host: it takes their crates' Java
     // libraries, not one app's `nsh.json` ones: their placeholders are left
     // empty, with a warning.
     crate::run::install_android_host(
         &sdk,
-        &serial,
+        &device.serial,
         work,
         &crate::runtime::test_android(&abis)?,
         &abis,
         None,
     )?;
     Ok(Arc::new(move |entry: &Path, options: &HostOptions| {
-        start(&sdk, &serial, entry, options, release).map(|h| Box::new(h) as Box<dyn Host>)
+        start(&sdk, &device.serial, entry, options, fps, release)
+            .map(|h| Box::new(h) as Box<dyn Host>)
     }))
 }
 
@@ -130,6 +148,7 @@ fn start(
     serial: &str,
     entry: &Path,
     options: &HostOptions,
+    fps: bool,
     release: bool,
 ) -> Result<DeviceHost, String> {
     let server = crate::test_host::serve(entry, options, release, crate::run::Target::Android)?;
@@ -157,6 +176,14 @@ fn start(
         crate::android::dev_start("com.longbridge.nsh.host/com.longbridge.nsh.DevActivity");
     start.extend(["--es", "url", &url, "--es", "dataDir", &data]);
     start.extend(env.iter().map(String::as_str));
+    if fps {
+        start.extend(crate::run::ANDROID_FPS_EXTRA);
+    }
+    // Again for each app: the screen may have gone off while the host
+    // was built and installed, or between tests.
+    if crate::android::wake(sdk, serial).map_err(|e| format!("{e:#}"))? {
+        return Err(crate::android::locked_message(serial));
+    }
     host.adb(&start)?;
     let deadline = Instant::now() + CONNECT;
     while !host.server.has_tester() {

@@ -81,6 +81,8 @@ import {
   togglePinSession,
   filteredSessions,
   scopedBots,
+  scopedJoinedRooms,
+  type JoinedRoom,
   scopedCatalogComplete,
   scopedSessionLoad,
   openHostBot,
@@ -654,6 +656,7 @@ export function ChatListScreen(props: {
   bottomPadding: number;
   selectedChats: Signal<Selection | null>;
   onOpenMirror(rootId?: string): void;
+  onOpenJoinedRoom(room: JoinedRoom): void;
   onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
 }) {
   const insets = safeAreaInsets();
@@ -838,7 +841,24 @@ export function ChatListScreen(props: {
     })),
   ];
 
+  const joinedRows = computed(() => {
+    if (
+      (category() !== 'room' && category() !== 'all') ||
+      projects.selected() ||
+      showingArchivedSessions()
+    )
+      return [];
+    const query = sessionSearchQuery().trim().toLowerCase();
+    return scopedJoinedRooms().flatMap((group) =>
+      'rooms' in group
+        ? group.rooms
+            .filter((room) => room.title.toLowerCase().includes(query))
+            .map((room) => ({ ...room, rootId: group.rootId, guestHostName: group.hostName }))
+        : [],
+    );
+  });
   const hasAnySessions = () =>
+    joinedRows().length > 0 ||
     sections().attention.length > 0 ||
     sections().working.length > 0 ||
     sections().pinned.length > 0 ||
@@ -1153,7 +1173,7 @@ export function ChatListScreen(props: {
                   <Each of={scopedBots()} key={(bot) => bot.host.rootId}>
                     {(bot) => (
                       <GroupRow
-                        title="Maka Bot"
+                        title="Baka"
                         subtitle={bot().outbox?.preview || undefined}
                         chevron
                         leading={
@@ -1169,7 +1189,7 @@ export function ChatListScreen(props: {
                               }
                             />
                           ) : (
-                            <Icon name="sparkles" color={token('primary')} size={16} />
+                            <Icon name="baka" color={token('primary')} size={16} />
                           )
                         }
                         trailing={
@@ -1202,7 +1222,7 @@ export function ChatListScreen(props: {
                     {(bot) => (
                       <View
                         role="button"
-                        accessibilityLabel={tr('{name} Bot', { name: bot().host.hostName })}
+                        accessibilityLabel={tr('{name} Baka', { name: bot().host.hostName })}
                         onPress={() => void openBot(bot().host.rootId, bot().host.hostName)}
                         class="active:bg-row-pressed"
                         style={{
@@ -1227,7 +1247,7 @@ export function ChatListScreen(props: {
                             bot().session?.session.hasUnread ? (
                               <StatusDot kind="working" size={7} />
                             ) : (
-                              <Icon name="sparkles" color={token('muted-foreground')} size={14} />
+                              <Icon name="baka" color={token('muted-foreground')} size={14} />
                             )
                           }
                         >
@@ -1248,7 +1268,7 @@ export function ChatListScreen(props: {
                             flexShrink: 1,
                           }}
                         >
-                          {tr('{name} Bot', { name: bot().host.hostName })}
+                          {tr('{name} Baka', { name: bot().host.hostName })}
                         </Text>
                       </View>
                     )}
@@ -1339,6 +1359,39 @@ export function ChatListScreen(props: {
             onOpen={openRow}
             onRequestRename={openRename}
           />
+          <Each of={scopedJoinedRooms()} key={(group) => group.rootId}>
+            {(group) => {
+              const problem = () => {
+                const current = group();
+                return 'error' in current ? current.error : undefined;
+              };
+              return (
+                <If when={problem()}>
+                  {(message) => (
+                    <BannerNotice tone="destructive" title={message()} source={group().hostName} />
+                  )}
+                </If>
+              );
+            }}
+          </Each>
+          <If when={joinedRows().length}>
+            <InsetGroup header={tr('Joined Rooms')}>
+              <Each of={joinedRows()} key={(room) => room.rootId + ':' + room.membershipId}>
+                {(room, i) => (
+                  <GroupRow
+                    title={room().title}
+                    subtitle={[room().hostName, scopedHosts().length > 1 && room().guestHostName]
+                      .filter(Boolean)
+                      .join(' · ')}
+                    chevron
+                    divider={i() + 1 < joinedRows().length}
+                    disabled={selection.editing()}
+                    onPress={() => props.onOpenJoinedRoom(room())}
+                  />
+                )}
+              </Each>
+            </InsetGroup>
+          </If>
           <Each of={sections().projects} key={(section) => section.group.key}>
             {(section) => (
               <SessionSection

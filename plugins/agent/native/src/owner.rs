@@ -49,6 +49,7 @@ mod driver_executor_inputs;
 mod driver_executor_publication;
 mod driver_external_effects;
 mod external_recovery;
+pub(crate) mod joined_rooms;
 mod rooms;
 mod send;
 pub(crate) mod session_tools;
@@ -308,6 +309,7 @@ impl std::fmt::Display for AdmissionError {
 pub(crate) struct Owner {
     model_reader_process: maka_process::lifetime::ProcessIdentity,
     pub store: Arc<RootStore>,
+    network: Option<Arc<dyn joined_rooms::RoomNetwork>>,
     root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
     pub(crate) remote_inference: Arc<crate::remote_inference::RemoteInference>,
     pub(crate) helper: std::path::PathBuf,
@@ -376,7 +378,7 @@ pub(crate) struct Owner {
     producer_gate: Arc<Mutex<()>>,
     recoverable_close: std::sync::atomic::AtomicBool,
     stop: CancellationToken,
-    retiring: CancellationToken,
+    pub(crate) retiring: CancellationToken,
 }
 impl Owner {
     pub(super) fn execution_contains_session(&self, session: &str) -> bool {
@@ -843,6 +845,7 @@ impl Owner {
             scheduler,
             recall,
             store: persistence.store().clone(),
+            network: resources.rooms,
             root_router: context.root_router(),
             remote_inference,
             model_reader_process,
@@ -925,27 +928,6 @@ impl Owner {
 
     pub(crate) fn local_external_owner(&self) -> Option<Arc<crate::executor::external::External>> {
         self.executors.local_external_owner()
-    }
-
-    pub(crate) async fn local_native_choices(&self) -> Result<Vec<ModelChoice>, String> {
-        self.native_choices().await
-    }
-
-    pub(crate) async fn local_external_choices(
-        &self,
-        refresh: bool,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<ModelChoice>, String> {
-        let read = if refresh {
-            crate::executor::CatalogRead::Refresh
-        } else {
-            crate::executor::CatalogRead::Snapshot
-        };
-        let (choices, _, _) = self
-            .external_choices(None, read, cancellation)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(choices)
     }
 
     #[allow(clippy::too_many_arguments)]

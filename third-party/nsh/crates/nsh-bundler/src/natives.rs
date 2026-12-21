@@ -16,17 +16,18 @@
 //! element). The global object under another name, read by a name made at
 //! run time (`const g = globalThis; g[name]`), is beyond it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        AssignmentExpression, AssignmentTarget, AssignmentTargetProperty, BindingPattern,
+        Argument, AssignmentExpression, AssignmentTarget, AssignmentTargetProperty, BindingPattern,
         CallExpression, ChainElement, ComputedMemberExpression, ExportAllDeclaration,
         ExportFromDeclaration, Expression, IdentifierName, IdentifierReference, ImportDeclaration,
-        ImportDeclarationSpecifier, ImportExpression, Program, PropertyKey, SimpleAssignmentTarget,
-        Statement, StaticMemberExpression, StringLiteral, TaggedTemplateExpression,
-        TemplateElement, UnaryExpression, UnaryOperator, VariableDeclarator,
+        ImportDeclarationSpecifier, ImportExpression, ObjectPropertyKind, Program, PropertyKey,
+        SimpleAssignmentTarget, Statement, StaticMemberExpression, StringLiteral,
+        TaggedTemplateExpression, TemplateElement, UnaryExpression, UnaryOperator,
+        VariableDeclarator,
     },
     ast_visit::{Visit, walk},
     parser::Parser,
@@ -35,15 +36,17 @@ use oxc::{
     syntax::symbol::SymbolId,
 };
 
-/// What an app's code imports of one native module.
+/// What an app's code imports of one native module ([`NativeUse::imports`]),
+/// or uses of one export ([`NativeUse::props`], [`NativeUse::members`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Imported {
     /// Every export: the module is imported as a namespace (`import * as`)
     /// the code uses other than by reading its members by name, re-exported
-    /// whole or loaded with `import()`.
+    /// whole or loaded with `import()`. Of an export: every prop or member.
     All,
     /// These exports, by the names the module exports them as (`default`
-    /// for a default import); none for an import for its effects only.
+    /// for a default import); none for an import for its effects only. Of
+    /// an export: these props or members.
     Names(BTreeSet<String>),
 }
 
@@ -61,6 +64,15 @@ impl Imported {
             names.insert(name.to_owned());
         }
     }
+
+    /// Adds what `other` has.
+    fn union(&mut self, other: &Imported) {
+        match (&mut *self, other) {
+            (Imported::All, _) => {}
+            (mine, Imported::All) => *mine = Imported::All,
+            (Imported::Names(mine), Imported::Names(names)) => mine.extend(names.iter().cloned()),
+        }
+    }
 }
 
 /// What an app's code uses of the native modules ([`crate::Bundle::native_use`]).
@@ -69,6 +81,11 @@ impl Imported {
 pub struct NativeUse {
     /// What it imports of each native module, by specifier.
     pub imports: BTreeMap<String, Imported>,
+    /// The native modules of [`Self::imports`] it imports statically (an
+    /// import declaration or a re-export, in any chunk), by specifier. The
+    /// others it loads only with a literal `import()`, which rejects
+    /// rather than failing the load where the module is not linked.
+    pub static_imports: BTreeSet<String>,
     /// It may use the globals of `crypto` ([`nsh_core::js::CRYPTO_GLOBALS`]):
     /// it spells one of their names (as a variable, a member or a key it
     /// destructures, in a string or a template), reads a computed member of
@@ -106,6 +123,21 @@ pub struct NativeUse {
     /// compiled `<Image>` passes to `nsh:rt`'s `element`) in a string or
     /// template, or `onFileDrop` as a key, member, or string.
     pub image_header: bool,
+    /// The props it passes each component export of [`Self::imports`],
+    /// by specifier and export: the keys of the props object of each
+    /// `component(<export>, { … })` the compiled JSX calls (`nsh:rt`'s
+    /// `component`, getters and methods such as `ref` too), or of the
+    /// object it calls the export with. A spread, a computed key, a
+    /// re-export, or the export used as a value in any other way counts
+    /// every prop ([`Imported::All`]). An export with no entry counts every
+    /// prop.
+    pub props: BTreeMap<String, BTreeMap<String, Imported>>,
+    /// The members it reads off each export of [`Self::imports`], by
+    /// specifier and export: `<export>.m` and `<export>["m"]`. A computed
+    /// key, constructing it (`new`), a re-export, or the export used as a
+    /// value in any other way counts every member ([`Imported::All`]). An
+    /// export with no entry counts every member.
+    pub members: BTreeMap<String, BTreeMap<String, Imported>>,
 }
 
 impl NativeUse {
@@ -153,20 +185,30 @@ impl NativeUse {
             .build(program)
             .semantic
             .into_scoping();
+        let (bindings, helpers) = bindings(program, is_native);
         let mut finder = Finder {
             namespaces: Namespace::of(program, is_native),
             uses: self,
             is_native,
             scoping: &scoping,
             eval: false,
+            bindings,
+            helpers,
         };
         finder.visit_program(program);
         let Finder {
             namespaces,
             eval,
             uses,
+            bindings,
             ..
         } = finder;
+        // A direct `eval` may read any binding by a name in a string.
+        if eval {
+            for (specifier, export) in bindings.values() {
+                uses.escaped(specifier, export);
+            }
+        }
         for namespace in namespaces {
             let imported = uses.import(&namespace.specifier);
             if namespace.whole || eval {
@@ -181,6 +223,8 @@ impl NativeUse {
 
     /// Adds what `other` uses: the use of code made of both.
     pub fn merge(&mut self, other: &NativeUse) {
+        self.static_imports
+            .extend(other.static_imports.iter().cloned());
         for (specifier, imported) in &other.imports {
             match (self.import(specifier), imported) {
                 (Imported::All, _) => {}
@@ -198,6 +242,19 @@ impl NativeUse {
         self.web_view |= other.web_view;
         self.video |= other.video;
         self.image_header |= other.image_header;
+        for (mine, theirs) in [
+            (&mut self.props, &other.props),
+            (&mut self.members, &other.members),
+        ] {
+            for (specifier, exports) in theirs {
+                let mine = mine.entry(specifier.clone()).or_default();
+                for (export, used) in exports {
+                    mine.entry(export.clone())
+                        .or_insert_with(|| Imported::Names(BTreeSet::new()))
+                        .union(used);
+                }
+            }
+        }
     }
 
     fn import(&mut self, specifier: &str) -> &mut Imported {
@@ -205,6 +262,86 @@ impl NativeUse {
             .entry(specifier.to_owned())
             .or_insert_with(|| Imported::Names(BTreeSet::new()))
     }
+
+    /// What the code passes export `export` of `specifier` as props.
+    fn props_of(&mut self, specifier: &str, export: &str) -> &mut Imported {
+        Self::export_use(&mut self.props, specifier, export)
+    }
+
+    /// What the code reads off export `export` of `specifier`.
+    fn members_of(&mut self, specifier: &str, export: &str) -> &mut Imported {
+        Self::export_use(&mut self.members, specifier, export)
+    }
+
+    fn export_use<'m>(
+        map: &'m mut BTreeMap<String, BTreeMap<String, Imported>>,
+        specifier: &str,
+        export: &str,
+    ) -> &'m mut Imported {
+        map.entry(specifier.to_owned())
+            .or_default()
+            .entry(export.to_owned())
+            .or_insert_with(|| Imported::Names(BTreeSet::new()))
+    }
+
+    /// Export `export` of `specifier` is used in a way that may reach any
+    /// of its props and members.
+    fn escaped(&mut self, specifier: &str, export: &str) {
+        *self.props_of(specifier, export) = Imported::All;
+        *self.members_of(specifier, export) = Imported::All;
+    }
+}
+
+/// The renderer's functions compiled JSX calls (`jsx.rs`), as `program`
+/// imports them from `nsh:rt`.
+#[derive(Default)]
+struct Helpers {
+    /// `component(<component>, <props>)`.
+    component: Option<SymbolId>,
+    /// `merge(<props>...)`, the props of a component with spreads.
+    merge: Option<SymbolId>,
+}
+
+/// The bindings of the exports of the native modules `program` imports by
+/// name (default imports too): binding -> (specifier, export); and the
+/// renderer's [`Helpers`].
+fn bindings(
+    program: &Program<'_>,
+    is_native: &impl Fn(&str) -> bool,
+) -> (HashMap<SymbolId, (String, String)>, Helpers) {
+    let mut bindings = HashMap::new();
+    let mut helpers = Helpers::default();
+    for statement in &program.body {
+        let Statement::ImportDeclaration(import) = statement else {
+            continue;
+        };
+        let source = import.source.value.as_str();
+        for specifier in import.specifiers.iter().flatten() {
+            let (local, export) = match specifier {
+                ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                    (&s.local, s.imported.name().to_string())
+                }
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                    (&s.local, "default".to_owned())
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => continue,
+            };
+            let Some(symbol) = local.symbol_id.get() else {
+                continue;
+            };
+            if source == "nsh:rt" {
+                match export.as_str() {
+                    "component" => helpers.component = Some(symbol),
+                    "merge" => helpers.merge = Some(symbol),
+                    _ => {}
+                }
+            }
+            if is_native(source) {
+                bindings.insert(symbol, (source.to_owned(), export));
+            }
+        }
+    }
+    (bindings, helpers)
 }
 
 /// The host tags of the views a shader draws (`jsx::PRIMITIVES`): each
@@ -289,6 +426,9 @@ struct Finder<'u, F> {
     namespaces: Vec<Namespace>,
     /// The code may call `eval` directly: every namespace counts whole.
     eval: bool,
+    /// The exports imported by name, by binding ([`bindings`]).
+    bindings: HashMap<SymbolId, (String, String)>,
+    helpers: Helpers,
 }
 
 impl<F> Finder<'_, F> {
@@ -360,6 +500,82 @@ impl<F> Finder<'_, F> {
         self.namespaces[index].names.insert(name);
     }
 
+    /// The export `expression` is, by specifier and name: a binding
+    /// imported by name, or a namespace's member read by a name the code
+    /// spells (`base.Gauge`), in parentheses too.
+    fn export_of(&self, expression: &Expression<'_>) -> Option<(String, String)> {
+        match expression {
+            Expression::Identifier(reference) => {
+                self.bindings.get(&self.resolved(reference)?).cloned()
+            }
+            Expression::StaticMemberExpression(m) => {
+                let index = self.namespace_object(&m.object)?;
+                Some((
+                    self.namespaces[index].specifier.clone(),
+                    m.property.name.to_string(),
+                ))
+            }
+            Expression::ComputedMemberExpression(m) => {
+                let index = self.namespace_object(&m.object)?;
+                Some((
+                    self.namespaces[index].specifier.clone(),
+                    spelled_string(&m.expression)?,
+                ))
+            }
+            Expression::ParenthesizedExpression(inner) => self.export_of(&inner.expression),
+            _ => None,
+        }
+    }
+
+    /// Whether `callee` is `helper`, a renderer's function ([`Helpers`]).
+    fn is_helper(&self, callee: &Expression<'_>, helper: Option<SymbolId>) -> bool {
+        match callee.without_parentheses() {
+            Expression::Identifier(reference) => {
+                helper.is_some() && self.resolved(reference) == helper
+            }
+            _ => false,
+        }
+    }
+
+    /// The props `props`, an argument passed with a component, names: the
+    /// keys of an object (of each one `merge` takes), every prop for
+    /// anything else.
+    fn props(&self, props: Option<&Argument<'_>>) -> Imported {
+        let Some(props) = props else {
+            return Imported::Names(BTreeSet::new());
+        };
+        let Some(props) = props.as_expression() else {
+            return Imported::All;
+        };
+        match props.without_parentheses() {
+            Expression::ObjectExpression(object) => {
+                let mut names = BTreeSet::new();
+                for property in &object.properties {
+                    match property {
+                        ObjectPropertyKind::ObjectProperty(p) => match p.key.static_name() {
+                            Some(name) => {
+                                names.insert(name.into_owned());
+                            }
+                            None => return Imported::All,
+                        },
+                        ObjectPropertyKind::SpreadProperty(_) => return Imported::All,
+                    }
+                }
+                Imported::Names(names)
+            }
+            Expression::CallExpression(call)
+                if self.is_helper(&call.callee, self.helpers.merge) =>
+            {
+                let mut names = Imported::Names(BTreeSet::new());
+                for argument in &call.arguments {
+                    names.union(&self.props(Some(argument)));
+                }
+                names
+            }
+            _ => Imported::All,
+        }
+    }
+
     /// Method calls and tagged templates hand their receiver to user code.
     /// Do not assume an exported function ignores the namespace as `this`.
     fn called_member(&mut self, callee: &Expression<'_>) {
@@ -381,6 +597,43 @@ impl<F> Finder<'_, F> {
     fn changed_member(&mut self, object: Option<&Expression<'_>>) {
         if let Some(index) = object.and_then(|o| self.namespace_object(o)) {
             self.namespaces[index].whole = true;
+        }
+    }
+}
+
+impl<'a, F: Fn(&str) -> bool> Finder<'_, F>
+where
+    Self: Visit<'a>,
+{
+    /// Visits `expression`, export `export` ([`Self::export_of`]) in a
+    /// place that tells what of it the code uses (the caller records it):
+    /// as a namespace's read of it, not as the export used as a value.
+    fn visit_export(&mut self, expression: &Expression<'a>, export: &(String, String)) {
+        let (specifier, name) = export;
+        self.uses.props_of(specifier, name);
+        self.uses.members_of(specifier, name);
+        match expression {
+            Expression::Identifier(reference) => self.spelled(reference.name.as_str()),
+            Expression::StaticMemberExpression(m) => {
+                if let Some(index) = self.namespace_object(&m.object) {
+                    self.read(index, name.clone());
+                    self.visit_identifier_name(&m.property);
+                }
+            }
+            Expression::ComputedMemberExpression(m) => {
+                if let Some(index) = self.namespace_object(&m.object) {
+                    self.read(index, name.clone());
+                    // Only a spelled key names an export ([`Self::export_of`]).
+                    if let Some(key) = spelled_string(&m.expression) {
+                        self.spelled(&key);
+                        self.quoted(&key);
+                    }
+                }
+            }
+            Expression::ParenthesizedExpression(inner) => {
+                self.visit_export(&inner.expression, export)
+            }
+            _ => {}
         }
     }
 }
@@ -416,6 +669,7 @@ impl<'a, F: Fn(&str) -> bool> Visit<'a> for Finder<'_, F> {
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
         let source = it.source.value.as_str();
         if (self.is_native)(source) {
+            self.uses.static_imports.insert(source.to_owned());
             let imported = self.uses.import(source);
             for specifier in it.specifiers.iter().flatten() {
                 match specifier {
@@ -436,9 +690,15 @@ impl<'a, F: Fn(&str) -> bool> Visit<'a> for Finder<'_, F> {
 
     fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
         if (self.is_native)(it.source.value.as_str()) {
-            let imported = self.uses.import(it.source.value.as_str());
+            self.uses
+                .static_imports
+                .insert(it.source.value.as_str().to_owned());
+            let source = it.source.value.as_str();
             for specifier in &it.specifiers {
-                imported.add(specifier.local.name().as_str());
+                let name = specifier.local.name();
+                self.uses.import(source).add(name.as_str());
+                // Its importers may use any of its props and members.
+                self.uses.escaped(source, name.as_str());
             }
         }
         walk::walk_export_from_declaration(self, it);
@@ -446,6 +706,9 @@ impl<'a, F: Fn(&str) -> bool> Visit<'a> for Finder<'_, F> {
 
     fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
         if (self.is_native)(it.source.value.as_str()) {
+            self.uses
+                .static_imports
+                .insert(it.source.value.as_str().to_owned());
             *self.uses.import(it.source.value.as_str()) = Imported::All;
         }
         walk::walk_export_all_declaration(self, it);
@@ -476,10 +739,46 @@ impl<'a, F: Fn(&str) -> bool> Visit<'a> for Finder<'_, F> {
         if it.name == "eval" && self.resolved(it).is_none() {
             self.eval = true;
         }
+        // An export imported by name, used as a value (the places that
+        // tell what of it the code uses do not get here).
+        if let Some((specifier, export)) = self
+            .resolved(it)
+            .and_then(|symbol| self.bindings.get(&symbol))
+        {
+            let (specifier, export) = (specifier.clone(), export.clone());
+            self.uses.escaped(&specifier, &export);
+        }
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
         self.called_member(&it.callee);
+        // A component the compiled JSX renders, with its props.
+        if self.is_helper(&it.callee, self.helpers.component)
+            && let Some(first) = it.arguments.first().and_then(Argument::as_expression)
+            && let Some(export) = self.export_of(first)
+        {
+            self.visit_export(first, &export);
+            let props = self.props(it.arguments.get(1));
+            self.uses.props_of(&export.0, &export.1).union(&props);
+            self.visit_expression(&it.callee);
+            for argument in it.arguments.iter().skip(1) {
+                self.visit_argument(argument);
+            }
+            return;
+        }
+        // An export imported by name and called, with its props when it
+        // is a component.
+        if let Expression::Identifier(_) = it.callee.without_parentheses()
+            && let Some(export) = self.export_of(&it.callee)
+        {
+            self.visit_export(&it.callee, &export);
+            let props = self.props(it.arguments.first());
+            self.uses.props_of(&export.0, &export.1).union(&props);
+            for argument in &it.arguments {
+                self.visit_argument(argument);
+            }
+            return;
+        }
         walk::walk_call_expression(self, it);
     }
 
@@ -490,7 +789,20 @@ impl<'a, F: Fn(&str) -> bool> Visit<'a> for Finder<'_, F> {
 
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
         if let Some(index) = self.namespace_object(&it.object) {
+            // The export as a value (a member read off it, or passed to
+            // `component`, does not get here).
+            let specifier = self.namespaces[index].specifier.clone();
+            self.uses.escaped(&specifier, &it.property.name);
             self.read(index, it.property.name.to_string());
+            self.visit_identifier_name(&it.property);
+            return;
+        }
+        // A member of an export, by name.
+        if let Some(export) = self.export_of(&it.object) {
+            self.visit_export(&it.object, &export);
+            self.uses
+                .members_of(&export.0, &export.1)
+                .add(&it.property.name);
             self.visit_identifier_name(&it.property);
             return;
         }
@@ -565,7 +877,20 @@ impl<'a, F: Fn(&str) -> bool> Visit<'a> for Finder<'_, F> {
         if let Some(index) = self.namespace_object(&it.object)
             && let Some(name) = spelled_string(&it.expression)
         {
+            let specifier = self.namespaces[index].specifier.clone();
+            self.uses.escaped(&specifier, &name);
             self.read(index, name);
+            self.visit_expression(&it.expression);
+            return;
+        }
+        // A member of an export, by a name the code spells or not.
+        if let Some(export) = self.export_of(&it.object) {
+            self.visit_export(&it.object, &export);
+            let members = self.uses.members_of(&export.0, &export.1);
+            match spelled_string(&it.expression) {
+                Some(name) => members.add(&name),
+                None => *members = Imported::All,
+            }
             self.visit_expression(&it.expression);
             return;
         }
@@ -669,6 +994,28 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    /// Imports and re-exports are static; a module reached only with a
+    /// literal `import()` is not, in one chunk or across merged ones.
+    #[test]
+    fn static_imports_are_told_from_import_calls() {
+        let found = uses(
+            r#"import { View } from "nsh"; export { Button } from "nsh/base";
+            export * from "nsh/desktop"; import * as z from "nsh/zlib"; use(z);
+            const lazy = () => import("zlib"); import(name);"#,
+        );
+        let statics = |uses: &NativeUse| uses.static_imports.iter().cloned().collect::<Vec<_>>();
+        assert_eq!(
+            statics(&found),
+            ["nsh", "nsh/base", "nsh/desktop", "nsh/zlib"]
+        );
+        assert!(found.imports.contains_key("zlib"));
+        // Statically in one chunk, with `import()` in another: static.
+        let mut dynamic = uses(r#"const m = await import("nsh/base");"#);
+        assert!(dynamic.static_imports.is_empty());
+        dynamic.merge(&uses(r#"import { Button } from "nsh/base";"#));
+        assert_eq!(statics(&dynamic), ["nsh/base"]);
     }
 
     /// The pattern of an app that runs on shells with and without an
@@ -1024,5 +1371,187 @@ mod tests {
         let found = uses("import(`nsh/desktop`).then((m) => m.Window);");
         assert!(!found.computed_import);
         assert_eq!(found.imports.get("nsh/desktop"), Some(&Imported::All));
+    }
+
+    fn props(found: &NativeUse, export: &str) -> Option<Imported> {
+        found
+            .props
+            .get("acme/ui")
+            .and_then(|e| e.get(export))
+            .cloned()
+    }
+
+    fn members(found: &NativeUse, export: &str) -> Option<Imported> {
+        found
+            .members
+            .get("acme/ui")
+            .and_then(|e| e.get(export))
+            .cloned()
+    }
+
+    fn acme(code: &str) -> NativeUse {
+        let mut uses = NativeUse::default();
+        uses.add(code, |s| s.starts_with("acme/") || s == "nsh:rt");
+        uses
+    }
+
+    /// The props of a component the compiled JSX renders are the keys of
+    /// its props object, getters and the `ref` method too, as the bundle
+    /// writes them minified or not.
+    #[test]
+    fn a_rendered_components_props_are_its_keys() {
+        let found = acme(
+            r#"import { component as _$component } from "nsh:rt";
+            import { Gauge } from "acme/ui";
+            _$component(Gauge, { value: 1, get size() { return s(); }, ref(r) { g = r; } });
+            _$component(Gauge, { "onChange": f });"#,
+        );
+        assert_eq!(
+            props(&found, "Gauge"),
+            Some(names(&["onChange", "ref", "size", "value"]))
+        );
+        assert_eq!(members(&found, "Gauge"), Some(names(&[])));
+        // Minified, under other names, and off a namespace.
+        let found = acme(
+            r#"import{component as e,merge as m}from"nsh:rt";import*as t from"acme/ui";
+            e(t.Gauge,{value:1});e((t).Gauge,m({tone:1},{["size"]:2}));"#,
+        );
+        assert_eq!(found.imports.get("acme/ui"), Some(&names(&["Gauge"])));
+        assert_eq!(
+            props(&found, "Gauge"),
+            Some(names(&["size", "tone", "value"]))
+        );
+        // A component called with its props object.
+        let found = acme(r#"import { Gauge } from "acme/ui"; Gauge({ value: 1 });"#);
+        assert_eq!(props(&found, "Gauge"), Some(names(&["value"])));
+    }
+
+    /// What the props object does not tell counts every prop.
+    #[test]
+    fn props_it_cannot_tell_are_every_prop() {
+        for props_object in [
+            "rest",
+            "{ ...rest }",
+            "{ value: 1, [key]: 2 }",
+            "m({ value: 1 }, rest)",
+            "m(() => props())",
+        ] {
+            let code = format!(
+                r#"import {{ component as c, merge as m }} from "nsh:rt";
+                import {{ Gauge }} from "acme/ui"; c(Gauge, {props_object});"#
+            );
+            assert_eq!(props(&acme(&code), "Gauge"), Some(Imported::All), "{code}");
+        }
+        // Any other use of the export may pass it any props.
+        for code in [
+            "use(Gauge);",
+            "const G = Gauge; c(G, {});",
+            "export { Gauge };",
+            "c(cond ? Gauge : Other, {});",
+            "eval('Gauge');",
+        ] {
+            let code = format!(
+                r#"import {{ component as c }} from "nsh:rt";
+                import {{ Gauge }} from "acme/ui"; c(Gauge, {{ value: 1 }}); {code}"#
+            );
+            let found = acme(&code);
+            assert_eq!(props(&found, "Gauge"), Some(Imported::All), "{code}");
+            assert_eq!(members(&found, "Gauge"), Some(Imported::All), "{code}");
+        }
+        // A `component` that is not the renderer's is a call like any.
+        let found = acme(
+            r#"import { Gauge } from "acme/ui"; const component = (c, p) => c(p);
+            component(Gauge, { value: 1 });"#,
+        );
+        assert_eq!(props(&found, "Gauge"), Some(Imported::All));
+    }
+
+    /// The members read off a module export by name, called or not, off a
+    /// namespace's export too.
+    #[test]
+    fn a_modules_members_are_those_read_by_name() {
+        let found = acme(
+            r#"import { Haptics } from "acme/ui"; import * as ui from "acme/ui";
+            Haptics.impact("light"); const s = Haptics["selection"];
+            ui.Haptics.prepare?.(); (0, ui.Store.get)("k");"#,
+        );
+        assert_eq!(
+            members(&found, "Haptics"),
+            Some(names(&["impact", "prepare", "selection"]))
+        );
+        assert_eq!(members(&found, "Store"), Some(names(&["get"])));
+        assert_eq!(props(&found, "Haptics"), Some(names(&[])));
+        assert_eq!(
+            found.imports.get("acme/ui"),
+            Some(&names(&["Haptics", "Store"]))
+        );
+        // A computed member, constructing it, or the namespace's export
+        // as a value: every member.
+        for code in [
+            "Haptics[name]();",
+            "new Haptics();",
+            "const h = Haptics; h.impact();",
+            "use(ui.Haptics);",
+            "use(ui['Haptics']);",
+        ] {
+            let code = format!(
+                r#"import {{ Haptics }} from "acme/ui"; import * as ui from "acme/ui";
+                Haptics.impact(); {code}"#
+            );
+            assert_eq!(
+                members(&acme(&code), "Haptics"),
+                Some(Imported::All),
+                "{code}"
+            );
+        }
+        // A binding that shadows the export is another variable.
+        let found = acme(
+            r#"import { Haptics } from "acme/ui"; Haptics.impact();
+            function f(Haptics) { return Haptics[x]; }"#,
+        );
+        assert_eq!(members(&found, "Haptics"), Some(names(&["impact"])));
+    }
+
+    /// Merging keeps the props and members of both, and every one where
+    /// either has every one.
+    #[test]
+    fn props_and_members_merge() {
+        let mut a = acme(
+            r#"import { component as c } from "nsh:rt"; import { Gauge, Haptics } from "acme/ui";
+            c(Gauge, { value: 1 }); Haptics.impact();"#,
+        );
+        a.merge(&acme(
+            r#"import { component as c } from "nsh:rt"; import { Gauge, Haptics } from "acme/ui";
+            c(Gauge, { size: 1 }); Haptics.selection();"#,
+        ));
+        assert_eq!(props(&a, "Gauge"), Some(names(&["size", "value"])));
+        assert_eq!(
+            members(&a, "Haptics"),
+            Some(names(&["impact", "selection"]))
+        );
+        a.merge(&acme(r#"import { Gauge } from "acme/ui"; use(Gauge);"#));
+        assert_eq!(props(&a, "Gauge"), Some(Imported::All));
+        assert_eq!(
+            members(&a, "Haptics"),
+            Some(names(&["impact", "selection"]))
+        );
+    }
+
+    /// A re-export hands the export to code that may use any of its props
+    /// and members, which a merge with a chunk that renders it keeps.
+    #[test]
+    fn a_reexport_uses_every_prop_and_member_through_a_merge() {
+        let reexport = acme(r#"export { Gauge } from "acme/ui";"#);
+        assert_eq!(props(&reexport, "Gauge"), Some(Imported::All));
+        assert_eq!(members(&reexport, "Gauge"), Some(Imported::All));
+        let rendered = acme(
+            r#"import { component as c } from "nsh:rt"; import { Gauge } from "acme/ui";
+            c(Gauge, { value: 1 });"#,
+        );
+        for (mut a, b) in [(rendered.clone(), reexport.clone()), (reexport, rendered)] {
+            a.merge(&b);
+            assert_eq!(props(&a, "Gauge"), Some(Imported::All));
+            assert_eq!(members(&a, "Gauge"), Some(Imported::All));
+        }
     }
 }

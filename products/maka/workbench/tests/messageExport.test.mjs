@@ -93,10 +93,19 @@ test('adapters map history rows, bot messages, and room messages into ExportMess
       text: 'Scheduled check finished.',
       at: SAMPLE_TS,
     },
-    { botLabel: 'Maka', conversationTitle: 'Daily Digest' },
+    { botLabel: 'Baka', conversationTitle: 'Daily Digest' },
   );
   assert.equal(fromBot.role, 'bot');
-  assert.equal(fromBot.author, 'Maka');
+  assert.equal(fromBot.author, 'Baka');
+  assert.equal(
+    exportMessageFromBotMessage({
+      sequence: 8,
+      messageId: 'bot-8',
+      text: 'Fallback label check.',
+      at: SAMPLE_TS,
+    }).author,
+    'Baka',
+  );
   assert.equal(fromBot.timestamp, SAMPLE_TS);
   assert.equal(fromBot.conversationTitle, 'Daily Digest');
 

@@ -91,6 +91,7 @@ export type SessionLink = {
 
 type DeepLink =
   | SessionLink
+  | { target: 'roomInvite'; uri: string }
   | { target: 'chats' | 'pending' | 'settings' | 'scan' }
   | { target: 'server'; invitation: ServerInvite };
 const deepLinkRequest = signal<DeepLink | null>(null);
@@ -361,10 +362,6 @@ function applySnapshot(next: HostStateSnapshot) {
     }
     syncReconnect(prev === null);
   });
-
-  if (next.pendingPairUri) {
-    handleIncomingUrl(next.pendingPairUri);
-  }
 }
 
 export function isValidPairUri(raw: string): boolean {
@@ -383,9 +380,10 @@ function sessionLink(url: string, sourceRoot?: string): SessionLink | undefined 
     };
 }
 
-export function openChatLink(url: string, rootId: string) {
-  const link = sessionLink(url, rootId);
+export function openChatLink(url: string, rootId?: string) {
+  const link = rootId && sessionLink(url, rootId);
   if (link) deepLinkRequest.set(link);
+  else if (url.startsWith('maka://room-invite/')) handleIncomingUrl(url);
   else if (!/^maka:/i.test(url)) void openUrl(url);
 }
 
@@ -401,6 +399,10 @@ export function handleIncomingUrl(url: string) {
   }
   if (currentDeepLink()?.target === 'session') clearDeepLink();
   const trimmed = url.trim();
+  if (trimmed.startsWith('maka://room-invite/')) {
+    deepLinkRequest.set({ target: 'roomInvite', uri: trimmed });
+    return;
+  }
   if (trimmed.startsWith('maka://pair/')) {
     pairingError.set(null);
     incomingPairUri.set(trimmed);
@@ -893,8 +895,9 @@ export function startHostPool() {
 
   setInterval(refreshDirectory, 15_000);
   void bootstrap().then(
-    (initial) => {
+    ({ pendingUri, ...initial }) => {
       applySnapshot(initial);
+      if (pendingUri) handleIncomingUrl(pendingUri);
       bootstrapped.set(true);
       refreshDirectory();
     },

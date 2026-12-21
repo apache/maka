@@ -1,7 +1,7 @@
 ---
 title: Sandbox and Capabilities
 description: The limits every NSH app runs under (memory, time, nodes), the language hardening of release builds, and capabilities declared in nsh.json and granted by host apps.
-order: 21
+order: 60
 group: delivery
 ---
 
@@ -144,6 +144,7 @@ An app declares what it may reach outside its VM in `nsh.json`:
     "share": true,
     "speech": true,
     "notifications": true,
+    "mediaSession": true,
     "audio": true,
     "application": true,
     "homeDir": true,
@@ -307,6 +308,12 @@ device and reading its token, listening to deliveries and presses, deciding how 
 removing a thread's delivered ones. Registering and background deliveries never ask the user, and what the user
 allowed holds for the whole app, so this capability is what decides which code reaches them.
 
+### `mediaSession`
+
+`"mediaSession": true` lets the app publish track metadata and playback state to the system's media controls and handle
+transport commands (`play`, `pause`, `stop`) with [`MediaSession`](../modules/nsh.md#mediasession). Embedded views never
+claim their host app's media session even when the bundle declares `"mediaSession": true`.
+
 ### `application`
 
 `"application": true` lets the app act on the application as a whole: on the desktop
@@ -385,11 +392,12 @@ if (host.available()) {
 | Remote image, video source, web view source or `html` | Nothing is shown, and the element's `onError` reports it with `code` `"ERR_ACCESS_DENIED"`. A web view's navigation to a host not granted is cancelled and reported the same way. |
 | Status bar change, canvas image | Nothing changes or is drawn; the refusal is logged. |
 | Clipboard | Every function of `Clipboard` rejects with `ERR_ACCESS_DENIED`, `permission` `"clipboard"` and `resource` `""`; the system clipboard is never touched. |
-| Picker | `pickImages` and `pickFiles` show nothing and reject with `ERR_ACCESS_DENIED`, `permission` `"picker"` and `resource` `""`. |
+| Picker & FileDialog | `Picker.pickImages`, `Picker.pickFiles`, and `nsh/desktop`'s `FileDialog` methods show nothing and reject with `ERR_ACCESS_DENIED`, `permission` `"picker"` and `resource` `""`. |
 | Share | `Share.available()` resolves `false` and `Share.show` shows nothing and rejects with `ERR_ACCESS_DENIED`, `permission` `"share"` and `resource` `""`. |
 | Speech | `Speech.start` throws `ERR_ACCESS_DENIED`, `permission` `"speech"` and `resource` `""`; the microphone stays off. |
 | Sound | `Sound.load` rejects and `new AudioPlayer` throws `ERR_ACCESS_DENIED`, `permission` `"audio"` and `resource` the source; nothing is read or played. |
 | Notifications | Each function of `Notifications` rejects or throws `ERR_ACCESS_DENIED`, `permission` `"notifications"` and `resource` `""`; nothing shows. |
+| MediaSession | Setting `MediaSession.metadata` or `MediaSession.playbackState` or calling `MediaSession.setActionHandler` throws `ERR_ACCESS_DENIED`, `permission` `"mediaSession"` and `resource` `""`; reading `metadata` or `playbackState` still returns `null` / `"none"`, and nothing is published to the system. |
 | Photos | Each function of `nsh-extra`'s `Photos` but `access()` rejects or throws `ERR_ACCESS_DENIED`, `permission` `"picker"` and `resource` `""`; the library is not read and the user is not asked. |
 | Push | Each function of `nsh-extra`'s `Push` but `available()` rejects or throws `ERR_ACCESS_DENIED`, `permission` `"notifications"` and `resource` `""`; the device is not registered, and no token or delivery reaches the app. |
 | `openUrl` | The promise rejects with `ERR_ACCESS_DENIED`, `permission` `"openUrl"` and `resource` the URL; nothing opens. |

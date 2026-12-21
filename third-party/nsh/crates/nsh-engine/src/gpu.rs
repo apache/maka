@@ -8,9 +8,10 @@
 //! `MountItem::GpuView`), its props ([`GpuViews::set_props`]), its animated
 //! props ([`GpuViews::set_animated`], from the animator's
 //! `write_components`) and its size ([`GpuViews::set_size`]). The first view starts the render thread,
-//! which opens the device (a high-performance adapter with all of its
-//! features and limits), so a surface without GPU views opens none and the
-//! main thread never waits for one.
+//! which opens the device (the default adapter on Windows Direct3D 12 to match
+//! the window's Direct3D 11 device, otherwise a high-performance adapter, with
+//! all of its features and limits), so a surface without GPU views opens none
+//! and the main thread never waits for one.
 //!
 //! On its frame clock, while [`GpuViews::wants_frame`], the backend calls
 //! [`GpuViews::tick`]: it asks the render thread for the frames due (a view
@@ -70,12 +71,10 @@ struct Device {
     instance: wgpu::Instance,
     #[cfg(target_os = "android")]
     adapter: wgpu::Adapter,
+    vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
 }
 
-/// Opens the device views render with: a high-performance adapter, the
-/// first backend whose device opens (the shaders' order), with all of the
-/// adapter's features and limits; `None` where no GPU answers.
-fn open_device() -> Option<Device> {
+fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> Option<Device> {
     let order = crate::shader::backend_order();
     let mut last = None;
     for (i, &backends) in order.iter().enumerate() {
@@ -90,7 +89,10 @@ fn open_device() -> Option<Device> {
         });
         let adapter =
             match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
+                power_preference: crate::shader::power_preference(
+                    backends,
+                    wgpu::PowerPreference::HighPerformance,
+                ),
                 ..Default::default()
             })) {
                 Ok(adapter) => adapter,
@@ -100,8 +102,12 @@ fn open_device() -> Option<Device> {
                 }
             };
         let info = adapter.get_info();
-        if !crate::shader::takes(&info, i + 1 == order.len()) {
+        if !crate::shader::takes(&info, i + 1 == order.len(), vulkan_guard.as_deref()) {
             continue;
+        }
+        let trying_vulkan = info.backend == wgpu::Backend::Vulkan;
+        if trying_vulkan && let Some(guard) = &vulkan_guard {
+            guard.begin_vulkan(&info);
         }
         // Every stable feature: experimental ones need an opt-in wgpu
         // refuses a device without. Exclude `MAPPABLE_PRIMARY_BUFFERS` on
@@ -141,10 +147,14 @@ fn open_device() -> Option<Device> {
                     instance,
                     #[cfg(target_os = "android")]
                     adapter,
+                    vulkan_guard: trying_vulkan.then_some(vulkan_guard).flatten(),
                 });
             }
             Err(e) => {
-                let backend = adapter.get_info().backend;
+                if trying_vulkan && let Some(guard) = &vulkan_guard {
+                    guard.cancel_vulkan();
+                }
+                let backend = info.backend;
                 last = Some(format!("no GPU device on {backend} ({e})"));
             }
         }
@@ -221,8 +231,17 @@ enum Presentation {
     ClearPending,
 }
 
+/// Apple: shows a view's frames from the render thread
+/// ([`GpuViews::present_on_render_thread`]): called with the surface of each
+/// new frame once its work is scheduled, `None` to clear. It sets its layer's
+/// `contents` in an explicit `CATransaction` of its own.
+#[cfg(target_vendor = "apple")]
+pub type Presenter = Box<dyn Fn(Option<&objc2_io_surface::IOSurfaceRef>) + Send>;
+
 /// What the main thread asks of the render thread.
 enum Command {
+    #[cfg(target_vendor = "apple")]
+    Presenter(NodeId, Option<Presenter>),
     Set(NodeId, Arc<Shared>, Option<GpuSource>),
     Props(NodeId, Vec<(Arc<str>, Option<JsonValue>)>),
     Number(NodeId, Arc<str>, f64),
@@ -332,17 +351,28 @@ pub struct GpuViews {
     worker: Option<Worker>,
     outbox: Arc<Mutex<Outbox>>,
     wake: Arc<Mutex<Option<Wake>>>,
+    vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
 }
 
 impl GpuViews {
     /// No views yet; read-back frames in `format`.
     pub fn new(format: PixelFormat) -> Self {
+        Self::new_with_vulkan_guard(format, None)
+    }
+
+    /// As [`Self::new`], consulting and updating Android's Vulkan crash guard.
+    #[doc(hidden)]
+    pub fn new_with_vulkan_guard(
+        format: PixelFormat,
+        vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
+    ) -> Self {
         Self {
             format,
             views: FxHashMap::default(),
             worker: None,
             outbox: Default::default(),
             wake: Default::default(),
+            vulkan_guard,
         }
     }
 
@@ -356,9 +386,14 @@ impl GpuViews {
     }
 
     fn send(&mut self, command: Command) {
-        let worker = self
-            .worker
-            .get_or_insert_with(|| start(self.format, self.outbox.clone(), self.wake.clone()));
+        let worker = self.worker.get_or_insert_with(|| {
+            start(
+                self.format,
+                self.outbox.clone(),
+                self.wake.clone(),
+                self.vulkan_guard.clone(),
+            )
+        });
         // The thread ends only when `tx` drops: it is there.
         let _ = worker.tx.send(command);
     }
@@ -432,6 +467,19 @@ impl GpuViews {
         }
         self.mark_due(id);
         self.send(Command::Surfaces(id, on));
+    }
+
+    /// Apple: view `id`'s frames on surfaces are shown by `presenter` on the
+    /// render thread, in the same display frame where it can, instead of by
+    /// the backend at the next [`Self::tick`] (which then reports only
+    /// read-back frames); `None` goes back to that.
+    #[cfg(target_vendor = "apple")]
+    pub fn present_on_render_thread(&mut self, id: NodeId, presenter: Option<Presenter>) {
+        if !self.views.contains_key(&id) {
+            return;
+        }
+        self.mark_due(id);
+        self.send(Command::Presenter(id, presenter));
     }
 
     /// Android: presents view `id`'s frames to `window` (an `ANativeWindow`,
@@ -636,6 +684,9 @@ struct RenderView {
     scale: f32,
     /// Something changed since its last frame.
     dirty: bool,
+    /// Shows its frames on surfaces from this thread.
+    #[cfg(target_vendor = "apple")]
+    presenter: Option<Presenter>,
     /// Android: the window its frames are presented to, kept alive while
     /// the surface made on it lives ([`Drop`]).
     #[cfg(target_os = "android")]
@@ -699,6 +750,7 @@ fn start(
     format: PixelFormat,
     outbox: Arc<Mutex<Outbox>>,
     wake: Arc<Mutex<Option<Wake>>>,
+    vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
 ) -> Worker {
     let (tx, rx) = mpsc::channel();
     let device: Arc<OnceLock<Option<Device>>> = Arc::default();
@@ -706,7 +758,7 @@ fn start(
     let spawned = std::thread::Builder::new()
         .name("nsh-gpu-views".into())
         .spawn(move || {
-            let device = opened.get_or_init(open_device).as_ref();
+            let device = opened.get_or_init(|| open_device(vulkan_guard)).as_ref();
             run(device, format, &rx, &outbox, &wake);
         });
     let thread = match spawned {
@@ -861,10 +913,24 @@ fn apply(
                 pixels: (0, 0),
                 scale: 1.0,
                 dirty: true,
+                #[cfg(target_vendor = "apple")]
+                presenter: None,
                 #[cfg(target_os = "android")]
                 window: None,
             });
             view.renderer = renderer;
+            // No renderer: a frame shown from here is cleared from here, after
+            // any shown before (the backend clears its layer too).
+            #[cfg(target_vendor = "apple")]
+            if view.renderer.is_none()
+                && let Some(presenter) = &view.presenter
+            {
+                let mut frames = view.shared.frames();
+                frames.target.clear_frame();
+                frames.presentation = Presentation::Empty;
+                drop(frames);
+                presenter(None);
+            }
             view.made = Instant::now();
             view.dirty = true;
             view.shared.external_dirty.store(false, Ordering::Release);
@@ -931,6 +997,14 @@ fn apply(
                 return show_on_window(view, device, window);
             }
         }
+        #[cfg(target_vendor = "apple")]
+        Command::Presenter(id, presenter) => {
+            if let Some(view) = views.get_mut(&id) {
+                view.presenter = presenter;
+                view.dirty = true;
+                view.update_due();
+            }
+        }
         Command::Remove(id) => {
             if let Some(view) = views.remove(&id) {
                 view.shared.waker_gen.fetch_add(1, Ordering::AcqRel);
@@ -993,10 +1067,22 @@ fn render(
         let mut frames = view.shared.frames();
         frames.target.clear_frame();
         let cleared = frames.presentation == Presentation::Frame;
+        view.dirty = false;
+        // Cleared from here, in the order of its frames (a clear the main
+        // thread has not shown yet included).
+        #[cfg(target_vendor = "apple")]
+        if let Some(presenter) = &view.presenter {
+            let pending = frames.presentation == Presentation::ClearPending;
+            frames.presentation = Presentation::Empty;
+            drop(frames);
+            if cleared || pending {
+                presenter(None);
+            }
+            return false;
+        }
         if cleared {
             frames.presentation = Presentation::ClearPending;
         }
-        view.dirty = false;
         return cleared;
     }
     let Some(renderer) = view.renderer.as_mut() else {
@@ -1071,6 +1157,33 @@ fn render(
         .frames()
         .target
         .submit(&device.queue, destination, encoder);
+    // Shown from here once scheduled, not at the main thread's next tick.
+    #[cfg(target_vendor = "apple")]
+    let presented = view.presenter.as_ref().is_some_and(|presenter| {
+        if !matches!(destination, crate::frames::Destination::Surface(_))
+            || !crate::shader_surfaces::wait_until_scheduled(&device.queue)
+        {
+            return false;
+        }
+        let surface = {
+            let mut frames = view.shared.frames();
+            let surface = frames.target.present(destination);
+            if surface.is_some() {
+                frames.presentation = Presentation::Frame;
+            }
+            surface
+        };
+        let Some(surface) = surface else {
+            return false;
+        };
+        presenter(Some(&surface));
+        true
+    });
+    #[cfg(not(target_vendor = "apple"))]
+    let presented = false;
+    if let Some(guard) = &device.vulkan_guard {
+        guard.note_frame_succeeded();
+    }
     if !on_gpu_done.is_empty() {
         pending_gpu_done.fetch_add(1, Ordering::AcqRel);
         let pending = Arc::clone(pending_gpu_done);
@@ -1086,7 +1199,8 @@ fn render(
     }
     view.dirty = false;
     view.update_due();
-    true
+    // Nothing for the main thread to show.
+    !presented
 }
 
 #[cfg(test)]
@@ -1179,6 +1293,141 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         panic!("no GPU view frame within five seconds");
+    }
+
+    /// Apple: what [`GpuViews::present_on_render_thread`] buys. A layer (no
+    /// window) shows the view's frames from the render thread in its own
+    /// `CATransaction`. Per change: the main thread's tick right after it,
+    /// and how long after the change the render thread's commit is done
+    /// (to compare with the display link's lead on its `targetTimestamp`):
+    /// `cargo test -p nsh-engine --features shader --lib bench_render_thread_present -- --ignored --nocapture`.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    #[ignore = "measurement"]
+    fn bench_render_thread_present() {
+        use objc2_quartz_core::{CALayer, CATransaction};
+
+        struct Layer(objc2::rc::Retained<CALayer>);
+        // SAFETY: a layer's properties may be set from any thread inside an
+        // explicit transaction; only the render thread uses it here.
+        unsafe impl Send for Layer {}
+        unsafe impl Sync for Layer {}
+
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        let (source, _) = fill();
+        views.set(1, Some(source));
+        views.show_on_surfaces(1, true);
+        views.set_size(1, size(px(400.0), px(300.0)), 2.0);
+        if !wait_for_frame(&mut views) {
+            eprintln!("no GPU: skipped");
+            return;
+        }
+        let layer = Arc::new(Layer(CALayer::new()));
+        // When each commit was done, and how long it took.
+        let commits: Arc<Mutex<Vec<(Instant, Duration)>>> = Arc::default();
+        let present = {
+            let layer = layer.clone();
+            let commits = commits.clone();
+            move |surface: Option<&objc2_io_surface::IOSurfaceRef>| {
+                let start = Instant::now();
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                let contents = surface.map(|s| {
+                    let ptr = s as *const objc2_io_surface::IOSurfaceRef
+                        as *mut objc2::runtime::AnyObject;
+                    // SAFETY: an IOSurfaceRef is an object (toll-free bridged).
+                    unsafe { objc2::rc::Retained::retain(ptr) }.expect("surface")
+                });
+                // SAFETY: an IOSurface is a valid `contents` object.
+                unsafe { layer.0.setContents(contents.as_deref()) };
+                CATransaction::commit();
+                let done = Instant::now();
+                commits.lock().unwrap().push((done, done - start));
+            }
+        };
+        views.present_on_render_thread(1, Some(Box::new(present)));
+        views.tick(|_| {});
+        std::thread::sleep(Duration::from_millis(50));
+        views.tick(|_| {});
+        let spin = |d: Duration| {
+            let start = Instant::now();
+            while start.elapsed() < d {
+                std::hint::spin_loop();
+            }
+        };
+        for kind in ["resize", "animated"] {
+            let (mut ticks, mut latencies, mut commit_costs, mut reported) =
+                (Vec::new(), Vec::new(), Vec::new(), 0);
+            for i in 0..400 {
+                commits.lock().unwrap().clear();
+                let changed = Instant::now();
+                if kind == "resize" {
+                    let side = 400.0 + (i % 50) as f32;
+                    views.set_size(1, size(px(side), px(300.0)), 2.0);
+                } else {
+                    views.set_animated(1, "red", AnimatedPropValue::Number(f64::from(i % 2)));
+                }
+                let start = Instant::now();
+                let mut new = false;
+                views.tick(|id| new |= id == 1);
+                ticks.push(start.elapsed());
+                // The rest of a 120 Hz display frame (busy: the main
+                // thread's other work), then the next tick.
+                spin(Duration::from_micros(500));
+                std::thread::sleep(Duration::from_millis(7));
+                views.tick(|id| new |= id == 1);
+                reported += usize::from(new);
+                if let Some(&(done, cost)) = commits.lock().unwrap().first() {
+                    latencies.push(done - changed);
+                    commit_costs.push(cost);
+                }
+            }
+            ticks.sort();
+            latencies.sort();
+            commit_costs.sort();
+            let n = latencies.len();
+            if n == 0 {
+                eprintln!("no frame presented from the render thread: skipped");
+                return;
+            }
+            let pct = |v: &Vec<Duration>, p: usize| v[(v.len() * p / 100).min(v.len() - 1)];
+            let within = |ms: f64| {
+                latencies
+                    .iter()
+                    .filter(|l| l.as_secs_f64() * 1e3 <= ms)
+                    .count()
+            };
+            eprintln!(
+                "BENCH present {kind}: tick p50 {:?} p95 {:?} max {:?}; presented {n}/400, reported to main {reported}; change->commit p50 {:?} p95 {:?} max {:?}; commit p50 {:?} p95 {:?}; within 1/2/4/8 ms {}/{}/{}/{}",
+                pct(&ticks, 50),
+                pct(&ticks, 95),
+                ticks[399],
+                pct(&latencies, 50),
+                pct(&latencies, 95),
+                latencies[n - 1],
+                pct(&commit_costs, 50),
+                pct(&commit_costs, 95),
+                within(1.0),
+                within(2.0),
+                within(4.0),
+                within(8.0),
+            );
+        }
+        // Clearing goes through the render thread too.
+        commits.lock().unwrap().clear();
+        views.set_size(1, size(px(0.0), px(0.0)), 2.0);
+        views.tick(|_| {});
+        std::thread::sleep(Duration::from_millis(50));
+        let mut new = false;
+        views.tick(|id| new |= id == 1);
+        assert!(!new, "a cleared frame is not reported to the main thread");
+        assert_eq!(
+            commits.lock().unwrap().len(),
+            1,
+            "cleared from the render thread"
+        );
+        // SAFETY: read only.
+        assert!(unsafe { layer.0.contents() }.is_none());
     }
 
     #[test]

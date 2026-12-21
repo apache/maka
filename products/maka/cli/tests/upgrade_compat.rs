@@ -165,6 +165,175 @@ async fn seed_pairing_invite(settings: &ConfigurationStore) {
         .unwrap();
 }
 
+async fn continue_room_invite(root: &Path, room: &str, seed: bool, redeem: bool, seed_wake: bool) {
+    use maka_agent_state::room::{
+        RoomStore,
+        guest::{BeginJoin, Deny, Home},
+        invite::{Invite, Redemption},
+    };
+    let db = root.join("runtime-rust.sqlite");
+    let session = room.to_owned();
+    let owner = tokio::task::spawn_blocking(move || {
+        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let owner: String = conn
+            .query_row(
+                "SELECT owner FROM agent_rooms WHERE session=?",
+                [session],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&owner).unwrap()
+    })
+    .await
+    .unwrap();
+    let store = maka_transport::open_store(
+        open_compat_root_owner(root).await,
+        &maka_product_native::root_migrations(),
+    )
+    .await
+    .unwrap();
+    let data = store.data_writer().unwrap();
+    let rooms = RoomStore::new(data.clone(), owner);
+    use maka_agent_facts::{
+        durable::{Terminal, UnixMillis},
+        room::{RoomAuthor, RoomDeliveryState},
+    };
+    use maka_agent_state::room::{
+        Post,
+        invite::{AgentHint, MemberEvent},
+    };
+    let wake_id = "compat-room-wake";
+    let peer = "compat-agent";
+    if seed_wake {
+        rooms
+            .issue_invite(Invite {
+                id: wake_id.into(),
+                room: room.into(),
+                hash: [48; 32],
+                label: "Compat".into(),
+                mode: "collaborate".into(),
+                max_uses: 1,
+                expires_at: i64::MAX as u64,
+            })
+            .await
+            .unwrap();
+    }
+    let member = rooms
+        .redeem(
+            wake_id.into(),
+            [48; 32],
+            Redemption {
+                peer: peer.into(),
+                join_id: wake_id.into(),
+                name: "Ada".into(),
+                agent: Some(AgentHint {
+                    session_id: "guest".into(),
+                    title: "Worker".into(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    let membership = rooms.membership(peer, &member).await.unwrap();
+    if seed_wake {
+        let (title, _) = membership.pending(&data).await.unwrap().unwrap();
+        membership.ack(&data, title).await.unwrap();
+        data.write(rooms.post_statement(Post {
+            session: room.into(),
+            id: wake_id.into(),
+            at: UnixMillis(1000),
+            author: RoomAuthor::Human,
+            content: "Compat wake".into(),
+            reply_to: None,
+            mentions: vec![format!("guest_agent_{member}")],
+            deliveries: vec![],
+            published_evidence: vec![],
+        }))
+        .await
+        .unwrap();
+    }
+    if redeem {
+        let (event, MemberEvent::Wake { op_id, .. }) =
+            membership.pending(&data).await.unwrap().unwrap()
+        else {
+            panic!("pending wake lost")
+        };
+        membership.ack(&data, event).await.unwrap();
+        membership
+            .complete(&data, op_id, Terminal::Completed)
+            .await
+            .unwrap();
+        let post = rooms.get(room, wake_id).await.unwrap().unwrap();
+        assert!(matches!(
+            post.delivery_states.as_slice(),
+            [RoomDeliveryState::Silent { .. }]
+        ));
+    }
+    let id = "compat-room-invite";
+    let hash = [47; 32];
+    if seed {
+        rooms
+            .issue_invite(Invite {
+                id: id.into(),
+                room: room.into(),
+                hash,
+                label: "Compat".into(),
+                mode: "chat_only".into(),
+                max_uses: 1,
+                expires_at: i64::MAX as u64,
+            })
+            .await
+            .unwrap();
+    }
+    let join = data
+        .write(BeginJoin {
+            home: Home {
+                peer_id: "compat-home".into(),
+                root_id: "compat-root".into(),
+            },
+            invite_id: id.into(),
+            room_id: room.into(),
+            room_title: "Compat".into(),
+            home_name: "Compat".into(),
+            mode: "chat_only".into(),
+            routes_json: r#"{"relays":[],"directAddrs":["127.0.0.1:9000"]}"#.into(),
+            local_session_id: None,
+            human_display_name: "Ada".into(),
+            at: 1000,
+        })
+        .await
+        .unwrap();
+    if redeem {
+        assert_eq!(
+            rooms.preview_invite(id.into(), hash).await.unwrap(),
+            rooms.shared_title(room).await.unwrap()
+        );
+        let guest = || Redemption {
+            peer: "compat-peer".into(),
+            join_id: join.join_id.clone(),
+            name: "Ada".into(),
+            agent: None,
+        };
+        let member = rooms.redeem(id.into(), hash, guest()).await.unwrap();
+        assert_eq!(
+            rooms.redeem(id.into(), hash, guest()).await.unwrap(),
+            member
+        );
+        assert!(rooms.preview_invite(id.into(), hash).await.is_err());
+        let membership = rooms.membership("compat-peer", &member).await.unwrap();
+        rooms.revoke_member(&member, None).await.unwrap();
+        assert_eq!(
+            membership.pending(&data).await.unwrap().unwrap().1,
+            maka_agent_state::room::invite::MemberEvent::Revoked
+        );
+        assert_eq!(
+            data.write(Deny(join.join_id)).await.unwrap(),
+            Some(join.key_file)
+        );
+    }
+    store.close().await.unwrap();
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CapsuleManifest {
@@ -607,35 +776,39 @@ async fn wait_successful_script_check(client: &Client, task_id: &str) {
     .expect("script did not complete its next check");
 }
 
+async fn recall_search_once(client: &Client, term: &str) -> Value {
+    let mut call = client
+        .call(
+            "agent",
+            "recall".into(),
+            json!({"terms": [term]}),
+            Attachments::new(),
+        )
+        .await
+        .unwrap();
+    call.start().await.unwrap();
+    let subscribed = call.receive().await.unwrap();
+    assert!(
+        matches!(subscribed, Reply::Subscribed),
+        "expected Subscribed, got {subscribed:?}"
+    );
+    match call.pull().await.unwrap() {
+        Reply::Item { value } => {
+            let _ = call.cancel().await;
+            value
+        }
+        Reply::Finished { result, cleanup } => {
+            cleanup.expect("recall cleanup");
+            result.unwrap()
+        }
+        other => panic!("unexpected recall pull reply for {term}: {other:?}"),
+    }
+}
+
 async fn recall_search(client: &Client, term: &str) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let mut call = client
-            .call(
-                "agent",
-                "recall".into(),
-                json!({"terms": [term]}),
-                Attachments::new(),
-            )
-            .await
-            .unwrap();
-        call.start().await.unwrap();
-        let subscribed = call.receive().await.unwrap();
-        assert!(
-            matches!(subscribed, Reply::Subscribed),
-            "expected Subscribed, got {subscribed:?}"
-        );
-        let page = match call.pull().await.unwrap() {
-            Reply::Item { value } => {
-                let _ = call.cancel().await;
-                value
-            }
-            Reply::Finished { result, cleanup } => {
-                cleanup.expect("recall cleanup");
-                result.unwrap()
-            }
-            other => panic!("unexpected recall pull reply for {term}: {other:?}"),
-        };
+        let page = recall_search_once(client, term).await;
         let has_hit = page["passages"].as_array().is_some_and(|a| !a.is_empty())
             || page["titles"].as_array().is_some_and(|a| !a.is_empty())
             || page["facts"].as_array().is_some_and(|a| !a.is_empty());
@@ -1036,6 +1209,58 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     |row| row.get(0),
                 )
                 .unwrap();
+            if has_runs > 0 && versions.contains(&106) {
+                let (pending, legacy): (bool, bool) = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agent_recall_backfill),
+                            EXISTS(SELECT 1 FROM sqlite_schema WHERE name='agent_recall_terms')",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(legacy, pending, "v106 Recall cutover on {rel}");
+                let inconsistent:i64=conn.query_row(
+                    r#"SELECT COUNT(*) FROM agent_recall_messages d
+                       LEFT JOIN agent_recall_meta m ON m.id=d.id
+                       WHERE CASE WHEN m.id IS NULL THEN ?1=0 AND d.body_bytes>0
+                            AND d.role<>'"compaction"' AND d.internal=0 AND d.body_ref_sequence IS NULL
+                         ELSE m.ns_id<>d.namespace_id OR m.at<>d.at OR ((m.flags&4)=0)<>d.transcript_visible
+                            OR m.block_id IS NOT d.block_id OR m.block_slot IS NOT d.block_slot
+                            OR d.internal<>0 OR d.body_bytes=0 OR d.role='"compaction"' OR d.body_ref_sequence IS NOT NULL
+                         END"#,[pending],|r|r.get(0)).unwrap();
+                assert_eq!(inconsistent, 0, "v106 Recall metadata on {rel}");
+                for table in ["agent_recall_word_terms", "agent_recall_conv_grams"] {
+                    let orphaned:i64=conn.query_row(&format!(
+                        "SELECT COUNT(*) FROM {table} f LEFT JOIN agent_recall_meta m ON m.id=f.rowid WHERE m.id IS NULL"),
+                        [],|r|r.get(0)).unwrap();
+                    assert_eq!(orphaned, 0, "v106 orphan postings in {table} on {rel}");
+                }
+            }
+            if has_runs > 0 && versions.contains(&105) {
+                let inconsistent: i64 = conn.query_row(
+                    "WITH source AS MATERIALIZED (
+                       SELECT d.transcript_visible AS visible, h.kind, h.tool_use_id, h.tool_start,
+                              maka_content_text(b.payload,b.encoding) AS body
+                       FROM agent_recall_messages d
+                       JOIN agent_session_history h ON h.sequence=d.sequence AND h.namespace_id=d.namespace_id AND h.run=d.run
+                       JOIN agent_facts f ON f.sequence=h.sequence
+                       JOIN contents b ON b.id=f.body_content_id
+                       WHERE h.kind IN ('cell','operation_observed','model_interrupted')
+                     )
+                     SELECT count(*) FROM source WHERE visible <> CASE
+                       WHEN kind='model_interrupted' THEN 0
+                       WHEN kind='operation_observed' THEN body->>'$.fact.reply.receipt.outcome.kind' IS NOT 'unresolved'
+                       WHEN tool_use_id IS NULL THEN 0
+                       WHEN tool_start THEN 1
+                       WHEN body->>'$.fact.event.kind'='child_observed' THEN body->>'$.fact.event.reply.receipt.outcome.kind' IS NOT 'unresolved'
+                       ELSE body->>'$.fact.event.kind' IN ('child_rejected','child_result_recorded','local_child_returned') END",
+                    [], |row| row.get(0)
+                ).unwrap();
+                assert_eq!(
+                    inconsistent, 0,
+                    "v105 Recall visibility differs from live transcript facts on {rel}"
+                );
+            }
             if has_runs > 0 && versions.contains(&100) {
                 let (rev, msg_rev): (i64, i64) = conn
                     .query_row(
@@ -3080,6 +3305,9 @@ async fn produce_capsule(
         settings.close().await.unwrap();
         let maka_server = Some(maka_server_compat::produce(bin, capsule_dir, &dirs).await);
         let migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
+        if migrations["runtime-rust.sqlite"].contains(&102) {
+            continue_room_invite(&dirs.root,&room_id,true,false,true).await;
+        }
         CapsuleManifest {
             format_version: 1,
             base_dir: canonical_base.to_string_lossy().into_owned(),
@@ -3507,6 +3735,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     };
     let enrollment_id = load().await.enrollment_id();
     assert!(!enrollment_id.is_nil());
+    let upgraded: Value = serde_json::from_slice(&fs::read(&membership).unwrap()).unwrap();
+    assert_eq!(upgraded.get("serverProfile"), Some(&Value::Null));
     assert_eq!(load().await.enrollment_id(), enrollment_id);
     verify_client_journal_upgrade(capsule_dir, work_tmp.path()).await;
     let canonical_base = fs::canonicalize(capsule_dir).unwrap();
@@ -3950,6 +4180,23 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             assert_eq!(current["tokenBudget"], 100_000, "{goal_view}");
             let rev = current["revision"].as_u64().unwrap();
 
+            let edited = call(
+                &client,
+                "agent",
+                "changeGoal",
+                json!({
+                    "kind": "edit",
+                    "sessionId": manifest.forked_session_id,
+                    "goalId": goal_id,
+                    "revision": rev,
+                    "objective": "Revised after upgrade"
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(edited["kind"], "committed", "{edited}");
+            let rev = edited["revision"].as_u64().unwrap();
+
             let budgeted = call(
                 &client,
                 "agent",
@@ -3994,6 +4241,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             .await;
             assert_eq!(updated["current"]["status"], "cancelled", "{updated}");
             assert_eq!(updated["current"]["tokenBudget"], 200_000, "{updated}");
+            assert_eq!(updated["current"]["objective"], "Revised after upgrade");
         }
 
         // Roles sweep (covers both new file-driven roles and legacy SQLite presets auto-migrated on boot).
@@ -4078,6 +4326,26 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             assert_eq!(authorization["receipt"]["outcome"]["result"]["value"], automatic.status);
         }
 
+        let recall_db = dirs.root.join("runtime-rust.sqlite");
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let path = recall_db.clone();
+                let drained = tokio::task::spawn_blocking(move || {
+                    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+                    c.query_row(
+                        "SELECT NOT EXISTS(SELECT 1 FROM agent_recall_backfill)
+                             AND NOT EXISTS(SELECT 1 FROM agent_recall_stage_backfill)
+                             AND NOT EXISTS(SELECT 1 FROM agent_recall_block_repack)",
+                        [],
+                        |r| r.get::<_, bool>(0),
+                    ).unwrap()
+                }).await.unwrap();
+                if drained {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }).await.expect("background Recall backfill must drain");
         // Recall sweep.
         let pre_recall = recall_search(&client, &manifest.nonce).await;
         let pre_recall_json = serde_json::to_string(&pre_recall).unwrap();
@@ -5030,6 +5298,15 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert_eq!(publication["publishedEvidence"][0]["bytes"], ATTACHMENT_BYTES.len());
 
         let post_recall = recall_search(&client, &post_nonce).await;
+        let empty_recall = Box::pin(recall_search_once(&client, "stateDomain")).await;
+        assert_eq!(empty_recall["complete"], true, "{empty_recall}");
+        assert!(empty_recall["gaps"].as_array().is_some_and(Vec::is_empty), "{empty_recall}");
+        assert!(empty_recall["passages"].as_array().is_some_and(Vec::is_empty), "{empty_recall}");
+        for page in [&pre_recall, &post_recall] {
+            for passage in page["passages"].as_array().unwrap() {
+                assert!(!passage["excerpt"].as_str().unwrap().contains("stateDomain"));
+            }
+        }
         assert!(
             post_recall["passages"].as_array().unwrap().iter().any(|passage| {
                 passage["session"]["id"] == manifest.primary_session_id
@@ -5626,6 +5903,20 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
 
         // Post-upgrade SQLite integrity and monotonic migration check.
         let upgraded_migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&102));
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&103));
+        let versions = &manifest.migrations["runtime-rust.sqlite"];
+        continue_room_invite(
+            &dirs.root, &manifest.room_id, !versions.contains(&102), true, !versions.contains(&103)
+        ).await;
+        assert!(
+            upgraded_migrations["runtime-rust.sqlite"].contains(&107),
+            "cold startup must install Recall tool stage intervals",
+        );
+        assert!(
+            upgraded_migrations["runtime-rust.sqlite"].contains(&108),
+            "cold startup must schedule Recall sparse block repack",
+        );
         assert!(
             upgraded_migrations["runtime-rust.sqlite"].contains(&98),
             "cold startup must retire pending memory candidates",

@@ -1,0 +1,851 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+//! Terminal grid selection, search, and clickable link / file-path hit-testing.
+
+use super::terminal_osc::is_allowed_osc8_uri;
+use maka_process::terminal::display::View;
+use nsh_core::prelude::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct GridPos {
+    pub line: usize,
+    pub col: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SelectionMode {
+    Char,
+    Word,
+    Line,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GridSelection {
+    pub anchor: GridPos,
+    pub end: GridPos,
+    pub mode: SelectionMode,
+}
+
+impl GridSelection {
+    pub(super) fn ordered(self) -> (GridPos, GridPos) {
+        if self.anchor <= self.end {
+            (self.anchor, self.end)
+        } else {
+            (self.end, self.anchor)
+        }
+    }
+
+    pub(super) fn is_empty(self) -> bool {
+        self.mode == SelectionMode::Char && self.anchor == self.end
+    }
+
+    /// Inclusive-start, exclusive-end column range selected on `line`.
+    pub(super) fn line_range(self, line: usize, cols: u16) -> Option<(u16, u16)> {
+        if self.is_empty() || cols == 0 {
+            return None;
+        }
+        let (start, end) = self.ordered();
+        if line < start.line || line > end.line {
+            return None;
+        }
+        let sc = if line == start.line { start.col } else { 0 };
+        let ec = if line == end.line {
+            end.col.min(cols)
+        } else {
+            cols
+        };
+        (ec > sc).then_some((sc, ec))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SearchMatch {
+    pub line: usize,
+    pub start_col: u16,
+    pub end_col: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PropEnum)]
+pub(super) enum TerminalLinkKind {
+    Url,
+    File,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TerminalLink {
+    pub kind: TerminalLinkKind,
+    pub target: String,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+    pub spans: Vec<(usize, u16, u16)>,
+}
+
+struct CellEntry {
+    col: u16,
+    width: u16,
+    byte_start: usize,
+    byte_end: usize,
+}
+
+struct LineText {
+    text: String,
+    cells: Vec<CellEntry>,
+}
+
+fn read_line(view: View<'_>, line: usize) -> LineText {
+    let mut text = String::new();
+    let mut cells = Vec::new();
+    let mut scratch = String::new();
+    view.visit_line_cells(line, &mut scratch, |col, width, grapheme, _| {
+        let byte_start = text.len();
+        text.push_str(grapheme);
+        let byte_end = text.len();
+        cells.push(CellEntry {
+            col,
+            width,
+            byte_start,
+            byte_end,
+        });
+    });
+    LineText { text, cells }
+}
+
+fn byte_to_col(cells: &[CellEntry], byte: usize, is_end: bool) -> u16 {
+    for cell in cells {
+        if is_end {
+            if byte <= cell.byte_end {
+                return if byte <= cell.byte_start {
+                    cell.col
+                } else {
+                    cell.col.saturating_add(cell.width)
+                };
+            }
+        } else if byte < cell.byte_end {
+            return cell.col;
+        }
+    }
+    cells.last().map_or(0, |c| c.col.saturating_add(c.width))
+}
+
+pub(super) fn extract_selection(view: View<'_>, sel: GridSelection) -> String {
+    if sel.is_empty() {
+        return String::new();
+    }
+    let line_count = view.line_count();
+    let cols = view.size().cols();
+    if line_count == 0 || cols == 0 {
+        return String::new();
+    }
+    let (start, end) = sel.ordered();
+    let last_line = end.line.min(line_count - 1);
+    let mut out = String::new();
+    for line in start.line..=last_line {
+        let Some((sc, ec)) = sel.line_range(line, cols) else {
+            continue;
+        };
+        let mut piece = String::new();
+        let mut scratch = String::new();
+        view.visit_line_cells(line, &mut scratch, |col, width, grapheme, _| {
+            let col_end = col.saturating_add(width);
+            if col_end > sc && col < ec {
+                piece.push_str(grapheme);
+            }
+        });
+        let wrapped = view.line_wrapped(line);
+        if !wrapped {
+            while piece.ends_with(' ') {
+                piece.pop();
+            }
+        }
+        out.push_str(&piece);
+        if line < last_line && !wrapped {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+pub(super) fn word_range_at(view: View<'_>, line: usize, col: u16) -> (GridPos, GridPos) {
+    let cols = view.size().cols();
+    if line >= view.line_count() || cols == 0 {
+        return (GridPos { line, col }, GridPos { line, col });
+    }
+    let lt = read_line(view, line);
+    if lt.cells.is_empty() {
+        return (GridPos { line, col }, GridPos { line, col });
+    }
+    let idx = lt
+        .cells
+        .iter()
+        .position(|c| col >= c.col && col < c.col.saturating_add(c.width))
+        .unwrap_or_else(|| lt.cells.len() - 1);
+    let class = |i: usize| -> u8 {
+        let s = &lt.text[lt.cells[i].byte_start..lt.cells[i].byte_end];
+        let Some(ch) = s.chars().next() else {
+            return 0;
+        };
+        if ch.is_whitespace() {
+            0
+        } else if is_word_char(ch) {
+            1
+        } else {
+            2
+        }
+    };
+    let target = class(idx);
+    let mut left = idx;
+    while left > 0 && class(left - 1) == target {
+        left -= 1;
+    }
+    let mut right = idx;
+    while right + 1 < lt.cells.len() && class(right + 1) == target {
+        right += 1;
+    }
+    (
+        GridPos {
+            line,
+            col: lt.cells[left].col,
+        },
+        GridPos {
+            line,
+            col: lt.cells[right].col.saturating_add(lt.cells[right].width),
+        },
+    )
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric()
+        || matches!(
+            ch,
+            '_' | '-' | '.' | '/' | '\\' | ':' | '~' | '@' | '+' | '%'
+        )
+}
+
+pub(super) fn logical_line_range(view: View<'_>, line: usize) -> (GridPos, GridPos) {
+    let line_count = view.line_count();
+    let cols = view.size().cols();
+    if line_count == 0 || cols == 0 {
+        return (GridPos { line: 0, col: 0 }, GridPos { line: 0, col: 0 });
+    }
+    let line = line.min(line_count - 1);
+    let mut start = line;
+    while start > 0 && view.line_wrapped(start - 1) {
+        start -= 1;
+    }
+    let mut end = line;
+    while end + 1 < line_count && view.line_wrapped(end) {
+        end += 1;
+    }
+    (
+        GridPos {
+            line: start,
+            col: 0,
+        },
+        GridPos {
+            line: end,
+            col: cols,
+        },
+    )
+}
+
+pub(super) fn search_grid(view: View<'_>, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let needle = if case_sensitive {
+        query.to_owned()
+    } else {
+        query.to_lowercase()
+    };
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let line_count = view.line_count();
+    let mut matches = Vec::new();
+    for line in 0..line_count {
+        let lt = read_line(view, line);
+        if lt.text.trim().is_empty() {
+            continue;
+        }
+        if case_sensitive {
+            let mut from = 0usize;
+            while let Some(pos) = lt.text[from..].find(&needle) {
+                let start_b = from + pos;
+                let end_b = start_b + needle.len();
+                let sc = byte_to_col(&lt.cells, start_b, false);
+                let ec = byte_to_col(&lt.cells, end_b, true);
+                if ec > sc {
+                    matches.push(SearchMatch {
+                        line,
+                        start_col: sc,
+                        end_col: ec,
+                    });
+                }
+                from = start_b + lt.text[start_b..].chars().next().map_or(1, char::len_utf8);
+                if from >= lt.text.len() {
+                    break;
+                }
+            }
+        } else {
+            let mut lowered = String::with_capacity(lt.text.len());
+            let mut lower_cells: Vec<CellEntry> = Vec::with_capacity(lt.cells.len());
+            for c in &lt.cells {
+                let b0 = lowered.len();
+                for ch in lt.text[c.byte_start..c.byte_end].chars() {
+                    for lc in ch.to_lowercase() {
+                        lowered.push(lc);
+                    }
+                }
+                let b1 = lowered.len();
+                lower_cells.push(CellEntry {
+                    col: c.col,
+                    width: c.width,
+                    byte_start: b0,
+                    byte_end: b1,
+                });
+            }
+            let mut from = 0usize;
+            while let Some(pos) = lowered[from..].find(&needle) {
+                let start_b = from + pos;
+                let end_b = start_b + needle.len();
+                let sc = byte_to_col(&lower_cells, start_b, false);
+                let ec = byte_to_col(&lower_cells, end_b, true);
+                if ec > sc {
+                    matches.push(SearchMatch {
+                        line,
+                        start_col: sc,
+                        end_col: ec,
+                    });
+                }
+                from = start_b + lowered[start_b..].chars().next().map_or(1, char::len_utf8);
+                if from >= lowered.len() {
+                    break;
+                }
+            }
+        }
+    }
+    matches
+}
+
+pub(super) fn link_at(view: View<'_>, line: usize, col: u16) -> Option<TerminalLink> {
+    let line_count = view.line_count();
+    let cols = view.size().cols();
+    if line >= line_count || cols == 0 {
+        return None;
+    }
+
+    let (logical_start, logical_end) = logical_line_range(view, line);
+    if let Some((uri, spans)) = view.hyperlink_span_at(
+        line,
+        col,
+        logical_start.line,
+        logical_end.line,
+        is_allowed_osc8_uri,
+    ) {
+        if uri.to_ascii_lowercase().starts_with("file://")
+            && let Some(path) = file_uri_to_path(&uri)
+        {
+            let (clean, l_num, c_num) = split_path_location(&path);
+            return Some(TerminalLink {
+                kind: TerminalLinkKind::File,
+                target: clean.to_owned(),
+                line: l_num,
+                column: c_num,
+                spans,
+            });
+        }
+        return Some(TerminalLink {
+            kind: TerminalLinkKind::Url,
+            target: uri,
+            line: None,
+            column: None,
+            spans,
+        });
+    }
+
+    let mut joined = String::new();
+    let mut row_map: Vec<(usize, u16, u16, usize, usize)> = Vec::new();
+    let mut target_byte: Option<usize> = None;
+    for l in logical_start.line..=logical_end.line {
+        let lt = read_line(view, l);
+        let base = joined.len();
+        for c in &lt.cells {
+            let b0 = base + c.byte_start;
+            let b1 = base + c.byte_end;
+            if l == line && col >= c.col && col < c.col.saturating_add(c.width) {
+                target_byte = Some(b0);
+            }
+            row_map.push((l, c.col, c.col.saturating_add(c.width), b0, b1));
+        }
+        joined.push_str(&lt.text);
+    }
+    let at = target_byte?;
+
+    if let Some((start_b, end_b, url)) = find_url(&joined, at) {
+        let spans = spans_for_bytes(&row_map, start_b, end_b);
+        if !spans.is_empty() {
+            if url.to_ascii_lowercase().starts_with("file://")
+                && let Some(path) = file_uri_to_path(&url)
+            {
+                let (clean, l, c) = split_path_location(&path);
+                return Some(TerminalLink {
+                    kind: TerminalLinkKind::File,
+                    target: clean.to_owned(),
+                    line: l,
+                    column: c,
+                    spans,
+                });
+            }
+            return Some(TerminalLink {
+                kind: TerminalLinkKind::Url,
+                target: url,
+                line: None,
+                column: None,
+                spans,
+            });
+        }
+    }
+
+    if let Some((start_b, end_b, path, l, c)) = find_file_path(&joined, at) {
+        let spans = spans_for_bytes(&row_map, start_b, end_b);
+        if !spans.is_empty() {
+            return Some(TerminalLink {
+                kind: TerminalLinkKind::File,
+                target: path,
+                line: l,
+                column: c,
+                spans,
+            });
+        }
+    }
+
+    None
+}
+
+fn spans_for_bytes(
+    row_map: &[(usize, u16, u16, usize, usize)],
+    start_b: usize,
+    end_b: usize,
+) -> Vec<(usize, u16, u16)> {
+    let mut spans: Vec<(usize, u16, u16)> = Vec::new();
+    for &(line, sc, ec, b0, b1) in row_map {
+        if b1 <= start_b || b0 >= end_b {
+            continue;
+        }
+        if let Some(last) = spans.last_mut()
+            && last.0 == line
+            && last.2 == sc
+        {
+            last.2 = ec;
+        } else {
+            spans.push((line, sc, ec));
+        }
+    }
+    spans
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3000}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}')
+}
+
+fn find_url(text: &str, at: usize) -> Option<(usize, usize, String)> {
+    const SCHEMES: [&str; 5] = ["https://", "http://", "ftp://", "mailto:", "file://"];
+    let mut best = None;
+    for scheme in SCHEMES {
+        let mut from = 0;
+        while let Some(i) = text[from..].find(scheme) {
+            let start = from + i;
+            let end = text[start..]
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '<' | '>'
+                                | '"'
+                                | '\''
+                                | '`'
+                                | '|'
+                                | '\u{201c}'
+                                | '\u{201d}'
+                                | '\u{2018}'
+                                | '\u{2019}'
+                        )
+                        || is_cjk(c)
+                })
+                .map_or(text.len(), |e| start + e);
+            let mut url = &text[start..end];
+            while url.ends_with(['.', ',', ';', ':', ')', ']', '}', '!', '?']) {
+                if url.ends_with(')') && url.matches('(').count() >= url.matches(')').count() {
+                    break;
+                }
+                url = &url[..url.len() - 1];
+            }
+            if at >= start && at < start + url.len() && url.len() > scheme.len() {
+                best = Some((start, start + url.len(), url.to_owned()));
+            }
+            from = end.max(start + 1);
+            if from >= text.len() {
+                break;
+            }
+        }
+    }
+    best
+}
+
+fn is_paren_location_comma(text: &str, comma_idx: usize) -> bool {
+    let before = &text[..comma_idx];
+    let after = &text[comma_idx + 1..];
+    let left_digits = before.bytes().rev().take_while(u8::is_ascii_digit).count();
+    if left_digits == 0 || !before[..before.len() - left_digits].ends_with('(') {
+        return false;
+    }
+    let right_digits = after.bytes().take_while(u8::is_ascii_digit).count();
+    right_digits > 0 && after[right_digits..].starts_with(')')
+}
+
+fn find_file_path(
+    text: &str,
+    at: usize,
+) -> Option<(usize, usize, String, Option<u32>, Option<u32>)> {
+    if at >= text.len() {
+        return None;
+    }
+    let is_delim = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | '<' | '>' | '[' | ']' | '{' | '}' | '|' | ';' | ',' | '*' | '?'
+            )
+            || is_cjk(c)
+    };
+    let mut start = at;
+    while start > 0 {
+        let prev = text[..start].chars().next_back()?;
+        let prev_idx = start - prev.len_utf8();
+        if is_delim(prev) && !(prev == ',' && is_paren_location_comma(text, prev_idx)) {
+            break;
+        }
+        start = prev_idx;
+    }
+    let mut end = at;
+    while end < text.len() {
+        let next = text[end..].chars().next()?;
+        if is_delim(next) && !(next == ',' && is_paren_location_comma(text, end)) {
+            break;
+        }
+        end += next.len_utf8();
+    }
+    let mut raw = &text[start..end];
+    while let Some(first) = raw.chars().next() {
+        if matches!(first, '(' | '[' | ':' | '!') {
+            start += first.len_utf8();
+            raw = &raw[first.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    while let Some(last) = raw.chars().next_back() {
+        if matches!(last, '.' | ':' | '!' | '?') {
+            end -= last.len_utf8();
+            raw = &raw[..raw.len() - last.len_utf8()];
+        } else if last == ')' && !raw.contains('(') {
+            end -= 1;
+            raw = &raw[..raw.len() - 1];
+        } else {
+            break;
+        }
+    }
+    if raw.is_empty() || raw.contains("://") {
+        return None;
+    }
+
+    let (path, line, col) = split_path_location(raw);
+    if !looks_like_file_path(path) {
+        return None;
+    }
+    Some((start, end, path.to_owned(), line, col))
+}
+
+fn split_path_location(raw: &str) -> (&str, Option<u32>, Option<u32>) {
+    if let Some(stripped) = raw.strip_suffix(')')
+        && let Some((prefix, inside)) = stripped.rsplit_once('(')
+        && !prefix.is_empty()
+    {
+        if let Some((l, c)) = inside.split_once(',')
+            && let (Ok(ln), Ok(cn)) = (l.parse::<u32>(), c.parse::<u32>())
+            && ln > 0
+            && cn > 0
+        {
+            return (prefix, Some(ln), Some(cn));
+        }
+        if let Ok(ln) = inside.parse::<u32>()
+            && ln > 0
+        {
+            return (prefix, Some(ln), None);
+        }
+    }
+    let mut parts = raw.rsplitn(3, ':');
+    if let Some(last) = parts.next()
+        && let Ok(last_num) = last.parse::<u32>()
+        && last_num > 0
+        && let Some(mid) = parts.next()
+    {
+        if let Ok(mid_num) = mid.parse::<u32>()
+            && mid_num > 0
+            && let Some(prefix) = parts.next()
+            && !prefix.is_empty()
+        {
+            return (prefix, Some(mid_num), Some(last_num));
+        }
+        let prefix_len = raw.len() - last.len() - 1;
+        let prefix = &raw[..prefix_len];
+        if !prefix.is_empty() {
+            return (prefix, Some(last_num), None);
+        }
+    }
+    (raw, None, None)
+}
+
+fn looks_like_file_path(path: &str) -> bool {
+    if path.len() < 2 || path.starts_with('-') || path.ends_with(['/', '\\']) {
+        return false;
+    }
+    if path
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | ':' | '-'))
+    {
+        return false;
+    }
+    if path.starts_with('/')
+        || path.starts_with("./")
+        || path.starts_with("../")
+        || path.starts_with("~/")
+        || path.starts_with(".\\")
+        || path.starts_with("..\\")
+        || path.starts_with("~\\")
+    {
+        return path.len() > 2;
+    }
+    if let Some((_, ext)) = path.rsplit_once('.')
+        && !ext.is_empty()
+        && ext.len() <= 10
+        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        && ext.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return true;
+    }
+    let body = path.strip_prefix("\\\\").unwrap_or(path);
+    let body_has_sep = body.contains('/') || body.contains('\\');
+    body_has_sep
+        && body
+            .split(['/', '\\'])
+            .all(|seg| !seg.is_empty() && !seg.contains('='))
+}
+
+fn file_uri_to_path(uri: &str) -> Option<String> {
+    url::Url::parse(uri)
+        .ok()
+        .and_then(|u| u.to_file_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_plugin_core::terminal::TerminalSize;
+    use maka_process::terminal::Screen;
+
+    fn screen_with(text: &str, cols: u16, rows: u16) -> Screen {
+        let mut s = Screen::new(TerminalSize::new(cols, rows).unwrap());
+        s.write(text).unwrap();
+        s
+    }
+
+    #[test]
+    fn search_handles_ascii_and_cjk_columns() {
+        let s = screen_with("hello 世界 cargo test\r\nCargo.toml", 40, 4);
+        let matches = search_grid(View::Live(&s), "cargo", false);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(
+            matches[0],
+            SearchMatch {
+                line: 0,
+                start_col: 11,
+                end_col: 16
+            }
+        );
+        assert_eq!(
+            matches[1],
+            SearchMatch {
+                line: 1,
+                start_col: 0,
+                end_col: 5
+            }
+        );
+    }
+
+    #[test]
+    fn selection_extracts_cjk_and_joins_wrapped_lines() {
+        let s = screen_with("abcdefghij12345\r\n你好世界", 10, 4);
+        let sel = GridSelection {
+            anchor: GridPos { line: 0, col: 0 },
+            end: GridPos { line: 2, col: 4 },
+            mode: SelectionMode::Char,
+        };
+        assert_eq!(
+            extract_selection(View::Live(&s), sel),
+            "abcdefghij12345\n你好"
+        );
+    }
+
+    #[test]
+    fn word_and_line_selection_work_cleanly() {
+        let s = screen_with("error at src/main.rs:42:10 here", 40, 4);
+        let (a, b) = word_range_at(View::Live(&s), 0, 14);
+        assert_eq!((a.col, b.col), (9, 26));
+        assert_eq!(
+            extract_selection(
+                View::Live(&s),
+                GridSelection {
+                    anchor: a,
+                    end: b,
+                    mode: SelectionMode::Word
+                }
+            ),
+            "src/main.rs:42:10"
+        );
+    }
+
+    #[test]
+    fn selection_skips_leading_wide_char_spacer_on_wrapped_cjk() {
+        // On a 4-column terminal, "abc界" places a LEADING_WIDE_CHAR_SPACER at col 3
+        // and wraps "界" onto row 1. Copying across the wrap must yield "abc界" with no space.
+        let s = screen_with("abc界", 4, 3);
+        let sel = GridSelection {
+            anchor: GridPos { line: 0, col: 0 },
+            end: GridPos { line: 1, col: 2 },
+            mode: SelectionMode::Char,
+        };
+        assert_eq!(extract_selection(View::Live(&s), sel), "abc界");
+    }
+
+    #[test]
+    fn link_hit_tests_osc8_urls_file_paths_and_erasure_lifecycle() {
+        let mut s = screen_with(
+            "see https://example.com/a(b). and src/app/Terminal.tsx:128:5 and \x1b]8;id=1;https://apache.org\x07click\x1b]8;;\x07",
+            80,
+            4,
+        );
+        let url_hit = link_at(View::Live(&s), 0, 10).unwrap();
+        assert_eq!(url_hit.kind, TerminalLinkKind::Url);
+        assert_eq!(url_hit.target, "https://example.com/a(b)");
+
+        let file_hit = link_at(View::Live(&s), 0, 42).unwrap();
+        assert_eq!(file_hit.kind, TerminalLinkKind::File);
+        assert_eq!(file_hit.target, "src/app/Terminal.tsx");
+        assert_eq!(file_hit.line, Some(128));
+        assert_eq!(file_hit.column, Some(5));
+
+        let osc8_hit = link_at(View::Live(&s), 0, 67).unwrap();
+        assert_eq!(osc8_hit.kind, TerminalLinkKind::Url);
+        assert_eq!(osc8_hit.target, "https://apache.org");
+        assert_eq!(osc8_hit.spans, vec![(0, 65, 70)]);
+
+        // Overwriting the line must clear the native cell hyperlink immediately.
+        s.write("\x1b[1;1H\x1b[2Kplain text without links").unwrap();
+        assert!(link_at(View::Live(&s), 0, 67).is_none());
+
+        // Unsafe javascript: scheme closes any active link and is never clickable.
+        s.write("\x1b[2;1H\x1b]8;;https://safe.test\x07ok\x1b]8;;javascript:alert(1)\x07bad\x1b]8;;\x07")
+            .unwrap();
+        assert_eq!(
+            link_at(View::Live(&s), 1, 0).map(|l| l.target),
+            Some("https://safe.test".into())
+        );
+        assert!(link_at(View::Live(&s), 1, 3).is_none());
+
+        // Oversized OSC 8 id + uri (> 4096 bytes) are rejected at the handler boundary.
+        let huge = format!(
+            "\x1b[3;1H\x1b]8;;https://example.com/{}\x07huge\x1b]8;;\x07",
+            "a".repeat(5000)
+        );
+        s.write(&huge).unwrap();
+        assert!(link_at(View::Live(&s), 2, 1).is_none());
+
+        let huge_id = format!(
+            "\x1b[4;1H\x1b]8;id={};https://example.com\x07hugeid\x1b]8;;\x07",
+            "x".repeat(4100)
+        );
+        s.write(&huge_id).unwrap();
+        assert!(link_at(View::Live(&s), 3, 1).is_none());
+    }
+
+    #[test]
+    fn windows_paths_word_selection_and_msvc_paren_locations_work() {
+        let s = screen_with(
+            "C:\\repo\\src\\main.cpp(42,10): err C:\\Users\\dev\\Makefile \\\\srv\\share\\Makefile C:\\Users\\dev\\ src/a.ts,src/b.ts",
+            120,
+            2,
+        );
+        // Double-click inside a Windows path selects across backslashes.
+        let (a, b) = word_range_at(View::Live(&s), 0, 5);
+        assert_eq!(
+            extract_selection(
+                View::Live(&s),
+                GridSelection {
+                    anchor: a,
+                    end: b,
+                    mode: SelectionMode::Word,
+                }
+            ),
+            "C:\\repo\\src\\main.cpp"
+        );
+
+        // MSVC / MSBuild / tsc file(line,col) keeps comma inside (line,col) from any column.
+        for col in [2u16, 15, 22, 23, 25] {
+            let hit = link_at(View::Live(&s), 0, col).unwrap();
+            assert_eq!(hit.kind, TerminalLinkKind::File);
+            assert_eq!(hit.target, "C:\\repo\\src\\main.cpp");
+            assert_eq!(hit.line, Some(42));
+            assert_eq!(hit.column, Some(10));
+        }
+
+        // Extensionless Windows and UNC file paths are detected.
+        let win_makefile = link_at(View::Live(&s), 0, 42).unwrap();
+        assert_eq!(win_makefile.kind, TerminalLinkKind::File);
+        assert_eq!(win_makefile.target, "C:\\Users\\dev\\Makefile");
+
+        let unc_makefile = link_at(View::Live(&s), 0, 62).unwrap();
+        assert_eq!(unc_makefile.kind, TerminalLinkKind::File);
+        assert_eq!(unc_makefile.target, "\\\\srv\\share\\Makefile");
+
+        // Directory path with trailing backslash is not misclassified as a file.
+        assert!(link_at(View::Live(&s), 0, 82).is_none());
+
+        // Incomplete UNC path missing share segment is rejected.
+        assert!(!looks_like_file_path("\\\\onlyhost"));
+
+        // Ordinary comma-separated paths still split cleanly.
+        let first = link_at(View::Live(&s), 0, 95).unwrap();
+        assert_eq!(first.target, "src/a.ts");
+        let second = link_at(View::Live(&s), 0, 105).unwrap();
+        assert_eq!(second.target, "src/b.ts");
+    }
+}

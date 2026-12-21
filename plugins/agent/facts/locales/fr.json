@@ -99,7 +99,8 @@
     "modality_video": "la vidéo",
     "prompt_modality_partial": "Votre modèle actuel prend en charge nativement {supported}, mais pas {unsupported}.",
     "prompt_modality_text_only": "Votre modèle actuel n'accepte que le texte (pas d'images, d'audio, de vidéo ni de PDF natifs).",
-    "worker_wake": "La dernière exécution (appel {invocation}) de la conversation déléguée « {title} » ({worker}) {outcome, select, completed {s'est terminée} failed {a échoué} other {a été arrêtée}}. Son dernier message et, en cas d'échec, la raison sont joints ci-dessous lorsqu'ils sont présents. Décidez à partir de ces éléments s'il faut informer l'utilisateur ou confier davantage de travail ; ne lisez la conversation avec les outils de lecture de conversation que si vous avez besoin de plus."
+    "worker_wake": "La dernière exécution (appel {invocation}) de la conversation déléguée « {title} » ({worker}) {outcome, select, completed {s'est terminée} failed {a échoué} other {a été arrêtée}}. Son dernier message et, en cas d'échec, la raison sont joints ci-dessous lorsqu'ils sont présents. Décidez à partir de ces éléments s'il faut informer l'utilisateur ou confier davantage de travail ; ne lisez la conversation avec les outils de lecture de conversation que si vous avez besoin de plus.",
+    "room_reply": "Si une Salle te sollicite, réponds dans la Salle avec SessionSend et indique le message dans replyTo. SendUser est réservé à ton utilisateur."
   },
   "discovery": {
     "investigation_focused": "Effectuez une investigation autorisée centrée sur cette piste :",
@@ -145,6 +146,10 @@
     "pause_automation": "Mettre en pause l'automatisation",
     "resume_automation": "Reprendre l'automatisation",
     "delete_automation": "Supprimer l'automatisation",
+    "list_agent_roles": "Lister les rôles d’agent",
+    "read_agent_role": "Lire le rôle d’agent",
+    "save_agent_role": "Enregistrer le rôle d’agent",
+    "delete_agent_role": "Supprimer le rôle d’agent",
     "read_session": "Lire la session",
     "read_file": "Lire le fichier",
     "write_file": "Écrire le fichier",

@@ -259,6 +259,7 @@ pub(crate) struct Boundary {
     revision: u64,
     access: String,
     bot: bool,
+    recall: bool,
     pub(crate) config: Arc<ConfigurationStore>,
     pub(crate) connection_id: String,
     pub(crate) deployment: Uuid,
@@ -272,28 +273,50 @@ impl Boundary {
         Self::open_with(mock, bot, "danger_full_access", None).await
     }
 
+    pub(crate) async fn open_with_recall(mock: MockAiServer) -> Self {
+        Self::open_full(mock, false, "danger_full_access", None, None, false, true).await
+    }
+
     pub(crate) async fn open_with(
         mock: MockAiServer,
         bot: bool,
         access: &str,
         sandbox: Option<SandboxMode>,
     ) -> Self {
-        Self::open_full(mock, bot, access, sandbox, None, false).await
+        Self::open_full(mock, bot, access, sandbox, None, false, false).await
     }
 
     pub(crate) async fn open_with_external(mock: MockAiServer, external: Option<Value>) -> Self {
-        Self::open_full(mock, false, "danger_full_access", None, external, false).await
+        Self::open_full(
+            mock,
+            false,
+            "danger_full_access",
+            None,
+            external,
+            false,
+            false,
+        )
+        .await
     }
 
     pub(crate) async fn open_bot_with_external(
         mock: MockAiServer,
         external: Option<Value>,
     ) -> Self {
-        Self::open_full(mock, true, "danger_full_access", None, external, false).await
+        Self::open_full(
+            mock,
+            true,
+            "danger_full_access",
+            None,
+            external,
+            false,
+            false,
+        )
+        .await
     }
 
     pub(crate) async fn open_with_scheduled_tasks(mock: MockAiServer) -> Self {
-        Self::open_full(mock, false, "danger_full_access", None, None, true).await
+        Self::open_full(mock, false, "danger_full_access", None, None, true, false).await
     }
 
     async fn open_full(
@@ -303,6 +326,7 @@ impl Boundary {
         sandbox: Option<SandboxMode>,
         external: Option<Value>,
         scheduled_tasks: bool,
+        recall: bool,
     ) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let ws_dir = temp.path().join("workspace");
@@ -436,6 +460,7 @@ impl Boundary {
             bot,
             external,
             scheduled_tasks,
+            recall,
         )
         .await;
         Self {
@@ -445,6 +470,7 @@ impl Boundary {
             revision: 1,
             access: access.into(),
             bot,
+            recall,
             config,
             connection_id: connection.connection_id,
             deployment,
@@ -481,6 +507,7 @@ impl Boundary {
         bot: bool,
         external: Option<Value>,
         scheduled_tasks: bool,
+        recall: bool,
     ) -> (Arc<Host>, NativeServices) {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
@@ -561,6 +588,9 @@ impl Boundary {
         }
         if scheduled_tasks {
             values["scheduledTasks"] = json!(true);
+        }
+        if recall {
+            values["recall"] = json!(true);
         }
         if let Some(external) = external {
             values["external"] = external;
@@ -660,6 +690,7 @@ impl Boundary {
             self.bot,
             external,
             false,
+            self.recall,
         )
         .await;
         self.revision += 1;
@@ -686,6 +717,7 @@ impl Boundary {
             self.bot,
             external,
             false,
+            self.recall,
         )
         .await;
         self.revision += 1;

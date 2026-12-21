@@ -210,3 +210,146 @@ fn identity_survives_restart_with_a_canonical_id_and_private_permissions() {
         ));
     }
 }
+
+#[test]
+fn room_invites_authenticate_routes_mode_and_expiry_separately_from_pairing() {
+    use maka_remote_pairing::{
+        RelayGrantScope, RelaySecret,
+        room_invite::{RoomInvite, RoomMode, RoomRelayRoute, RoomRoutes},
+    };
+    use sha2::{Digest, Sha256};
+
+    let host = identity(1);
+    let issue = |routes| {
+        RoomInvite::issue(
+            &host,
+            "room-1".into(),
+            "讨论".into(),
+            "Host".into(),
+            "home_1".into(),
+            RoomMode::ChatOnly,
+            routes,
+            100,
+            99,
+        )
+    };
+    let direct = RoomRoutes {
+        relays: vec![],
+        direct_addrs: vec!["127.0.0.1:1234".parse().unwrap()],
+    };
+    let relays: Vec<RoomRelayRoute> = payload(&host)
+        .relays
+        .into_iter()
+        .map(RoomRelayRoute::from)
+        .collect();
+    let mixed = RoomRoutes {
+        relays: relays.clone(),
+        ..direct.clone()
+    };
+    let relay = RoomRoutes {
+        relays,
+        direct_addrs: vec![],
+    };
+    for routes in [direct, relay.clone(), mixed] {
+        let (invite, uri) = issue(routes).unwrap();
+        let parsed = RoomInvite::parse(&uri, 99).unwrap();
+        assert_eq!(parsed, invite);
+        assert_eq!(parsed.home_peer_id, host.public_key().to_string());
+        assert_eq!(parsed.mode.as_str(), "chat_only");
+        assert_eq!(
+            parsed.secret_hash().as_slice(),
+            Sha256::digest(parsed.redeem_secret.as_bytes()).as_slice()
+        );
+        assert!(!format!("{parsed:?}").contains(&parsed.redeem_secret));
+        assert!(matches!(
+            RoomInvite::parse(&uri, 100),
+            Err(PairingError::Expired)
+        ));
+        assert!(RoomInvite::parse(&format!("{uri}&extra=1"), 99).is_err());
+        assert!(SignedPairingTicket::parse_and_verify_uri(&uri, 99).is_err());
+        let again = issue(parsed.routes).unwrap().0;
+        assert_ne!(again.invite_id, invite.invite_id);
+        assert_ne!(again.redeem_secret, invite.redeem_secret);
+
+        let prefix = "maka://room-invite/v1?payload=";
+        let bytes = URL_SAFE_NO_PAD
+            .decode(uri.strip_prefix(prefix).unwrap())
+            .unwrap();
+        let (signature, payload) = bytes.split_at(64);
+        let mut altered = invite;
+        altered.mode = RoomMode::Collaborate;
+        for forged in [
+            [host.sign_enrollment(payload).as_slice(), payload].concat(),
+            [signature, &serde_json::to_vec(&altered).unwrap()].concat(),
+        ] {
+            assert!(matches!(
+                RoomInvite::parse(&format!("{prefix}{}", URL_SAFE_NO_PAD.encode(forged)), 99),
+                Err(PairingError::Signature)
+            ));
+        }
+    }
+
+    assert!(
+        issue(RoomRoutes {
+            relays: vec![],
+            direct_addrs: vec![]
+        })
+        .is_err()
+    );
+    for invalid in [
+        "127.0.0.1:0",
+        "0.0.0.0:1",
+        "[::]:1",
+        "[::ffff:0.0.0.0]:1",
+        "224.0.0.1:1",
+        "255.255.255.255:1",
+    ] {
+        let mut routes = relay.clone();
+        routes.direct_addrs.push(invalid.parse().unwrap());
+        assert!(issue(routes).is_err(), "{invalid}");
+    }
+    for invalid in [
+        "https://host?token=secret",
+        "https://user:password@host",
+        "https://0.0.0.0",
+        "ws://host",
+    ] {
+        let mut routes = relay.clone();
+        routes.relays[0].endpoint.url = invalid.into();
+        assert!(issue(routes).is_err(), "{invalid}");
+    }
+
+    // Scoped mrg1 grants roundtrip and redact in Debug; raw root secrets are rejected structurally.
+    let secret = RelaySecret::new("room-invite-contract-root-secret").unwrap();
+    let grant = secret
+        .mint_grant(RelayGrantScope::RoomInvite, None, 200)
+        .unwrap();
+    let mut granted = relay.clone();
+    granted.relays[0].relay_grant = Some(grant.clone());
+    let (_signed, uri) = issue(granted.clone()).unwrap();
+    let parsed = RoomInvite::parse(&uri, 99).unwrap();
+    assert_eq!(parsed.routes, granted);
+    assert!(!format!("{:?}", parsed.routes).contains(&grant));
+    assert!(!uri.contains("room-invite-contract-root-secret"));
+
+    let mut raw_secret_route = relay.clone();
+    raw_secret_route.relays[0].relay_grant = Some("room-invite-contract-root-secret".into());
+    assert!(
+        issue(raw_secret_route).is_err(),
+        "raw root secret must be rejected in RoomRelayRoute.relay_grant"
+    );
+
+    let guest_pub = DeviceIdentity::generate().unwrap().public_key();
+    let other_pub = DeviceIdentity::generate().unwrap().public_key();
+    let member_grant = secret
+        .mint_grant(RelayGrantScope::RoomMember, Some(guest_pub), 200)
+        .unwrap();
+    let mut member_routes = relay;
+    member_routes.relays[0].relay_grant = Some(member_grant);
+    assert!(member_routes.validate_member(&guest_pub).is_ok());
+    assert!(member_routes.validate_member(&other_pub).is_err());
+    assert!(member_routes.validate_invite().is_err());
+    assert!(issue(member_routes).is_err());
+    assert!(granted.validate_invite().is_ok());
+    assert!(granted.validate_member(&guest_pub).is_err());
+}

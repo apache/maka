@@ -114,6 +114,8 @@ export interface WorkspaceViewInput {
   sessions(): readonly string[];
   blocked(): boolean;
   directory(sessionId: string): string | undefined;
+  /** When true for a session (e.g. Baka), hide workspace/files/changes/terminals tools in StageLaunchpad. */
+  hideWorkspaceTools?(sessionId: string): boolean;
   prompt?(
     sessionId: string,
     input: { text?: string; quotes?: QuoteRef[]; mode: 'insert' | 'send' },

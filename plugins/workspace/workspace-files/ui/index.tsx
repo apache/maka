@@ -39,6 +39,7 @@ import {
   ResourcePane,
   StageOverlays,
 } from '../../../../products/maka/workbench/app/stage/ResourcePane';
+import { canShowWorkspaceChangesCommand } from '../../../../products/maka/workbench/app/stage/launchpadCore';
 import { createResources } from '../../../../products/maka/workbench/app/stage/resources';
 
 export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
@@ -49,12 +50,16 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     sessions: () => input()?.sessions() ?? [],
     blocked: () => input()?.blocked() ?? true,
     directory: (id) => input()?.directory(id),
+    hideWorkspaceTools: (id) => input()?.hideWorkspaceTools?.(id) ?? false,
     canPrompt: () => input()?.prompt !== undefined,
     selectionAskMode: (id) => input()?.selectionAskMode?.(id) ?? 'draft',
     prompt: (sessionId, action) => input()?.prompt?.(sessionId, action) ?? false,
     report: (reason) => input()?.report(reason),
   });
-  bindStageShortcuts(context.runtime, resources);
+  bindStageShortcuts(context.runtime, resources, {
+    active: () => !(input()?.blocked() ?? true),
+    sessionId: () => resources.sessionId() ?? input()?.sessions()[0] ?? null,
+  });
   const handle: WorkspaceViewHandle = {
     shown: resources.shown,
     fullscreen: resources.fullscreen,
@@ -164,9 +169,24 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
       },
       'show-changes': {
         kind: 'command',
+        enabled(cmdCtx: UiCommandContext) {
+          const sid = cmdCtx.sessionId ?? resources.sessionId();
+          return canShowWorkspaceChangesCommand(
+            sid,
+            input()?.sessions() ?? [],
+            resources.hideWorkspaceTools,
+          );
+        },
         run(cmdCtx: UiCommandContext) {
           const sid = cmdCtx.sessionId ?? resources.sessionId();
-          if (sid && (input()?.sessions() ?? []).includes(sid)) {
+          if (
+            sid &&
+            canShowWorkspaceChangesCommand(
+              sid,
+              input()?.sessions() ?? [],
+              resources.hideWorkspaceTools,
+            )
+          ) {
             resources.openChanges({ sessionId: sid });
           }
         },

@@ -94,7 +94,7 @@ uuid.workspace = true
 yaml-rust2 = { version = "0.13.2", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
 maka-mock-ai.workspace = true

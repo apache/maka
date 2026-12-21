@@ -1,6 +1,6 @@
 // Facades describe native animation operations; frame evaluation, spring
 // physics, keyframes and motion composition remain in the Rust core.
-export function createAnimation(invoke, live, wake, environment) {
+export function createAnimation(invoke, live, wake, environment, afterLayout) {
   const nodes = new WeakMap(), composites = new WeakMap(), derived = new Map(), pending = new Map();
   let nextNode = 2, nextAnimation = 2, nextComposite = 2;
   const allocate = kind => {
@@ -145,13 +145,12 @@ export function createAnimation(invoke, live, wake, environment) {
     if(options.enter!==undefined) motion.play(options.enter,options);
     return motion;
   }
-  const timers = new Set();
   const LayoutAnimation = {
     Types:Object.fromEntries(tables.types.map(name=>[name,name])),Properties:Object.fromEntries(tables.properties.map(name=>[name,name])),Presets:tables.presets,
     create(duration,type="easeInEaseOut",property="opacity") { return {duration,create:{type,property},update:{type},delete:{type,property}}; },
     configureNext(config,onEnd) {
       call(505,[config]);
-      if(typeof onEnd==="function") { const timer=setTimeout(()=>{timers.delete(timer);if(live())onEnd();},config?.duration);timers.add(timer); }
+      if (typeof onEnd === "function") afterLayout(() => { if (live()) onEnd(); });
     },
   };
   for(const name of ["easeInEaseOut","linear","spring"]) LayoutAnimation[name]=onEnd=>LayoutAnimation.configureNext(tables.presets[name],onEnd);
@@ -167,6 +166,6 @@ export function createAnimation(invoke, live, wake, environment) {
       }
       if(failure)throw failure;
     },
-    dispose() { for(const timer of timers)clearTimeout(timer);timers.clear();for(const end of pending.values())end.resolve(end.read?0:{finished:false});pending.clear();derived.clear(); },
+    dispose() { for(const end of pending.values())end.resolve(end.read?0:{finished:false});pending.clear();derived.clear(); },
   };
 }

@@ -195,7 +195,7 @@ export function resolveBotExportMessages(
 ): ExportMessage[] {
   return [
     exportMessageFromBotMessage(message, {
-      botLabel: 'Maka',
+      botLabel: 'Baka',
       conversationTitle,
     }),
   ];

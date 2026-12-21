@@ -1,7 +1,7 @@
 ---
 title: Design Guides
 description: "Product and interaction design guidance for apps built with Native Shell: hierarchy, color and tokens, spacing, density, components, interaction states, overlays, motion, data-heavy views, interface copy, and platform fit."
-order: 29
+order: 90
 group: ui
 ---
 
@@ -545,6 +545,59 @@ All surfaces of the same kind should share one treatment. Give the popup familie
 tokens, the border, `radius` and one shadow) so `Popover`, `Menu`, `ContextMenu` and `Tooltip` do not drift apart.
 When an application invents another anchored surface, reuse that treatment instead of approximating it with unrelated
 border and shadow literals.
+
+### Transparency and materials
+
+A see-through surface must be frosted. A translucent fill alone lets the content under it show through sharp, and its
+letters run into the text on top. Every translucent surface that content passes under (a composer over a timeline, a
+floating toolbar, a pill over a list, a control over a photo) takes a blur of what is behind it: `backdropFilter`
+(`"blur(20px)"`), with `glassEffect` where Liquid Glass is drawn and the blur as its fallback
+([Filters and blending](./styling.md#filters-and-blending)). Plain alpha is for washes inside a surface (hover,
+selection, a tint), never for a surface that content moves under. Where a platform draws no backdrop, the surface
+stays opaque rather than see-through.
+
+A window shows the desktop through a system material (`backdrop`: the AppKit material on macOS; Mica, Mica Alt or
+Acrylic on Windows 11). Set it in `nsh.json` `window` so the window has it from its first frame: Windows only makes a
+window see-through when it is created with a backdrop. Mica tints the window with the wallpaper and suits a long-lived
+main window; Acrylic (`popover`, `hud`) blurs whatever is behind the window and suits an app that wants the desktop to
+show. Linux draws no window material.
+
+- Nothing opaque may lie between the material and the content: no background on the root view, and
+  `contentBackground={false}` on the `NavPage`s that should show it (its default fill is the window's color).
+- Translucent layers multiply. Decide the window's transparency in one layer, the tint over the material, and let the
+  panes above it add only a thin layer of their own, so neighbouring regions read equally see-through. A pane with its
+  own heavy fill over a tinted base looks solid beside a sidebar that is not.
+- A surface that lies directly on the material needs no blur of its own: the material is already blurred.
+- Hover and selection washes on a see-through surface are lighter than on an opaque one; at full strength a selected
+  row reads as a grey slab over the material.
+- Check it with the window active (Windows draws Mica and Acrylic solid in an inactive window), over a busy wallpaper,
+  in both appearances. When a region looks flat, sample its pixels: a neutral grey where the wallpaper's tint should
+  show means an opaque layer is still in the way.
+
+For platform-by-platform Liquid Glass setup (macOS 26+, earlier macOS, iOS, Android, Windows Acrylic, and Linux),
+interactive glass controls, tinting, and macOS window chrome details, see
+[Liquid Glass and macOS-style interfaces](#liquid-glass-and-macos-style-interfaces).
+
+### Scroll edges
+
+A scroll view's edge that no separator parts from what is beside it (a header with no border, a search field above a
+list, a footer row below one) fades its content out over that edge with `fadingEdgeLength`, rather than cutting the
+content off at a hard line. An edge with a hairline needs no fade: the line already marks it.
+
+- Use one fade length across the app, kept short (about 12pt). A long fade is a blurred band, and a screen should have
+  few of them.
+- Fade only the edges that need it: `fadingEdgeLength={{ start: 12 }}` under a borderless header, `{{ end: 12 }}`
+  above a footer, a number for both.
+- Let the element after the fade follow it with no gap: a footer row sits right under the list's fade.
+- Do not build the fade with `maskImage` on the scroll view: a mask covers the scroll indicator too and stays drawn
+  when there is nothing more to scroll. `fadingEdgeLength` fades the content only, and only on an edge with more content
+  beyond it, so the first and last rows read in full at rest without extra padding.
+
+```tsx
+<Scroll fadingEdgeLength={12} style={{ flex: 1 }}>
+  {rows}
+</Scroll>
+```
 
 ### Typography and icons
 
@@ -1562,6 +1615,219 @@ nav_page()
     .child(inbox())
 ```
 
+## Liquid Glass and macOS-style interfaces
+
+Liquid Glass works best when treated as a cross-platform material system rather than a single CSS property. Apple's
+native Liquid Glass draws on macOS 26 and iOS 26 and later; NSH pairs it with a matching glass shader on Android 13+,
+AppKit `NSVisualEffectView` backdrops on earlier macOS, Acrylic/Mica on Windows 11, and crisp opaque surfaces on Linux
+and older mobile OS versions. Build one glass helper in your app's `ui` layer so every screen gets the right material
+for the platform it runs on.
+
+### Cross-platform material strategy
+
+Decide what each platform draws from the window down, and gate fallbacks on OS version—not on a feature flag alone:
+
+| Platform | Window chrome / behind-window glass | Floating surfaces (popovers, composers, sheets, pills) |
+| --- | --- | --- |
+| **macOS 26+** | Transparent window (`transparent: true`) with `glassEffect: "regular"` and calibrated `glassTintColor` + wash, or system `backdrop: "sidebar"` | `glassEffect: "regular"` (or `"regular interactive"` on controls) + `backdropFilter` fallback; light wash on dense lists, bare on floating pills |
+| **macOS 14–15** | Transparent window + `macos={{ backdrop: { material: "underWindowBackground", blending: "behindWindow", state: "active" } }}` under a denser theme wash (~0.75–0.85) | `backdropFilter: "blur(24px) saturate(1.4)"` + tinted wash (`glassEffect` draws nothing before macOS 26) |
+| **iOS 26+** | Native `NavPage` chrome | **Bare native glass**: `glassEffect: "regular"`, `backgroundColor: "transparent"`, `borderWidth: 0`, `boxShadow: "none"` (plus `backdropFilter` fallback) |
+| **iOS < 26** | Native `NavPage` chrome | `backdropFilter: "blur(20px)"` with a light tint on floating composers (~0.25) or near-opaque fill (~0.90) + 1 pt hairline on menus and sheets |
+| **Android 13+ (API 33+)** | Solid or lightly tinted theme surface | `glassEffect` + `glassTintColor` + `backdropFilter` (NSH renders a matching frosted glass material with refracting edge) |
+| **Android < 12 (API < 31)** | Opaque theme surface | **Opaque** fill (no backdrop blur is available) |
+| **Windows 11** | `backdrop: "popover"` (Acrylic) in `nsh.json` `window` or `<Window>` for main windows, `"sidebar"` (Mica Alt) for secondary windows; single-layer tint over it | Keep popups/menus near-opaque (~0.96); inline floating bars over NSH views can use `backdropFilter: "blur(20px)"` with a medium wash |
+| **Linux** | **Opaque** theme surface (no compositor backdrop) | **Opaque** surface with crisp 1 pt hairline and soft shadow |
+
+Key rules that prevent broken translucency across platforms:
+
+- **Open the window ready for material from frame one.** A window's `transparent` flag on macOS and `backdrop` on
+  Windows are fixed when the window opens. If the user can switch between Glass and an opaque Classic mode at runtime,
+  open the window transparent on macOS and with `backdrop: "popover"` (or `"sidebar"`) on Windows, and let Classic mode
+  paint an opaque ground over it—no window recreation needed.
+- **Do not rely on `backdropFilter` alone to blur the desktop on macOS 14–15.** On macOS, `backdropFilter` blurs
+  `withinWindow` only, and `glassEffect` / `glassTintColor` draw nothing before macOS 26. A transparent window with a
+  light wash intended for Liquid Glass will show what is behind the window **sharp and unblurred** on macOS 15. Check
+  `parseInt(platform.version, 10) < 26` and apply an explicit `behindWindow` `macos.backdrop` (`.macos_backdrop(...)` in
+  Rust) only on those older versions. Leave `macos.backdrop` `undefined` (`None`) on macOS 26+, because an explicit
+  backdrop overrides `glassEffect`.
+- **Keep iOS 26+ floating glass bare.** iOS draws a view's `backgroundColor` *over* its glass material. Even a 30–50%
+  fill veils Liquid Glass on floating composers, menus, and sheets. On iOS 26+, set `backgroundColor: "transparent"`,
+  `borderWidth: 0`, and `boxShadow: "none"` on those surfaces and let the material supply its own rim and elevation.
+- **Reproduce the translucent window cleanly on Windows 11.** Use Acrylic (`backdrop: "popover"`) rather than Mica when
+  you want the desktop behind the window to show through—Mica only tints with the wallpaper. Turn off `NavPage`'s
+  `contentBackground={false}` on pages that should expose the material. For popups and overlays over native canvases on
+  Windows, keep the panel near-opaque (~0.96): popup windows and partial redraws over native surfaces do not reliably
+  blur what is behind them and can leave stale-frame ghosts.
+- **Keep Linux and pre-Android 12 opaque.** Never ship a bare 50% translucent background where no blur exists; legible
+  text always wins over translucency.
+
+```tsx tabs
+import { platform, type MacOsBackdrop, type ViewStyle } from "nsh";
+
+const isMac = platform.os === "macos";
+const preLiquidMac = isMac && parseInt(platform.version, 10) < 26;
+const isIosGlass = platform.os === "ios" && parseFloat(platform.version) >= 26;
+const noBlur = platform.os === "linux" || (platform.os === "android" && Number(platform.version) < 31);
+
+/** Behind-window blur fallback on macOS 14–15 only (an explicit backdrop overrides glassEffect on macOS 26+). */
+export function glassWindowBackdrop(): MacOsBackdrop | undefined {
+  return preLiquidMac
+    ? { material: "underWindowBackground", blending: "behindWindow", state: "active" }
+    : undefined;
+}
+
+/** Floating panel or menu surface across Apple Liquid Glass, Windows, Android, and Linux. */
+export function floatingGlassSurface(tint: string, radius: number): ViewStyle {
+  if (isIosGlass) {
+    return {
+      borderRadius: radius,
+      borderCurve: "continuous",
+      borderWidth: 0,
+      backgroundColor: "transparent",
+      boxShadow: "none",
+      glassEffect: "regular",
+      backdropFilter: "blur(20px)",
+    };
+  }
+  if (noBlur || platform.os === "windows") {
+    return { borderRadius: radius, borderCurve: "continuous", backgroundColor: tint };
+  }
+  return {
+    borderRadius: radius,
+    borderCurve: "continuous",
+    glassEffect: "regular",
+    backdropFilter: "blur(24px) saturate(1.6)",
+    backgroundColor: tint, // pass translucent tint token (e.g. ~0.72 alpha on macOS)
+  };
+}
+```
+
+```rust tabs
+use nsh_core::effects::{
+    GlassEffect, MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState,
+};
+use nsh_core::style::BorderCurve;
+
+fn macos_pre_liquid_backdrop(pre_liquid_mac: bool) -> Option<MacOsBackdrop> {
+    if !pre_liquid_mac {
+        return None;
+    }
+    let mut b = MacOsBackdrop::default();
+    b.material = MacOsBackdropMaterial::UnderWindowBackground;
+    b.blending = MacOsBackdropBlending::BehindWindow;
+    b.state = MacOsBackdropState::Active;
+    Some(b)
+}
+
+fn interactive_glass_pill<E: StyleBuilder>(el: E, is_mac_glass: bool) -> E {
+    let el = el.rounded_full().border_curve(BorderCurve::Circular);
+    if is_mac_glass {
+        el.glass_effect(GlassEffect::Regular.interactive())
+            .backdrop_blur(px(24.0))
+    } else {
+        el
+    }
+}
+```
+
+### Where glass belongs: chrome, floating panes, and content
+
+Choose one of two proven desktop compositions rather than making every container translucent:
+
+1. **Glass chrome + opaque work canvas.** Put Liquid Glass on the window ground (sidebar, toolbar, gutters between
+   panes) and floating overlays (command palette, popovers, dialogs, toasts). Keep the primary work surface (editor,
+   terminal, document canvas) **opaque** in its theme's exact background color so text contrast never fights the
+   wallpaper and light themes never wash out.
+2. **Floating clear-glass pane on system material.** Put the window on the system sidebar material (`backdrop: "sidebar"`
+   on macOS, `"popover"` Acrylic on Windows) and float the primary content pane inset from the window edges with
+   `glassEffect: "clear"` and `backgroundColor: "transparent"` on macOS, marked by a faint hairline rim and **no drop
+   shadow** (a shadow under a large translucent pane both reads as a smudge and forces extra mask redraws while resizing).
+   On Windows, give the window tint one strong layer and let the inset pane add only a thin wash (~0.25–0.30 alpha)—or
+   match the window and pane opacity—so the sidebar and content read as one continuous sheet of glass rather than two
+   competing greys.
+
+Keep glass to **one layer per region**:
+
+- **Never stack `glassEffect` inside `glassEffect`.** Do not put a glass sidebar inside a glass window root, or a glass
+  active tab inside a glass tab strip. Nested glass doubles tinting, muddies vibrancy, and collides two specular rims.
+- **Part adjacent glass regions with a two-line bevel divider.** In split windows where two sibling regions each carry
+  glass (such as a Settings sidebar next to a detail canvas), separate them with a 1 px specular highlight next to a
+  1 px dark hairline (for example, `rgba(255,255,255,0.10)` beside `rgba(0,0,0,0.50)` in dark mode, and
+  `rgba(0,0,0,0.09)` beside `rgba(255,255,255,0.85)` in light mode) instead of heavy borders or nested boxes.
+
+### Tinting, curves, interactive pills, and overlays
+
+Small calibration mistakes are what make Liquid Glass look either muddy or unreadable:
+
+- **Calibrate light and dark glass separately.** Light Liquid Glass needs a gentle `glassTintColor` (~0.25–0.30 alpha)
+  and an airy, brightened wash (mixing the chrome token toward white) so it stays luminous rather than turning beige or
+  grey. Dark Liquid Glass takes a stronger `glassTintColor` (~0.55–0.65) and denser wash (~0.55–0.66) so bright
+  wallpaper highlights diffuse cleanly behind sidebar labels while ambient depth remains. When an app offers a "tint
+  with theme" toggle, fall back to neutral white/black tint and wash when off.
+- **Do not dim light panes by mixing black.** Darkening an inactive light pane by mixing black turns warm or tinted
+  light themes muddy grey. Keep inactive light panes on their clean theme background and signal focus through dimmed
+  headers, content, or edge contrast instead.
+- **Never smother interactive Liquid Glass controls.** Use `glassEffect: "regular interactive"`
+  (`GlassEffect::Regular.interactive()`) for active sidebar/toolbar tabs, back/forward navigation capsules, active
+  segmented-control pills, and floating toolbar buttons. Do **not** paint an opaque `backgroundColor`, solid `border`,
+  or heavy `boxShadow` on top of them—they block Liquid Glass's lensing, specular rim, and pointer highlight. Apply at
+  most a faint `glassTintColor` (~0.06 white in dark mode, ~0.22 in light) and let the material draw its own edge. When
+  switching a tab or pill from bordered (unselected or Classic) to borderless glass (selected), add the 1 pt border
+  width into its horizontal padding so icons and labels never shift by a pixel.
+- **Keep corners on one curve.** Use `borderCurve: "continuous"` (`.border_curve(BorderCurve::Continuous)`,
+  `corner-squircle`) on cards, menus, dialogs, and sheets, and `borderCurve: "circular"` on capsules and pills so the
+  glass material, tint fill, hairline, and clipping mask match identically. Give rows inside a glass popup concentric
+  radii (`outerRadius − padding`).
+- **Lighten hover, pressed, and shadow treatments on glass.** Solid opaque hover tokens look like flat patches pasted
+  onto glass. Switch hover and pressed fills on glass to low-alpha foreground washes (and scale highlights to ~0.6× on
+  Windows Acrylic) so the material stays visible beneath them. On floating glass panels, drop the solid border and
+  multi-layer drop shadow in favor of a single hairline shadow (`0 0 0 0.5px rgba(0,0,0,0.16)`) and a soft lift; heavy
+  shadows show through translucent glass as dark smudges.
+- **Handle inactive windows intentionally.** When a desktop window loses focus (`window.state()?.focused === false`),
+  painting the glass ground opaque in the theme's chrome color keeps background windows calm and legible instead of
+  letting unrelated desktop clutter bleed through inactive chrome.
+- **Keep floating overlays legible over busy content.** Give dense lists and dialogs a stronger wash (~0.72 alpha on
+  macOS) and brief toasts a clearer wash (~0.48) with a subtle specular edge. Behind modal dialogs over dense text or
+  terminals, dim the underlying content or scrim so background letters do not read through the dialog. On macOS 26+
+  under Glass, compact confirmation alerts fit a softly rounded glass card (~22 pt radius) with the symbol above
+  left-aligned text and equal-width full-row capsule buttons rather than a separate shaded footer bar.
+
+### macOS window geometry, settings, and controls
+
+Native polish on macOS comes from geometry and window behavior as much as from materials:
+
+- **Place traffic lights optically with `controlsOffset`.** AppKit places its 14 × 14 pt traffic lights 9 pt from the
+  window's left edge, tuned for a 32 pt system bar. On a taller custom hidden title bar (40–52 pt), vertical centering
+  leaves a 13–19 pt top gap while the left gap stays at 9 pt, which looks lopsided. Set
+  `titleBar: { style: "hidden", height, controlsOffset: { x, y } }` (`TitleBarOptions.controls_offset` in Rust) so `x`
+  matches the top gap `(height - 14) / 2`—or aligns cleanly with the sidebar rows' icon spine. On Windows, when an inset
+  floating card sits in the top-right corner, pass `controlsOffset: { x: inset, y: inset }` so the system caption
+  buttons' hover fill stays inside the card. When traffic lights sit over a top-left content pane's header (for example
+  when the sidebar is hidden or on the right), reserve a clear leading inset past the zoom button and keep free header
+  space draggable (`desktop={{ windowDrag: true }}` / `.window_drag(true)`) while marking interactive titles and
+  buttons `windowDrag: false`.
+- **Wire Dock reopen and secondary-window focus.** On macOS, closing the last window leaves the app running in the Dock.
+  Always register `Application.on("reopen", ...)` (`on_reopen` in Rust) so clicking the Dock icon focuses an existing
+  window (raising it from minimization) or reopens the main window. Opening a secondary window (Settings, Diagnostics)
+  that is already open must call `Window.get(id)?.focus()` and keep its current page unless a specific page was
+  requested, rather than opening a duplicate or doing nothing. Clamp secondary windows inside
+  `window.state()?.display?.visibleBounds` on open so a parent-centered window never hangs off a smaller display.
+- **Use macOS inset-grouped Settings windows.** Open Settings in a dedicated secondary window (`parent="main"`,
+  `defaultPosition="parentCenter"`, `closeOnEscape`): a narrow navigation sidebar (~214 pt) with a recessed capsule
+  search field and grouped rows carrying compact rounded-square category icons beside a detail area with a back/forward
+  navigation pill (`NavPill`) in its title bar and a centered inset-grouped form canvas (~560–600 pt max width, grouped
+  cards separated by inset 1 px hairlines, muted footnotes below cards). When one `Scroll` hosts multiple Settings
+  pages, call `scroll.scrollTo({ y: 0, animated: false })` whenever the active page changes so switching from a scrolled
+  page never opens the next page halfway down.
+- **Keep desktop pop-ups, narrow sidebars, and shortcut recording tidy.** For trailing pop-up `Select` controls in form
+  rows, pass `cover={false}`, `placement="bottom"`, and `align="end"` with vertically centered menu rows so menus wider
+  than their trigger drop inside the card rather than past its right edge. In a resizable sidebar, progressively hide
+  secondary title-bar icons as width narrows instead of clipping the primary action (`+`), and keep the inner content at
+  its full width sliding off the outer edge when collapsing rather than squashing rows. While a Settings shortcut
+  recorder is active, temporarily omit shortcuts from `Menu.setApplicationMenu` so recorded keys reach the recorder
+  instead of triggering the menu bar, and deduplicate shortcuts by platform key identity (`Super+W` and `⌘W`) so the
+  menu bar and `keymap` always agree.
+
 ## Guidance for AI-generated interfaces
 
 An AI changing an NSH interface should first inspect the nearest feature, the app's components and theme tokens, and
@@ -1731,9 +1997,22 @@ report each group as passed or as what was fixed. A group not checked is not pas
 - [ ] Desktop and web share one design; mobile follows iOS / Android sizes and navigation (44pt / 48dp targets,
   sheets, back); TUI works by keyboard on whole cells in 16 colors.
 - [ ] Desktop windows draw their own title bar in the app's theme (hidden system bar, controls' room from
-  `titleBar()`, drag region kept); no OS-colored strip above the app.
+  `titleBar()`, optical `controlsOffset` on taller macOS bars or inset Windows cards, drag region kept); no OS-colored
+  strip above the app.
 - [ ] On macOS the app sets its own application menu: app menu with Settings… and Quit, Edit, View, the app's own
-  menus, Window and Help; every `keymap` command appears there with its shortcut and enabled state.
+  menus, Window and Help; every `keymap` command appears there with its shortcut and enabled state, and `reopen`
+  restores or focuses the main window while already-open secondary windows focus in place.
+
+**Liquid Glass and translucent surfaces** (when the app uses glass or window materials)
+- [ ] Window `transparent` (macOS) / `backdrop` (Windows) is configured at creation; no opaque fill or default
+  `NavPage` `contentBackground` sits between the material and content.
+- [ ] Glass is single-layer per region (no `glassEffect` nested inside `glassEffect`); interactive glass controls
+  (`"regular interactive"`) have no opaque fill, solid border, or heavy drop shadow smothering them.
+- [ ] Fallbacks verified per platform: `behindWindow` `macos.backdrop` on macOS 14–15 (unset on macOS 26+), bare glass
+  on iOS 26+ with blur fallback on earlier iOS, near-opaque popups on Windows, and opaque surfaces on Linux and
+  Android < 12.
+- [ ] Checked active and inactive, in light and dark, over a busy wallpaper; primary reading/editing content remains
+  legible and hover/selected washes stay translucent rather than flat grey slabs.
 
 **Platforms and states of content**
 - [ ] Empty, loading, error and long-content states designed, not left blank.

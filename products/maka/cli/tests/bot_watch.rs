@@ -23,7 +23,10 @@
 use crate::host_support as host;
 use host::{Host, Sandbox};
 use maka_capabilities::call::Attachments;
-use maka_host_runtime::application::{host::Client, transport::Reply};
+use maka_host_runtime::application::{
+    host::{Client, LocalCall},
+    transport::Reply,
+};
 use maka_mock_ai::{
     ControlPlaneConfig, FinishReason, MockAiBuilder, MockAiServer, ModelEntry, NormalizedRequest,
     NormalizedRole, Protocol, TurnContext, TurnPlan, Usage,
@@ -67,7 +70,7 @@ impl maka_capabilities::call::ReadResource for FixtureKey {
     }
 }
 
-async fn call(
+pub(super) async fn call(
     client: &Client,
     endpoint: &str,
     method: &str,
@@ -245,7 +248,7 @@ async fn wait_worker(client: &Client, bot: &str, state: &MockState) -> String {
     panic!("the Bot never created a worker: {session}");
 }
 
-async fn wait_completed(client: &Client, session: &str, message_id: &Value) {
+pub(super) async fn wait_completed(client: &Client, session: &str, message_id: &Value) {
     let target = json!({"kind":"message","messageId":message_id});
     for _ in 0..1500 {
         let work = call(
@@ -268,7 +271,7 @@ async fn wait_completed(client: &Client, session: &str, message_id: &Value) {
     panic!("Run for {session} never completed");
 }
 
-async fn save_connection(client: &Client, base: &str) -> Value {
+pub(super) async fn save_connection(client: &Client, base: &str) -> Value {
     let catalog = call(
         client,
         "settings",
@@ -326,6 +329,78 @@ async fn save_connection(client: &Client, base: &str) -> Value {
     .await;
     assert_eq!(saved["kind"], "saved");
     connection
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_head_tracks_only_the_live_registered_session() {
+    async fn next_head(watch: &mut LocalCall) -> Value {
+        let reply = tokio::time::timeout(Duration::from_secs(10), watch.pull())
+            .await
+            .expect("Bot lifecycle change did not reach watchBotOutbox")
+            .unwrap();
+        let Reply::Item { value } = reply else {
+            panic!("unexpected Bot subscription reply: {reply:?}");
+        };
+        value
+    }
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let mut watch = client
+        .call(
+            "agent",
+            "watchBotOutbox".into(),
+            json!({"limit": 0}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    watch.start().await.unwrap();
+    assert!(matches!(watch.receive().await.unwrap(), Reply::Subscribed));
+    assert_eq!(next_head(&mut watch).await["activeSessionId"], Value::Null);
+
+    let agent = |method, input| call(&client, "agent", method, input, Attachments::new());
+    let mut previous = Value::Null;
+    for action in ["archive", "remove"] {
+        let opened = agent("openBot", json!({})).await;
+        assert_eq!(opened["created"], true, "{opened}");
+        let id = &opened["sessionId"];
+        assert_ne!(id, &previous);
+        let head = next_head(&mut watch).await;
+        assert_eq!(head["sessionId"], *id);
+        assert_eq!(head["activeSessionId"], *id);
+        let existing = agent("openBot", json!({})).await;
+        assert_eq!(existing["sessionId"], *id);
+        assert_eq!(existing["created"], false);
+
+        let observed = agent("sessionRead", json!({"sessionId": id})).await;
+        let changed = agent("changeSession", json!({
+            "sessionId": id, "action": action, "expectedRevision": observed["session"]["revision"]
+        })).await;
+        assert_eq!(
+            changed["kind"],
+            if action == "archive" {
+                "changed"
+            } else {
+                "removed"
+            },
+            "{changed}"
+        );
+        let head = next_head(&mut watch).await;
+        assert_eq!(head["sessionId"], *id);
+        assert_eq!(head["activeSessionId"], Value::Null);
+        previous = id.clone();
+    }
+    let replacement = agent("openBot", json!({})).await;
+    assert_eq!(replacement["created"], true, "{replacement}");
+    assert_ne!(replacement["sessionId"], previous);
+    assert_eq!(
+        next_head(&mut watch).await["activeSessionId"],
+        replacement["sessionId"]
+    );
+    watch.close().await.unwrap();
+    host.cleanup().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2077,7 +2152,7 @@ async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
                 .unwrap();
         }
     }
-    drop(store);
+    store.close().await.unwrap();
 
     let catalog_rev_before: i64;
     {
@@ -2180,7 +2255,7 @@ async fn migration_v87_archives_quiescent_former_bot_descendants_in_place() {
     let upgraded = maka_event_log::RootStore::open(root.clone(), &all_migrations)
         .await
         .unwrap();
-    drop(upgraded);
+    upgraded.close().await.unwrap();
 
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let state_of = |id: &str| -> (i64, i64) {
@@ -2810,7 +2885,12 @@ fn tiny_wav_bytes() -> Vec<u8> {
     out
 }
 
-async fn upload_bytes(client: &Client, session: &str, name: &str, bytes: Vec<u8>) -> String {
+pub(super) async fn upload_bytes(
+    client: &Client,
+    session: &str,
+    name: &str,
+    bytes: Vec<u8>,
+) -> String {
     let digest = maka_agent_facts::artifact::content_digest(&bytes);
     let len = bytes.len();
     let payload: Arc<dyn maka_capabilities::call::ReadResource> =
@@ -3485,6 +3565,644 @@ async fn bot_send_user_delivers_projected_worker_attachments_and_attachment_only
     );
     assert_eq!(img_chunk["mimeType"], "image/png");
     assert_eq!(img_chunk["totalBytes"], PNG_1X1_BYTES.len());
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
+    let room_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let room_for_mock = room_slot.clone();
+
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let last_user = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == NormalizedRole::User)
+                .map(|m| m.text.as_str())
+                .unwrap_or("");
+            let has_tool = |id: &str| {
+                request.messages.iter().any(|m| {
+                    m.role == NormalizedRole::Tool && m.tool_call_id.as_deref() == Some(id)
+                })
+            };
+            if last_user.contains("Room ping to ordinary session") {
+                return TurnPlan::new()
+                    .with_response_id("ord-room-done")
+                    .push_text("Done replying in room.")
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::Stop);
+            }
+            if last_user.contains("Room ping causing failure") {
+                return TurnPlan::http_error(maka_mock_ai::HttpErrorSpec::new(
+                    400,
+                    "invalid_request_error",
+                    "room model failed",
+                ));
+            }
+            if last_user.contains("Direct question 1") {
+                if !has_tool("direct1-send") {
+                    return TurnPlan::new()
+                        .with_response_id("direct1-send")
+                        .push_tool_call(
+                            "direct1-send",
+                            "SendUser",
+                            json!({
+                                "messageId": "direct-reply-1",
+                                "messages": [{ "text": "Answer 1" }]
+                            }),
+                        )
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                if !has_tool("direct1-sleep") {
+                    return TurnPlan::new()
+                        .with_response_id("direct1-sleep")
+                        .push_tool_call("direct1-sleep", "sleep", json!({}))
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                return TurnPlan::new()
+                    .with_response_id("direct1-done")
+                    .push_text("done")
+                    .with_usage(Usage::new(5, 2))
+                    .finish(FinishReason::Stop);
+            }
+            if last_user.contains("Direct quiet note") {
+                if !has_tool("direct2-sleep") {
+                    return TurnPlan::new()
+                        .with_response_id("direct2-sleep")
+                        .push_tool_call("direct2-sleep", "sleep", json!({}))
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                return TurnPlan::new()
+                    .with_response_id("direct2-done")
+                    .push_text("done")
+                    .with_usage(Usage::new(5, 2))
+                    .finish(FinishReason::Stop);
+            }
+            if last_user.contains("Room alert requiring SendUser") {
+                if !has_tool("esc-send") {
+                    return TurnPlan::new()
+                        .with_response_id("esc-send")
+                        .push_tool_call(
+                            "esc-send",
+                            "SendUser",
+                            json!({
+                                "messageId": "room-escalation",
+                                "messages": [{ "text": "Escalated from room" }]
+                            }),
+                        )
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                return TurnPlan::new()
+                    .with_response_id("esc-done")
+                    .push_text("done")
+                    .with_usage(Usage::new(5, 2))
+                    .finish(FinishReason::Stop);
+            }
+            if last_user.contains("Direct member question") {
+                return TurnPlan::new()
+                    .with_response_id("ord-direct")
+                    .push_text("Direct member answer")
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::Stop);
+            }
+            if let Some(index) = [1, 2, 3]
+                .into_iter()
+                .find(|i| last_user.contains(&format!("Room ping {i}")))
+            {
+                let room_id = room_for_mock.lock().unwrap().clone().unwrap();
+                let call_id = format!("call-room-reply-{index}");
+                if !has_tool(&call_id) {
+                    return TurnPlan::new()
+                        .with_response_id(format!("room-send-{index}"))
+                        .push_tool_call(
+                            call_id,
+                            "SessionSend",
+                            json!({"sessionId": room_id, "message": format!("Room reply {index}")}),
+                        )
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                return TurnPlan::new()
+                    .with_response_id(format!("room-sleep-{index}"))
+                    .push_tool_call(format!("room-sleep-{index}"), "sleep", json!({}))
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::ToolCalls);
+            }
+            panic!("unexpected request in bot_chat_history test: {last_user}");
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let workspace = sandbox.home.join("workspace");
+    tokio::fs::create_dir_all(&workspace).await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &server.base_url()).await;
+    let backend = json!({
+        "kind": "model",
+        "connectionId": connection,
+        "modelId": "gpt-4.1"
+    });
+
+    let bot = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({"title": "Bot chat skip room regression"}),
+        Attachments::new(),
+    )
+    .await;
+    let bot_id = bot["sessionId"]
+        .as_str()
+        .expect("Bot sessionId")
+        .to_string();
+    let selected = call(
+        &client,
+        "agent",
+        "selectBackend",
+        json!({"sessionId": bot_id, "backend": backend}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(selected["kind"], "committed", "{selected}");
+
+    // Direct turn 1: user message -> SendUser -> sleep.
+    let direct1 = call(
+        &client,
+        "agent",
+        "send",
+        json!({"sessionId": bot_id, "message": "Direct question 1", "backend": backend}),
+        Attachments::new(),
+    )
+    .await;
+    wait_completed(&client, &bot_id, &direct1["messageId"]).await;
+
+    // Direct turn 2: user message -> sleep only (quiet turn).
+    let direct2 = call(
+        &client,
+        "agent",
+        "send",
+        json!({"sessionId": bot_id, "message": "Direct quiet note", "backend": backend}),
+        Attachments::new(),
+    )
+    .await;
+    wait_completed(&client, &bot_id, &direct2["messageId"]).await;
+
+    // Create a Room with Bot as a member and run 3 Room turns at the tail of Bot's log.
+    let room = call(
+        &client,
+        "agent",
+        "create",
+        json!({
+            "kind": "room",
+            "title": "Team room",
+            "labels": [],
+            "workspace": {"kind": "directory", "path": workspace}
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let room_id = room["session"]["id"].as_str().expect("Room id").to_string();
+    *room_slot.lock().unwrap() = Some(room_id.clone());
+    let added = call(
+        &client,
+        "agent",
+        "roomManage",
+        json!({
+            "sessionId": room_id,
+            "action": {"kind": "add_members", "memberSessionIds": [bot_id]}
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(added["kind"], "members_added", "{added}");
+
+    for index in 1..=3 {
+        let posted = call(
+            &client,
+            "agent",
+            "send",
+            json!({
+                "sessionId": room_id,
+                "message": format!("Room ping {index}"),
+                "mentions": [bot_id]
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(posted["deliveries"][0]["kind"], "accepted", "{posted}");
+        wait_completed(&client, &bot_id, &posted["deliveries"][0]["messageId"]).await;
+    }
+
+    // Opening Bot Chat from tail must skip all 3 Room turns in one page and fold direct turns.
+    let page = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": bot_id,
+            "position": {"kind": "tail"},
+            "view": "chat",
+            "includeThinking": true
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let chunks = page["chunks"].as_array().expect("chunks");
+    assert_eq!(
+        chunks.len(),
+        4,
+        "expected 2 direct Bot turns (user + folded WorkGroup each), got: {page}"
+    );
+    assert_eq!(chunks[0]["role"], "user");
+    assert_eq!(chunks[0]["text"], "Direct question 1");
+    assert_eq!(chunks[1]["work"]["tools"], 2, "{page}");
+    assert_eq!(chunks[1]["work"]["slept"], true, "{page}");
+    assert_eq!(chunks[2]["role"], "user");
+    assert_eq!(chunks[2]["text"], "Direct quiet note");
+    assert_eq!(chunks[3]["work"]["tools"], 1, "{page}");
+    assert_eq!(chunks[3]["work"]["slept"], true, "{page}");
+    assert!(page["before"].is_null(), "before should be null: {page}");
+    assert!(
+        page["after"].is_null(),
+        "after should skip trailing room turns: {page}"
+    );
+
+    // Expanding a folded direct turn on demand still returns its work via view=turn.
+    let turn_page = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": bot_id,
+            "through": page["through"],
+            "position": {"kind": "row", "position": chunks[0]["position"], "field": "body"},
+            "view": "turn",
+            "includeThinking": true
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let turn_chunks = turn_page["chunks"].as_array().expect("turn chunks");
+    assert!(
+        turn_chunks.iter().any(|chunk| chunk["work"].is_object()),
+        "expanded Bot turn should expose folded work group: {turn_page}"
+    );
+
+    // Trajectory (view=conversation) still exposes Room rows and raw tool rows.
+    let raw = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": bot_id,
+            "position": {"kind": "tail"},
+            "view": "conversation",
+            "includeThinking": true
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert!(
+        raw["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|chunk| chunk["role"] == "tool_call" || chunk["origin"]["kind"] == "room"),
+        "conversation view should keep full raw history: {raw}"
+    );
+
+    // A Room turn that explicitly invokes SendUser retains its opening user row anchor.
+    let escalated = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": room_id,
+            "message": "Room alert requiring SendUser",
+            "mentions": [bot_id]
+        }),
+        Attachments::new(),
+    )
+    .await;
+    wait_completed(&client, &bot_id, &escalated["deliveries"][0]["messageId"]).await;
+
+    let after_escalation = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": bot_id,
+            "position": {"kind": "tail"},
+            "view": "chat",
+            "includeThinking": true
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let chunks = after_escalation["chunks"].as_array().expect("chunks");
+    assert_eq!(
+        chunks.len(),
+        5,
+        "expected 2 direct turns (4 chunks) + 1 SendUser room WorkGroup: {after_escalation}"
+    );
+    assert!(
+        chunks[4]["origin"].is_null(),
+        "completed SendUser room turn should fold away raw room user envelope: {after_escalation}"
+    );
+    assert!(
+        chunks[4]["work"].is_object() || chunks[4]["foldedWork"].is_object(),
+        "completed SendUser room turn should retain its folded turn anchor: {after_escalation}"
+    );
+
+    // A failed Room-only turn without SendUser must not leak an orphaned failure row into Bot Chat.
+    let failed_room = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": room_id,
+            "message": "Room ping causing failure",
+            "mentions": [bot_id]
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        failed_room["deliveries"][0]["kind"], "accepted",
+        "{failed_room}"
+    );
+    let failed_target = json!({
+        "kind": "message",
+        "messageId": failed_room["deliveries"][0]["messageId"]
+    });
+    let mut saw_failed = false;
+    for _ in 0..600 {
+        let work = call(
+            &client,
+            "agent",
+            "work",
+            json!({"sessionId": bot_id, "target": failed_target}),
+            Attachments::new(),
+        )
+        .await;
+        if work["kind"] == "delivered" && work["execution"]["state"]["kind"] == "failed" {
+            saw_failed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_failed,
+        "expected failed Room turn to reach failed terminal state"
+    );
+    let after_failed_room = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": bot_id,
+            "position": {"kind": "tail"},
+            "view": "chat",
+            "includeThinking": true
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let after_failed_chunks = after_failed_room["chunks"].as_array().expect("chunks");
+    assert_eq!(
+        after_failed_chunks.len(),
+        5,
+        "failed Room-only turn must not leak failure rows into Bot Chat: {after_failed_room}"
+    );
+    assert!(
+        !after_failed_chunks
+            .iter()
+            .any(|chunk| chunk["role"] == "failure"),
+        "no orphaned failure chunk should appear in Bot Chat: {after_failed_room}"
+    );
+    assert!(
+        after_failed_room["after"].is_null(),
+        "after should skip trailing failed room turn: {after_failed_room}"
+    );
+    let raw_after_failed = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": bot_id,
+            "position": {"kind": "tail"},
+            "view": "conversation",
+            "includeThinking": true
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert!(
+        raw_after_failed["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|chunk| chunk["role"] == "failure"),
+        "conversation/Trajectory view should retain failed Room turn: {raw_after_failed}"
+    );
+
+    // Every Bot Chat landmark returned by historyLandmarks (excluding Room-only reply landmarks)
+    // must resolve cleanly via Position::Row under view="chat".
+    let marks = call(
+        &client,
+        "agent",
+        "historyLandmarks",
+        json!({
+            "sessionId": bot_id,
+            "through": after_failed_room["through"]
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let landmark_items = marks["landmarks"].as_array().expect("landmarks");
+    let visible_bot_landmarks: Vec<&Value> = landmark_items
+        .iter()
+        .filter(|mark| mark["roomReply"].is_null())
+        .collect();
+    assert_eq!(
+        visible_bot_landmarks.len(),
+        3,
+        "expected 2 direct turns + 1 SendUser room turn in visible Bot landmarks: {marks}"
+    );
+    for mark in visible_bot_landmarks {
+        let jumped = call(
+            &client,
+            "agent",
+            "history",
+            json!({
+                "sessionId": bot_id,
+                "through": marks["through"],
+                "position": {
+                    "kind": "row",
+                    "position": mark["position"],
+                    "field": "body"
+                },
+                "view": "chat",
+                "includeThinking": true
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert!(
+            jumped["chunks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|chunk| chunk["turnId"] == mark["turnId"]),
+            "landmark {mark} must resolve cleanly in Bot view=chat: {jumped}"
+        );
+    }
+
+    // Ordinary member sessions @mentioned in a Room also skip Room-only turns in Chat view
+    // while keeping them inspectable in Conversation/Trajectory view.
+    let ordinary = call(
+        &client,
+        "agent",
+        "create",
+        json!({
+            "title": "Ordinary room member",
+            "automaticTitle": false,
+            "labels": [],
+            "workspace": {"kind": "directory", "path": workspace},
+            "backend": backend
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let member_id = ordinary["session"]["id"]
+        .as_str()
+        .expect("ordinary member id")
+        .to_string();
+    let member_selected = call(
+        &client,
+        "agent",
+        "selectBackend",
+        json!({"sessionId": member_id, "backend": backend}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(member_selected["kind"], "committed", "{member_selected}");
+    let direct_member = call(
+        &client,
+        "agent",
+        "send",
+        json!({"sessionId": member_id, "message": "Direct member question", "backend": backend}),
+        Attachments::new(),
+    )
+    .await;
+    wait_completed(&client, &member_id, &direct_member["messageId"]).await;
+
+    let added_member = call(
+        &client,
+        "agent",
+        "roomManage",
+        json!({
+            "sessionId": room_id,
+            "action": {"kind": "add_members", "memberSessionIds": [member_id]}
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(added_member["kind"], "members_added", "{added_member}");
+    let member_room_post = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": room_id,
+            "message": "Room ping to ordinary session",
+            "mentions": [member_id]
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(
+        member_room_post["deliveries"][0]["kind"], "accepted",
+        "{member_room_post}"
+    );
+    wait_completed(
+        &client,
+        &member_id,
+        &member_room_post["deliveries"][0]["messageId"],
+    )
+    .await;
+
+    let member_chat = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": member_id,
+            "position": {"kind": "tail"},
+            "view": "chat",
+            "includeThinking": true
+        }),
+        Attachments::new(),
+    )
+    .await;
+    let member_chunks = member_chat["chunks"]
+        .as_array()
+        .expect("member chat chunks");
+    assert_eq!(
+        member_chunks.len(),
+        2,
+        "ordinary Chat should skip trailing Room-only turn: {member_chat}"
+    );
+    assert_eq!(member_chunks[0]["role"], "user");
+    assert_eq!(member_chunks[0]["text"], "Direct member question");
+    assert_eq!(member_chunks[1]["role"], "assistant");
+    assert_eq!(member_chunks[1]["text"], "Direct member answer");
+    assert!(
+        member_chat["before"].is_null(),
+        "before should be null: {member_chat}"
+    );
+    assert!(
+        member_chat["after"].is_null(),
+        "after should skip trailing room turn: {member_chat}"
+    );
+
+    let member_raw = call(
+        &client,
+        "agent",
+        "history",
+        json!({
+            "sessionId": member_id,
+            "position": {"kind": "tail"},
+            "view": "conversation",
+            "includeThinking": true
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert!(
+        member_raw["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|chunk| chunk["origin"]["kind"] == "room"),
+        "ordinary Trajectory view should retain Room turns: {member_raw}"
+    );
 
     server.assert_no_panics();
     host.cleanup().await.unwrap();

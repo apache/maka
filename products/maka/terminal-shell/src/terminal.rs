@@ -290,9 +290,12 @@ pub(crate) fn run(
         activation.clear();
         driver.unpark();
     });
-    config.context = config.context.with(maka_workbench::Foreground(
-        presentation.activation.subscribe(),
-    ));
+    config.context = config
+        .context
+        .with(maka_workbench::Foreground(
+            presentation.activation.subscribe(),
+        ))
+        .with(maka_workbench::TerminalPastePaths);
     let setup = prepare_setup(&presentation, size, mode)?;
     output.submit([setup])?;
     let mut input = None;

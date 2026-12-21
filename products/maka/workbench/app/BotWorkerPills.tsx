@@ -225,9 +225,9 @@ export function BotWorkerPills(props: {
   const barLabel = () => {
     const hasPinned = pinned().length > 0;
     const hasWorkers = props.workers().length > 0;
-    if (hasPinned && hasWorkers) return tr('Bot shortcuts and active tasks');
+    if (hasPinned && hasWorkers) return tr('Baka shortcuts and active tasks');
     if (hasPinned) return tr('Pinned prompt shortcuts');
-    return tr('Active bot tasks');
+    return tr('Active Baka tasks');
   };
 
   const hiddenCount = () => Math.max(0, props.workers().length - DEFAULT_VISIBLE_WORKER_PILLS);
@@ -243,7 +243,7 @@ export function BotWorkerPills(props: {
           flexWrap: 'wrap',
           alignItems: 'center',
           gap: 6,
-          paddingHorizontal: platform.idiom === 'terminal' ? 0 : 4,
+          paddingHorizontal: 0,
           paddingBottom: 8,
           flexShrink: 0,
         }}
@@ -374,16 +374,16 @@ export function BotWorkerPills(props: {
                   }
                 }}
                 style={{
-                  height: platform.idiom === 'terminal' ? undefined : 26,
-                  paddingHorizontal: platform.idiom === 'terminal' ? 6 : 9,
+                  height: platform.idiom === 'terminal' ? undefined : 28,
+                  paddingHorizontal: platform.idiom === 'terminal' ? 6 : 10,
                   paddingVertical: platform.idiom === 'terminal' ? 2 : 0,
                   borderRadius: radius(platform.idiom === 'terminal' ? 6 : PILL),
                   backgroundColor: C.cardRaised,
                   borderWidth: lineWidth(),
-                  borderColor: sendBlocked() ? C.lineSoft : C.line,
+                  borderColor: platform.idiom === 'terminal' ? C.line : C.lineSoft,
                   flexDirection: 'row',
                   alignItems: 'center',
-                  gap: 5,
+                  gap: 6,
                   maxWidth: 220,
                   flexShrink: 1,
                   minWidth: 0,
@@ -541,8 +541,8 @@ export function BotWorkerPills(props: {
                   clearSuppressedPress(id);
                 }}
                 style={{
-                  height: platform.idiom === 'terminal' ? undefined : 26,
-                  paddingHorizontal: platform.idiom === 'terminal' ? 6 : 9,
+                  height: platform.idiom === 'terminal' ? undefined : 28,
+                  paddingHorizontal: platform.idiom === 'terminal' ? 6 : 10,
                   paddingVertical: platform.idiom === 'terminal' ? 2 : 0,
                   borderRadius: radius(platform.idiom === 'terminal' ? 6 : PILL),
                   backgroundColor: C.card,
@@ -550,7 +550,7 @@ export function BotWorkerPills(props: {
                   borderColor: platform.idiom === 'terminal' ? C.line : C.lineSoft,
                   flexDirection: 'row',
                   alignItems: 'center',
-                  gap: 5,
+                  gap: 6,
                   maxWidth: 290,
                   flexShrink: 1,
                   minWidth: 0,
@@ -674,8 +674,8 @@ export function BotWorkerPills(props: {
             tooltip={textTooltip(toggleLabel)}
             onPress={() => expanded.set(!expanded())}
             style={{
-              height: platform.idiom === 'terminal' ? undefined : 26,
-              paddingHorizontal: 8,
+              height: platform.idiom === 'terminal' ? undefined : 28,
+              paddingHorizontal: 10,
               paddingVertical: platform.idiom === 'terminal' ? 2 : 0,
               borderRadius: radius(platform.idiom === 'terminal' ? 6 : PILL),
               backgroundColor: 'transparent',

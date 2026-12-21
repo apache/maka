@@ -99,7 +99,8 @@
     "modality_video": "影片",
     "prompt_modality_partial": "目前模型原生支援{supported}，不支援{unsupported}。",
     "prompt_modality_text_only": "目前模型僅支援純文字，不支援原生圖片、音訊、影片或 PDF。",
-    "worker_wake": "你派出的會話「{title}」（{worker}）這一輪{outcome, select, completed {已結束} failed {失敗了} other {被停止了}}（執行編號 {invocation}）。它最後說的話和失敗原因（如有）附在下面。據此決定是否告訴使用者、是否繼續派活；需要更多內容時再用會話讀取工具查看。"
+    "worker_wake": "你派出的會話「{title}」（{worker}）這一輪{outcome, select, completed {已結束} failed {失敗了} other {被停止了}}（執行編號 {invocation}）。它最後說的話和失敗原因（如有）附在下面。據此決定是否告訴使用者、是否繼續派活；需要更多內容時再用會話讀取工具查看。",
+    "room_reply": "收到房間喚醒時，用 SessionSend 直接回覆該房間，replyTo 填入觸發訊息的 ID。SendUser 只發給個人使用者。"
   },
   "discovery": {
     "investigation_focused": "執行一次已授權的專題調查，圍繞以下方向核查：",
@@ -145,6 +146,10 @@
     "pause_automation": "暫停自動化",
     "resume_automation": "恢復自動化",
     "delete_automation": "刪除自動化",
+    "list_agent_roles": "列出角色",
+    "read_agent_role": "讀取角色",
+    "save_agent_role": "儲存角色",
+    "delete_agent_role": "刪除角色",
     "read_session": "讀取對話",
     "read_file": "讀取檔案",
     "write_file": "寫入檔案",

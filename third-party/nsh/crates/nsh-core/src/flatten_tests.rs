@@ -311,6 +311,45 @@ fn a_promoted_node_gets_the_area_it_kept() {
 }
 
 #[test]
+fn a_promotion_comes_before_the_frames_a_layout_animation_moves() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    // The photo (4) moves and its row (3) takes events after that frame:
+    // the row is promoted first, its views at the frames they had, so the
+    // platform animates 4 once, in its new host.
+    let out = show(&run(
+        &mut f,
+        vec![
+            MountItem::LayoutAnimation(Default::default()),
+            MountItem::Frame {
+                id: 4,
+                frame: frame(1.0, 2.0, 40.0, 10.0),
+            },
+            MountItem::Events {
+                id: 3,
+                events: EventMask::default(),
+            },
+        ],
+    ));
+    assert_eq!(
+        out,
+        [
+            "create 3",
+            "insert 3 in 2",
+            "frame 3 20 30",
+            "insert 4 in 3",
+            "frame 4 1 2",
+            "insert 5 in 3",
+            "frame 5 3 4",
+            "other",
+            "frame 4 1 2",
+            "events 3",
+        ]
+    );
+    assert!(!f.is_flat(3));
+}
+
+#[test]
 fn inserts_keep_tree_order_among_the_hosts_views() {
     // 2 (real) ← [6 (Text), 3 (flat) ← [4, 5], 7 (Text)].
     let mut f = Flattener::new();

@@ -99,7 +99,8 @@
     "modality_video": "동영상",
     "prompt_modality_partial": "현재 모델은 {supported} 입력을 기본 지원하지만 {unsupported} 입력은 지원하지 않습니다.",
     "prompt_modality_text_only": "현재 모델은 텍스트만 지원합니다(이미지, 오디오, 동영상, PDF 기본 입력 불가).",
-    "worker_wake": "위임한 대화 \"{title}\"({worker})의 최근 실행(호출 {invocation})이 {outcome, select, completed {완료되었습니다} failed {실패했습니다} other {중단되었습니다}}. 마지막 메시지와 실패한 경우 그 원인이 있으면 아래에 첨부됩니다. 이를 바탕으로 사용자에게 알릴지 추가 작업을 맡길지 결정하고, 더 많은 내용이 필요할 때만 대화 읽기 도구로 대화를 확인하세요."
+    "worker_wake": "위임한 대화 \"{title}\"({worker})의 최근 실행(호출 {invocation})이 {outcome, select, completed {완료되었습니다} failed {실패했습니다} other {중단되었습니다}}. 마지막 메시지와 실패한 경우 그 원인이 있으면 아래에 첨부됩니다. 이를 바탕으로 사용자에게 알릴지 추가 작업을 맡길지 결정하고, 더 많은 내용이 필요할 때만 대화 읽기 도구로 대화를 확인하세요.",
+    "room_reply": "Room에서 호출되면 replyTo에 원본 메시지 ID를 넣어 SessionSend로 해당 Room에 답하세요. SendUser는 개인 사용자에게 보냅니다."
   },
   "discovery": {
     "investigation_focused": "다음 방향에 초점을 맞춘 승인된 조사를 1회 수행하세요:",
@@ -145,6 +146,10 @@
     "pause_automation": "자동화 일시 중지",
     "resume_automation": "자동화 재개",
     "delete_automation": "자동화 삭제",
+    "list_agent_roles": "역할 목록 보기",
+    "read_agent_role": "역할 읽기",
+    "save_agent_role": "역할 저장",
+    "delete_agent_role": "역할 삭제",
     "read_session": "세션 읽기",
     "read_file": "파일 읽기",
     "write_file": "파일 쓰기",

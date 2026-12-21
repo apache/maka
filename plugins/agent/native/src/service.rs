@@ -17,6 +17,7 @@
  * under the License.
  */
 
+use crate::executor::CatalogRead;
 use crate::owner::resolve_session;
 use crate::{contract::*, owner::Owner};
 use futures_util::future::BoxFuture;
@@ -92,12 +93,13 @@ impl Handler for Agent {
                     .operation()
                     .ok_or("agent_mutation_required")
                     .map_err(HandlerError::from)?;
-                owner
-                    .send(input, operation, context.scope())
-                    .await
-                    .map_err(HandlerError::from)?
-                    .complete(&context)
-                    .map_err(HandlerError::from)
+                match context.native_context::<crate::owner::joined_rooms::Ingress>() {
+                    Some(ingress) => owner.room_ingress(input, &context, &ingress).await,
+                    None => owner.send(input, operation, context.scope()).await,
+                }
+                .map_err(HandlerError::from)?
+                .complete(&context)
+                .map_err(HandlerError::from)
             }),
             "create" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
@@ -309,9 +311,24 @@ impl Handler for Agent {
                     .complete(&context)
             }),
             "sessionManage" => handler_rpc(&mut args, |owner, input, context| async move {
+                let input: SessionManageInput = decode(input)?;
+                if context
+                    .caller()
+                    .and_then(maka_host_runtime::application::Caller::authenticated_root)
+                    .is_some()
+                    && matches!(
+                        input.action,
+                        SessionManageAction::JoinRoom { .. }
+                            | SessionManageAction::CreateRoomInvite { .. }
+                            | SessionManageAction::RevokeRoomInvite { .. }
+                            | SessionManageAction::LeaveRoom
+                    )
+                {
+                    return Err("Room invite and membership changes require a local caller".into());
+                }
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
-                    .session_manage_tool(decode(input)?, operation, context.scope())
+                    .session_manage_tool(input, operation, context.scope())
                     .await?
                     .complete(&context)
             }),
@@ -478,6 +495,58 @@ impl Handler for Agent {
             "history" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::read(&owner, context.scope(), decode(input)?).await?)
             }),
+            "roomInvites" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.room_invites(decode(input)?, context.scope()).await?)
+            }),
+            "createRoomInvite" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .create_room_invite(decode(input)?, context.scope())
+                        .await?,
+                )
+            }),
+            "revokeRoomInvite" => json_rpc(&mut args, |owner, input, context| async move {
+                owner
+                    .revoke_room_invite(decode(input)?, context.scope())
+                    .await?;
+                encode(true)
+            }),
+            "previewRoomInvite" => json_rpc(&mut args, |owner, input, _| async move {
+                let PreviewRoomInvite { uri } = decode(input)?;
+                encode(owner.network()?.preview(&uri).await?)
+            }),
+            "joinedRooms" => json_rpc(&mut args, |owner, input, context| async move {
+                let JoinedRoomsRead {} = decode(input)?;
+                encode(owner.joined_rooms(context.scope()).await?)
+            }),
+            "joinRoom" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .join_room(
+                            decode(input)?,
+                            crate::RoomJoinSource::JoinRoom,
+                            context.scope(),
+                        )
+                        .await?,
+                )
+            }),
+            "leaveRoom" => json_rpc(&mut args, |owner, input, context| async move {
+                let RoomStateRead { session_id } = decode(input)?;
+                owner.leave_room(&session_id, context.scope()).await?;
+                encode(true)
+            }),
+            "roomPost" => handler_rpc(&mut args, |owner, input, context| async move {
+                let operation = context.operation().ok_or("agent_mutation_required")?;
+                let post: PostToRoom = decode(input)?;
+                let member = owner.joined_room(&post.session_id, context.scope()).await?;
+                owner
+                    .send_joined(member, post, &[], operation, context.scope())
+                    .await?
+                    .complete(&context)
+            }),
+            "watchRoom" => json_rpc(&mut args, |owner, input, context| async move {
+                owner.watch_room(decode(input)?, &context).await
+            }),
             "roomState" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.room_state(decode(input)?, context.scope()).await?)
             }),
@@ -540,12 +609,14 @@ impl Handler for Agent {
                     .store
                     .subscribe_control_changes()
                     .map_err(|_| "roles_observation_closed")?;
+                let mut remote_changes = owner.remote_inference.catalog_changes();
                 let mut last_fp: Option<String> = None;
                 let mut poll = tokio::time::interval(std::time::Duration::from_millis(3000));
                 poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     changes.borrow_and_update();
                     control_changes.borrow_and_update();
+                    remote_changes.borrow_and_update();
                     let fp = owner.roles_fingerprint(&input, context.scope()).await?;
                     if last_fp.as_deref() != Some(fp.as_str()) {
                         let view = owner.roles(input.clone(), context.scope()).await?;
@@ -561,6 +632,9 @@ impl Handler for Agent {
                             result.map_err(|_| "roles_observation_closed")?;
                         }
                         result = control_changes.changed() => {
+                            result.map_err(|_| "roles_observation_closed")?;
+                        }
+                        result = remote_changes.changed() => {
                             result.map_err(|_| "roles_observation_closed")?;
                         }
                         _ = poll.tick() => {}
@@ -646,7 +720,7 @@ impl Handler for Agent {
                 })
             }
             "recall" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(owner.recall.query(decode(input)?, context.scope()).await?)
+                encode(owner.recall.query(decode(input)?, &context).await?)
             }),
             "imports" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.imports(decode(input)?, context.scope()).await?)
@@ -809,6 +883,8 @@ impl Handler for Agent {
             "watchModels" => json_rpc(&mut args, |owner, input, context| async move {
                 let input: maka_agent_api::contract::ModelsWatch = decode(input)?;
                 let mut changes = owner.executors.external_catalog_changes();
+                let mut remote = owner.remote_inference.catalog_changes();
+                let mut read = CatalogRead::Refresh;
                 let root = owner
                     .store
                     .owned_root()
@@ -816,31 +892,42 @@ impl Handler for Agent {
                 let mut configuration = root.capability_changes();
                 loop {
                     configuration.borrow_and_update();
+                    remote.borrow_and_update();
                     if let Some(changes) = changes.as_mut() {
                         changes.borrow_and_update();
                     }
                     context
                         .emit(encode(
                             owner
-                                .models(
-                                    maka_agent_api::contract::ModelsRead::Start {
-                                        query: input.query.clone(),
-                                    },
+                                .models_page(
+                                    input.query.clone(),
+                                    None,
+                                    read,
                                     &context.scope().cancellation,
                                 )
                                 .await?,
                         )?)
                         .await?;
-                    tokio::select! { biased;
+                    read = tokio::select! { biased;
                         () = context.scope().cancellation.cancelled() => return Err("agent_model_observation_cancelled".into()),
-                        result = configuration.changed() => result.map_err(|_| "agent_model_observation_closed")?,
+                        result = configuration.changed() => {
+                            result.map_err(|_| "agent_model_observation_closed")?;
+                            CatalogRead::Refresh
+                        }
+                        result = remote.changed() => {
+                            result.map_err(|_| "agent_model_observation_closed")?;
+                            CatalogRead::Snapshot
+                        }
                         result = async {
                             match changes.as_mut() {
                                 Some(changes) => changes.changed().await.map_err(|_| "agent_model_observation_closed"),
                                 None => std::future::pending().await,
                             }
-                        } => result?,
-                    }
+                        } => {
+                            result?;
+                            CatalogRead::Snapshot
+                        }
+                    };
                 }
             }),
             "models" => json_rpc(&mut args, |owner, input, context| async move {
@@ -853,7 +940,10 @@ impl Handler for Agent {
             "model" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(
                     owner
-                        .model(decode(input)?, &context.scope().cancellation)
+                        .model(
+                            &decode::<maka_agent_api::contract::ModelRead>(input)?.backend,
+                            &context.scope().cancellation,
+                        )
                         .await?,
                 )
             }),
@@ -1076,6 +1166,7 @@ impl Handler for Agent {
                     let page = owner.bot_outbox(&input).await?;
                     let observed = (
                         page.session_id.clone(),
+                        page.active_session_id.clone(),
                         page.through,
                         page.read_through,
                         page.discovery_link.as_ref().map(|link| link.revision),

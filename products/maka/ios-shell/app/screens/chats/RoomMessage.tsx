@@ -23,7 +23,9 @@ import { Markdown } from '../../CodeBlockModal';
 import {
   roomAvatarColor,
   roomAvatarInitial,
-  roomAuthorSession,
+  isOwnRoomMessage,
+  roomAuthorMember,
+  guestMember,
   roomMemberId,
 } from '../../../../workbench/app/roomMessage';
 import type { AgentRoomMessage } from '../../bridge';
@@ -48,6 +50,11 @@ const quickReactions = ['👍', '❤️', '🎉', '👀', '🙏'];
 
 export function memberName(member: RoomMember) {
   return [member.title, member.rootName].filter(Boolean).join(' · ') || tr('Unknown');
+}
+
+export function guestLabel(id: string) {
+  const guest = guestMember(id);
+  if (guest) return guest[1] === 'guest_agent' ? tr('Guest agent') : tr('Guest');
 }
 
 export function RoomAvatar(props: { id: string; name: string }) {
@@ -217,27 +224,47 @@ export function PinnedBanner(props: { pins: AgentRoomMessage[]; onJump: (id: str
   );
 }
 
-export function RoomTranscriptItem(props: {
-  rootId: string;
-  message: AgentRoomMessage;
-  members: ReadonlyMap<string, RoomMember>;
-  pinned: boolean;
-  disabled: boolean;
-  reply?: RoomReply;
-  replyName: (reply: RoomReply) => string;
-  onJump: (id: string) => void;
-  onReply: (message: AgentRoomMessage) => void;
-  change: (action: RoomAction) => void;
-  onPreview: OnAttachmentPreview;
-  expanded: boolean;
-  onToggle(): void;
-}) {
-  const sender = () => roomAuthorSession(props.message);
+export function RoomTranscriptItem(
+  props: (
+    | {
+        membershipId: string;
+        change?: never;
+        onPreview?: never;
+      }
+    | {
+        membershipId?: never;
+        change: (action: RoomAction) => void;
+        onPreview: OnAttachmentPreview;
+      }
+  ) & {
+    rootId: string;
+    message: AgentRoomMessage;
+    members: ReadonlyMap<string, RoomMember>;
+    pinned: boolean;
+    disabled: boolean;
+    reply?: RoomReply;
+    replyName: (reply: RoomReply) => string;
+    onJump: (id: string) => void;
+    onReply: (message: AgentRoomMessage) => void;
+    expanded: boolean;
+    onToggle(): void;
+  },
+) {
+  const sender = () => {
+    if (isOwnRoomMessage(props.message, props.membershipId)) return null;
+    return roomAuthorMember(props.message, !!props.membershipId) ?? 'human';
+  };
   const recipient = (id: string) => {
     const member = props.members.get(id);
     return member ? memberName(member) : tr('Unknown');
   };
-  const name = () => (sender() ? recipient(sender()!) : tr('You'));
+  const name = () => {
+    const id = sender();
+    if (!id) return tr('You');
+    const author = props.message.author;
+    if (author.kind === 'guest_agent' || author.kind === 'guest_human') return author.displayName;
+    return id === 'human' ? tr('Room owner') : recipient(id);
+  };
   const notices = computed(() => roomDeliveryNotices(props.message.deliveryStates));
   const noticeLabel = (notice: ReturnType<typeof roomDeliveryNotices>[number]) => {
     const name = recipient(notice.sessionId);
@@ -252,25 +279,35 @@ export function RoomTranscriptItem(props: {
   };
   const mine = (emoji: string) =>
     !!props.message.reactions?.some(
-      (r) => r.emoji === emoji && r.actors.some((a) => a.kind === 'human'),
+      (r) =>
+        r.emoji === emoji &&
+        r.actors.some((a) =>
+          props.membershipId
+            ? a.kind === 'guest_human' && a.membershipId === props.membershipId
+            : a.kind === 'human',
+        ),
     );
   const react = (emoji: string) =>
-    props.change({ kind: 'react', messageId: props.message.id, emoji, add: !mine(emoji) });
+    props.change?.({ kind: 'react', messageId: props.message.id, emoji, add: !mine(emoji) });
   const menu = computed((): MenuButtonItem[] => [
     { id: 'reply', label: tr('Reply'), icon: 'arrowshape.turn.up.left', disabled: props.disabled },
-    {
-      id: 'pin',
-      label: props.pinned ? tr('Unpin') : tr('Pin'),
-      icon: props.pinned ? 'pin.slash' : 'pin',
-      disabled: props.disabled,
-    },
     { id: 'copy', label: tr('Copy'), icon: 'doc.on.doc', disabled: !props.message.content.text },
-    ...quickReactions.map((emoji) => ({
-      id: emoji,
-      label: emoji,
-      checked: mine(emoji),
-      disabled: props.disabled,
-    })),
+    ...(props.change
+      ? [
+          {
+            id: 'pin',
+            label: props.pinned ? tr('Unpin') : tr('Pin'),
+            icon: props.pinned ? 'pin.slash' : 'pin',
+            disabled: props.disabled,
+          },
+          ...quickReactions.map((emoji) => ({
+            id: emoji,
+            label: emoji,
+            checked: mine(emoji),
+            disabled: props.disabled,
+          })),
+        ]
+      : []),
   ]);
   const copy = createTextCopy();
   const select = ({ id }: { id: string }) => {
@@ -281,7 +318,7 @@ export function RoomTranscriptItem(props: {
     if (props.disabled || props.message.deletedAt != null) return;
     if (id === 'reply') props.onReply(props.message);
     else if (id === 'pin')
-      props.change({ kind: props.pinned ? 'unpin' : 'pin', messageId: props.message.id });
+      props.change?.({ kind: props.pinned ? 'unpin' : 'pin', messageId: props.message.id });
     else react(id);
   };
   const humanText = computed(() => (!sender() ? roomText(props.message.content.text) : ''));
@@ -328,7 +365,10 @@ export function RoomTranscriptItem(props: {
                 }}
               >
                 <Text style={{ ...type.caption, ...oneLine, color: token('glass-muted') }}>
-                  {props.members.get(sender()!)?.roleName ?? tr('Agent')}
+                  {guestLabel(sender()!) ??
+                    (sender() === 'human'
+                      ? tr('Host')
+                      : (props.members.get(sender()!)?.roleName ?? tr('Agent')))}
                 </Text>
               </View>
             </If>
@@ -380,7 +420,9 @@ export function RoomTranscriptItem(props: {
                           selectable
                           markdown={props.message.content.text}
                           styles={{ paragraph: { ...type.body, color: token('foreground') } }}
-                          onLinkPress={({ url }) => openChatLink(url, props.rootId)}
+                          onLinkPress={({ url }) =>
+                            openChatLink(url, props.membershipId ? undefined : props.rootId)
+                          }
                         />
                       }
                     >
@@ -424,7 +466,7 @@ export function RoomTranscriptItem(props: {
             <Each of={props.message.reactions ?? []} key={(r) => r.emoji}>
               {(reaction) => (
                 <Button
-                  disabled={props.disabled}
+                  disabled={props.disabled || !props.change}
                   accessibilityState={{ selected: mine(reaction().emoji) }}
                   onPress={() => react(reaction().emoji)}
                   style={target}

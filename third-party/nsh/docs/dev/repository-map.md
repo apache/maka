@@ -59,7 +59,8 @@ crates/
                        Blob / FormData, URL, encoding, events), native classes; the standard modules' VM side (`standard/`:
                        the catalog and its loader, LLRT's `buffer` / `crypto` / `path` / `url` / `zlib`, `console`,
                        the globals `WebSocket`, `process` and `nextTick`); the TypeScript declarations of all of it
-                       (`declarations.rs`, from the declaration next to each export and spec)
+                       (`declarations.rs`, from the declaration next to each export and spec) and the rules that
+                       compare two surfaces (`surface.rs`, shared by `nsh-compat` and `nsh compat`)
   nsh-engine/          Engine thread: drives nsh-js + nsh-core and hands one MountBatch per frame to the platform;
                        feature `shader`: the native backends' shader renderer (`shader.rs`: shader views' WGSL rendered with
                        wgpu offscreen, read back asynchronously, never blocking the main thread; docs/dev/shaders.md), and

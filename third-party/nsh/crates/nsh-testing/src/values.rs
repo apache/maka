@@ -2,7 +2,7 @@
 //! ([`Kept`]) and compared as Jest compares them, in Rust over the test
 //! file's VM ([`JsHost`]): `toBe` by `Object.is` ([`JsIn::same_value`]),
 //! `toEqual` by Jest's recursive equality ([`equals`]), `toMatchObject` by
-//! its subsets ([`matches_object`]), `toContain` by `===`
+//! its subsets ([`first_subset_mismatch`]), `toContain` by `===`
 //! ([`strict_equal`]). No value goes through JSON on the way: a `Date`,
 //! a `Map` or a typed array is compared as what it is.
 //!
@@ -94,16 +94,78 @@ pub(crate) fn strict_equal(a: JsIn<'_>, b: JsIn<'_>) -> bool {
 /// properties); functions only by identity. Classes are not compared: an
 /// instance equals a plain object with its properties.
 pub(crate) fn equals(a: JsIn<'_>, b: JsIn<'_>) -> Result<bool, PropError> {
-    Equality::new(false).eq(a, b)
+    Equality::new(false, false).eq(a, b)
+}
+
+/// Like [`equals`], returning `None` when equal or `Some(path)` with the first
+/// mismatching JSONPath-like path (e.g. `$.items[2].price`, or `$` at root).
+pub(crate) fn first_mismatch(a: JsIn<'_>, b: JsIn<'_>) -> Result<Option<String>, PropError> {
+    let mut eq = Equality::new(false, true);
+    if eq.eq(a, b)? {
+        Ok(None)
+    } else {
+        Ok(Some(format_path(eq.mismatch.as_deref().unwrap_or(&[]))))
+    }
 }
 
 /// Whether `value` matches `subset` as Jest's `toMatchObject` says: an
 /// object (a plain object, an instance of a class) has each property of
 /// `subset` (its own or inherited, as an error's `name`), each matching in
 /// turn; an array has as many items, each matching; anything else equals
-/// it as [`equals`] says.
-pub(crate) fn matches_object(value: JsIn<'_>, subset: JsIn<'_>) -> Result<bool, PropError> {
-    Equality::new(true).eq(value, subset)
+/// it as [`equals`] says. Returns `None` when `value` matches `subset` or
+/// `Some(path)` with the first mismatching JSONPath-like path.
+pub(crate) fn first_subset_mismatch(
+    value: JsIn<'_>,
+    subset: JsIn<'_>,
+) -> Result<Option<String>, PropError> {
+    let mut eq = Equality::new(true, true);
+    if eq.eq(value, subset)? {
+        Ok(None)
+    } else {
+        Ok(Some(format_path(eq.mismatch.as_deref().unwrap_or(&[]))))
+    }
+}
+
+/// One step in a JSONPath-like mismatch path (`$.items[2].price`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathSegment {
+    Prop(String),
+    Index(usize),
+}
+
+/// Formats `segments` as a JSONPath-like path (`$`, `$.a.b`, `$.items[2].price`,
+/// `$["kebab-key"]`).
+fn format_path(segments: &[PathSegment]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("$");
+    for segment in segments {
+        match segment {
+            PathSegment::Index(i) => {
+                let _ = write!(out, "[{i}]");
+            }
+            PathSegment::Prop(key) => {
+                if is_js_identifier(key) {
+                    out.push('.');
+                    out.push_str(key);
+                } else {
+                    out.push('[');
+                    out.push_str(&quoted(key));
+                    out.push(']');
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `key` can be written with dot notation in a JSONPath-like path.
+fn is_js_identifier(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
 /// A comparison in progress: the pairs of objects being compared, so a
@@ -113,13 +175,29 @@ struct Equality<'a> {
     stack: Vec<(JsIn<'a>, JsIn<'a>)>,
     /// `toMatchObject`: objects in `b` are subsets.
     subset: bool,
+    /// Current traversal path from the root value.
+    path: Vec<PathSegment>,
+    /// First mismatch path recorded during traversal.
+    mismatch: Option<Vec<PathSegment>>,
+    /// Whether to record the first mismatch path (temporarily disabled during
+    /// speculative `Map`/`Set` entry pairing).
+    record_mismatch: bool,
 }
 
 impl<'a> Equality<'a> {
-    fn new(subset: bool) -> Self {
+    fn new(subset: bool, record_mismatch: bool) -> Self {
         Self {
             stack: Vec::new(),
             subset,
+            path: Vec::new(),
+            mismatch: None,
+            record_mismatch,
+        }
+    }
+
+    fn record(&mut self) {
+        if self.record_mismatch && self.mismatch.is_none() {
+            self.mismatch = Some(self.path.clone());
         }
     }
 
@@ -129,10 +207,15 @@ impl<'a> Equality<'a> {
         }
         let (Some(class_a), Some(class_b)) = (a.class(), b.class()) else {
             // A primitive, and a value it is not.
+            self.record();
             return Ok(false);
         };
         if let Some(i) = self.stack.iter().position(|(x, _)| x.same_value(a)) {
-            return Ok(self.stack[i].1.same_value(b));
+            let eq = self.stack[i].1.same_value(b);
+            if !eq {
+                self.record();
+            }
+            return Ok(eq);
         }
         self.stack.push((a, b));
         let equal = if self.subset && class_b == JsClass::Object {
@@ -140,6 +223,7 @@ impl<'a> Equality<'a> {
         } else if class_a == class_b {
             self.eq_objects(a, b, class_a)
         } else {
+            self.record();
             Ok(false)
         };
         self.stack.pop();
@@ -149,35 +233,115 @@ impl<'a> Equality<'a> {
     /// Objects `a` and `b`, both of class `class`.
     fn eq_objects(&mut self, a: JsIn<'a>, b: JsIn<'a>, class: JsClass) -> Result<bool, PropError> {
         Ok(match class {
-            JsClass::Function => false,
-            JsClass::Date => match (a.as_date(), b.as_date()) {
-                (Some(x), Some(y)) => x == y || (x.is_nan() && y.is_nan()),
-                _ => false,
-            },
+            JsClass::Function => {
+                self.record();
+                false
+            }
+            JsClass::Date => {
+                let eq = match (a.as_date(), b.as_date()) {
+                    (Some(x), Some(y)) => x == y || (x.is_nan() && y.is_nan()),
+                    _ => false,
+                };
+                if !eq {
+                    self.record();
+                }
+                eq
+            }
             JsClass::RegExp => {
-                text(a, "source")? == text(b, "source")? && text(a, "flags")? == text(b, "flags")?
+                let eq = text(a, "source")? == text(b, "source")?
+                    && text(a, "flags")? == text(b, "flags")?;
+                if !eq {
+                    self.record();
+                }
+                eq
             }
-            JsClass::ArrayBuffer | JsClass::View(_) => a.as_buffer() == b.as_buffer(),
-            JsClass::Map | JsClass::Set => self.eq_entries(a, b)?,
+            JsClass::ArrayBuffer | JsClass::View(_) => {
+                let eq = a.as_buffer() == b.as_buffer();
+                if !eq {
+                    self.record();
+                }
+                eq
+            }
+            JsClass::Map | JsClass::Set => {
+                let prev = self.record_mismatch;
+                self.record_mismatch = false;
+                let eq = self.eq_entries(a, b)?;
+                self.record_mismatch = prev;
+                if !eq {
+                    self.record();
+                }
+                eq
+            }
             JsClass::Error => {
-                text(a, "name")? == text(b, "name")?
-                    && text(a, "message")? == text(b, "message")?
-                    && self.eq_properties(a, b)?
+                if text(a, "name")? != text(b, "name")? {
+                    self.path.push(PathSegment::Prop("name".into()));
+                    self.record();
+                    self.path.pop();
+                    return Ok(false);
+                }
+                if text(a, "message")? != text(b, "message")? {
+                    self.path.push(PathSegment::Prop("message".into()));
+                    self.record();
+                    self.path.pop();
+                    return Ok(false);
+                }
+                self.eq_properties(a, b, None)?
             }
-            JsClass::Array => a.array_len()? == b.array_len()? && self.eq_properties(a, b)?,
-            _ => self.eq_properties(a, b)?,
+            JsClass::Array => {
+                let len_a = a.array_len()?;
+                let len_b = b.array_len()?;
+                let common = len_a.unwrap_or(0).min(len_b.unwrap_or(0));
+                for i in 0..common {
+                    let (x, y) = (a.index(i)?, b.index(i)?);
+                    self.path.push(PathSegment::Index(i));
+                    let eq = self.eq(x.get(), y.get())?;
+                    self.path.pop();
+                    if !eq {
+                        return Ok(false);
+                    }
+                }
+                if len_a != len_b {
+                    if let (Some(la), Some(lb)) = (len_a, len_b) {
+                        self.path.push(PathSegment::Index(la.min(lb)));
+                        self.record();
+                        self.path.pop();
+                    } else {
+                        self.record();
+                    }
+                    return Ok(false);
+                }
+                self.eq_properties(a, b, Some(common))?
+            }
+            _ => self.eq_properties(a, b, None)?,
         })
     }
 
     /// The own enumerable properties of `a` and `b`, each equal; a property
-    /// one of them lacks is `undefined` there.
-    fn eq_properties(&mut self, a: JsIn<'a>, b: JsIn<'a>) -> Result<bool, PropError> {
+    /// one of them lacks is `undefined` there. When `skip_indices_below` is
+    /// `Some(n)`, canonical array index keys `0..n` are skipped because they
+    /// were already compared element-by-element.
+    fn eq_properties(
+        &mut self,
+        a: JsIn<'a>,
+        b: JsIn<'a>,
+        skip_indices_below: Option<usize>,
+    ) -> Result<bool, PropError> {
         let mut keys = a.keys()?;
         let mut seen: HashSet<String> = keys.iter().cloned().collect();
         keys.extend(b.keys()?.into_iter().filter(|k| seen.insert(k.clone())));
         for key in keys {
+            if let Some(limit) = skip_indices_below
+                && key
+                    .parse::<usize>()
+                    .is_ok_and(|i| i < limit && i.to_string() == key)
+            {
+                continue;
+            }
             let (x, y) = (a.field(&key)?, b.field(&key)?);
-            if !self.eq(x.get(), y.get())? {
+            self.path.push(PathSegment::Prop(key));
+            let eq = self.eq(x.get(), y.get())?;
+            self.path.pop();
+            if !eq {
                 return Ok(false);
             }
         }
@@ -245,12 +409,21 @@ impl<'a> Equality<'a> {
     /// matching.
     fn has_subset(&mut self, value: JsIn<'a>, subset: JsIn<'a>) -> Result<bool, PropError> {
         if value.class().is_none() {
+            self.record();
             return Ok(false);
         }
         for key in subset.keys()? {
             let (got, want) = (value.field(&key)?, subset.field(&key)?);
             let present = got.get().kind() != JsKind::Undefined || value.keys()?.contains(&key);
-            if !present || !self.eq(got.get(), want.get())? {
+            self.path.push(PathSegment::Prop(key));
+            if !present {
+                self.record();
+                self.path.pop();
+                return Ok(false);
+            }
+            let eq = self.eq(got.get(), want.get())?;
+            self.path.pop();
+            if !eq {
                 return Ok(false);
             }
         }

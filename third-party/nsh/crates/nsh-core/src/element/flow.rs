@@ -58,6 +58,13 @@ pub(crate) struct PlaceholderReplacement {
 /// region without re-reading its items list.
 pub(crate) type ReplacePlaceholders = Rc<dyn Fn(Vec<PlaceholderReplacement>)>;
 
+/// What gets a region's elements for each run of it, with the branch they
+/// are of for a [`when`] (`Some(true)`: `then`'s) and a [`catch_error`]
+/// (`Some(true)`: the view's, `Some(false)`: the fallback's): a run of the
+/// other branch than the one shown is a flip, which the core reconciles as
+/// one (`Core::reconcile_region`). `None` for the other regions.
+pub(crate) type Show = Rc<dyn Fn(Vec<RegionElement>, Option<bool>)>;
+
 /// An element of a region's new run.
 pub(crate) enum RegionElement {
     /// Made in this run, with the owner its bindings belong to: the run's,
@@ -108,11 +115,7 @@ impl Region {
     /// wait as placeholders until the core asks for them (it culls scroll
     /// views' content), and materialized rows are sent through `replace` in
     /// place without re-reading `items`.
-    pub(crate) fn bind(
-        &self,
-        show: Rc<dyn Fn(Vec<RegionElement>)>,
-        replace: Option<ReplacePlaceholders>,
-    ) {
+    pub(crate) fn bind(&self, show: Show, replace: Option<ReplacePlaceholders>) {
         match self {
             Region::Dynamic(f) => {
                 let f = f.clone();
@@ -124,7 +127,7 @@ impl Region {
                         .into_iter()
                         .map(|element| RegionElement::made(owner, element))
                         .collect();
-                    show(elements);
+                    show(elements, None);
                 });
             }
             Region::If {
@@ -137,7 +140,8 @@ impl Region {
                 let condition = computed(move || when.get());
                 let (then, otherwise) = (then.clone(), otherwise.clone());
                 super::reactive::render_effect(move || {
-                    let branch = if condition.get() {
+                    let holds = condition.get();
+                    let branch = if holds {
                         Some(&then)
                     } else {
                         otherwise.as_ref()
@@ -148,7 +152,7 @@ impl Region {
                             .into_iter()
                             .map(|element| RegionElement::made(owner, element))
                             .collect();
-                    show(elements);
+                    show(elements, Some(holds));
                 });
             }
             Region::Each(rows) => rows.clone().bind(show, replace),
@@ -157,11 +161,10 @@ impl Region {
                 let failed = signal_with(None::<super::ComponentError>, SignalEquals::Never);
                 super::reactive::render_effect(move || {
                     let error = failed.get();
+                    let shows_view = error.is_none();
                     // The view is under the boundary, the fallback is not
                     // (what fails in it goes to the boundary above).
-                    let boundary = error
-                        .is_none()
-                        .then(|| super::reactive::register_boundary(failed));
+                    let boundary = shows_view.then(|| super::reactive::register_boundary(failed));
                     let owner = run_owner();
                     let elements = untracked(|| {
                         owner.scope(|| {
@@ -177,7 +180,10 @@ impl Region {
                     .into_iter()
                     .map(|element| RegionElement::made(owner, element))
                     .collect();
-                    show(elements);
+                    // Going from the view to the fallback or back is a
+                    // flip, as a `when`'s; a run on the side shown (a reset
+                    // while the view shows) is not.
+                    show(elements, Some(shows_view));
                 });
             }
         }
@@ -239,6 +245,16 @@ pub fn dynamic<E: IntoElements>(f: impl Fn() -> E + 'static) -> AnyElement {
 /// `<ErrorBoundary>`): the failed part goes, and the fallback shows the
 /// error; its [`Reset`] makes the view again. What fails in the fallback
 /// goes to the boundary above.
+///
+/// Going from the view to the fallback, or back on a reset, is matched as
+/// a [`when`]'s flip: a view with a shared element key
+/// ([`super::View::shared_element`], [`super::View::shared_bounds`]), on
+/// either side, is made anew, so the two move as one shared element, and
+/// a view without one takes over the node of the same kind in its place
+/// on the other side, keeping its state. A reset while the view shows
+/// makes it again on the same side, which is no flip: its views are
+/// matched in place by kind, as a [`dynamic`]'s runs are, so a view with
+/// a shared element key is not made anew for it.
 pub fn catch_error<E: IntoElements, F: IntoElements>(
     view: impl Fn() -> E + 'static,
     fallback: impl Fn(super::ComponentError, Reset) -> F + 'static,
@@ -247,6 +263,57 @@ pub fn catch_error<E: IntoElements, F: IntoElements>(
         view: Rc::new(move || view().into_elements()),
         fallback: Rc::new(move |error, reset| fallback(error, reset).into_elements()),
     })
+}
+
+/// `view`'s elements, with `fallback`'s in their place while a resource
+/// made under them has its first load running (TS: `<Loading
+/// fallback={…}>`), the counterpart of [`catch_error`] for loads. The view
+/// is made at once, hidden, so its loads start; it shows once they all
+/// ended (a value or an error) and stays shown: a load again (a refetch, a
+/// new source) keeps the content, the resource's `state` tells it apart.
+/// With no load under it, the view shows at once. The view sits in a
+/// plain `view()` that takes the place's layout.
+pub fn loading<E: IntoElements, F: IntoElements>(
+    view: impl Fn() -> E + 'static,
+    fallback: impl Fn() -> F + 'static,
+) -> AnyElement {
+    use super::{Styled, builder::ParentElement};
+    let pending = signal(0u32);
+    let revealed = signal(false);
+    let seen = super::stored(false);
+    super::reactive::render_effect(move || {
+        let n = pending.get();
+        untracked(|| {
+            if n > 0 {
+                seen.replace(true);
+            } else if seen.replace(false) {
+                revealed.set(true);
+            }
+        });
+    });
+    let waiting = computed(move || pending.get() > 0 && !revealed.get());
+    let scope = super::resource::LoadingScope { pending };
+    let content = dynamic(move || {
+        untracked(|| {
+            super::provide_context(scope);
+            view().into_elements()
+        })
+    });
+    let mut body = super::view().child(content);
+    body.style().bind_value(waiting, |s, waiting: bool| {
+        s.value(
+            crate::StyleKey::Display,
+            crate::PropertyValue::Display(if waiting {
+                taffy::Display::None
+            } else {
+                taffy::Display::Flex
+            }),
+        );
+    });
+    super::view()
+        .child(body)
+        .child(when(waiting, move || fallback().into_elements()))
+        .into_element()
 }
 
 /// What tries a [`catch_error`]'s view again (TS: the fallback's `reset`).
@@ -261,8 +328,7 @@ impl Reset {
 }
 
 /// `then`'s elements while a condition holds, else `otherwise`'s (TS: `<If
-/// when={…} else={…}>`), made by [`when`]. A branch is made when the
-/// condition flips to it, and what it made goes when it flips away.
+/// when={…} else={…}>`), made by [`when`], which says what a flip keeps.
 pub struct If {
     when: Reactive<bool>,
     then: Rc<dyn Fn() -> Vec<AnyElement>>,
@@ -279,8 +345,25 @@ impl If {
 
 /// `then`'s elements while `condition` (a value, a signal or a closure)
 /// holds (TS: `<If when={…}>`); [`If::otherwise`] adds what shows while it
-/// does not (TS: `else={…}`). A branch is made when the condition flips to
-/// it, and what it made goes when it flips away.
+/// does not (TS: `else={…}`). A branch's elements are made when the
+/// condition flips to it, and what they hold (listeners, bindings, the
+/// signals and effects made with them) goes when it flips away.
+///
+/// Their nodes are matched with the other branch's as the runs of a
+/// [`dynamic`] are: an element takes over the node of the same kind (tag,
+/// and key) in its place, changing it in place, so the view keeps its state
+/// (a scroll position, the text being typed). A view with a shared element
+/// key ([`super::View::shared_element`], [`super::View::shared_bounds`]),
+/// in either branch, is left out of the matching: the old one leaves and
+/// the new one is made anew, taking no other view's node, so the two move
+/// as one shared element, as TSX's branches, always made anew, do; the
+/// views without one match past it. A view with a shared element key is
+/// made anew at any depth, also inside a view without one that both
+/// branches keep, so the keyed view's own state (a scroll position, the
+/// text being typed) is not kept. This holds while some view shows with a
+/// shared element key or one leaves in the same update; with none, a new
+/// view with a shared element key has nothing to move from and is matched
+/// as a view without one. A component in a branch is always made anew.
 ///
 /// GPUI has no counterpart: its views render again on every change, so a
 /// branch there is decided in each render, with `FluentBuilder::when` /
@@ -348,11 +431,7 @@ where
 /// The rows of an [`Each`], with their type erased.
 pub(crate) trait EachRows {
     /// Binds the rows (see [`Region::bind`]).
-    fn bind(
-        self: Rc<Self>,
-        show: Rc<dyn Fn(Vec<RegionElement>)>,
-        replace: Option<ReplacePlaceholders>,
-    );
+    fn bind(self: Rc<Self>, show: Show, replace: Option<ReplacePlaceholders>);
 }
 
 /// How many rows an [`each`] makes as it is made wherever they are, when its
@@ -540,11 +619,7 @@ fn follow<V: PartialEq + 'static>(signal: Signal<V>, value: V) {
 }
 
 impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> EachRows for Rows<T, K> {
-    fn bind(
-        self: Rc<Self>,
-        show: Rc<dyn Fn(Vec<RegionElement>)>,
-        replace: Option<ReplacePlaceholders>,
-    ) {
+    fn bind(self: Rc<Self>, show: Show, replace: Option<ReplacePlaceholders>) {
         let lazy = replace.is_some();
         self.lazy.set(lazy);
         let asks = lazy.then(|| signal(0u32));
@@ -562,7 +637,7 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> EachRows fo
         super::reactive::render_effect(move || {
             let items = items_rows.items.get();
             let out = untracked(|| items_rows.update(items));
-            show(out);
+            show(out, None);
         });
         if let (Some(asks), Some(replace)) = (asks, replace) {
             let ask_rows = self;
