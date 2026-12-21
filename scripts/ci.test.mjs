@@ -1246,6 +1246,31 @@ test('fast PR check runs formatting, ASF headers, migration lock, i18n, oracle g
   assert.ok(testArgs.includes('scripts/ci/comment-hygiene.test.mjs'));
 });
 
+test('pure-TS PR typecheck covers plugin-sdk, bundle, and workbench/UI plugins without cargo', async () => {
+  const calls = [];
+  const exec = executor(root, {}, { run: async (exe, args) => calls.push({ exe, args }) });
+  await exec.check('typecheck-ts');
+  assert.deepEqual(calls, [
+    { exe: process.execPath, args: ['scripts/ui-button-imports.mjs'] },
+    {
+      exe: process.execPath,
+      args: [
+        'node_modules/typescript/bin/tsc',
+        '-p',
+        'packages/plugin-sdk/tsconfig.acceptance.json',
+      ],
+    },
+    {
+      exe: process.execPath,
+      args: ['node_modules/typescript/bin/tsc', '-p', 'products/maka/bundle/tsconfig.json'],
+    },
+    {
+      exe: process.execPath,
+      args: ['node_modules/typescript/bin/tsc', '-p', 'products/maka/workbench/tsconfig.json'],
+    },
+  ]);
+});
+
 test('scheduled CI events plan full validation across all maintained workers', {
   skip: !existsSync(join(root, '.git')) && 'planning reads the Git revision of a checkout',
 }, async () => {
