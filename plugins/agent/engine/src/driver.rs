@@ -639,15 +639,6 @@ fn is_batch_collection_boundary(completion: &Completion) -> bool {
 }
 
 type Work = FuturesUnordered<BoxFuture<'static, Completion>>;
-const MAX_CONCURRENT_TOOL_WORK: usize = 8;
-
-fn tool_work_available(live: &Live) -> bool {
-    live.work
-        .iter()
-        .filter(|work| matches!(work, WorkKey::Tool(_) | WorkKey::Dispatch(_)))
-        .count()
-        < MAX_CONCURRENT_TOOL_WORK
-}
 
 fn read_model(
     work: &mut Work,
@@ -1016,17 +1007,6 @@ impl Engine {
                     complete_at_budget,
                 )
             };
-            let starts_tool_work = match &action {
-                Action::Decide(_) => true,
-                Action::Lookup(key) => view
-                    .tools
-                    .get(&tool_key(key))
-                    .is_some_and(|tool| !tool.admitted),
-                _ => false,
-            };
-            if starts_tool_work && !tool_work_available(&live) {
-                action = Action::Idle;
-            }
             if matches!(action, Action::Terminate(Terminal::Completed))
                 && !reconcile::budget_exhausted(&view)
                 && !model_level.as_ref().is_some_and(|(_, _, level)| {
@@ -1465,7 +1445,6 @@ impl Engine {
                             if allow_direct_batch
                                 && !retiring
                                 && !fenced
-                                && tool_work_available(&live)
                                 && let Action::Decide(following) = reconcile::next(
                                     &view,
                                     &live,
@@ -3195,32 +3174,6 @@ impl Engine {
     ) -> Result<(), RunError> {
         let reason = port_error_blocker(error)?;
         self.block(claim, view, reason, now).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tool_work_window_counts_decisions_and_dispatches() {
-        let mut live = Live::default();
-        for index in 0..MAX_CONCURRENT_TOOL_WORK {
-            let key = ToolKey {
-                attempt: ModelAttemptId::new(),
-                call: index.to_string(),
-            };
-            live.work.insert(if index % 2 == 0 {
-                WorkKey::Tool(key)
-            } else {
-                WorkKey::Dispatch(key)
-            });
-        }
-        assert!(!tool_work_available(&live));
-        let key = live.work.iter().next().unwrap().clone();
-        live.work.remove(&key);
-        live.work.insert(WorkKey::Prepare);
-        assert!(tool_work_available(&live));
     }
 }
 

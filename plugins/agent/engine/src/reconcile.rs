@@ -502,6 +502,16 @@ impl Live {
         !self.cells_observed.contains(&id) && !self.work.contains(&WorkKey::Cell(id))
     }
 
+    fn tool_work_available(&self) -> bool {
+        const MAX_CONCURRENT_TOOL_WORK: usize = 8;
+        self.work
+            .iter()
+            .filter(|work| matches!(work, WorkKey::Tool(_) | WorkKey::Dispatch(_)))
+            .take(MAX_CONCURRENT_TOOL_WORK)
+            .count()
+            < MAX_CONCURRENT_TOOL_WORK
+    }
+
     pub(crate) fn tool_busy(&self, key: &ToolKey) -> bool {
         self.work.contains(&WorkKey::Tool(key.clone()))
             || self.work.contains(&WorkKey::Dispatch(key.clone()))
@@ -1466,6 +1476,7 @@ fn next_action(
             }
         }
         match &tool.decision {
+            None if !live.tool_work_available() => return Action::Idle,
             None => return Action::Decide(tool.key.clone()),
             Some(ToolDecision::Approved {
                 resources,
@@ -1500,6 +1511,9 @@ fn next_action(
                         }
                         _ => {}
                     }
+                }
+                if !live.tool_work_available() {
+                    return Action::Idle;
                 }
                 return Action::Lookup(tool.key.clone());
             }
@@ -2517,6 +2531,157 @@ mod tests {
         assert!(!view_blocked.can_interrupt_host_calls(&missing_blocked));
     }
 
+    fn model_run(retries: u32) -> RunView {
+        let src = ContentBlob::new(Vec::new()).reference().clone();
+        let (d, n, b, j) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            serde_json::to_string(&src).unwrap(),
+        );
+        let spec: RunSpec = serde_json::from_str(&format!(
+            r#"{{"schemaVersion":{SCHEMA_VERSION},"sessionId":"ws","owner":{{"deployment":"{d}","namespace":["{n}"]}},"turnId":"t","origin":{{"kind":"local"}},"trigger":{{"kind":"message","message_id":"m"}},"workspace":"/","permissionBasis":{{"boundaryRevision":0,"binding":{{"id":"{b}","permissionEpoch":0}}}},"permissionCeiling":{{"sandbox":{{"kind":"disabled"}},"approval":{{"kind":"never"}}}},"backend":{{"kind":"model","binding":{{"connection_id":"c","connection_slug":"c","model":"m"}},"descriptor":{j}}},"collaboration":"agent","language":"en","toolDiscovery":false,"systemPrompt":{j},"toolSelection":{j},"input":{j},"budget":{{"retries":{retries}}}}}"#,
+        )).unwrap();
+        RunView::admitted(RunId::new(), spec).unwrap()
+    }
+
+    #[test]
+    fn tool_window_bounds_batch_and_lookup_but_allows_recovery() {
+        use maka_agent_facts::{
+            model::{ModelPart, ModelToolCall, ToolInput},
+            tool_call::ToolSettlement,
+            tools::ToolSemantics,
+        };
+
+        let mut view = model_run(0);
+        let input = view.spec.input.clone();
+        let step = StepId::new();
+        let attempt = ModelAttemptId::new();
+        let put = |view: &mut RunView, fact| {
+            view.apply(&RecordedFact {
+                schema_version: SCHEMA_VERSION,
+                id: FactId::new(),
+                run: view.run,
+                revision: view.revision + 1,
+                at: UnixMillis(1),
+                fact,
+            })
+            .unwrap();
+        };
+        put(
+            &mut view,
+            Fact::RunAdmitted {
+                spec: input.clone(),
+            },
+        );
+        put(
+            &mut view,
+            Fact::StepPrepared {
+                step,
+                request: input.clone(),
+                adjudications: vec![],
+            },
+        );
+        put(&mut view, Fact::ModelAttemptPrepared { attempt, step });
+        put(
+            &mut view,
+            Fact::ModelAttemptAdmitted {
+                attempt,
+                upstream: json!({}),
+            },
+        );
+        for index in 0..9 {
+            put(
+                &mut view,
+                Fact::ModelObserved {
+                    attempt,
+                    index,
+                    continuation: None,
+                    part: ModelPart::ToolCall {
+                        call: ModelToolCall {
+                            id: index.to_string(),
+                            name: "read".into(),
+                            input: ToolInput::Json(json!({})),
+                            provider_options: None,
+                            provider_executed: false,
+                        },
+                    },
+                },
+            );
+        }
+
+        let schedule = |view: &RunView, live: &Live| next(view, live, UnixMillis(2), None, false);
+        let approve = |tool: ToolKey| Fact::ToolDecided {
+            tool,
+            decision: ToolDecision::Approved {
+                input: input.clone(),
+                resources: vec![],
+                approval: None,
+                display: Default::default(),
+                semantics: ToolSemantics::Parallel,
+            },
+        };
+        let mut live = Live::default();
+        live.work.insert(WorkKey::Prepare);
+        let mut batch = Vec::new();
+        while let Action::Decide(key) = schedule(&view, &live) {
+            assert!(live.work.insert(WorkKey::Tool(key.clone())));
+            batch.push(key);
+        }
+        assert_eq!(batch.len(), 8);
+        assert!(matches!(schedule(&view, &live), Action::Idle));
+        for key in &batch {
+            put(&mut view, approve(key.clone()));
+            put(&mut view, Fact::ToolAdmitted { tool: key.clone() });
+            live.work.remove(&WorkKey::Tool(key.clone()));
+            live.work.insert(WorkKey::Dispatch(key.clone()));
+            assert!(matches!(schedule(&view, &live), Action::Idle));
+        }
+
+        let mut recovery = view.clone();
+        let done = batch.pop().unwrap();
+        live.work.remove(&WorkKey::Dispatch(done.clone()));
+        put(
+            &mut view,
+            Fact::LocalToolReturned {
+                tool: done.clone(),
+                settlement: ToolSettlement::Returned,
+                result: input.clone(),
+                is_error: false,
+                cell_observation: None,
+            },
+        );
+        let Action::Accept(tool, outcome) = schedule(&view, &live) else {
+            panic!("expected completed tool")
+        };
+        assert_eq!(tool, done);
+        put(
+            &mut view,
+            Fact::ToolResultAccepted {
+                tool,
+                outcome,
+                result: input.clone(),
+            },
+        );
+        let Action::Decide(ninth) = schedule(&view, &live) else {
+            panic!("released slot was not reused")
+        };
+        assert!(!batch.contains(&ninth) && ninth != done);
+        put(&mut view, approve(ninth.clone()));
+        assert!(matches!(schedule(&view, &live), Action::Lookup(key) if key == ninth));
+
+        live.work.insert(WorkKey::Dispatch(done));
+        put(&mut recovery, approve(ninth.clone()));
+        assert!(matches!(schedule(&recovery, &live), Action::Idle));
+        put(
+            &mut recovery,
+            Fact::ToolAdmitted {
+                tool: ninth.clone(),
+            },
+        );
+        assert!(matches!(schedule(&recovery, &live), Action::Lookup(key) if key == ninth));
+    }
+
     #[test]
     fn ws_fallback_decision_matrix() {
         use maka_agent_facts::{
@@ -2536,17 +2701,9 @@ mod tests {
         struct S(RunView, ContentRef, i64);
         impl S {
             fn new(retries: u32) -> Self {
-                let src = ContentBlob::new(Vec::new()).reference().clone();
-                let (d, n, b, j) = (
-                    Uuid::new_v4(),
-                    Uuid::new_v4(),
-                    Uuid::new_v4(),
-                    serde_json::to_string(&src).unwrap(),
-                );
-                let spec: RunSpec = serde_json::from_str(&format!(
-                    r#"{{"schemaVersion":{SCHEMA_VERSION},"sessionId":"ws","owner":{{"deployment":"{d}","namespace":["{n}"]}},"turnId":"t","origin":{{"kind":"local"}},"trigger":{{"kind":"message","message_id":"m"}},"workspace":"/","permissionBasis":{{"boundaryRevision":0,"binding":{{"id":"{b}","permissionEpoch":0}}}},"permissionCeiling":{{"sandbox":{{"kind":"disabled"}},"approval":{{"kind":"never"}}}},"backend":{{"kind":"model","binding":{{"connection_id":"c","connection_slug":"c","model":"m"}},"descriptor":{j}}},"collaboration":"agent","language":"en","toolDiscovery":false,"systemPrompt":{j},"toolSelection":{j},"input":{j},"budget":{{"retries":{retries}}}}}"#,
-                )).unwrap();
-                let mut s = Self(RunView::admitted(RunId::new(), spec).unwrap(), src, 1);
+                let view = model_run(retries);
+                let src = view.spec.input.clone();
+                let mut s = Self(view, src, 1);
                 s.put(RunAdmitted { spec: s.1.clone() });
                 s
             }
