@@ -31,6 +31,7 @@ import {
   type Signal,
   keyboardFrame,
   keymap,
+  lifecycle,
   safeAreaInsets,
   Scroll,
   signal,
@@ -115,7 +116,6 @@ import {
   type ChatSelection,
   createChatSelection,
 } from './ChatListSelectionBar';
-import { NewChatSheet } from './NewChatSheet';
 
 const projectPreviewLimit = 6;
 
@@ -298,6 +298,7 @@ function SessionRow(props: {
   item: ScopedSession;
   divider: boolean;
   onOpen: (item: ScopedSession) => void;
+  onDelete: (item: ScopedSession) => void;
   onRequestRename: (item: ScopedSession) => void;
 }) {
   const s = () => props.item.session;
@@ -359,7 +360,7 @@ function SessionRow(props: {
     if (selection.editing() || selection.busy()) return;
     if (id === 'pin') void togglePinSession(props.item);
     else if (id === 'rename') props.onRequestRename(props.item);
-    else if (id === actionId('delete')) void deleteSession(props.item, confirmDelete);
+    else if (id === actionId('delete')) props.onDelete(props.item);
     else if (id === archiveId()) void changeSessionArchive(props.item, generation());
     else showToast(tr('Refresh and try again.'));
   };
@@ -558,6 +559,7 @@ function SessionSection(props: {
   items: readonly ScopedSession[];
   project?: ProjectDisclosure;
   onOpen: (item: ScopedSession) => void;
+  onDelete: (item: ScopedSession) => void;
   onRequestRename: (item: ScopedSession) => void;
 }) {
   const closed = computed(() => props.project?.collapsed() ?? false);
@@ -621,6 +623,7 @@ function SessionSection(props: {
                 item={item()}
                 divider={index() < visible().length - 1}
                 onOpen={props.onOpen}
+                onDelete={props.onDelete}
                 onRequestRename={props.onRequestRename}
               />
             )}
@@ -654,15 +657,24 @@ function SessionSection(props: {
   );
 }
 
+export const canCompose = () =>
+  connectedHosts().some(
+    (c) =>
+      hasAgentEndpoint(c.connection) &&
+      (selectedScopeRootId() === null || c.host.rootId === selectedScopeRootId()),
+  );
+
 export function ChatListScreen(props: {
   active: () => boolean;
   bottomPadding: number;
   selectedChats: Signal<Selection | null>;
+  onNewChat: () => void;
+  covered: boolean;
+  registerRows(rows: () => Iterable<ScopedSession>): () => void;
   onOpenMirror(rootId?: string): void;
   onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
 }) {
   const insets = safeAreaInsets();
-  const newChatOpen = signal(false);
   const renameLayout = sheetInsets();
   const renamingItem = signal<ScopedSession | null>(null);
   const renameValue = signal('');
@@ -691,10 +703,6 @@ export function ChatListScreen(props: {
     ]),
   );
   const pager = catalogPager(pagingScope, canLoadMoreSessions, loadMoreSessions);
-  effect(() => {
-    if (!props.active() || newChatOpen() || renamingItem() || !canLoadMoreSessions()) return;
-    return keymap.bind('mod+pagedown', () => void loadMoreSessions(), { when: 'notEditing' });
-  });
   let selectionEpoch = 0;
   effect(() => {
     listScope();
@@ -784,6 +792,7 @@ export function ChatListScreen(props: {
       yield* state?.expanded() ? items : projectPreview(items, state);
     }
   }
+  cleanup(props.registerRows(visibleRows));
   const choices = (limit?: number) => {
     const generations = new Map(
       connectedHosts()
@@ -813,12 +822,6 @@ export function ChatListScreen(props: {
       : showingArchivedSessions()
         ? tr('Archived')
         : tr('Chats');
-  const canCompose = () =>
-    connectedHosts().some(
-      (c) =>
-        hasAgentEndpoint(c.connection) &&
-        (selectedScopeRootId() === null || c.host.rootId === selectedScopeRootId()),
-    );
   const botStrip = () => savedHosts().length > 1 && selectedScopeRootId() === null;
   const listStatus = computed(() => hostListStatus(scopedHosts()));
   const offlineMirroredHosts = computed(() => scopedHosts().filter(hasOfflineMirror));
@@ -930,6 +933,32 @@ export function ChatListScreen(props: {
           },
         ],
   );
+  const deleting = signal(false);
+  const onDelete = (item: ScopedSession) => {
+    void deleteSession(item, async (title, computer) => {
+      deleting.set(true);
+      try {
+        return await confirmDelete(title, computer);
+      } finally {
+        deleting.set(false);
+      }
+    });
+  };
+  effect(() => {
+    if (
+      lifecycle() !== 'active' ||
+      !props.active() ||
+      props.covered ||
+      renamingItem() ||
+      selection.editing() ||
+      selection.busy() ||
+      deleting()
+    )
+      return;
+    cleanup(keymap.bind('mod+n', props.onNewChat, { when: 'notEditing', title: tr('New Chat') }));
+    if (canLoadMoreSessions())
+      cleanup(keymap.bind('mod+pagedown', () => void loadMoreSessions(), { when: 'notEditing' }));
+  });
   const headerRightItems = computed(() => {
     if (selection.editing())
       return [
@@ -947,10 +976,7 @@ export function ChatListScreen(props: {
         key: 'compose',
         symbol: 'square.and.pencil',
         label: tr('New Chat'),
-        onPress: () => {
-          if (canCompose()) newChatOpen.set(true);
-          else openAddComputerFlow();
-        },
+        onPress: props.onNewChat,
       },
       {
         key: 'filter-menu',
@@ -1026,7 +1052,7 @@ export function ChatListScreen(props: {
                 <View
                   role="button"
                   accessibilityLabel={tr('New Chat')}
-                  onPress={() => newChatOpen.set(true)}
+                  onPress={props.onNewChat}
                   style={{
                     minHeight: 44,
                     minWidth: 44,
@@ -1268,6 +1294,7 @@ export function ChatListScreen(props: {
             title={tr('Needs Attention')}
             items={sections().attention}
             onOpen={openRow}
+            onDelete={onDelete}
             onRequestRename={openRename}
           />
           <SessionSection
@@ -1275,6 +1302,7 @@ export function ChatListScreen(props: {
             title={tr('Running')}
             items={sections().working}
             onOpen={openRow}
+            onDelete={onDelete}
             onRequestRename={openRename}
           />
           <SessionSection
@@ -1282,6 +1310,7 @@ export function ChatListScreen(props: {
             title={tr('Pinned')}
             items={sections().pinned}
             onOpen={openRow}
+            onDelete={onDelete}
             onRequestRename={openRename}
           />
           <Each of={sections().projects} key={(section) => section.group.key}>
@@ -1292,6 +1321,7 @@ export function ChatListScreen(props: {
                 items={section().items}
                 project={disclosure(section().group)}
                 onOpen={openRow}
+                onDelete={onDelete}
                 onRequestRename={openRename}
               />
             )}
@@ -1307,6 +1337,7 @@ export function ChatListScreen(props: {
             }
             items={sections().recent}
             onOpen={openRow}
+            onDelete={onDelete}
             onRequestRename={openRename}
           />
 
@@ -1362,7 +1393,7 @@ export function ChatListScreen(props: {
                   projects.selected()
                     ? () => projects.choose(null)
                     : canCreateFromEmpty()
-                      ? () => newChatOpen.set(true)
+                      ? props.onNewChat
                       : undefined
                 }
               />
@@ -1428,12 +1459,6 @@ export function ChatListScreen(props: {
             onHeight={barHeight.set}
           />
         </If>
-        <NewChatSheet
-          open={newChatOpen()}
-          onClose={() => newChatOpen.set(false)}
-          onCreated={(created) => props.onOpenSession(created)}
-        />
-
         {/* Rename Conversation Sheet */}
         <Sheet
           open={renamingItem() !== null}

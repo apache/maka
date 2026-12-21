@@ -32,7 +32,7 @@ use objc2_ui_kit::{
     UIApplicationDidEnterBackgroundNotification, UIApplicationState,
     UIApplicationWillEnterForegroundNotification, UIApplicationWillResignActiveNotification,
     UIDevice, UIFocusAnimationCoordinator, UIFocusUpdateContext, UIFont, UIFontTextStyleBody,
-    UIKeyboardAnimationCurveUserInfoKey, UIKeyboardAnimationDurationUserInfoKey,
+    UIKeyCommand, UIKeyboardAnimationCurveUserInfoKey, UIKeyboardAnimationDurationUserInfoKey,
     UIKeyboardDidChangeFrameNotification, UIKeyboardFrameEndUserInfoKey,
     UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIPress, UIPressesEvent,
     UIResponder, UISceneActivationState, UISceneDidActivateNotification,
@@ -363,6 +363,23 @@ define_class!(
         #[unsafe(method(canBecomeFirstResponder))]
         fn can_become_first_responder(&self) -> bool {
             true
+        }
+
+        #[unsafe(method_id(keyCommands))]
+        fn key_commands(&self) -> Option<Retained<NSArray<UIKeyCommand>>> {
+            // SAFETY: UIResponder's keyCommands returns an optional command array.
+            let inherited = unsafe { msg_send![super(self), keyCommands] };
+            match self.target() {
+                Some(target) => crate::keymap::commands(self, &target, inherited),
+                None => inherited,
+            }
+        }
+
+        #[unsafe(method(nshShortcut:))]
+        fn shortcut(&self, command: &UIKeyCommand) {
+            if let Some(target) = self.target() {
+                crate::keymap::shortcut(self, &target, command);
+            }
         }
 
         /// Hardware keys no responder inside handled: the app's shortcuts

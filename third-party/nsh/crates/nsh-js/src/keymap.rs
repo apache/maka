@@ -40,8 +40,9 @@ struct Binding {
 }
 
 /// How a binding fires: `keymap.bind`'s options.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Options {
+    title: Option<Arc<str>>,
     when: When,
     repeat: bool,
     pass_through: bool,
@@ -150,6 +151,10 @@ fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
     if !js::is_object(options) {
         return Err(type_error(cx, "keymap.bind: options must be an object"));
     }
+    let title = js::get(cx, options, "title")?;
+    let title = (!title.is_undefined())
+        .then(|| js::to_string(cx, title.raw()).map(Arc::from))
+        .transpose()?;
     let repeat = js::to_bool(cx, js::get(cx, options, "repeat")?.raw());
     let pass_through = js::to_bool(cx, js::get(cx, options, "passThrough")?.raw());
     let for_focus = js::to_bool(cx, js::get(cx, options, "forFocus")?.raw());
@@ -192,6 +197,7 @@ fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
     let value = js::get(cx, options, "when")?;
     if value.is_undefined() {
         return Ok(Options {
+            title,
             when: When::Auto,
             repeat,
             pass_through,
@@ -211,6 +217,7 @@ fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
         }
     };
     Ok(Options {
+        title,
         when,
         repeat,
         pass_through,
@@ -321,7 +328,7 @@ native! {
                 id: first_id + i as u32,
                 text,
                 keystroke,
-                options,
+                options: options.clone(),
                 window,
                 handler,
             },
@@ -502,10 +509,16 @@ fn send(cx: Ctx) -> R<()> {
         }
     });
     table.extend(views);
+    let titles = bindings
+        .iter()
+        .filter_map(|b| Some((b.id, b.options.title.clone()?)))
+        .collect();
     drop(bindings);
     let op = Op::SetProp {
         id: ROOT_ID,
-        prop: Prop::Keymap(Arc::new(nsh_core::keymap::Keymap::new(table))),
+        prop: Prop::Keymap(Arc::new(
+            nsh_core::keymap::Keymap::new(table).with_titles(titles),
+        )),
     };
     crate::dom::push_op(cx, op).map_err(|_| js::Throw)
 }
@@ -633,6 +646,8 @@ export interface ActionEvent {
 }
 
 export interface KeyBindingOptions {
+  /** Localized shortcut menu title for Command character bindings on iPad. */
+  title?: string;
   /** When the binding fires while a text input (or a web view) has the
    * keyboard focus. By default it does unless the input uses the keystroke
    * itself: keys that type, move the caret or delete, and select all, cut,

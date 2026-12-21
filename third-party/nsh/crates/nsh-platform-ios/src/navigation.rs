@@ -453,7 +453,7 @@ fn content_scroll(root: &UIView, below_header: bool) -> Option<Retained<UIScroll
     best.map(|(_, scroll)| scroll)
 }
 
-fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
+pub(crate) fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
     if view.isFirstResponder() {
         return Some(view.retain());
     }

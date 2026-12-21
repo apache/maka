@@ -102,11 +102,15 @@ export function ChatSearchBar(props: {
   effect(() => {
     if (!props.keysEnabled) return;
     const options = { when: focused() ? 'always' : 'notEditing' } as const;
-    cleanup(keymap.bind('mod+f', () => field?.focus(), options));
+    cleanup(
+      keymap.bind('mod+f', () => field?.focus(), { ...options, title: tr('Search in Chat') }),
+    );
     cleanup(keymap.bind('escape', props.onClose, options));
     if (!canMove()) return;
-    cleanup(keymap.bind('mod+g', () => move(1), options));
-    cleanup(keymap.bind('mod+shift+g', () => move(-1), options));
+    cleanup(keymap.bind('mod+g', () => move(1), { ...options, title: tr('Next match') }));
+    cleanup(
+      keymap.bind('mod+shift+g', () => move(-1), { ...options, title: tr('Previous match') }),
+    );
   });
 
   const count = () =>

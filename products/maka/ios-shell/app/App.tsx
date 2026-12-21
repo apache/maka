@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { closeCodeBlock, CodeBlockModal } from './CodeBlockModal';
+import { closeCodeBlock, codeBlockOpen, CodeBlockModal } from './CodeBlockModal';
 import { hasAgentEndpoint, hostQuery, type AgentObservation, type AgentSession } from './bridge';
 import {
   cleanup,
@@ -47,8 +47,9 @@ import {
 } from 'nsh/base';
 import { isAvailable, TabView, type TabBarItem, type TabAccessoryPlacement } from 'nsh/mobile';
 import { formatCount, tr } from './locale';
-import { ChatListScreen } from './screens/chats/ChatListScreen';
-import type { Selection } from './screens/chats/chatListSelection';
+import { adjacentChat, type Selection } from './screens/chats/chatListSelection';
+import { NewChatSheet } from './screens/chats/NewChatSheet';
+import { canCompose, ChatListScreen } from './screens/chats/ChatListScreen';
 import { RunningChatsAccessory, RunningChatsSheet } from './screens/chats/RunningChats';
 import { ChatScreen } from './screens/chats/ChatScreen';
 import {
@@ -118,6 +119,7 @@ import {
   hostBootstrapError,
   isBootstrapped,
   isPairingBusy,
+  openAddComputerFlow,
   isPairingModalOpen,
   startHostPool,
   hostById,
@@ -378,14 +380,14 @@ function MainTabShell() {
     known: ScopedSession | undefined,
     {
       pending,
-      fromAccessory,
+      fromCatalogRoot,
       afterClose,
       stillSelected,
       replaceMirror,
       link,
     }: {
       pending?: InboxRoute;
-      fromAccessory?: boolean;
+      fromCatalogRoot?: boolean;
       afterClose?: Promise<void>;
       stillSelected?: () => boolean;
       replaceMirror?: MirrorDetail;
@@ -437,7 +439,7 @@ function MainTabShell() {
       if (!current()) return;
       if (link) closeCodeBlock();
       chatsNav.setRoutes([
-        ...(pending || fromAccessory || (link && !link.inChat)
+        ...(pending || fromCatalogRoot || (link && !link.inChat)
           ? routes.slice(0, 1)
           : replaceMirror
             ? routes.slice(0, -1)
@@ -595,6 +597,27 @@ function MainTabShell() {
   });
 
   const runningOpen = signal(false);
+  const newChatOpen = signal(false);
+  const compose = () => {
+    if (canCompose()) newChatOpen.set(true);
+    else openAddComputerFlow();
+  };
+  const chatsCovered = () =>
+    newChatOpen() ||
+    runningOpen() ||
+    isPairingModalOpen() ||
+    codeBlockOpen() ||
+    currentDeepLink()?.target === 'session';
+  let visibleRows: (() => Iterable<ScopedSession>) | undefined;
+  const openFromCatalog = (item: ScopedSession) =>
+    openConversation(item.rootId, item.session.id, item.hostName, item, { fromCatalogRoot: true });
+  const newChatSheet = () => (
+    <NewChatSheet
+      open={newChatOpen()}
+      onClose={() => newChatOpen.set(false)}
+      onCreated={openFromCatalog}
+    />
+  );
   const chatsPage = (route: ChatsRoute) => {
     if (route.name === 'server') {
       return (
@@ -653,7 +676,14 @@ function MainTabShell() {
     if (route.name === 'chat') {
       return (
         <ChatScreen
-          covered={runningOpen()}
+          covered={chatsCovered()}
+          onNewChat={compose}
+          onShowChats={() => chatsNav.popToRoot()}
+          onStepChat={(step) => {
+            if (!visibleRows) return;
+            const next = adjacentChat(visibleRows(), route.item.key, step);
+            if (next) openFromCatalog(next);
+          }}
           item={route.item}
           backToChat={chatsNav.routes().indexOf(route) > 1}
           mainChat={route.main}
@@ -721,6 +751,14 @@ function MainTabShell() {
         active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
         bottomPadding={rootBottomPadding()}
         selectedChats={chatSelection}
+        covered={chatsCovered()}
+        onNewChat={compose}
+        registerRows={(rows) => {
+          visibleRows = rows;
+          return () => {
+            if (visibleRows === rows) visibleRows = undefined;
+          };
+        }}
         onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
         onOpenSession={(item, stillSelected) =>
           openConversation(item.rootId, item.session.id, item.hostName, item, {
@@ -1052,7 +1090,7 @@ function MainTabShell() {
       const routes = origin.routes();
       if (currentDeepLink()?.target === 'session') clearDeepLink();
       openConversation(item.rootId, item.session.id, item.hostName, item, {
-        fromAccessory: true,
+        fromCatalogRoot: true,
         afterClose,
         stillSelected: () => origin.routes() === routes && !selectingChats(),
       });
@@ -1090,6 +1128,7 @@ function MainTabShell() {
             {settingsPage}
           </NavStack>
         </TabView>
+        {newChatSheet()}
         <RunningChatsSheet
           open={runningOpen()}
           close={() => runningOpen.set(false)}
@@ -1116,6 +1155,7 @@ function MainTabShell() {
   });
   return (
     <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
+      {newChatSheet()}
       <NavStack state={chatsNav} style={tabStyle(0)}>
         {chatsPage}
       </NavStack>

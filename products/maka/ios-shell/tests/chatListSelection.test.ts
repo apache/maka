@@ -20,6 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  adjacentChat,
   beginBatch,
   planBatch,
   reconcile,
@@ -285,4 +286,17 @@ test('a delete confirmation binds the exact selection, revision and connection, 
   );
   epoch++;
   assert.equal(next.canConfirm(selection), false);
+});
+
+test('keyboard switching follows displayed order across hosts and wraps only within the list', () => {
+  const a = row('home', '1');
+  const b = row('work', '1');
+  const c = row('work', '2');
+  const rows = [b, c, a];
+  assert.equal(adjacentChat(rows.values(), b.key, 1), c);
+  assert.equal(adjacentChat(rows.values(), a.key, -1), c);
+  assert.equal(adjacentChat(rows, b.key, -1), a);
+  assert.equal(adjacentChat(rows, a.key, 1), b);
+  assert.equal(adjacentChat([a], a.key, 1), undefined);
+  assert.equal(adjacentChat([b, c], a.key, -1), undefined);
 });
