@@ -390,6 +390,7 @@ export function buildWebUiCatalog() {
           channels: { kind: 'settings', title: text('Channels') },
           network: { kind: 'settings', title: text('Network') },
           storage: { kind: 'settings', title: text('Storage') },
+          imports: { kind: 'settings', title: localizedTitle('Import') },
           'system-permissions': { kind: 'settings', title: text('System permissions') },
           'remote-access': { kind: 'settings', title: text('Remote Access') },
           plugins: { kind: 'settings', title: text('Plugins') },

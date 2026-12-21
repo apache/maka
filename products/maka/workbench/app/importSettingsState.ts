@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import { randomUUID } from 'crypto';
+import { host as nativeHost } from 'maka/host';
 import {
   batch,
   cleanup,
@@ -59,7 +61,8 @@ import {
   type ImportToolKind,
 } from './importConversationCore';
 import { tr } from './locale';
-import type { RootClient } from './rootClient';
+import { mutateRoot, type RootClient } from './rootClient';
+import { rootWrite } from './rootWrites';
 import { unwrapControlReceipt } from './sessionLifecycle';
 import { errorText, renderText } from './text';
 
@@ -75,6 +78,13 @@ export type ImportPickerOverlay =
 
 const SEARCH_DEBOUNCE_MS = 200;
 
+class SettledImportRejectionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SettledImportRejectionError';
+  }
+}
+
 function sourcePathsSignature(list: readonly AgentImportSource[]): string {
   return JSON.stringify(list.map((s) => [s.id, s.path, s.location]));
 }
@@ -84,6 +94,10 @@ export function createImportSettings(
   active: () => boolean,
   callbacks?: {
     openSession?: () => ((sessionId: string) => Promise<boolean>) | null;
+    mutateImport?: (
+      input: AgentImportChange,
+      options?: { readonly operationId?: string },
+    ) => Promise<AgentImportResult>;
   },
 ) {
   const narrowLayout = () => platform.idiom === 'terminal' || windowSize().width < 760;
@@ -184,6 +198,8 @@ export function createImportSettings(
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let probedOnce = false;
   let sourcesDirty = false;
+  let workspaceFromTarget = false;
+  let pendingCopyOp: { intentKey: string; operationId: string } | null = null;
 
   const clearPreviewSelection = () => {
     previewGeneration += 1;
@@ -200,6 +216,7 @@ export function createImportSettings(
 
   cleanup(() => {
     alive = false;
+    pendingCopyOp = null;
     if (searchTimer !== null) {
       clearTimeout(searchTimer);
       searchTimer = null;
@@ -209,11 +226,28 @@ export function createImportSettings(
   const client: ImportBackendClient = {
     importDirectories: (input: AgentDirectories) => host.query('agent', 'importDirectories', input),
     imports: (input: AgentImportsRead) => host.query('agent', 'imports', input),
-    mutate: async (input: AgentImportChange) =>
-      unwrapControlReceipt(
+    mutate: async (input: AgentImportChange, options?: { readonly operationId?: string }) => {
+      if (callbacks?.mutateImport) {
+        return callbacks.mutateImport(input, options);
+      }
+      if (
+        options?.operationId &&
+        host.localFolderPicker === false &&
+        host.rootId &&
+        host.rootId !== '__web__' &&
+        typeof (nativeHost as { rootMutate?: unknown }).rootMutate === 'function'
+      ) {
+        const reply = await mutateRoot(
+          rootWrite(host.rootId, 'import', input, options.operationId),
+        );
+        if (reply.kind === 'rejected') throw new SettledImportRejectionError(reply.error);
+        return reply.value;
+      }
+      return unwrapControlReceipt(
         'import',
         (await host.mutation('agent', 'import', input)).reply,
-      ) as AgentImportResult,
+      ) as AgentImportResult;
+    },
   };
 
   const queryDirectories: RootClient['query'] = ((
@@ -270,17 +304,41 @@ export function createImportSettings(
     }
   };
 
+  const setManualWorkspacePath = (path: string | null) => {
+    workspaceFromTarget = false;
+    manualWorkspacePath.set(path);
+  };
+
   const commitCwdDraft = () => {
     const next = cwdDraft().trim() || null;
     if (cwdFilter() !== next) {
-      cwdFilter.set(next);
+      batch(() => {
+        cwdFilter.set(next);
+        if (workspaceFromTarget) {
+          workspaceFromTarget = false;
+          manualWorkspacePath.set(null);
+        }
+      });
     }
   };
 
+  const selectProjectCwd = (path: string) => {
+    batch(() => {
+      cwdFilter.set(path);
+      cwdDraft.set(path);
+      if (workspaceFromTarget) {
+        workspaceFromTarget = false;
+        manualWorkspacePath.set(null);
+      }
+    });
+  };
+
   const clearCwdFilter = () => {
+    workspaceFromTarget = false;
     batch(() => {
       cwdFilter.set(null);
       cwdDraft.set('');
+      manualWorkspacePath.set(null);
     });
   };
 
@@ -306,10 +364,12 @@ export function createImportSettings(
 
   const clearAllFilters = () => {
     clearSearch();
+    workspaceFromTarget = false;
     batch(() => {
       cwdFilter.set(null);
       cwdDraft.set('');
       includeArchived.set(false);
+      manualWorkspacePath.set(null);
     });
   };
 
@@ -922,6 +982,21 @@ export function createImportSettings(
       item.entry.title ||
       tr('Imported conversation');
 
+    // Reuse the pending operationId across retries for the exact same copy intent
+    // so an interrupted remote RPC reconciles idempotently without duplicate sessions.
+    const intentKey = JSON.stringify([
+      host.rootId ?? '',
+      item.key,
+      currentPreview.selection.digest,
+      workspacePath,
+      title,
+    ]);
+    const operationId =
+      pendingCopyOp && pendingCopyOp.intentKey === intentKey
+        ? pendingCopyOp.operationId
+        : randomUUID();
+    pendingCopyOp = { intentKey, operationId };
+
     batch(() => {
       importing.set(true);
       actionError.set('');
@@ -929,12 +1004,18 @@ export function createImportSettings(
     });
 
     try {
-      const result = await client.mutate({
-        kind: 'copy',
-        selection: currentPreview.selection,
-        path: workspacePath,
-        title,
-      });
+      const result = await client.mutate(
+        {
+          kind: 'copy',
+          selection: currentPreview.selection,
+          path: workspacePath,
+          title,
+        },
+        { operationId },
+      );
+      if (pendingCopyOp?.operationId === operationId) {
+        pendingCopyOp = null;
+      }
       if (!alive || myLoadGen !== loadGeneration) return;
       if (result.kind === 'imported') {
         const opener = callbacks?.openSession?.();
@@ -977,6 +1058,12 @@ export function createImportSettings(
           : tr('Import is temporarily unavailable. Check the target workspace and try again.'),
       );
     } catch (reason) {
+      if (
+        reason instanceof SettledImportRejectionError &&
+        pendingCopyOp?.operationId === operationId
+      ) {
+        pendingCopyOp = null;
+      }
       if (!alive || myLoadGen !== loadGeneration) return;
       batch(() => {
         importing.set(false);
@@ -1052,11 +1139,16 @@ export function createImportSettings(
     }
     const wasManaging = untracked(managingSources);
     const nextCwd = target.cwd !== undefined ? target.cwd : null;
+    const hasSources = untracked(sources).length > 0;
     const filtersChanged =
       untracked(toolFilter) !== 'all' ||
       untracked(searchText) !== '' ||
       untracked(cwdFilter) !== nextCwd ||
       untracked(includeArchived) !== false;
+    workspaceFromTarget = Boolean(target.workspacePath);
+    if (!hasSources) {
+      sourcesDirty = false;
+    }
     batch(() => {
       filterPopoverOpen.set(false);
       pickerOverlay.set(null);
@@ -1069,13 +1161,20 @@ export function createImportSettings(
       cwdDraft.set(nextCwd ?? '');
       includeArchived.set(false);
       manualWorkspacePath.set(target.workspacePath ?? null);
+      if (!hasSources) {
+        items.set([]);
+        cursors.set(new Map());
+        catalogError.set('');
+        loadMoreError.set('');
+        clearPreviewSelection();
+      }
     });
     if (
+      hasSources &&
       !filtersChanged &&
       wasManaging &&
       active() &&
       !untracked(loadingSources) &&
-      untracked(sources).length > 0 &&
       (sourcesDirty || untracked(items).length === 0)
     ) {
       void fetchCatalogPage(true);
@@ -1098,8 +1197,26 @@ export function createImportSettings(
       clearTimeout(searchTimer);
       searchTimer = null;
     }
-    filterPopoverOpen.set(false);
-    pickerOverlay.set(null);
+    loadGeneration += 1;
+    catalogGeneration += 1;
+    previewGeneration += 1;
+    projectsGeneration += 1;
+    workspaceFromTarget = false;
+    batch(() => {
+      filterPopoverOpen.set(false);
+      pickerOverlay.set(null);
+      managingSources.set(false);
+      narrowStep.set('list');
+      manualWorkspacePath.set(null);
+      importing.set(false);
+      openingSession.set(false);
+      sourceMutationBusy.set(false);
+      loadingSources.set(false);
+      loadingCatalog.set(false);
+      loadingMore.set(false);
+      loadingPreview.set(false);
+      loadingMorePreview.set(false);
+    });
   };
 
   const refresh = () => {
@@ -1212,6 +1329,8 @@ export function createImportSettings(
     hasMoreCatalog,
     hasActiveFilters,
     commitCwdDraft,
+    selectProjectCwd,
+    setManualWorkspacePath,
     clearCwdFilter,
     onSearchDraftChange,
     clearSearch,

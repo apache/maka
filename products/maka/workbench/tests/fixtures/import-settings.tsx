@@ -18,6 +18,10 @@
  */
 
 import { mount, signal, Text, View } from 'nsh';
+import type {
+  AgentImportChange,
+  AgentImportResult,
+} from '../../../../../packages/plugin-sdk/src/index.js';
 import type { UiHost } from '../../../../../packages/plugin-sdk/src/workbench';
 import { createHost, HostProvider } from '../../app/host';
 import { ImportSettings } from '../../app/ImportSettings';
@@ -33,8 +37,11 @@ function Fixture() {
   const openedSession = signal('none');
   const closedCount = signal(0);
   const openShouldFail = signal(true);
+  const copyOpSummary = signal('copyOps:0');
   const wide = signal(false);
 
+  const seenCopyOperationIds: string[] = [];
+  let copyAttempt = 0;
   let sourceRevision = 1;
   let activeSources = [
     {
@@ -168,53 +175,8 @@ function Fixture() {
       }
       throw new Error(`Unexpected query: ${endpoint}.${method}`);
     },
-    async mutation(endpoint: string, method: string, input?: Record<string, unknown>) {
-      if (endpoint === 'agent' && method === 'import' && input?.kind === 'copy') {
-        importedActiveSessionId = 'sess_imported_1';
-        return {
-          operationId: 'op_import_1',
-          reply: {
-            receipt: {
-              kind: 'recorded',
-              outcome: {
-                kind: 'returned',
-                result: {
-                  kind: 'success',
-                  value: {
-                    kind: 'imported',
-                    session: { id: 'sess_imported_1' },
-                  },
-                },
-              },
-            },
-          },
-        };
-      }
-      if (endpoint === 'agent' && method === 'import' && input?.kind === 'remove_source') {
-        const removeId = typeof input.id === 'string' ? input.id : '';
-        sourceRevision += 1;
-        activeSources = activeSources.filter((src) => src.id !== removeId);
-        return {
-          operationId: 'op_remove_source_1',
-          reply: {
-            receipt: {
-              kind: 'recorded',
-              outcome: {
-                kind: 'returned',
-                result: {
-                  kind: 'success',
-                  value: {
-                    kind: 'sources',
-                    revision: sourceRevision,
-                    sources: activeSources,
-                  },
-                },
-              },
-            },
-          },
-        };
-      }
-      throw new Error(`Unexpected mutation: ${endpoint}.${method}`);
+    async mutation() {
+      throw new Error('Unexpected raw host.mutation');
     },
     async subscribe() {
       return {
@@ -226,12 +188,50 @@ function Fixture() {
     },
   } as unknown as UiHost);
 
+  const mutateImport = async (
+    input: AgentImportChange,
+    options?: { readonly operationId?: string },
+  ): Promise<AgentImportResult> => {
+    if (input.kind === 'copy') {
+      const opId = options?.operationId ?? 'missing';
+      seenCopyOperationIds.push(opId);
+      copyAttempt += 1;
+      if (copyAttempt === 1) {
+        copyOpSummary.set('copyOps:1');
+        throw new Error('RPC timeout');
+      }
+      if (copyAttempt === 2) {
+        const reused = seenCopyOperationIds[1] === seenCopyOperationIds[0];
+        copyOpSummary.set(`copyOps:2:${reused ? 'same' : 'distinct'}`);
+        return { kind: 'unavailable' };
+      }
+      const rotated = seenCopyOperationIds[2] !== seenCopyOperationIds[1];
+      copyOpSummary.set(`copyOps:3:${rotated ? 'reset' : 'reused'}`);
+      importedActiveSessionId = 'sess_imported_1';
+      return {
+        kind: 'imported',
+        session: { id: 'sess_imported_1' },
+      };
+    }
+    if (input.kind === 'remove_source') {
+      sourceRevision += 1;
+      activeSources = activeSources.filter((src) => src.id !== input.id);
+      return {
+        kind: 'sources',
+        revision: sourceRevision,
+        sources: activeSources,
+      };
+    }
+    throw new Error(`Unexpected import mutation: ${input.kind}`);
+  };
+
   const owner = createImportSettings(host, () => true, {
     openSession: () => async (id) => {
       if (openShouldFail()) return false;
       openedSession.set(id);
       return true;
     },
+    mutateImport,
   });
   owner.activate();
 
@@ -245,23 +245,46 @@ function Fixture() {
     <HostProvider value={host}>
       <SettingsWideProvider value={wide.set}>
         <View style={{ flex: 1, minHeight: 0 }}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, padding: 8 }}>
+          <View
+            style={{
+              flexDirection: 'row',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              gap: 6,
+              padding: 8,
+            }}
+          >
             <If when={owner.nested()}>
               <SettingsButton label="Back" onPress={handleBack} />
             </If>
             <SettingsButton label="EscapeBack" onPress={handleBack} />
             <SettingsButton
               label="TargetMaka"
-              onPress={() => owner.applyPageTarget({ cwd: '/workspace/maka' })}
+              onPress={() =>
+                owner.applyPageTarget({
+                  cwd: '/workspace/maka',
+                  workspacePath: '/workspace/maka',
+                })
+              }
             />
+            <SettingsButton label="TargetRoot" onPress={() => owner.applyPageTarget({})} />
             <SettingsButton
               label="TargetSources"
               onPress={() => owner.applyPageTarget({ section: 'sources' })}
+            />
+            <SettingsButton
+              label="ReopenCycle"
+              onPress={() => {
+                owner.deactivate();
+                owner.activate();
+              }}
             />
             <SettingsButton label="AllowOpen" onPress={() => openShouldFail.set(false)} />
             <Text>{owner.title()}</Text>
             <Text>{'opened:' + openedSession()}</Text>
             <Text>{'closed:' + closedCount()}</Text>
+            <Text>{copyOpSummary()}</Text>
+            <Text>{'ws:' + (owner.targetWorkspacePath() ?? 'none')}</Text>
             <If when={owner.headerAction()}>
               <SettingsButton
                 label={owner.headerAction()!.label}

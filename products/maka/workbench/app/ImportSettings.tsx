@@ -502,12 +502,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                       surface="subtle"
                       selected={active()}
                       accessibilityLabel={project().name}
-                      onPress={() => {
-                        batch(() => {
-                          owner.cwdFilter.set(project().path);
-                          owner.cwdDraft.set(project().path);
-                        });
-                      }}
+                      onPress={() => owner.selectProjectCwd(project().path)}
                       style={{
                         ...menuRowStyle(),
                         width: '100%',
@@ -1515,7 +1510,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
               create={(workspace) => {
                 if (workspace.kind !== 'directory') return;
                 if (current.kind === 'workspace') {
-                  owner.manualWorkspacePath.set(workspace.path);
+                  owner.setManualWorkspacePath(workspace.path);
                   return;
                 }
                 void owner.addSourceFolder(current.tool, workspace.path);

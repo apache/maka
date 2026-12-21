@@ -99,15 +99,26 @@ fn import_settings_filters_sources_subpage_back_and_import_open_work_end_to_end(
     app.press("role:button[Clear folder filter]").unwrap();
     app.wait_for("text:Old archived chat").unwrap();
 
-    // Deep-link targeting clears stale Include archived filter and applies target cwd.
+    // Deep-link targeting sets cwd + workspacePath; clearing the folder filter releases
+    // manualWorkspacePath so selecting another conversation follows its own preview cwd.
     app.press("role:button[TargetMaka]").unwrap();
     app.wait_for_gone("text:Old archived chat", Duration::from_secs(3))
         .unwrap();
+    app.wait_for("text:ws:/workspace/maka").unwrap();
     app.press("role:button[Clear folder filter]").unwrap();
     app.wait_for("text:Antigravity design session").unwrap();
+    app.press("id:import-entry-sess_anti").unwrap();
+    app.wait_for("text:ws:/workspace/other").unwrap();
 
-    // Enter nested Sources subpage via deep-link, verify default hints & OpenCode DB field,
-    // remove Antigravity source, and step back without closing Settings (`back()` returns false).
+    // Entering Sources and cycling deactivate() -> activate() resets managingSources so reopen
+    // lands on the root Import browser instead of remaining stuck in Conversation sources.
+    app.press("role:button[TargetSources]").unwrap();
+    app.wait_for("text:Conversation sources").unwrap();
+    app.press("role:button[ReopenCycle]").unwrap();
+    app.wait_for("text:Refactor popover trigger").unwrap();
+
+    // Enter nested Sources subpage, verify default hints & OpenCode DB field, remove Antigravity
+    // source, and step back without closing Settings (`back()` returns false).
     app.press("role:button[TargetSources]").unwrap();
     app.wait_for("text:Conversation sources").unwrap();
     app.wait_for("text:Default folder: ~/.gemini/antigravity")
@@ -129,9 +140,21 @@ fn import_settings_filters_sources_subpage_back_and_import_open_work_end_to_end(
     app.press("role:button[EscapeBack]").unwrap();
     app.wait_for("text:closed:1").unwrap();
 
-    // Import & Open handles openSession() returning false by surfacing an error and refreshing
-    // the catalog so the newly imported conversation exposes "Open imported".
+    // Retry idempotency:
+    // 1. Unsettled RPC timeout keeps pendingCopyOp so attempt 2 reuses the exact same operationId.
+    // 2. Settled `unavailable` clears pendingCopyOp so attempt 3 rotates to a fresh operationId.
+    // 3. When openSession() returns false, the UI surfaces an error and refreshes to "Open imported".
     app.press("role:button[Import & Open]").unwrap();
+    app.wait_for("text:Could not import conversation. RPC timeout")
+        .unwrap();
+    app.press("role:button[Import & Open]").unwrap();
+    app.wait_for("text:copyOps:2:same").unwrap();
+    app.wait_for(
+        "text:Import is temporarily unavailable. Check the target workspace and try again.",
+    )
+    .unwrap();
+    app.press("role:button[Import & Open]").unwrap();
+    app.wait_for("text:copyOps:3:reset").unwrap();
     app.wait_for("text:Could not open the conversation.")
         .unwrap();
     app.wait_for("role:button[Open imported]").unwrap();
@@ -140,4 +163,16 @@ fn import_settings_filters_sources_subpage_back_and_import_open_work_end_to_end(
     app.press("role:button[AllowOpen]").unwrap();
     app.press("role:button[Open imported]").unwrap();
     app.wait_for("text:opened:sess_imported_1").unwrap();
+
+    // Leaving an empty Sources subpage via applyPageTarget({}) clears stale items & preview.
+    app.press("role:button[TargetSources]").unwrap();
+    app.wait_for("text:Conversation sources").unwrap();
+    app.press("role:button[Remove source Claude Code]").unwrap();
+    app.wait_for_gone(
+        "role:button[Remove source Claude Code]",
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    app.press("role:button[TargetRoot]").unwrap();
+    app.wait_for("text:No conversation sources found").unwrap();
 }
