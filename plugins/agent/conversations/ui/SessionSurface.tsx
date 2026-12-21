@@ -2461,9 +2461,11 @@ export function createConversationUi(
     }
     open({ kind: 'models', sessionId: context.sessionId });
   };
-  const commandSettings = (context: ActionContext) => {
-    if (closeCommand(context))
-      open({ kind: 'settings', sessionId: context.sessionId, page: 'connections' });
+  const commandSettings = (
+    context: ActionContext,
+    page: 'connections' | 'memory' | 'skills' | 'mcp' | 'roles',
+  ) => {
+    if (closeCommand(context)) open({ kind: 'settings', sessionId: context.sessionId, page });
   };
   const commandFiles = (context: ActionContext) => {
     if (context.sessionId && context.sessionId === botSession()) return;
@@ -5400,7 +5402,12 @@ export function createConversationUi(
         case 'models':
           return commandModels(source);
         case 'settings':
-          return commandSettings(source);
+          return commandSettings(source, 'connections');
+        case 'memory':
+        case 'skills':
+        case 'mcp':
+        case 'roles':
+          return commandSettings(source, id);
         case 'files':
           return commandFiles(source);
         case 'goal':

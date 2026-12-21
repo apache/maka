@@ -18,6 +18,7 @@
  */
 
 import * as workbenchUi from '../../workbench/app/App';
+import { managementCommands } from '../../../../plugins/agent/conversations/managementCommands';
 import * as conversationsUi from '../../../../plugins/agent/conversations/ui/index';
 import * as composerUi from '../../../../plugins/agent/composer/ui/index';
 import * as workspaceFilesUi from '../../../../plugins/workspace/workspace-files/ui/index';
@@ -153,6 +154,7 @@ export function buildWebUiCatalog() {
             order: 50,
             trigger: 'settings',
           },
+          ...managementCommands,
           files: {
             kind: 'command',
             title: text('Files'),
