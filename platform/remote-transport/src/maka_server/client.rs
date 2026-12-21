@@ -183,13 +183,65 @@ impl MakaServerClient {
     }
 
     pub async fn via_relay(target: ServerRelayTarget) -> Result<Self> {
-        let relay = ServerApiRelayTransport::bind(target).await?;
+        Self::via_relay_with_identity(target, None).await
+    }
+
+    pub async fn via_relay_with_identity(
+        target: ServerRelayTarget,
+        identity: Option<&DeviceIdentity>,
+    ) -> Result<Self> {
+        let relay = ServerApiRelayTransport::bind_with_identity(target, identity).await?;
         Ok(Self::from_active(ActiveClient {
             origin: relay.origin(),
             http: relay.request_client()?,
             allow_insecure_http: false,
             relay: Some(relay),
         }))
+    }
+
+    pub fn from_relay_endpoint(
+        endpoint: Arc<crate::PeerEndpoint>,
+        server_peer_id: &str,
+    ) -> Result<Self> {
+        let relay = ServerApiRelayTransport::from_endpoint(endpoint, server_peer_id)?;
+        Ok(Self::from_active(ActiveClient {
+            origin: relay.origin(),
+            http: relay.request_client()?,
+            allow_insecure_http: false,
+            relay: Some(relay),
+        }))
+    }
+
+    pub fn is_relay_backed(&self) -> bool {
+        self.active().relay.is_some()
+    }
+
+    pub fn relay_control_peer_id(&self) -> Option<String> {
+        self.active()
+            .relay
+            .as_ref()
+            .map(ServerApiRelayTransport::server_peer_id)
+    }
+
+    pub fn is_relay_closed(&self) -> bool {
+        self.active()
+            .relay
+            .as_ref()
+            .is_some_and(ServerApiRelayTransport::is_closed)
+    }
+
+    pub fn has_relay_auth_denied(&self) -> bool {
+        self.active()
+            .relay
+            .as_ref()
+            .is_some_and(ServerApiRelayTransport::has_relay_auth_denied)
+    }
+
+    pub fn has_newer_valid_grant(&self, now_unix_secs: u64, next_relays: &[crate::Relay]) -> bool {
+        self.active()
+            .relay
+            .as_ref()
+            .is_some_and(|relay| relay.has_newer_valid_grant(now_unix_secs, next_relays))
     }
 
     fn from_active(active: ActiveClient) -> Self {
@@ -205,6 +257,24 @@ impl MakaServerClient {
     pub fn switch_endpoint(&self, next: &Self) {
         let next = next.active();
         *self.active.write().unwrap() = next;
+    }
+
+    pub async fn close(&self) {
+        let active = self.active();
+        if let Some(relay) = &active.relay {
+            relay.close().await;
+        }
+    }
+
+    pub async fn switch_and_close_previous(&self, next: &Self) {
+        let previous = {
+            let next = next.active();
+            let mut guard = self.active.write().unwrap();
+            std::mem::replace(&mut *guard, next)
+        };
+        if let Some(relay) = &previous.relay {
+            relay.close().await;
+        }
     }
 
     fn active(&self) -> Arc<ActiveClient> {

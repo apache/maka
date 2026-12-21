@@ -33,8 +33,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use maka_remote_pairing::RelayEndpoint;
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use maka_remote_pairing::{
+    FLEET_GRANT_BUCKET_SECS, FLEET_GRANT_MIN_TTL_SECS, RelayEndpoint, RelayGrantScope, RelaySecret,
+    parse_peer_id,
+};
+use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 
 mod config;
@@ -86,22 +89,29 @@ impl CoLocatedRelay {
     }
 }
 
+pub(super) fn fleet_grant_exp_unix_secs(now_ms: u64) -> u64 {
+    let now_secs = now_ms / 1000;
+    ((now_secs / FLEET_GRANT_BUCKET_SECS) + 1) * FLEET_GRANT_BUCKET_SECS + FLEET_GRANT_MIN_TTL_SECS
+}
+
 pub(super) enum ControlProfile {
     Builtin,
     Live {
         endpoint: iroh::Endpoint,
-        open_relays: Vec<crate::Relay>,
+        relays: Vec<crate::Relay>,
     },
 }
 
 pub(super) struct Public {
     pub(super) update: Update,
     pub(super) web_ui: Option<&'static [WebAsset]>,
+    pub(super) builtin: bool,
     pub(super) server_url: String,
     pub(super) server_urls: Vec<String>,
     pub(super) cert_sha256: Option<String>,
     pub(super) relay_urls: Vec<RelayEndpoint>,
     pub(super) control_relay_urls: Vec<RelayEndpoint>,
+    pub(super) control_relay_secrets: BTreeMap<String, RelaySecret>,
     pub(super) profile: Option<(String, ControlProfile)>,
     pub(super) local_relay_url: Option<RelayEndpoint>,
     pub(super) co_located_relay: Option<CoLocatedRelay>,
@@ -113,31 +123,130 @@ pub(super) struct Public {
 }
 
 impl Public {
-    fn invite_profile(&self) -> Option<crate::ServerProfile> {
+    fn control_secret(&self, url: &str) -> Option<&RelaySecret> {
+        if let Some(secret) = self.control_relay_secrets.get(url) {
+            return Some(secret);
+        }
+        let target = reqwest::Url::parse(url).ok()?;
+        self.control_relay_secrets.iter().find_map(|(key, secret)| {
+            reqwest::Url::parse(key)
+                .ok()
+                .filter(|parsed| *parsed == target)
+                .map(|_| secret)
+        })
+    }
+
+    /// All control relays configured on this server (Single Source of Truth for grant minting
+    /// and route classification, even if a multi-relay standalone server fails over after startup).
+    fn configured_control_relays(&self) -> Vec<RelayEndpoint> {
+        match self.profile.as_ref().map(|(_, p)| p) {
+            Some(ControlProfile::Live { relays, .. }) if !relays.is_empty() => {
+                relays.iter().map(|relay| relay.public.clone()).collect()
+            }
+            _ => self.control_relay_urls.clone(),
+        }
+    }
+
+    /// Currently active control relays advertised in invites and heartbeats.
+    fn active_control_relays(&self) -> Vec<RelayEndpoint> {
         use iroh::Watcher as _;
-        let (peer_id, profile) = self.profile.as_ref()?;
-        let control_relays = match profile {
-            ControlProfile::Builtin => self.control_relay_urls.clone(),
-            ControlProfile::Live {
-                endpoint,
-                open_relays,
-            } => endpoint
-                .home_relay_status()
-                .get()
-                .iter()
-                .filter(|status| status.is_connected())
-                .filter_map(|status| {
-                    open_relays
-                        .iter()
-                        .find(|relay| relay.matches_relay_url(status.url()))
-                        .map(|relay| relay.public.clone())
-                })
-                .collect(),
-        };
-        (!control_relays.is_empty()).then(|| crate::ServerProfile {
+        match self.profile.as_ref().map(|(_, p)| p) {
+            Some(ControlProfile::Live { endpoint, relays }) => {
+                let connected: Vec<RelayEndpoint> = endpoint
+                    .home_relay_status()
+                    .get()
+                    .iter()
+                    .filter(|status| status.is_connected())
+                    .filter_map(|status| {
+                        relays
+                            .iter()
+                            .find(|relay| relay.matches_relay_url(status.url()))
+                            .map(|relay| relay.public.clone())
+                    })
+                    .collect();
+                if !connected.is_empty() {
+                    connected
+                } else {
+                    relays.iter().map(|relay| relay.public.clone()).collect()
+                }
+            }
+            _ => self.control_relay_urls.clone(),
+        }
+    }
+
+    fn is_configured_control_relay(&self, route: &RelayEndpoint) -> bool {
+        match self.profile.as_ref().map(|(_, p)| p) {
+            Some(ControlProfile::Live { relays, .. }) if !relays.is_empty() => {
+                relays.iter().any(|relay| &relay.public == route)
+            }
+            _ => self.control_relay_urls.contains(route),
+        }
+    }
+
+    fn invite_profile(&self, expires_at_ms: u64) -> Option<crate::ServerProfile> {
+        let (peer_id, _) = self.profile.as_ref()?;
+        let control_relays = self.active_control_relays();
+        if control_relays.is_empty() {
+            return None;
+        }
+        let exp_unix_secs = expires_at_ms.div_ceil(1000).max(1);
+        let mut relay_grants = BTreeMap::new();
+        for route in &control_relays {
+            if let Some(secret) = self.control_secret(&route.url)
+                && let Ok(token) =
+                    secret.mint_grant(RelayGrantScope::ServerJoin, None, exp_unix_secs)
+            {
+                relay_grants.insert(route.url.clone(), token);
+            }
+        }
+        Some(crate::ServerProfile {
             control_peer_id: peer_id.clone(),
             control_relays,
+            relay_grants,
         })
+    }
+
+    fn visible_control_relays(
+        &self,
+        scope: ListenerScope,
+        headers: Option<&HeaderMap>,
+    ) -> Vec<RelayEndpoint> {
+        let host = headers.and_then(parse_request_host);
+        let is_loopback = scope == ListenerScope::LoopbackOnly
+            || host.as_deref().is_some_and(is_loopback_host_str);
+        let configured = self.configured_control_relays();
+        if scope == ListenerScope::ControlRelay || is_loopback {
+            configured
+        } else {
+            configured
+                .into_iter()
+                .filter(|route| !is_loopback_relay_url(route))
+                .collect()
+        }
+    }
+
+    pub(super) fn mint_fleet_grants(
+        &self,
+        scope: ListenerScope,
+        headers: Option<&HeaderMap>,
+        peer_id: &ServerPeerId,
+        now_ms: u64,
+    ) -> ApiResult<BTreeMap<String, String>> {
+        if self.control_relay_secrets.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let sub = parse_peer_id(peer_id.as_str()).map_err(|_| Error::Invalid("invalid peer ID"))?;
+        let exp = fleet_grant_exp_unix_secs(now_ms);
+        let mut grants = BTreeMap::new();
+        for route in self.visible_control_relays(scope, headers) {
+            if let Some(secret) = self.control_secret(&route.url) {
+                let token = secret
+                    .mint_grant(RelayGrantScope::Fleet, Some(sub), exp)
+                    .map_err(|error| Error::Internal(error.into()))?;
+                grants.insert(route.url, token);
+            }
+        }
+        Ok(grants)
     }
 
     pub(super) fn caller_relay_urls(
@@ -148,15 +257,16 @@ impl Public {
         let host = headers.and_then(parse_request_host);
         let is_loopback = scope == ListenerScope::LoopbackOnly
             || host.as_deref().is_some_and(is_loopback_host_str);
-        if !self.control_relay_urls.is_empty() {
+        let preserve_builtin_local_default =
+            self.builtin && !self.control_relay_secrets.is_empty() && is_loopback;
+        let active_control = self.active_control_relays();
+        if !active_control.is_empty() && !preserve_builtin_local_default {
             if scope == ListenerScope::ControlRelay || is_loopback {
-                return self.control_relay_urls.clone();
+                return active_control;
             }
-            let remote: Vec<_> = self
-                .control_relay_urls
-                .iter()
+            let remote: Vec<_> = active_control
+                .into_iter()
                 .filter(|route| !is_loopback_relay_url(route))
-                .cloned()
                 .collect();
             if !remote.is_empty() {
                 return remote;
@@ -181,7 +291,7 @@ impl Public {
         !caller_relays.is_empty()
             && caller_relays
                 .iter()
-                .all(|route| self.control_relay_urls.contains(route))
+                .all(|route| self.is_configured_control_relay(route))
     }
 
     pub(super) fn caller_relay_auth_token(
@@ -203,7 +313,7 @@ impl Public {
         let caller_uses_control = self.uses_control_relays(caller_relays);
         let mut normalized = Vec::with_capacity(routes.len());
         for route in routes {
-            let is_own = !self.control_relay_urls.contains(&route)
+            let is_own = !self.is_configured_control_relay(&route)
                 && (self.local_relay_url.as_ref() == Some(&route)
                     || self.relay_urls.contains(&route)
                     || self.own_relay_routes.contains(&route)
@@ -242,7 +352,7 @@ impl Public {
             let mut projected = Vec::with_capacity(host.relay_urls.len());
             for route in &host.relay_urls {
                 if drop_loopback_control
-                    && self.control_relay_urls.contains(route)
+                    && self.is_configured_control_relay(route)
                     && is_loopback_relay_url(route)
                 {
                     continue;
@@ -474,9 +584,10 @@ async fn device_join(
     let member = TokenHash::new(&device_token);
     let invite = TokenHash::new(invite);
     let public = api.public.clone();
+    let device_peer_id = request.peer_id.clone();
     let caller_relays = public.caller_relay_urls(scope, Some(&headers));
     let relay_auth_token = public.caller_relay_auth_token(&caller_relays);
-    let mut directory = api
+    let (mut directory, _, now) = api
         .store
         .transaction(move |db, now| {
             directory::join_device(db, request, invite, member, now)?;
@@ -485,6 +596,9 @@ async fn device_join(
         .await?;
     api.public
         .project_directory(&mut directory, scope, Some(&headers), &caller_relays);
+    directory.relay_grants =
+        api.public
+            .mint_fleet_grants(scope, Some(&headers), &device_peer_id, now)?;
     Ok(Json(DeviceJoined {
         device_token,
         directory,
@@ -508,7 +622,7 @@ async fn heartbeat(
     request.relay_urls = api
         .public
         .normalize_host_relay_urls(request.relay_urls, &caller_relays);
-    let mut heartbeat = api
+    let (mut heartbeat, host_peer_id, now) = api
         .store
         .transaction(move |db, now| {
             directory::heartbeat(db, token, request, now, caller_relays, relay_auth_token)
@@ -516,6 +630,9 @@ async fn heartbeat(
         .await?;
     heartbeat.web_gateway = api.web.is_some();
     heartbeat.server_urls = api.public.server_urls.clone();
+    heartbeat.relay_grants =
+        api.public
+            .mint_fleet_grants(scope, Some(&headers), &host_peer_id, now)?;
     Ok(Json(heartbeat))
 }
 
@@ -528,12 +645,17 @@ async fn directory(
     let public = api.public.clone();
     let caller_relays = public.caller_relay_urls(scope, Some(&headers));
     let relay_auth_token = public.caller_relay_auth_token(&caller_relays);
-    let mut snapshot = api
+    let (mut snapshot, caller_peer, now) = api
         .store
         .transaction(move |db, now| directory::snapshot(db, Some(token), now, relay_auth_token))
         .await?;
     api.public
         .project_directory(&mut snapshot, scope, Some(&headers), &caller_relays);
+    if let Some(peer_id) = caller_peer {
+        snapshot.relay_grants =
+            api.public
+                .mint_fleet_grants(scope, Some(&headers), &peer_id, now)?;
+    }
     Ok(Json(snapshot))
 }
 
@@ -659,7 +781,7 @@ impl Api {
             .transaction(move |db, now| directory::invite(db, admin, request, now))
             .await?;
         Ok(Invite {
-            profile: self.public.invite_profile(),
+            profile: self.public.invite_profile(expires_at_ms),
             server_url: self.public.server_url.clone(),
             server_urls: self.public.server_urls.clone(),
             cert_sha256: self.public.cert_sha256.clone(),
@@ -718,7 +840,10 @@ impl Api {
             }
             None => None,
         };
-        let dev_token_out = companion.as_ref().map(|(_, _, t)| t.clone());
+        let host_peer_id = request.peer_id.clone();
+        let companion_out = companion
+            .as_ref()
+            .map(|(dev, _, token)| (dev.peer_id.clone(), token.clone()));
         let companion_for_db = companion.map(|(dev, hash, _)| (dev, hash));
         let invite = TokenHash::new(invite);
         let public = self.public.clone();
@@ -729,7 +854,7 @@ impl Api {
         } else {
             public.relay_urls.clone()
         };
-        let mut directory = self
+        let (mut directory, _, now) = self
             .store
             .transaction(move |db, now| {
                 directory::join_host(
@@ -749,10 +874,22 @@ impl Api {
             .await?;
         self.public
             .project_directory(&mut directory, scope, headers, &caller_relays);
-        let device = dev_token_out.map(|device_token| DeviceJoined {
-            device_token,
-            directory: directory.clone(),
-        });
+        let device = match companion_out {
+            Some((companion_peer_id, device_token)) => {
+                let mut device_directory = directory.clone();
+                device_directory.relay_grants =
+                    self.public
+                        .mint_fleet_grants(scope, headers, &companion_peer_id, now)?;
+                Some(DeviceJoined {
+                    device_token,
+                    directory: device_directory,
+                })
+            }
+            None => None,
+        };
+        directory.relay_grants =
+            self.public
+                .mint_fleet_grants(scope, headers, &host_peer_id, now)?;
         Ok(HostJoined {
             host_token,
             directory,
@@ -830,11 +967,13 @@ mod tests {
                 CancellationToken::new(),
             ),
             web_ui: None,
+            builtin: false,
             server_url: "https://vpn.maka.test:3341/".into(),
             server_urls: vec!["https://vpn.maka.test:3341/".into()],
             cert_sha256: None,
             relay_urls: vec![co_located.clone()],
             control_relay_urls: vec![loopback.clone(), public_relay.clone()],
+            control_relay_secrets: BTreeMap::new(),
             profile: None,
             local_relay_url: Some(ep("http://127.0.0.1:3340/")),
             co_located_relay: None,
@@ -875,6 +1014,7 @@ mod tests {
             devices: vec![],
             revoked_peers: vec![],
             revoked_hosts: vec![],
+            relay_grants: BTreeMap::new(),
         };
         public.project_directory(
             &mut snapshot,
@@ -883,5 +1023,185 @@ mod tests {
             &caller_relays,
         );
         assert_eq!(snapshot.hosts[0].relay_urls, vec![public_relay]);
+    }
+
+    #[test]
+    fn builtin_control_relay_secrets_mint_scoped_grants_and_preserve_local_default() {
+        let root_secret = "private-relay-root-secret-value";
+        let private_relay = ep("https://relay.example.com/");
+        let local_default = ep("http://127.0.0.1:3340/");
+        let server_peer = maka_remote_pairing::DeviceIdentity::generate().unwrap();
+        let member_peer = maka_remote_pairing::DeviceIdentity::generate().unwrap();
+        let other_peer = maka_remote_pairing::DeviceIdentity::generate().unwrap();
+        let secret = RelaySecret::new(root_secret).unwrap();
+        let mut control_relay_secrets = BTreeMap::new();
+        control_relay_secrets.insert(private_relay.url.clone(), secret.clone());
+
+        let public = Public {
+            update: Update::new(
+                "0.1.0".into(),
+                ServerUpdates::Development,
+                CancellationToken::new(),
+            ),
+            web_ui: None,
+            builtin: true,
+            server_url: "http://127.0.0.1:3341/".into(),
+            server_urls: vec!["http://127.0.0.1:3341/".into()],
+            cert_sha256: None,
+            relay_urls: vec![local_default.clone()],
+            control_relay_urls: vec![private_relay.clone()],
+            control_relay_secrets,
+            profile: Some((
+                server_peer.public_key().to_string(),
+                ControlProfile::Builtin,
+            )),
+            local_relay_url: Some(local_default.clone()),
+            co_located_relay: None,
+            own_relay_routes: vec![local_default.clone()],
+            relay_auth_token: None,
+        };
+
+        assert_eq!(
+            public.caller_relay_urls(ListenerScope::LoopbackOnly, None),
+            vec![local_default]
+        );
+        assert_eq!(
+            public.caller_relay_urls(ListenerScope::ControlRelay, None),
+            vec![private_relay.clone()]
+        );
+
+        let now_secs = 1_800_000_123u64;
+        let invite_profile = public
+            .invite_profile((now_secs + 600) * 1000)
+            .expect("invite profile");
+        let join_grant = invite_profile
+            .relay_grants
+            .get(&private_relay.url)
+            .expect("ServerJoin grant");
+        assert!(!join_grant.contains(root_secret));
+        let verified_join = secret
+            .verify_grant(join_grant, &other_peer.public_key(), now_secs)
+            .expect("ServerJoin verifies for any peer");
+        assert_eq!(verified_join.scope, RelayGrantScope::ServerJoin);
+        assert_eq!(verified_join.sub, None);
+
+        let member_peer_id = ServerPeerId::try_from(member_peer.public_key().to_string()).unwrap();
+        let g1 = public
+            .mint_fleet_grants(
+                ListenerScope::ControlRelay,
+                None,
+                &member_peer_id,
+                now_secs * 1000,
+            )
+            .unwrap();
+        let g2 = public
+            .mint_fleet_grants(
+                ListenerScope::ControlRelay,
+                None,
+                &member_peer_id,
+                (now_secs + 30) * 1000,
+            )
+            .unwrap();
+        assert_eq!(
+            g1, g2,
+            "24h bucket keeps Fleet grant deterministic across heartbeats"
+        );
+        let fleet_grant = g1.get(&private_relay.url).expect("Fleet grant");
+        assert!(!fleet_grant.contains(root_secret));
+        let verified_fleet = secret
+            .verify_grant(fleet_grant, &member_peer.public_key(), now_secs)
+            .expect("Fleet verifies for bound peer");
+        assert_eq!(verified_fleet.scope, RelayGrantScope::Fleet);
+        assert_eq!(verified_fleet.sub, Some(member_peer.public_key()));
+        let ttl = verified_fleet.exp_unix_secs - now_secs;
+        assert!(
+            (FLEET_GRANT_MIN_TTL_SECS..=FLEET_GRANT_MIN_TTL_SECS + FLEET_GRANT_BUCKET_SECS)
+                .contains(&ttl)
+        );
+        assert_eq!(
+            secret.verify_grant(fleet_grant, &other_peer.public_key(), now_secs),
+            Err(maka_remote_pairing::RelayGrantError::PeerMismatch)
+        );
+    }
+
+    #[tokio::test]
+    async fn live_multi_relay_failover_mints_consistent_invite_and_fleet_grants() {
+        let secret_a = "relay-a-root-secret-value";
+        let secret_b = "relay-b-root-secret-value";
+        let relay_a_ep = ep("https://relay-a.example.com/");
+        let relay_b_ep = ep("https://relay-b.example.com/");
+        let relay_a = crate::Relay::new(&relay_a_ep, None, Some(secret_a.into())).unwrap();
+        let relay_b = crate::Relay::new(&relay_b_ep, None, Some(secret_b.into())).unwrap();
+
+        let server_identity = maka_remote_pairing::DeviceIdentity::generate().unwrap();
+        let peer_endpoint =
+            crate::PeerEndpoint::bind(&server_identity, &[relay_a.clone(), relay_b.clone()], true)
+                .await
+                .unwrap();
+        let member_peer = maka_remote_pairing::DeviceIdentity::generate().unwrap();
+        let member_peer_id = ServerPeerId::try_from(member_peer.public_key().to_string()).unwrap();
+
+        let mut control_relay_secrets = BTreeMap::new();
+        control_relay_secrets.insert(relay_a_ep.url.clone(), RelaySecret::new(secret_a).unwrap());
+        control_relay_secrets.insert(relay_b_ep.url.clone(), RelaySecret::new(secret_b).unwrap());
+
+        // Simulate startup frozen snapshot containing only relay A while live configuration has [A, B].
+        let public = Public {
+            update: Update::new(
+                "0.1.0".into(),
+                ServerUpdates::Development,
+                CancellationToken::new(),
+            ),
+            web_ui: None,
+            builtin: false,
+            server_url: "https://server.example.com/".into(),
+            server_urls: vec!["https://server.example.com/".into()],
+            cert_sha256: None,
+            relay_urls: vec![],
+            control_relay_urls: vec![relay_a_ep.clone()],
+            control_relay_secrets,
+            profile: Some((
+                server_identity.public_key().to_string(),
+                ControlProfile::Live {
+                    endpoint: peer_endpoint.endpoint.clone(),
+                    relays: vec![relay_a, relay_b],
+                },
+            )),
+            local_relay_url: None,
+            co_located_relay: None,
+            own_relay_routes: vec![],
+            relay_auth_token: None,
+        };
+
+        let now_secs = 1_800_000_123u64;
+        let invite_profile = public
+            .invite_profile((now_secs + 600) * 1000)
+            .expect("invite profile");
+        assert!(invite_profile.control_relays.contains(&relay_b_ep));
+        assert!(invite_profile.relay_grants.contains_key(&relay_b_ep.url));
+
+        let fleet_grants = public
+            .mint_fleet_grants(
+                ListenerScope::ControlRelay,
+                None,
+                &member_peer_id,
+                now_secs * 1000,
+            )
+            .unwrap();
+        assert!(fleet_grants.contains_key(&relay_a_ep.url));
+        assert!(fleet_grants.contains_key(&relay_b_ep.url));
+
+        let upgraded = invite_profile.with_grants_from(&fleet_grants);
+        assert!(upgraded.relay_grants.contains_key(&relay_b_ep.url));
+        let verified_b = RelaySecret::new(secret_b)
+            .unwrap()
+            .verify_grant(
+                &upgraded.relay_grants[&relay_b_ep.url],
+                &member_peer.public_key(),
+                now_secs,
+            )
+            .expect("relay B Fleet grant verifies");
+        assert_eq!(verified_b.scope, RelayGrantScope::Fleet);
+        peer_endpoint.close().await;
     }
 }

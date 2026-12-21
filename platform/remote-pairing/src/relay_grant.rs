@@ -32,6 +32,9 @@ const RELAY_GRANT_DOMAIN: &[u8] = b"maka.relay.grant.v1\0";
 const MAC_BYTES: usize = 32;
 const MAC_B64_LEN: usize = 43;
 pub const MAX_RELAY_GRANT_BYTES: usize = 1024;
+pub const FLEET_GRANT_BUCKET_SECS: u64 = 24 * 3600;
+pub const FLEET_GRANT_MIN_TTL_SECS: u64 = 29 * 24 * 3600;
+pub const FLEET_GRANT_ROTATE_LEAD_SECS: u64 = 7 * 24 * 3600;
 const MAX_RELAY_GRANT_PAYLOAD_BYTES: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +92,7 @@ struct RelayGrantPayload {
 }
 
 /// Zeroizing wrapper around a relay root secret and its SHA-256 digest.
+#[derive(Clone)]
 pub struct RelaySecret {
     secret: Zeroizing<String>,
     root_digest: [u8; 32],
@@ -114,6 +118,15 @@ impl RelaySecret {
 
     pub fn root_digest(&self) -> &[u8; 32] {
         &self.root_digest
+    }
+
+    pub fn mint_grant(
+        &self,
+        scope: RelayGrantScope,
+        sub: Option<DevicePublicKey>,
+        exp_unix_secs: u64,
+    ) -> Result<String, RelayGrantError> {
+        mint_relay_grant(&self.secret, scope, sub, exp_unix_secs)
     }
 
     pub fn verify_grant(
@@ -169,6 +182,25 @@ pub fn mint_relay_grant(
         return Err(RelayGrantError::TooLong);
     }
     Ok(token)
+}
+
+/// Read the unverified expiry timestamp from an mrg1 grant for client-side rotation scheduling.
+/// Never use this for authorization; relays and servers must verify the MAC with verify_relay_grant.
+pub fn parse_relay_grant_exp_unix_secs(token: &str) -> Option<u64> {
+    if token.len() > MAX_RELAY_GRANT_BYTES {
+        return None;
+    }
+    let rest = token.strip_prefix(RELAY_GRANT_PREFIX)?;
+    let (payload_b64, mac_b64) = rest.split_once('.')?;
+    if payload_b64.is_empty() || mac_b64.len() != MAC_B64_LEN || mac_b64.contains('.') {
+        return None;
+    }
+    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64.as_bytes()).ok()?;
+    if payload_bytes.len() > MAX_RELAY_GRANT_PAYLOAD_BYTES {
+        return None;
+    }
+    let payload: RelayGrantPayload = serde_json::from_slice(&payload_bytes).ok()?;
+    (payload.v == RELAY_GRANT_VERSION && payload.exp > 0).then_some(payload.exp)
 }
 
 pub fn verify_relay_grant(

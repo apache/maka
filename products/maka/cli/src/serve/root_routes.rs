@@ -200,6 +200,34 @@ impl DirectoryRouter {
         }
     }
 
+    pub(super) fn dialer(&self, source: PathSource) -> Option<Arc<PeerEndpoint>> {
+        self.dialers
+            .read()
+            .unwrap()
+            .get(&source)
+            .map(|dialer| dialer.endpoint.clone())
+    }
+
+    pub(super) fn dialer_needs_grant_rotation(
+        &self,
+        source: PathSource,
+        now_unix_secs: u64,
+        next_relays: &[maka_remote_transport::Relay],
+    ) -> bool {
+        self.dialer(source)
+            .is_some_and(|ep| ep.grant_needs_rotation(now_unix_secs, next_relays))
+    }
+
+    pub(super) fn dialer_has_newer_valid_grant(
+        &self,
+        source: PathSource,
+        now_unix_secs: u64,
+        next_relays: &[maka_remote_transport::Relay],
+    ) -> bool {
+        self.dialer(source)
+            .is_some_and(|ep| ep.has_newer_valid_grant(now_unix_secs, next_relays))
+    }
+
     pub(super) fn set_dialer(&self, source: PathSource, endpoint: Option<Arc<PeerEndpoint>>) {
         let mut dialers = self.dialers.write().unwrap();
         let old = dialers.remove(&source);

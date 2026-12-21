@@ -23,7 +23,7 @@ use hyper_util::rt::TokioIo;
 use iroh::endpoint::Connection;
 use maka_remote_pairing::{DeviceIdentity, DevicePublicKey, RelayEndpoint, parse_peer_id};
 use reqwest::{Body, RequestBuilder, Response, Url};
-use std::time::Duration;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::{
     io::join,
     sync::Mutex,
@@ -32,24 +32,60 @@ use tokio::{
 
 pub const SERVER_API_ALPN: &[u8] = b"maka-server-api/v1";
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub fn lookup_relay_grant<'a>(grants: &'a BTreeMap<String, String>, url: &str) -> Option<&'a str> {
+    if let Some(token) = grants.get(url) {
+        return Some(token.as_str());
+    }
+    let target = Url::parse(url).ok()?;
+    grants.iter().find_map(|(key, token)| {
+        Url::parse(key)
+            .ok()
+            .filter(|parsed| *parsed == target)
+            .map(|_| token.as_str())
+    })
+}
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerProfile {
     pub control_peer_id: String,
     pub control_relays: Vec<RelayEndpoint>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub relay_grants: BTreeMap<String, String>,
 }
 
 impl ServerProfile {
     pub fn target(&self) -> Result<ServerRelayTarget> {
+        self.target_with_relay_only(false)
+    }
+
+    pub fn target_with_relay_only(&self, relay_only: bool) -> Result<ServerRelayTarget> {
         Ok(ServerRelayTarget {
             server_peer_id: self.control_peer_id.clone(),
             relays: self
                 .control_relays
                 .iter()
-                .map(|route| Relay::new(route, None, None))
+                .map(|route| {
+                    let token =
+                        lookup_relay_grant(&self.relay_grants, &route.url).map(str::to_owned);
+                    Relay::new(route, None, token)
+                })
                 .collect::<Result<_>>()?,
-            relay_only: true,
+            relay_only,
         })
+    }
+
+    pub fn with_grants_from(&self, grants: &BTreeMap<String, String>) -> Self {
+        let mut updated = self.clone();
+        updated.relay_grants = self
+            .control_relays
+            .iter()
+            .filter_map(|route| {
+                lookup_relay_grant(grants, &route.url)
+                    .map(|token| (route.url.clone(), token.to_owned()))
+            })
+            .collect();
+        updated
     }
 
     pub fn locator(&self) -> Result<String> {
@@ -59,12 +95,16 @@ impl ServerProfile {
     }
 
     pub fn append_to(&self, url: &mut Url) -> Result<()> {
-        url.query_pairs_mut()
+        let mut query = url.query_pairs_mut();
+        query
             .append_pair("controlPeerId", &self.control_peer_id)
             .append_pair(
                 "controlRelays",
                 &serde_json::to_string(&self.control_relays)?,
             );
+        if !self.relay_grants.is_empty() {
+            query.append_pair("relayGrants", &serde_json::to_string(&self.relay_grants)?);
+        }
         Ok(())
     }
 
@@ -78,10 +118,12 @@ impl ServerProfile {
         }
         let mut peer = None;
         let mut relays = None;
+        let mut relay_grants = BTreeMap::new();
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
                 "controlPeerId" => peer = Some(value.into_owned()),
                 "controlRelays" => relays = Some(serde_json::from_str(&value)?),
+                "relayGrants" => relay_grants = serde_json::from_str(&value)?,
                 _ => {}
             }
         }
@@ -89,6 +131,7 @@ impl ServerProfile {
             (Some(control_peer_id), Some(control_relays)) => Ok(Some(Self {
                 control_peer_id,
                 control_relays,
+                relay_grants,
             })),
             (None, None) => Ok(None),
             _ => Err("incomplete Maka Server control route".into()),
@@ -114,20 +157,62 @@ impl ServerInvitation {
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| v.into_owned())
         };
+        let profile = ServerProfile::from_url(uri)?;
+        let http_url = field("url");
+        let cert_sha256 = field("pin");
+        let mut server_urls: Vec<String> = Vec::new();
+        let keep_fallback = |candidate: &str| {
+            !candidate.is_empty()
+                && (profile.is_none()
+                    || is_authenticated_https_fallback(candidate, cert_sha256.is_some()))
+        };
+        if profile.is_some()
+            && let Some(url) = &http_url
+            && keep_fallback(url)
+        {
+            server_urls.push(url.clone());
+        }
+        for (k, v) in link.query_pairs() {
+            if k == "alt" {
+                let alt = v.into_owned();
+                if keep_fallback(&alt) && !server_urls.contains(&alt) {
+                    server_urls.push(alt);
+                }
+            }
+        }
         Ok(Self {
-            server_url: match ServerProfile::from_url(uri)? {
+            server_url: match profile {
                 Some(profile) => profile.locator()?,
-                None => field("url").ok_or("missing server URL")?,
+                None => http_url.ok_or("missing server URL")?,
             },
-            server_urls: link
-                .query_pairs()
-                .filter(|(k, _)| k == "alt")
-                .map(|(_, v)| v.into_owned())
-                .collect(),
+            server_urls,
             token: field("invite").ok_or("missing invitation token")?,
-            cert_sha256: field("pin"),
+            cert_sha256,
         })
     }
+}
+
+/// Returns whether raw is a server-authenticated HTTPS fallback URL for a relay-profile member.
+/// Plaintext http:// is always rejected, and unpinned loopback/IP URLs are rejected so a local
+/// Maka Server on the same machine can never intercept credentials meant for a remote server.
+pub fn is_authenticated_https_fallback(raw: &str, has_tls_pin: bool) -> bool {
+    let Ok(url) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if has_tls_pin {
+        return true;
+    }
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    let parsed_ip = trimmed.parse::<std::net::IpAddr>().ok();
+    let is_loopback =
+        host.eq_ignore_ascii_case("localhost") || parsed_ip.is_some_and(|ip| ip.is_loopback());
+    !is_loopback && parsed_ip.is_none()
 }
 
 pub struct ServerRelayTarget {
@@ -137,29 +222,94 @@ pub struct ServerRelayTarget {
 }
 
 pub struct ServerApiRelayTransport {
-    endpoint: PeerEndpoint,
+    endpoint: Arc<PeerEndpoint>,
+    owned_endpoint: bool,
     server: DevicePublicKey,
     connection: Mutex<Option<Connection>>,
 }
 
 impl ServerApiRelayTransport {
     pub async fn bind(target: ServerRelayTarget) -> Result<Self> {
+        Self::bind_with_identity(target, None).await
+    }
+
+    pub async fn bind_with_identity(
+        target: ServerRelayTarget,
+        identity: Option<&DeviceIdentity>,
+    ) -> Result<Self> {
         let server = parse_peer_id(&target.server_peer_id)?;
-        let endpoint = PeerEndpoint::bind(
-            &DeviceIdentity::generate()?,
-            &target.relays,
-            target.relay_only,
-        )
-        .await?;
+        let generated;
+        let identity = match identity {
+            Some(identity) => identity,
+            None => {
+                generated = DeviceIdentity::generate()?;
+                &generated
+            }
+        };
+        let endpoint =
+            Arc::new(PeerEndpoint::bind(identity, &target.relays, target.relay_only).await?);
         Ok(Self {
             endpoint,
+            owned_endpoint: true,
             server,
             connection: Mutex::new(None),
         })
     }
 
+    pub fn from_endpoint(endpoint: Arc<PeerEndpoint>, server_peer_id: &str) -> Result<Self> {
+        let server = parse_peer_id(server_peer_id)?;
+        Ok(Self {
+            endpoint,
+            owned_endpoint: false,
+            server,
+            connection: Mutex::new(None),
+        })
+    }
+
+    pub fn endpoint(&self) -> Arc<PeerEndpoint> {
+        self.endpoint.clone()
+    }
+
+    pub fn server_peer_id(&self) -> String {
+        self.server.to_string()
+    }
+
+    pub fn min_grant_exp_unix_secs(&self) -> Option<u64> {
+        self.endpoint.min_grant_exp_unix_secs()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.endpoint.is_closed()
+    }
+
+    pub fn has_relay_auth_denied(&self) -> bool {
+        self.endpoint.has_relay_auth_denied()
+    }
+
+    pub fn has_newer_valid_grant(&self, now_unix_secs: u64, next_relays: &[Relay]) -> bool {
+        self.endpoint
+            .has_newer_valid_grant(now_unix_secs, next_relays)
+    }
+
+    pub fn grant_needs_rotation(&self, now_unix_secs: u64, next_relays: &[Relay]) -> bool {
+        self.endpoint
+            .grant_needs_rotation(now_unix_secs, next_relays)
+    }
+
+    pub fn shares_endpoint(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.endpoint, &other.endpoint)
+    }
+
     pub async fn close(&self) {
-        self.endpoint.close().await;
+        if self.owned_endpoint {
+            self.endpoint.close().await;
+        }
+    }
+
+    pub async fn close_if_exclusive(&self) {
+        if self.owned_endpoint && Arc::strong_count(&self.endpoint) == 1 {
+            self.endpoint.close().await;
+        }
     }
 
     pub fn request_client(&self) -> Result<reqwest::Client> {
@@ -242,6 +392,9 @@ fn request_client() -> Result<reqwest::Client> {
 
 impl Drop for ServerApiRelayTransport {
     fn drop(&mut self) {
+        if !self.owned_endpoint || Arc::strong_count(&self.endpoint) > 1 {
+            return;
+        }
         let endpoint = self.endpoint.endpoint.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
@@ -253,8 +406,67 @@ impl Drop for ServerApiRelayTransport {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn request_client_builds_without_global_crypto_provider() {
-        super::request_client().unwrap();
+        request_client().unwrap();
+    }
+
+    #[test]
+    fn authenticated_https_fallback_rejects_plaintext_and_unpinned_loopback() {
+        assert!(!is_authenticated_https_fallback(
+            "http://127.0.0.1:3341/",
+            false
+        ));
+        assert!(!is_authenticated_https_fallback(
+            "http://127.0.0.1:3341/",
+            true
+        ));
+        assert!(!is_authenticated_https_fallback(
+            "http://maka.example.com:3341/",
+            false
+        ));
+        assert!(!is_authenticated_https_fallback(
+            "https://127.0.0.1:3341/",
+            false
+        ));
+        assert!(!is_authenticated_https_fallback(
+            "https://localhost:3341/",
+            false
+        ));
+        assert!(!is_authenticated_https_fallback(
+            "https://[::1]:3341/",
+            false
+        ));
+        assert!(!is_authenticated_https_fallback(
+            "https://192.168.1.10:3341/",
+            false
+        ));
+        assert!(is_authenticated_https_fallback(
+            "https://maka.example.com:3341/",
+            false
+        ));
+        assert!(is_authenticated_https_fallback(
+            "https://192.168.1.10:3341/",
+            true
+        ));
+        assert!(is_authenticated_https_fallback(
+            "https://127.0.0.1:3341/",
+            true
+        ));
+
+        let peer = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let relays = serde_json::json!([{"url": "https://relay.example.com/"}]).to_string();
+        let uri = format!(
+            "maka://server/v1?controlPeerId={peer}&controlRelays={}&url={}&alt={}&alt={}&invite=tok1",
+            url::form_urlencoded::byte_serialize(relays.as_bytes()).collect::<String>(),
+            url::form_urlencoded::byte_serialize(b"http://127.0.0.1:3341/").collect::<String>(),
+            url::form_urlencoded::byte_serialize(b"https://localhost:3341/").collect::<String>(),
+            url::form_urlencoded::byte_serialize(b"https://maka.example.com:3341/")
+                .collect::<String>(),
+        );
+        let parsed = ServerInvitation::parse(&uri).expect("parse profile invite");
+        assert_eq!(parsed.server_urls, vec!["https://maka.example.com:3341/"]);
     }
 }
