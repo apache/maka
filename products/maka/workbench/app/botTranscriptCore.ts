@@ -313,7 +313,8 @@ export function createBotTranscriptCore(
       try {
         await sync();
         return;
-      } catch {
+      } catch (reason) {
+        if (isObservationCancelled(reason)) throw reason;
         const delay = RETRY_MS[attempt];
         if (!alive || delay === undefined) return;
         await wait(delay);
@@ -375,6 +376,7 @@ export function createBotTranscriptCore(
       }
       for (let reconnects = 0; alive; ) {
         let opened: Awaited<ReturnType<Subscribe>> | null = null;
+        let delay = 0;
         try {
           opened = await host.subscribe('agent', 'watchBotOutbox', { limit: 0 });
           if (!alive) {
@@ -388,15 +390,13 @@ export function createBotTranscriptCore(
             const latest = await opened.next();
             if (!alive) return;
             if (latest === null) {
-              if (reconnects < 5) {
-                reconnects += 1;
-                if (reconnects > 1) await wait(250 * reconnects);
-                break;
-              }
-              return;
+              if (reconnects >= 5) return;
+              reconnects += 1;
+              if (reconnects > 1) delay = 250 * reconnects;
+              break;
             }
-            reconnects = 0;
             if (latest.sessionId === sessionId) await syncWithRetry();
+            reconnects = 0;
             if (alive) changed();
           }
         } catch (reason) {
@@ -404,19 +404,20 @@ export function createBotTranscriptCore(
           if (isObservationCancelled(reason)) {
             if (reconnects >= 5) throw reason;
             reconnects += 1;
-            if (reconnects > 1) await wait(250 * reconnects);
-            continue;
+            if (reconnects > 1) delay = 250 * reconnects;
+          } else {
+            const backoff = RETRY_MS[reconnects];
+            if (backoff === undefined) throw reason;
+            reconnects += 1;
+            delay = backoff;
           }
-          const delay = RETRY_MS[reconnects];
-          if (opened || delay === undefined) throw reason;
-          reconnects += 1;
-          await wait(delay);
         } finally {
           if (opened && stream === opened) {
             stream = null;
             await opened.close().catch(() => {});
           }
         }
+        if (alive && delay > 0) await wait(delay);
       }
     } catch {
       // The watch ended; what was read stays.
