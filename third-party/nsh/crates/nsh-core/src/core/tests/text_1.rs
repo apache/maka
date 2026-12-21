@@ -3217,6 +3217,181 @@ fn attachments_are_laid_out_in_their_texts_width() {
 }
 
 #[test]
+fn max_width_inline_attachment_constrains_percentage_capped_descendants() {
+    let mut c = core();
+    let raw = |id, text: &str| Op::CreateText {
+        id,
+        text: text.into(),
+    };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            raw(3, "x"),
+            // Wide auto-width attachment capped by max-width: 100%, holding a
+            // max-width: 100% box with an aspect-ratio child inside.
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(4, &[("maxWidth", StyleValue::Str("100%"))]),
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            style_op(
+                5,
+                &[
+                    ("width", StyleValue::Number(1200.0)),
+                    ("maxWidth", StyleValue::Str("100%")),
+                ],
+            ),
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            style_op(
+                10,
+                &[
+                    ("width", StyleValue::Str("100%")),
+                    ("aspectRatio", StyleValue::Number(2.0)),
+                ],
+            ),
+            insert(5, 10),
+            insert(4, 5),
+            // Narrow auto-width attachment capped by max-width: 100% shrinks to fit.
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(6, &[("maxWidth", StyleValue::Str("100%"))]),
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            style_op(
+                7,
+                &[
+                    ("width", StyleValue::Number(80.0)),
+                    ("maxWidth", StyleValue::Str("100%")),
+                ],
+            ),
+            Op::Create {
+                id: 11,
+                tag: Tag::View,
+            },
+            style_op(
+                11,
+                &[
+                    ("width", StyleValue::Str("100%")),
+                    ("aspectRatio", StyleValue::Number(2.0)),
+                ],
+            ),
+            insert(7, 11),
+            insert(6, 7),
+            // Fixed max-width attachment also propagates its cap to descendants.
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            style_op(8, &[("maxWidth", StyleValue::Number(150.0))]),
+            Op::Create {
+                id: 9,
+                tag: Tag::View,
+            },
+            style_op(
+                9,
+                &[
+                    ("width", StyleValue::Number(600.0)),
+                    ("maxWidth", StyleValue::Str("100%")),
+                ],
+            ),
+            Op::Create {
+                id: 12,
+                tag: Tag::View,
+            },
+            style_op(
+                12,
+                &[
+                    ("width", StyleValue::Str("100%")),
+                    ("aspectRatio", StyleValue::Number(2.0)),
+                ],
+            ),
+            insert(9, 12),
+            insert(8, 9),
+            insert(2, 3),
+            insert(2, 4),
+            insert(2, 6),
+            insert(2, 8),
+            style_op(2, &[("padding", StyleValue::Number(10.0))]),
+            insert(ROOT_ID, 2),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let text = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Text { id: 2, text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("text built");
+    let sizes: Vec<_> = text
+        .attachments
+        .iter()
+        .map(|a| (a.width.0, a.height.0))
+        .collect();
+    assert_eq!(sizes, vec![(300.0, 150.0), (80.0, 40.0), (150.0, 75.0)]);
+    assert_eq!(
+        frame_of(&batch, 5).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((300.0, 150.0))
+    );
+    assert_eq!(
+        frame_of(&batch, 7).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((80.0, 40.0))
+    );
+    assert_eq!(
+        frame_of(&batch, 9).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((150.0, 75.0))
+    );
+
+    // Narrowing the text re-caps the wide attachment without stretching the narrow one.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("padding", StyleValue::Number(10.0)),
+            ],
+        )],
+    );
+    let batch = c.commit().unwrap();
+    let text = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Text { id: 2, text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("text rebuilt");
+    let sizes: Vec<_> = text
+        .attachments
+        .iter()
+        .map(|a| (a.width.0, a.height.0))
+        .collect();
+    assert_eq!(sizes, vec![(180.0, 90.0), (80.0, 40.0), (150.0, 75.0)]);
+}
+
+#[test]
 fn revealing_an_inline_attachment_first_lays_out_its_culled_text() {
     for nested in [false, true] {
         let mut c = core();

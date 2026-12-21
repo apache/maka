@@ -1053,11 +1053,47 @@ impl<M: TextEngine> Core<M> {
     /// `width`, else `width` (its content wraps). A layout root with an auto
     /// width would otherwise fill all of `width`.
     pub(super) fn layout_attachment(&mut self, layout: LayoutId, width: Option<f32>) {
-        if let Some(width) = width
-            && self.layout.style(layout).size.width.is_auto()
-        {
+        use taffy::{MaybeResolve, ResolveOrZero};
+
+        let style = self.layout.style(layout);
+        let has_fixed_max = style
+            .max_size
+            .width
+            .maybe_resolve(None, |_, _| 0.0)
+            .is_some();
+        if style.size.width.is_auto() && (width.is_some() || has_fixed_max) {
             self.layout_root(layout, attachment_space(None));
-            if self.layout.unrounded_layout(layout).size.width <= width {
+            let laid = *self.layout.unrounded_layout(layout);
+            let style = self.layout.style(layout);
+            let min_w = style.min_size.width.maybe_resolve(width, |_, _| 0.0);
+            let max_w = style.max_size.width.maybe_resolve(width, |_, _| 0.0);
+            let cap = max_w.map(|m| min_w.map_or(m, |min| m.max(min)));
+            let border_box_cap = cap.map(|c| {
+                if style.box_sizing == taffy::BoxSizing::ContentBox {
+                    let padding = style
+                        .padding
+                        .resolve_or_zero(width, |_, _| 0.0)
+                        .horizontal_axis_sum();
+                    let border = style
+                        .border
+                        .resolve_or_zero(width, |_, _| 0.0)
+                        .horizontal_axis_sum();
+                    c + padding + border
+                } else {
+                    c
+                }
+            });
+            let overflow_width = laid.border.left + laid.scrollable_overflow_rect.right();
+            let capped = border_box_cap.is_some_and(|c| {
+                laid.size.width > c || (laid.size.width >= c && overflow_width > laid.size.width)
+            });
+            if !capped && width.is_none_or(|w| laid.size.width <= w) {
+                return;
+            }
+            if let Some(cap) = cap
+                && capped
+            {
+                self.layout_root_with_width(layout, cap, attachment_space(width));
                 return;
             }
         }
