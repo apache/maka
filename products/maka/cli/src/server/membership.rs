@@ -75,7 +75,7 @@ pub(crate) struct Membership {
     #[serde(skip)]
     pub(crate) config_sync_key: Option<String>,
     #[serde(skip)]
-    pub(crate) builtin_control_relays: Vec<Relay>,
+    pub(crate) builtin_public_relays: Vec<Relay>,
 }
 
 impl Membership {
@@ -511,7 +511,7 @@ impl Membership {
             ephemeral: false,
             local_override: None,
             config_sync_key: None,
-            builtin_control_relays: Vec::new(),
+            builtin_public_relays: Vec::new(),
         }
     }
 }

@@ -2019,7 +2019,7 @@ async fn builtin_server_enables_web_ui_enrolls_local_host_persists_across_restar
         loop {
             let status = Client::remote_access_status(socket_3, epoch_3, None).await.unwrap();
             assert_eq!(status.builtin_status.state, BuiltinServerState::Running);
-            if status.paths.iter().any(|p| p.source == PathSource::ManualPublic && p.error.is_some()) {
+            if status.paths.iter().any(|p| p.source == PathSource::ServerDefault && p.error.is_some()) {
                 assert!(status.pairing_paths.is_empty());
                 break;
             }
@@ -2032,7 +2032,7 @@ async fn builtin_server_enables_web_ui_enrolls_local_host_persists_across_restar
             let status = Client::remote_access_status(socket_3, epoch_3, None).await.unwrap();
             assert_eq!(status.directory_role, DirectoryRole::Builtin);
             if status.server_devices.is_some() && !status.pairing_paths.is_empty() {
-                assert_eq!(status.pairing_paths, [PathSource::ManualPublic]);
+                assert_eq!(status.pairing_paths, [PathSource::ServerDefault]);
                 assert_eq!(status.connected_relays, [endpoint.url.as_str()]);
                 break;
             }
@@ -5612,4 +5612,193 @@ async fn loopback_control_relay_is_never_handed_to_non_loopback_callers() {
     })
     .await
     .expect("loopback_control_relay_is_never_handed_to_non_loopback_callers timed out");
+}
+
+#[tokio::test]
+async fn builtin_server_with_bearer_public_relay_keeps_server_default_for_unauthenticated_desktop()
+{
+    use maka_host_runtime::application::host::remote_access::{
+        BuiltinServerBindMode, BuiltinServerConfig, BuiltinServerInviteRequest,
+        BuiltinServerInviteRole, BuiltinServerState, ConnectionStatus, PathSource, RelayAuthUpdate,
+        RemoteAccessUpdate, RemoteRelayUpdate,
+    };
+    use maka_remote_client::{DeviceIdentity, ServerConnection, ServerEnrollment};
+    use maka_remote_pairing::RelayEndpoint;
+    use maka_remote_transport::server::{RelayServer, RelayTls};
+
+    timeout(Duration::from_secs(90), async {
+        // External private HTTPS relay requiring a Bearer token (mirrors maka.noloong.com).
+        let private_token = "private-relay-bearer-secret-token-for-builtin-test";
+        let private_tls = RelayTls::self_signed(vec!["localhost".into()]).unwrap();
+        let private_relay = RelayServer::bind(
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Some(&private_tls),
+            Some(private_token),
+        )
+        .await
+        .unwrap();
+        let private_relay_url = format!(
+            "https://localhost:{}/",
+            private_relay.https_addr().unwrap().port()
+        );
+        let private_cert_sha256 = private_relay.cert_sha256().map(hex::encode);
+
+        let sandbox = Sandbox::new().await.unwrap();
+        let (host_child, ready, client) = start_host(&sandbox).await;
+        let socket = Path::new(ready["socketPath"].as_str().unwrap());
+        let epoch = client.epoch();
+
+        let api_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let relay_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_port = relay_listener.local_addr().unwrap().port();
+        drop(api_listener);
+        drop(relay_listener);
+
+        Client::update_remote_access(
+            socket,
+            epoch,
+            RemoteAccessUpdate {
+                enabled: true,
+                relay_only: false,
+                relays: vec![RemoteRelayUpdate {
+                    endpoint: RelayEndpoint {
+                        url: private_relay_url.clone(),
+                        quic_port: None,
+                        cert_sha256: private_cert_sha256.clone(),
+                    },
+                    ca_der_path: None,
+                    auth: RelayAuthUpdate::Replace(private_token.into()),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+        let started = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Network,
+                extra_hosts: vec!["127.0.0.1".into()],
+                allow_insecure_http: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.state, BuiltinServerState::Running);
+
+        let mut both_connected = false;
+        for _ in 0..100 {
+            let status = Client::remote_access_status(socket, epoch, None)
+                .await
+                .unwrap();
+            let has_server_default = status.paths.iter().any(|p| {
+                p.source == PathSource::ServerDefault
+                    && matches!(p.status, ConnectionStatus::Connected)
+            });
+            let has_manual_public = status.paths.iter().any(|p| {
+                p.source == PathSource::ManualPublic
+                    && matches!(p.status, ConnectionStatus::Connected)
+            });
+            if has_server_default && has_manual_public {
+                both_connected = true;
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            both_connected,
+            "Built-in Host must maintain both ServerDefault and ManualPublic when Public Relay requires Bearer auth"
+        );
+
+        let invite = Client::builtin_server_invite(
+            socket,
+            epoch,
+            BuiltinServerInviteRequest {
+                role: BuiltinServerInviteRole::Device,
+                label: Some("WindowsDesktop".into()),
+                ttl_secs: 300,
+                max_uses: 1,
+                control: false,
+                expected_instance_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let desktop_identity = DeviceIdentity::generate().unwrap();
+        let api_url = format!("http://127.0.0.1:{api_port}/");
+        let server_conn = ServerConnection::enroll(
+            &sandbox.directory.path().join("desktop.server.json"),
+            &desktop_identity,
+            ServerEnrollment {
+                server_url: api_url.clone(),
+                server_urls: vec![api_url],
+                invite_token: invite.token,
+                cert_sha256: None,
+                device_name: "WindowsDesktop".into(),
+                allow_insecure_http: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let builtin_relay_url = format!("http://127.0.0.1:{relay_port}/");
+        let mut target_host = None;
+        let mut directory = None;
+        for _ in 0..80 {
+            let dir = server_conn.directory().await.unwrap();
+            if let Some(entry) = dir.hosts.iter().find(|h| {
+                h.relay_urls.iter().any(|r| r.url == builtin_relay_url)
+                    && h.relay_urls.iter().any(|r| r.url == private_relay_url)
+            }) {
+                target_host = Some(entry.clone());
+                directory = Some(dir);
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        let target_host = target_host
+            .expect("Built-in Host directory entry must advertise both co-located relay and private relay");
+        let directory = directory.unwrap();
+        let mut builtin_target = target_host.clone();
+        builtin_target
+            .relay_urls
+            .retain(|r| r.url == builtin_relay_url);
+        assert_eq!(builtin_target.relay_urls.len(), 1);
+
+        let mut remote = None;
+        for _ in 0..80 {
+            match directory.connect(&desktop_identity, &builtin_target).await {
+                Ok(conn) => {
+                    remote = Some(conn);
+                    break;
+                }
+                Err(maka_remote_client::RemoteClientError::PeerAccessRevoked) => {
+                    sleep(Duration::from_millis(100)).await;
+                }
+                Err(other) => panic!(
+                    "unauthenticated Desktop must connect to Built-in Host via co-located relay, got: {other:?}"
+                ),
+            }
+        }
+        let remote = remote.expect("Built-in Host did not adopt enrolled Desktop grant in time");
+        assert_eq!(remote.root_id(), target_host.root_id.as_str());
+        assert!(!remote.endpoint_names().is_empty());
+        remote.close().await.unwrap();
+
+        drop(client);
+        stop(host_child).await;
+        private_relay.shutdown().await.unwrap();
+        sandbox.directory.close().unwrap();
+    })
+    .await
+    .expect("builtin server + bearer public relay test timed out");
 }
