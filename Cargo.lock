@@ -8124,6 +8124,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
+ "tracing",
  "uuid",
 ]
 
@@ -8277,6 +8278,7 @@ dependencies = [
  "tokio-util",
  "unicode-normalization",
  "uuid",
+ "zstd 0.14.5",
 ]
 
 [[package]]

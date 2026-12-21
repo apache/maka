@@ -31,9 +31,12 @@ use maka_agent_state::room::guest::{
     ActiveMembership, BeginJoin, Change, Completion, Deny, Home, Joined, JoinedRoom, JoinedState,
     Resume, Settle, Update, room_uri,
 };
-use maka_remote_pairing::DeviceIdentity;
+use maka_remote_pairing::{DeviceIdentity, DevicePublicKey};
 use std::result::Result as StdResult;
-use std::sync::{OnceLock, RwLock, Weak};
+use std::sync::{
+    OnceLock, RwLock, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
 use tokio::sync::OnceCell;
 use tokio_util::task::AbortOnDropHandle;
@@ -188,17 +191,33 @@ async fn pump_room_watch<R, P, F>(
 
 struct Link {
     routes: RoomRoutes,
-    client: OnceCell<(PeerEndpoint, RoomClient)>,
+    local_peer: DevicePublicKey,
+    endpoint: PeerEndpoint,
+    client: RoomClient,
+    in_flight: Arc<tokio::sync::RwLock<()>>,
+    closing: AtomicBool,
+}
+
+enum FollowOutcome {
+    Done,
+    Reconnect,
+}
+
+async fn next_room_event(mut events: Events) -> (Events, Result<RoomMemberEvent>) {
+    let result = events.next().await;
+    (events, result)
 }
 
 struct Guest {
     receiver: Arc<RwLock<Option<RoomReceiver>>>,
     host: OnceLock<Weak<Host>>,
+    grants: RoomGrantSource,
     direct: OnceCell<(RoomRoutes, AbortOnDropHandle<Result<()>>)>,
     stop: tokio_util::sync::CancellationToken,
     data: DataWriter,
     root: PathBuf,
     links: Mutex<HashMap<String, Arc<Link>>>,
+    rebind_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Drop for Guest {
@@ -219,11 +238,13 @@ impl GuestRooms {
             guest: Arc::new(Guest {
                 receiver: Default::default(),
                 host: Default::default(),
+                grants: RoomGrantSource::default(),
                 direct: Default::default(),
                 stop: tokio_util::sync::CancellationToken::new(),
                 data,
                 root,
                 links: Default::default(),
+                rebind_locks: Default::default(),
             }),
             subscriptions: Default::default(),
         }
@@ -234,6 +255,52 @@ impl GuestRooms {
             .host
             .set(Arc::downgrade(host))
             .expect("Host bound once");
+    }
+
+    pub fn set_local_relay_secrets(&self, relays: &[Relay]) {
+        self.guest.grants.set_local_relays(relays);
+    }
+
+    pub fn set_server_relays(&self, relays: &[Relay]) {
+        self.guest.grants.set_server_relays(relays);
+    }
+
+    pub fn set_server_room_relays(
+        &self,
+        mapping: Option<(String, Vec<RelayEndpoint>)>,
+        authenticated: bool,
+    ) {
+        self.guest
+            .grants
+            .set_server_room_relays(mapping, authenticated);
+    }
+
+    pub fn builtin_external_room_relays(&self) -> Option<Vec<RelayEndpoint>> {
+        self.guest.grants.builtin_external_room_relays()
+    }
+
+    pub fn map_server_room_relays(&self, routes: &[RelayEndpoint]) -> Vec<RelayEndpoint> {
+        self.guest.grants.map_server_room_relays(routes)
+    }
+
+    pub fn set_joined_server(&self, server: Option<(MakaServerClient, String)>) {
+        self.guest.grants.set_joined_server(server);
+    }
+
+    pub async fn announce_relays_before_stop(
+        &self,
+        local_relays: Option<&[Relay]>,
+        server_relays: Option<&[Relay]>,
+        next_endpoints: Vec<RelayEndpoint>,
+    ) {
+        self.guest
+            .grants
+            .announce_relays_before_stop(local_relays, server_relays, next_endpoints)
+            .await;
+    }
+
+    pub fn grants(&self) -> RoomGrantSource {
+        self.guest.grants.clone()
     }
 
     pub fn home(&self) -> Result<RoomHome> {
@@ -249,6 +316,7 @@ impl GuestRooms {
             owner: receiver.run_owner()?,
             data: guest.data.clone(),
             receiver: Some(guest.receiver.clone()),
+            grants: guest.grants.clone(),
         })
     }
 
@@ -271,30 +339,49 @@ impl GuestRooms {
                 room: invite.room_id.clone(),
             })
             .await?;
-        let (title, session_id, membership_id) = if let Some((id, title)) = existing {
-            (
-                title,
-                Some(room_uri(&invite.home_root_id, &invite.room_id)),
-                Some(id),
-            )
-        } else {
-            if invite.expires_at_ms <= now_ms() {
-                return Err(maka_remote_pairing::PairingError::Expired.into());
-            }
-            let endpoint =
-                PeerEndpoint::bind_room(&DeviceIdentity::generate()?, &invite.routes).await?;
-            let result = async {
-                let client = RoomClient(
-                    endpoint
-                        .connect_room(&invite.home_peer_id, &invite.routes)
-                        .await?,
-                );
-                client.preview(uri).await
-            }
-            .await;
-            endpoint.close().await;
-            (result?, None, None)
-        };
+        let (title, session_id, membership_id, needs_route_refresh) =
+            if let Some((id, title)) = existing {
+                let needs_refresh = if invite.expires_at_ms <= now_ms() {
+                    false
+                } else if let Some(room) = self.joined(&id).await? {
+                    let current_routes = serde_json::from_str::<RoomRoutes>(&room.routes_json).ok();
+                    let endpoints_differ = current_routes
+                        .as_ref()
+                        .is_none_or(|cur| !cur.same_route_endpoints(&invite.routes));
+                    let missing_grants = invite.routes.has_grants()
+                        && current_routes.as_ref().is_none_or(|cur| !cur.has_grants());
+                    let link_unhealthy = room
+                        .key_file
+                        .as_deref()
+                        .is_none_or(|key| self.guest.live_link(key).is_none());
+                    endpoints_differ || missing_grants || link_unhealthy
+                } else {
+                    false
+                };
+                (
+                    title,
+                    Some(room_uri(&invite.home_root_id, &invite.room_id)),
+                    Some(id),
+                    needs_refresh,
+                )
+            } else {
+                if invite.expires_at_ms <= now_ms() {
+                    return Err(maka_remote_pairing::PairingError::Expired.into());
+                }
+                let endpoint =
+                    PeerEndpoint::bind_room(&DeviceIdentity::generate()?, &invite.routes).await?;
+                let result = async {
+                    let client = RoomClient(
+                        endpoint
+                            .connect_room(&invite.home_peer_id, &invite.routes)
+                            .await?,
+                    );
+                    client.preview(uri).await
+                }
+                .await;
+                endpoint.close().await;
+                (result?, None, None, false)
+            };
         Ok(RoomInvitePreview {
             title,
             host_name: invite.host_name,
@@ -308,6 +395,7 @@ impl GuestRooms {
             expires_at_ms: invite.expires_at_ms,
             membership_id,
             session_id,
+            needs_route_refresh,
         })
     }
 
@@ -332,6 +420,9 @@ impl GuestRooms {
             peer_id: invite.home_peer_id,
             root_id: invite.home_root_id,
         };
+        // Never persist short-lived RoomInvite grants to SQLite; Redeem returns the
+        // durable peer-bound RoomMember routes persisted on activation.
+        let pending_routes = invite.routes.stripped_grants();
         let join = self
             .guest
             .data
@@ -342,7 +433,7 @@ impl GuestRooms {
                 room_title: invite.room_title,
                 home_name: invite.host_name,
                 mode: invite.mode.as_str().into(),
-                routes_json: serde_json::to_string(&invite.routes)?,
+                routes_json: serde_json::to_string(&pending_routes)?,
                 local_session_id: local_session_id
                     .as_deref()
                     .map(validate_pairing_name)
@@ -353,17 +444,143 @@ impl GuestRooms {
             })
             .await?;
         let id = if let Some(id) = join.membership_id {
+            let existing = self.joined(&id).await?;
+            let current_routes = existing
+                .as_ref()
+                .and_then(|room| serde_json::from_str::<RoomRoutes>(&room.routes_json).ok());
+            let endpoints_differ = current_routes
+                .as_ref()
+                .is_none_or(|cur| !cur.same_route_endpoints(&invite.routes));
+            let missing_grants = invite.routes.has_grants()
+                && current_routes.as_ref().is_none_or(|cur| !cur.has_grants());
+            let needs_refresh = endpoints_differ
+                || missing_grants
+                || self.guest.live_link(&join.key_file).is_none();
+            if needs_refresh {
+                let rebind_lock = self.guest.rebind_lock(&join.key_file);
+                let _guard = rebind_lock.lock().await;
+                if endpoints_differ
+                    || missing_grants
+                    || self.guest.live_link(&join.key_file).is_none()
+                {
+                    // If a healthy link to this Home is already open, query authoritative routes
+                    // over it first so a stale invite cannot tear down an active shared link.
+                    let refreshed_from_live = if let Some((link, _inflight)) =
+                        self.guest.live_link_in_flight(&join.key_file).await
+                    {
+                        if link.client.is_v2() {
+                            match link.client.refresh_routes(&id).await {
+                                Ok(routes) if !routes.relays.is_empty() => {
+                                    routes.validate_member(&link.local_peer)?;
+                                    self.guest
+                                        .update(
+                                            &id,
+                                            Change::Routes(serde_json::to_string(&routes)?),
+                                        )
+                                        .await?;
+                                    if Guest::link_needs_rebind(&link, &routes) {
+                                        self.subscriptions.lock().unwrap().remove(&id);
+                                    }
+                                    true
+                                }
+                                Err(error) if error.is::<super::Denied>() => return Err(error),
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !refreshed_from_live {
+                        self.guest.drop_cached_link_now(&join.key_file).await;
+                        let path = self.guest.root.join(&join.key_file);
+                        let identity = tokio::task::spawn_blocking(move || {
+                            DeviceIdentity::load_or_create(&path)
+                        })
+                        .await??;
+                        let local_pub = identity.public_key();
+                        let bootstrap_ep =
+                            PeerEndpoint::bind_room(&identity, &invite.routes).await?;
+                        let refreshed: Result<Option<RoomRoutes>> = async {
+                            let client = RoomClient(
+                                bootstrap_ep
+                                    .connect_room(&home.peer_id, &invite.routes)
+                                    .await?,
+                            );
+                            if client.is_v2() {
+                                Ok(Some(client.refresh_routes(&id).await?))
+                            } else {
+                                Ok(None)
+                            }
+                        }
+                        .await;
+                        bootstrap_ep.close().await;
+                        let next_routes = match refreshed? {
+                            Some(routes) if !routes.relays.is_empty() => {
+                                routes.validate_member(&local_pub)?;
+                                routes
+                            }
+                            _ => pending_routes,
+                        };
+                        self.guest
+                            .update(&id, Change::Routes(serde_json::to_string(&next_routes)?))
+                            .await?;
+                        self.subscriptions.lock().unwrap().remove(&id);
+                    }
+                }
+            }
             id
         } else {
-            let (_link, client) = self
-                .guest
-                .link(&join.key_file, &home.peer_id, invite.routes)
-                .await?;
-            let result = client
-                .redeem(uri, &join.join_id, &join.human_display_name, join.agent)
-                .await;
-            let id = match result {
-                Ok(id) => id,
+            let (local_pub, result) = if let Some((link, _inflight)) =
+                self.guest.live_link_in_flight(&join.key_file).await
+            {
+                (
+                    link.local_peer,
+                    link.client
+                        .redeem(uri, &join.join_id, &join.human_display_name, join.agent)
+                        .await,
+                )
+            } else {
+                let rebind_lock = self.guest.rebind_lock(&join.key_file);
+                let _guard = rebind_lock.lock().await;
+                if let Some((link, _inflight)) =
+                    self.guest.live_link_in_flight(&join.key_file).await
+                {
+                    (
+                        link.local_peer,
+                        link.client
+                            .redeem(uri, &join.join_id, &join.human_display_name, join.agent)
+                            .await,
+                    )
+                } else {
+                    self.guest.drop_cached_link_now(&join.key_file).await;
+                    let path = self.guest.root.join(&join.key_file);
+                    let identity =
+                        tokio::task::spawn_blocking(move || DeviceIdentity::load_or_create(&path))
+                            .await??;
+                    let local_pub = identity.public_key();
+                    let bootstrap_ep = PeerEndpoint::bind_room(&identity, &invite.routes).await?;
+                    let result = async {
+                        let client = RoomClient(
+                            bootstrap_ep
+                                .connect_room(&home.peer_id, &invite.routes)
+                                .await?,
+                        );
+                        client
+                            .redeem(uri, &join.join_id, &join.human_display_name, join.agent)
+                            .await
+                    }
+                    .await;
+                    // Always close the bootstrap RoomInvite endpoint before subscribing with
+                    // the durable RoomMember grant so iroh-relay never sees two overlapping
+                    // registrations for the same guest identity.
+                    bootstrap_ep.close().await;
+                    (local_pub, result)
+                }
+            };
+            let response = match result {
+                Ok(response) => response,
                 Err(error) => {
                     if error.is::<super::Denied>() {
                         let key = self.guest.data.write(Deny(join.join_id)).await?;
@@ -372,22 +589,52 @@ impl GuestRooms {
                     return Err(error);
                 }
             };
+            let routes_json = match response.routes {
+                Some(routes) => {
+                    routes.validate_member(&local_pub)?;
+                    Some(serde_json::to_string(&routes)?)
+                }
+                None => None,
+            };
             self.guest
-                .update(&id, Change::Activate(join.join_id))
+                .update(
+                    &response.membership_id,
+                    Change::Activate {
+                        join_id: join.join_id,
+                        routes_json,
+                    },
+                )
                 .await?;
-            id
+            response.membership_id
         };
         self.subscribe(id.clone());
         Ok(id)
     }
 
-    pub async fn connection(&self, id: &str) -> Result<RoomClient> {
+    async fn active_link(&self, id: &str) -> Result<(Arc<Link>, RoomClient)> {
         let room = self
             .joined(id)
             .await?
             .filter(|room| room.state == JoinedState::Active)
             .ok_or("inactive room membership")?;
-        Ok(self.guest.open(&room).await?.1)
+        self.guest.open(&room).await
+    }
+
+    async fn active_link_in_flight(
+        &self,
+        id: &str,
+    ) -> Result<(RoomClient, tokio::sync::OwnedRwLockReadGuard<()>)> {
+        let room = self
+            .joined(id)
+            .await?
+            .filter(|room| room.state == JoinedState::Active)
+            .ok_or("inactive room membership")?;
+        let (_link, client, guard) = self.guest.open_in_flight(&room).await?;
+        Ok((client, guard))
+    }
+
+    pub async fn connection(&self, id: &str) -> Result<RoomClient> {
+        Ok(self.active_link(id).await?.1)
     }
 
     async fn begin_leave(&self, id: &str) -> Result<()> {
@@ -426,10 +673,18 @@ impl GuestRooms {
             let owner = Arc::downgrade(&self.subscriptions);
             AbortOnDropHandle::new(tokio::spawn(async move {
                 let mut delay = Duration::from_secs(1);
-                while let Err(error) = guest.follow(&id, &mut delay).await {
-                    log::warn!("Room membership {id} disconnected: {error}");
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(60));
+                loop {
+                    match guest.follow(&id, &mut delay).await {
+                        Ok(FollowOutcome::Done) => break,
+                        Ok(FollowOutcome::Reconnect) => {
+                            delay = Duration::from_secs(1);
+                        }
+                        Err(error) => {
+                            log::warn!("Room membership {id} disconnected: {error}");
+                            tokio::time::sleep(delay).await;
+                            delay = (delay * 2).min(Duration::from_secs(60));
+                        }
+                    }
                 }
                 if let Some(subscriptions) = owner.upgrade() {
                     subscriptions.lock().unwrap().remove(&id);
@@ -448,55 +703,174 @@ impl Guest {
             .ok_or_else(|| "Agent unavailable".into())
     }
 
+    fn rebind_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.rebind_locks
+            .lock()
+            .unwrap()
+            .entry(key.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn link_is_healthy(link: &Link) -> bool {
+        !link.closing.load(Ordering::Acquire)
+            && link.client.0.close_reason().is_none()
+            && !link.endpoint.is_closed()
+            && !link.endpoint.has_relay_auth_denied()
+    }
+
+    fn live_link(&self, key: &str) -> Option<Arc<Link>> {
+        let links = self.links.lock().unwrap();
+        let link = links.get(key)?;
+        Self::link_is_healthy(link).then(|| link.clone())
+    }
+
+    async fn live_link_in_flight(
+        &self,
+        key: &str,
+    ) -> Option<(Arc<Link>, tokio::sync::OwnedRwLockReadGuard<()>)> {
+        loop {
+            let link = self.live_link(key)?;
+            let guard = link.in_flight.clone().read_owned().await;
+            if Self::link_is_healthy(&link) {
+                return Some((link, guard));
+            }
+            drop(guard);
+        }
+    }
+
+    async fn drop_cached_link_now(&self, key: &str) {
+        let old = self.links.lock().unwrap().remove(key);
+        if let Some(old) = old {
+            old.closing.store(true, Ordering::Release);
+            old.endpoint.close().await;
+        }
+    }
+
+    fn link_is_reusable(link: &Link, routes: &RoomRoutes, next_relays: &[Relay]) -> bool {
+        let now_secs = now_ms() / 1000;
+        link.routes.same_route_endpoints(routes)
+            && Self::link_is_healthy(link)
+            && !link.endpoint.grant_needs_rotation(now_secs, next_relays)
+    }
+
+    fn link_needs_rebind(link: &Link, latest_routes: &RoomRoutes) -> bool {
+        if !link.routes.same_route_endpoints(latest_routes) || !Self::link_is_healthy(link) {
+            return true;
+        }
+        let Ok(next_relays) = PeerEndpoint::room_relays(latest_routes) else {
+            return false;
+        };
+        if !link
+            .endpoint
+            .grant_needs_rotation(now_ms() / 1000, &next_relays)
+        {
+            return false;
+        }
+        // Defer planned 7-day rotation whenever a Room RPC or attachment transfer is active.
+        link.in_flight.try_write().is_ok()
+    }
+
     async fn link(
         &self,
         key: &str,
         peer: &str,
         routes: RoomRoutes,
     ) -> Result<(Arc<Link>, RoomClient)> {
-        let (link, replaced) = {
-            let mut links = self.links.lock().unwrap();
-            if let Some(link) = links.get(key)
-                && link.routes == routes
-                && link
-                    .client
-                    .get()
-                    .is_none_or(|(_, c)| c.0.close_reason().is_none())
-            {
-                (link.clone(), None)
-            } else {
-                let link = Arc::new(Link {
-                    routes,
-                    client: OnceCell::new(),
-                });
-                let old = links.insert(key.to_owned(), link.clone());
-                (link, old)
-            }
-        };
-        if let Some(old) = replaced
-            && let Some((endpoint, _)) = old.client.get()
-        {
-            endpoint.close().await;
+        let next_relays = PeerEndpoint::room_relays(&routes)?;
+        if let Some(link) = {
+            let links = self.links.lock().unwrap();
+            links
+                .get(key)
+                .filter(|link| Self::link_is_reusable(link, &routes, &next_relays))
+                .cloned()
+        } {
+            let client = link.client.clone();
+            return Ok((link, client));
         }
-        let (_, client) = link
-            .client
-            .get_or_try_init(|| async {
-                let path = self.root.join(key);
-                let identity =
-                    tokio::task::spawn_blocking(move || DeviceIdentity::load_or_create(&path))
-                        .await??;
-                let endpoint = PeerEndpoint::bind_room(&identity, &link.routes).await?;
-                match endpoint.connect_room(peer, &link.routes).await {
-                    Ok(connection) => Result::Ok((endpoint, RoomClient(connection))),
-                    Err(error) => {
-                        endpoint.close().await;
-                        Err(error)
+
+        let rebind_lock = self.rebind_lock(key);
+        let _guard = rebind_lock.lock().await;
+        if let Some(link) = {
+            let links = self.links.lock().unwrap();
+            links
+                .get(key)
+                .filter(|link| Self::link_is_reusable(link, &routes, &next_relays))
+                .cloned()
+        } {
+            let client = link.client.clone();
+            return Ok((link, client));
+        }
+
+        let path = self.root.join(key);
+        let identity =
+            tokio::task::spawn_blocking(move || DeviceIdentity::load_or_create(&path)).await??;
+        let local_peer = identity.public_key();
+        routes.validate_member(&local_peer)?;
+
+        // Always close the previous PeerEndpoint before binding a replacement for the same
+        // guest identity so iroh-relay never evicts the new registration. Planned 7-day
+        // rotation skips if any Room RPC/attachment is in flight and otherwise holds the
+        // write guard across cache removal and endpoint.close().
+        let existing = self.links.lock().unwrap().get(key).cloned();
+        if let Some(old) = existing {
+            let planned_rotation =
+                old.routes.same_route_endpoints(&routes) && Self::link_is_healthy(&old);
+            if planned_rotation {
+                match old.in_flight.clone().try_write_owned() {
+                    Ok(_drain_guard) => {
+                        old.closing.store(true, Ordering::Release);
+                        self.links.lock().unwrap().remove(key);
+                        old.endpoint.close().await;
+                    }
+                    Err(_) => {
+                        let client = old.client.clone();
+                        return Ok((old, client));
                     }
                 }
-            })
-            .await?;
-        let client = client.clone();
+            } else {
+                old.closing.store(true, Ordering::Release);
+                self.links.lock().unwrap().remove(key);
+                old.endpoint.close().await;
+            }
+        }
+
+        let endpoint = PeerEndpoint::bind_room(&identity, &routes).await?;
+        let connection = match endpoint.connect_room(peer, &routes).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                endpoint.close().await;
+                return Err(error);
+            }
+        };
+        let client = RoomClient(connection);
+        let link = Arc::new(Link {
+            routes,
+            local_peer,
+            endpoint,
+            client: client.clone(),
+            in_flight: Arc::new(tokio::sync::RwLock::new(())),
+            closing: AtomicBool::new(false),
+        });
+        self.links
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), link.clone());
         Ok((link, client))
+    }
+
+    async fn open_in_flight(
+        &self,
+        room: &JoinedRoom,
+    ) -> Result<(Arc<Link>, RoomClient, tokio::sync::OwnedRwLockReadGuard<()>)> {
+        loop {
+            let (link, client) = self.open(room).await?;
+            let guard = link.in_flight.clone().read_owned().await;
+            if !link.closing.load(Ordering::Acquire) {
+                return Ok((link, client, guard));
+            }
+            drop(guard);
+        }
     }
 
     async fn open(&self, room: &JoinedRoom) -> Result<(Arc<Link>, RoomClient)> {
@@ -520,14 +894,14 @@ impl Guest {
             .await?)
     }
 
+    async fn revoke(&self, id: &str) -> Result<Option<String>> {
+        self.update(id, Change::Revoke).await
+    }
+
     async fn cleanup(&self, key: Option<String>) -> Result<()> {
         if let Some(key) = key {
-            let old = self.links.lock().unwrap().remove(&key);
-            if let Some(old) = old
-                && let Some((endpoint, _)) = old.client.get()
-            {
-                endpoint.close().await;
-            }
+            self.drop_cached_link_now(&key).await;
+            self.rebind_locks.lock().unwrap().remove(&key);
             let path = self.root.join(key);
             if let Err(error) = tokio::fs::remove_file(&path).await
                 && error.kind() != std::io::ErrorKind::NotFound
@@ -539,84 +913,142 @@ impl Guest {
     }
 
     async fn finish_leave(&self, id: &str, room: &JoinedRoom) -> Result<()> {
-        let (_link, client) = self.open(room).await?;
+        let (_link, client, _inflight) = self.open_in_flight(room).await?;
         match client.leave(id).await {
             Ok(()) => {}
             Err(error) if error.is::<super::Denied>() => {}
             Err(error) => return Err(error),
         }
-        self.cleanup(self.update(id, Change::Revoke).await?).await
+        self.cleanup(self.revoke(id).await?).await
     }
 
-    async fn follow(&self, id: &str, delay: &mut Duration) -> Result<()> {
+    async fn follow(&self, id: &str, delay: &mut Duration) -> Result<FollowOutcome> {
         let room = self
             .data
             .query(Joined(id.to_owned()))
             .await?
             .ok_or("unknown room membership")?;
         match room.state {
-            JoinedState::Revoked => return Ok(()),
+            JoinedState::Revoked => return Ok(FollowOutcome::Done),
             JoinedState::Leaving => {
-                return self.finish_leave(id, &room).await;
+                self.finish_leave(id, &room).await?;
+                return Ok(FollowOutcome::Done);
             }
             JoinedState::Active => {}
         }
-        let (_link, client) = self.open(&room).await?;
-        let Some(session) = room.local_session_id else {
-            return self.consume(id, delay, &client).await;
-        };
-        let mut changes = self.data.subscribe_session(&session)?;
-        let completions = async {
-            loop {
-                while let Some((op_id, terminal)) = self.data.query(Completion(id.into())).await? {
-                    client
-                        .call::<()>(Stream::Complete {
-                            membership_id: id.into(),
-                            op_id,
-                            terminal,
-                        })
-                        .await?;
-                    self.data.write(Settle(id.into(), op_id)).await?;
+        let (link, client) = self.open(&room).await?;
+        let outcome = if let Some(session) = room.local_session_id {
+            let mut changes = self.data.subscribe_session(&session)?;
+            let completions = async {
+                loop {
+                    while let Some((op_id, terminal)) =
+                        self.data.query(Completion(id.into())).await?
+                    {
+                        {
+                            let _inflight = link.in_flight.read().await;
+                            if link.closing.load(Ordering::Acquire) {
+                                return Ok(FollowOutcome::Reconnect);
+                            }
+                            client
+                                .call::<()>(Stream::Complete {
+                                    membership_id: id.into(),
+                                    op_id,
+                                    terminal,
+                                })
+                                .await?;
+                        }
+                        self.data.write(Settle(id.into(), op_id)).await?;
+                    }
+                    changes.changed().await?;
                 }
-                changes.changed().await?;
+            };
+            tokio::select! {
+                result = self.consume(id, delay, &link, &client) => result,
+                result = completions => result,
             }
+        } else {
+            self.consume(id, delay, &link, &client).await
         };
-        tokio::select! {
-            result=self.consume(id,delay,&client)=>result,
-            result=completions=>result,
+        match outcome {
+            Err(error) if error.is::<super::Denied>() => {
+                let key = self.revoke(id).await?;
+                self.cleanup(key).await?;
+                Ok(FollowOutcome::Done)
+            }
+            other => other,
         }
     }
 
-    async fn consume(&self, id: &str, delay: &mut Duration, client: &RoomClient) -> Result<()> {
-        let mut events = client.events(id).await?;
+    async fn consume(
+        &self,
+        id: &str,
+        delay: &mut Duration,
+        link: &Arc<Link>,
+        client: &RoomClient,
+    ) -> Result<FollowOutcome> {
+        const ROTATION_CHECK: Duration = Duration::from_secs(3600);
+        let events = client.events(id).await?;
+        let mut latest_routes = link.routes.clone();
+        let mut rotation_tick = tokio::time::interval(ROTATION_CHECK);
+        rotation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        rotation_tick.tick().await;
+
+        // Pin the in-flight frame read across rotation ticks because room_recv is not cancel-safe.
+        let mut next_event = Box::pin(next_room_event(events));
         loop {
-            let event = events.next().await?;
-            match event {
-                MemberEvent::Wake {
-                    op_id,
-                    message_id,
-                    hop,
-                } => {
-                    self.receiver()?.wake(id, op_id, message_id, hop).await?;
-                    events.ack().await?;
-                }
-                MemberEvent::Title(title) => {
-                    self.update(id, Change::Title(title)).await?;
-                    events.ack().await?;
-                }
-                MemberEvent::Revoked => {
-                    let key = self.update(id, Change::Revoke).await?;
-                    let ack = async {
-                        events.ack().await?;
-                        events.0.reader_mut().read_to_end(0).await?;
-                        Result::Ok(())
+            tokio::select! {
+                (mut events, event) = &mut next_event => {
+                    let event = event?;
+                    match event {
+                        RoomMemberEvent::Wake {
+                            op_id,
+                            message_id,
+                            hop,
+                        } => {
+                            self.receiver()?.wake(id, op_id, message_id, hop).await?;
+                            events.ack().await?;
+                        }
+                        RoomMemberEvent::Title(title) => {
+                            self.update(id, Change::Title(title)).await?;
+                            events.ack().await?;
+                        }
+                        RoomMemberEvent::Routes(next_routes) => {
+                            next_routes.validate_member(&link.local_peer)?;
+                            self.update(id, Change::Routes(serde_json::to_string(&next_routes)?))
+                                .await?;
+                            events.ack().await?;
+                            latest_routes = next_routes;
+                            if Self::link_needs_rebind(link, &latest_routes) {
+                                return Ok(FollowOutcome::Reconnect);
+                            }
+                        }
+                        RoomMemberEvent::Revoked => {
+                            let key = self.revoke(id).await?;
+                            let ack = async {
+                                events.ack().await?;
+                                events.io.reader_mut().read_to_end(0).await?;
+                                Result::Ok(())
+                            }
+                            .await;
+                            self.cleanup(key).await?;
+                            ack?;
+                            return Ok(FollowOutcome::Done);
+                        }
                     }
-                    .await;
-                    self.cleanup(key).await?;
-                    return ack;
+                    *delay = Duration::from_secs(1);
+                    next_event.set(next_room_event(events));
+                }
+                _ = rotation_tick.tick() => {
+                    if let Some(room) = self.data.query(Joined(id.to_owned())).await?
+                        && let Ok(persisted) = serde_json::from_str::<RoomRoutes>(&room.routes_json)
+                    {
+                        latest_routes = persisted;
+                    }
+                    if Self::link_needs_rebind(link, &latest_routes) {
+                        return Ok(FollowOutcome::Reconnect);
+                    }
                 }
             }
-            *delay = Duration::from_secs(1);
         }
     }
 }
@@ -629,8 +1061,7 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         Ok(self
             .home()
             .map_err(|e| e.to_string())?
-            .host
-            .room_relays()
+            .effective_room_relays()
             .is_empty())
     }
     fn preview<'a>(&'a self, uri: &'a str) -> BoxFuture<'a, StdResult<RoomInvitePreview, String>> {
@@ -672,12 +1103,11 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         request: RoomRequest,
     ) -> BoxFuture<'a, StdResult<RoomProjection, String>> {
         Box::pin(async move {
-            self.connection(id)
+            let (client, _inflight) = self
+                .active_link_in_flight(id)
                 .await
-                .map_err(|e| e.to_string())?
-                .request(id, request)
-                .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            client.request(id, request).await.map_err(|e| e.to_string())
         })
     }
     fn publish<'a>(
@@ -687,9 +1117,11 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         bytes: Vec<u8>,
     ) -> BoxFuture<'a, StdResult<String, String>> {
         Box::pin(async move {
-            self.connection(id)
+            let (client, _inflight) = self
+                .active_link_in_flight(id)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            client
                 .publish(id, post, bytes)
                 .await
                 .map_err(|e| e.to_string())
@@ -702,9 +1134,11 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         file: &'a str,
     ) -> BoxFuture<'a, StdResult<(String, Vec<u8>), String>> {
         Box::pin(async move {
-            self.connection(id)
+            let (client, _inflight) = self
+                .active_link_in_flight(id)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            client
                 .read_attachment(id, message, file)
                 .await
                 .map_err(|e| e.to_string())
@@ -752,7 +1186,7 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
     ) -> BoxFuture<'a, StdResult<RoomInviteCreated, String>> {
         Box::pin(async move {
             let home = self.home().map_err(|e| e.to_string())?;
-            let relays = home.host.room_relays();
+            let relays = home.effective_room_relays();
             let routes = if relays.is_empty() {
                 let (routes, _) = self
                     .guest
@@ -766,10 +1200,10 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
                     .map_err(|e| e.to_string())?;
                 routes.clone()
             } else {
-                RoomRoutes {
-                    relays,
-                    direct_addrs: Vec::new(),
-                }
+                home.grants
+                    .mint_invite_routes(relays, Vec::new(), expires)
+                    .await
+                    .map_err(|e| e.to_string())?
             };
             let mode = match mode {
                 InviteMode::Collaborate => RoomMode::Collaborate,

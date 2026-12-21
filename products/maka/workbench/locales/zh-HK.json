@@ -386,6 +386,7 @@
   "These servers run outside the conversation sandbox and can run commands as your user or contact remote services. Once loaded, this session can call their tools.": "這些伺服器在對話沙箱外執行，可以用你的身份執行命令或連線遠端服務。載入後，此對話可以直接呼叫它們的工具。",
   "This agent runs in its native full-access mode. It can read and write files, run commands and access the network outside the Maka sandbox.": "此 Agent 使用原生完整存取模式，可在 Maka 沙箱之外讀寫檔案、執行命令及存取網絡。",
   "This allows the requesting tool to upload files to the displayed browser origin. File access, browser page access and file downloads require separate permissions. The grant lasts for this session's current permission boundary.": "允許請求工具向所顯示的瀏覽器來源上載檔案。檔案存取、頁面存取與檔案下載需要各自的權限。此授權持續至該對話目前權限邊界失效。",
+  "This computer is offline.": "這部電腦目前離線。",
   "This conversation changed. Open the workspace picker again.": "此對話已更改，請重新開啟工作區選擇器。",
   "This conversation changed. Review its current details, then try the action again.": "此對話已變更。查看目前詳細資料後，再重試此操作。",
   "This conversation is archived. Restore it in Sessions to send; your draft is kept.": "此對話已封存，請在對話列表中還原後傳送；草稿已保留。",
@@ -612,5 +613,6 @@
   "Folder path…": "檔案夾路徑…",
   "No folders added yet.": "尚未新增任何檔案夾。",
   "Project folder": "項目檔案夾",
-  "A source folder changed on disk. Re-select it in Sources…": "磁碟上的來源資料夾已變更，請喺「來源…」中重新選擇。"
+  "A source folder changed on disk. Re-select it in Sources…": "磁碟上的來源資料夾已變更，請喺「來源…」中重新選擇。",
+  "Join from": "從哪部電腦加入"
 }

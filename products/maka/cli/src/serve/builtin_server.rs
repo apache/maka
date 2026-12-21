@@ -796,7 +796,7 @@ pub(super) async fn start(
         .collect();
     let control_relays: Vec<maka_remote_transport::Relay> = public_relays
         .iter()
-        .filter(|relay| relay.is_publicly_dialable())
+        .filter(|relay| relay.supports_control_grants())
         .cloned()
         .collect();
     let (server, ready) = MakaServer::bind_with_control_relays(options, &control_relays).await?;
@@ -858,9 +858,17 @@ pub(super) async fn start(
         }
     };
     membership.builtin_public_relays = public_relays;
+    if let Some(http_addr) = ready.relay_http_addr
+        && ready.relay_https_addr.is_some()
+        && !ready.relay_urls.is_empty()
+    {
+        membership.builtin_local_relay_url = Some(format!("http://{http_addr}/"));
+        membership.builtin_room_relays = ready.relay_urls.clone();
+        membership.builtin_room_relays_authenticated = config.relay_auth_token.is_some();
+    }
 
     // Verify the local Host can reach the bound loopback API before committing configuration.
-    let probe_result = match membership.client().await {
+    let probe_result = match membership.client_for_host(identity).await {
         Ok(client) => client.health().await.map(|_| ()),
         Err(error) => Err(error),
     };

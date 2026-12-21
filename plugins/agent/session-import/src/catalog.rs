@@ -183,7 +183,11 @@ fn scan(
                         {
                             directories.push((path, depth + 1))
                         }
-                        Kind::File if item.name.ends_with(".jsonl") => {
+                        Kind::File
+                            if item.name.ends_with(".jsonl")
+                                || (format == Format::Codex
+                                    && item.name.ends_with(".jsonl.zst")) =>
+                        {
                             let info = match reader.file_info(OpenFile {
                                 path: path.clone(),
                                 symlinks: Symlinks::Reject,

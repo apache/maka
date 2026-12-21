@@ -81,12 +81,77 @@ struct RoomListener(Arc<GuestRooms>);
 
 impl RoomListener {
     fn attach(&self, transport: HostPeerTransport) -> Result<HostPeerTransport, HostError> {
-        let rooms = self.0.clone();
-        transport.with_alpn(maka_remote_transport::ROOM_ALPN, move |connection| {
-            let rooms = rooms.clone();
-            async move { rooms.home()?.serve(connection).await }
-        })
+        let rooms_v2 = self.0.clone();
+        let rooms_v1 = self.0.clone();
+        transport
+            .with_alpn(maka_remote_transport::ROOM_ALPN_V2, move |connection| {
+                let rooms = rooms_v2.clone();
+                async move { rooms.home()?.serve(connection).await }
+            })?
+            .with_alpn(maka_remote_transport::ROOM_ALPN, move |connection| {
+                let rooms = rooms_v1.clone();
+                async move { rooms.home()?.serve(connection).await }
+            })
     }
+
+    fn set_local_relay_secrets(&self, relays: &[Relay]) {
+        self.0.set_local_relay_secrets(relays);
+    }
+
+    fn set_server_relays(&self, relays: &[Relay]) {
+        self.0.set_server_relays(relays);
+    }
+
+    fn set_server_room_relays(
+        &self,
+        mapping: Option<(String, Vec<maka_remote_pairing::RelayEndpoint>)>,
+        authenticated: bool,
+    ) {
+        self.0.set_server_room_relays(mapping, authenticated);
+    }
+
+    fn builtin_external_room_relays(&self) -> Option<Vec<maka_remote_pairing::RelayEndpoint>> {
+        self.0.builtin_external_room_relays()
+    }
+
+    fn map_server_room_relays(
+        &self,
+        routes: &[maka_remote_pairing::RelayEndpoint],
+    ) -> Vec<maka_remote_pairing::RelayEndpoint> {
+        self.0.map_server_room_relays(routes)
+    }
+
+    fn set_joined_server(
+        &self,
+        server: Option<(maka_remote_transport::maka_server::MakaServerClient, String)>,
+    ) {
+        self.0.set_joined_server(server);
+    }
+
+    async fn announce_relays_before_stop(
+        &self,
+        local_relays: Option<&[Relay]>,
+        server_relays: Option<&[Relay]>,
+        next_endpoints: Vec<maka_remote_pairing::RelayEndpoint>,
+    ) {
+        self.0
+            .announce_relays_before_stop(local_relays, server_relays, next_endpoints)
+            .await;
+    }
+}
+
+fn combine_room_relay_endpoints(
+    server_relays: &[maka_remote_pairing::RelayEndpoint],
+    manual_relays: &[Relay],
+) -> Vec<maka_remote_pairing::RelayEndpoint> {
+    let mut endpoints = server_relays.to_vec();
+    for relay in manual_relays {
+        let endpoint = relay.endpoint();
+        if !endpoints.iter().any(|existing| relay.matches_url(existing)) {
+            endpoints.push(endpoint.clone());
+        }
+    }
+    endpoints
 }
 
 struct Public {
@@ -486,6 +551,17 @@ pub(super) async fn supervise(
                         match &mut routing {
                             Directory::None(running) => {
                                 if let Some(previous) = running.take() {
+                                    let next_relays = public.config.borrow().clone();
+                                    let next_endpoints =
+                                        combine_room_relay_endpoints(&[], &next_relays.relays);
+                                    public
+                                        .rooms
+                                        .announce_relays_before_stop(
+                                            Some(&next_relays.relays),
+                                            None,
+                                            next_endpoints,
+                                        )
+                                        .await;
                                     previous.stop().await?;
                                 }
                                 let (next, error) =
@@ -537,6 +613,26 @@ pub(super) async fn supervise(
                 }
                 let prev_config = active_builtin_config.clone();
                 let was_builtin = matches!(routing, Directory::Builtin(_));
+
+                if was_builtin && config.enabled {
+                    let next_public = public.current();
+                    if !next_public.relays.is_empty() {
+                        let next_endpoints = combine_room_relay_endpoints(&[], &next_public.relays);
+                        public
+                            .rooms
+                            .announce_relays_before_stop(
+                                Some(&next_public.relays),
+                                None,
+                                next_endpoints,
+                            )
+                            .await;
+                    } else if let Some(fallback) = public.rooms.builtin_external_room_relays() {
+                        public
+                            .rooms
+                            .announce_relays_before_stop(Some(&[]), None, fallback)
+                            .await;
+                    }
+                }
 
                 // Stop previous routing first so reusing the same port when changing settings succeeds.
                 let previous = std::mem::replace(&mut routing, Directory::None(None));
@@ -730,7 +826,7 @@ pub(super) async fn supervise(
                     ));
                     continue;
                 }
-                let (membership, device_token) =
+                let (membership, companion) =
                     match enroll(host.root_owner(), host.device_identity(), request).await {
                         Ok(enrolled) => enrolled,
                         Err(error) => {
@@ -763,9 +859,9 @@ pub(super) async fn supervise(
                 }
                 routing.stop().await?;
                 let result = membership
-                    .disable_mirror_if_requested()
+                    .disable_mirror_if_requested(host.device_identity())
                     .await
-                    .map(|()| membership.receipt_with_device_token(device_token));
+                    .map(|()| membership.receipt_with_companion(companion));
                 host.set_external_server_status(Some(membership.external_status()));
                 active_builtin_config.enabled = false;
                 host.set_builtin_server_status(BuiltinServerStatus {
@@ -1032,8 +1128,12 @@ async fn start_unmanaged(
     stop: &CancellationToken,
     public: &mut Public,
 ) -> (Directory, Option<String>) {
+    public.rooms.set_joined_server(None);
+    public.rooms.set_server_relays(&[]);
+    public.rooms.set_server_room_relays(None, false);
     host.stop_remote_path(PathSource::ServerDefault);
     if let Err(error) = clear_server_peers(host, router).await {
+        public.rooms.set_local_relay_secrets(&[]);
         host.remote_path_error(PathSource::ManualPublic, format!(
             "manual remote access kept off until server-managed peer grants are revoked: {error}"
         ));
@@ -1119,6 +1219,7 @@ fn start_public(
     initial: Option<HostPeerTransport>,
     defaults: &[maka_remote_pairing::RelayEndpoint],
 ) -> Option<Running> {
+    rooms.set_local_relay_secrets(&config.relays);
     let shared: Vec<_> = defaults
         .iter()
         .filter(|route| config.relays.iter().any(|relay| relay.matches_url(route)))
@@ -1195,7 +1296,7 @@ async fn start_sync(
     public: &mut Public,
 ) -> Option<Running> {
     let host = &product.host;
-    match membership.client().await {
+    match membership.client_for_host(host.device_identity()).await {
         Ok(client) => {
             host.start_remote_path(PathSource::ServerDefault);
             let rooms = public.rooms.clone();
@@ -1305,10 +1406,25 @@ async fn sync_directory(
         since_revision: None,
     };
     let mut delay = HEARTBEAT;
+    rooms.set_joined_server(Some((client.clone(), membership.host_token.clone())));
     let initial_public = public.borrow_and_update().clone();
     let mut transport: Option<Running> = None;
     let ephemeral = membership.ephemeral;
     let builtin_public_relays = std::mem::take(&mut membership.builtin_public_relays);
+    let builtin_local_relay_url = membership.builtin_local_relay_url.take();
+    let builtin_room_relays = std::mem::take(&mut membership.builtin_room_relays);
+    let builtin_room_relays_authenticated = membership.builtin_room_relays_authenticated;
+    if ephemeral
+        && let Some(local_url) = builtin_local_relay_url
+        && !builtin_room_relays.is_empty()
+    {
+        rooms.set_server_room_relays(
+            Some((local_url, builtin_room_relays)),
+            builtin_room_relays_authenticated,
+        );
+    } else {
+        rooms.set_server_room_relays(None, false);
+    }
     let effective_public = |base: &Arc<PublicRelay>| -> Arc<PublicRelay> {
         if ephemeral {
             Arc::new(PublicRelay {
@@ -1334,10 +1450,19 @@ async fn sync_directory(
     loop {
         if matches!(public.has_changed(), Ok(true)) {
             let next = public.borrow_and_update().clone();
-            if let Some(previous) = manual.take()
-                && let Err(error) = previous.stop().await
-            {
-                host.remote_path_error(PathSource::ManualPublic, error.to_string());
+            let next_effective = effective_public(&next);
+            if let Some(previous) = manual.take() {
+                let next_endpoints = if !next_effective.relays.is_empty() {
+                    combine_room_relay_endpoints(&[], &next_effective.relays)
+                } else {
+                    rooms.map_server_room_relays(&membership.relay_urls)
+                };
+                rooms
+                    .announce_relays_before_stop(Some(&next_effective.relays), None, next_endpoints)
+                    .await;
+                if let Err(error) = previous.stop().await {
+                    host.remote_path_error(PathSource::ManualPublic, error.to_string());
+                }
             }
             manual = start_public(
                 rooms,
@@ -1345,7 +1470,7 @@ async fn sync_directory(
                 &ingress,
                 stop,
                 &router,
-                effective_public(&next),
+                next_effective,
                 None,
                 &membership.relay_urls,
             );
@@ -1460,14 +1585,36 @@ async fn sync_directory(
                     membership.relay_urls.iter().any(|d| relay.matches_url(d))
                         != update.relay_urls.iter().any(|d| relay.matches_url(d))
                 });
-            let changed = membership
+            let refresh = membership
                 .refresh_relays(
                     host.root_owner().clone(),
                     update.relay_urls,
                     update.relay_auth_token,
+                    update.relay_grants,
                 )
                 .await?;
-            if (changed
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let rotate_for_grant = refresh == crate::server::RelayRefresh::GrantsUpdated
+                && membership.relays().is_ok_and(|relays| {
+                    router.dialer_needs_grant_rotation(PathSource::ServerDefault, now_secs, &relays)
+                });
+            if (refresh == crate::server::RelayRefresh::RoutesChanged || rotate_for_grant)
+                && let Ok(next_server_relays) = membership.relays()
+            {
+                let next_endpoints = if !effective_public.relays.is_empty() {
+                    combine_room_relay_endpoints(&[], &effective_public.relays)
+                } else {
+                    rooms.map_server_room_relays(&membership.relay_urls)
+                };
+                rooms
+                    .announce_relays_before_stop(None, Some(&next_server_relays), next_endpoints)
+                    .await;
+            }
+            if (refresh == crate::server::RelayRefresh::RoutesChanged
+                || rotate_for_grant
                 || transport
                     .as_ref()
                     .is_some_and(|running| running.task.is_finished()))
@@ -1502,6 +1649,7 @@ async fn sync_directory(
                     rooms,
                     host,
                     relays,
+                    membership.control_relays().to_vec(),
                     relay_only,
                     effective_public.output.clone(),
                     ingress.clone(),
@@ -1534,6 +1682,12 @@ async fn sync_directory(
                         log::warn!("Maka Server peer transport cleanup failed: {error}");
                     }
                 }
+                if let Err(error) = membership
+                    .clear_relay_grants(host.root_owner().clone())
+                    .await
+                {
+                    log::warn!("could not clear persisted relay grants after revocation: {error}");
+                }
                 if let Err(error) = clear_server_peers(host, &router).await {
                     log::warn!(
                         "could not clear grants after Maka Server rejected membership: {error}"
@@ -1550,21 +1704,81 @@ async fn sync_directory(
                 host.set_server_directory_error(Some(error.to_string()));
                 request.since_revision = None;
                 let is_api_error = error.downcast_ref::<ApiError>().is_some();
-                if !is_api_error
+                let currently_relay = client.is_relay_backed();
+                let relay_auth_denied = error
+                    .downcast_ref::<maka_remote_transport::RelayAuthRejected>()
+                    .is_some()
+                    || client.has_relay_auth_denied();
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let has_newer_grant = !is_api_error
+                    && currently_relay
+                    && (relay_auth_denied || client.is_relay_closed())
+                    && membership.relays().is_ok_and(|relays| {
+                        client.is_relay_closed()
+                            || client.has_newer_valid_grant(now_secs, &relays)
+                            || router.dialer_has_newer_valid_grant(
+                                PathSource::ServerDefault,
+                                now_secs,
+                                &relays,
+                            )
+                    });
+                let mut recovered = false;
+                if has_newer_grant {
+                    // Stop the old HostPeerTransport before rebinding with the newer Fleet grant
+                    // so the Host identity never holds two concurrent relay registrations.
+                    if let Some(running) = transport.take()
+                        && let Err(stop_err) = running.stop().await
+                    {
+                        log::warn!(
+                            "failed to stop stale Host relay transport before rebind: {stop_err}"
+                        );
+                    }
+                    match membership.client_for_host(host.device_identity()).await {
+                        Ok(fresh) => {
+                            client.switch_and_close_previous(&fresh).await;
+                            delay = Duration::from_millis(200);
+                            recovered = true;
+                        }
+                        Err(rebind_err) => {
+                            log::warn!(
+                                "failed to rebind Host relay client with newer grant: {rebind_err}"
+                            );
+                        }
+                    }
+                }
+                if !recovered
+                    && !is_api_error
                     && !membership.ephemeral
-                    && membership.server_urls.len() > 1
-                    && let Ok(Some(next_client)) = membership
-                        .roam_to_reachable(host.root_owner().clone())
-                        .await
+                    && let Some(next_client) =
+                        roam_host_endpoint(&mut membership, host, &router, &mut transport, &client)
+                            .await
                 {
                     log::info!(
                         "Maka Server switched to reachable endpoint {}",
                         next_client.server_url()
                     );
-                    client.switch_endpoint(&next_client);
+                    client.switch_and_close_previous(&next_client).await;
                     web_enabled.send_modify(|_| {});
                     delay = HEARTBEAT;
-                } else {
+                    recovered = true;
+                }
+                if !recovered {
+                    if relay_auth_denied {
+                        let msg = "relay access grant expired; reconnect on the local network or re-join this Maka Server";
+                        host.remote_path_error(PathSource::ServerDefault, msg.to_owned());
+                        host.set_server_directory_error(Some(msg.to_owned()));
+                    } else if !is_api_error
+                        && currently_relay
+                        && transport
+                            .as_ref()
+                            .is_none_or(|running| running.task.is_finished())
+                        && let Ok(fresh) = membership.client_for_host(host.device_identity()).await
+                    {
+                        client.switch_and_close_previous(&fresh).await;
+                    }
                     log::warn!("Maka Server heartbeat or directory sync failed: {error}");
                     delay = (delay * 2).min(BACKOFF_LIMIT);
                 }
@@ -1612,19 +1826,21 @@ async fn sync_directory(
                 "Host resumed from sleep; refreshing PeerEndpoint routes and directory heartbeat"
             );
             if !membership.ephemeral
-                && membership.server_urls.len() > 1
-                && let Ok(Some(next_client)) = membership
-                    .roam_to_reachable(host.root_owner().clone())
-                    .await
+                && let Some(next_client) =
+                    roam_host_endpoint(&mut membership, host, &router, &mut transport, &client)
+                        .await
                 && client.server_url() != next_client.server_url()
             {
-                client.switch_endpoint(&next_client);
+                client.switch_and_close_previous(&next_client).await;
                 web_enabled.send_modify(|_| {});
             }
             router.network_change().await;
             delay = HEARTBEAT;
         }
     }
+    rooms.set_joined_server(None);
+    rooms.set_server_relays(&[]);
+    rooms.set_server_room_relays(None, false);
     host.clear_server_devices().await;
     router.clear_hosts();
     tokio::join!(
@@ -1643,10 +1859,56 @@ async fn sync_directory(
     );
 }
 
+async fn roam_host_endpoint(
+    membership: &mut crate::server::Membership,
+    host: &Host,
+    router: &Arc<DirectoryRouter>,
+    transport: &mut Option<Running>,
+    client: &maka_remote_transport::maka_server::MakaServerClient,
+) -> Option<maka_remote_transport::maka_server::MakaServerClient> {
+    let shared_dialer = transport
+        .as_ref()
+        .is_some_and(|running| !running.task.is_finished())
+        .then(|| router.dialer(PathSource::ServerDefault))
+        .flatten();
+    match membership
+        .roam_to_reachable(
+            host.root_owner().clone(),
+            client.is_relay_backed(),
+            shared_dialer,
+        )
+        .await
+    {
+        Ok(crate::server::RoamOutcome::Switched(next)) => Some(next),
+        Ok(crate::server::RoamOutcome::NeedsFreshRelay) => {
+            // Stop any running HostPeerTransport before binding a new relay client with the same
+            // Host DeviceIdentity so iroh-relay never sees two overlapping registrations.
+            if let Some(running) = transport.take()
+                && let Err(stop_err) = running.stop().await
+            {
+                log::warn!("failed to stop Host transport before relay roam: {stop_err}");
+            }
+            match membership.client_for_host(host.device_identity()).await {
+                Ok(fresh) => Some(fresh),
+                Err(error) => {
+                    log::warn!("failed to bind fresh Host relay client during roam: {error}");
+                    None
+                }
+            }
+        }
+        Ok(crate::server::RoamOutcome::Unchanged) => None,
+        Err(error) => {
+            log::warn!("Host endpoint roam probe failed: {error}");
+            None
+        }
+    }
+}
+
 fn start_joined(
     rooms: &RoomListener,
     host: &Arc<Host>,
     relays: Vec<Relay>,
+    control_relays: Vec<maka_remote_pairing::RelayEndpoint>,
     relay_only: bool,
     output: Option<std::sync::mpsc::SyncSender<String>>,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
@@ -1655,6 +1917,7 @@ fn start_joined(
     client: maka_remote_transport::maka_server::MakaServerClient,
     host_token: String,
 ) -> Running {
+    rooms.set_server_relays(&relays);
     let rooms = rooms.clone();
     let cancel = stop.child_token();
     let task = tokio::spawn({
@@ -1664,7 +1927,22 @@ fn start_joined(
             let bind = async {
                 let transport = HostPeerTransport::bind(&host, &relays, relay_only)
                     .await?
-                    .require_directory_grant(client, host_token)?;
+                    .require_directory_grant(client.clone(), host_token)?;
+                if let Some(control_peer_id) = client.relay_control_peer_id()
+                    && !control_relays.is_empty()
+                    && control_relays
+                        .iter()
+                        .all(|route| transport.dialer().has_route(route))
+                    && let Ok(shared) =
+                        maka_remote_transport::maka_server::MakaServerClient::from_relay_endpoint(
+                            transport.dialer(),
+                            &control_peer_id,
+                        )
+                {
+                    // Reuse the Host transport endpoint for control-plane RPC so the same
+                    // DeviceIdentity never holds two overlapping registrations on the relay.
+                    client.switch_and_close_previous(&shared).await;
+                }
                 if !relays.is_empty() {
                     tokio::time::timeout(Duration::from_secs(30), transport.wait_for_relay())
                         .await

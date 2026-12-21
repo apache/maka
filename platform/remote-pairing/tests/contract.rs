@@ -213,7 +213,10 @@ fn identity_survives_restart_with_a_canonical_id_and_private_permissions() {
 
 #[test]
 fn room_invites_authenticate_routes_mode_and_expiry_separately_from_pairing() {
-    use maka_remote_pairing::room_invite::{RoomInvite, RoomMode, RoomRoutes};
+    use maka_remote_pairing::{
+        RelayGrantScope, RelaySecret,
+        room_invite::{RoomInvite, RoomMode, RoomRelayRoute, RoomRoutes},
+    };
     use sha2::{Digest, Sha256};
 
     let host = identity(1);
@@ -234,7 +237,11 @@ fn room_invites_authenticate_routes_mode_and_expiry_separately_from_pairing() {
         relays: vec![],
         direct_addrs: vec!["127.0.0.1:1234".parse().unwrap()],
     };
-    let relays = payload(&host).relays;
+    let relays: Vec<RoomRelayRoute> = payload(&host)
+        .relays
+        .into_iter()
+        .map(RoomRelayRoute::from)
+        .collect();
     let mixed = RoomRoutes {
         relays: relays.clone(),
         ..direct.clone()
@@ -308,7 +315,41 @@ fn room_invites_authenticate_routes_mode_and_expiry_separately_from_pairing() {
         "ws://host",
     ] {
         let mut routes = relay.clone();
-        routes.relays[0].url = invalid.into();
+        routes.relays[0].endpoint.url = invalid.into();
         assert!(issue(routes).is_err(), "{invalid}");
     }
+
+    // Scoped mrg1 grants roundtrip and redact in Debug; raw root secrets are rejected structurally.
+    let secret = RelaySecret::new("room-invite-contract-root-secret").unwrap();
+    let grant = secret
+        .mint_grant(RelayGrantScope::RoomInvite, None, 200)
+        .unwrap();
+    let mut granted = relay.clone();
+    granted.relays[0].relay_grant = Some(grant.clone());
+    let (_signed, uri) = issue(granted.clone()).unwrap();
+    let parsed = RoomInvite::parse(&uri, 99).unwrap();
+    assert_eq!(parsed.routes, granted);
+    assert!(!format!("{:?}", parsed.routes).contains(&grant));
+    assert!(!uri.contains("room-invite-contract-root-secret"));
+
+    let mut raw_secret_route = relay.clone();
+    raw_secret_route.relays[0].relay_grant = Some("room-invite-contract-root-secret".into());
+    assert!(
+        issue(raw_secret_route).is_err(),
+        "raw root secret must be rejected in RoomRelayRoute.relay_grant"
+    );
+
+    let guest_pub = DeviceIdentity::generate().unwrap().public_key();
+    let other_pub = DeviceIdentity::generate().unwrap().public_key();
+    let member_grant = secret
+        .mint_grant(RelayGrantScope::RoomMember, Some(guest_pub), 200)
+        .unwrap();
+    let mut member_routes = relay;
+    member_routes.relays[0].relay_grant = Some(member_grant);
+    assert!(member_routes.validate_member(&guest_pub).is_ok());
+    assert!(member_routes.validate_member(&other_pub).is_err());
+    assert!(member_routes.validate_invite().is_err());
+    assert!(issue(member_routes).is_err());
+    assert!(granted.validate_invite().is_ok());
+    assert!(granted.validate_member(&guest_pub).is_err());
 }

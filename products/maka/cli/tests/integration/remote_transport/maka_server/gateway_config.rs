@@ -5802,3 +5802,441 @@ async fn builtin_server_with_bearer_public_relay_keeps_server_default_for_unauth
     .await
     .expect("builtin server + bearer public relay test timed out");
 }
+
+#[tokio::test]
+async fn builtin_server_with_private_bearer_relay_auto_grants_joined_host_and_desktop_without_root_secret()
+ {
+    use maka_host_runtime::application::host::remote_access::{
+        BuiltinServerBindMode, BuiltinServerConfig, BuiltinServerInviteRequest,
+        BuiltinServerInviteRole, BuiltinServerState, ConnectionStatus, PathSource, RelayAuthUpdate,
+        RemoteAccessUpdate, RemoteRelayUpdate,
+    };
+    use maka_remote_client::{DeviceIdentity, ServerConnection, ServerEnrollment};
+    use maka_remote_pairing::{
+        DevicePublicKey, FLEET_GRANT_BUCKET_SECS, FLEET_GRANT_MIN_TTL_SECS, RelayEndpoint,
+        RelayGrantScope, RelaySecret,
+    };
+    use maka_remote_transport::{
+        ServerInvitation,
+        server::{RelayServer, RelayTls},
+    };
+
+    timeout(Duration::from_secs(120), async {
+        let root_secret = "pr3-private-relay-root-secret-never-leaked";
+        let private_tls = RelayTls::self_signed(vec!["localhost".into()]).unwrap();
+        let private_relay = RelayServer::bind(
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Some(&private_tls),
+            Some(root_secret),
+        )
+        .await
+        .unwrap();
+        let private_relay_url = format!(
+            "https://localhost:{}/",
+            private_relay.https_addr().unwrap().port()
+        );
+        let private_cert_sha256 = private_relay.cert_sha256().map(hex::encode);
+
+        // Host A: Built-in Server + private Bearer relay (forced relay-only to simulate public NAT).
+        let sandbox_a = Sandbox::new().await.unwrap();
+        let (host_a_child, ready_a, client_a) = start_host(&sandbox_a).await;
+        let socket_a = Path::new(ready_a["socketPath"].as_str().unwrap());
+        let epoch_a = client_a.epoch();
+        let root_a_id = ready_a["rootId"].as_str().unwrap().to_owned();
+
+        let api_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let relay_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_port = relay_listener.local_addr().unwrap().port();
+        drop(api_listener);
+        drop(relay_listener);
+
+        Client::update_remote_access(
+            socket_a,
+            epoch_a,
+            RemoteAccessUpdate {
+                enabled: true,
+                relay_only: true,
+                relays: vec![RemoteRelayUpdate {
+                    endpoint: RelayEndpoint {
+                        url: private_relay_url.clone(),
+                        quic_port: None,
+                        cert_sha256: private_cert_sha256.clone(),
+                    },
+                    ca_der_path: None,
+                    auth: RelayAuthUpdate::Replace(root_secret.into()),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+        let started = Client::update_builtin_server(
+            socket_a,
+            epoch_a,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Network,
+                extra_hosts: vec!["127.0.0.1".into()],
+                allow_insecure_http: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.state, BuiltinServerState::Running);
+
+        let mut host_a_ready = false;
+        for _ in 0..100 {
+            let status = Client::remote_access_status(socket_a, epoch_a, None)
+                .await
+                .unwrap();
+            let has_default = status.paths.iter().any(|p| {
+                p.source == PathSource::ServerDefault
+                    && matches!(p.status, ConnectionStatus::Connected)
+            });
+            let has_manual = status.paths.iter().any(|p| {
+                p.source == PathSource::ManualPublic
+                    && matches!(p.status, ConnectionStatus::Connected)
+            });
+            if has_default && has_manual {
+                host_a_ready = true;
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            host_a_ready,
+            "Host A did not connect both ServerDefault and ManualPublic"
+        );
+
+        // Issue Host and Device invites over the private relay (must contain ServerJoin mrg1 grant, never K).
+        let host_invite = Client::builtin_server_invite(
+            socket_a,
+            epoch_a,
+            BuiltinServerInviteRequest {
+                role: BuiltinServerInviteRole::Host,
+                label: Some("RemoteHostB".into()),
+                ttl_secs: 600,
+                max_uses: 1,
+                control: false,
+                expected_instance_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let device_invite = Client::builtin_server_invite(
+            socket_a,
+            epoch_a,
+            BuiltinServerInviteRequest {
+                role: BuiltinServerInviteRole::Device,
+                label: Some("RemoteDesktop".into()),
+                ttl_secs: 600,
+                max_uses: 1,
+                control: true,
+                expected_instance_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            host_invite.invite_uri.contains("relayGrants"),
+            "Host invite must include ServerJoin relayGrants: {}",
+            host_invite.invite_uri
+        );
+        assert!(
+            device_invite.invite_uri.contains("relayGrants"),
+            "Device invite must include ServerJoin relayGrants: {}",
+            device_invite.invite_uri
+        );
+        assert!(!host_invite.invite_uri.contains(root_secret));
+        assert!(!device_invite.invite_uri.contains(root_secret));
+
+        let parsed_host_invite = ServerInvitation::parse(&host_invite.invite_uri).unwrap();
+        let parsed_device_invite = ServerInvitation::parse(&device_invite.invite_uri).unwrap();
+        let host_join_grant =
+            maka_remote_transport::ServerProfile::from_url(&parsed_host_invite.server_url)
+                .unwrap()
+                .unwrap()
+                .relay_grants
+                .get(&private_relay_url)
+                .cloned()
+                .expect("host invite ServerJoin grant");
+        let device_join_grant =
+            maka_remote_transport::ServerProfile::from_url(&parsed_device_invite.server_url)
+                .unwrap()
+                .unwrap()
+                .relay_grants
+                .get(&private_relay_url)
+                .cloned()
+                .expect("device invite ServerJoin grant");
+        let secret = RelaySecret::new(root_secret).unwrap();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let any_peer = DeviceIdentity::generate().unwrap().public_key();
+        let host_join_claims = secret
+            .verify_grant(&host_join_grant, &any_peer, now_secs)
+            .expect("host invite ServerJoin grant must verify");
+        assert_eq!(host_join_claims.scope, RelayGrantScope::ServerJoin);
+        assert_eq!(host_join_claims.sub, None);
+        let device_join_claims = secret
+            .verify_grant(&device_join_grant, &any_peer, now_secs)
+            .expect("device invite ServerJoin grant must verify");
+        assert_eq!(device_join_claims.scope, RelayGrantScope::ServerJoin);
+        assert_eq!(device_join_claims.sub, None);
+
+        // Host B: zero relay configuration, joins purely via the invite link through the private Bearer relay.
+        let sandbox_b = Sandbox::new().await.unwrap();
+        let mut join_cmd = command(&sandbox_b, "join-host-b");
+        join_cmd
+            .args([
+                "host",
+                "join",
+                "--invite-link",
+                &host_invite.invite_uri,
+                "--root",
+            ])
+            .arg(&sandbox_b.root);
+        let joined_b = output(join_cmd).await;
+        let root_b_id = joined_b["rootId"].as_str().unwrap().to_owned();
+        assert_ne!(root_a_id, root_b_id);
+
+        let host_b_membership_text =
+            tokio::fs::read_to_string(sandbox_b.root.join("maka-server.json"))
+                .await
+                .unwrap();
+        assert!(
+            !host_b_membership_text.contains(root_secret),
+            "Host B maka-server.json must never persist root relay secret"
+        );
+        assert!(
+            host_b_membership_text.contains("mrg1.")
+                && !host_b_membership_text.contains(&host_join_grant),
+            "Host B maka-server.json must upgrade ServerJoin grant to peer-bound Fleet grant"
+        );
+
+        let (host_b_child, _ready_b, _client_b) = start_host(&sandbox_b).await;
+
+        // Zero-config Desktop device enrolls via the private Bearer relay using only device_invite.
+        let desktop_identity = DeviceIdentity::generate().unwrap();
+        let desktop_path = sandbox_b.directory.path().join("desktop.server.json");
+        let enrollment =
+            ServerEnrollment::from_invite(&device_invite.invite_uri, "RemoteDesktop".into())
+                .unwrap();
+        let desktop_conn =
+            ServerConnection::enroll(&desktop_path, &desktop_identity, enrollment, None)
+                .await
+                .unwrap();
+
+        let desktop_file_text = tokio::fs::read_to_string(&desktop_path).await.unwrap();
+        assert!(
+            !desktop_file_text.contains(root_secret),
+            "Desktop server.json must never persist root relay secret"
+        );
+        assert!(
+            desktop_file_text.contains("mrg1.") && !desktop_file_text.contains(&device_join_grant),
+            "Desktop server.json must upgrade ServerJoin grant to peer-bound Fleet grant"
+        );
+        let desktop_json: Value = serde_json::from_str(&desktop_file_text).unwrap();
+        let desktop_fleet_grant = desktop_json["serverProfile"]["relayGrants"][&private_relay_url]
+            .as_str()
+            .expect("Desktop persisted Fleet grant");
+        let desktop_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let desktop_claims = secret
+            .verify_grant(
+                desktop_fleet_grant,
+                &desktop_identity.public_key(),
+                desktop_now,
+            )
+            .expect("Desktop Fleet grant must cryptographically verify against desktop key");
+        assert_eq!(desktop_claims.scope, RelayGrantScope::Fleet);
+        assert_eq!(desktop_claims.sub, Some(desktop_identity.public_key()));
+        let desktop_ttl = desktop_claims.exp_unix_secs.saturating_sub(desktop_now);
+        assert!(
+            (FLEET_GRANT_MIN_TTL_SECS.saturating_sub(60)
+                ..=FLEET_GRANT_MIN_TTL_SECS + FLEET_GRANT_BUCKET_SECS)
+                .contains(&desktop_ttl),
+            "unexpected Desktop Fleet grant TTL: {desktop_ttl}s"
+        );
+
+        let snapshot = desktop_conn.snapshot().await.unwrap();
+        let snapshot_json = serde_json::to_string(&snapshot).unwrap();
+        assert!(snapshot_json.contains("mrg1."));
+        assert!(!snapshot_json.contains(root_secret));
+
+        // Wait until both Built-in Host A and Joined Host B are online over the private relay.
+        let (directory, host_a_entry, host_b_entry) = loop {
+            let dir = desktop_conn.directory().await.unwrap();
+            let a = dir
+                .hosts
+                .iter()
+                .find(|h| {
+                    h.root_id.as_str() == root_a_id
+                        && h.online
+                        && h.relay_urls.iter().any(|r| r.url == private_relay_url)
+                })
+                .cloned();
+            let b = dir
+                .hosts
+                .iter()
+                .find(|h| {
+                    h.root_id.as_str() == root_b_id
+                        && h.online
+                        && h.relay_urls.iter().any(|r| r.url == private_relay_url)
+                })
+                .cloned();
+            if let (Some(a), Some(b)) = (a, b) {
+                break (dir, a, b);
+            }
+            sleep(Duration::from_millis(100)).await;
+        };
+
+        // Connect Desktop -> Host A strictly through the private Bearer relay.
+        let mut host_a_private = host_a_entry.clone();
+        host_a_private
+            .relay_urls
+            .retain(|r| r.url == private_relay_url);
+        assert_eq!(host_a_private.relay_urls.len(), 1);
+
+        let conn_a = loop {
+            match directory.connect(&desktop_identity, &host_a_private).await {
+                Ok(conn) => break conn,
+                Err(maka_remote_client::RemoteClientError::PeerAccessRevoked) => {
+                    sleep(Duration::from_millis(100)).await;
+                }
+                Err(other) => panic!("Desktop -> Host A over private relay failed: {other:?}"),
+            }
+        };
+        assert_eq!(conn_a.root_id(), root_a_id);
+        assert!(!conn_a.endpoint_names().is_empty());
+
+        // Cryptographically verify Host B persisted a 29-30d Fleet grant bound to Host B's key.
+        let host_b_json: Value = serde_json::from_str(&host_b_membership_text).unwrap();
+        let host_b_fleet_grant = host_b_json["serverProfile"]["relayGrants"][&private_relay_url]
+            .as_str()
+            .expect("Host B persisted Fleet grant");
+        let host_b_pub_bytes: [u8; 32] = hex::decode(host_b_entry.peer_id.as_str())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let host_b_pub = DevicePublicKey::from_bytes(&host_b_pub_bytes)
+            .expect("Host B peer_id decodes as DevicePublicKey");
+        let host_b_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let host_b_claims = secret
+            .verify_grant(host_b_fleet_grant, &host_b_pub, host_b_now)
+            .expect("Host B Fleet grant must cryptographically verify against Host B key");
+        assert_eq!(host_b_claims.scope, RelayGrantScope::Fleet);
+        assert_eq!(host_b_claims.sub, Some(host_b_pub));
+        let host_b_ttl = host_b_claims.exp_unix_secs.saturating_sub(host_b_now);
+        assert!(
+            (FLEET_GRANT_MIN_TTL_SECS.saturating_sub(60)
+                ..=FLEET_GRANT_MIN_TTL_SECS + FLEET_GRANT_BUCKET_SECS)
+                .contains(&host_b_ttl),
+            "unexpected Host B Fleet grant TTL: {host_b_ttl}s"
+        );
+
+        // Connect Desktop -> Host B (relay-only) concurrently on the same private Bearer relay.
+        let conn_b = loop {
+            match directory.connect(&desktop_identity, &host_b_entry).await {
+                Ok(conn) => break conn,
+                Err(maka_remote_client::RemoteClientError::PeerAccessRevoked) => {
+                    sleep(Duration::from_millis(100)).await;
+                }
+                Err(other) => panic!("Desktop -> Host B over private relay failed: {other:?}"),
+            }
+        };
+        assert_eq!(conn_b.root_id(), root_b_id);
+        assert!(!conn_b.endpoint_names().is_empty());
+        conn_a.close().await.unwrap();
+        conn_b.close().await.unwrap();
+        drop(directory);
+        drop(desktop_conn);
+
+        // Cold reload Desktop from disk using only the persisted 24h Fleet grant.
+        let reloaded = ServerConnection::load_with_identity(&desktop_path, Some(&desktop_identity))
+            .await
+            .unwrap()
+            .expect("persisted desktop membership");
+        let reloaded_dir = reloaded.directory().await.unwrap();
+        let reloaded_b = reloaded_dir
+            .hosts
+            .iter()
+            .find(|h| h.root_id.as_str() == root_b_id)
+            .cloned()
+            .expect("Host B in reloaded directory");
+        let conn_b2 = reloaded_dir
+            .connect(&desktop_identity, &reloaded_b)
+            .await
+            .unwrap();
+        assert_eq!(conn_b2.root_id(), root_b_id);
+        conn_b2.close().await.unwrap();
+
+        // Revoke Desktop device and verify immediate directory & Host B denial.
+        assert!(
+            reloaded
+                .revoke_device(&desktop_identity.public_key().to_string())
+                .await
+                .unwrap()
+        );
+        let dir_err = reloaded
+            .directory()
+            .await
+            .err()
+            .expect("revoked device must fail directory");
+        assert!(
+            dir_err.is_unauthorized(),
+            "expected 401 after revoke, got: {dir_err:?}"
+        );
+
+        let mut revoked_at_host_b = false;
+        for _ in 0..80 {
+            match reloaded_dir.connect(&desktop_identity, &reloaded_b).await {
+                Err(maka_remote_client::RemoteClientError::PeerAccessRevoked) => {
+                    revoked_at_host_b = true;
+                    break;
+                }
+                Ok(conn) => {
+                    let _ = conn.close().await;
+                    sleep(Duration::from_millis(100)).await;
+                }
+                Err(_) => {
+                    sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+        assert!(revoked_at_host_b, "Host B must enforce Desktop revocation");
+
+        // The 401 returned by reloaded.directory() above must have automatically cleared
+        // persisted relayGrants on disk without any manual clear_relay_grants() call.
+        let cleared_desktop: Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&desktop_path).await.unwrap()).unwrap();
+        assert!(
+            cleared_desktop["serverProfile"]
+                .get("relayGrants")
+                .is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty())),
+            "401 revocation handler must wipe persisted relayGrants on disk: {cleared_desktop}"
+        );
+
+        drop(client_a);
+        stop(host_b_child).await;
+        stop(host_a_child).await;
+        private_relay.shutdown().await.unwrap();
+        sandbox_b.directory.close().unwrap();
+        sandbox_a.directory.close().unwrap();
+    })
+    .await
+    .expect("private bearer relay auto-grant end-to-end test timed out");
+}

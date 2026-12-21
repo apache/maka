@@ -24,6 +24,7 @@ mod server_api;
 #[cfg(feature = "server-api-client")]
 pub use server_api::{
     SERVER_API_ALPN, ServerApiRelayTransport, ServerInvitation, ServerProfile, ServerRelayTarget,
+    is_authenticated_https_fallback, lookup_relay_grant,
 };
 mod tls;
 pub mod websocket;
@@ -42,8 +43,8 @@ pub use peer::{
     PeerStream, Relay, RelayAuthRejected, SLEEP_WATCH_TICK, sleep_resume_detected,
 };
 pub use room::{
-    ROOM_ALPN, RoomConnection, RoomLinkMetrics, room_link_metrics, room_recv, room_recv_limited,
-    room_send,
+    ROOM_ALPN, ROOM_ALPN_V2, RoomConnection, RoomLinkMetrics, room_link_metrics, room_recv,
+    room_recv_limited, room_send,
 };
 pub use tls::TlsTrust;
 

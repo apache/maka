@@ -406,7 +406,7 @@ export function createRoomWorkspace(options: {
     });
   };
   effect(() => {
-    const active = local && options.active();
+    const active = options.active();
     const entering = active && !wasActive;
     wasActive = active;
     if (!active) return;
@@ -439,7 +439,6 @@ export function createRoomWorkspace(options: {
     try {
       await composer?.flush();
       if (id && qualifiedRoomSession(id)) {
-        if (!local) return false;
         if (!joined().has(id)) await refreshJoined();
         if (!joined().has(id)) return false;
       } else if (id && !known().has(id)) await resolveNames([id]);
@@ -829,15 +828,13 @@ export function createRoomWorkspace(options: {
               }
             >
               <RoomMenuItem label={tr('New room')} select={newRoom} />
-              <If when={local}>
-                <RoomMenuItem
-                  label={tr('Join room')}
-                  select={() => {
-                    options.closeNavigation();
-                    openRoomJoin();
-                  }}
-                />
-              </If>
+              <RoomMenuItem
+                label={tr('Join room')}
+                select={() => {
+                  options.closeNavigation();
+                  openRoomJoin();
+                }}
+              />
             </Menu>
             <View
               onPress={() => searchInput?.focus()}

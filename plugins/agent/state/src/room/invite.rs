@@ -261,6 +261,48 @@ impl RoomStore {
         self.data.query(op).await
     }
 
+    pub async fn verify_redeemable(
+        &self,
+        id: String,
+        hash: [u8; 32],
+        peer: String,
+        join_id: String,
+    ) -> Result<(), StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let op = Read(move |db: &Connection| {
+            let (room, usable): (String, bool) = db
+                .query_row(
+                    "SELECT room, revoked_at IS NULL AND expires_at>unixepoch('subsec')*1000 AND uses<max_uses
+                     FROM agent_room_invites WHERE owner=? AND invite_id=? AND secret_hash=?",
+                    params![owner, id, hash],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or(StoreError::SessionNotFound)?;
+            shared_title(db, &owner, &room)?;
+            if let Some(valid) = db
+                .query_row(
+                    "SELECT status='active' AND invite_id=? FROM agent_room_memberships
+                     WHERE owner=? AND room=? AND peer_id=? AND join_id=?",
+                    params![id, owner, room, peer, join_id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()?
+            {
+                return if valid {
+                    Ok(())
+                } else {
+                    Err(StoreError::SessionNotFound)
+                };
+            }
+            if !usable {
+                return Err(StoreError::SessionNotFound);
+            }
+            Ok(())
+        });
+        self.data.query(op).await
+    }
+
     pub async fn redeem(
         &self,
         id: String,
@@ -339,6 +381,16 @@ impl RoomStore {
             Ok(change((), Some(room)))
         });
         self.data.write(op).await
+    }
+
+    pub async fn authorize_member(&self, peer: &str, id: &str) -> Result<(), StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let (peer, id) = (peer.to_owned(), id.to_owned());
+        self.data
+            .query(Read(move |db: &Connection| {
+                authorize(db, &owner, &peer, &id).map(|_| ())
+            }))
+            .await
     }
 
     pub async fn membership(&self, peer: &str, id: &str) -> Result<Membership, StoreError> {

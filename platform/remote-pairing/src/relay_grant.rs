@@ -32,6 +32,19 @@ const RELAY_GRANT_DOMAIN: &[u8] = b"maka.relay.grant.v1\0";
 const MAC_BYTES: usize = 32;
 const MAC_B64_LEN: usize = 43;
 pub const MAX_RELAY_GRANT_BYTES: usize = 1024;
+pub const FLEET_GRANT_BUCKET_SECS: u64 = 24 * 3600;
+pub const FLEET_GRANT_MIN_TTL_SECS: u64 = 29 * 24 * 3600;
+pub const FLEET_GRANT_ROTATE_LEAD_SECS: u64 = 7 * 24 * 3600;
+pub const ROOM_MEMBER_GRANT_BUCKET_SECS: u64 = FLEET_GRANT_BUCKET_SECS;
+pub const ROOM_MEMBER_GRANT_MIN_TTL_SECS: u64 = FLEET_GRANT_MIN_TTL_SECS;
+pub const ROOM_INVITE_GRANT_MAX_TTL_SECS: u64 = 30 * 24 * 3600;
+
+/// Compute the deterministic bucketed expiry for a rolling grant window of [min_ttl, min_ttl + bucket].
+pub const fn bucketed_rolling_exp(now_unix_secs: u64, min_ttl_secs: u64, bucket_secs: u64) -> u64 {
+    ((now_unix_secs / bucket_secs) + 1)
+        .saturating_mul(bucket_secs)
+        .saturating_add(min_ttl_secs)
+}
 const MAX_RELAY_GRANT_PAYLOAD_BYTES: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +102,7 @@ struct RelayGrantPayload {
 }
 
 /// Zeroizing wrapper around a relay root secret and its SHA-256 digest.
+#[derive(Clone)]
 pub struct RelaySecret {
     secret: Zeroizing<String>,
     root_digest: [u8; 32],
@@ -114,6 +128,15 @@ impl RelaySecret {
 
     pub fn root_digest(&self) -> &[u8; 32] {
         &self.root_digest
+    }
+
+    pub fn mint_grant(
+        &self,
+        scope: RelayGrantScope,
+        sub: Option<DevicePublicKey>,
+        exp_unix_secs: u64,
+    ) -> Result<String, RelayGrantError> {
+        mint_relay_grant(&self.secret, scope, sub, exp_unix_secs)
     }
 
     pub fn verify_grant(
@@ -169,6 +192,66 @@ pub fn mint_relay_grant(
         return Err(RelayGrantError::TooLong);
     }
     Ok(token)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRelayGrantClaims {
+    pub scope: RelayGrantScope,
+    pub sub: Option<DevicePublicKey>,
+    pub exp_unix_secs: u64,
+}
+
+/// Parse unverified public claims from an mrg1 grant for client-side boundary validation and
+/// rotation scheduling. Relays and servers must always verify the MAC with verify_relay_grant.
+pub fn parse_relay_grant_claims(token: &str) -> Result<ParsedRelayGrantClaims, RelayGrantError> {
+    if token.len() > MAX_RELAY_GRANT_BYTES {
+        return Err(RelayGrantError::TooLong);
+    }
+    let rest = token
+        .strip_prefix(RELAY_GRANT_PREFIX)
+        .ok_or(RelayGrantError::Malformed)?;
+    let (payload_b64, mac_b64) = rest.split_once('.').ok_or(RelayGrantError::Malformed)?;
+    if payload_b64.is_empty() || mac_b64.len() != MAC_B64_LEN || mac_b64.contains('.') {
+        return Err(RelayGrantError::Malformed);
+    }
+    let mac_bytes = URL_SAFE_NO_PAD
+        .decode(mac_b64.as_bytes())
+        .map_err(|_| RelayGrantError::Malformed)?;
+    if mac_bytes.len() != MAC_BYTES {
+        return Err(RelayGrantError::Malformed);
+    }
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64.as_bytes())
+        .map_err(|_| RelayGrantError::Malformed)?;
+    if payload_bytes.len() > MAX_RELAY_GRANT_PAYLOAD_BYTES {
+        return Err(RelayGrantError::TooLong);
+    }
+    let payload: RelayGrantPayload =
+        serde_json::from_slice(&payload_bytes).map_err(|_| RelayGrantError::Malformed)?;
+    if payload.v != RELAY_GRANT_VERSION {
+        return Err(RelayGrantError::UnsupportedVersion);
+    }
+    if payload.exp == 0 {
+        return Err(RelayGrantError::Malformed);
+    }
+    let sub = match payload.sub {
+        Some(hex) => Some(parse_peer_id(&hex).map_err(|_| RelayGrantError::Malformed)?),
+        None => None,
+    };
+    if payload.scope.requires_peer_binding() != sub.is_some() {
+        return Err(RelayGrantError::Malformed);
+    }
+    Ok(ParsedRelayGrantClaims {
+        scope: payload.scope,
+        sub,
+        exp_unix_secs: payload.exp,
+    })
+}
+
+pub fn parse_relay_grant_exp_unix_secs(token: &str) -> Option<u64> {
+    parse_relay_grant_claims(token)
+        .ok()
+        .map(|claims| claims.exp_unix_secs)
 }
 
 pub fn verify_relay_grant(

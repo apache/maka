@@ -353,13 +353,27 @@ impl RemoteAccessControl {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Runtime {
     supervisor: OnceLock<SupervisorChannel>,
     directory_refresh: Notify,
     directory_generation: AtomicU64,
+    room_relays_watch: watch::Sender<u64>,
     server_roster: Mutex<Option<ServerRoster>>,
     state: Mutex<RuntimeState>,
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        let (room_relays_watch, _) = watch::channel(0);
+        Self {
+            supervisor: OnceLock::new(),
+            directory_refresh: Notify::new(),
+            directory_generation: AtomicU64::new(0),
+            room_relays_watch,
+            server_roster: Mutex::new(None),
+            state: Mutex::new(RuntimeState::default()),
+        }
+    }
 }
 
 struct SupervisorChannel {
@@ -718,6 +732,9 @@ impl Host {
             }
             if path.is_ok_and(|relays| !relays.is_empty()) {
                 self.remote_access.directory_refresh.notify_one();
+                self.remote_access
+                    .room_relays_watch
+                    .send_modify(|v| *v = v.wrapping_add(1));
             }
         }
     }
@@ -764,6 +781,9 @@ impl Host {
         if refresh {
             self.remote_access.directory_refresh.notify_one();
         }
+        self.remote_access
+            .room_relays_watch
+            .send_modify(|v| *v = v.wrapping_add(1));
         Ok(())
     }
 
@@ -784,6 +804,22 @@ impl Host {
             }
         }
         relays
+    }
+
+    pub fn subscribe_room_relays(&self) -> watch::Receiver<u64> {
+        self.remote_access.room_relays_watch.subscribe()
+    }
+
+    pub fn manual_room_relays(&self) -> Vec<RelayEndpoint> {
+        self.remote_access
+            .state
+            .lock()
+            .unwrap()
+            .paths
+            .get(&PathSource::ManualPublic)
+            .and_then(|p| p.as_ref().ok())
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn room_relays(&self) -> Vec<RelayEndpoint> {
