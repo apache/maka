@@ -19,7 +19,9 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { markdownToPlainText } from '../app/messageExport.ts';
 import { buildPdfQuote } from '../app/stageFileQuote.ts';
+import { renderMarkdownToHtml } from '../../../../plugins/shared/markdownHtml.ts';
 import {
   appendRoomPrompt,
   buildRoomMentionChoices,
@@ -83,6 +85,25 @@ test('adding a Room quote preserves the draft and supplies only missing line bre
   for (const ending of ['\n\n\n', '\r\n\r\n']) {
     assert.equal(appendRoomPrompt(code + ending, block), code + ending + block);
   }
+});
+
+test('Stage quote labels keep literal Markdown punctuation in Room and exports', () => {
+  const labels = [
+    'Q4/_signed_/Terms.pdf · Page 2',
+    'Q4/*draft*/Terms.pdf · Page 2',
+    'Q4/`signed`/Terms.pdf · Page 2',
+    'Q4/$var$/Terms.pdf · Page 2',
+    'Q4/~old~/Terms.pdf · Page 2',
+  ];
+  for (const label of labels) {
+    const block = formatRoomQuote({ label, text: 'Notice within 30 days.' });
+    assert.equal(markdownToPlainText(block).split('\n')[0], label);
+    assert.ok(renderMarkdownToHtml(block).includes(`<strong>${label}</strong>`));
+  }
+  assert.equal(
+    formatRoomQuote({ label: 'Q4/_signed_/Terms.pdf · Page 2', text: 'line' }),
+    '> **Q4/\\_signed\\_/Terms.pdf · Page 2**\n> line',
+  );
 });
 
 test('roomInlineSegments splits single-line plain text and inline mention tokens', () => {

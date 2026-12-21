@@ -470,8 +470,12 @@ function isBlockquoteLine(line: string): boolean {
   return line.trimStart().startsWith('>');
 }
 
+function escapeQuoteLabel(label: string): string {
+  return label.replace(/[\\`*_~$]/g, '\\$&');
+}
+
 export function formatRoomQuote(quote: QuoteRef): string {
-  const header = quote.label ? `> **${quote.label}**\n` : '';
+  const header = quote.label ? `> **${escapeQuoteLabel(quote.label)}**\n` : '';
   const body = quote.text
     .split(/\r?\n/)
     .map((line) => `> ${line}`)
