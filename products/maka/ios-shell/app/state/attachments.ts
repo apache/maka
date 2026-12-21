@@ -30,6 +30,7 @@ import {
   signal,
   untracked,
   type Accessor,
+  type PasteEvent,
 } from 'nsh';
 import { iosAttachments, type MediaPick } from 'maka/host';
 import type {
@@ -423,12 +424,11 @@ export function createAttachmentComposer(
       if (!listening()) return;
       offered.set(mimeTypes.length);
     };
-    const receive = ({ files }: { files: DroppedFile[] }) => {
-      leave();
+    const stage = (files: DroppedFile[], readError: string) => {
       const connection = bound();
       const dropLease = lease;
       if (connection === undefined || review() || !dropLease) return;
-      if (!files.length) return showToast(tr('Could not read the dropped files.'));
+      if (!files.length) return showToast(readError);
       if (files.length > slots()) return limitNotice();
       const accepted: File[] = [];
       for (const { file, name, status } of files) {
@@ -452,8 +452,8 @@ export function createAttachmentComposer(
         }
       } catch (cause) {
         release();
-        console.warn('Could not stage dropped attachments', cause);
-        return showToast(tr('Could not read the dropped files.'));
+        console.warn('Could not stage attachments', cause);
+        return showToast(readError);
       }
 
       // Until confirm takes this exact batch, no draft or Host call owns its URLs.
@@ -481,7 +481,27 @@ export function createAttachmentComposer(
       };
       review.set(pending);
     };
-    return { listening, slots, hovering, enter, leave, receive, review };
+    const receive = ({ files }: { files: DroppedFile[] }) => {
+      leave();
+      stage(files, tr('Could not read the dropped files.'));
+    };
+    const paste = ({ files, tooLarge, uris }: PasteEvent) => {
+      if (!files.length && !tooLarge.length && !uris.length) return;
+      const batch: DroppedFile[] = files.map((file) => ({ file, name: file.name, status: 'read' }));
+      for (const { name } of tooLarge) batch.push({ file: null, name, status: 'tooLarge' });
+      stage(batch, tr('Could not select attachments.'));
+    };
+    return {
+      listening,
+      slots,
+      hovering,
+      enter,
+      leave,
+      receive,
+      review,
+      paste,
+      pasteMaxSize: maxBytes,
+    };
   }
 
   const prepare = async (
