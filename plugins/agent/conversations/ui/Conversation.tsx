@@ -3298,6 +3298,7 @@ export function Conversation(props: ConversationProps) {
     acceptReadState(observed.session, observed.through);
     latestKnown = Math.max(latestKnown, observed.through);
     if (observed.session.revision >= sessionRevision()) {
+      const nextBackend = observed.session.backend ?? observed.rememberedBackend ?? null;
       batch(() => {
         sessionRevision.set(observed.session.revision);
         title.set(observed.session.title);
@@ -3305,7 +3306,7 @@ export function Conversation(props: ConversationProps) {
         archived.set(observed.session.archived);
         workspace.set(observed.session.workspace.path);
         permissions.observe(observed.session);
-        backend.set(observed.session.backend ?? observed.rememberedBackend ?? null);
+        if (!sameBackend(backend(), nextBackend)) backend.set(nextBackend);
       });
     }
     readLandmarks(observed.through);

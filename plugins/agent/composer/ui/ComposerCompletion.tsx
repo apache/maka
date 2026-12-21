@@ -31,7 +31,12 @@ import type {
   ComposerViewInput,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { WorkspacePath } from '../../../../packages/plugin-sdk/src/index.js';
-import { sameRoute } from '../../../../products/maka/workbench/app/modelSelection';
+import {
+  routeKey,
+  sameRoute,
+  serviceTier,
+  thinkingLevel,
+} from '../../../../products/maka/workbench/app/modelSelection';
 import { matchComposerCommand } from '../../../../products/maka/workbench/app/composerCommands';
 import {
   completionToken,
@@ -92,6 +97,12 @@ const editable = (owner: Owner) => (isSession(owner) ? owner.editable() : !owner
 const sessionId = (owner: Owner) => (isSession(owner) ? owner.sessionId : null);
 const ownerId = (owner: Owner) => (isSession(owner) ? owner.sessionId : owner.id);
 type Editor = { sessionId: string | null; node: ComposerEditor };
+type HistorySearch = ReturnType<typeof promptHistorySearch>;
+type AddState = {
+  attachmentDisabled: boolean;
+  filesDisabled: boolean;
+  hasHistory: boolean;
+};
 type Read = {
   serial: number;
   owner: Owner;
@@ -103,9 +114,14 @@ type Read = {
   explicit: boolean;
   query: string;
   inputQuery: string;
+  workspace: string | null;
   directory: WorkspacePath | null;
   context: string;
   commands: ComposerCommand[];
+  templates: readonly PromptTemplate[];
+  historySearch: HistorySearch | null;
+  addState: AddState | null;
+  canLookup: boolean;
 };
 type IconName = Parameters<typeof Icon>[0]['name'];
 type Row = {
@@ -140,15 +156,70 @@ type Options = {
 type FileRead = { close(): Promise<void>; closing: Promise<void> | null };
 
 const sameSelection = (a: Selection, b: Selection) => a.start === b.start && a.end === b.end;
-const contextKey = (owner: Owner) => {
+const usesModel = (source: Source) => source === 'skills' || source === 'slash';
+const backendKey = (backend: ReturnType<Owner['backend']>) =>
+  backend ? [routeKey(backend), thinkingLevel(backend), serviceTier(backend)] : null;
+const contextKey = (owner: Owner, source: Source) => {
+  const confirmation = isSession(owner) ? null : owner.confirmation();
+  if (!usesModel(source)) return JSON.stringify([confirmation]);
   const backend = owner.backend();
   const details = owner.modelDetails();
   return JSON.stringify([
-    isSession(owner) ? null : owner.confirmation(),
-    backend,
-    details.kind === 'ready' ? details.choice.selection : details.kind,
+    confirmation,
+    backendKey(backend),
+    details.kind === 'ready' ? backendKey(details.choice.selection) : details.kind,
   ]);
 };
+const sameToken = (a: CompletionToken | null, b: CompletionToken | null) =>
+  a === b ||
+  (a !== null &&
+    b !== null &&
+    a.kind === b.kind &&
+    a.start === b.start &&
+    a.end === b.end &&
+    a.query === b.query &&
+    a.leading === b.leading);
+const sameDirectory = (a: WorkspacePath | null, b: WorkspacePath | null) =>
+  a === b || (a !== null && b !== null && a.bytesBase64 === b.bytesBase64);
+const sameCommand = (a: ComposerCommand, b: ComposerCommand) =>
+  a.id === b.id &&
+  a.trigger === b.trigger &&
+  a.title === b.title &&
+  a.detail === b.detail &&
+  a.hint === b.hint &&
+  Boolean(a.takesArgument) === Boolean(b.takesArgument);
+const sameCommands = (a: readonly ComposerCommand[], b: readonly ComposerCommand[]) =>
+  a.length === b.length && a.every((command, index) => sameCommand(command, b[index]!));
+const sameTemplate = (a: PromptTemplate, b: PromptTemplate) =>
+  a.id === b.id && a.name === b.name && a.title === b.title && a.content === b.content;
+const sameTemplates = (a: readonly PromptTemplate[], b: readonly PromptTemplate[]) =>
+  a.length === b.length && a.every((template, index) => sameTemplate(template, b[index]!));
+const sameAddState = (a: AddState | null, b: AddState | null) =>
+  a === b ||
+  (a !== null &&
+    b !== null &&
+    a.attachmentDisabled === b.attachmentDisabled &&
+    a.filesDisabled === b.filesDisabled &&
+    a.hasHistory === b.hasHistory);
+const sameRead = (a: Read | null, b: Read) =>
+  a !== null &&
+  a.owner === b.owner &&
+  a.editor === b.editor &&
+  a.text === b.text &&
+  sameSelection(a.selection, b.selection) &&
+  sameToken(a.token, b.token) &&
+  a.source === b.source &&
+  a.explicit === b.explicit &&
+  a.query === b.query &&
+  a.inputQuery === b.inputQuery &&
+  a.workspace === b.workspace &&
+  sameDirectory(a.directory, b.directory) &&
+  a.context === b.context &&
+  a.canLookup === b.canLookup &&
+  a.historySearch === b.historySearch &&
+  sameAddState(a.addState, b.addState) &&
+  sameCommands(a.commands, b.commands) &&
+  sameTemplates(a.templates, b.templates);
 
 /** One resident editor owns its menu, selection and latest outstanding lookup. */
 export function createComposerCompletion(options: Options) {
@@ -158,9 +229,7 @@ export function createComposerCompletion(options: Options) {
   const selection = signal<Selection>({ start: 0, end: 0 });
   const composing = () => !!editor()?.node.composing();
   const explicit = signal<
-    | Exclude<Source, 'history'>
-    | { owner: ComposerSession; search: ReturnType<typeof promptHistorySearch> }
-    | null
+    Exclude<Source, 'history'> | { owner: ComposerSession; search: HistorySearch } | null
   >(null);
   const query = signal('');
   const queryInput = signal<ComposerEditor | null>(null);
@@ -227,7 +296,7 @@ export function createComposerCompletion(options: Options) {
     editor()?.node === read.editor &&
     read.owner.draft() === read.text &&
     sameSelection(selection(), read.selection) &&
-    contextKey(read.owner) === read.context &&
+    contextKey(read.owner, read.source) === read.context &&
     !composing();
   const sameDismissed = (context: Pick<Read, 'owner' | 'editor' | 'text' | 'selection'>) =>
     dismissed !== null &&
@@ -307,9 +376,7 @@ export function createComposerCompletion(options: Options) {
       commandRow(read, command),
     );
   const promptRows = (read: Read): Row[] =>
-    matchPromptTemplates(promptTemplates.composerTemplates(options.rootId), read.query).map(
-      (template) => promptRow(read, template),
-    );
+    matchPromptTemplates(read.templates, read.query).map((template) => promptRow(read, template));
   const openHistory = (session: ComposerSession) => {
     if (!alive || !options.active() || owner() !== session || !session.editable() || composing())
       return;
@@ -320,7 +387,7 @@ export function createComposerCompletion(options: Options) {
     explicit.set({ owner: session, search: promptHistorySearch(entries) });
   };
   const localRows = (read: Read): Row[] => {
-    if (read.source === 'add')
+    if (read.source === 'add' && read.addState)
       return [
         row(read, {
           id: 'add:attachment',
@@ -330,9 +397,7 @@ export function createComposerCompletion(options: Options) {
           },
           shortcut: keymap.label('mod+u'),
           icon: 'paperclip',
-          disabled: isSession(read.owner)
-            ? read.owner.attachments.restoring()
-            : read.owner.completion.files === null,
+          disabled: read.addState.attachmentDisabled,
         }),
         row(read, {
           id: 'add:files',
@@ -343,7 +408,7 @@ export function createComposerCompletion(options: Options) {
           },
           shortcut: '@',
           icon: 'file',
-          disabled: read.owner.completion.files === null,
+          disabled: read.addState.filesDisabled,
         }),
         row(read, {
           id: 'add:skills',
@@ -366,7 +431,7 @@ export function createComposerCompletion(options: Options) {
           shortcut: '/',
           icon: 'snippet',
         }),
-        ...(isSession(read.owner) && read.owner.promptHistory?.().length
+        ...(read.addState.hasHistory
           ? [
               row(read, {
                 id: 'add:history',
@@ -380,19 +445,16 @@ export function createComposerCompletion(options: Options) {
               }),
             ]
           : []),
-        ...options
-          .commands()
-          .filter((command) => command.trigger === 'goal')
-          .map((command) =>
-            row(read, {
-              id: `command:${command.id}`,
-              kind: 'command',
-              command,
-              title: command.title,
-              shortcut: '/goal',
-              icon: 'goal',
-            }),
-          ),
+        ...read.commands.map((command) =>
+          row(read, {
+            id: `command:${command.id}`,
+            kind: 'command',
+            command,
+            title: command.title,
+            shortcut: '/goal',
+            icon: 'goal',
+          }),
+        ),
         row(read, {
           id: 'add:commands',
           kind: 'source',
@@ -405,9 +467,8 @@ export function createComposerCompletion(options: Options) {
         }),
       ];
     if (read.source === 'history') {
-      const snapshot = explicit();
-      if (!snapshot || typeof snapshot === 'string' || snapshot.owner !== read.owner) return [];
-      return snapshot.search(read.query).map(({ content, title, index }) =>
+      if (!read.historySearch) return [];
+      return read.historySearch(read.query).map(({ content, title, index }) =>
         row(read, {
           id: 'history:' + index,
           kind: 'template',
@@ -422,7 +483,7 @@ export function createComposerCompletion(options: Options) {
     if (read.source === 'slash') {
       return resolveSlashCompletionItems(
         eligibleCommands(read),
-        promptTemplates.composerTemplates(options.rootId),
+        read.templates,
         read.query,
         Boolean(read.token?.leading),
       ).map((item) =>
@@ -765,12 +826,42 @@ export function createComposerCompletion(options: Options) {
       return;
     }
     const commands =
-      source === 'commands' || (source === 'slash' && token?.leading) ? options.commands() : [];
+      source === 'commands' || (source === 'slash' && token?.leading)
+        ? options.commands()
+        : source === 'add'
+          ? options.commands().filter((command) => command.trigger === 'goal')
+          : [];
+    const templates =
+      source === 'prompts' || source === 'slash'
+        ? promptTemplates.composerTemplates(options.rootId)
+        : [];
+    const historySearch =
+      source === 'history' && request && typeof request !== 'string' ? request.search : null;
+    const addState =
+      source === 'add'
+        ? {
+            attachmentDisabled: isSession(currentOwner)
+              ? currentOwner.attachments.restoring()
+              : currentOwner.completion.files === null,
+            filesDisabled: currentOwner.completion.files === null,
+            hasHistory: Boolean(isSession(currentOwner) && currentOwner.promptHistory?.().length),
+          }
+        : null;
     const inputQuery = requested === null ? (token?.query ?? '') : query();
+    const workspace =
+      source === 'files' || source === 'references' ? currentOwner.workspace() : null;
     const location =
-      source === 'files' || source === 'references'
-        ? fileQuery(inputQuery, currentOwner.workspace())
+      workspace !== null
+        ? fileQuery(inputQuery, workspace)
         : { query: inputQuery, directory: null };
+    let canLookup = false;
+    if (source === 'references') canLookup = true;
+    else if (source === 'files') canLookup = currentOwner.completion.files !== null;
+    else if (usesModel(source)) {
+      const model = currentOwner.modelDetails();
+      canLookup =
+        model.kind === 'ready' && sameRoute(currentOwner.backend(), model.choice.selection);
+    }
     const read: Read = {
       serial: serial + 1,
       owner: currentOwner,
@@ -782,9 +873,15 @@ export function createComposerCompletion(options: Options) {
       explicit: requested !== null,
       ...location,
       inputQuery,
-      context: contextKey(currentOwner),
+      workspace,
+      context: contextKey(currentOwner, source),
       commands,
+      templates,
+      historySearch,
+      addState,
+      canLookup,
     };
+    if (sameRead(current, read)) return;
     stopFile();
     serial += 1;
     current = read;
@@ -793,13 +890,6 @@ export function createComposerCompletion(options: Options) {
     error.set('');
     rows.set(localRows(read));
     list?.scrollToIndex({ index: 0, animated: false, viewPosition: 0 });
-    const model = currentOwner.modelDetails();
-    const canLookup =
-      source === 'references' ||
-      (source === 'files' && currentOwner.completion.files !== null) ||
-      ((source === 'skills' || source === 'slash') &&
-        model.kind === 'ready' &&
-        sameRoute(currentOwner.backend(), model.choice.selection));
     loading.set(canLookup);
     wanted = canLookup ? read : null;
     if (wanted) void pump();
