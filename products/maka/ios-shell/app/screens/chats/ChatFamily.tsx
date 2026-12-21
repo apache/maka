@@ -18,21 +18,34 @@
  */
 
 import {
+  cleanup,
   computed,
+  effect,
   fontScale,
   keyboardFrame,
   List,
   reduceMotion,
   Scroll,
+  signal,
   Text,
   token,
   View,
   windowSize,
 } from 'nsh';
 import { Dialog } from 'nsh/base';
-import type { AgentSession } from '../../bridge';
+import { activeWorkers, type ObservedState } from '../../../../workbench/app/botTranscriptCore';
+import { workerStatus } from '../../../../workbench/app/botWorkerStatus';
+import { trackWorkerProgress } from '../../../../workbench/app/workerProgress';
+import {
+  hostQuery,
+  watchHost,
+  onWatchAvailability,
+  type ServiceMethods,
+  type AgentSession,
+} from '../../bridge';
 import { formatCount, tr } from '../../locale';
-import { watchRelatedSessions } from '../../state/sessions';
+import { activeHostInfo } from '../../state/hostPool';
+import { isHostBotSession, watchRelatedSessions } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import {
   BannerNotice,
@@ -47,12 +60,55 @@ import { sheetInsets } from '../../ui/SheetHeader';
 import { familyDetent, familyRows } from './familyRows';
 
 export type FamilyTarget =
-  | { kind: 'parent'; id: string }
-  | { kind: 'session'; session: AgentSession };
+  { kind: 'parent'; id: string } | { kind: 'session'; session: AgentSession };
 type Catalog = ReturnType<typeof watchRelatedSessions>;
+
+type Frame = ServiceMethods['agent']['watchWorkerProgress']['output'];
+let workerWatchId = 0;
+
+function watchBotWorkers(rootId: string, parentSessionId: string) {
+  const progress = signal<ReadonlyMap<string, Frame['upsert'][number]>>(new Map());
+  const receipts = signal<ReadonlyMap<string, ObservedState>>(new Map());
+  const connection = computed(() =>
+    isHostBotSession(rootId, parentSessionId) ? activeHostInfo(rootId)?.generation : undefined,
+  );
+  effect(() => {
+    const generation = connection();
+    if (generation == null) return;
+    const tracker = trackWorkerProgress(
+      (run) => hostQuery('agent', 'execution', run, rootId, generation),
+      (rows) => progress.set(rows),
+      (rows) => receipts.set(rows),
+    );
+    const stop = watchHost<Frame>(
+      rootId,
+      generation,
+      'botWorkers:' + ++workerWatchId,
+      'watchWorkerProgress',
+      { parentSessionId },
+      tracker.accept,
+      (cause) => {
+        tracker.reset();
+        console.warn('Could not watch Baka workers', cause);
+      },
+    );
+    onWatchAvailability(stop.setAvailable);
+    cleanup(() => {
+      stop();
+      tracker.reset();
+    });
+  });
+  return (session: AgentSession) => {
+    const live = progress();
+    const recent = receipts();
+    if (!live.has(session.id) && !recent.has(session.id)) return;
+    return activeWorkers([session], parentSessionId, live, recent)[0];
+  };
+}
 
 function FamilyDestination(props: {
   session: AgentSession;
+  worker?: ReturnType<typeof watchBotWorkers>;
   relation: string;
   ordinal?: number;
   divider: boolean;
@@ -62,13 +118,17 @@ function FamilyDestination(props: {
     props.ordinal
       ? '#' + formatCount(props.ordinal) + ' · ' + props.session.title
       : props.session.title;
-  const activity = () => props.session.activity;
-  const status = () =>
-    activity() === 'working'
+  const worker = computed(() => props.worker?.(props.session));
+  const activity = () => worker()?.activity ?? props.session.activity;
+  const status = computed(() => {
+    const row = worker();
+    if (row) return workerStatus(row, tr);
+    return activity() === 'working'
       ? tr('Running')
       : activity() === 'waiting'
         ? tr('Waiting for your response')
         : tr('Idle');
+  });
   const detail = () =>
     [activity() !== 'idle' && status(), props.session.appliedRole?.name]
       .filter(Boolean)
@@ -135,6 +195,7 @@ function FamilySection(props: {
   title: string;
   catalog: Catalog;
   currentId: string;
+  worker?: ReturnType<typeof watchBotWorkers>;
   showEmpty?: boolean;
   onSelect: (session: AgentSession) => void;
 }) {
@@ -189,6 +250,7 @@ function FamilySection(props: {
             {(session, index) => (
               <FamilyDestination
                 session={session()}
+                worker={props.worker}
                 relation={props.title}
                 ordinal={group().ordinal(session())}
                 divider={index() + 1 < group().rows.length}
@@ -247,6 +309,7 @@ export function ChatFamily(props: FamilyProps) {
 }
 
 function FamilyContents(props: FamilyProps & { siblings?: Catalog }) {
+  const worker = watchBotWorkers(props.rootId, props.session.id);
   const layout = sheetInsets();
   const select = (session: AgentSession) => {
     props.onClose();
@@ -348,6 +411,7 @@ function FamilyContents(props: FamilyProps & { siblings?: Catalog }) {
         </If>
         <FamilySection
           title={tr('Subagents')}
+          worker={worker}
           catalog={props.childrenCatalog}
           currentId={props.session.id}
           showEmpty={!props.siblings && !props.sides?.sessions()?.length}
