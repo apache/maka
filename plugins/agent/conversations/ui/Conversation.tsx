@@ -171,6 +171,7 @@ import {
   advanceWorkMetadataThrough,
   applyWorkTailThought,
   hasTextPrefix,
+  hasCompleteBody,
   sameHistoryRow,
   compareHistoryOrder,
   historyTurnKey,
@@ -7365,6 +7366,7 @@ export function Conversation(props: ConversationProps) {
         row.role === 'user' &&
         row.field === 'body' &&
         !row.origin &&
+        hasCompleteBody(row) &&
         row.text.trim().length > 0
       ) {
         const prev = merged.at(-1);

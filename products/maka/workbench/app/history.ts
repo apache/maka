@@ -328,14 +328,26 @@ export function messageBytes(text: string): number {
 }
 
 // History windows can contain tails or gaps; previews are assembled from byte zero.
-export function hasTextPrefix(row: Row): boolean {
-  if (!row.fragments) return row.prefix === true;
+function prefixBytes(row: Row): number | null {
+  if (!row.fragments?.length || row.totalBytes === undefined) return null;
   let offset = 0;
   for (const fragment of row.fragments) {
-    if (fragment.offset !== offset) return false;
+    if (fragment.offset !== offset) return null;
     offset += messageBytes(fragment.text);
   }
-  return row.fragments.length > 0 && row.totalBytes !== undefined && offset <= row.totalBytes;
+  return offset <= row.totalBytes ? offset : null;
+}
+
+export function hasTextPrefix(row: Row): boolean {
+  return row.fragments ? prefixBytes(row) !== null : row.prefix === true;
+}
+
+export function hasCompleteBody(row: Row): boolean {
+  if (row.fragments) return prefixBytes(row) === row.totalBytes;
+  return (
+    row.prefix === true &&
+    (row.totalBytes === undefined || messageBytes(row.text) === row.totalBytes)
+  );
 }
 
 export function historyMetadata(

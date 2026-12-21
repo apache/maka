@@ -20,7 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { botOutlineSources } from '../app/botTranscriptCore.ts';
-import { HistoryRows } from '../app/history.ts';
+import { HistoryRows, hasCompleteBody } from '../app/history.ts';
 import {
   applyLandmarkResponse,
   beginLandmarkRequest,
@@ -95,6 +95,19 @@ function makeLandmark({ sequence, turnId, label, origin }) {
     ...(origin !== undefined ? { origin } : {}),
   };
 }
+
+test('only contiguous, complete UTF-8 history windows can supply a whole message', () => {
+  const fragments = [
+    { offset: 0, text: '查' },
+    { offset: 3, text: '🧪' },
+    { offset: 7, text: 'x' },
+  ];
+  for (let mask = 0; mask < 8; mask++) {
+    const parts = fragments.filter((_, i) => mask & (1 << i));
+    const row = { text: parts.map((part) => part.text).join(''), totalBytes: 8, fragments: parts };
+    assert.equal(hasCompleteBody(row), mask === 7);
+  }
+});
 
 test('synchronous human turn with SendUser reply produces a single non-duplicate item', () => {
   const history = new HistoryRows();

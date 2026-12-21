@@ -70,12 +70,21 @@ import {
   matchPromptTemplates,
   matchSlashCommands,
   promptTemplateDetail,
+  promptHistorySearch,
   resolveSlashCompletionItems,
   type PendingTemplateInsert,
   type PromptTemplate,
 } from '../../../../products/maka/workbench/app/promptTemplatesCore';
 
-type Source = 'add' | 'references' | 'files' | 'skills' | 'commands' | 'prompts' | 'slash';
+type Source =
+  | 'add'
+  | 'references'
+  | 'files'
+  | 'skills'
+  | 'commands'
+  | 'prompts'
+  | 'history'
+  | 'slash';
 type Pending = NonNullable<ReturnType<NonNullable<ComposerViewInput['pending']>>>;
 type Owner = ComposerSession | Pending;
 const isSession = (owner: Owner): owner is ComposerSession => 'sessionId' in owner;
@@ -113,7 +122,7 @@ type Row = {
   disabled?: boolean;
   action: { read: number; id: string };
 } & (
-  | { kind: 'source'; source: 'files' | 'skills' | 'commands' | 'prompts' }
+  | { kind: 'source'; source: 'files' | 'skills' | 'commands' | 'prompts' | 'history' }
   | { kind: 'attachment' }
   | { kind: 'insert'; insert: string }
   | { kind: 'lazy-insert'; resolve(): Promise<string | null> }
@@ -148,7 +157,11 @@ export function createComposerCompletion(options: Options) {
   const caret = signal<Bounds | null>(null);
   const selection = signal<Selection>({ start: 0, end: 0 });
   const composing = () => !!editor()?.node.composing();
-  const explicit = signal<Source | null>(null);
+  const explicit = signal<
+    | Exclude<Source, 'history'>
+    | { owner: ComposerSession; search: ReturnType<typeof promptHistorySearch> }
+    | null
+  >(null);
   const query = signal('');
   const queryInput = signal<ComposerEditor | null>(null);
   const querySelection = signal<Selection>({ start: 0, end: 0 });
@@ -297,6 +310,15 @@ export function createComposerCompletion(options: Options) {
     matchPromptTemplates(promptTemplates.composerTemplates(options.rootId), read.query).map(
       (template) => promptRow(read, template),
     );
+  const openHistory = (session: ComposerSession) => {
+    if (!alive || !options.active() || owner() !== session || !session.editable() || composing())
+      return;
+    const entries = session.promptHistory?.();
+    if (!entries?.length) return;
+    dismissed = null;
+    query.set('');
+    explicit.set({ owner: session, search: promptHistorySearch(entries) });
+  };
   const localRows = (read: Read): Row[] => {
     if (read.source === 'add')
       return [
@@ -344,6 +366,20 @@ export function createComposerCompletion(options: Options) {
           shortcut: '/',
           icon: 'snippet',
         }),
+        ...(isSession(read.owner) && read.owner.promptHistory?.().length
+          ? [
+              row(read, {
+                id: 'add:history',
+                kind: 'source',
+                source: 'history',
+                get title() {
+                  return tr('Prompt history');
+                },
+                shortcut: platform.os === 'web' ? undefined : keymap.label('ctrl+r'),
+                icon: 'search',
+              }),
+            ]
+          : []),
         ...options
           .commands()
           .filter((command) => command.trigger === 'goal')
@@ -368,6 +404,19 @@ export function createComposerCompletion(options: Options) {
           icon: 'command',
         }),
       ];
+    if (read.source === 'history') {
+      const snapshot = explicit();
+      if (!snapshot || typeof snapshot === 'string' || snapshot.owner !== read.owner) return [];
+      return snapshot.search(read.query).map(({ content, title, index }) =>
+        row(read, {
+          id: 'history:' + index,
+          kind: 'template',
+          content,
+          title,
+          icon: 'up',
+        }),
+      );
+    }
     if (read.source === 'commands') return commandRows(read);
     if (read.source === 'prompts') return promptRows(read);
     if (read.source === 'slash') {
@@ -662,6 +711,8 @@ export function createComposerCompletion(options: Options) {
       binding.sessionId !== sessionId(currentOwner) ||
       composing()
     ) {
+      const request = explicit();
+      if (request && typeof request !== 'string') explicit.set(null);
       hide();
       return;
     }
@@ -672,7 +723,12 @@ export function createComposerCompletion(options: Options) {
       return;
     }
     const context = { owner: currentOwner, editor: binding.node, text, selection: range };
-    const requested = explicit();
+    const request = explicit();
+    if (request && typeof request !== 'string' && request.owner !== currentOwner) {
+      close();
+      return;
+    }
+    const requested = request && typeof request !== 'string' ? 'history' : request;
     if (requested !== null) {
       pendingInsert = null;
     } else {
@@ -843,6 +899,10 @@ export function createComposerCompletion(options: Options) {
       return;
     }
     if (item.kind === 'source') {
+      if (item.source === 'history') {
+        if (isSession(read.owner)) openHistory(read.owner);
+        return;
+      }
       dismissed = null;
       query.set('');
       explicit.set(item.source);
@@ -993,6 +1053,7 @@ export function createComposerCompletion(options: Options) {
       (read.source === 'slash' ||
         read.source === 'skills' ||
         read.source === 'prompts' ||
+        read.source === 'history' ||
         read.source === 'references')
     )
       unbind.push(target.bindKey('tab', select));
@@ -1112,6 +1173,7 @@ export function createComposerCompletion(options: Options) {
         afterSelection: { start: afterCaret, end: afterCaret },
       };
     },
+    openHistory,
     toggleAdd(target: { owner: string | null }) {
       const currentOwner = owner();
       if (
@@ -1191,41 +1253,47 @@ export function createComposerCompletion(options: Options) {
     },
     acceptSelected,
     queryPlaceholder: () =>
-      opened()?.source === 'files'
-        ? tr('Search files…')
-        : opened()?.source === 'commands'
-          ? tr('Search commands…')
-          : opened()?.source === 'prompts'
-            ? tr('Search prompt templates…')
-            : tr('Search skills…'),
+      opened()?.source === 'history'
+        ? tr('Search recent prompts…')
+        : opened()?.source === 'files'
+          ? tr('Search files…')
+          : opened()?.source === 'commands'
+            ? tr('Search commands…')
+            : opened()?.source === 'prompts'
+              ? tr('Search prompt templates…')
+              : tr('Search skills…'),
     title: () =>
-      opened()?.source === 'add' || opened()?.source === 'references'
-        ? tr('Add to message')
-        : opened()?.source === 'files'
-          ? tr('Files')
-          : opened()?.source === 'commands'
-            ? tr('Commands')
-            : opened()?.source === 'prompts'
-              ? tr('Prompt templates')
-              : opened()?.source === 'slash'
-                ? tr('Commands, prompts, and skills')
-                : tr('Skills'),
+      opened()?.source === 'history'
+        ? tr('Prompt history')
+        : opened()?.source === 'add' || opened()?.source === 'references'
+          ? tr('Add to message')
+          : opened()?.source === 'files'
+            ? tr('Files')
+            : opened()?.source === 'commands'
+              ? tr('Commands')
+              : opened()?.source === 'prompts'
+                ? tr('Prompt templates')
+                : opened()?.source === 'slash'
+                  ? tr('Commands, prompts, and skills')
+                  : tr('Skills'),
     empty: () =>
-      opened()?.source === 'references'
-        ? tr('No matching references')
-        : opened()?.source === 'files'
-          ? tr('No matching files.')
-          : opened()?.source === 'commands'
-            ? tr('No matching commands.')
-            : opened()?.source === 'prompts'
-              ? promptTemplates.composerTemplates(options.rootId).length === 0
-                ? tr('No prompt templates yet.')
-                : tr('No matching prompt templates.')
-              : opened()?.source === 'slash'
-                ? tr('No matching commands, prompts, or skills.')
-                : owner()?.backend() === null || owner()?.modelDetails().kind !== 'ready'
-                  ? tr('Choose a model to browse skills.')
-                  : tr('No matching skills.'),
+      opened()?.source === 'history'
+        ? tr('No matches.')
+        : opened()?.source === 'references'
+          ? tr('No matching references')
+          : opened()?.source === 'files'
+            ? tr('No matching files.')
+            : opened()?.source === 'commands'
+              ? tr('No matching commands.')
+              : opened()?.source === 'prompts'
+                ? promptTemplates.composerTemplates(options.rootId).length === 0
+                  ? tr('No prompt templates yet.')
+                  : tr('No matching prompt templates.')
+                : opened()?.source === 'slash'
+                  ? tr('No matching commands, prompts, or skills.')
+                  : owner()?.backend() === null || owner()?.modelDetails().kind !== 'ready'
+                    ? tr('Choose a model to browse skills.')
+                    : tr('No matching skills.'),
   };
 }
 
@@ -1385,7 +1453,12 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                   <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', gap: 8 }}>
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.text, flexShrink: 0, maxWidth: '70%' },
+                        {
+                          ...captionTextStyle,
+                          color: C.text,
+                          flexShrink: 0,
+                          maxWidth: row().detail ? '70%' : '100%',
+                        },
                         { numberOfLines: 1 },
                       ]}
                     >
