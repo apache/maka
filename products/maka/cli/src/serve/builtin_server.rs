@@ -51,7 +51,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 const CONFIG_FILE: &str = "maka-server-builtin.json";
-const DEFAULT_BUILTIN_QUIC_PORT: u16 = 7842;
+const DEFAULT_BUILTIN_QUIC_PORT: u16 = crate::relay::DEFAULT_QUIC_PORT;
 pub(super) const STATE_SUBDIR: &str = "maka-server";
 const ADMIN_TOKEN_FILE: &str = "builtin-admin.token";
 

@@ -514,6 +514,30 @@ impl RelayTls {
 }
 
 #[derive(Debug)]
+struct QuicBindError {
+    addr: SocketAddr,
+    source: iroh_relay::server::SpawnError,
+}
+
+impl std::fmt::Display for QuicBindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "failed to bind QUIC UDP listener on {}", self.addr)?;
+        let mut cursor = std::error::Error::source(&self.source);
+        while let Some(cause) = cursor {
+            write!(f, ": {cause}")?;
+            cursor = cause.source();
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for QuicBindError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[derive(Debug)]
 struct RelayAccessControl(RelaySecret);
 
 impl AccessControl for RelayAccessControl {
@@ -607,7 +631,18 @@ impl RelayServer {
             );
             config.quic = Some(qad);
         }
-        let server = Server::spawn(config).await?;
+        let server = Server::spawn(config).await.map_err(|error| {
+            if let Some(addr) = quic
+                && matches!(error, iroh_relay::server::SpawnError::QuicSpawn { .. })
+            {
+                Box::new(QuicBindError {
+                    addr,
+                    source: error,
+                }) as Box<dyn std::error::Error + Send + Sync>
+            } else {
+                Box::new(error)
+            }
+        })?;
         let mut plain_listener = JoinSet::new();
         let service = server
             .relay_service()
