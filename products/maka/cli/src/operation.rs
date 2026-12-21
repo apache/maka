@@ -28,7 +28,7 @@ use tokio::{
     time::Instant,
 };
 
-pub(crate) const MAX_TIMEOUT_MS: u64 = 600_000;
+pub(crate) const UPDATE_TIMEOUT_MS: u64 = 600_000;
 
 tokio::task_local! {
     static DEADLINE: Instant;

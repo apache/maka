@@ -359,7 +359,7 @@ pub(in crate::deployment) async fn execute(
     let mut command = tokio::process::Command::new(executable);
     crate::operation::check()?;
     let remaining = crate::operation::remaining(std::time::Duration::from_millis(
-        crate::operation::MAX_TIMEOUT_MS,
+        crate::operation::UPDATE_TIMEOUT_MS,
     ));
     command
         .args(args)

@@ -21,7 +21,7 @@ use clap::{Args, Parser, Subcommand};
 use maka_host_runtime::HostError;
 use std::{future::Future, path::PathBuf, pin::Pin, process::ExitCode};
 
-use crate::{candidate, code, operation::MAX_TIMEOUT_MS, serve};
+use crate::{candidate, code, operation::UPDATE_TIMEOUT_MS, serve};
 
 #[derive(Parser)]
 #[command(name = "maka", version, about = "Maka")]
@@ -29,7 +29,7 @@ pub(super) struct Cli {
     #[command(flatten)]
     terminal: Option<crate::terminal_args::Args>,
     /// Total observation budget for a finite Host operation, including cleanup.
-    #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT_MS))]
+    #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..=900_000))]
     timeout_ms: Option<u64>,
     #[arg(long, hide = true)]
     operation_worker: bool,
@@ -207,6 +207,15 @@ impl Cli {
         }
     }
 
+    fn host_timeout(&self) -> std::time::Duration {
+        let default = match &self.command {
+            Some(Command::Host(HostCommand::Status(_) | HostCommand::Logs(_))) => 15_000,
+            Some(Command::Host(HostCommand::AutoUpdate(_))) => UPDATE_TIMEOUT_MS,
+            _ => 180_000,
+        };
+        std::time::Duration::from_millis(self.timeout_ms.unwrap_or(default))
+    }
+
     pub(super) async fn run(self) -> Result<std::process::ExitCode, HostError> {
         if self.command.is_some() && self.terminal.is_some() {
             return Err("terminal options cannot be combined with a CLI command".into());
@@ -216,12 +225,7 @@ impl Cli {
             | HostCommand::Connect(_) | HostCommand::Ensure(_))
             && !matches!(command, HostCommand::Logs(logs) if logs.follow));
         if finite {
-            let default = match &self.command {
-                Some(Command::Host(HostCommand::Status(_) | HostCommand::Logs(_))) => 15_000,
-                Some(Command::Host(HostCommand::AutoUpdate(_))) => MAX_TIMEOUT_MS,
-                _ => 180_000,
-            };
-            let timeout = std::time::Duration::from_millis(self.timeout_ms.unwrap_or(default));
+            let timeout = self.host_timeout();
             if !self.operation_worker {
                 use crate::operation::Input;
                 let input = match &self.command {
@@ -522,4 +526,23 @@ impl crate::terminal_args::Args {
         )
         .map_err(|error| error.to_string())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn auto_update_accepts_forwarded_deadlines() {
+    let args = ["maka", "host", "auto-update", "--root-id", &"a".repeat(64)];
+    let default = Cli::try_parse_from(args).unwrap();
+    assert_eq!(default.host_timeout().as_millis(), 600_000);
+    let parse = |ms| Cli::try_parse_from(args.into_iter().chain(["--timeout-ms", ms]));
+    for (ms, budget) in [
+        ("1", 1),
+        ("600000", 600_000),
+        ("884355", 884_355),
+        ("900000", 900_000),
+    ] {
+        assert_eq!(parse(ms).unwrap().host_timeout().as_millis(), budget);
+    }
+    assert!(parse("0").is_err());
+    assert!(parse("900001").is_err());
 }
