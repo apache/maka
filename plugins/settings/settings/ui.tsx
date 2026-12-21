@@ -111,7 +111,7 @@ import {
   type UiScaleSnapshot,
 } from '../../../products/maka/workbench/app/uiScale';
 import { sameValue } from '../../shared/value';
-import { createHost, HostProvider } from '../../../products/maka/workbench/app/host';
+import { createHost, HostProvider, uiHost } from '../../../products/maka/workbench/app/host';
 
 import { RoleSettings } from '../../../products/maka/workbench/app/RoleSettings';
 import {
@@ -142,6 +142,11 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const restored = context.restored as Snapshot | null;
   const runtime = context.runtime;
   const host = createHost(context.application);
+  const localRootId = (uiHost as { rootId?: string } | undefined)?.rootId;
+  const isLocalHost =
+    platform.os !== 'web' &&
+    (context.application === uiHost || !host.rootId || !localRootId || host.rootId === localRootId);
+  const localDictation = () => isLocalHost && supportsDictation();
   const operations = createSettingsOperations(host);
   const defaultRoute: SettingsRoute = { instance: context.instance, id: 'general' };
   const connectionsRoute: SettingsRoute = { instance: context.instance, id: 'connections' };
@@ -151,13 +156,17 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     candidate?.id === 'external-agents' && sameValue(candidate.instance, context.instance);
   const isOwnMarketplace = (candidate: SettingsRoute | null | undefined) =>
     candidate?.id === 'marketplace' && sameValue(candidate.instance, context.instance);
+  const isOwnDictation = (candidate: SettingsRoute | null | undefined) =>
+    candidate?.id === 'dictation' && sameValue(candidate.instance, context.instance);
   const route = signal<SettingsRoute | null>(
     restored?.route
       ? isOwnExternalAgents(restored.route)
         ? connectionsRoute
         : isOwnMarketplace(restored.route)
           ? pluginsRoute
-          : restored.route
+          : !localDictation() && isOwnDictation(restored.route)
+            ? defaultRoute
+            : restored.route
       : defaultRoute,
   );
   const selectedChannelKey = signal<string | null>(
@@ -206,21 +215,23 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     active('connections'),
     undefined,
     restoredConnections,
-    (id) => {
-      if (!returnToDictation()) return false;
-      returnToDictation.set(false);
-      route.set(dictationRoute);
-      void (async () => {
-        try {
-          await dictationPreferences.refresh({ force: true });
-          await dictationPreferences.selectConnection(id);
-        } catch {
-          // dictationPreferences records error state internally.
+    localDictation()
+      ? (id) => {
+          if (!returnToDictation()) return false;
+          returnToDictation.set(false);
+          route.set(dictationRoute);
+          void (async () => {
+            try {
+              await dictationPreferences.refresh({ force: true });
+              await dictationPreferences.selectConnection(id);
+            } catch {
+              // dictationPreferences records error state internally.
+            }
+          })();
+          return true;
         }
-      })();
-      return true;
-    },
-    supportsDictation() ? dictationPreferences.enableForConnection : undefined,
+      : undefined,
+    localDictation() ? dictationPreferences.enableForConnection : undefined,
   );
   const decisionModel = createDecisionModelSettings(
     host,
@@ -229,7 +240,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     (revision) => {
       imageGeneration.syncRevision(revision);
       storage.syncPreferencesRevision(revision);
-      dictationPreferences.syncRevision(revision);
+      if (localDictation()) dictationPreferences.syncRevision(revision);
     },
   );
   const general = createGeneralSettings(
@@ -240,7 +251,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     (locale) => runtime.setLocale(locale),
     (observed) => {
       decisionModel.observePreferences(observed);
-      dictationPreferences.syncRevision(observed.revision);
+      if (localDictation()) dictationPreferences.syncRevision(observed.revision);
     },
   );
   const memory = createMemorySettings(host, operations, active('memory'));
@@ -251,7 +262,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const storage = createStorageSettings(host, operations, active('storage'), (revision) => {
     decisionModel.syncPreferencesRevision(revision);
     imageGeneration.syncRevision(revision);
-    dictationPreferences.syncRevision(revision);
+    if (localDictation()) dictationPreferences.syncRevision(revision);
   });
   const imports = createImportSettings(host, active('imports'), {
     openSession: () => openSessionFromSettings,
@@ -280,16 +291,18 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     (revision) => {
       decisionModel.syncPreferencesRevision(revision);
       storage.syncPreferencesRevision(revision);
-      dictationPreferences.syncRevision(revision);
+      if (localDictation()) dictationPreferences.syncRevision(revision);
     },
   );
-  cleanup(
-    dictationPreferences.subscribeCommittedRevision((revision) => {
-      decisionModel.syncPreferencesRevision(revision);
-      imageGeneration.syncRevision(revision);
-      storage.syncPreferencesRevision(revision);
-    }),
-  );
+  if (localDictation()) {
+    cleanup(
+      dictationPreferences.subscribeCommittedRevision((revision) => {
+        decisionModel.syncPreferencesRevision(revision);
+        imageGeneration.syncRevision(revision);
+        storage.syncPreferencesRevision(revision);
+      }),
+    );
+  }
   let lastCatalogSignature: string | null = null;
   effect(() => {
     const signature = JSON.stringify([
@@ -424,7 +437,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       await memory.refresh();
       await decisionModel.loadPreferences();
       await imageGeneration.load();
-      if (dictationPreferences.status() !== null) {
+      if (localDictation() && dictationPreferences.status() !== null) {
         await dictationPreferences.refresh({ force: true }).catch(() => {});
       }
     } else if (original.method === 'updateNetwork') network.reset();
@@ -432,7 +445,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     else {
       connections.reset();
       await imageGeneration.load();
-      if (dictationPreferences.status() !== null) {
+      if (localDictation() && dictationPreferences.status() !== null) {
         await dictationPreferences.refresh({ force: true }).catch(() => {});
       }
     }
@@ -659,7 +672,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       },
       dictation: {
         kind: 'settings',
-        search: () => (supportsDictation() ? settingsItems('dictation') : []),
+        search: () => (localDictation() ? settingsItems('dictation') : []),
         render: (props) => {
           const draft = createDictationDraft();
           const dictationOwner: PageOwner = {

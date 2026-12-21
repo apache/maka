@@ -485,9 +485,16 @@ function App(
       settingsPage.set(undefined);
     });
   };
-  const isLocalOnlySettingsPage = (page?: string) =>
-    platform.os !== 'web' &&
-    (page === 'system-permissions' || page === 'tray-menu' || page === quickToolsSettings);
+  const isLocalOnlySettingsPage = (page?: string) => {
+    if (platform.os === 'web') return false;
+    const pageId = page?.split('#')[0];
+    return (
+      pageId === 'system-permissions' ||
+      pageId === 'tray-menu' ||
+      pageId === 'dictation' ||
+      pageId === quickToolsSettings
+    );
+  };
   const activeSettingsRootId = computed<string | null>(() => {
     if (isLocalOnlySettingsPage(settingsPage())) return localRootId;
     const explicit = settingsRootId();
