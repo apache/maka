@@ -36,6 +36,7 @@ import type { RoomMember, RoomAction } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import { Button, Icon } from '../../ui';
 import { HistoryAttachments, type OnAttachmentPreview } from './AttachmentStrip';
+import type { MessageDetailsAction } from './ChatQuotes';
 import { UserMessageBody } from './UserMessageBody';
 
 const oneLine = { numberOfLines: 1, textOverflow: 'ellipsis' as const, minWidth: 0, flexShrink: 1 };
@@ -227,11 +228,13 @@ export function RoomTranscriptItem(
   props: (
     | {
         membershipId: string;
+        details?: never;
         change?: never;
         onPreview?: never;
       }
     | {
         membershipId?: never;
+        details: MessageDetailsAction;
         change: (action: RoomAction) => void;
         onPreview: OnAttachmentPreview;
       }
@@ -299,6 +302,7 @@ export function RoomTranscriptItem(
             icon: props.pinned ? 'pin.slash' : 'pin',
             disabled: props.disabled,
           },
+          { id: 'details', label: props.details.label, icon: 'info.circle' },
           ...quickReactions.map((emoji) => ({
             id: emoji,
             label: emoji,
@@ -310,6 +314,7 @@ export function RoomTranscriptItem(
   ]);
   const copy = createTextCopy();
   const select = ({ id }: { id: string }) => {
+    if (id === 'details') return props.details?.onSelect();
     if (id === 'copy') {
       void copy(props.message.content.text, tr('Copied'));
       return;

@@ -192,6 +192,8 @@ export type ReplyOutline = {
   headings: readonly TextViewHeading[];
 };
 
+export type MessageDetailsAction = { label: string; onSelect: () => void };
+
 export function MessageBody(props: {
   publishOutline?: (outline: ReplyOutline) => () => void;
   onLink: (url: string) => void;
@@ -200,6 +202,7 @@ export function MessageBody(props: {
   onPreviewImage?: ReplyImages['onPreviewImage'];
   share?: ReplyShare;
   selecting?: boolean;
+  details: MessageDetailsAction;
   onSelectMessages?: () => void;
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string) => boolean;
@@ -259,6 +262,7 @@ export function MessageBody(props: {
                   disabled: props.limitReached,
                   onSelect: quoteSelection,
                 },
+                { ...props.details, symbol: 'info.circle' },
                 ...(props.onSelectMessages
                   ? [
                       {
@@ -366,6 +370,7 @@ const replyActionStyle = {
 export function ReplyActions(props: {
   bodies: readonly HistoryRow[];
   share?: ReplyShare;
+  details: MessageDetailsAction;
   onSelectMessages?: () => void;
   loadBodies?: () => Promise<HistoryRow[] | undefined>;
   limitReached: boolean;
@@ -412,6 +417,7 @@ export function ReplyActions(props: {
         disabled: !canQuote(),
       });
     menu.push({ id: 'copy', label: tr('Copy reply'), icon: 'doc.on.doc' });
+    menu.push({ id: 'details', label: props.details.label, icon: 'info.circle' });
     if (props.share)
       menu.push({
         id: props.share.id,
@@ -435,6 +441,7 @@ export function ReplyActions(props: {
     if (id === 'quote') quoteReply();
     else if (id === props.share?.id) void props.share.onSelect();
     else if (id === 'copy') copyReply();
+    else if (id === 'details') props.details.onSelect();
     else if (id === 'ask-side') props.onAskSide?.();
     else if (id === 'fork' && props.fork && !props.fork.disabled) props.fork.onPress();
     else if (id === 'select-multiple') props.onSelectMessages?.();

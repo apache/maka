@@ -155,6 +155,8 @@ test('chat links keep workspace files in the source session and web links in the
   const mod = { exports: {} };
   const modules = {
     nsh: { signal, computed: (fn) => fn, openUrl: (url) => web.push(url) },
+    './usageHosts': await import(new URL('./usageHosts.ts', file)),
+    '../bridge': { hostQuery: () => assert.fail('opening a link must not query a host') },
     '../locale': { tr: (key) => key },
   };
   compileFunction(code, ['module', 'require'])(mod, (name) => modules[name]);
