@@ -28,6 +28,8 @@ import type {
   IntervalCadence,
   ModelSelection,
   Schedule,
+  SettingsDefaultModel,
+  SettingsModelChoice,
   ThinkingLevel,
 } from '../../../../packages/plugin-sdk/src/index.js';
 
@@ -127,6 +129,42 @@ export function discoveryInput(
     timezone: existing?.timezone ?? timezone,
     misfire: existing?.misfire ?? 'latest',
   };
+}
+
+/**
+ * Picks the preselected native API model when Proactive Discovery is opened
+ * from a conversation using a non-native backend (such as an external agent).
+ */
+export function pickFallbackNativeModel(catalog: {
+  choices: readonly SettingsModelChoice[];
+  defaultModel: SettingsDefaultModel | null;
+}): SettingsModelChoice | null {
+  if (catalog.defaultModel?.kind === 'ready') {
+    const def = catalog.defaultModel.choice;
+    return (
+      catalog.choices.find(
+        (choice) =>
+          choice.selection.connectionId === def.selection.connectionId &&
+          choice.selection.modelId === def.selection.modelId,
+      ) ?? def
+    );
+  }
+  return catalog.choices[0] ?? null;
+}
+
+export function isNonNativeDiscoveryBackend(backend: { kind: string } | null | undefined): boolean {
+  return backend != null && backend.kind !== 'model';
+}
+
+export function canEditDiscoveryModel(
+  detail: AgentScheduledDetail | null | undefined,
+  options?: { stale?: boolean; triggeringTaskId?: string | null },
+): boolean {
+  if (!detail || options?.stale) return false;
+  if (detail.task.status !== 'active' && detail.task.status !== 'paused') return false;
+  if (detail.pendingFire) return false;
+  if (options?.triggeringTaskId && options.triggeringTaskId === detail.task.id) return false;
+  return true;
 }
 
 export async function discoveryTasks(
