@@ -171,15 +171,21 @@ export function createComposerCompletion(options: Options) {
   let fileRead: FileRead | null = null;
   let directoryHint: { prefix: string; path: WorkspacePath } | null = null;
   let textVersion = 0;
+  let clearGeneration = 0;
   const clearedDraft = signal<{ owner: ComposerSession; text: string; version: number } | null>(
     null,
   );
+  const forgetClearedDraft = () => {
+    clearGeneration++;
+    clearedDraft.set(null);
+  };
   effect(() => {
     const cleared = clearedDraft();
     if (!cleared) return;
     const draft = cleared.owner.draft();
     if (
       options.session() !== cleared.owner ||
+      cleared.owner.run() !== null ||
       (draft !== '' && (draft !== cleared.text || cleared.version !== textVersion))
     )
       clearedDraft.set(null);
@@ -1033,6 +1039,7 @@ export function createComposerCompletion(options: Options) {
       const text = owner.draft();
       if (!text) return;
       const version = textVersion;
+      const generation = ++clearGeneration;
       const applied = target.node.replaceRange({
         start: 0,
         end: text.length,
@@ -1044,6 +1051,8 @@ export function createComposerCompletion(options: Options) {
       try {
         if (
           (await applied) &&
+          generation === clearGeneration &&
+          owner.run() === null &&
           alive &&
           options.session() === owner &&
           editor() === target &&
@@ -1067,7 +1076,7 @@ export function createComposerCompletion(options: Options) {
     attach(sessionId: string | null, node: ComposerEditor) {
       directoryHint = null;
       pendingInsert = null;
-      clearedDraft.set(null);
+      forgetClearedDraft();
       editor.set({ sessionId, node });
       selection.set({ start: 0, end: 0 });
       caret.set(null);
@@ -1142,12 +1151,16 @@ export function createComposerCompletion(options: Options) {
     submit(owner: ComposerSession, event: { text: string }) {
       if (options.session() !== owner || !options.active() || composing()) return;
       if (submitCommand(owner, event.text)) return;
-      if (!loading()) owner.submit(event);
+      if (!loading()) {
+        forgetClearedDraft();
+        owner.submit(event);
+      }
     },
     send(action: SendAction) {
       const owner = options.session();
       if (!owner || !options.active() || owner.sessionId !== action.owner || composing()) return;
       if (!submitCommand(owner, action.text)) {
+        forgetClearedDraft();
         owner.sendRendered(action);
         editor()?.node.focus();
       }
