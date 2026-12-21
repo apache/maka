@@ -198,8 +198,8 @@ impl Default for RoomGrantSource {
     }
 }
 
-struct ActiveStreamGuard {
-    stream_id: u64,
+pub struct ActiveStreamGuard {
+    pub stream_id: u64,
     state: Arc<std::sync::RwLock<RoomGrantState>>,
     announce_notify: Arc<Notify>,
 }
@@ -432,7 +432,7 @@ impl RoomGrantSource {
         self.map_server_room_relays(&native)
     }
 
-    fn enter_v2_stream(&self) -> ActiveStreamGuard {
+    pub fn enter_v2_stream(&self) -> ActiveStreamGuard {
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         self.state
             .write()
@@ -446,7 +446,7 @@ impl RoomGrantSource {
         }
     }
 
-    fn record_routes_delivered(&self, version: u64, stream_id: u64) {
+    pub fn record_routes_delivered(&self, version: u64, stream_id: u64) {
         let mut state = self.state.write().unwrap();
         if state.announce_target == version
             && state.pending_announce_relays.is_some()
@@ -457,7 +457,7 @@ impl RoomGrantSource {
         }
     }
 
-    fn subscribe(&self) -> watch::Receiver<u64> {
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.version.subscribe()
     }
 

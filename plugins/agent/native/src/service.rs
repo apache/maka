@@ -884,6 +884,7 @@ impl Handler for Agent {
                 let input: maka_agent_api::contract::ModelsWatch = decode(input)?;
                 let mut changes = owner.executors.external_catalog_changes();
                 let mut remote = owner.remote_inference.catalog_changes();
+                let mut online = owner.remote_inference.subscribe_online();
                 let mut read = CatalogRead::Refresh;
                 let root = owner
                     .store
@@ -917,6 +918,22 @@ impl Handler for Agent {
                         result = remote.changed() => {
                             result.map_err(|_| "agent_model_observation_closed")?;
                             CatalogRead::Snapshot
+                        }
+                        result = async {
+                            match online.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            match result {
+                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    CatalogRead::Refresh
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    online = None;
+                                    CatalogRead::Snapshot
+                                }
+                            }
                         }
                         result = async {
                             match changes.as_mut() {

@@ -617,6 +617,11 @@ impl Host {
         &self.root
     }
 
+    /// Trusted embedding lookup for registered bidirectional native stream handlers.
+    pub fn root_stream_handler(&self, channel: &str) -> Option<super::RootStreamHandler> {
+        self.root_streams.get(channel)
+    }
+
     pub fn root_id(&self) -> &str {
         self.root.root_id()
     }
@@ -1161,14 +1166,14 @@ impl Host {
                         id,
                         grant: PeerGrant::Root(root_id),
                     } => (
-                        RootStreamPeer {
+                        RootStreamPeer::Server {
                             root_id,
                             co_located: false,
                         },
                         Some(id),
                     ),
                     Principal::CoLocatedRoot { root_id, .. } => (
-                        RootStreamPeer {
+                        RootStreamPeer::Server {
                             root_id,
                             co_located: true,
                         },

@@ -1984,6 +1984,7 @@ mod tests {
                 root_id: "peer".into(),
                 name: "Peer".into(),
                 online: true,
+                underlying_root_id: None,
             }]
         }
 

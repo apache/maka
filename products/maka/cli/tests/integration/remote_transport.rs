@@ -18,6 +18,7 @@
  */
 
 mod maka_server;
+mod model_share;
 
 use crate::host_support as host;
 
