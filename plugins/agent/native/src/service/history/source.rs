@@ -85,15 +85,22 @@ pub(super) struct Cache {
     pub chat: bool,
     pub bot_history: bool,
     pub include_thinking: bool,
+    pub transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
     #[cfg(test)]
     pub loaded_canonical_items: usize,
 }
 impl Cache {
-    pub(super) fn new(chat: bool, bot_history: bool, include_thinking: bool) -> Self {
+    pub(super) fn new(
+        chat: bool,
+        bot_history: bool,
+        include_thinking: bool,
+        transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
+    ) -> Self {
         Self {
             chat,
             bot_history,
             include_thinking,
+            transcript_filter,
             ..Self::default()
         }
     }
@@ -910,7 +917,14 @@ async fn scan_window(
             _ => limit.saturating_add(1).min(32) as u32,
         };
         let mut positions = tree
-            .transcript_positions(bound.clone(), reverse, include_thinking, page_size, filter)
+            .transcript_positions(
+                bound.clone(),
+                reverse,
+                include_thinking,
+                page_size,
+                filter,
+                cache.transcript_filter.clone(),
+            )
             .await
             .map_err(|error| error.to_string())?;
         first = false;

@@ -180,6 +180,7 @@ import {
   rootEventSequence,
   historyFollowPosition,
   historyFollowTail,
+  roomOnlyTurns,
   compareRows,
   HistoryRows,
   PendingToolSettlements,
@@ -2007,6 +2008,7 @@ export function Conversation(props: ConversationProps) {
     const showWork = !(botChat && props.compact);
     const result: DisplayEntry[] = [];
     const summaries = new Set<string>();
+    const hiddenRoomTurns = roomOnlyTurns(section.rowsById.values());
     // Until the Host has said whether this is the Bot, assume it is: showing the model's
     // own text on the Bot's Chat would publish internal output, while a short blank on an
     // ordinary conversation only delays it. Reading a Bot never becomes visible by failing.
@@ -2060,6 +2062,7 @@ export function Conversation(props: ConversationProps) {
         );
         if (
           turn &&
+          bot.outboxStatus() === 'ready' &&
           botTurnEnding({
             finished,
             outcome: turnOutcome(turn),
@@ -2125,6 +2128,13 @@ export function Conversation(props: ConversationProps) {
         flushSources();
         citationTurn = turnId;
       }
+      if (
+        turnId !== undefined &&
+        hiddenRoomTurns.has(turnId) &&
+        row?.role !== 'compaction' &&
+        (!botChat || bot.forTurn(turnId).length === 0)
+      )
+        continue;
       if (botChat && turnId !== openTurn) {
         speak();
         openTurn = turnId;
@@ -2345,6 +2355,7 @@ export function Conversation(props: ConversationProps) {
       landmarks: landmarks(),
       userRows: history.userRows.values(),
       rowsByTurn: history.byTurn,
+      reading: reading(),
       botView: view,
       botMessagesForTurn: botTurns ? (turnKey) => botTurns.get(turnKey) ?? [] : undefined,
       onInvalidLandmark: () => {
@@ -3359,7 +3370,7 @@ export function Conversation(props: ConversationProps) {
         refreshFrom = null;
         const currentWindow = historyWindow();
         if (currentWindow?.after === null) {
-          const tail = historyFollowTail(rows(), owner.view);
+          const tail = historyFollowTail(rows(), owner.view, botView() !== 'ordinary');
           const changedRows = [...executorTextChanges].flatMap((id) => {
             const row = historyRows().byMessage.get(id);
             return row && row !== tail && row.position?.kind === 'live' ? [row] : [];
@@ -4251,7 +4262,8 @@ export function Conversation(props: ConversationProps) {
   };
   const revealRow = (row: Row) => {
     const id = stableRowId(row);
-    if (botView() !== 'ordinary' && botChatHidesRow(row)) {
+    const isBotChat = botView() !== 'ordinary';
+    const revealInTrajectory = () => {
       const previous = reading();
       innerReader.set(null);
       reading.set('trajectory');
@@ -4261,10 +4273,22 @@ export function Conversation(props: ConversationProps) {
         throw new UiError('The original message is not available in this conversation.');
       }
       jumpTrajectoryEntry(key);
+    };
+    if (isBotChat && botChatHidesRow(row)) {
+      revealInTrajectory();
+      return;
+    }
+    const rowTurn = historyTurnKey(row);
+    if (
+      rowTurn !== undefined &&
+      row.role !== 'compaction' &&
+      roomOnlyTurns(historyRows().byTurn.get(rowTurn) ?? [row]).has(rowTurn) &&
+      (!isBotChat || bot.forTurn(rowTurn).length === 0)
+    ) {
+      revealInTrajectory();
       return;
     }
     reading.set('chat');
-    const rowTurn = historyTurnKey(row);
     if (rowTurn !== undefined) {
       const turn = projectedTurn(rowTurn);
       if (turn) unfoldTurn(turn);
@@ -7643,7 +7667,25 @@ export function Conversation(props: ConversationProps) {
     )
       return null;
     const tail = rows().findLast((row) => row.messageId === observed.tailMessageId);
-    if (!tail?.position) return null;
+    if (!tail?.position) {
+      // A Room-only tail turn is skipped in Chat view; acknowledge once the visible tail is on screen.
+      if (
+        reading() !== 'chat' ||
+        innerReader() !== null ||
+        historyBelow() ||
+        (botView() !== 'ordinary' && bot.outboxStatus() !== 'ready')
+      )
+        return null;
+      const entries = display();
+      if (entries.length > 0 && !visibleRows().has(entries.at(-1)!.key)) return null;
+      return {
+        kind: 'row' as const,
+        observed,
+        exposure,
+        messageId: observed.tailMessageId,
+        identity: historyIdentity,
+      };
+    }
     const id = stableRowId(tail);
     const entry = display().find((item) =>
       item.kind === 'row'

@@ -1906,6 +1906,27 @@ impl Owner {
     pub(crate) async fn has_bot_history(&self, session: &str) -> Result<bool, String> {
         self.bot.is_or_was(session).await
     }
+    /// Returns `Some(send_user_turns)` when `session` reads as Bot Chat (active Bot or
+    /// archived former Bot), or `None` for ordinary sessions and restored former Bots.
+    pub(crate) async fn bot_chat_send_user_turns(
+        &self,
+        session: &str,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<Option<Arc<[String]>>, String> {
+        self.bot.load().await.map_err(|error| error.to_string())?;
+        if !self.bot.is(session) {
+            if !self.bot.is_or_was(session).await? {
+                return Ok(None);
+            }
+            if !self.session(session).await?.archived {
+                return Ok(None);
+            }
+        }
+        let labels = self.bot.landmark_labels(session, stop).await?;
+        let mut turns: Vec<String> = labels.into_keys().collect();
+        turns.sort();
+        Ok(Some(turns.into()))
+    }
 
     /// Sanitized `SendUser` previews (<= 96 bytes) keyed by `turn_id` for sessions that
     /// render in Bot view: the active Bot or an archived former Bot. Ordinary sessions
