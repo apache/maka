@@ -55,8 +55,6 @@ fn live_session_divergence_sql() -> String {
                OR EXISTS(SELECT 1 FROM agent_recall_gaps g WHERE g.owner=ns.owner AND g.session=ns.session)
                OR EXISTS(SELECT 1 FROM agent_recall_blocks b WHERE b.namespace_id=ns.id)
                OR EXISTS(SELECT 1 FROM agent_recall_external_segments e WHERE e.namespace_id=ns.id)
-               OR EXISTS(SELECT 1 FROM agent_recall_meta meta WHERE meta.ns_id=ns.id)
-               OR EXISTS(SELECT 1 FROM agent_recall_tool_stages stage WHERE stage.namespace_id=ns.id)
                OR EXISTS(
                  SELECT 1 FROM agent_run_specs sp JOIN agent_facts f ON f.run=sp.run
                  WHERE sp.owner=ns.owner AND sp.session=ns.session
@@ -96,8 +94,6 @@ static ARCHIVED_GAP_SQL: LazyLock<String> = LazyLock::new(|| {
                  OR a.tail_sequence>0
                  OR EXISTS(SELECT 1 FROM agent_recall_blocks b WHERE b.namespace_id=ns.id)
                  OR EXISTS(SELECT 1 FROM agent_recall_external_segments e WHERE e.namespace_id=ns.id)
-                 OR EXISTS(SELECT 1 FROM agent_recall_meta meta WHERE meta.ns_id=ns.id)
-                 OR EXISTS(SELECT 1 FROM agent_recall_tool_stages stage WHERE stage.namespace_id=ns.id)
                )
              )
              OR (
