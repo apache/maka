@@ -40,8 +40,8 @@ import type {
   RecallQuery,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { WorkspaceBrowserFleet } from './ComputerFilterPopover';
-import { rootClient } from './rootClient';
-import { useHost } from './host';
+import { scopeRoot } from './rootClient';
+import { createHost, uiHost, useHost } from './host';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { createText, errorText, renderText, UiError, type UiText } from './text';
@@ -55,6 +55,9 @@ import {
   compact,
   controlHoverStyle,
   controlStyle,
+  floatingStyle,
+  menuRowStyle,
+  stateLayer,
   inputBorderRadius,
   layered,
   lineWidth,
@@ -219,9 +222,14 @@ export function RecallSearch(props: {
     request.reading = true;
     try {
       const input = { terms: request.terms, session_id: request.sessionId };
-      request.stream ??= await (request.rootId === host.rootId
-        ? host.subscribe('agent', 'recall', input)
-        : rootClient(request.rootId).subscribe('recall', input));
+      if (!request.stream) {
+        const source =
+          request.rootId === host.rootId
+            ? host
+            : createHost((await scopeRoot(request.rootId)) as unknown as typeof uiHost);
+        if (!alive || wanted !== request) return;
+        request.stream = await source.subscribe('agent', 'recall', input);
+      }
       if (!alive || wanted !== request) return;
       const page = await request.stream.next();
       if (!alive || wanted !== request) return;
@@ -382,6 +390,35 @@ export function RecallSearch(props: {
           accessibilityLabel={tr('Computers')}
           value={rootId()}
           items={computers()}
+          style={{ alignSelf: 'flex-start', maxWidth: '100%' }}
+          offset={4}
+          popupStyle={{ ...floatingStyle(), minWidth: 220, maxHeight: 280, padding: 4 }}
+          trigger={
+            <View
+              style={{ ...menuRowStyle(), backgroundColor: C.cardRaised }}
+              hoverStyle={controlHoverStyle()}
+              focusVisibleStyle={quietFocusStyle()}
+            >
+              <Icon
+                name={rootId() === fleet?.localRootId ? 'app' : 'globe'}
+                color={C.muted}
+                size={14}
+              />
+              <Text style={{ ...captionTextStyle, color: C.text, flexShrink: 1, numberOfLines: 1 }}>
+                {computers().find((item) => item.value === rootId())?.title ?? tr('Offline')}
+              </Text>
+              <Icon name="down" color={C.muted} size={14} />
+            </View>
+          }
+          itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
+          renderItem={(item) => (
+            <View style={menuRowStyle()}>
+              <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{item.title}</Text>
+              <If when={item.value === rootId()}>
+                <Icon name="check" color={C.accentText} size={14} />
+              </If>
+            </View>
+          )}
           disabled={opening()}
           onChange={({ value }) => {
             if (value === null || value === rootId() || opening()) return;

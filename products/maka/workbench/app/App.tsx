@@ -1028,6 +1028,7 @@ function App(
         : Storage.setItem(routeKey, JSON.stringify(next));
     void write.catch(reportRoots);
   };
+  let searchOnAttach = false;
   let pendingRecall: RecallAnchor | undefined;
   const setSelection = (next: Selection, anchor?: RecallAnchor) => {
     const current = untracked(selection);
@@ -1037,6 +1038,7 @@ function App(
       current.sessionId === next.sessionId
     )
       return;
+    searchOnAttach = false;
     pendingRecall = anchor;
     selection.set(next);
     persistSelection(next);
@@ -2803,7 +2805,8 @@ function App(
       search() {
         const active = session();
         if (active?.searchConversations) active.searchConversations();
-        else serverSearch.set(true);
+        else if (currentRoot()?.connected) searchOnAttach = true;
+        else if (currentRoot()?.mirrored) serverSearch.set(true);
       },
       open: openScoped,
       takeAnchor(root, id) {
@@ -3287,6 +3290,10 @@ function App(
                                 attach(handle) {
                                   attached = handle;
                                   session.set(handle);
+                                  if (searchOnAttach) {
+                                    searchOnAttach = false;
+                                    handle.searchConversations?.();
+                                  }
                                 },
                               },
                               { loading: () => withFallbackHeader(<ConversationSkeleton />) },
