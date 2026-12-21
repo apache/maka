@@ -4702,7 +4702,9 @@ fn session_has_recall_state(
             OR EXISTS(SELECT 1 FROM agent_recall_messages WHERE namespace_id=?3)
             OR EXISTS(SELECT 1 FROM agent_recall_gaps WHERE owner=?1 AND session=?2)
             OR EXISTS(SELECT 1 FROM agent_recall_blocks WHERE namespace_id=?3)
-            OR EXISTS(SELECT 1 FROM agent_recall_external_segments WHERE namespace_id=?3)",
+            OR EXISTS(SELECT 1 FROM agent_recall_external_segments WHERE namespace_id=?3)
+            OR EXISTS(SELECT 1 FROM agent_recall_meta WHERE ns_id=?3)
+            OR EXISTS(SELECT 1 FROM agent_recall_tool_stages WHERE namespace_id=?3)",
     )?
     .query_row(params![owner, session, ns_id], |r| r.get(0))?)
 }
@@ -4981,6 +4983,8 @@ pub(crate) fn owner_lagging_predicate() -> String {
                OR EXISTS(SELECT 1 FROM agent_recall_gaps g WHERE g.owner=ns.owner AND g.session=ns.session)
                OR EXISTS(SELECT 1 FROM agent_recall_blocks b WHERE b.namespace_id=ns.id)
                OR EXISTS(SELECT 1 FROM agent_recall_external_segments e WHERE e.namespace_id=ns.id)
+               OR EXISTS(SELECT 1 FROM agent_recall_meta meta WHERE meta.ns_id=ns.id)
+               OR EXISTS(SELECT 1 FROM agent_recall_tool_stages stage WHERE stage.namespace_id=ns.id)
                OR EXISTS(
                  SELECT 1 FROM agent_run_specs sp JOIN agent_facts f ON f.run=sp.run
                  WHERE sp.owner=ns.owner AND sp.session=ns.session
