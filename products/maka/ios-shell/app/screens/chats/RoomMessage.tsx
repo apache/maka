@@ -31,6 +31,7 @@ import {
 import type { AgentRoomMessage } from '../../bridge';
 import { tr } from '../../locale';
 import { createTextCopy } from '../../copyText';
+import { sendTransition } from './sendMotion';
 import { roomDeliveryNotices, roomReply, roomText, type RoomReply } from '../../state/roomDraft';
 import type { RoomMember, RoomAction } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
@@ -239,6 +240,7 @@ export function RoomTranscriptItem(
         onPreview: OnAttachmentPreview;
       }
   ) & {
+    motionKey?: string;
     onLink: (url: string) => void;
     message: AgentRoomMessage;
     members: ReadonlyMap<string, RoomMember>;
@@ -404,6 +406,8 @@ export function RoomTranscriptItem(
               onSelect={select}
               trigger={
                 <View
+                  sharedBounds={sender() ? undefined : props.motionKey}
+                  sharedTransition={sendTransition}
                   style={
                     sender()
                       ? { width: '100%' }

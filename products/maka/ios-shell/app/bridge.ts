@@ -500,20 +500,6 @@ export function onHostState(listener: (state: HostStateSnapshot) => void): () =>
   });
 }
 
-export interface OperationRecovery {
-  rootId: string;
-  session: string;
-  settled: number;
-  pending: number;
-  error?: string;
-}
-
-export function onOperationRecovery(listener: (status: OperationRecovery) => void): () => void {
-  return host.on('ios.operationRecovery', (data) => {
-    if (data && typeof data === 'object') listener(data as unknown as OperationRecovery);
-  });
-}
-
 type RecoveredSend = { rootId: string; sessionId: string; operationId: string } & (
   | { value: AgentSendResult }
   | { rejected: string }

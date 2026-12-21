@@ -882,10 +882,7 @@ function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' }>, i
 
 const stoppedSend = () => tr('Stopped before delivery. Your message is kept.');
 
-const unconfirmedSend = () =>
-  tr(
-    'Could not confirm whether the message was sent. Check the conversation or queue before retrying.',
-  );
+const unconfirmedSend = () => tr('Delivery not confirmed.');
 
 // The fork receipt owns the first side-question send before its chat is mounted.
 export async function sendDraft(
@@ -960,7 +957,7 @@ type ComposerSend = ComposerSubmission &
     | { state: 'queued'; startsRun: boolean; messageId: string; revision: number }
     | { state: 'started'; messageId: string }
     | { state: 'failed'; detail: string; messageId?: string }
-    | { state: 'unknown'; detail: string; messageId?: string; attempt?: SendAttempt }
+    | { state: 'unknown'; detail: string; messageId?: string; attempt: SendAttempt }
   );
 
 type QueueSnapshot = { generation: number; value: AgentQueue };
@@ -970,6 +967,9 @@ type DeliveryCheck = { generation: number } & (
   | { kind: 'interrupted'; snapshot: QueueSnapshot }
   | { kind: 'delivered'; historyThrough: number }
 );
+
+export const canRetryPendingSend = (send: ComposerSend) =>
+  send.state === 'failed' || (send.state === 'unknown' && !!send.messageId);
 
 const sentMessageId = (send: ComposerSend) => ('messageId' in send ? send.messageId : undefined);
 
@@ -1000,11 +1000,11 @@ onRecoveredSend((receipt) => {
     const sends = all[key];
     if (!sends) return all;
     const index = sends.findIndex(
-      (send) => 'attempt' in send && send.attempt?.operationId === receipt.operationId,
+      (send) => 'attempt' in send && send.attempt.operationId === receipt.operationId,
     );
     if (index < 0) return all;
     const pending = sends[index]!;
-    if (!('attempt' in pending) || !pending.attempt) return all;
+    if (!('attempt' in pending)) return all;
     const settled = settledSend(
       pending,
       pending.attempt.startsRun,
@@ -1020,7 +1020,6 @@ export function sendPreview(draft: DraftContent) {
     trimHostWhitespace(draft.input.text) ||
     draft.quotes[0]?.reference.text ||
     draft.links[0]?.title ||
-    draft.attachments[0]?.name ||
     ''
   );
 }
@@ -1180,26 +1179,10 @@ export function createConversationController(
     updateSends((sends) => sends.filter((send) => !ids.has(send.id)));
   });
 
-  const projectsInTranscript = (send: ComposerSend) => {
-    if (send.state === 'sending') return send.attempt.startsRun;
-    if (send.state !== 'started' && !(send.state === 'queued' && send.startsRun)) return false;
-    // A paginated tail can have advanced past an accepted send while this
-    // chat was closed. Keep it in the dock while checking that delivery.
-    const head = chunks()?.[0]?.position;
-    return (
-      earlierHistory()?.kind !== 'agent' ||
-      head?.kind !== 'live' ||
-      head.sequence <= send.historyThrough
-    );
-  };
-  const remainingSends = computed(() => {
+  const pendingSends = computed(() => {
     const hidden = new Set(handedOff());
     return composerSends().filter((send) => !hidden.has(send));
   });
-  const optimisticSends = computed(() => remainingSends().filter(projectsInTranscript));
-  const pendingSends = computed(() =>
-    remainingSends().filter((send) => !projectsInTranscript(send)),
-  );
   const isWithheld = (steering: SteeringObservation) =>
     steering.withheldBy !== undefined && steering.withheldBy === unacknowledgedSteer()?.id;
   const steeringMessages = computed(() => {
@@ -1916,12 +1899,13 @@ export function createConversationController(
       rootId,
     );
 
-  const recoverDelivery = (messageId: string, cancelled: boolean) => {
+  const cancelDelivery = (messageId: string) => {
     const send = composerSends().find((item) => sentMessageId(item) === messageId);
     if (!send) {
-      if (cancelled) forgetSteering(new Set([messageId]));
+      forgetSteering(new Set([messageId]));
       return;
     }
+    if (send.state === 'sending' || send.state === 'failed') return;
     const { id, generation, historyThrough, draft, delivery } = send;
     const problem: ComposerSend = {
       id,
@@ -1930,9 +1914,8 @@ export function createConversationController(
       draft,
       delivery,
       messageId,
-      state: cancelled ? 'failed' : 'unknown',
-      detail: cancelled ? stoppedSend() : unconfirmedSend(),
-      ...(!cancelled && send.state === 'unknown' && { attempt: send.attempt }),
+      state: 'failed',
+      detail: stoppedSend(),
     };
     batch(() => {
       forgetSteering(new Set([messageId]));
@@ -1945,7 +1928,7 @@ export function createConversationController(
     const snapshot = queueSnapshot();
     if (!snapshot || !isCurrent(snapshot.generation) || isRoom()) return;
     const { generation, value } = snapshot;
-    const local = remainingSends();
+    const local = pendingSends();
     const steering = observedSteering();
     checkFinished();
     if (!local.length && !steering.size && !deliveryChecks.size) return;
@@ -2000,7 +1983,6 @@ export function createConversationController(
           return;
         }
         deliveryChecks.set(id, { generation, kind: 'interrupted', snapshot });
-        recoverDelivery(id, false);
       };
       void (async () => {
         try {
@@ -2043,8 +2025,8 @@ export function createConversationController(
               );
             }
             void loadHistory();
-          } else if (result.reason === 'cancelled' || queue()?.revision === check.revision) {
-            recoverDelivery(id, result.reason === 'cancelled');
+          } else if (result.reason === 'cancelled') {
+            cancelDelivery(id);
           }
         } catch (cause) {
           if (!isCurrent(generation)) return;
@@ -2257,7 +2239,7 @@ export function createConversationController(
     try {
       const original = retryId === undefined ? undefined : failedSend(retryId);
       const pending = original?.state === 'unknown' ? original : undefined;
-      const pendingTarget = pending?.attempt?.target;
+      const pendingTarget = pending?.attempt.target;
       if (!room && !pendingTarget && (retryId !== undefined || !observation())) {
         await loadObserve(retryId !== undefined);
         if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
@@ -2265,7 +2247,7 @@ export function createConversationController(
       }
       const run = observation()?.run;
       const expectedRunId = pendingTarget ? pendingTarget.expectedRunId : (run?.runId ?? null);
-      const startsRun = pending?.attempt?.startsRun ?? run == null;
+      const startsRun = pending?.attempt.startsRun ?? run == null;
       const send = {
         id: retryId ?? ++nextSendId,
         generation,
@@ -2310,14 +2292,14 @@ export function createConversationController(
       }
       if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
       if (runChanged()) return rejectChangedRun();
-      let address = pending?.attempt?.address;
+      let address = pending?.attempt.address;
       if (room && !address) {
         const members = content.reply?.sender ? (await readRoom(rootId, sessionId)).members : [];
         if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
         address = roomAddress(sessionId, content.input.text, content.reply, members);
       }
       const attempt: SendAttempt = {
-        operationId: pending?.attempt?.operationId ?? crypto.randomUUID(),
+        operationId: pending?.attempt.operationId ?? crypto.randomUUID(),
         startsRun,
         target: { backend, expectedRunId },
         ...(room && { address }),
@@ -2372,10 +2354,14 @@ export function createConversationController(
               detail: unconfirmedSend(),
               messageId: preparedMessageId,
               attempt,
-            }) &&
-            foreground()
-          )
-            hapticNotification('warning');
+            })
+          ) {
+            if (foreground()) hapticNotification('warning');
+            if (isCurrent(generation)) {
+              void loadHistory();
+              void refreshQueue(generation);
+            }
+          }
         }
         return false;
       }
@@ -2476,10 +2462,25 @@ export function createConversationController(
       return true;
     });
   };
+  const checkingSend = signal<number | null>(null);
+  const checkPendingSend = async (id: number) => {
+    const send = failedSend(id);
+    const generation = activeHostInfo(rootId)?.generation;
+    if (send?.state !== 'unknown' || generation === undefined || checkingSend() !== null) return;
+    checkingSend.set(id);
+    const messageId = sentMessageId(send);
+    if (messageId !== undefined && deliveryChecks.get(messageId)?.kind !== 'pending')
+      deliveryChecks.delete(messageId);
+    try {
+      await Promise.all([refreshQueue(generation), loadHistory()]);
+    } finally {
+      if (!disposed && checkingSend() === id) checkingSend.set(null);
+    }
+  };
+
   const retryPendingSend = (id: number) => {
     const send = failedSend(id);
-    if (send?.state === 'failed' || (send?.state === 'unknown' && send.attempt && send.messageId))
-      return submit(send.draft, send.delivery, id);
+    if (send && canRetryPendingSend(send)) return submit(send.draft, send.delivery, id);
   };
 
   const runTarget = computed<RunTarget | null>(() => {
@@ -3235,10 +3236,11 @@ export function createConversationController(
     queue,
     queuedMessages,
     steeringMessages,
-    optimisticSends,
     pendingSends,
     editPendingSend,
     retryPendingSend,
+    checkPendingSend,
+    checkingSend,
     dismissPendingSend,
     queueBusy,
     queueError,
