@@ -66,7 +66,7 @@ export type WorkspaceBrowserFleet = {
   activateWsl(distro: string): void;
   connectComputer?(): void;
   openRemoteSettings(): void;
-  openSettingsOn?(root: RootInfo): void;
+  openSettingsOn?(root: RootInfo, page?: string): void;
   openRoomsOn?(root: RootInfo): void;
   openBotOn?(rootId?: string | null): void;
   activateWslForBot?(distro: string): void;

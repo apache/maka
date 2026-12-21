@@ -4888,5 +4888,11 @@
   "Names, acronyms, or domain terms": "Namen, Abkürzungen oder Fachbegriffe",
   "Enter an API key to enable dictation.": "Gib einen API-Schlüssel ein, um das Diktieren zu aktivieren.",
   "Proactive discovery currently runs on native API model connections.": "Proaktive Entdeckung läuft derzeit über native API-Modellverbindungen.",
-  "Add a native API model connection in Models settings to run discovery.": "Füge in den Modelleinstellungen eine native API-Modellverbindung hinzu, um die Entdeckung auszuführen."
+  "Add a native API model connection in Models settings to run discovery.": "Füge in den Modelleinstellungen eine native API-Modellverbindung hinzu, um die Entdeckung auszuführen.",
+  "Import": "Import",
+  "Back from import settings": "Zurück von den Importeinstellungen",
+  "Add folder…": "Ordner hinzufügen…",
+  "Default folder: {path}": "Standardordner: {path}",
+  "Clear folder filter": "Ordnerfilter zurücksetzen",
+  "Disable include archived": "Archivierte ausschließen"
 }

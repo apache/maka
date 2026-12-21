@@ -615,5 +615,8 @@
   "No folders added yet.": "尚未新增任何檔案夾。",
   "Project folder": "項目檔案夾",
   "A source folder changed on disk. Re-select it in Sources…": "磁碟上的來源資料夾已變更，請喺「來源…」中重新選擇。",
-  "Join from": "從哪部電腦加入"
+  "Join from": "從哪部電腦加入",
+  "Add folder…": "新增檔案夾…",
+  "Default folder: {path}": "預設檔案夾：{path}",
+  "Clear folder filter": "清除檔案夾篩選"
 }

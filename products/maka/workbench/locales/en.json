@@ -4888,5 +4888,11 @@
   "Names, acronyms, or domain terms": "Names, acronyms, or domain terms",
   "Enter an API key to enable dictation.": "Enter an API key to enable dictation.",
   "Proactive discovery currently runs on native API model connections.": "Proactive discovery currently runs on native API model connections.",
-  "Add a native API model connection in Models settings to run discovery.": "Add a native API model connection in Models settings to run discovery."
+  "Add a native API model connection in Models settings to run discovery.": "Add a native API model connection in Models settings to run discovery.",
+  "Import": "Import",
+  "Back from import settings": "Back from import settings",
+  "Add folder…": "Add folder…",
+  "Default folder: {path}": "Default folder: {path}",
+  "Clear folder filter": "Clear folder filter",
+  "Disable include archived": "Disable include archived"
 }

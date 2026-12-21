@@ -2772,9 +2772,9 @@ function App(
         'remote-access',
       );
     },
-    openSettingsOn: (root) => {
+    openSettingsOn: (root, page) => {
       if (isCompactViewport()) sidebarExpanded.set(false);
-      openSettingsFor(root.rootId);
+      openSettingsFor(root.rootId, undefined, page);
     },
     openRoomsOn: openRemoteRooms,
     openBotOn,
@@ -3573,6 +3573,13 @@ function App(
                         return () => {
                           if (settingsHandle() === handle) settingsHandle.set(null);
                         };
+                      },
+                      openSession: (sessionId: string) => {
+                        if (!sessionId.trim() || !alive || blocked()) return Promise.resolve(false);
+                        const targetRoot = activeSettingsRootId() ?? localRootId;
+                        if (!targetRoot) return Promise.resolve(false);
+                        void rootCatalog.refresh();
+                        return openSessionOn(targetRoot, sessionId, { kind: 'agent' });
                       },
                       ...(ownerScope === 'other'
                         ? {}

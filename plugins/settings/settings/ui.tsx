@@ -59,6 +59,9 @@ import { createRemoteAccessSettings } from '../../../products/maka/workbench/app
 import { NetworkSettings } from '../../../products/maka/workbench/app/NetworkSettings';
 import { StorageSettings } from '../../../products/maka/workbench/app/StorageSettings';
 import { createStorageSettings } from '../../../products/maka/workbench/app/storageSettingsState';
+import { ImportSettings } from '../../../products/maka/workbench/app/ImportSettings';
+import { createImportSettings } from '../../../products/maka/workbench/app/importSettingsState';
+import { parseImportSettingsPage } from '../../../products/maka/workbench/app/importConversationCore';
 import {
   ChannelsSettings,
   channelsSettingsSearch,
@@ -190,6 +193,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     : restored?.plugins;
   let closeSettings: (() => void) | null = null;
   let openStageFromSettings: ((uri: string) => boolean) | null = null;
+  let openSessionFromSettings: ((sessionId: string) => Promise<boolean>) | null = null;
   const mounted = new Map<string, number>();
   const mountedOwners = new Map<PageOwner, number>();
   const active = (id: string) => () => (mounted.get(id) ?? 0) > 0;
@@ -248,6 +252,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     decisionModel.syncPreferencesRevision(revision);
     imageGeneration.syncRevision(revision);
     dictationPreferences.syncRevision(revision);
+  });
+  const imports = createImportSettings(host, active('imports'), {
+    openSession: () => openSessionFromSettings,
   });
   const plugins = createPluginSettings(
     host,
@@ -483,13 +490,18 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           const input = props.input as SettingsViewInput;
           closeSettings = input.close;
           openStageFromSettings = input.openStageUri ?? null;
+          openSessionFromSettings = input.openSession ?? null;
           effect(() => {
             if (!input.opened()) {
               openTrayMenu.set(false);
               return;
             }
             untracked(() => {
-              if (input.page === 'external-agents') {
+              const importTarget = parseImportSettingsPage(input.page);
+              if (importTarget) {
+                route.set({ instance: context.instance, id: 'imports' });
+                imports.applyPageTarget(importTarget);
+              } else if (input.page === 'external-agents') {
                 route.set(connectionsRoute);
                 decisionModel.close();
                 if (externalAgents.confirmation()) externalAgents.cancel(externalAgents.action());
@@ -1024,6 +1036,40 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 onOpenStageUri={openStageFromSettings ?? undefined}
               />
             ),
+          ),
+      },
+      imports: {
+        kind: 'settings',
+        search: () => settingsItems('imports'),
+        render: (props) =>
+          mountPage(
+            'imports',
+            imports,
+            props,
+            {
+              title: imports.title,
+              nested: imports.nested,
+              navigation: imports.navigation,
+              back: imports.back,
+              returnToRoot: imports.returnToRoot,
+              revealTarget: (id) => {
+                if (id === 'sources') {
+                  imports.openSources();
+                  return null;
+                }
+                const importTarget = parseImportSettingsPage(id);
+                if (importTarget) {
+                  imports.applyPageTarget(importTarget);
+                  return null;
+                }
+                return id === 'imports' ? null : id;
+              },
+              backLabel: imports.backLabel,
+              busy: imports.busy,
+              ownsError: () => true,
+              action: imports.headerAction,
+            },
+            () => <ImportSettings owner={imports} />,
           ),
       },
       'system-permissions': {
