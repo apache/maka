@@ -90,7 +90,7 @@ export type SessionLink = {
 type DeepLink =
   | SessionLink
   | { target: 'roomInvite'; uri: string }
-  | { target: 'chats' | 'pending' | 'settings' | 'scan' }
+  | { target: 'chats' | 'newChat' | 'pending' | 'settings' | 'scan' }
   | { target: 'server'; invitation: ServerInvite };
 const deepLinkRequest = signal<DeepLink | null>(null);
 
@@ -440,6 +440,8 @@ export function handleIncomingUrl(url: string) {
     } catch {
       showToast(tr('This link is not a valid Maka Server invitation.'));
     }
+  } else if (trimmed === 'maka://new-chat') {
+    deepLinkRequest.set({ target: 'newChat' });
   } else if (trimmed === 'maka://chats') {
     deepLinkRequest.set({ target: 'chats' });
   } else if (trimmed === 'maka://pending') {

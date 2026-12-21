@@ -373,13 +373,35 @@ test('the device launch screen resolves both canvas appearances and the Maka mar
   }
 });
 
-test('stages localized privacy prompts for every Apple bundle localization', {
+test('stages localized privacy prompts, shortcut titles and Siri phrases', {
   skip: process.platform !== 'darwin',
 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'maka-localized-plist-'));
   try {
     await stageLocalizations(dir);
     const info = appInfo(options(['--target', 'ios', '--app-version', '1.2.3'], {}));
+    const strings = (tag, table) =>
+      JSON.parse(
+        execFileSync('plutil', [
+          '-convert',
+          'json',
+          '-o',
+          '-',
+          join(dir, tag + '.lproj', table + '.strings'),
+        ]),
+      );
+    const english = strings('en', 'AppShortcuts');
+    assert.equal(Object.keys(english).length, 2);
+    for (const tag of ['zh-Hans', 'zh-Hant', 'zh-HK']) {
+      const phrases = strings(tag, 'AppShortcuts');
+      for (const key of Object.keys(english)) {
+        assert.match(phrases[key], /\$\{applicationName\}/);
+        assert.notEqual(phrases[key], key);
+      }
+      const titles = strings(tag, 'Localizable');
+      assert.notEqual(titles['New Chat'], 'New Chat');
+      assert.notEqual(titles.Chats, 'Chats');
+    }
     const localizedDescription = (tag, field) =>
       execFileSync(
         'plutil',

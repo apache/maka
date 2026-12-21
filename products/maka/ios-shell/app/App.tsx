@@ -299,6 +299,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 function MainTabShell() {
   const activeTab = signal(0);
   const runningOpen = signal(false);
+  const newChatOpen = signal(false);
   const chatSelection = signal<Selection | null>(null);
   const selectingChats = () => activeTab() === 0 && chatSelection() !== null;
   let tabEpoch = 0;
@@ -602,8 +603,15 @@ function MainTabShell() {
         else chatsNav.push(confirmation);
         selectTab(0);
       });
-    } else if (link.target === 'chats') selectTab(0);
-    else if (link.target === 'pending') selectTab(1);
+    } else if (link.target === 'chats' || link.target === 'newChat') {
+      untracked(() => {
+        runningOpen.set(false);
+        if (isPairingModalOpen()) closeAddComputerFlow();
+        if (chatsNav.routes().length > 1) chatsNav.popToRoot();
+        selectTab(0);
+        if (link.target === 'newChat') newChatOpen.set(true);
+      });
+    } else if (link.target === 'pending') selectTab(1);
     else if (link.target === 'settings') selectTab(2);
   });
 
@@ -765,6 +773,7 @@ function MainTabShell() {
         active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
         bottomPadding={rootBottomPadding()}
         selectedChats={chatSelection}
+        newChatOpen={newChatOpen}
         onOpenJoinedRoom={(room) => chatsNav.push({ name: 'joinedRoom', room })}
         onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
         onOpenSession={(item, stillSelected) =>

@@ -654,12 +654,13 @@ export function ChatListScreen(props: {
   active: () => boolean;
   bottomPadding: number;
   selectedChats: Signal<Selection | null>;
+  newChatOpen: Signal<boolean>;
   onOpenMirror(rootId?: string): void;
   onOpenJoinedRoom(room: JoinedRoom): void;
   onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
 }) {
   const insets = safeAreaInsets();
-  const newChatOpen = signal(false);
+  const { newChatOpen } = props;
   const renameLayout = sheetInsets();
   const renamingItem = signal<ScopedSession | null>(null);
   const renameValue = signal('');

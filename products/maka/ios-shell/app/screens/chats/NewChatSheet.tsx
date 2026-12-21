@@ -124,14 +124,15 @@ export function NewChatSheet(props: {
   const changeTitle = edit(title);
 
   effect(() => {
-    if (!props.open) return;
+    if (!props.open || targetRootId()) return;
     const scope = untracked(selectedScopeRootId);
-    const hosts = untracked(eligibleHosts);
+    const hosts = eligibleHosts();
     const preferred =
       hosts.find(({ host }) => host.rootId === scope) ??
       hosts.find(({ host }) => host.rootId === lastUsedRootId) ??
       hosts[0];
-    initialRootId = preferred?.host.rootId ?? '';
+    if (!preferred) return;
+    initialRootId = preferred.host.rootId;
     targetRootId.set(initialRootId);
   });
   effect(() => {
@@ -246,6 +247,7 @@ export function NewChatSheet(props: {
   ]);
   const reset = () => {
     submission.set(null);
+    initialRootId = '';
     targetRootId.set('');
     createdRoom.set(null);
     title.set('');
