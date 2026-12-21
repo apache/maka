@@ -40,7 +40,8 @@ pub mod server;
 
 pub use peer::{
     HOST_ALPN, LocalAccessBlocked, PathSummary, PeerAccessRevoked, PeerConnection, PeerEndpoint,
-    PeerStream, Relay, RelayAuthRejected, SLEEP_WATCH_TICK, sleep_resume_detected,
+    PeerStream, Relay, RelayAuthRejected, SLEEP_WATCH_TICK, StreamBudgetExhausted,
+    sleep_resume_detected,
 };
 pub use room::{
     ROOM_ALPN, ROOM_ALPN_V2, RoomConnection, RoomLinkMetrics, room_link_metrics, room_recv,

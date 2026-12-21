@@ -7003,18 +7003,21 @@ dependencies = [
 name = "maka-app-client"
 version = "0.4.0"
 dependencies = [
+ "futures-util",
  "libsqlite3-sys",
  "maka-agent-facts",
  "maka-capabilities",
  "maka-host-runtime",
  "maka-plugin-core",
  "maka-remote-client",
+ "maka-remote-transport",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "sqlx",
  "tempfile",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tracing",
  "uuid",

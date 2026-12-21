@@ -23,8 +23,8 @@ use iroh::{
     Watcher,
     dns::{DnsResolver, FallbackMode},
     endpoint::{
-        ConnectError, ConnectOptions, ConnectingError, Connection, ConnectionError, RecvStream,
-        SendStream, presets,
+        ConnectError, ConnectOptions, ConnectingError, Connection, ConnectionError,
+        QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
     },
 };
 use iroh_relay::{
@@ -44,6 +44,9 @@ use std::{
 
 /// Interval used by sleep-resume watchers to detect host suspension via clock jumps.
 pub const SLEEP_WATCH_TICK: Duration = Duration::from_secs(2);
+
+const MAX_CONCURRENT_BIDI_STREAMS: u32 = 1024;
+const OPEN_BI_TIMEOUT: Duration = Duration::from_secs(15);
 
 const SLEEP_JUMP_MARGIN: Duration = Duration::from_secs(4);
 
@@ -206,6 +209,19 @@ impl PeerEndpoint {
         Self::bind_alpn(identity, &[], false, alpns).await
     }
 
+    pub async fn connect_direct(
+        &self,
+        host_key: &DevicePublicKey,
+        addrs: impl IntoIterator<Item = std::net::SocketAddr>,
+    ) -> Result<PeerConnection> {
+        self.connect_via(
+            host_key,
+            addrs.into_iter().map(TransportAddr::Ip),
+            ConnectOptions::default(),
+        )
+        .await
+    }
+
     pub fn room_relays(routes: &RoomRoutes) -> Result<Vec<Relay>> {
         routes.validate()?;
         routes
@@ -258,7 +274,11 @@ impl PeerEndpoint {
                 config
             })
             .collect();
+        let transport_config = QuicTransportConfig::builder()
+            .max_concurrent_bidi_streams(VarInt::from_u32(MAX_CONCURRENT_BIDI_STREAMS))
+            .build();
         let mut builder = Endpoint::builder(presets::Minimal)
+            .transport_config(transport_config)
             .crypto_provider(tls::provider())
             .secret_key(SecretKey::from_bytes(identity.secret_bytes()))
             .alpns(alpns)
@@ -840,7 +860,27 @@ pub type PeerStream = Join<RecvStream, SendStream>;
 
 impl PeerConnection {
     pub async fn open_bi(&self) -> Result<PeerStream> {
-        let (send, recv) = self.conn.open_bi().await?;
+        self.open_bi_with_timeout(OPEN_BI_TIMEOUT).await
+    }
+
+    async fn open_bi_with_timeout(&self, budget: Duration) -> Result<PeerStream> {
+        let (send, recv) = match tokio::time::timeout(budget, self.conn.open_bi()).await {
+            Ok(result) => result?,
+            Err(_) => {
+                #[cfg(any(
+                    feature = "host",
+                    feature = "server-api-client",
+                    feature = "relay-server"
+                ))]
+                tracing::warn!(
+                    target: "maka_remote_transport::peer",
+                    timeout_secs = budget.as_secs_f32(),
+                    remote_id = %self.conn.remote_id(),
+                    "timed out waiting for QUIC bidirectional stream budget"
+                );
+                return Err(Box::new(StreamBudgetExhausted { timeout: budget }));
+            }
+        };
         // iroh's SendStream::poll_shutdown finishes the send half.
         Ok(join(recv, send))
     }
@@ -898,6 +938,23 @@ impl std::fmt::Display for PeerAccessRevoked {
 }
 
 impl std::error::Error for PeerAccessRevoked {}
+
+#[derive(Debug)]
+pub struct StreamBudgetExhausted {
+    pub timeout: Duration,
+}
+
+impl std::fmt::Display for StreamBudgetExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "timed out after {:?} waiting for QUIC bidirectional stream budget",
+            self.timeout
+        )
+    }
+}
+
+impl std::error::Error for StreamBudgetExhausted {}
 
 #[derive(Debug)]
 pub struct LocalAccessBlocked;
@@ -1129,5 +1186,175 @@ mod tests {
             base_mono + tick,
             tick,
         ));
+    }
+
+    #[tokio::test]
+    async fn peer_endpoint_supports_over_100_concurrent_bidi_streams() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        timeout(Duration::from_secs(10), async {
+            let server_id = DeviceIdentity::generate().unwrap();
+            let client_id = DeviceIdentity::generate().unwrap();
+            let server = PeerEndpoint::bind_direct(&server_id, vec![HOST_ALPN.to_vec()])
+                .await
+                .unwrap();
+            let client = PeerEndpoint::bind_direct(&client_id, vec![]).await.unwrap();
+            let server_addrs: Vec<_> = server
+                .addr()
+                .ip_addrs()
+                .copied()
+                .map(TransportAddr::Ip)
+                .collect();
+
+            let done = std::sync::Arc::new(tokio::sync::Notify::new());
+            let server_done = done.clone();
+            let accept_task = tokio::spawn(async move {
+                let conn = server.accept().await.unwrap().await.unwrap();
+                let mut held = Vec::new();
+                for _ in 0..128 {
+                    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                    let mut byte = [0u8; 1];
+                    recv.read_exact(&mut byte).await.unwrap();
+                    send.write_all(&byte).await.unwrap();
+                    held.push((send, recv));
+                }
+                server_done.notified().await;
+                drop(held);
+                drop(conn);
+                server.close().await;
+            });
+
+            let peer = client
+                .connect_via(
+                    &server_id.public_key(),
+                    server_addrs,
+                    ConnectOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            let mut streams = Vec::with_capacity(128);
+            for i in 0u8..128 {
+                let mut stream = peer.open_bi().await.unwrap();
+                stream.write_all(&[i]).await.unwrap();
+                let mut echoed = [0u8; 1];
+                stream.read_exact(&mut echoed).await.unwrap();
+                assert_eq!(echoed[0], i);
+                streams.push(stream);
+            }
+            assert_eq!(streams.len(), 128);
+            drop(streams);
+            done.notify_one();
+            peer.close();
+            accept_task.await.unwrap();
+            client.close().await;
+        })
+        .await
+        .expect("opening 128 concurrent bidi streams must not block on default 100-stream limit");
+    }
+
+    #[tokio::test]
+    async fn open_bi_times_out_when_stream_budget_exhausted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        timeout(Duration::from_secs(10), async {
+            let server_id = DeviceIdentity::generate().unwrap();
+            let client_id = DeviceIdentity::generate().unwrap();
+            let tight_config = QuicTransportConfig::builder()
+                .max_concurrent_bidi_streams(VarInt::from_u32(2))
+                .build();
+            let server = Endpoint::builder(presets::Minimal)
+                .transport_config(tight_config)
+                .crypto_provider(tls::provider())
+                .secret_key(SecretKey::from_bytes(server_id.secret_bytes()))
+                .alpns(vec![HOST_ALPN.to_vec()])
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .unwrap()
+                .bind()
+                .await
+                .unwrap();
+            let server_addr = TransportAddr::Ip(server.bound_sockets()[0]);
+            let client = PeerEndpoint::bind_direct(&client_id, vec![]).await.unwrap();
+
+            let release = std::sync::Arc::new(tokio::sync::Notify::new());
+            let done = std::sync::Arc::new(tokio::sync::Notify::new());
+            let server_release = release.clone();
+            let server_done = done.clone();
+            let accept_task = tokio::spawn(async move {
+                let conn = server.accept().await.unwrap().await.unwrap();
+                let mut held = Vec::new();
+                for _ in 0..2 {
+                    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                    let mut b = [0u8; 1];
+                    recv.read_exact(&mut b).await.unwrap();
+                    send.write_all(&b).await.unwrap();
+                    held.push((send, recv));
+                }
+                server_release.notified().await;
+                if let Some((mut send, mut recv)) = held.pop() {
+                    let _ = send.finish();
+                    let _ = recv.read_to_end(64).await;
+                }
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let mut b = [0u8; 1];
+                recv.read_exact(&mut b).await.unwrap();
+                send.write_all(&b).await.unwrap();
+                server_done.notified().await;
+                drop((held, send, recv, conn));
+                server.close().await;
+            });
+
+            let peer = client
+                .connect_via(
+                    &server_id.public_key(),
+                    [server_addr],
+                    ConnectOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            let mut s1 = peer.open_bi().await.unwrap();
+            s1.write_all(&[1]).await.unwrap();
+            let mut b = [0u8; 1];
+            s1.read_exact(&mut b).await.unwrap();
+
+            let mut s2 = peer.open_bi().await.unwrap();
+            s2.write_all(&[2]).await.unwrap();
+            s2.read_exact(&mut b).await.unwrap();
+
+            let err = peer
+                .open_bi_with_timeout(Duration::from_millis(150))
+                .await
+                .err()
+                .expect("3rd stream must fail when budget is 2");
+            assert!(
+                err.downcast_ref::<StreamBudgetExhausted>().is_some(),
+                "expected StreamBudgetExhausted, got: {err}"
+            );
+
+            // Releasing one stream restores stream budget for subsequent open_bi calls.
+            s2.shutdown().await.unwrap();
+            drop(s2);
+            release.notify_one();
+
+            let mut s3 = peer
+                .open_bi_with_timeout(Duration::from_secs(3))
+                .await
+                .expect("open_bi must succeed once a stream slot is freed");
+            s3.write_all(&[3]).await.unwrap();
+            s3.read_exact(&mut b).await.unwrap();
+            assert_eq!(b[0], 3);
+
+            drop(s1);
+            drop(s3);
+            done.notify_one();
+            peer.close();
+            accept_task.await.unwrap();
+            client.close().await;
+        })
+        .await
+        .expect("stream budget timeout test timed out");
     }
 }
