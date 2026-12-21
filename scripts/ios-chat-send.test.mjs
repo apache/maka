@@ -23,6 +23,7 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { compileFunction } from 'node:vm';
 import { transformSync } from 'esbuild';
+import * as fileQuotes from '../products/maka/ios-shell/app/state/fileQuotes.ts';
 
 function fixture({ idle = false, delivery = () => 'unknown' } = {}) {
   let owner;
@@ -154,6 +155,7 @@ function fixture({ idle = false, delivery = () => 'unknown' } = {}) {
         }
       },
     },
+    './fileQuotes': fileQuotes,
     './hostPool': {
       activeHostInfo: () => ({ generation: 1, endpoints: [] }),
       hostById: () => null,
@@ -200,6 +202,21 @@ test('copying a displayed file path preserves literal backslashes and undecodabl
   }
   const escaped = formatFilePath(Buffer.from([92, 255]));
   assert.equal(clipboardFilePath(escaped), escaped);
+});
+
+test('a diff range keeps its first line indentation through send', async () => {
+  const f = fixture({ idle: true });
+  const chat = f.open();
+  const text = '    a = 1\n    b = 2';
+  f.appendFileQuote('root', 'test-session', 'demo.py', '2-3', { side: 'new', text });
+  f.setDraft('root', 'test-session', 'Review this');
+  const result = chat.ctrl.sendMessage();
+  await setImmediate();
+  const call = f.sends[0];
+  assert.deepEqual(call.input.quotes, [{ label: 'demo.py:2-3', text }]);
+  call.resolve({ kind: 'started', messageId: 'msg-diff' });
+  await result;
+  chat.close();
 });
 
 test('a prepared steer settles after leaving and reopening the chat', async () => {

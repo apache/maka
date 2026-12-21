@@ -84,5 +84,6 @@ export function diffLines(patch: string) {
       .join('\n');
   }
 
-  return { first: rows[0], move, label, snippet };
+  const defaultQuote = rows[sides.new[0]?.row ?? 0];
+  return { defaultQuote, move, label, snippet };
 }
