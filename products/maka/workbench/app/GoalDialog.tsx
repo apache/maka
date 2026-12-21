@@ -32,7 +32,7 @@ import type { ViewRef } from 'nsh';
 import { DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
 import type { ComposerGoal } from '../../../../packages/plugin-sdk/src/composer-view.js';
-import type { GoalStatus } from '../../../../packages/plugin-sdk/src/index.js';
+import type { AgentGoalDetail, GoalStatus } from '../../../../packages/plugin-sdk/src/index.js';
 import { formatDuration } from './duration';
 import { TokenCount } from './TokenCount';
 import { currentLocale, tr, type MessageKey } from './locale';
@@ -71,38 +71,55 @@ export function createGoalContent(props: {
   cleanup(() => {
     alive = false;
   });
+  const current = () => props.goal.view()?.current ?? null;
+  const ended = () => current()?.status === 'achieved' || current()?.status === 'cancelled';
+  type Form = 'create' | 'budget' | { expected: AgentGoalDetail };
+  const initial = current();
+  const form = signal<Form | null>(
+    props.objective && initial && !ended() ? { expected: initial } : null,
+  );
   const objective = signal(props.objective ?? '');
   const budget = signal('');
-  const editing = signal(false);
-  const changingBudget = signal(false);
   const validation = signal(false);
+  const creating = () => form() === 'create' || props.goal.view()?.current === null;
+  const changingBudget = () => form() === 'budget';
+  const editing = () => {
+    const value = form();
+    return typeof value === 'object' ? value?.expected : undefined;
+  };
+  const stale = () => {
+    const expected = editing();
+    const latest = current();
+    return (
+      !!expected &&
+      (ended() || latest?.id !== expected.id || latest.objective !== expected.objective)
+    );
+  };
   const resetEditing = () =>
     batch(() => {
       objective.set('');
       budget.set('');
-      editing.set(false);
-      changingBudget.set(false);
+      form.set(null);
       validation.set(false);
     });
-  const current = () => props.goal.view()?.current ?? null;
-  let goalId = current()?.id ?? null;
+  let goalId = initial?.id ?? null;
   effect(() => {
     const next = current()?.id ?? null;
     if (next === goalId) return;
     goalId = next;
-    resetEditing();
+    if (!editing()) resetEditing();
   });
-  const creating = () => editing() || props.goal.view()?.current === null;
-  const ended = () => current()?.status === 'achieved' || current()?.status === 'cancelled';
   const parsedBudget = () => (budget().trim() === '' ? null : Number(budget().trim()));
   const validBudget = () =>
     parsedBudget() === null || (Number.isSafeInteger(parsedBudget()) && parsedBudget()! > 0);
   const submit = async () => {
     validation.set(true);
-    if (!objective().trim() || !validBudget() || props.goal.pending()) return;
-    if ((await props.goal.create(objective().trim(), parsedBudget())) && alive) {
-      resetEditing();
-    }
+    const text = objective().trim();
+    if (!text || stale() || !validBudget() || props.goal.pending()) return;
+    const saved = editing()
+      ? await props.goal.edit(current()!, text)
+      : await props.goal.create(text, parsedBudget());
+    if (saved && alive) resetEditing();
   };
   const cancelEditing = () => {
     if (props.goal.pending()) return;
@@ -111,7 +128,7 @@ export function createGoalContent(props: {
   };
   const editBudget = () => {
     budget.set(current()?.tokenBudget?.toString() ?? '');
-    changingBudget.set(!changingBudget());
+    form.set('budget');
     validation.set(false);
   };
   const applyBudget = async () => {
@@ -123,15 +140,19 @@ export function createGoalContent(props: {
       })) &&
       alive
     ) {
-      changingBudget.set(false);
-      validation.set(false);
+      resetEditing();
     }
   };
   const action = (label: MessageKey, run: () => void | Promise<unknown>, primary = false) => (
     <SettingsButton
       label={tr(label)}
       tone={primary ? 'primary' : label === 'Cancel editing' ? 'quiet' : undefined}
-      disabled={props.goal.pending() || (label === 'Start Goal' && !objective().trim())}
+      disabled={
+        props.goal.pending() ||
+        (label === 'Start Goal' && !objective().trim()) ||
+        (label === 'Save' &&
+          (stale() || !objective().trim() || objective().trim() === editing()?.objective))
+      }
       onPress={() => void run()}
     />
   );
@@ -139,7 +160,7 @@ export function createGoalContent(props: {
     const focused = signal(false);
     // A snapshot of a running Goal arrives every second, and an Escape the
     // platform matches to a binding just replaced is lost.
-    const cancellable = computed(() => creating() || changingBudget());
+    const cancellable = computed(() => creating() || form() !== null);
     effect(() => {
       if (focused() && cancellable())
         return keymap.bind('escape', cancelEditing, { when: 'always' });
@@ -151,14 +172,14 @@ export function createGoalContent(props: {
         style={{ minHeight: 0, flexShrink: 1, gap: 16 }}
       >
         <If when={!!props.close}>
-          <DialogHeader title={tr(creating() ? 'New Goal' : 'Goal')} />
+          <DialogHeader title={tr(creating() ? 'New Goal' : editing() ? 'Edit Goal' : 'Goal')} />
         </If>
         <Scroll style={{ flexShrink: 1, minHeight: 0 }}>
           <View style={{ gap: 16 }}>
             <If when={!props.goal.view()}>
               <LoadingState />
             </If>
-            <If when={creating()}>
+            <If when={creating() || !!editing()}>
               <View
                 style={{
                   gap: 8,
@@ -176,7 +197,17 @@ export function createGoalContent(props: {
                 />
               </View>
             </If>
-            <If when={!!current() && !creating()}>
+            <If when={!!editing() && current()?.pending}>
+              <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                {tr('The updated objective applies from the next turn.')}
+              </Text>
+            </If>
+            <If when={stale() && !props.goal.pending() && !props.goal.error()}>
+              <Text style={{ ...captionTextStyle, color: C.danger }}>
+                {tr('The Goal changed. Review it and try again.')}
+              </Text>
+            </If>
+            <If when={!!current() && !creating() && !editing()}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <If when={current()?.status === 'active'}>
                   <LoadingIndicator color={C.secondary} />
@@ -293,15 +324,16 @@ export function createGoalContent(props: {
           <If when={props.goal.pending()}>
             <LoadingIndicator />
           </If>
-          <If when={creating() || changingBudget()}>{action('Cancel editing', cancelEditing)}</If>
+          <If when={cancellable()}>{action('Cancel editing', cancelEditing)}</If>
+          <If when={!!editing()}>{action('Save', submit, true)}</If>
           <If when={creating()}>{action('Start Goal', submit, true)}</If>
-          <If when={!!current() && !creating() && !changingBudget() && ended()}>
+          <If when={!!current() && !cancellable() && ended()}>
             {action('New Goal', () => {
               resetEditing();
-              editing.set(true);
+              form.set('create');
             })}
           </If>
-          <If when={!!current() && !creating() && !ended()}>
+          <If when={!!current() && !creating() && !editing() && !ended()}>
             <If when={changingBudget()}>
               {action(
                 current()?.status === 'budget_limited' ? 'Apply and resume' : 'Apply budget',
@@ -310,6 +342,13 @@ export function createGoalContent(props: {
               )}
             </If>
             <If when={!changingBudget()}>
+              {action('Edit Goal', () => {
+                const expected = current()!;
+                batch(() => {
+                  objective.set(expected.objective);
+                  form.set({ expected });
+                });
+              })}
               {action('Change budget', editBudget)}
               {action('Cancel Goal', () => props.goal.change('cancel'))}
               <If when={!current()!.pending}>
@@ -323,7 +362,7 @@ export function createGoalContent(props: {
               </If>
             </If>
           </If>
-          <If when={!!props.close && !creating() && !changingBudget()}>
+          <If when={!!props.close && !cancellable()}>
             <SettingsButton
               label={tr('Close')}
               accessibilityLabel={tr('Close Goal')}

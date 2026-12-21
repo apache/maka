@@ -2841,6 +2841,13 @@ export type AgentGoalChange =
       approval: AgentGoalApproval;
     }
   | {
+      kind: 'edit';
+      sessionId: string;
+      goalId: string;
+      revision: number;
+      objective: string;
+    }
+  | {
       kind: 'control';
       sessionId: string;
       goalId: string;

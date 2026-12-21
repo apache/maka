@@ -4180,6 +4180,23 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             assert_eq!(current["tokenBudget"], 100_000, "{goal_view}");
             let rev = current["revision"].as_u64().unwrap();
 
+            let edited = call(
+                &client,
+                "agent",
+                "changeGoal",
+                json!({
+                    "kind": "edit",
+                    "sessionId": manifest.forked_session_id,
+                    "goalId": goal_id,
+                    "revision": rev,
+                    "objective": "Revised after upgrade"
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(edited["kind"], "committed", "{edited}");
+            let rev = edited["revision"].as_u64().unwrap();
+
             let budgeted = call(
                 &client,
                 "agent",
@@ -4224,6 +4241,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             .await;
             assert_eq!(updated["current"]["status"], "cancelled", "{updated}");
             assert_eq!(updated["current"]["tokenBudget"], 200_000, "{updated}");
+            assert_eq!(updated["current"]["objective"], "Revised after upgrade");
         }
 
         // Roles sweep (covers both new file-driven roles and legacy SQLite presets auto-migrated on boot).

@@ -2534,6 +2534,7 @@ export function createConversationUi(
     pending: () => goalCreating() || pendingFileBusy(),
     error: pendingGoalError,
     change: async () => false,
+    edit: async () => false,
     async create(objective, tokenBudget) {
       const workspace = pendingWorkspace();
       if (
@@ -2674,6 +2675,11 @@ export function createConversationUi(
     const goal = handle()?.goal ?? (pendingWorkspace() ? pendingGoal : null);
     if (!goal) return false;
     if (objective?.trim()) {
+      const current = goal.view()?.current;
+      if (current && current.status !== 'cancelled' && current.status !== 'achieved') {
+        open({ kind: 'goal', sessionId: context.sessionId, goal, objective: objective.trim() });
+        return true;
+      }
       const owner = handle();
       const accepted = await goal.create(objective.trim(), null);
       if (!accepted && alive && selected() === context.sessionId && handle() === owner)
