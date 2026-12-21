@@ -98,6 +98,8 @@
   "Computer name": "컴퓨터 이름",
   "Computer name is too long.": "컴퓨터 이름이 너무 깁니다.",
   "Channels": "채널",
+  "Move down": "아래로 이동",
+  "Move up": "위로 이동",
   "No accounts": "계정 없음",
   "No channels": "채널 없음",
   "Pairing request": "페어링 요청",

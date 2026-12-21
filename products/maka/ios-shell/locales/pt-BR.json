@@ -98,6 +98,8 @@
   "Computer name": "Nome do computador",
   "Computer name is too long.": "O nome do computador é muito longo.",
   "Channels": "Canais",
+  "Move down": "Mover para baixo",
+  "Move up": "Mover para cima",
   "No accounts": "Nenhuma conta",
   "No channels": "Nenhum canal",
   "Pairing request": "Solicitação de pareamento",

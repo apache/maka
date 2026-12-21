@@ -21,6 +21,7 @@ import { trimHostWhitespace } from '../../hostText';
 import {
   createMotion,
   effect,
+  inputAction,
   LayoutAnimation,
   reduceMotion,
   Scroll,
@@ -432,6 +433,28 @@ export function ComposerPendingDock(props: {
                             {entry().preview || tr('Queued turn')}
                           </Text>
                           <View style={actions}>
+                            <If when={ctrl.canMoveQueuedMessage(entry().messageId, -1)}>
+                              <DockAction
+                                label={tr('Move up')}
+                                disabled={ctrl.queueBusy()}
+                                onPress={inputAction(ctrl.moveQueuedMessage, {
+                                  messageId: entry().messageId,
+                                  direction: -1,
+                                  revision: ctrl.queue()!.revision,
+                                })}
+                              />
+                            </If>
+                            <If when={ctrl.canMoveQueuedMessage(entry().messageId, 1)}>
+                              <DockAction
+                                label={tr('Move down')}
+                                disabled={ctrl.queueBusy()}
+                                onPress={inputAction(ctrl.moveQueuedMessage, {
+                                  messageId: entry().messageId,
+                                  direction: 1,
+                                  revision: ctrl.queue()!.revision,
+                                })}
+                              />
+                            </If>
                             <DockAction
                               label={tr('Steer now')}
                               disabled={!props.running || ctrl.queueBusy()}
