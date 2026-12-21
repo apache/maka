@@ -1952,7 +1952,7 @@ export function ImportConversationDialog(props: ImportConversationDialogProps) {
                       }}
                     >
                       {tr(
-                        'Choose a Claude Code, Codex, or OpenCode folder to browse and import conversations.',
+                        'Choose a Claude Code, Codex, OpenCode, or Antigravity folder to browse and import conversations.',
                       )}
                     </Text>
                     {renderAddToolButtons()}

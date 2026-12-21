@@ -131,7 +131,11 @@ test('groupImportEntries buckets items into today, yesterday, this_week, earlier
 test('probeDefaultImportSources registers existing tools and rolls back OpenCode when database is missing', async () => {
   let revision = 0;
   let saved = [];
-  const existingDirs = new Set(['/Users/test/.claude', '/Users/test/.local/share/opencode']);
+  const existingDirs = new Set([
+    '/Users/test/.claude',
+    '/Users/test/.local/share/opencode',
+    '/Users/test/.gemini/antigravity',
+  ]);
   const client = {
     async importDirectories(input) {
       if (input.kind === 'roots') {
@@ -177,8 +181,10 @@ test('probeDefaultImportSources registers existing tools and rolls back OpenCode
   };
 
   const result = await probeDefaultImportSources(client, 0, () => true);
-  assert.equal(result.sources.length, 1);
-  assert.equal(result.sources[0].location.kind, 'claude_code');
+  assert.deepEqual(
+    result.sources.map((s) => s.location.kind),
+    ['claude_code', 'antigravity'],
+  );
   assert.equal(formatImportBytes(512), '512 B');
   assert.equal(formatImportBytes(15360), '15 KB');
 });
