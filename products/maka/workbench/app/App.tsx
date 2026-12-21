@@ -2981,7 +2981,7 @@ function App(
     projectError: () => '',
     setScope: () => {},
     setFilter: (next: 'all' | 'archived' | 'needs_you') => webEmptyFilter.set(next),
-    setGroupedSessionsActive: () => {},
+    acquireGroupedSessions: () => () => {},
     loadMore: async () => 'complete' as const,
     refresh: async () => rootCatalog.refresh(),
   };
