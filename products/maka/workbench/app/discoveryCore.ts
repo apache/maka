@@ -18,6 +18,7 @@
  */
 
 import type {
+  AgentBackendPreference,
   AgentScheduledInput,
   AgentScheduledEffect,
   AgentScheduledDetail,
@@ -152,19 +153,15 @@ export function pickFallbackNativeModel(catalog: {
   return catalog.choices[0] ?? null;
 }
 
-export function isNonNativeDiscoveryBackend(backend: { kind: string } | null | undefined): boolean {
+export function isNonNativeDiscoveryBackend(
+  backend: Pick<AgentBackendPreference, 'kind'> | null | undefined,
+): boolean {
   return backend != null && backend.kind !== 'model';
 }
 
-export function canEditDiscoveryModel(
-  detail: AgentScheduledDetail | null | undefined,
-  options?: { stale?: boolean; triggeringTaskId?: string | null },
-): boolean {
-  if (!detail || options?.stale) return false;
-  if (detail.task.status !== 'active' && detail.task.status !== 'paused') return false;
-  if (detail.pendingFire) return false;
-  if (options?.triggeringTaskId && options.triggeringTaskId === detail.task.id) return false;
-  return true;
+export function isDiscoveryPlanEditable(detail: AgentScheduledDetail | null | undefined): boolean {
+  const status = detail?.task.status;
+  return status === 'active' || status === 'paused';
 }
 
 export async function discoveryTasks(

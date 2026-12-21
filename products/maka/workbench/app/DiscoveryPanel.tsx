@@ -43,7 +43,6 @@ import { currentLocale, tr, type MessageKey } from './locale';
 import { createText, errorText, UiError, renderText, message } from './text';
 import {
   approvedDiscoveryNames,
-  canEditDiscoveryModel,
   selectedDiscoveryTools,
   type DiscoveryToolPreview,
   type DiscoveryToolSelection,
@@ -52,6 +51,7 @@ import {
   discoveryIntervalError,
   discoveryTasks,
   discoveryWorkerTools,
+  isDiscoveryPlanEditable,
   isNonNativeDiscoveryBackend,
   type DiscoveryApproval,
   type DiscoveryWorkerTools,
@@ -794,10 +794,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     return effect?.kind === 'discovery' ? effect : null;
   };
   const last = () => detail()?.task.runs[0];
-  const editablePlan = () => {
-    const status = detail()?.task.status;
-    return status === 'active' || status === 'paused';
-  };
+  const editablePlan = () => isDiscoveryPlanEditable(detail());
   const time = (at: number | null | undefined) => (at == null ? '—' : timeFormat.format(at));
   const outcome = (): MessageKey =>
     last()?.outcome === 'failed'
@@ -1045,13 +1042,12 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
               <Text style={{ ...captionTextStyle, color: C.secondary, flexShrink: 1 }}>
                 {tr('Discovery model')}: {modelLabel()}
               </Text>
-              <If
-                when={canEditDiscoveryModel(detail(), {
-                  stale: stale(),
-                  triggeringTaskId: triggering(),
-                })}
-              >
-                {action('Change discovery model', () => void edit(false, !detail()!.approved))}
+              <If when={editablePlan()}>
+                {action(
+                  'Change discovery model',
+                  () => void edit(false, !detail()!.approved),
+                  stale() || firing(),
+                )}
               </If>
             </View>
           </View>

@@ -20,7 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  canEditDiscoveryModel,
+  isDiscoveryPlanEditable,
   isNonNativeDiscoveryBackend,
   pickFallbackNativeModel,
 } from '../app/discoveryCore.ts';
@@ -91,30 +91,23 @@ test('pickFallbackNativeModel prefers ready defaultModel and falls back to first
   );
 });
 
-test('isNonNativeDiscoveryBackend detects external executors without flagging native models or empty backend', () => {
-  assert.equal(isNonNativeDiscoveryBackend({ kind: 'external' }), true);
+test('isNonNativeDiscoveryBackend matches AgentBackendPreference executor union without flagging native models', () => {
+  assert.equal(isNonNativeDiscoveryBackend({ kind: 'executor' }), true);
   assert.equal(isNonNativeDiscoveryBackend({ kind: 'model' }), false);
   assert.equal(isNonNativeDiscoveryBackend(null), false);
   assert.equal(isNonNativeDiscoveryBackend(undefined), false);
 });
 
-test('canEditDiscoveryModel allows active and paused plans only when idle and non-stale', () => {
-  assert.equal(canEditDiscoveryModel(makeDetail({ task: { status: 'active' } })), true);
-  assert.equal(canEditDiscoveryModel(makeDetail({ task: { status: 'paused' } })), true);
+test('isDiscoveryPlanEditable keeps active and paused plans mounted (including while pendingFire) and excludes terminal plans', () => {
+  assert.equal(isDiscoveryPlanEditable(makeDetail({ task: { status: 'active' } })), true);
+  assert.equal(isDiscoveryPlanEditable(makeDetail({ task: { status: 'paused' } })), true);
   assert.equal(
-    canEditDiscoveryModel(makeDetail({ approved: false, task: { status: 'paused' } })),
+    isDiscoveryPlanEditable(
+      makeDetail({ pendingFire: { id: 'fire-1', scheduledAt: 1 }, task: { status: 'active' } }),
+    ),
     true,
   );
-
-  // Non-editable states: completed, expired, pendingFire, triggering, stale, or missing.
-  assert.equal(canEditDiscoveryModel(makeDetail({ task: { status: 'completed' } })), false);
-  assert.equal(canEditDiscoveryModel(makeDetail({ task: { status: 'expired' } })), false);
-  assert.equal(
-    canEditDiscoveryModel(makeDetail({ pendingFire: { id: 'fire-1', scheduledAt: 1 } })),
-    false,
-  );
-  assert.equal(canEditDiscoveryModel(makeDetail(), { stale: true }), false);
-  assert.equal(canEditDiscoveryModel(makeDetail(), { triggeringTaskId: 'disc-1' }), false);
-  assert.equal(canEditDiscoveryModel(makeDetail(), { triggeringTaskId: 'other' }), true);
-  assert.equal(canEditDiscoveryModel(null), false);
+  assert.equal(isDiscoveryPlanEditable(makeDetail({ task: { status: 'completed' } })), false);
+  assert.equal(isDiscoveryPlanEditable(makeDetail({ task: { status: 'expired' } })), false);
+  assert.equal(isDiscoveryPlanEditable(null), false);
 });

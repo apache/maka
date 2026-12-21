@@ -4871,6 +4871,6 @@
   "Optional names or terms to guide recognition.": "Nomi o termini facoltativi per guidare il riconoscimento.",
   "Names, acronyms, or domain terms": "Nomi, acronimi o termini tecnici",
   "Enter an API key to enable dictation.": "Inserisci una chiave API per abilitare la dettatura.",
-  "Proactive discovery currently runs on native API model connections.": "La scoperta proattiva utilizza attualmente connessioni di modelli API nativi.",
-  "Add a native API model connection in Models settings to run discovery.": "Aggiungi una connessione di modello API nativo nelle impostazioni Modelli per eseguire la scoperta."
+  "Proactive discovery currently runs on native API model connections.": "Il rilevamento proattivo utilizza attualmente connessioni di modelli API nativi.",
+  "Add a native API model connection in Models settings to run discovery.": "Aggiungi una connessione di modello API nativo nelle impostazioni Modelli per eseguire il rilevamento proattivo."
 }
