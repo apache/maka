@@ -357,6 +357,7 @@ import { SideNotes } from '../../../../products/maka/workbench/app/SideQuestionC
 import {
   MessageEdit,
   MessageEditor,
+  RegenerateInFork,
   TurnRetry,
   type InlineEdit,
 } from '../../../../products/maka/workbench/app/MessageEdit';
@@ -569,22 +570,13 @@ type ConversationProps = {
   /** Real split-pane opener (never a replace-in-place fallback). */
   openBeside?(sessionId: string): void;
   besideSessionIds?(): readonly string[];
-  /**
-   * Edit and resend a user message, or regenerate a reply (desktop): fork before
-   * the turn with its text, which the fork sends when `send` is set.
-   */
-  edit?(
-    action: Extract<SessionAction, { kind: 'fork' }>,
-    text: string,
-    send: boolean,
-  ): Promise<boolean>;
+  regenerate?(action: Extract<SessionAction, { kind: 'fork' }>, text: string): Promise<boolean>;
   /** The message this conversation was opened to send, before `takePrefill` takes it. */
   firstMessage?(): {
     text: string;
     quotes?: readonly QuoteRef[];
     files?: readonly { name: string; bytes: number; image?: boolean }[];
   } | null;
-  /** Text for an empty draft once it loads, taken once (a fork made to edit or regenerate). */
   takePrefill?(available: boolean): {
     text: string;
     send: boolean;
@@ -704,15 +696,6 @@ export function Conversation(props: ConversationProps) {
         return openingUserMessage(turn, turnId, null);
     }
     return openingUserMessage(turn, turnId, historyWindow()?.before);
-  };
-  const opensTurn = (row: Row) => {
-    const first = loadedOpening(historyTurnKey(row));
-    return (
-      first !== null &&
-      first.position !== undefined &&
-      row.position !== undefined &&
-      sameHistoryRow(first.position, row.position)
-    );
   };
   const overlay = new TranscriptOverlay();
   const transient = signal(overlay.snapshot());
@@ -5766,35 +5749,23 @@ export function Conversation(props: ConversationProps) {
       return;
     void send(text, expectedBackend, false, delivery);
   };
-  const sendExternalPrompt = (
-    input: string | { text?: string; quotes?: QuoteRef[] },
-  ): ExternalPromptSendResult => {
-    const text = typeof input === 'string' ? input : (input.text ?? '');
-    const externalQuotes = (typeof input === 'string' ? [] : (input.quotes ?? [])).filter((q) =>
-      q.text.trim(),
-    );
-    if (!alive || pendingStop !== null || (!text.trim() && externalQuotes.length === 0))
-      return 'blocked';
-    if (externalQuotes.length > 16) {
-      notice.set(tr('Too many quotes'));
-      return 'reported';
-    }
-    if (sendBlock()) {
-      notice.set(
-        uiMessage(
-          'This message was not sent. Your draft is kept; check the status below before trying again.',
-        ),
-      );
-      return 'reported';
-    }
-    const delivery: 'steer' | 'queue' = 'steer';
-    if (modelLoading(delivery)) return 'blocked';
+  const submitExternalPrompt = (
+    text: string,
+    externalQuotes: QuoteRef[],
+  ): { kind: 'blocked' | 'reported'; reason: UiText } | null => {
+    if (!alive || (!text.trim() && externalQuotes.length === 0))
+      return { kind: 'blocked', reason: uiMessage('Could not send the message.') };
+    if (pendingStop !== null) return { kind: 'blocked', reason: uiMessage('Stopping…') };
+    if (externalQuotes.length > 16) return { kind: 'reported', reason: tr('Too many quotes') };
+    const block = sendBlock();
+    if (block) return { kind: 'reported', reason: block.message };
+    const delivery = 'steer';
+    if (modelLoading(delivery)) return { kind: 'blocked', reason: uiMessage('Loading models…') };
     let selected: ReturnType<typeof sendSelection>;
     try {
       selected = sendSelection(delivery, backend() ?? undefined);
     } catch (reason) {
-      report(reason, 'Could not send the message.');
-      return 'reported';
+      return { kind: 'reported', reason: errorText(reason, 'Could not send the message.') };
     }
     const savedComposerEdit: ComposerDraftEdit = {
       text: draft(),
@@ -5818,8 +5789,19 @@ export function Conversation(props: ConversationProps) {
     heldDraft = savedComposerEdit;
     holding = true;
     error.set('');
-    if (props.compact) list?.scrollToEnd({ animated: false });
     void freezeSend(frozen);
+    return null;
+  };
+  const sendExternalPrompt: ConversationHandle['sendExternalPrompt'] = (input) => {
+    const failure = submitExternalPrompt(
+      typeof input === 'string' ? input : (input.text ?? ''),
+      typeof input === 'string' ? [] : (input.quotes ?? []).filter((q) => q.text.trim()),
+    );
+    if (failure) {
+      if (failure.kind === 'reported') notice.set(failure.reason);
+      return failure.kind;
+    }
+    if (props.compact) list?.scrollToEnd({ animated: false });
     return 'sent';
   };
   const connected = () => transcriptStatus() === 'live' && !props.connectionLost();
@@ -8703,16 +8685,14 @@ export function Conversation(props: ConversationProps) {
                   comment={commentDraft}
                   side={sideActions}
                   extra={
-                    platform.idiom !== 'terminal' && props.edit ? (
-                      <MessageEdit
-                        regenerate
+                    platform.idiom !== 'terminal' && props.regenerate ? (
+                      <RegenerateInFork
                         menuOnly={props.compact}
                         row={() => loadedOpening(historyTurnKey(row()))}
                         sessionId={sessionId}
                         through={() => latestKnown}
                         menu={menu}
-                        opensTurn={() => true}
-                        edit={props.edit!}
+                        regenerate={props.regenerate!}
                       />
                     ) : undefined
                   }
@@ -8739,32 +8719,36 @@ export function Conversation(props: ConversationProps) {
                     )
               }
               editMessage={
-                platform.idiom !== 'terminal' && props.edit
+                platform.idiom !== 'terminal' && !props.side
                   ? (row, ownerKey, menu) => (
                       <MessageEdit
+                        archived={archived}
                         menuOnly={props.compact}
                         row={row}
                         ownerKey={ownerKey}
                         sessionId={sessionId}
                         through={() => latestKnown}
                         menu={menu}
-                        opensTurn={() => opensTurn(row())}
-                        edit={props.edit!}
-                        inline={rowState(initial.rowId).edit}
+                        inline={rowState(initial.rowId).edit!}
                       />
                     )
                   : undefined
               }
               messageEditor={
-                platform.idiom !== 'terminal' && props.edit
+                platform.idiom !== 'terminal' && !props.side
                   ? (row, ownerKey) => (
                       <MessageEditor
                         row={row}
                         ownerKey={ownerKey}
                         sessionId={sessionId}
                         through={() => latestKnown}
-                        opensTurn={() => opensTurn(row())}
-                        edit={props.edit!}
+                        correct={(text, quote) => {
+                          if (!props.visible()) return uiMessage('Could not send the message.');
+                          const failure = submitExternalPrompt(text, [quote]);
+                          if (failure) return failure.reason;
+                          ownHandle.jumpLatest(null);
+                          return null;
+                        }}
                         state={rowState(initial.rowId).edit!}
                       />
                     )
