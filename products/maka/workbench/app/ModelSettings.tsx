@@ -504,6 +504,7 @@ export function ModelSettings(props: {
   const title = () =>
     page()?.title() ?? (contributed() ? contributionTitle(contributed()!) : tr('Settings'));
   const action = () => page()?.action?.() ?? null;
+  const secondaryAction = () => page()?.secondaryAction?.() ?? null;
   const SETTINGS_NOTICE_TOAST_ID = 'settings.notice';
   let lastNotice = '';
   effect(() => {
@@ -817,6 +818,14 @@ export function ModelSettings(props: {
             >
               {title()}
             </Text>
+            <If when={secondaryAction()}>
+              <SettingsButton
+                label={secondaryAction()!.label}
+                tone="quiet"
+                disabled={operations.busy() || busy() || secondaryAction()!.disabled}
+                onPress={() => secondaryAction()?.run()}
+              />
+            </If>
             <If when={action()}>
               <SettingsButton
                 label={action()!.label}

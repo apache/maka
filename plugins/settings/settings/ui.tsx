@@ -74,6 +74,7 @@ import { McpSettings } from '../../../products/maka/workbench/app/McpSettings';
 import { createSkillSettings } from '../../../products/maka/workbench/app/skillSettingsState';
 import { createMcpSettings } from '../../../products/maka/workbench/app/mcpSettingsState';
 import { createConfigurationWorkspace } from '../../../products/maka/workbench/app/ConfigurationScope';
+import { createModelShareSettings } from '../../../products/maka/workbench/app/modelShareState';
 import {
   createModelSettings,
   type ModelSettingsSnapshot,
@@ -218,6 +219,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     },
     supportsDictation() ? dictationPreferences.enableForConnection : undefined,
   );
+  const modelShares = createModelShareSettings(host, operations, active('connections'), () => {
+    if (connections.page() === 'providers') connections.reset();
+  });
   const decisionModel = createDecisionModelSettings(
     host,
     operations,
@@ -306,6 +310,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       externalAgents.activate();
       decisionModel.activate();
       imageGeneration.activate();
+      modelShares.activate();
     },
     deactivate() {
       openNewConnection.set(false);
@@ -314,6 +319,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       externalAgents.deactivate();
       decisionModel.deactivate();
       imageGeneration.deactivate();
+      modelShares.deactivate();
     },
     navigation: () =>
       JSON.stringify([
@@ -332,6 +338,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       externalAgents.refresh();
       decisionModel.refresh();
       imageGeneration.refresh();
+      modelShares.refresh();
     },
   };
   const configurationWorkspace = createConfigurationWorkspace(operations);
@@ -752,6 +759,18 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                       : model?.label.trim() || model?.originalId || '';
                 }
               },
+              secondaryAction: () =>
+                !decisionModel.editing() &&
+                !externalAgents.editor() &&
+                connections.page() === 'connections' &&
+                (connections.connections().length > 0 ||
+                  externalAgents.runtimes().some((item) => item.enabled))
+                  ? {
+                      label: tr('Share models'),
+                      run: () => modelShares.openCreate(null, connections.connections().length > 0),
+                      disabled: connections.loading() || connections.openingProvider() !== null,
+                    }
+                  : null,
               action: () =>
                 !decisionModel.editing() &&
                 !externalAgents.editor() &&
@@ -790,6 +809,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 externalAgents={externalAgents}
                 decisionModel={decisionModel}
                 imageGeneration={imageGeneration}
+                modelShares={modelShares}
               />
             ),
           );
