@@ -43,7 +43,14 @@ import {
   type ViewRef,
   untracked,
 } from 'nsh';
-import { Input, MenuButton, NavPage, TextView, type MenuButtonItem } from 'nsh/base';
+import {
+  AlertDialog,
+  Input,
+  MenuButton,
+  NavPage,
+  TextView,
+  type MenuButtonItem,
+} from 'nsh/base';
 import { hasLiquidGlass, InputAccessoryView } from 'nsh/mobile';
 import { codeBlockOpen, Markdown } from '../../CodeBlockModal';
 import { pendingRequests } from '../../approvalDeck';
@@ -110,6 +117,7 @@ import { createTextCopy } from '../../copyText';
 import {
   markSessionRead,
   botChoices,
+  restartHostBot,
   scopedBots,
   watchSideQuestions,
   type ScopedSession,
@@ -699,6 +707,7 @@ export function ChatScreen(
   } & (
     | {
         mainChat?: ScopedSession;
+        onBotRestarted: (item: ScopedSession) => void;
         onFamily: (target: FamilyTarget) => void;
         onOpenProjectFiles: (item: ScopedSession) => void;
         onAskSideQuestion: (request: SideDraftRequest) => void;
@@ -717,6 +726,7 @@ export function ChatScreen(
           ) => void;
         };
         mainChat?: never;
+        onBotRestarted?: never;
         onFamily?: never;
         onOpenProjectFiles?: never;
         onAskSideQuestion?: never;
@@ -2379,6 +2389,52 @@ export function ChatScreen(
   const canBringBack = () => !!props.mainChat && side();
   const bringBackLabel = () => tr('Bring to Main Draft');
 
+  const restarting = signal(false);
+  const restartTarget = computed(() => {
+    const live = ctrl.observation()?.session;
+    if (!props.onBotRestarted || !live || live.archived || live.id !== sessionId) return;
+    const bot = scopedBots().find((entry) => entry.host.rootId === rootId);
+    if (bot?.outbox?.activeSessionId !== sessionId) return;
+    return {
+      rootId,
+      hostName: bot.host.hostName,
+      generation: bot.generation,
+      sessionId,
+      expectedRevision: live.revision,
+    };
+  });
+  const restartId = () => 'restart-bot:' + JSON.stringify(restartTarget());
+  const restartBot = async (id: string) => {
+    const target = restartTarget();
+    if (!target || restarting() || id !== restartId()) return;
+    const active = () => props.active() && !props.covered && generation() === target.generation;
+    const current = () => active() && id === restartId();
+    restarting.set(true);
+    try {
+      const { action } = await AlertDialog.show({
+        title: tr('Start Baka over?'),
+        description:
+          target.hostName +
+          '\n\n' +
+          tr(
+            'This opens a new Baka. The current Baka and its sub-conversations are archived. Its checklist and scheduled tasks are not carried over.',
+          ),
+        actions: [
+          { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+          { id: 'restart', label: tr('Start over'), role: 'destructive' },
+        ],
+      });
+      if (action !== 'restart' || !active()) return;
+      if (!current()) return showToast(tr('Refresh and try again.'));
+      const next = await restartHostBot(target, current);
+      if (active()) props.onBotRestarted?.(next);
+    } catch (cause) {
+      if (props.active()) showToast(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      restarting.set(false);
+    }
+  };
+
   // NSH assigns new UIKit action IDs when this binding is replaced.
   const navigationMenu = computed(
     (): MenuButtonItem[] => {
@@ -2462,6 +2518,17 @@ export function ChatScreen(
         },
         { id: 'refresh', label: tr('Refresh'), icon: 'arrow.clockwise' },
         ...(actions ? [actions.stop] : []),
+        ...(restartTarget()
+          ? [
+              {
+                id: restartId(),
+                label: restarting() ? tr('Starting over…') : tr('Start Baka over'),
+                icon: 'arrow.counterclockwise',
+                destructive: true,
+                disabled: restarting(),
+              },
+            ]
+          : []),
       ];
     },
     { equals: (left, right) => JSON.stringify(left) === JSON.stringify(right) },
@@ -2480,6 +2547,7 @@ export function ChatScreen(
       return;
     }
     if (id === 'select-messages') return startSelecting();
+    if (id.startsWith('restart-bot:')) return void restartBot(id);
     closeSearch();
     switch (id) {
       case 'files':
