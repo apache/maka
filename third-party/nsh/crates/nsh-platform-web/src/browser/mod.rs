@@ -67,6 +67,23 @@ struct Runtime {
     wake: RefCell<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     fonts: RefCell<Vec<String>>,
     options: RefCell<(Option<String>, Option<String>)>,
+    call_depth: std::cell::Cell<u32>,
+}
+struct CallDepth<'a>(&'a Runtime);
+impl<'a> CallDepth<'a> {
+    fn enter(runtime: &'a Runtime) -> Self {
+        runtime.call_depth.set(runtime.call_depth.get() + 1);
+        Self(runtime)
+    }
+}
+impl Drop for CallDepth<'_> {
+    fn drop(&mut self) {
+        let depth = self.0.call_depth.get().saturating_sub(1);
+        self.0.call_depth.set(depth);
+        if depth == 0 && !self.0.bindings.stopped.get() {
+            self.0.dom.flush_releases();
+        }
+    }
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -93,6 +110,7 @@ impl Default for Runtime {
             wake: RefCell::default(),
             fonts: RefCell::default(),
             options: RefCell::default(),
+            call_depth: std::cell::Cell::new(0),
             bindings,
         }
     }
@@ -128,7 +146,7 @@ impl Runtime {
             800..=807 => self.resources.call(op, args),
             900..=906 => self.standard.call(op, args),
             700..=702 => self.gestures.call(&self.bindings, op, args),
-            313..=315 => self.dom.call(op, args),
+            313..=317 => self.dom.call(op, args),
             600..=606 => canvas::call(&self.bindings, op, args),
             500..=507 => self.animation.call(&self.bindings, op, args),
             450..=451 => keymap::call(&self.bindings, op, args),
@@ -185,6 +203,7 @@ impl Runtime {
                         .cloned()
                         .chain(crate::fs_registry())
                         .chain(crate::audio_registry())
+                        .chain(crate::media_session_registry())
                         .collect();
                     self.modules.describe(&fallback)
                 } else {
@@ -477,6 +496,7 @@ pub(crate) extern "C" fn nsh_browser_initialize() {
     #[cfg(feature = "browser-tests")]
     {
         crate::nsh_feature_audio();
+        crate::nsh_feature_media_session();
         REACTIVE.with(|slot| {
             slot.borrow()
                 .as_ref()
@@ -489,6 +509,7 @@ pub(crate) extern "C" fn nsh_browser_initialize() {
                         .cloned()
                         .chain(crate::fs_registry())
                         .chain(crate::audio_registry())
+                        .chain(crate::media_session_registry())
                         .chain([fixtures::registry()]),
                 );
         });
@@ -558,16 +579,52 @@ pub(crate) extern "C" fn nsh_browser_call(op: u32, args: u32) -> u32 {
     let runtime = REACTIVE.with(|slot| slot.borrow().clone());
     let result = runtime
         .ok_or_else(|| nsh_core::element::PropError("the app was disposed".into()))
-        .and_then(|runtime| runtime.call(op, &Value::borrowed(args)));
+        .and_then(|runtime| {
+            let _depth = CallDepth::enter(&runtime);
+            runtime.call(op, &Value::borrowed(args))
+        });
     match result {
-        Ok(value) => {
-            if values::invoke(45, 0, 0, 0, 0.0) != 0.0 {
-                drop(value);
-                EXCEPTION
-            } else {
-                value.into_raw()
-            }
+        Ok(value) => value.into_raw(),
+        Err(error) => {
+            values::invoke(31, 0, error.0.as_ptr() as u32, error.0.len() as u32, 0.0);
+            EXCEPTION
         }
+    }
+}
+
+/// Direct signal/memo read passing `(id, generation)` as register arguments
+/// instead of boxing a JS handle array across the value bridge.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_read(id: u32, generation: u32) -> u32 {
+    let runtime = REACTIVE.with(|slot| slot.borrow().clone());
+    let result = runtime
+        .ok_or_else(|| nsh_core::element::PropError("the app was disposed".into()))
+        .and_then(|runtime| {
+            let _depth = CallDepth::enter(&runtime);
+            runtime.reactive.read_direct(id, generation)
+        });
+    match result {
+        Ok(value) => value.into_raw(),
+        Err(error) => {
+            values::invoke(31, 0, error.0.as_ptr() as u32, error.0.len() as u32, 0.0);
+            EXCEPTION
+        }
+    }
+}
+
+/// Direct signal write taking ownership of the value handle `value`.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_write(id: u32, generation: u32, value: u32) -> u32 {
+    let value = Value(value);
+    let runtime = REACTIVE.with(|slot| slot.borrow().clone());
+    let result = runtime
+        .ok_or_else(|| nsh_core::element::PropError("the app was disposed".into()))
+        .and_then(|runtime| {
+            let _depth = CallDepth::enter(&runtime);
+            runtime.reactive.write_direct(id, generation, value)
+        });
+    match result {
+        Ok(()) => 0,
         Err(error) => {
             values::invoke(31, 0, error.0.as_ptr() as u32, error.0.len() as u32, 0.0);
             EXCEPTION

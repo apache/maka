@@ -868,6 +868,8 @@
 				case "base64":
 				case "ucs2":
 				case "ucs-2":
+				case "utf16be":
+				case "utf-16be":
 				case "utf16le":
 				case "utf-16le": return true;
 				default: return false;
@@ -913,7 +915,9 @@
 				case "ucs2":
 				case "ucs-2":
 				case "utf16le":
-				case "utf-16le": return len * 2;
+				case "utf-16le":
+				case "utf16be":
+				case "utf-16be": return len * 2;
 				case "hex": return len >>> 1;
 				case "base64": return base64ToBytes(string).length;
 				default:
@@ -945,6 +949,8 @@
 				case "ucs-2":
 				case "utf16le":
 				case "utf-16le": return utf16leSlice(this, start, end);
+				case "utf16be":
+				case "utf-16be": return new TextDecoder("utf-16be", { ignoreBOM: true }).decode(this.subarray(start, end));
 				default:
 					if (loweredCase) throw new TypeError("Unknown encoding: " + encoding);
 					encoding = (encoding + "").toLowerCase();
@@ -1070,7 +1076,7 @@
 			let valLength = val.length;
 			if (encoding !== void 0) {
 				encoding = String(encoding).toLowerCase();
-				if (encoding === "ucs2" || encoding === "ucs-2" || encoding === "utf16le" || encoding === "utf-16le") {
+				if (encoding === "ucs2" || encoding === "ucs-2" || encoding === "utf16be" || encoding === "utf-16be" || encoding === "utf16le" || encoding === "utf-16le") {
 					if (arr.length < 2 || val.length < 2) return -1;
 					indexSize = 2;
 					arrLength /= 2;
@@ -1142,7 +1148,7 @@
 			return blitBuffer(base64ToBytes(string), buf, offset, length);
 		}
 		function ucs2Write(buf, string, offset, length) {
-			return blitBuffer(utf16leToBytes(string, buf.length - offset), buf, offset, length);
+			return blitBuffer(utf16ToBytes(string, buf.length - offset), buf, offset, length);
 		}
 		Buffer.prototype.write = function write(string, offset, length, encoding) {
 			if (offset === void 0) {
@@ -1180,6 +1186,8 @@
 				case "ucs-2":
 				case "utf16le":
 				case "utf-16le": return ucs2Write(this, string, offset, length);
+				case "utf16be":
+				case "utf-16be": return blitBuffer(utf16ToBytes(string, this.length - offset, true), this, offset, length);
 				default:
 					if (loweredCase) throw new TypeError("Unknown encoding: " + encoding);
 					encoding = ("" + encoding).toLowerCase();
@@ -1889,7 +1897,7 @@
 			for (let i = 0; i < str.length; ++i) byteArray.push(str.charCodeAt(i) & 255);
 			return byteArray;
 		}
-		function utf16leToBytes(str, units) {
+		function utf16ToBytes(str, units, bigEndian = false) {
 			let c, hi, lo;
 			const byteArray = [];
 			for (let i = 0; i < str.length; ++i) {
@@ -1897,8 +1905,8 @@
 				c = str.charCodeAt(i);
 				hi = c >> 8;
 				lo = c % 256;
-				byteArray.push(lo);
-				byteArray.push(hi);
+				byteArray.push(bigEndian ? hi : lo);
+				byteArray.push(bigEndian ? lo : hi);
 			}
 			return byteArray;
 		}
@@ -1943,6 +1951,24 @@
 	const { Buffer: Buffer$1 } = buffer_exports;
 	const bytes = (value, encoding) => typeof value === "string" ? Buffer$1.from(value, encoding) : Buffer$1.from(new Uint8Array(value.buffer ?? value, value.byteOffset ?? 0, value.byteLength));
 	function createStandard(invoke, live) {
+		const helpers = {
+			atob: globalThis.atob.bind(globalThis),
+			btoa: globalThis.btoa.bind(globalThis),
+			constants: {
+				MAX_LENGTH: kMaxLength,
+				MAX_STRING_LENGTH: 2 ** 29 - 24
+			}
+		};
+		const bufferModule = {
+			...buffer_exports,
+			...helpers,
+			Blob,
+			File,
+			default: {
+				...buffer,
+				...helpers
+			}
+		};
 		const nativeCrypto = globalThis.crypto;
 		const finalizers = new FinalizationRegistry((id) => {
 			if (live()) invoke(905, [id]);
@@ -2002,7 +2028,7 @@
 		const crypto = {
 			createHash: (name) => hash(name),
 			createHmac: (name, key) => hash(name, bytes(key)),
-			randomUUID: () => nativeCrypto.randomUUID ? nativeCrypto.randomUUID() : randomUUID(),
+			randomUUID: nativeCrypto.randomUUID?.bind(nativeCrypto) ?? randomUUID,
 			getRandomValues: (target) => nativeCrypto.getRandomValues(target),
 			randomBytes(n, cb) {
 				const result = () => randomFillSync(Buffer$1.alloc(size(n)));
@@ -2105,7 +2131,17 @@
 			URLSearchParams,
 			domainToASCII: (value) => invoke(902, ["domainToASCII", String(value)]),
 			domainToUnicode: (value) => invoke(902, ["domainToUnicode", String(value)]),
-			fileURLToPath: (value) => String(value).replace(/^(?:file:\/\/)+/, ""),
+			fileURLToPath(value) {
+				const parsed = new URL(String(value));
+				if (parsed.protocol !== "file:") throw new TypeError("The URL must be of scheme file");
+				if (parsed.hostname) throw new TypeError("File URL host must be \"localhost\" or empty on this platform");
+				if (/%2f/i.test(parsed.pathname)) throw new TypeError("File URL path must not include encoded / characters");
+				try {
+					return decodeURIComponent(parsed.pathname);
+				} catch {
+					throw new TypeError("URI malformed");
+				}
+			},
 			pathToFileURL(value) {
 				if (typeof value !== "string") throw new TypeError("path must be a string");
 				const result = new URL("file:///");
@@ -2138,11 +2174,7 @@
 				...path_default,
 				default: path_default
 			}],
-			["buffer", {
-				...buffer_exports,
-				Blob,
-				File
-			}],
+			["buffer", bufferModule],
 			["crypto", {
 				...crypto,
 				default: crypto
@@ -2168,12 +2200,17 @@
 		const finalizers = new FinalizationRegistry((id) => {
 			if (live()) invoke(807, [id]);
 		});
-		return function resource(source, fetcher, options) {
+		function resource(source, fetcher, options) {
 			const sourced = typeof fetcher === "function";
 			if (!sourced) {
 				options = fetcher;
 				fetcher = source;
 			}
+			return make(sourced, source, fetcher, options, false);
+		}
+		resource.tracked = (fetcher, options) => make(false, void 0, fetcher, options, true);
+		return resource;
+		function make(sourced, source, fetcher, options, tracked) {
 			if (typeof fetcher !== "function") throw new TypeError("resource: the fetcher is not a function");
 			const initial = options != null && "initialValue" in Object(options);
 			const id = invoke(800, [initial]);
@@ -2183,6 +2220,13 @@
 			finalizers.register(read, id);
 			let refetching = false;
 			let controller;
+			let release = initial ? void 0 : reactive.holdLoading?.();
+			const letGo = () => {
+				const r = release;
+				release = void 0;
+				r?.();
+			};
+			if (release) reactive.cleanup(letGo);
 			const settle = (run, ok, result) => {
 				if (!live()) return;
 				const next = invoke(ok ? 804 : 805, [id, run]);
@@ -2193,6 +2237,7 @@
 					error.set(ok ? void 0 : result);
 					state.set(next);
 				});
+				letGo();
 				wake();
 			};
 			Object.assign(read, {
@@ -2210,6 +2255,7 @@
 						error.set(void 0);
 						state.set(status);
 					});
+					letGo();
 					return next;
 				}
 			});
@@ -2221,31 +2267,41 @@
 					invoke(803, [id]);
 					controller?.abort();
 				});
-				reactive.untracked(() => {
+				const begin = reactive.untracked(() => {
 					const refreshing = refetching;
 					refetching = false;
 					if (sourced && (key === void 0 || key === null || key === false)) {
 						state.set(invoke(802, [id]));
+						letGo();
 						return;
 					}
 					const [run, status] = invoke(801, [id]);
 					controller = new AbortController();
 					state.set(status);
-					try {
-						const info = {
+					return {
+						run,
+						info: {
 							signal: controller.signal,
 							refetching: refreshing
-						};
-						const result = sourced ? fetcher(key, info) : fetcher(info);
-						if (typeof (result != null && (typeof result === "object" || typeof result === "function") ? result.then : null) === "function") Promise.resolve(result).then((value) => settle(run, true, value), (error) => settle(run, false, error));
-						else settle(run, true, result);
-					} catch (error) {
-						settle(run, false, error);
-					}
+						}
+					};
+				});
+				if (!begin) return;
+				const { run, info } = begin;
+				let result;
+				try {
+					result = tracked ? fetcher(info) : reactive.untracked(() => sourced ? fetcher(key, info) : fetcher(info));
+				} catch (error) {
+					reactive.untracked(() => settle(run, false, error));
+					return;
+				}
+				reactive.untracked(() => {
+					if (typeof (result != null && (typeof result === "object" || typeof result === "function") ? result.then : null) === "function") Promise.resolve(result).then((value) => settle(run, true, value), (error) => settle(run, false, error));
+					else settle(run, true, result);
 				});
 			});
 			return read;
-		};
+		}
 	}
 
 //#endregion
@@ -2405,9 +2461,25 @@
 						const [at, removed, inserted] = splice;
 						const tail = at + removed, shift = inserted - removed;
 						reactive.untracked(() => {
-							for (const cell of state.cells.values()) {
+							let kept;
+							const keyOf = (item, i) => {
+								if (typeof props.keyExtractor !== "function") return item;
+								try {
+									return props.keyExtractor(item, i);
+								} catch {
+									return {};
+								}
+							};
+							for (const [slotId, cell] of state.cells) {
 								const i = cell.index();
 								if (i >= tail) cell.index.set(i + shift);
+								else if (i >= at && i >= nextLen && inserted > 0 && oldIsArray && nextIsArray) {
+									kept ??= new Set(next.slice(at, at + inserted).map((item, j) => keyOf(item, at + j)));
+									if (kept.has(keyOf(old[i], i))) {
+										state.cells.delete(slotId);
+										remove(node, cell);
+									}
+								}
 							}
 						});
 					}
@@ -2696,7 +2768,10 @@
 			this.memos = /* @__PURE__ */ new WeakSet();
 			this.mirrors = /* @__PURE__ */ new WeakMap();
 			this.depth = 0;
-			this.weakened = false;
+			this.escapable = /* @__PURE__ */ new Map();
+			this.dirty = false;
+			this.pendingStrong = 0;
+			this.releaseNode = null;
 			this.collectTimer = 0;
 			this.lastCollect = 0;
 			this.lastCollectCost = 0;
@@ -2722,12 +2797,16 @@
 				}
 				symbol.refs++;
 			}
+			const object = typeof value === "object" && value !== null || typeof value === "function";
+			if (object) this.pendingStrong++;
 			this.slots[index] = {
 				value,
 				refs: 1,
 				generation,
 				symbol,
-				node: this.nodeIds.get(value) ?? 0
+				node: this.nodeIds.get(value) ?? 0,
+				fresh: true,
+				object
 			};
 			return (generation << INDEX_BITS | index) >>> 0;
 		}
@@ -2744,10 +2823,10 @@
 			if (slot.weak && value === void 0) throw new ReferenceError("a browser value was collected");
 			return value;
 		}
-		boundary(body, trace) {
+		boundary(body, trace, mayMutateClasses = true) {
 			if (this.closed) return body();
 			const outer = this.depth++ === 0;
-			if (outer) this.promote();
+			if (mayMutateClasses && this.classPeers.size) this.dirty = true;
 			try {
 				return body();
 			} finally {
@@ -2761,17 +2840,23 @@
 				}
 			}
 		}
-		promote() {
-			if (!this.weakened) return;
-			this.weakened = false;
-			for (const slot of this.slots) if (slot?.refs > 0 && slot.weak) slot.value = slot.weak.deref();
+		promoteInstance(id) {
+			const slots = this.escapable.get(id);
+			if (!slots) return;
+			this.escapable.delete(id);
+			for (const slot of slots) if (slot.refs > 0 && slot.weak) {
+				const value = slot.weak.deref();
+				if (value !== void 0) slot.value = value;
+				slot.weak = void 0;
+				this.dirty = true;
+			}
 		}
 		collectDelay(now) {
 			return Math.max(0, this.lastCollect + Math.max(COLLECT_MS, COLLECT_COST_RATIO * this.lastCollectCost) - now);
 		}
 		schedule(trace) {
 			this.trace ??= trace;
-			if (this.collectTimer) return;
+			if (this.collectTimer || !this.dirty && this.pendingStrong === 0 && !this.resting.length) return;
 			const wait = this.collectDelay(pageNow());
 			this.collectTimer = collectLater(() => {
 				this.collectTimer = 0;
@@ -2785,33 +2870,53 @@
 		}
 		collect(trace) {
 			this.lastCollect = pageNow();
+			this.dirty = false;
+			this.pendingStrong = 0;
+			this.escapable.clear();
 			this.depth++;
 			try {
-				this.promote();
 				this.edges = [];
 				trace();
-				const mirrors = /* @__PURE__ */ new WeakMap(), counts = /* @__PURE__ */ new Map();
+				const mirrors = /* @__PURE__ */ new WeakMap(), counts = /* @__PURE__ */ new Map(), classEdges = /* @__PURE__ */ new Map();
 				for (const [kind, owner, generation, id] of this.edges) {
 					const peer = (kind === 0 ? this.classPeers.get(owner) : kind === 2 ? this.nodes.get(owner) : this.accessors.get(this.accessorKey(owner, generation)))?.deref();
 					if (!peer) continue;
 					const slot = this.slot(id);
-					if (slot.refs === Infinity || slot.weak && slot.value === void 0) continue;
-					const value = slot.value;
+					if (slot.refs === Infinity) continue;
+					const value = slot.weak ? slot.weak.deref() : slot.value;
+					if (value === void 0) continue;
 					if ((typeof value !== "object" || value === null) && typeof value !== "function") continue;
 					let held = mirrors.get(peer);
 					if (!held) mirrors.set(peer, held = []);
 					held.push(value);
 					counts.set(id, (counts.get(id) ?? 0) + 1);
+					if (kind === 0) {
+						let peers = classEdges.get(id);
+						if (!peers) classEdges.set(id, peers = []);
+						peers.push(owner);
+					}
 				}
 				for (let i = 4; i < this.slots.length; i++) {
 					const slot = this.slots[i];
 					if (!slot || !slot.refs) continue;
+					slot.fresh = false;
 					const id = (slot.generation << INDEX_BITS | i) >>> 0;
-					if (slot.value !== void 0 && counts.get(id) === slot.refs) {
-						slot.weak = new WeakRef(slot.value);
-						slot.value = void 0;
-						this.weakened = true;
-					} else if (slot.value !== void 0) slot.weak = void 0;
+					if (counts.get(id) === slot.refs) {
+						if (!slot.weak && slot.value !== void 0) {
+							slot.weak = new WeakRef(slot.value);
+							slot.value = void 0;
+						}
+						const peers = classEdges.get(id);
+						if (slot.weak && peers) for (const owner of peers) {
+							let list = this.escapable.get(owner);
+							if (!list) this.escapable.set(owner, list = []);
+							list.push(slot);
+						}
+					} else if (slot.weak) {
+						const value = slot.weak.deref();
+						if (value !== void 0) slot.value = value;
+						slot.weak = void 0;
+					}
 				}
 				this.mirrors = mirrors;
 				this.edges = null;
@@ -2825,22 +2930,46 @@
 			}
 		}
 		reconcile() {
+			this.dirty = true;
 			if (this.trace && !this.closed) this.schedule(this.trace);
 		}
 		bind(wasm) {
 			this.trace = () => wasm.nsh_browser_trace();
-			return Object.fromEntries(Object.entries(wasm).map(([name, value]) => [name, typeof value === "function" && name !== "nsh_browser_trace" ? (...args) => this.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value]));
+			this.attachReactive(wasm, this.trace);
+			return Object.fromEntries(Object.entries(wasm).map(([name, value]) => [name, typeof value === "function" && name !== "nsh_browser_trace" ? (...args) => this.boundary(() => value(...args), () => wasm.nsh_browser_trace(), name !== "nsh_browser_read" && name !== "nsh_browser_write") : value]));
+		}
+		attachReactive(wasm, trace) {
+			if (typeof wasm.nsh_browser_read === "function") this.readSignal = (id, gen) => this.boundary(() => this.result(wasm.nsh_browser_read(id, gen)), trace, false);
+			if (typeof wasm.nsh_browser_write === "function") this.writeSignal = (id, gen, value) => this.boundary(() => {
+				const vid = this.put(value);
+				this.ok(wasm.nsh_browser_write(id, gen, vid));
+				return value;
+			}, trace, false);
 		}
 		retain(id) {
 			id >>>= 0;
-			this.slot(id).refs++;
+			const slot = this.slot(id);
+			slot.refs++;
+			if (slot.weak) {
+				const value = slot.weak.deref();
+				if (value !== void 0) slot.value = value;
+				slot.weak = void 0;
+				this.dirty = true;
+			}
 			return id;
 		}
 		release(id) {
 			id >>>= 0;
 			if (this.closed || id < 4) return;
 			const slot = this.slot(id);
-			if (--slot.refs !== 0) return;
+			if (--slot.refs !== 0) {
+				if (!slot.fresh && slot.object) this.dirty = true;
+				return;
+			}
+			if (slot.fresh) {
+				slot.fresh = false;
+				if (slot.object) this.pendingStrong--;
+			} else if (slot.object) this.dirty = true;
 			if (slot.symbol && --slot.symbol.refs === 0) this.symbols.delete(slot.value);
 			slot.symbol = void 0;
 			slot.value = void 0;
@@ -2851,6 +2980,7 @@
 			} else {
 				slot.generation = 0;
 				this.resting.push(id & INDEX_MASK);
+				this.dirty = true;
 			}
 		}
 		with(values, body) {
@@ -2862,8 +2992,12 @@
 				for (let i = ids.length - 1; i >= 0; i--) this.release(ids[i]);
 			}
 		}
+		ok(id) {
+			if (id >>> 0 === 4294967295 || this.hasError) this.result(EXCEPTION);
+		}
 		result(id) {
-			if (id >>> 0 === 4294967295) {
+			if (id >>> 0 === 4294967295 || this.hasError) {
+				if (id >>> 0 !== 4294967295) this.release(id);
 				const error = this.error, pending = this.hasError;
 				this.error = null;
 				this.hasError = false;
@@ -2886,6 +3020,10 @@
 			this.nodes.clear();
 			this.classPeers.clear();
 			this.accessors.clear();
+			this.escapable.clear();
+			this.dirty = false;
+			this.pendingStrong = 0;
+			this.releaseNode = null;
 			this.mirrors = /* @__PURE__ */ new WeakMap();
 			this.nodeIds = /* @__PURE__ */ new WeakMap();
 			this.instances = /* @__PURE__ */ new WeakMap();
@@ -2908,6 +3046,42 @@
 			const text = (ptr, length) => decoder.decode(bytes(ptr, length));
 			let scratch = /* @__PURE__ */ new Uint8Array(1024), view = new DataView(scratch.buffer);
 			let packed = -1, packedMode = 0, packedLength = 0, packing = false;
+			let jsonHandle = -1, jsonBytes = null, jsonEncoding = false;
+			const jsonString = (s) => JSON.stringify(s.isWellFormed ? s.isWellFormed() ? s : s.toWellFormed() : decoder.decode(encoder.encode(s)));
+			const encodeJson = (root, maxDepth, maxEntries) => {
+				let entries = 0;
+				const tooBig = () => /* @__PURE__ */ new RangeError(`a native component value is nested deeper than ${maxDepth} or has more than ${maxEntries} entries`);
+				const visit = (v, depth) => {
+					if (depth > maxDepth) throw tooBig();
+					const t = typeof v;
+					if (t === "boolean") return v ? "true" : "false";
+					if (t === "number") return Number.isFinite(v) ? String(v) : "null";
+					if (t === "string") return jsonString(v);
+					if (v === null || t !== "object") return "null";
+					if (Array.isArray(v)) {
+						const len = v.length;
+						if (len > maxEntries - entries) throw tooBig();
+						entries += len;
+						if (len === 0) return "[]";
+						const parts = new Array(len);
+						for (let i = 0; i < len; i++) parts[i] = visit(v[i], depth + 1);
+						return `[${parts.join(",")}]`;
+					}
+					const keys = Object.keys(v);
+					const len = keys.length;
+					if (len > maxEntries - entries) throw tooBig();
+					entries += len;
+					if (len === 0) return "{}";
+					const parts = [];
+					for (let i = 0; i < len; i++) {
+						const k = keys[i], item = v[k], it = typeof item;
+						if (it === "undefined" || it === "function" || it === "symbol") continue;
+						parts.push(`${jsonString(k)}:${visit(item, depth + 1)}`);
+					}
+					return `{${parts.join(",")}}`;
+				};
+				return encoder.encode(visit(root, 0));
+			};
 			const room = (n) => {
 				if (scratch.length >= n) return;
 				const next = new Uint8Array(Math.max(n, scratch.length * 2));
@@ -3037,7 +3211,11 @@
 							return this.put(error);
 						}
 						case 28: return this.put(this.wrap(a, b));
-						case 29: return this.instances.get(this.get(a)) ?? 0;
+						case 29: {
+							const id = this.instances.get(this.get(a)) ?? 0;
+							if (id) this.promoteInstance(id);
+							return id;
+						}
 						case 48: return this.put(this.makeFunction(a));
 						case 31:
 							if (!this.hasError) {
@@ -3145,6 +3323,35 @@
 							const slot = this.slot(a);
 							return Number(!slot.weak || slot.weak.deref() !== void 0);
 						}
+						case 53: return this.put(JSON.parse(text(b, c)));
+						case 54: {
+							const v = this.get(a);
+							const outer = jsonEncoding ? [jsonHandle, jsonBytes] : null;
+							if (outer) {
+								jsonHandle = -1;
+								jsonBytes = null;
+							}
+							try {
+								if (jsonHandle !== a || jsonBytes === null) {
+									jsonHandle = -1;
+									jsonEncoding = true;
+									jsonBytes = encodeJson(v, 64, number);
+									jsonHandle = a;
+								}
+								const len = jsonBytes.byteLength;
+								if (len > c) return -len;
+								bytes(b, len).set(jsonBytes);
+								jsonHandle = -1;
+								jsonBytes = null;
+								return len;
+							} finally {
+								jsonEncoding = !!outer;
+								if (outer) [jsonHandle, jsonBytes] = outer;
+							}
+						}
+						case 55:
+							this.releaseNode?.(a);
+							return 0;
 						default: throw new Error(`unknown browser value operation ${op}`);
 					}
 				} catch (error) {
@@ -3199,15 +3406,24 @@
 			if (live()) call(114, handle);
 		});
 		const accessor = (handle) => {
-			const read = () => call(101, handle);
+			const [id, gen] = handle;
+			const read = values?.readSignal ? () => {
+				if (!live()) throw new Error("the app was disposed");
+				return values.readSignal(id, gen);
+			} : () => call(101, handle);
 			finalizers.register(read, handle);
-			values?.accessors.set(values.accessorKey(handle[0], handle[1]), new WeakRef(read));
+			values?.accessors.set(values.accessorKey(id, gen), new WeakRef(read));
 			values?.reconcile();
 			return read;
 		};
 		if (values) values.rustSignal = (handle) => {
-			const read = accessor(handle), key = values.accessorKey(handle[0], handle[1]);
-			return [read, (value) => {
+			const [id, gen] = handle;
+			const read = accessor(handle), key = values.accessorKey(id, gen);
+			return [read, values.writeSignal ? (value) => {
+				if (!live() || !values.accessors.get(key)?.deref()) return false;
+				values.writeSignal(id, gen, value);
+				return true;
+			} : (value) => {
 				if (!live() || !values.accessors.get(key)?.deref()) return false;
 				call(102, handle, value);
 				return true;
@@ -3215,9 +3431,13 @@
 		};
 		const signal = (value, options) => {
 			const handle = call(100, value, options?.equals);
+			const [id, gen] = handle;
 			const read = accessor(handle);
 			values?.signals.add(read);
-			read.set = (value) => {
+			read.set = values?.writeSignal ? (value) => {
+				if (!live()) throw new Error("the app was disposed");
+				return values.writeSignal(id, gen, value);
+			} : (value) => {
 				return call(102, handle, value);
 			};
 			read.update = (update) => untracked(() => read.set(update(read())));
@@ -3279,6 +3499,67 @@
 				});
 			});
 		};
+		const linkedSignal = (fn, options) => {
+			if (typeof fn !== "function") throw new TypeError("linkedSignal: fn is not a function");
+			let runs = 0;
+			const source = computed(() => ({
+				value: fn(),
+				run: ++runs
+			}));
+			const local = signal(void 0, { equals: false });
+			const value = computed(() => {
+				const s = source(), l = local();
+				return l !== void 0 && l.run === s.run ? l.value : s.value;
+			}, options);
+			const read = () => value();
+			const set = (next) => {
+				local.set({
+					value: next,
+					run: untracked(source).run
+				});
+			};
+			Object.defineProperties(read, {
+				set: { value: set },
+				update: { value: (f) => set(f(untracked(value))) }
+			});
+			return read;
+		};
+		const loadingKey = {};
+		const Loading = (props) => {
+			const count = signal(0);
+			const view = computed(() => {
+				call(113, loadingKey, count);
+				return untracked(() => memoize(props.children));
+			});
+			untracked(view);
+			let shown = false, fallback, made = false;
+			return computed(() => {
+				if (!shown) {
+					if (count() > 0) return untracked(() => {
+						if (!made) {
+							made = true;
+							const f = props.fallback;
+							fallback = typeof f === "function" ? f() : f;
+						}
+						return fallback;
+					});
+					shown = true;
+				}
+				return view;
+			});
+		};
+		const holdLoading = () => {
+			const count = call(112, loadingKey, void 0);
+			if (!count) return void 0;
+			untracked(() => count.set(count() + 1));
+			let held = true;
+			return () => {
+				if (held && live()) {
+					held = false;
+					untracked(() => count.set(Math.max(0, count() - 1)));
+				}
+			};
+		};
 		const split = (props, ...groups) => {
 			const used = /* @__PURE__ */ new Set();
 			const picks = groups.map((keys) => {
@@ -3299,7 +3580,7 @@
 			});
 			return [...picks, rest];
 		};
-		return {
+		const api = {
 			signal,
 			computed,
 			effect,
@@ -3313,8 +3594,12 @@
 			runWithOwner,
 			renderEffect,
 			ErrorBoundary,
-			protect
+			protect,
+			linkedSignal,
+			Loading
 		};
+		Object.defineProperty(api, "holdLoading", { value: holdLoading });
+		return api;
 	}
 
 //#endregion
@@ -3464,11 +3749,14 @@
 							return call(201, [spec.id], this, args, spec.promise);
 						};
 						Object.defineProperty(fn, "name", { value: spec.name });
-						Object.defineProperty(object, spec.name, spec.getter ? {
-							get: fn,
-							enumerable: true,
-							configurable: true
-						} : {
+						if (spec.getter || spec.setter) {
+							const descriptor = Object.getOwnPropertyDescriptor(object, spec.name) ?? {
+								enumerable: true,
+								configurable: true
+							};
+							descriptor[spec.getter ? "get" : "set"] = fn;
+							Object.defineProperty(object, spec.name, descriptor);
+						} else Object.defineProperty(object, spec.name, {
 							value: fn,
 							writable: true,
 							enumerable: true,
@@ -3527,8 +3815,10 @@
 		"desktop",
 		"web"
 	]);
+	const FOLLOWED = /* @__PURE__ */ new Set(["tooltip", "dragPreview"]);
 	function createDom(invoke, values, reactive, live, wake) {
 		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), heldProps = /* @__PURE__ */ new WeakMap(), platformKeys = /* @__PURE__ */ new WeakMap();
+		const ownedNodes = /* @__PURE__ */ new Map();
 		let touches, measure, hot, platform, base;
 		const prototype = Object.create(null);
 		for (const name of [
@@ -3613,20 +3903,47 @@
 			return measure(this, "scrollPosition");
 		};
 		const finalizers = new FinalizationRegistry((id) => {
-			if (live()) {
+			if (live() && !values.closed) {
 				invoke(307, [id]);
 				values.nodes.delete(id);
 				wake();
 			}
 		});
+		values.releaseNode = (id) => {
+			const target = values.nodes.get(id)?.deref();
+			values.nodes.delete(id);
+			if (target) {
+				finalizers.unregister(target);
+				handlers.delete(target);
+				heldProps.delete(target);
+				owners.delete(target);
+				platformKeys.delete(target);
+			}
+		};
 		const node = (id, text = false) => {
 			const existing = values.nodes.get(id)?.deref();
 			if (existing) return existing;
 			const value = Object.create(prototype);
 			values.nodeIds.set(value, id);
-			owners.set(value, reactive.getOwner());
+			const owner = reactive.getOwner();
+			owners.set(value, owner);
 			values.nodes.set(id, new WeakRef(value));
-			if (id !== 1) finalizers.register(value, id);
+			if (id !== 1) {
+				finalizers.register(value, id, value);
+				if (owner && typeof reactive.cleanup === "function") {
+					const key = values.accessorKey ? values.accessorKey(owner[0], owner[1]) : `${owner[0]}:${owner[1]}`;
+					let list = ownedNodes.get(key);
+					if (!list) {
+						list = [];
+						ownedNodes.set(key, list);
+						reactive.cleanup(() => {
+							ownedNodes.delete(key);
+							if (live() && !values.closed && list.length) invoke(317, [list]);
+						});
+					}
+					list.push(id);
+				}
+			}
 			return value;
 		};
 		values.makeNode = node;
@@ -3663,7 +3980,7 @@
 				ref(value, node);
 				return;
 			}
-			if (name === "tooltip" && typeof value === "function") {
+			if (FOLLOWED.has(name) && typeof value === "function") {
 				bindProp(node, name, value);
 				return;
 			}
@@ -3706,7 +4023,7 @@
 			const old = previous !== null && typeof previous === "object" ? previous : {};
 			const set = (key, value) => {
 				const full = name === "windows" ? `windows.${key}` : key;
-				if (Object.hasOwn(old, key) && old[key] === value && keys.get(full) === false && !(key === "tooltip" && typeof value === "function")) return;
+				if (Object.hasOwn(old, key) && old[key] === value && keys.get(full) === false && !(FOLLOWED.has(key) && typeof value === "function")) return;
 				prop(node, full, value);
 				if (value === void 0) keys.delete(full);
 				else keys.set(full, false);
@@ -3734,7 +4051,7 @@
 			if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) return value.map((item) => own(item, depth + 1));
 			return value;
 		};
-		const insert = (parent, value, before = null) => {
+		const insertInto = (parent, value, before = null, clear = false) => {
 			let previous = [];
 			const show = (value) => {
 				previous = call(308, [
@@ -3744,6 +4061,9 @@
 					before
 				]);
 			};
+			if (clear && typeof reactive.cleanup === "function") reactive.cleanup(() => {
+				if (live() && previous.length) show(null);
+			});
 			const run = (value) => {
 				if (typeof value === "function") {
 					value = value();
@@ -3759,6 +4079,7 @@
 			};
 			reactive.renderEffect(() => run(value));
 		};
+		const insert = (parent, value, before = null) => insertInto(parent, value, before, false);
 		const append = (parent, child) => {
 			if (values.nodeIds.has(child)) call(302, [
 				parent,
@@ -3918,7 +4239,7 @@
 				reactive.root((release) => {
 					stop = release;
 					dispose = unmount;
-					insert(root, component(App, input));
+					insertInto(root, component(App, input), null, true);
 				});
 				hot?.rendered(App, unmount);
 				return unmount;
@@ -3974,6 +4295,10 @@
 				"onNativeEvent",
 				true
 			]);
+			if (spec.events.some((name) => handler(name) in props)) {
+				invoke(316, [node, true]);
+				reactive.cleanup(() => invoke(316, [node, false]));
+			}
 			const disposeRender = (entry) => {
 				invoke(306, [node, entry.holder]);
 				entry.dispose();
@@ -4126,7 +4451,7 @@
 			...responderNames
 		]);
 		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), gated = /* @__PURE__ */ new WeakSet(), paths = /* @__PURE__ */ new Map();
-		let responder = null, blocks = false, nextState = 0;
+		let responder = null, grants = 0, nextState = 0;
 		const call = (op, args) => {
 			if (!live()) throw new Error("the app was disposed");
 			const result = invoke(op, args);
@@ -4160,9 +4485,8 @@
 			value
 		]);
 		const release = () => {
-			responder = null;
-			if (blocks) {
-				blocks = false;
+			if (responder !== null) {
+				responder = null;
 				command(1, "clearJsResponder");
 			}
 		};
@@ -4175,10 +4499,9 @@
 				run(responder, "onResponderTerminate", event);
 			}
 			responder = id;
+			const grant = ++grants;
 			const block = run(id, "onResponderGrant", event) === true;
-			if (block) command(id, "setJsResponder", true);
-			else if (blocks) command(1, "clearJsResponder");
-			blocks = block;
+			if (responder === id && grants === grant) command(id, "setJsResponder", block);
 		};
 		const negotiate = (kind, path, event) => {
 			let from = 0;
@@ -4231,6 +4554,7 @@
 			event.nativeEvent = event;
 			const path = paths.get(changed[0].identifier) ?? [];
 			if (touch.phase === "start" || touch.phase === "move") negotiation = update(gesture, event, touch.phase === "start" && touch.points.length === 1);
+			const grant = grants;
 			try {
 				const name = {
 					start: "onTouchStart",
@@ -4265,6 +4589,7 @@
 				}
 			} finally {
 				if (lifted) for (const p of changed) paths.delete(p.identifier);
+				if (grants === grant && (touch.phase === "cancel" || touch.phase === "end" && !down.length)) release();
 			}
 		}));
 		return {
@@ -4798,7 +5123,7 @@
 
 //#endregion
 //#region ../nsh-platform-web/web/browser/animation.js
-	function createAnimation(invoke, live, wake, environment) {
+	function createAnimation(invoke, live, wake, environment, afterLayout) {
 		const nodes = /* @__PURE__ */ new WeakMap(), composites = /* @__PURE__ */ new WeakMap(), derived = /* @__PURE__ */ new Map(), pending = /* @__PURE__ */ new Map();
 		let nextNode = 2, nextAnimation = 2, nextComposite = 2;
 		const allocate = (kind) => {
@@ -5187,7 +5512,6 @@
 			if (options.enter !== void 0) motion.play(options.enter, options);
 			return motion;
 		}
-		const timers = /* @__PURE__ */ new Set();
 		const LayoutAnimation = {
 			Types: Object.fromEntries(tables.types.map((name) => [name, name])),
 			Properties: Object.fromEntries(tables.properties.map((name) => [name, name])),
@@ -5208,13 +5532,9 @@
 			},
 			configureNext(config, onEnd) {
 				call(505, [config]);
-				if (typeof onEnd === "function") {
-					const timer = setTimeout(() => {
-						timers.delete(timer);
-						if (live()) onEnd();
-					}, config?.duration);
-					timers.add(timer);
-				}
+				if (typeof onEnd === "function") afterLayout(() => {
+					if (live()) onEnd();
+				});
 			}
 		};
 		for (const name of [
@@ -5252,8 +5572,6 @@
 				if (failure) throw failure;
 			},
 			dispose() {
-				for (const timer of timers) clearTimeout(timer);
-				timers.clear();
 				for (const end of pending.values()) end.resolve(end.read ? 0 : { finished: false });
 				pending.clear();
 				derived.clear();
@@ -5265,8 +5583,17 @@
 //#region ../nsh-platform-web/web/browser/navigation.js
 	function createNavigation(reactive, dom, environment, animation) {
 		const { signal, computed, effect, untracked, split, batch } = reactive;
-		const rt = dom.rt, pages = /* @__PURE__ */ new WeakSet(), popped = /* @__PURE__ */ new WeakMap();
+		const rt = dom.rt, pages = /* @__PURE__ */ new WeakMap(), popped = /* @__PURE__ */ new WeakMap();
+		const animations = /* @__PURE__ */ new WeakMap();
 		const except = (props, keys) => split(props, keys)[1];
+		function removeEntry(entries, match) {
+			const current = untracked(entries);
+			const index = current.findLastIndex(match);
+			if (index < 0) return;
+			const next = current.slice();
+			next.splice(index, 1);
+			entries.set(next);
+		}
 		function createNavStack(routes) {
 			if (!Array.isArray(routes)) throw new TypeError("createNavStack: an array of routes");
 			const entries = signal(routes.map((route) => ({ route })));
@@ -5275,16 +5602,24 @@
 				fn(next);
 				entries.set(next);
 			};
+			const pop = (count) => {
+				const current = untracked(entries);
+				const keep = Math.max(1, current.length - count);
+				if (keep >= current.length) return;
+				const bindings = animations.get(current.at(-1));
+				if (bindings) for (const read of bindings) untracked(read);
+				entries.set(current.slice(0, keep));
+			};
 			const state = {
 				routes: computed(() => entries().map((entry) => entry.route)),
 				push(route) {
 					edit((next) => next.push({ route }));
 				},
 				pop(count = 1) {
-					edit((next) => next.splice(Math.max(1, next.length - Math.trunc(Math.max(0, Number(count)) || 0))));
+					pop(Math.trunc(Math.max(0, Number(count)) || 0));
 				},
 				popToRoot() {
-					edit((next) => next.splice(1));
+					pop(Infinity);
 				},
 				replace(route) {
 					edit((next) => {
@@ -5303,10 +5638,7 @@
 					}));
 				},
 				remove(route) {
-					edit((next) => {
-						const index = next.findLastIndex((entry) => entry.route === route);
-						if (index >= 0) next.splice(index, 1);
-					});
+					removeEntry(entries, (entry) => entry.route === route);
 				}
 			};
 			Object.defineProperty(state, "__nshEntries", { value: entries });
@@ -5332,17 +5664,24 @@
 		});
 		function NavPage(props) {
 			const node = rt.element("screen");
-			pages.add(node);
 			rt.spread(node, except(props, [
 				"children",
 				"header",
 				"headerLeft",
 				"headerRight",
 				"headerTitle",
+				"animation",
 				"onDismiss",
 				"onBackPress",
 				"onInsets"
 			]));
+			let read;
+			if ("animation" in props) read = computed((previous) => {
+				const value = props.animation;
+				if (value !== previous) rt.prop(node, "animation", value);
+				return value;
+			});
+			pages.set(node, read);
 			const [insets, onInsets] = nativeInsets(true);
 			rt.prop(node, "onInsets", onInsets);
 			dom.listen(node, "onDismiss", () => {
@@ -5392,7 +5731,17 @@
 				const screenFor = (rendered) => {
 					if (Array.isArray(rendered) && rendered.length === 1 && pages.has(rendered[0])) rendered = rendered[0];
 					const page = pages.has(rendered) ? rendered : NavPage({ children: rendered });
-					popped.set(page, () => entries.set(untracked(entries).filter((value) => value !== entry)));
+					const transition = pages.get(page);
+					if (transition) {
+						let bindings = animations.get(entry);
+						if (!bindings) {
+							bindings = /* @__PURE__ */ new Set();
+							animations.set(entry, bindings);
+						}
+						bindings.add(transition);
+						reactive.cleanup(() => bindings.delete(transition));
+					}
+					popped.set(page, () => removeEntry(entries, (value) => value === entry));
 					return page;
 				};
 				if (typeof rendered !== "function") return screenFor(rendered);
@@ -5500,8 +5849,10 @@
 
 //#endregion
 //#region ../nsh-platform-web/web/browser/keymap.js
+	const ACTION_IDS = 4026531840;
 	function createKeymap(invoke, reactive, dom, platform, wake, hot) {
-		let next = 1, entries = [];
+		let next = 1, entries = [], nextHandler = 1, actionKeys = [];
+		const actions = /* @__PURE__ */ new Map(), handlers = [];
 		const call = (op, args) => {
 			try {
 				const result = invoke(op, args);
@@ -5511,16 +5862,45 @@
 				throw new TypeError(error.message);
 			}
 		};
-		const send = (list) => call(451, [list.map((e) => [
-			e.text,
-			e.id,
-			e.when,
-			e.repeat,
-			e.passThrough,
-			e.forFocus,
-			e.overFocused
-		]), !!platform.appleKeyboard]);
+		const send = (list) => {
+			const keys = [...actions.values()].filter((b) => b.context == null && b.name != null && handlers.some((h) => h.name === b.name)).map((b) => b.text);
+			const table = keys.map((text, i) => [
+				text,
+				ACTION_IDS + i,
+				void 0,
+				false,
+				false,
+				false,
+				false
+			]);
+			const result = call(451, [[...table, ...list.map((e) => [
+				e.text,
+				e.id,
+				e.when,
+				e.repeat,
+				e.passThrough,
+				e.forFocus,
+				e.overFocused
+			])], !!platform.appleKeyboard]);
+			actionKeys = keys;
+			return result;
+		};
+		const undo = (remove) => {
+			if (reactive.getOwner()) reactive.cleanup(remove);
+			else hot?.undoOnRerun(remove);
+		};
 		dom.rootProp("onKeyCommand", (id) => {
+			if (id >= ACTION_IDS) {
+				const keystroke = actionKeys[id - ACTION_IDS];
+				const action = [...actions.values()].find((b) => b.context == null && b.text === keystroke)?.name;
+				const handler = [...handlers].reverse().find((h) => h.name === action);
+				if (handler) handler.handler({
+					action,
+					args: void 0,
+					keystroke
+				});
+				return;
+			}
 			const entry = entries.find((entry) => entry.id === id);
 			if (entry) entry.handler({ keystroke: entry.text });
 		});
@@ -5529,6 +5909,28 @@
 				return call(450, [String(text), !!platform.appleKeyboard]);
 			},
 			bind(first, handler, options) {
+				if ((first === null || typeof first !== "object") && (typeof handler === "string" || handler === null)) {
+					if (first == null) throw new TypeError("keymap.bind: expected a keystroke or object of handlers");
+					if (handler === "") throw new TypeError("keymap.bind: an action name cannot be empty");
+					if (options != null && typeof options !== "object") throw new TypeError("keymap.bind: options must be an object");
+					const text = String(first), context = options?.context == null ? void 0 : String(options.context);
+					const key = `${context ?? ""}\0${call(450, [text, !!platform.appleKeyboard])}`;
+					const before = actions.has(key), previous = actions.get(key);
+					actions.delete(key);
+					actions.set(key, {
+						text,
+						name: handler,
+						context
+					});
+					try {
+						send(entries);
+					} catch (error) {
+						actions.delete(key);
+						if (before) actions.set(key, previous);
+						throw error;
+					}
+					return;
+				}
 				let pairs;
 				if (first !== null && typeof first === "object") {
 					pairs = Object.entries(first);
@@ -5567,9 +5969,29 @@
 					removed = true;
 					hot?.forgetUndo(unbind);
 				};
-				if (reactive.getOwner()) reactive.cleanup(unbind);
-				else hot?.undoOnRerun(unbind);
+				undo(unbind);
 				return unbind;
+			},
+			onAction(name, handler) {
+				if (typeof name !== "string" || name === "") throw new TypeError("keymap.onAction: expected an action name");
+				if (typeof handler !== "function") throw new TypeError("keymap.onAction: the handler is not a function");
+				const entry = {
+					id: nextHandler++,
+					name,
+					handler
+				};
+				handlers.push(entry);
+				send(entries);
+				let removed = false;
+				const remove = () => {
+					if (removed) return;
+					handlers.splice(handlers.indexOf(entry), 1);
+					send(entries);
+					removed = true;
+					hot?.forgetUndo(remove);
+				};
+				undo(remove);
+				return remove;
 			}
 		};
 	}
@@ -5646,6 +6068,7 @@
 				languages: ["en-US"],
 				timeZone: "UTC",
 				hourCycle: "h12",
+				shortDatePattern: "M/d/yy",
 				firstDayOfWeek: 7,
 				measurementSystem: "us",
 				temperatureUnit: "fahrenheit"
@@ -6810,8 +7233,9 @@
 			});
 			return node;
 		};
-		nsh.gpuView = (_name, spec = {}) => (props = {}) => {
-			const node = dom.rt.element("view");
+		nsh.gpuView = (name, spec = {}) => (props = {}) => {
+			const node = dom.rt.element("gpuview");
+			dom.rt.prop(node, "component", name);
 			const own = new Set(spec.props ?? []), eventNames = new Set((spec.events ?? []).map((name) => "on" + name[0].toUpperCase() + name.slice(1)));
 			const forwarded = new Proxy(props, {
 				ownKeys: (target) => Reflect.ownKeys(target).filter((key) => key !== "children" && !own.has(key) && !eventNames.has(key)),
@@ -6821,6 +7245,11 @@
 				})
 			});
 			dom.rt.spread(node, forwarded);
+			for (const key of own) dom.rt.bindProp(node, "$" + key, () => props[key]);
+			if (eventNames.size) dom.rt.prop(node, "onNativeEvent", (event) => {
+				const handler = props["on" + event.name[0].toUpperCase() + event.name.slice(1)];
+				if (typeof handler === "function") handler(event.data);
+			});
 			if ("children" in props) dom.rt.insert(node, () => props.children);
 			return node;
 		};

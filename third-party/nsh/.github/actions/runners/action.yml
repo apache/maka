@@ -6,7 +6,7 @@ description: >
   come first; GitHub's take over when `github` is true, or when `token` can
   list the organization's runners and none of that system is online. Without
   a token the self-hosted runners are taken to be there, and a build that
-  fails on one is built again on GitHub's (`release.yml`, `release-crate.yml`).
+  fails on one is built again on GitHub's (`release.yml`).
 
 inputs:
   github:

@@ -3,15 +3,21 @@
 // `onOpenChange`, `onOpen`, `onClose`, `onCancel`), every part of its list
 // in the app's look (popup, backdrop, list, rows, sections' headers, the
 // input), its own query from `defaultQuery`, what the list shows when
-// nothing matches (`empty`), the app's elements beside the input
-// (`prefix`, `suffix`), the app's rows and headers (`renderItem`,
-// `renderGroup`) and the clear button (`cleanable`). Its script checks each.
+// nothing matches (`empty`), a search the app answers (`filterable={false}`,
+// `loading`), the app's elements beside the input (`prefix`, `suffix`), the
+// app's rows and headers (`renderItem`, `renderGroup`) and the clear button
+// (`cleanable`). Its script checks each.
 import { Text, View, signal } from "nsh";
 import { Combobox } from "nsh/base";
 
 const FOOD = [
   { value: "apple", title: "Apple", group: "Fruits" },
   { value: "carrot", title: "Carrot", group: "Vegetables" },
+];
+
+const SERVER = [
+  { value: "s1", title: "Server A" },
+  { value: "s2", title: "Server B" },
 ];
 
 function App() {
@@ -85,6 +91,15 @@ function App() {
         clearButtonClass="w-[20px]"
         clearButtonStyle={{ height: 20 }}
         clearButton={<Text>X</Text>}
+      />
+      <Combobox
+        items={SERVER}
+        defaultQuery="zz"
+        filterable={false}
+        loading
+        empty={<Text>NoServerFood</Text>}
+        accessibilityLabel="Server"
+        triggerButton={<View testID="server" style={{ height: 30 }}><Text>ServerTrigger</Text></View>}
       />
     </View>
   );

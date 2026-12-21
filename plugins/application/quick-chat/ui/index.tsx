@@ -42,7 +42,8 @@ import {
 } from '../../../../products/maka/workbench/app/roleSettingsState';
 import { roomResult } from '../../../../products/maka/workbench/app/roomMessage';
 
-const botKeywords = () => localizedKeywords(['bot', 'Maka Bot'], 'launcher.keywords.bot');
+const botKeywords = () =>
+  localizedKeywords(['baka', 'bot', 'Baka', 'Maka Bot'], 'launcher.keywords.bot');
 const sessionKeywords = () => localizedKeywords(['session', 'chat'], 'launcher.keywords.session');
 
 function watchUnread(
@@ -363,13 +364,14 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
     entries: () => [
       {
         id: 'bot',
-        title: 'Maka Bot',
-        icon: 'maka',
+        title: tr('Baka'),
+        icon: 'baka',
         keywords: botKeywords(),
-        placeholder: tr('Ask Maka Bot'),
+        placeholder: tr('Ask Baka'),
         scopeable: true,
         detail: unread()?.preview,
         unread: unread() !== null,
+        recommendedAt: unread()?.at,
         trailing: unread() ? messageTime(unread()!.at) : undefined,
         run: () => void askBot(''),
       },
@@ -383,7 +385,7 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
     fallbacks: (): readonly QuickFallback[] => [
       {
         id: 'ask-maka',
-        title: tr('Ask Maka'),
+        title: tr('Ask Baka'),
         placement: 'row',
         run: (text) => void askBot(text),
       },
@@ -395,11 +397,11 @@ function QuickChatTool(props: { input: QuickToolInput; agent: UiService; host: H
         return [
           {
             id: trimmed ? 'ask-bot' : 'open-bot',
-            title: trimmed || 'Maka Bot',
+            title: trimmed || tr('Baka'),
             detail: trimmed ? undefined : unread()?.preview,
-            icon: 'maka',
+            icon: 'baka',
             source: '',
-            action: trimmed ? tr('Ask Maka') : tr('Open'),
+            action: trimmed ? tr('Ask Baka') : tr('Open'),
             match: 0,
             run: () => void askBot(trimmed),
           },

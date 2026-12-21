@@ -65,6 +65,7 @@ nsh-terminal.workspace = true
 nsh-platform-macos = { workspace = true, features = ["terminal"] }
 
 [dependencies]
+futures-util.workspace = true
 dunce = "1.0.5"
 zstd.workspace = true
 jiff.workspace = true
@@ -142,7 +143,6 @@ tokio-util = { workspace = true, features = ["compat"] }
 hyper = { version = "1.13.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 http-body-util = "0.1.5"
-futures-util.workspace = true
 libc.workspace = true
 tempfile.workspace = true
 

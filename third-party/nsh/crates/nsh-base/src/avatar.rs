@@ -9,6 +9,7 @@ use nsh_core::{
     element::{ImageSrc, Style},
     prelude::*,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Where an avatar's image is (`onStatusChange`'s `status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
@@ -222,12 +223,22 @@ pub(crate) fn initials(name: &str) -> String {
     let Some(first) = words.next() else {
         return String::new();
     };
-    let lead = |word: &str| word.chars().next();
+    // A character is what a reader sees as one: a letter with its combining
+    // marks, an emoji sequence or a flag stays whole.
     let picked: String = match words.next() {
-        Some(second) => lead(first).into_iter().chain(lead(second)).collect(),
+        Some(second) => [first, second]
+            .into_iter()
+            .filter_map(|word| word.graphemes(true).next())
+            .collect(),
         None => {
-            let cased = lead(first).is_some_and(|c| c.is_lowercase() || c.is_uppercase());
-            first.chars().take(if cased { 2 } else { 1 }).collect()
+            let cased = first
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_lowercase() || c.is_uppercase());
+            first
+                .graphemes(true)
+                .take(if cased { 2 } else { 1 })
+                .collect()
         }
     };
     picked.to_uppercase()
@@ -324,6 +335,17 @@ mod tests {
         assert_eq!(initials("  ada   lovelace "), "AL");
         assert_eq!(initials("Ω"), "Ω");
         assert_eq!(initials(""), "");
+    }
+
+    #[test]
+    fn initials_keep_a_character_whole() {
+        // Combining marks, emoji sequences and flags are one character.
+        assert_eq!(initials("e\u{301}ric"), "E\u{301}R");
+        assert_eq!(
+            initials("\u{1F469}\u{200D}\u{1F4BB}"),
+            "\u{1F469}\u{200D}\u{1F4BB}"
+        );
+        assert_eq!(initials("\u{1F1FA}\u{1F1F8} Team"), "\u{1F1FA}\u{1F1F8}T");
     }
 
     #[test]

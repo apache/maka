@@ -21,6 +21,7 @@ import { trimHostWhitespace } from '../../hostText';
 import {
   computed,
   createMotion,
+  inputAction,
   LayoutAnimation,
   reduceMotion,
   Scroll,
@@ -42,7 +43,7 @@ import { roomText } from '../../state/roomDraft';
 import { createTextCopy } from '../../copyText';
 import { hapticSelection } from '../../state/preferences';
 import { motion, spacing, type } from '../../theme/tokens';
-import { Button, Icon } from '../../ui';
+import { Button, Icon, type IconName } from '../../ui';
 import { type OnAttachmentPreview, UploadedAttachments } from './AttachmentStrip';
 import { sendMotionKey, sendTransition } from './sendMotion';
 
@@ -69,14 +70,15 @@ const dockSurface = () => ({
 
 function DockAction(props: {
   label: string;
+  icon?: IconName;
+  flipped?: boolean;
   onPress: () => void;
-  accessibilityLabel?: string;
   disabled?: boolean;
   destructive?: boolean;
 }) {
   return (
     <Button
-      accessibilityLabel={props.accessibilityLabel ?? props.label}
+      accessibilityLabel={props.label}
       disabled={props.disabled}
       onPress={props.onPress}
       class="disabled:opacity-40"
@@ -90,14 +92,29 @@ function DockAction(props: {
         alignItems: 'center',
       }}
     >
-      <Text
-        style={{
-          ...type.subheadlineMedium,
-          color: token(props.destructive ? 'glass-destructive' : 'glass-accent'),
-        }}
+      <If
+        when={props.icon}
+        else={
+          <Text
+            style={{
+              ...type.subheadlineMedium,
+              color: token(props.destructive ? 'glass-destructive' : 'glass-accent'),
+            }}
+          >
+            {props.label}
+          </Text>
+        }
       >
-        {props.label}
-      </Text>
+        {(icon) => (
+          <View style={{ transform: [{ rotate: props.flipped ? '180deg' : '0deg' }] }}>
+            <Icon
+              name={icon()}
+              color={token(props.destructive ? 'glass-destructive' : 'glass-accent')}
+              size={18}
+            />
+          </View>
+        )}
+      </If>
     </Button>
   );
 }
@@ -565,20 +582,61 @@ export function ComposerPendingDock(props: {
                             {entry().preview || tr('Queued turn')}
                           </Text>
                           <View style={actions}>
+                            <If
+                              when={
+                                ctrl.canMoveQueuedMessage(entry().messageId, -1) ||
+                                ctrl.canMoveQueuedMessage(entry().messageId, 1)
+                              }
+                            >
+                              <DockAction
+                                icon="chevronDown"
+                                flipped
+                                label={tr('Move {name} up', {
+                                  name: entry().preview || tr('Queued turn'),
+                                })}
+                                disabled={
+                                  props.generation === undefined ||
+                                  ctrl.queueBusy() ||
+                                  !ctrl.canMoveQueuedMessage(entry().messageId, -1)
+                                }
+                                onPress={inputAction(ctrl.moveQueuedMessage, {
+                                  messageId: entry().messageId,
+                                  direction: -1,
+                                  revision: ctrl.queue()?.revision ?? -1,
+                                })}
+                              />
+                              <DockAction
+                                icon="chevronDown"
+                                label={tr('Move {name} down', {
+                                  name: entry().preview || tr('Queued turn'),
+                                })}
+                                disabled={
+                                  props.generation === undefined ||
+                                  ctrl.queueBusy() ||
+                                  !ctrl.canMoveQueuedMessage(entry().messageId, 1)
+                                }
+                                onPress={inputAction(ctrl.moveQueuedMessage, {
+                                  messageId: entry().messageId,
+                                  direction: 1,
+                                  revision: ctrl.queue()?.revision ?? -1,
+                                })}
+                              />
+                            </If>
                             <DockAction
+                              icon="send"
                               label={tr('Steer now')}
                               disabled={props.generation === undefined || ctrl.queueBusy()}
                               onPress={() => void ctrl.promoteQueuedMessage(entry().messageId)}
                             />
                             <DockAction
-                              label={tr('Edit')}
-                              accessibilityLabel={tr('Edit queued message')}
+                              icon="compose"
+                              label={tr('Edit queued message')}
                               disabled={props.generation === undefined || ctrl.queueBusy()}
                               onPress={() => void startEdit(entry().messageId)}
                             />
                             <DockAction
-                              label={tr('Remove')}
-                              accessibilityLabel={tr('Remove queued message')}
+                              icon="trash"
+                              label={tr('Remove queued message')}
                               disabled={props.generation === undefined || ctrl.queueBusy()}
                               destructive
                               onPress={() => void ctrl.cancelQueuedMessage(entry().messageId)}

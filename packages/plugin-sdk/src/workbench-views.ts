@@ -94,6 +94,8 @@ export interface ConversationShell {
 export interface SideQuestionRequest {
   /** The passages it asks about. */
   readonly quotes: readonly QuoteRef[];
+  /** Optional vertical page coordinate (px) where the side chat was triggered. */
+  readonly anchorTop?: number;
   /** Creates the side question's conversation and returns its id. */
   ask(question: string): Promise<string>;
   /** Discards a side question that `ask` created after its card had closed. */
@@ -115,7 +117,8 @@ export interface ConversationSessionHandle {
   kind(sessionId: string): Promise<AgentSessionKind>;
   revealConversation?(): void;
   leave(current?: () => boolean): Promise<boolean>;
-  /** Finds or creates the Maka Bot conversation and returns its id. */
+  activeBotSessionId?(): string | null;
+  /** Finds or creates the Baka conversation and returns its id. */
   openBot(): Promise<string>;
   /** Opens Automations inside this Root's surface, optionally filtered to one conversation. */
   openAutomations?(sessionFilter?: string | null): void;
@@ -140,6 +143,7 @@ export interface ConversationSessionHandle {
 
 export type QuickIcon =
   | 'app'
+  | 'baka'
   | 'calculator'
   | 'camera'
   | 'clipboard'
@@ -218,6 +222,8 @@ export interface QuickEntry {
   readonly image?: (() => string | undefined) | undefined;
   readonly detail?: string | undefined;
   readonly unread?: boolean | undefined;
+  /** A fresh event (such as an unread message) to put ahead of usage-based recommendations, newest first. */
+  readonly recommendedAt?: number | undefined;
   readonly trailing?: string | undefined;
   /** Searched; the first is shown beside the entry. */
   readonly keywords: readonly string[];
@@ -336,8 +342,8 @@ export interface QuickToolInput {
   /** Open a conversation session in the launcher or the main window. */
   openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
   /**
-   * Stage text, files, or binary attachments into Maka Bot's composer draft and open
-   * Maka Bot in the launcher without auto-sending.
+   * Stage text, files, or binary attachments into Baka's composer draft and open
+   * Baka in the launcher without auto-sending.
    */
   stageBotDraft?(draft: QuickBotDraftInput): Promise<boolean>;
   /** Dismiss the launcher and open a Stage URI (for example `note://...`) in the main window. */

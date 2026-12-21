@@ -10,7 +10,8 @@ use nsh_platform_macos::{
     AppOptions, AppView,
     objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSObjectNSAccessibility, NSView,
+        NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
 };
@@ -122,6 +123,21 @@ pub(super) fn run() {
     settle();
     println!("leaf frames: backing scale {}", window.backingScaleFactor());
     check(&root, 1.0);
+
+    // A client asking what is under the pointer finds each element.
+    for (id, _) in EXPECTED {
+        let element = find(&root, id).unwrap_or_else(|| panic!("no {id}"));
+        let f = element.accessibilityFrame();
+        let center = NSPoint::new(
+            f.origin.x + f.size.width / 2.,
+            f.origin.y + f.size.height / 2.,
+        );
+        let hit = window.accessibilityHitTest(center);
+        assert!(
+            hit.and_then(|h| h.downcast::<NSView>().ok()).as_deref() == Some(&*element),
+            "{id} not hit"
+        );
+    }
 
     // The window moves: the frames move with it.
     window.setFrameOrigin(NSPoint::new(180., 90.));

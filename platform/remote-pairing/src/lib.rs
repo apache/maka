@@ -19,8 +19,18 @@
 
 pub mod directory;
 mod identity;
+pub mod relay_grant;
+pub mod room_invite;
 
 pub use identity::{DeviceIdentity, DevicePublicKey, parse_peer_id};
+pub use relay_grant::{
+    FLEET_GRANT_BUCKET_SECS, FLEET_GRANT_MIN_TTL_SECS, FLEET_GRANT_ROTATE_LEAD_SECS,
+    MAX_RELAY_GRANT_BYTES, ParsedRelayGrantClaims, RELAY_GRANT_PREFIX,
+    ROOM_INVITE_GRANT_MAX_TTL_SECS, ROOM_MEMBER_GRANT_BUCKET_SECS, ROOM_MEMBER_GRANT_MIN_TTL_SECS,
+    RelayGrantError, RelayGrantScope, RelaySecret, VerifiedRelayGrant, bucketed_rolling_exp,
+    mint_relay_grant, parse_relay_grant_claims, parse_relay_grant_exp_unix_secs,
+    verify_relay_grant,
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};

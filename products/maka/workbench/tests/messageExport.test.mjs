@@ -93,10 +93,19 @@ test('adapters map history rows, bot messages, and room messages into ExportMess
       text: 'Scheduled check finished.',
       at: SAMPLE_TS,
     },
-    { botLabel: 'Maka', conversationTitle: 'Daily Digest' },
+    { botLabel: 'Baka', conversationTitle: 'Daily Digest' },
   );
   assert.equal(fromBot.role, 'bot');
-  assert.equal(fromBot.author, 'Maka');
+  assert.equal(fromBot.author, 'Baka');
+  assert.equal(
+    exportMessageFromBotMessage({
+      sequence: 8,
+      messageId: 'bot-8',
+      text: 'Fallback label check.',
+      at: SAMPLE_TS,
+    }).author,
+    'Baka',
+  );
   assert.equal(fromBot.timestamp, SAMPLE_TS);
   assert.equal(fromBot.conversationTitle, 'Daily Digest');
 
@@ -190,6 +199,13 @@ test('formatMessagesAsMarkdown and formatMessagesAsPlainText handle single and m
   assert.ok(txt.includes('----------------------------------------'));
   assert.equal(formatMessagesAsMarkdown([]), '');
   assert.equal(formatMessagesAsPlainText([]), '');
+});
+
+test('exports preserve spaced asterisks alongside emphasis', () => {
+  const text = 'Volume: 2 * 3 * 4 = *24*';
+  const messages = [exportMessageFromHistoryRow({ key: 'row-1', role: 'assistant', text })];
+  assert.ok(formatMessagesAsPlainText(messages).includes('Volume: 2 * 3 * 4 = 24'));
+  assert.ok(buildMessageExportHtml(messages).includes('Volume: 2 * 3 * 4 = <em>24</em>'));
 });
 
 test('markdownToPlainText strips syntax while preserving code blocks and readable structure', () => {

@@ -233,7 +233,7 @@ the props' snake-case names.
 | `headerTitleAlign` | `.header_title_align(..)` | `"left" \| "center"` | `"left"` | Android: the title at the start of the system header, or centered between the items on either side. iOS: the system bar always centers the title and ignores this value. |
 | `headerBackgroundOnScroll` | `.header_background_on_scroll(..)` | `boolean` | `false` | iOS and Android: with `headerTransparent`, the system header stays clear while the content rests at its top and shows its background once the content scrolls under it. It follows the largest visible scroll view that starts at the top of the page. Ignored elsewhere. |
 | `hidesBottomBarWhenPushed` | `.hides_bottom_bar_when_pushed(..)` | `boolean` | `false` | iOS and Android: the system tab bar leaves while this page is on top, moving in the transition, and comes back when the page pops. On iOS, the animation follows interactive swipes and the bar is never rebuilt. |
-| `contentBackground` | `.content_background(..)` | `boolean` | `true` | The desktops (macOS, Windows, Linux, GPUI) and the web: the opaque background in the window's color under the page's content, which hides the page below it. `false` draws none, so what is under the stack (a window's glass or `backdrop` material) shows through the page, as does the page below it while a transition runs. |
+| `contentBackground` | `.content_background(..)` | `boolean` | `true` | The desktops (macOS, Windows, Linux, GPUI) and the web: the opaque background in the window's color under the page's content, which hides the page below it. On Linux, the fill uses your theme's `background` color over the default window color. `false` draws none, so what is under the stack (a window's glass or `backdrop` material) shows through the page, as does the page below it while a transition runs. |
 | `headerLargeTitle` | `.header_large_title(..)` | `boolean` | `false` | iOS: a large title that shrinks into the bar as the content scrolls; the content scrolls under the header. |
 | `headerBackTitle` | `.header_back_title(..)` | `string` | none | iOS and Android: the label of the back button that leads back to this page (on Android, its description for screen readers). |
 | `headerBackVisible` | `.header_back_visible(..)` | `boolean` | `true` | iOS and Android: the back button shows. |
@@ -244,7 +244,8 @@ the props' snake-case names.
 | `headerClass` | `.header_style_with(\|s\| ..)` | `string` | none | The same colors as classes: `bg-*`, `text-*` for the title, `tint-*` for the buttons (in Rust `.bg(..)`, `.text_color(..)`, `.tint_color(..)`, theme colors following the appearance). `headerStyle` wins over them. |
 | `popOnBack` | `.pop_on_back(..)` | `boolean` | `true` | The back buttons and the swipe back pop the page. See [Leaving a page](#leaving-a-page). |
 | `popOnSwipe` | `.pop_on_swipe(..)` | `boolean` | `true` | The interactive back gesture pops the page: iOS swipe back, Android predictive back that follows the finger. The back buttons pop either way. |
-| `animation` | `.animation(..)` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | How the page enters and leaves. `"shared"` grows the page's shared elements out of the views with the same `sharedElement` key on the page below, and back into them when the page pops, while the rest of the page fades. See [Shared element transitions](#shared-element-transitions). |
+| `animation` | `.animation(..)` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | How the page enters and leaves. To choose the exit animation, update this prop before calling `pop()` or `popToRoot()` in the same handler. `"shared"` grows the page's shared elements out of the views with the same `sharedElement` key on the page below, and back into them when the page pops, while the rest of the page fades; they follow the back gesture on Android and the swipe back on iOS. See [Shared element transitions](#shared-element-transitions). |
+| `sharedScope` | `.shared_scope(..)` | `string` | none | The scope in which the page's shared elements, and its `ios={{ zoomTransition }}` key, find their views on the pages below. See [Shared element transitions](#shared-element-transitions). |
 | `transitionShader` | `.transition_shader(TransitionShader::new(program))` | `{ source: string; uniforms?: Record<string, ShaderUniform>; duration?: number }` | none | The page enters and leaves through a WGSL shader in place of its `animation`: `shade(uv)` reads the page below as `sample_from` and this page as `sample_to` while `nsh.progress` runs from 0 to 1 over `duration` milliseconds (350 by default), and from 1 back to 0 as the page leaves. When the system asks for less motion, the page takes its own `animation`. See [Shader](./shader.md). |
 | `statusBar` | `.status_bar(..)` | `{ foreground?, hidden?, animated? }` | none | iOS and Android: the status bar while the page is on top. See [Status bar](../modules/nsh-base.md#status-bar). |
 | `ios={{ supportedOrientations }}`, `android={{ supportedOrientations }}` | `.supported_orientations(..)` | `("portrait" \| "portrait-upside-down" \| "landscape" \| "landscape-left" \| "landscape-right")[]` | the app's | The orientations the screen may take while the page is shown: a viewer that rotates in an app kept upright, or the reverse. Of the pages displayed, the one shown most recently with a setting decides, and the one under it applies again when it goes; a page kept in a tab that is not shown (`display: none`) does not decide. iOS: the window's root controller in an app made by `nsh package` (an app embedded in a native one: the host's controller, which returns `NshAppView.supportedInterfaceOrientations` from its `supportedInterfaceOrientations`, [iOS](../docs/ios.md#nshappview)). Android: the activity's requested orientation, given back when no page sets one. `landscape-left` is the device turned clockwise, its home side on the left (UIKit's `landscapeLeft`), on both. |
@@ -275,6 +276,25 @@ A page with `animation="shared"` grows each view that has a `sharedElement` key 
 ```rust
 nav_page()
     .animation(ScreenAnimation::Shared)
+    .child(image(photo).shared_element(Some(format!("photo-{id}").into())))
+```
+
+On Android 10 and later, the views also go back when the user pops the page: with the back gesture, the back button or the toolbar's arrow. During the predictive back gesture (Android 14 and later) they follow the finger toward their views below while the page fades with it, and return to the page if the user cancels; once the user lets go or presses back, they land with the page's own transition, its duration and curve, rather than `sharedTransition`. The page hears `onDismiss` as they land, right after `onTransitionEnd`, so it stays mounted while they move. A pop from your code (`pop()`, or removing the route) moves them with `sharedTransition`, as does any pop of a page with a `transitionShader`.
+
+On iOS, the views also go back when the user pops the page: with the swipe back or the back button. During the swipe they follow the finger toward their views below, above both pages, and return to the page if the user cancels the swipe; once the user lets go or presses back, they land with UIKit's own transition, its duration and curve, rather than `sharedTransition`, and a `sharedResize` of `"layout"` scales their content meanwhile. A view whose view below is scrolled out of sight leaves with the page, or, inside another view that goes back, moves in that one. The page hears `onDismiss` when the transition completes, as they land. A pop from your code (`pop()`, or removing the route) moves them with `sharedTransition`.
+
+When the page below shows the same key in more than one group (a "Recent" row and a "Favorites" row), give each group a `sharedScope` and give the page the scope of the group it was opened from: the view grows out of, and goes back into, the view with its key in that scope. A view's own `sharedScope` wins over the page's. See [Shared elements](../docs/animation.md#shared-elements).
+
+```tsx
+<NavPage animation="shared" sharedScope={from}>
+  <Image sharedElement={`photo-${id}`} source={photo} style={{ width: "100%", aspectRatio: 1 }} />
+</NavPage>
+```
+
+```rust
+nav_page()
+    .animation(ScreenAnimation::Shared)
+    .shared_scope(Some(from.into()))
     .child(image(photo).shared_element(Some(format!("photo-{id}").into())))
 ```
 

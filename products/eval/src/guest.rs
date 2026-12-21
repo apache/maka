@@ -637,6 +637,7 @@ fn delivery_fact_step_id(fact: &DeliveryFact) -> Option<StepId> {
     match fact {
         DeliveryFact::ExecutorMessageStarted { step_id, .. }
         | DeliveryFact::StepEnded { step_id, .. }
+        | DeliveryFact::TransportFallback { step_id, .. }
         | DeliveryFact::PartCommitted { step_id, .. }
         | DeliveryFact::Delta { step_id, .. }
         | DeliveryFact::ToolInputReady { step_id, .. } => Some(*step_id),
@@ -853,12 +854,10 @@ async fn resolve_backend(
             choice.selection.model_id, req.model_id
         ));
     }
-    Ok(BackendPreference::Model {
-        service_tier: None,
-        connection_id: choice.selection.connection_id,
-        model_id: choice.selection.model_id,
-        thinking_level: req.thinking_level,
-    })
+    Ok(BackendPreference::model(
+        choice.selection,
+        req.thinking_level,
+    ))
 }
 
 async fn query_execution(

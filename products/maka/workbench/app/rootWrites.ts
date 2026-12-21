@@ -26,7 +26,8 @@ export type RootWriteMethod =
   | 'respond'
   | 'openBot'
   | 'markRead'
-  | 'markBotRead';
+  | 'markBotRead'
+  | 'import';
 
 export type RootWrite<M extends RootWriteMethod> = Readonly<{
   rootId: string;
@@ -45,8 +46,9 @@ export function rootWrite<M extends RootWriteMethod>(
   rootId: string,
   method: M,
   input: Input<'agent', M>,
+  operationId: string = randomUUID(),
 ): RootWrite<M> {
-  return { rootId, operationId: randomUUID(), method, input };
+  return { rootId, operationId, method, input };
 }
 
 /** Owned by the Workbench so revisiting a pane or reconnecting retains the original intent. */

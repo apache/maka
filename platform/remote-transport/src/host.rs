@@ -22,7 +22,9 @@ use crate::{
     peer::{PAIRING_INFO_ALPN, PEER_ACCESS_REVOKED_CODE, export_sas},
 };
 use iroh::{Watcher, endpoint::Connection};
-use maka_host_runtime::application::host::{AuthenticatedPeerStream, Host, PeerId};
+use maka_host_runtime::application::host::{
+    AuthenticatedPeerStream, Host, PeerId, remote_access::PathSource,
+};
 use maka_remote_pairing::parse_peer_id;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -40,7 +42,12 @@ use tokio_util::sync::CancellationToken;
 
 pub type PeerStreamIngress = mpsc::Receiver<AuthenticatedPeerStream>;
 
+type AlpnHandler = Box<
+    dyn Fn(Connection) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync,
+>;
+
 pub struct HostPeerTransport {
+    protocols: HashMap<Vec<u8>, AlpnHandler>,
     peer: Arc<PeerEndpoint>,
     host: Arc<Host>,
     revoked: broadcast::Receiver<PeerId>,
@@ -75,6 +82,7 @@ impl HostPeerTransport {
         )
         .await?;
         Ok(Self {
+            protocols: HashMap::new(),
             peer: Arc::new(peer),
             host: host.clone(),
             revoked,
@@ -82,6 +90,22 @@ impl HostPeerTransport {
             pairing_timeout: Duration::from_secs(120),
             admission: Admission::PairingWindow,
         })
+    }
+
+    pub fn with_alpn<F, Fut>(mut self, alpn: &[u8], handler: F) -> Result<Self>
+    where
+        F: Fn(Connection) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        if matches!(alpn, HOST_ALPN | PAIRING_INFO_ALPN) || self.protocols.contains_key(alpn) {
+            return Err("ALPN already registered".into());
+        }
+        self.protocols
+            .insert(alpn.to_vec(), Box::new(move |conn| Box::pin(handler(conn))));
+        let mut alpns = vec![PAIRING_INFO_ALPN.to_vec(), HOST_ALPN.to_vec()];
+        alpns.extend(self.protocols.keys().cloned());
+        self.peer.endpoint.set_alpns(alpns);
+        Ok(self)
     }
 
     pub fn with_connection_limits(mut self, max: NonZeroUsize, pairing_timeout: Duration) -> Self {
@@ -115,9 +139,17 @@ impl HostPeerTransport {
         self.peer.clone()
     }
 
+    fn source(&self) -> PathSource {
+        match &self.admission {
+            Admission::PairingWindow => PathSource::ManualPublic,
+            #[cfg(feature = "relay-server")]
+            Admission::Directory(_) => PathSource::ServerDefault,
+        }
+    }
+
     pub async fn wait_for_relay(&self) -> Result<Vec<maka_remote_pairing::RelayEndpoint>> {
         let routes = self.peer.wait_for_relay().await?;
-        self.host.set_native_relays(routes.clone())?;
+        self.host.set_native_relays(self.source(), routes.clone())?;
         Ok(routes)
     }
 
@@ -141,6 +173,7 @@ impl HostPeerTransport {
     ) -> Result<()> {
         let mut pending = JoinSet::new();
         let mut streams = JoinSet::new();
+        let mut protocols = JoinSet::new();
         let (observe, observations) = mpsc::channel(16);
         let observe_stop = CancellationToken::new();
         let mut observer = JoinSet::new();
@@ -160,7 +193,7 @@ impl HostPeerTransport {
         let mut last_wall = std::time::SystemTime::now();
         let mut last_mono = std::time::Instant::now();
         let result: Result<()> = async {
-            self.host.set_native_relays(self.peer.connected_relays(&home.get()))?;
+            self.host.set_native_relays(self.source(), self.peer.connected_relays(&home.get()))?;
             loop {
                 tokio::select! {
                     biased;
@@ -184,7 +217,7 @@ impl HostPeerTransport {
                         }
                     }
                     statuses = home.updated() => {
-                        self.host.set_native_relays(self.peer.connected_relays(&statuses?))?;
+                        self.host.set_native_relays(self.source(), self.peer.connected_relays(&statuses?))?;
                     }
                     revoked = self.revoked.recv() => match revoked {
                         Ok(peer) => {
@@ -214,6 +247,12 @@ impl HostPeerTransport {
                                 continue;
                             }
                         };
+                        if !matches!(conn.alpn(), HOST_ALPN | PAIRING_INFO_ALPN) {
+                            if let Some(handler) = self.protocols.get(conn.alpn()) {
+                                protocols.spawn(handler(conn));
+                            }
+                            continue;
+                        }
                         let canonical = hex::encode(conn.remote_id().as_bytes());
                         let client_key = match parse_peer_id(&canonical) {
                             Ok(key) => key,
@@ -232,7 +271,9 @@ impl HostPeerTransport {
                         let transport = conn.clone();
                         let host = self.host.clone();
                         let admission = self.admission.clone();
-                        if matches!(admission, Admission::PairingWindow) {
+                        if matches!(admission, Admission::PairingWindow)
+                            || self.host.allows_shared_pairing()
+                        {
                             let sas = export_sas(&conn, &self.peer.local_key, &client_key)?;
                             let observation = self.host.peer_handshake_observation(peer_id.clone(), sas.clone());
                             // Advisory only; neither SQLite nor a full queue may stall ingress.
@@ -254,8 +295,13 @@ impl HostPeerTransport {
                             }
                         }
                     }
+                    Some(outcome) = protocols.join_next() => {
+                        if let Err(error) = outcome? {
+                            tracing::debug!(%error, "peer protocol handler failed");
+                        }
+                    }
                     incoming = self.peer.endpoint.accept() => match incoming {
-                        Some(incoming) if pending.len() + streams.len() >= self.max_connections.get() => {
+                        Some(incoming) if pending.len() + streams.len() + protocols.len() >= self.max_connections.get() => {
                             incoming.refuse();
                         }
                         Some(incoming) => {
@@ -274,9 +320,10 @@ impl HostPeerTransport {
             }
         }.await;
         observe_stop.cancel();
-        let withdraw = self.host.set_native_relays(Vec::new());
+        self.host.stop_remote_path(self.source());
         self.peer.close().await;
         pending.shutdown().await;
+        protocols.shutdown().await;
         let drained: Result<()> = async {
             while let Some(outcome) = streams.join_next().await {
                 outcome?;
@@ -289,10 +336,7 @@ impl HostPeerTransport {
             .await
             .expect("one observation worker")
             .map_err(Into::into);
-        result
-            .and(withdraw.map_err(Into::into))
-            .and(drained)
-            .and(observed)
+        result.and(drained).and(observed)
     }
 }
 
@@ -347,7 +391,10 @@ async fn serve_connection(
     if let Admission::Directory(directory) = &admission {
         use maka_host_runtime::application::host::DirectoryPeerAccess;
         match host.directory_peer_access(peer_id).await {
-            Ok(DirectoryPeerAccess::Granted) => serve_streams(&conn, peer_id, ingress).await,
+            Ok(DirectoryPeerAccess::Granted) => {
+                serve_streams(&conn, peer_id, ingress).await;
+                return;
+            }
             Ok(DirectoryPeerAccess::RosterDenied { locally_blocked }) => {
                 // For stale roster entries, whether we contact Server must not reveal local policy.
                 let active = tokio::select! {
@@ -370,17 +417,22 @@ async fn serve_connection(
                     (PEER_ACCESS_REVOKED_CODE, b"peer has no directory grant")
                 };
                 conn.close(code.into(), reason);
+                return;
             }
-            Ok(DirectoryPeerAccess::NoGrant) => conn.close(
-                PEER_ACCESS_REVOKED_CODE.into(),
-                b"peer has no directory grant",
-            ),
+            Ok(DirectoryPeerAccess::NoGrant) if host.allows_shared_pairing() => {}
+            Ok(DirectoryPeerAccess::NoGrant) => {
+                conn.close(
+                    PEER_ACCESS_REVOKED_CODE.into(),
+                    b"peer has no directory grant",
+                );
+                return;
+            }
             Err(error) => {
                 tracing::warn!(%error, "could not check directory peer access");
                 conn.close(0u32.into(), b"could not check peer access");
+                return;
             }
         }
-        return;
     }
     let _ = admission;
     let streams = serve_streams(&conn, peer_id, ingress);

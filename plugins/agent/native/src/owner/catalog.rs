@@ -19,13 +19,11 @@
 
 use super::send::NativeMutation;
 use super::*;
-use maka_agent_facts::durable::UnixMillis;
-use maka_agent_state::session_catalog::{
-    ControlCommand, ControlEdit, ControlStatement, SessionCatalog,
-};
+use maka_agent_facts::durable::{FactId, UnixMillis};
+use maka_agent_state::session_catalog::{ControlStatement, SessionCatalog};
 use maka_event_log::{
     StoreError,
-    writeback::{Prepared, Statement},
+    writeback::{Notification, Prepared, Statement},
 };
 use maka_plugin_core::operation::RecoveryRef;
 
@@ -75,103 +73,77 @@ impl Owner {
             }));
         }
         let catalog = self.canonical_catalog()?;
-        let Some(mut record) = catalog
+        catalog
             .record(&input.session_id)
             .await
-            .map_err(|error| error.to_string())?
-        else {
-            return Ok(NativeMutation::Returned(MarkReadResult::Rejected {
-                reason: Rejection::SessionUnavailable,
-            }));
-        };
-        let current_tail = record
-            .last_message
-            .as_ref()
-            .map(|message| message.tail_message_id.clone());
-        match input.message_id.as_deref() {
-            Some(expected) => {
-                if current_tail.as_deref() != Some(expected) {
-                    return Ok(NativeMutation::Returned(MarkReadResult::Observed {
-                        session: Box::new(crate::service::summary(self, record)?),
-                    }));
-                }
-            }
-            None => {
-                if !record.read_state.has_unread || current_tail.is_none() {
-                    return Ok(NativeMutation::Returned(MarkReadResult::Observed {
-                        session: Box::new(crate::service::summary(self, record)?),
-                    }));
-                }
-            }
-        }
-        let command = ControlCommand {
-            id: self.control_id(operation, "mark_read"),
-            at: UnixMillis(now().try_into().map_err(|_| "agent_clock_invalid")?),
-            expected_revision: record.control_revision,
-            edit: ControlEdit::MarkRead {
-                message_id: input.message_id.clone(),
-            },
-        };
-        if input.message_id.is_none() {
-            let writer = self
-                .store
-                .data_writer()
-                .map_err(|error| error.to_string())?;
-            let statement = catalog.control_statement(input.session_id.clone(), command);
-            let session_id = input.session_id;
-            let data_source = self.data_source.clone();
-            let change = writer
-                .prepare_result(|_| {
-                    Ok(MarkReadCurrentTailStatement {
-                        catalog,
-                        session_id,
-                        statement,
-                        data_source,
-                    })
+            .map_err(|error| error.to_string())?;
+        let writer = self
+            .store
+            .data_writer()
+            .map_err(|error| error.to_string())?;
+        let id = self.control_id(operation, "mark_read");
+        let at = UnixMillis(now().try_into().map_err(|_| "agent_clock_invalid")?);
+        let session_id = input.session_id;
+        let message_id = input.message_id;
+        let data_source = self.data_source.clone();
+        let change = writer
+            .prepare_result(|_| {
+                Ok(MarkReadStatement {
+                    catalog,
+                    session_id,
+                    id,
+                    at,
+                    message_id,
+                    data_source,
                 })
-                .map_err(|error| error.to_string())?;
-            return Ok(NativeMutation::Computed { change });
-        }
-        let change = catalog.prepare(input.session_id, command);
-        // The statement verifies this exact tail and control revision in the
-        // transaction that commits the original Host receipt.
-        record.read_state.has_unread = false;
-        record.read_state.last_read_message_id = current_tail;
-        record.status.late_evidence = false;
-        Ok(NativeMutation::Commit {
-            value: MarkReadResult::Observed {
-                session: Box::new(crate::service::summary(self, record)?),
-            },
-            change,
-        })
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(NativeMutation::Computed { change })
     }
 }
 
-struct MarkReadCurrentTailStatement {
+struct MarkReadStatement {
     catalog: SessionCatalog,
     session_id: String,
-    statement: ControlStatement,
+    id: FactId,
+    at: UnixMillis,
+    message_id: Option<String>,
     data_source: DataSource,
 }
 
-impl Statement for MarkReadCurrentTailStatement {
+impl Statement for MarkReadStatement {
     type Value = MarkReadResult;
     type Output = MarkReadResult;
 
     fn execute(&self, c: &rusqlite::Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let committed = self.statement.execute(c)?;
-        let record = self
-            .catalog
-            .record_in_tx(c, &self.session_id)?
-            .ok_or(StoreError::SessionNotFound)?;
+        let Some((record, changed)) = self.catalog.mark_read_in_tx(
+            c,
+            &self.session_id,
+            self.id,
+            self.at,
+            self.message_id.as_deref(),
+        )?
+        else {
+            return Ok(Prepared {
+                value: MarkReadResult::Rejected {
+                    reason: Rejection::SessionUnavailable,
+                },
+                changed: false,
+                notification: Notification::NONE,
+            });
+        };
         let session = crate::service::summary_for(&self.data_source, record)
             .map_err(StoreError::InvalidTransition)?;
         Ok(Prepared {
             value: MarkReadResult::Observed {
                 session: Box::new(session),
             },
-            changed: committed.changed,
-            notification: committed.notification,
+            changed,
+            notification: if changed {
+                Notification::METADATA.with_sessions([self.session_id.clone()])
+            } else {
+                Notification::NONE
+            },
         })
     }
 
@@ -206,214 +178,218 @@ mod tests {
     use std::sync::Arc;
     use uuid::Uuid;
 
-    #[tokio::test]
-    async fn mark_read_current_tail_receipt_matches_advanced_durable_tail() {
-        let temp = tempfile::tempdir().unwrap();
-        let root_owner = RootOwner::create(
-            &temp.path().join("root"),
-            &RootNamespaces {
-                ownership: temp.path().join("owners"),
-                control: temp.path().join("control"),
-            },
-        )
-        .unwrap();
-        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(maka_agent_state::MIGRATIONS)
-            .copied()
-            .collect();
-        let root = Arc::new(
-            RootStore::open(Arc::new(root_owner), &migrations)
-                .await
-                .unwrap(),
-        );
-        let data = root.data_writer().unwrap();
-        let store = Store::new(data.clone(), DriverDomain::new(data.clone()).unwrap()).unwrap();
-        let owner: RunOwner = serde_json::from_value(
-            json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
-        )
-        .unwrap();
-        let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
+    struct StreamingFixture {
+        _temp: tempfile::TempDir,
+        _root: Arc<RootStore>,
+        data: maka_event_log::root_store::DataWriter,
+        store: Store,
+        owner: RunOwner,
+        catalog: SessionCatalog,
+        data_source: DataSource,
+    }
 
-        let creation = root
-            .prepare_session_creation(
-                maka_event_log::root_store::SessionCreationRequest {
-                    id: "s_stream",
-                    fingerprint: "fp-s_stream",
-                    owner_scope: "test/agent",
-                    workspace: |_| json!({"path": "/tmp"}),
-                    project: None,
-                    now: 1_000,
-                },
-                &data,
-                |b| {
-                    Ok(json!({
-                        "title": "Streaming",
-                        "titleIsManual": true,
-                        "labels": [],
-                        "pinned": false,
-                        "workspace": b,
-                        "permissions": WorkspacePermissions {
-                            access: WorkspaceAccess::WorkspaceWrite,
-                            request_permissions: false,
-                        },
-                        "boundary_revision": 1
-                    }))
+    impl StreamingFixture {
+        async fn open() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root_owner = RootOwner::create(
+                &temp.path().join("root"),
+                &RootNamespaces {
+                    ownership: temp.path().join("owners"),
+                    control: temp.path().join("control"),
                 },
             )
-            .await
             .unwrap();
-        data.write(creation).await.unwrap();
-
-        let admit_and_finish = |text_body: &str, at: i64| {
-            let store = &store;
-            let owner = &owner;
-            let text_body = text_body.to_owned();
-            async move {
-                let empty = ContentBlob::json(&json!({})).unwrap();
-                let content = MessageInput::from(text_body);
-                let msg = RootSourceMessage {
-                    message: DeliveredMessage {
-                        message_id: format!("m-{}", Uuid::new_v4()),
-                        submitted_content_digest: content.content_digest().unwrap(),
-                        content: content.clone(),
-                        origin: None,
-                    },
-                    unprepared_content: content,
-                    submitted_placement: Placement::CurrentTurn,
-                    disposition: MessageDisposition::Steering,
-                    submitted_intent: None,
-                    from_channel: false,
-                };
-                let input = ContentBlob::json(&RunInput::Message {
-                    content: msg.message.content.clone(),
-                    request_fingerprint: None,
-                    source_messages: vec![msg],
-                })
-                .unwrap();
-                let spec = RunSpec {
-                    schema_version: SCHEMA_VERSION,
-                    session_id: "s_stream".into(),
-                    owner: owner.clone(),
-                    turn_id: Uuid::new_v4().to_string(),
-                    origin: RunOrigin::Local,
-                    trigger: Trigger::Message {
-                        message_id: format!("t-{}", Uuid::new_v4()),
-                    },
-                    workspace: "/tmp".into(),
-                    permission_basis: maka_sandbox::workspace::PermissionBasis {
-                        boundary_revision: 1,
-                        binding: maka_sandbox::workspace::BindingStamp {
-                            id: Uuid::new_v4(),
-                            permission_epoch: 1,
-                        },
-                    },
-                    permission_ceiling: maka_sandbox::Permissions {
-                        sandbox: maka_sandbox::Sandbox::Disabled,
-                        approval: maka_sandbox::Approval::Never,
-                    },
-                    host_capabilities: Default::default(),
-                    network_approval_ceiling: None,
-                    filesystem_approval_ceiling: None,
-                    backend: BackendSpec::Model {
-                        binding: ModelBinding {
-                            host_root_id: None,
-                            connection_id: "conn-1".into(),
-                            connection_slug: "fixture".into(),
-                            model: "fixture".into(),
-                        },
-                        descriptor: empty.reference().clone(),
-                    },
-                    collaboration: CollaborationMode::Agent,
-                    language: Language::EN,
-                    tool_discovery: false,
-                    allowed_tools: None,
-                    mcp_revision: None,
-                    compaction_prompt: None,
-                    memory_projection: None,
-                    memory_admission: Default::default(),
-                    automatic_memory_epoch: None,
-                    system_prompt: empty.reference().clone(),
-                    tool_selection: empty.reference().clone(),
-                    input: input.reference().clone(),
-                    budget: Budget {
-                        tokens: None,
-                        retries: 1,
-                        deadline: None,
-                    },
-                    budget_basis: None,
-                };
-                let run = store
-                    .admit(Admission::new(spec, UnixMillis(at), vec![empty, input]))
+            let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+                .iter()
+                .chain(maka_agent_state::MIGRATIONS)
+                .copied()
+                .collect();
+            let root = Arc::new(
+                RootStore::open(Arc::new(root_owner), &migrations)
                     .await
-                    .unwrap()
-                    .facts[0]
-                    .run;
-                let claim = store.claim(run).await.unwrap();
-                let head = Head::from(&store.frontier(run).await.unwrap());
-                store
-                    .append(
-                        &claim,
-                        head,
-                        vec![Change::new(
-                            Fact::RunTerminated {
-                                terminal: Terminal::Completed,
-                                diagnostic: None,
+                    .unwrap(),
+            );
+            let data = root.data_writer().unwrap();
+            let store = Store::new(data.clone(), DriverDomain::new(data.clone()).unwrap()).unwrap();
+            let owner: RunOwner = serde_json::from_value(
+                json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+            )
+            .unwrap();
+            let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
+            let creation = root
+                .prepare_session_creation(
+                    maka_event_log::root_store::SessionCreationRequest {
+                        id: "s_stream",
+                        fingerprint: "fp-s_stream",
+                        owner_scope: "test/agent",
+                        workspace: |_| json!({"path": "/tmp"}),
+                        project: None,
+                        now: 1_000,
+                    },
+                    &data,
+                    |b| {
+                        Ok(json!({
+                            "title": "Streaming",
+                            "titleIsManual": true,
+                            "labels": [],
+                            "pinned": false,
+                            "workspace": b,
+                            "permissions": WorkspacePermissions {
+                                access: WorkspaceAccess::WorkspaceWrite,
+                                request_permissions: false,
                             },
-                            UnixMillis(at + 10),
-                        )],
-                        vec![],
-                    )
-                    .await
-                    .unwrap();
-            }
-        };
-
-        // 1. Pre-read observes tail A (with control_revision = 0).
-        admit_and_finish("first", 1_100).await;
-        let pre_read = catalog.record("s_stream").await.unwrap().unwrap();
-        let tail_a = pre_read
-            .last_message
-            .as_ref()
-            .unwrap()
-            .tail_message_id
-            .clone();
-        assert!(pre_read.read_state.has_unread);
-
-        let command = ControlCommand {
-            id: FactId::new(),
-            at: UnixMillis(1_500),
-            expected_revision: pre_read.control_revision,
-            edit: ControlEdit::MarkRead { message_id: None },
-        };
-        let stmt = MarkReadCurrentTailStatement {
-            catalog: catalog.clone(),
-            session_id: "s_stream".into(),
-            statement: catalog.control_statement("s_stream".into(), command),
-            data_source: DataSource {
+                            "boundary_revision": 1
+                        }))
+                    },
+                )
+                .await
+                .unwrap();
+            data.write(creation).await.unwrap();
+            let data_source = DataSource {
                 state_domain: "test".into(),
                 deployment: owner.deployment,
                 namespace: owner.namespace.clone(),
-            },
-        };
+            };
+            Self {
+                _temp: temp,
+                _root: root,
+                data,
+                store,
+                owner,
+                catalog,
+                data_source,
+            }
+        }
 
-        // 2. Concurrent streaming commits tail B before the markRead write transaction runs;
-        // control_revision stays 0.
-        admit_and_finish("second", 1_300).await;
-        let advanced = catalog.record("s_stream").await.unwrap().unwrap();
-        let tail_b = advanced
-            .last_message
-            .as_ref()
-            .unwrap()
-            .tail_message_id
-            .clone();
+        async fn admit_and_finish(&self, text_body: &str, at: i64) -> String {
+            let empty = ContentBlob::json(&json!({})).unwrap();
+            let content = MessageInput::from(text_body.to_owned());
+            let msg = RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: format!("m-{}", Uuid::new_v4()),
+                    submitted_content_digest: content.content_digest().unwrap(),
+                    content: content.clone(),
+                    origin: None,
+                },
+                unprepared_content: content,
+                submitted_placement: Placement::CurrentTurn,
+                disposition: MessageDisposition::Steering,
+                submitted_intent: None,
+                from_channel: false,
+            };
+            let input = ContentBlob::json(&RunInput::Message {
+                content: msg.message.content.clone(),
+                request_fingerprint: None,
+                source_messages: vec![msg],
+            })
+            .unwrap();
+            let spec = RunSpec {
+                schema_version: SCHEMA_VERSION,
+                session_id: "s_stream".into(),
+                owner: self.owner.clone(),
+                turn_id: Uuid::new_v4().to_string(),
+                origin: RunOrigin::Local,
+                trigger: Trigger::Message {
+                    message_id: format!("t-{}", Uuid::new_v4()),
+                },
+                workspace: "/tmp".into(),
+                permission_basis: maka_sandbox::workspace::PermissionBasis {
+                    boundary_revision: 1,
+                    binding: maka_sandbox::workspace::BindingStamp {
+                        id: Uuid::new_v4(),
+                        permission_epoch: 1,
+                    },
+                },
+                permission_ceiling: maka_sandbox::Permissions {
+                    sandbox: maka_sandbox::Sandbox::Disabled,
+                    approval: maka_sandbox::Approval::Never,
+                },
+                host_capabilities: Default::default(),
+                network_approval_ceiling: None,
+                filesystem_approval_ceiling: None,
+                backend: BackendSpec::Model {
+                    binding: ModelBinding {
+                        host_root_id: None,
+                        connection_id: "conn-1".into(),
+                        connection_slug: "fixture".into(),
+                        model: "fixture".into(),
+                    },
+                    descriptor: empty.reference().clone(),
+                },
+                collaboration: CollaborationMode::Agent,
+                language: Language::EN,
+                tool_discovery: false,
+                allowed_tools: None,
+                mcp_revision: None,
+                compaction_prompt: None,
+                memory_projection: None,
+                memory_admission: Default::default(),
+                automatic_memory_epoch: None,
+                system_prompt: empty.reference().clone(),
+                tool_selection: empty.reference().clone(),
+                input: input.reference().clone(),
+                budget: Budget {
+                    tokens: None,
+                    retries: 1,
+                    deadline: None,
+                },
+                budget_basis: None,
+            };
+            let run = self
+                .store
+                .admit(Admission::new(spec, UnixMillis(at), vec![empty, input]))
+                .await
+                .unwrap()
+                .facts[0]
+                .run;
+            let claim = self.store.claim(run).await.unwrap();
+            let head = Head::from(&self.store.frontier(run).await.unwrap());
+            self.store
+                .append(
+                    &claim,
+                    head,
+                    vec![Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Completed,
+                            diagnostic: None,
+                        },
+                        UnixMillis(at + 10),
+                    )],
+                    vec![],
+                )
+                .await
+                .unwrap();
+            self.catalog
+                .record("s_stream")
+                .await
+                .unwrap()
+                .unwrap()
+                .last_message
+                .unwrap()
+                .tail_message_id
+        }
+
+        fn statement(&self, at: i64, message_id: Option<String>) -> MarkReadStatement {
+            MarkReadStatement {
+                catalog: self.catalog.clone(),
+                session_id: "s_stream".into(),
+                id: FactId::new(),
+                at: UnixMillis(at),
+                message_id,
+                data_source: self.data_source.clone(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mark_read_current_tail_receipt_matches_advanced_durable_tail() {
+        let fx = StreamingFixture::open().await;
+        let tail_a = fx.admit_and_finish("first", 1_100).await;
+        let stmt = fx.statement(1_500, None);
+        let tail_b = fx.admit_and_finish("second", 1_300).await;
         assert_ne!(tail_a, tail_b);
-        assert_eq!(advanced.control_revision, pre_read.control_revision);
 
-        // 3. Executing the computed statement commits ReadThrough(B) AND computes the Host
-        // receipt from the post-commit row inside the same transaction (tail B, NOT stale A).
-        let receipt = data.write(stmt).await.unwrap();
-        let MarkReadResult::Observed { session } = receipt else {
+        let MarkReadResult::Observed { session } = fx.data.write(stmt).await.unwrap() else {
             panic!("expected Observed receipt");
         };
         assert!(!session.has_unread);
@@ -423,11 +399,31 @@ mod tests {
             Some(tail_b.as_str())
         );
 
-        let persisted = catalog.record("s_stream").await.unwrap().unwrap();
+        let persisted = fx.catalog.record("s_stream").await.unwrap().unwrap();
         assert!(!persisted.read_state.has_unread);
         assert_eq!(
             persisted.read_state.last_read_message_id.as_deref(),
             Some(tail_b.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn mark_read_stale_message_id_observes_advanced_tail_without_error() {
+        let fx = StreamingFixture::open().await;
+        let tail_a = fx.admit_and_finish("first", 1_100).await;
+        let stmt = fx.statement(1_500, Some(tail_a.clone()));
+        let tail_b = fx.admit_and_finish("second", 1_300).await;
+        assert_ne!(tail_a, tail_b);
+
+        let MarkReadResult::Observed { session } = fx.data.write(stmt).await.unwrap() else {
+            panic!("expected Observed receipt");
+        };
+        assert!(session.has_unread);
+        assert_eq!(session.tail_message_id.as_deref(), Some(tail_b.as_str()));
+        assert_eq!(session.last_read_message_id, None);
+
+        let persisted = fx.catalog.record("s_stream").await.unwrap().unwrap();
+        assert!(persisted.read_state.has_unread);
+        assert_eq!(persisted.read_state.last_read_message_id, None);
     }
 }

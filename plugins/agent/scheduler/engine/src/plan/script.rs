@@ -205,9 +205,10 @@ impl<'de> Deserialize<'de> for ScriptOutcome {
 mod tests {
     use super::*;
     use crate::{
+        command::Update,
         plan::TaskPlan,
         schedule::Schedule,
-        task::{Create, Creator, TaskEffect},
+        task::{Create, Creator, Outcome, Run, TaskEffect},
     };
     use serde::{Deserialize, Serialize};
     use serde_json::json;
@@ -264,7 +265,18 @@ mod tests {
             json!({ "data": null })
         );
 
-        let mut plan = TaskPlan::<DummyEffect, ()>::create(
+        let mut plan = script_plan();
+        plan.record_condition(1_000, Ok(outcome), |_| None)
+            .expect("fire once");
+        assert!(plan.pending.is_some());
+        let roundtrip: TaskPlan<DummyEffect, ()> =
+            serde_json::from_value(serde_json::to_value(&plan).unwrap())
+                .expect("persisted long last_dedupe_key must deserialize");
+        assert_eq!(roundtrip, plan);
+    }
+
+    fn script_plan() -> TaskPlan<DummyEffect, ()> {
+        TaskPlan::create(
             "t1".into(),
             Create {
                 title: "watch".into(),
@@ -282,13 +294,75 @@ mod tests {
             "UTC".into(),
             0,
         )
-        .expect("create plan");
-        plan.record_condition(1_000, Ok(outcome))
-            .expect("fire once");
-        assert!(plan.pending.is_some());
-        let roundtrip: TaskPlan<DummyEffect, ()> =
-            serde_json::from_value(serde_json::to_value(&plan).unwrap())
-                .expect("persisted long last_dedupe_key must deserialize");
-        assert_eq!(roundtrip, plan);
+        .expect("create plan")
+    }
+
+    #[test]
+    fn resume_and_reschedule_rearm_script_notices_but_renaming_does_not() {
+        let check = |plan: &mut TaskPlan<DummyEffect, ()>, at| {
+            plan.record_condition(at, Err("offline".into()), |_| {
+                Some((DummyEffect, "check failed".into()))
+            })
+            .unwrap();
+            if let Some(fire) = &plan.pending {
+                plan.settle(Run {
+                    id: fire.id.clone(),
+                    at,
+                    outcome: Outcome::Ok,
+                    message: "admitted".into(),
+                    session_id: Some("owner".into()),
+                    run_id: None,
+                })
+                .unwrap();
+            }
+        };
+        let mut plan = script_plan();
+        check(&mut plan, 1_000);
+        check(&mut plan, 61_000);
+        assert_eq!(plan.task.runs.len(), 1);
+        assert_eq!(plan.task.next_fire_at, Some(181_000));
+
+        let paused = plan.pause(62_000);
+        assert_eq!(paused.task.last_error.as_deref(), Some("offline"));
+        assert_eq!(paused.consecutive_errors(), 2);
+        let mut plan = paused.resume(63_000).unwrap();
+        assert_eq!(plan.task.last_error, None);
+        assert_eq!(plan.consecutive_errors(), 0);
+        assert_eq!(plan.task.next_fire_at, Some(121_000));
+        check(&mut plan, 121_000);
+        assert_eq!(plan.task.runs.len(), 2);
+
+        let mut plan = plan
+            .update(
+                Update {
+                    title: Some("renamed".into()),
+                    ..Update::default()
+                },
+                122_000,
+            )
+            .unwrap();
+        assert_eq!(plan.task.last_error.as_deref(), Some("offline"));
+        assert_eq!(plan.consecutive_errors(), 1);
+        check(&mut plan, 181_000);
+        assert_eq!(plan.consecutive_errors(), 2);
+        assert_eq!(plan.task.runs.len(), 2);
+
+        let mut plan = plan
+            .update(
+                Update {
+                    schedule: Some(Schedule::Script {
+                        source: "throw Error('offline');".into(),
+                        every_seconds: 60,
+                        start_at: 183_000,
+                    }),
+                    ..Update::default()
+                },
+                182_000,
+            )
+            .unwrap();
+        assert_eq!(plan.task.last_error, None);
+        assert_eq!(plan.consecutive_errors(), 0);
+        check(&mut plan, 183_000);
+        assert_eq!(plan.task.runs.len(), 3);
     }
 }

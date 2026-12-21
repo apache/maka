@@ -646,7 +646,7 @@ test('request-owned one-shot flag prevents duplicate submit across remounts and 
   await Promise.all(pending);
 
   assert.equal(sampleCount, 1);
-  assert.match(firstActivation.error(), /Select a model for Maka Bot first\./);
+  assert.match(firstActivation.error(), /Select a model for Baka first\./);
 
   // Simulate plugin hot-reload / re-activation: brand new activate() controller instance remounts
   // QuickQaPanelView with the preserved panel.params — must NOT re-submit the already-consumed request.

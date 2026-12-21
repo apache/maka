@@ -496,11 +496,7 @@ export function createPluginSettings(
       inventory.set(null);
       detailFields.set(null);
     });
-    operations.notice.set(
-      message(
-        'Plugin configuration saved. Enabled is the desired state; services may still be reconciling.',
-      ),
-    );
+    operations.notice.set(message('Plugin settings saved'));
     if (visible()) await load(keep);
   };
   const closeEditor = () => {

@@ -10,5 +10,6 @@ module NativeShellC {
     link framework "CoreText"
     link framework "ImageIO"
     link framework "AuthenticationServices"
+    link framework "Network"
     link "iconv"
 }

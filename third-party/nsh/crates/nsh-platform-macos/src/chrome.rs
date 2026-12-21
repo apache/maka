@@ -38,7 +38,9 @@
 //!   carries them out (the focused field's `copy:`, the application's
 //!   `terminate:`); an item with a role is never reported to the app.
 //!   Other items target an [`MenuTarget`] of the surface, which reports
-//!   their id as [`EventKind::Menu`]. AppKit enables the items as it
+//!   their id as [`EventKind::Menu`]. Popup and context menus instead bind
+//!   items to a per-menu [`PopupMenuTarget`] and dispatch the chosen id
+//!   once AppKit's modal menu tracking loop exits. AppKit enables the items as it
 //!   validates the menu, as it does its own: a role is enabled when the
 //!   responder chain can carry it out (`Undo` with something to undo,
 //!   `Paste` in a field), and gets AppKit's title for the state (`Exit
@@ -64,8 +66,8 @@ use dispatch2::DispatchQueue;
 use nsh_core::{
     EventKind, EventPayload, ImageSource, NodeId, PayloadValue, ROOT_ID,
     desktop::{
-        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, TitleBarOptions,
-        TitleBarStyle, WindowEvent, WindowFrame, menu_icon,
+        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut,
+        TitleBarControls, TitleBarOptions, TitleBarStyle, WindowEvent, WindowFrame, menu_icon,
     },
     geometry::{DevicePixels, Edges, Points, size},
 };
@@ -73,14 +75,14 @@ use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
     msg_send,
     rc::{Retained, Weak},
-    runtime::{ProtocolObject, Sel},
+    runtime::{AnyObject, ProtocolObject, Sel},
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSButton, NSEvent, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem,
-    NSRunningApplication, NSScreen, NSView, NSViewFrameDidChangeNotification, NSWindow,
-    NSWindowButton, NSWindowDidMoveNotification, NSWindowDidResizeNotification, NSWindowStyleMask,
-    NSWindowTitleVisibility,
+    NSApplication, NSButton, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage,
+    NSMenu, NSMenuItem, NSRunningApplication, NSScreen, NSView, NSViewFrameDidChangeNotification,
+    NSWindow, NSWindowButton, NSWindowDidMoveNotification, NSWindowDidResizeNotification,
+    NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
@@ -127,6 +129,16 @@ pub(crate) fn app_name() -> String {
         .unwrap_or_default()
 }
 
+fn dispatch_menu_id(surface: &Surface, id: isize) {
+    if id > 0 {
+        surface.event(
+            ROOT_ID,
+            EventKind::Menu,
+            EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]),
+        );
+    }
+}
+
 define_class!(
     /// The target of a surface's menu items: reports the chosen item's tag
     /// (its id) to the surface with its key.
@@ -144,14 +156,27 @@ define_class!(
             let Some(surface) = Surface::with_key(*self.ivars()) else {
                 return;
             };
-            let id = item.tag();
-            if id > 0 {
-                surface.event(
-                    ROOT_ID,
-                    EventKind::Menu,
-                    EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]),
-                );
-            }
+            dispatch_menu_id(&surface, item.tag());
+        }
+    }
+);
+
+define_class!(
+    /// The target of a popup or context menu's items: records the chosen
+    /// item's tag so the caller can dispatch it after AppKit's modal menu
+    /// tracking loop exits.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Cell<isize>]
+    #[name = "NshPopupMenuTarget"]
+    pub(crate) struct PopupMenuTarget;
+
+    unsafe impl NSObjectProtocol for PopupMenuTarget {}
+
+    impl PopupMenuTarget {
+        #[unsafe(method(popupMenuItemChosen:))]
+        fn chosen(&self, item: &NSMenuItem) {
+            self.ivars().set(item.tag());
         }
     }
 );
@@ -198,6 +223,12 @@ pub(crate) struct TitleBar {
     /// Where the app put the window's buttons: the close button's left edge
     /// from the window's, and optionally its top edge (else centered in the bar).
     controls_offset: Cell<Option<(f32, Option<f32>)>>,
+    /// Who draws the window's buttons in a hidden title bar: `App` hides
+    /// the traffic lights.
+    controls_by: Cell<TitleBarControls>,
+    /// NSH hid the traffic lights ([`show_traffic_lights`]): only those it
+    /// hid are shown again, not ones a host hid.
+    lights_hidden: Cell<bool>,
     /// The traffic lights placed in the app's bar; dropping it gives them
     /// back to AppKit.
     traffic_lights: RefCell<Option<TrafficLights>>,
@@ -292,6 +323,36 @@ pub(crate) fn update_area(surface: &Surface) {
     }
 }
 
+impl TitleBar {
+    /// The app draws the window's buttons in its hidden title bar
+    /// (`controls: "app"`): the traffic lights are hidden.
+    fn app_controls(&self) -> bool {
+        self.style.get() == TitleBarStyle::Hidden && self.controls_by.get() == TitleBarControls::App
+    }
+}
+
+/// Hides `window`'s traffic lights while the app draws its own buttons,
+/// or shows them again. AppKit may make them anew when the style changes,
+/// so this runs with every placement ([`place_controls`]).
+fn show_traffic_lights(bar: &TitleBar, window: &NSWindow) {
+    let hide = bar.app_controls();
+    if !hide && !bar.lights_hidden.get() {
+        return;
+    }
+    bar.lights_hidden.set(hide);
+    for kind in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        if let Some(button) = window.standardWindowButton(kind)
+            && button.isHidden() != hide
+        {
+            button.setHidden(hide);
+        }
+    }
+}
+
 /// Whether [`title_bar_area`] reads `window`'s toolbar height from
 /// `contentLayoutRect`: a toolbar without the title bar view around the
 /// window's buttons (a window without them).
@@ -318,8 +379,8 @@ pub(crate) fn title_bar_area(bar: &TitleBar, window: &NSWindow) -> Edges<Points>
         if !keeps_controls_in_full_screen(window) {
             return Edges::default();
         }
-        let left = if bar.full_screen_shown.get() {
-            controls_width(window)
+        let left = if bar.full_screen_shown.get() && !bar.app_controls() {
+            full_screen_controls_width(window, bar.controls_offset.get())
         } else {
             0.0
         };
@@ -344,12 +405,22 @@ pub(crate) fn title_bar_area(bar: &TitleBar, window: &NSWindow) -> Edges<Points>
         title_bar_view_height(window).unwrap_or_else(|| {
             toolbar_height(frame.size.height, window.contentLayoutRect(), natural)
         })
-    } else if bar.traffic_lights.borrow().is_some() {
-        // The app's bar, the traffic lights centered in it.
+    } else if bar.traffic_lights.borrow().is_some() || bar.app_controls() {
+        // The app's bar, the traffic lights centered in it (or none).
         bar.height.get().unwrap_or(natural)
     } else {
         natural
     };
+    if bar.app_controls() {
+        return Edges {
+            top: Points(if height > 0.0 {
+                height
+            } else {
+                TITLE_BAR_HEIGHT
+            }),
+            ..Edges::default()
+        };
+    }
     let left = controls_width(window);
     let mut top = if height > 0.0 {
         height
@@ -381,6 +452,18 @@ fn controls_width(window: &NSWindow) -> f32 {
         })
         .filter(|w| *w > 8.0)
         .unwrap_or(TRAFFIC_LIGHTS_WIDTH)
+}
+
+// In full screen we move the whole bar. The zoom button's frame is still
+// relative to that bar, so include the shift when reserving space for it.
+fn full_screen_controls_width(window: &NSWindow, offset: Option<(f32, Option<f32>)>) -> f32 {
+    let width = controls_width(window);
+    if let Some((x, _)) = offset
+        && let Some(close) = window.standardWindowButton(NSWindowButton::CloseButton)
+    {
+        return width + x - close.frame().origin.x as f32;
+    }
+    width
 }
 
 /// Whether full screen `window` keeps its traffic lights in the app's bar:
@@ -475,6 +558,10 @@ struct TrafficLights {
     buttons: Vec<(Retained<NSButton>, NSPoint)>,
     /// Frame-change and window-resize observers (tokens of the default center).
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    /// In full screen, the local event monitor handing the app's window
+    /// the presses AppKit's bar window takes away from its bar
+    /// ([`pass_through`]).
+    pass_through: Option<Retained<AnyObject>>,
 }
 
 impl TrafficLights {
@@ -570,17 +657,26 @@ impl TrafficLights {
             )
         });
         // AppKit's window of the bar moves while it reveals it.
-        if in_full_screen && let Some(bar_window) = close.window() {
+        // Until AppKit has moved the buttons into it, they may still be in
+        // the app's window, which is not one to hand presses back from.
+        let bar_window = in_full_screen
+            .then(|| close.window())
+            .flatten()
+            .filter(|bar_window| !std::ptr::eq(&**bar_window, window));
+        if let Some(bar_window) = &bar_window {
             // SAFETY: as above; the observer is removed on drop.
             observers.push(unsafe {
                 center.addObserverForName_object_queue_usingBlock(
                     Some(NSWindowDidMoveNotification),
-                    Some(&bar_window),
+                    Some(bar_window),
                     None,
                     &frame_block,
                 )
             });
         }
+        let pass_through = bar_window
+            .as_ref()
+            .and_then(|bar_window| pass_through(window, bar_window, &buttons));
         Some(Self {
             window: Weak::from(window),
             full_screen: in_full_screen,
@@ -593,6 +689,7 @@ impl TrafficLights {
             container,
             buttons,
             observers,
+            pass_through,
         })
     }
 
@@ -636,7 +733,12 @@ impl TrafficLights {
     /// reveal has moved their container and its window, at the reveal's
     /// opacity. Whether they are coming in (or in) after this move, when a
     /// move says.
-    fn follow_full_screen(&self, window: &NSWindow, height: f64) -> Option<bool> {
+    fn follow_full_screen(
+        &self,
+        window: &NSWindow,
+        height: f64,
+        offset: Option<(f32, Option<f32>)>,
+    ) -> Option<bool> {
         let frame = self.container.frame();
         let tall = frame.size.height;
         if tall <= 0.0 {
@@ -675,14 +777,14 @@ impl TrafficLights {
         let frame = window.frame();
         let top = frame.origin.y + frame.size.height;
         let own = close.frame().size.height;
-        let bottom = top - ((height - own) / 2.0).round() - own;
         let now = bar_window
             .convertRectToScreen(close.convertRect_toView(close.bounds(), None))
-            .origin
-            .y;
-        let delta = bottom - now;
-        if delta.abs() > 0.01 {
+            .origin;
+        let (dx, from_top) = full_screen_position(offset, frame.origin.x, now.x, height, own);
+        let delta = top - from_top - own - now.y;
+        if dx.abs() > 0.01 || delta.abs() > 0.01 {
             let mut origin = bar.frame().origin;
+            origin.x += dx;
             origin.y += if self.container.isFlipped() {
                 -delta
             } else {
@@ -705,7 +807,7 @@ impl TrafficLights {
         if let Some(stand_ins) = stand_ins.as_ref() {
             // Under AppKit's, the same at the same place, they stay: one
             // gone a frame before AppKit's window shows those would blink.
-            stand_ins.place(window, &self.buttons, height, reveal);
+            stand_ins.place(window, &self.buttons, height, reveal, offset);
         }
         shown
     }
@@ -732,6 +834,110 @@ impl TrafficLights {
             hidden.push(view);
         }
     }
+}
+
+/// In full screen AppKit's bar window (`NSToolbarFullScreenWindow`) lies
+/// across the whole top of the screen, over the app's bar, once AppKit
+/// reveals it; with its backdrop hidden ([`TrafficLights::hide_backdrop`])
+/// nothing of it shows but the traffic lights, yet it takes every press
+/// there (#6359). A local monitor hands `window` the presses landing in
+/// `bar_window` anywhere but on its `buttons` while they show (the
+/// stand-ins in `window` take those while it moves), with their drags and
+/// release, at the same point of the screen. Moves and wheels stay
+/// AppKit's: they keep its reveal going while the pointer is over the bar.
+/// So do other buttons' presses (back, forward): a made event has no
+/// button number to say which.
+fn pass_through(
+    window: &NSWindow,
+    bar_window: &NSWindow,
+    buttons: &[(Retained<NSButton>, NSPoint)],
+) -> Option<Retained<AnyObject>> {
+    let window = Weak::from(window);
+    let bar_window = Weak::from(bar_window);
+    let buttons: Vec<Weak<NSButton>> = buttons.iter().map(|(b, _)| Weak::from(&**b)).collect();
+    // Whether the press under way is the app's, for its drags and release.
+    let passing = Cell::new(false);
+    let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+        // SAFETY: AppKit's event, alive while the handler runs.
+        let e = unsafe { event.as_ref() };
+        let (Some(window), Some(bar_window)) = (window.load(), bar_window.load()) else {
+            return event.as_ptr();
+        };
+        if e.windowNumber() != bar_window.windowNumber() {
+            return event.as_ptr();
+        }
+        let kind = e.r#type();
+        let at = e.locationInWindow();
+        let pass = match press_part(kind) {
+            Some(PressPart::Down) => {
+                let lights: Vec<_> = buttons.iter().filter_map(|b| b.load()).collect();
+                let pass = !on_shown_buttons(&lights, at);
+                passing.set(pass);
+                pass
+            }
+            Some(PressPart::Rest) => passing.get(),
+            Some(PressPart::Up) => passing.replace(false),
+            None => false,
+        };
+        if !pass {
+            return event.as_ptr();
+        }
+        let at = window.convertPointFromScreen(bar_window.convertPointToScreen(at));
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind,
+            at,
+            e.modifierFlags(),
+            e.timestamp(),
+            window.windowNumber(),
+            None,
+            e.eventNumber(),
+            e.clickCount(),
+            e.pressure(),
+        )
+        .map_or(event.as_ptr(), Retained::autorelease_ptr)
+    });
+    let mask = NSEventMask::LeftMouseDown
+        | NSEventMask::LeftMouseDragged
+        | NSEventMask::LeftMouseUp
+        | NSEventMask::RightMouseDown
+        | NSEventMask::RightMouseDragged
+        | NSEventMask::RightMouseUp;
+    // SAFETY: the block returns the event it got or one made from it; the
+    // monitor is removed on drop.
+    unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) }
+}
+
+/// The part of a left or right press an event of `kind` is: its start,
+/// a drag, or its release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PressPart {
+    Down,
+    Rest,
+    Up,
+}
+
+fn press_part(kind: NSEventType) -> Option<PressPart> {
+    use NSEventType as T;
+    match kind {
+        T::LeftMouseDown | T::RightMouseDown => Some(PressPart::Down),
+        T::LeftMouseDragged | T::RightMouseDragged => Some(PressPart::Rest),
+        T::LeftMouseUp | T::RightMouseUp => Some(PressPart::Up),
+        _ => None,
+    }
+}
+
+/// Whether `at` (a point of the buttons' window) is on one of `buttons`
+/// while they show: their bar view is drawn ([`TrafficLights::follow_full_screen`]
+/// makes it transparent while AppKit's window moves).
+fn on_shown_buttons(buttons: &[Retained<NSButton>], at: NSPoint) -> bool {
+    let shown = buttons
+        .first()
+        .and_then(|b| crate::view::superview(b))
+        .is_some_and(|bar| !bar.isHidden() && bar.alphaValue() >= 1.0);
+    shown
+        && buttons
+            .iter()
+            .any(|b| !b.isHidden() && contains(b.convertRect_toView(b.bounds(), None), at))
 }
 
 /// Standard window buttons in a full screen window's own frame view, in
@@ -778,6 +984,7 @@ impl StandIns {
         real: &[(Retained<NSButton>, NSPoint)],
         height: f64,
         alpha: f64,
+        offset: Option<(f32, Option<f32>)>,
     ) {
         self.holder.setHidden(alpha <= 0.0);
         if alpha <= 0.0 {
@@ -797,20 +1004,24 @@ impl StandIns {
                     top - height
                 },
             ),
-            NSSize::new(width.min(f64::from(controls_width(window)) + 8.0), height),
+            NSSize::new(
+                width.min(f64::from(full_screen_controls_width(window, offset)) + 8.0),
+                height,
+            ),
         );
         if self.holder.frame() != frame {
             self.holder.setFrame(frame);
         }
+        let close_x = real[0].0.frame().origin.x;
         for (button, (original, _)) in self.buttons.iter().zip(real) {
             let own = button.frame().size.height;
-            let from_top = ((height - own) / 2.0).round();
+            let (dx, from_top) = full_screen_position(offset, 0.0, close_x, height, own);
             let y = if self.holder.isFlipped() {
                 from_top
             } else {
                 height - from_top - own
             };
-            let origin = NSPoint::new(original.frame().origin.x, y);
+            let origin = NSPoint::new(original.frame().origin.x + dx, y);
             if button.frame().origin != origin {
                 button.setFrameOrigin(origin);
             }
@@ -845,6 +1056,11 @@ impl Drop for TrafficLights {
         for observer in self.observers.drain(..) {
             // SAFETY: an observer token of the default center.
             unsafe { center.removeObserver(observer.as_ref()) };
+        }
+        if let Some(monitor) = self.pass_through.take() {
+            // SAFETY: a monitor `addLocalMonitorForEventsMatchingMask`
+            // returned.
+            unsafe { NSEvent::removeMonitor(&monitor) };
         }
         if let Some(bar) = self.bar() {
             bar.setAlphaValue(1.0);
@@ -887,6 +1103,13 @@ impl Drop for TrafficLights {
 /// them back to AppKit when there is none ([`TrafficLights`]). An explicit
 /// offset also keeps the original button spacing, even without a height.
 fn place_traffic_lights(surface: &Surface, id: NodeId, bar: &TitleBar, window: &NSWindow) {
+    if bar.app_controls() {
+        // Hidden: AppKit keeps them where it lays them out.
+        let placed = bar.traffic_lights.borrow_mut().take();
+        drop(placed);
+        bar.full_screen_shown.set(false);
+        return;
+    }
     if full_screen(window) {
         follow_full_screen(surface, id, bar, window);
         return;
@@ -956,7 +1179,9 @@ fn follow_full_screen(surface: &Surface, id: NodeId, bar: &TitleBar, window: &NS
         return;
     };
     let height = bar.height.get().unwrap_or(TITLE_BAR_HEIGHT);
-    let Some(shown) = placed.follow_full_screen(window, f64::from(height)) else {
+    let Some(shown) =
+        placed.follow_full_screen(window, f64::from(height), bar.controls_offset.get())
+    else {
         return;
     };
     if bar.full_screen_shown.replace(shown) != shown {
@@ -1056,6 +1281,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             }
         }
         DesktopCommand::SetTray(tray) => crate::tray::set(surface, tray.as_ref()),
+        DesktopCommand::SetDockMenu(items) => crate::dock::set(surface, items.as_ref()),
         DesktopCommand::RegisterGlobalShortcut { id, shortcut } => {
             crate::global_shortcut::register(surface, *id, shortcut)
         }
@@ -1130,6 +1356,7 @@ pub(crate) fn set_title_bar(
     bar.height.set(options.height.map(|h| h.0));
     bar.controls_offset
         .set(options.controls_offset.map(|o| (o.x.0, o.y.map(|y| y.0))));
+    bar.controls_by.set(options.controls);
     apply_title_bar(surface, id, bar, window);
 }
 
@@ -1191,6 +1418,7 @@ pub(crate) fn place_controls(surface: &Surface, id: NodeId, bar: &TitleBar, wind
     if bar.placing.replace(true) {
         return;
     }
+    show_traffic_lights(bar, window);
     place_traffic_lights(surface, id, bar, window);
     place_at_offset(bar, window);
     bar.placing.set(false);
@@ -1228,6 +1456,23 @@ fn place_at_offset(bar: &TitleBar, window: &NSWindow) {
         if f.origin != origin {
             button.setFrameOrigin(origin);
         }
+    }
+}
+
+/// Horizontal correction and top inset in the same coordinate space.
+/// AppKit's bar is in screen coordinates; stand-ins are window-local.
+fn full_screen_position(
+    offset: Option<(f32, Option<f32>)>,
+    left: f64,
+    close_x: f64,
+    height: f64,
+    own: f64,
+) -> (f64, f64) {
+    let centered = ((height - own) / 2.0).round();
+    match offset {
+        Some((x, Some(y))) => (left + f64::from(x) - close_x, f64::from(y)),
+        Some((x, None)) => (left + f64::from(x) - close_x, centered),
+        None => (0.0, centered),
     }
 }
 
@@ -1296,6 +1541,7 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
 /// release still reach the app.
 pub(crate) fn drag_window(surface: &Surface, window: &NSWindow, event: &NSEvent) {
     if !follows_pointer_itself(window.styleMask()) {
+        crate::input::window_drag_started(surface, window);
         window.performWindowDragWithEvent(event);
         return;
     }
@@ -1723,6 +1969,7 @@ fn relabel(surface: &Surface, labels: &MenuLabels) {
         *surface.chrome.menu_icons.borrow_mut() = loads;
     }
     crate::tray::relabel(surface);
+    crate::dock::relabel(surface);
 }
 
 /// A shortcut as a key equivalent and its modifiers.
@@ -1748,6 +1995,8 @@ fn key_equivalent(shortcut: &Shortcut) -> (String, NSEventModifierFlags) {
         Key::End => function(0xF72B),
         Key::PageUp => function(0xF72C),
         Key::PageDown => function(0xF72D),
+        // NSPrintScreenFunctionKey.
+        Key::PrintScreen => function(0xF72E),
     };
     let mut mask = NSEventModifierFlags::empty();
     for (on, flag) in [
@@ -1830,6 +2079,12 @@ pub(crate) fn icon_image(icon: &crate::image::MenuIcon, side: Points) -> Retaine
     image
 }
 
+#[derive(Clone, Copy)]
+enum MenuDispatch<'a> {
+    Surface,
+    Popup(&'a PopupMenuTarget),
+}
+
 /// A menu of `items`, titled `title`; the loads of their icons go in
 /// `loads`.
 pub(crate) fn menu(
@@ -1838,8 +2093,42 @@ pub(crate) fn menu(
     items: &[MenuItem],
     loads: &mut Vec<crate::image::Load>,
 ) -> Retained<NSMenu> {
+    build_menu(surface, title, items, loads, MenuDispatch::Surface)
+}
+
+/// A popup or context menu of `items`, titled `title`, whose chosen item
+/// tag is recorded in the returned [`PopupMenuTarget`] until tracking exits.
+pub(crate) fn popup_menu(
+    surface: &Surface,
+    title: &str,
+    items: &[MenuItem],
+    loads: &mut Vec<crate::image::Load>,
+) -> (Retained<NSMenu>, Retained<PopupMenuTarget>) {
+    let target = PopupMenuTarget::alloc(surface.mtm).set_ivars(Cell::new(0));
+    // SAFETY: NSObject's initializer.
+    let target: Retained<PopupMenuTarget> = unsafe { msg_send![super(target), init] };
+    let menu = build_menu(surface, title, items, loads, MenuDispatch::Popup(&target));
+    (menu, target)
+}
+
+/// Dispatches the item tag recorded by `target` after menu tracking exits.
+pub(crate) fn dispatch_popup_choice(surface: &Surface, target: &PopupMenuTarget) {
+    dispatch_menu_id(surface, target.ivars().replace(0));
+}
+
+fn build_menu(
+    surface: &Surface,
+    title: &str,
+    items: &[MenuItem],
+    loads: &mut Vec<crate::image::Load>,
+    dispatch: MenuDispatch<'_>,
+) -> Retained<NSMenu> {
     let mtm = surface.mtm;
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
+    let chosen_sel = match dispatch {
+        MenuDispatch::Surface => sel!(menuItemChosen:),
+        MenuDispatch::Popup(_) => sel!(popupMenuItemChosen:),
+    };
     let mut last_separator = true;
     for item in items {
         match item {
@@ -1858,7 +2147,7 @@ pub(crate) fn menu(
                 let selector = match action.role {
                     _ if !action.enabled => Some(disabled()),
                     Some(role) => Some(role_action(role)),
-                    None if action.id != 0 => Some(sel!(menuItemChosen:)),
+                    None if action.id != 0 => Some(chosen_sel),
                     None => None,
                 };
                 // SAFETY: the actions are AppKit's standard ones (sent down
@@ -1874,12 +2163,22 @@ pub(crate) fn menu(
                 if action.shortcut.is_some() {
                     ns.setKeyEquivalentModifierMask(mask);
                 }
-                if selector == Some(sel!(menuItemChosen:)) {
-                    let target = target(surface);
-                    // SAFETY: the target answers `menuItemChosen:`; the
-                    // surface keeps it while its menus exist (menu items do
-                    // not retain their targets).
-                    unsafe { ns.setTarget(Some(&target)) };
+                if selector == Some(chosen_sel) {
+                    match dispatch {
+                        MenuDispatch::Surface => {
+                            let target = target(surface);
+                            // SAFETY: the target answers `menuItemChosen:`; the
+                            // surface keeps it while its menus exist (menu items do
+                            // not retain their targets).
+                            unsafe { ns.setTarget(Some(&target)) };
+                        }
+                        MenuDispatch::Popup(target) => {
+                            // SAFETY: the target answers `popupMenuItemChosen:`;
+                            // the caller keeps it alive across menu tracking (menu
+                            // items do not retain their targets).
+                            unsafe { ns.setTarget(Some(target)) };
+                        }
+                    }
                     ns.setTag(action.id as isize);
                 }
                 if let Some(checked) = action.checked {
@@ -1912,7 +2211,7 @@ pub(crate) fn menu(
             } => {
                 // Inline sections are expanded in the core / nsh-js before
                 // any menu reaches the desktops.
-                let ns = holder(surface, label, *enabled, items, loads);
+                let ns = holder(surface, label, *enabled, items, loads, dispatch);
                 set_icon(surface, &ns, icon.as_ref(), symbol.as_deref(), loads);
                 menu.addItem(&ns);
                 last_separator = false;
@@ -1929,8 +2228,9 @@ fn holder(
     enabled: bool,
     items: &[MenuItem],
     loads: &mut Vec<crate::image::Load>,
+    dispatch: MenuDispatch<'_>,
 ) -> Retained<NSMenuItem> {
-    let sub = menu(surface, label, items, loads);
+    let sub = build_menu(surface, label, items, loads, dispatch);
     // SAFETY: an item with no action (or one nothing answers, which
     // disables it), holding the submenu.
     let ns = unsafe {
@@ -1992,6 +2292,7 @@ fn menu_bar(
     // menus the app left out.
     let mut menus = nsh_core::desktop::menu_bar(items, true);
     surface.chrome.labels.borrow().title_menus(&mut menus);
+    with_role_shortcuts(&mut menus);
     let items = &menus;
     let bar = NSMenu::new(surface.mtm);
     let mut loads = Vec::new();
@@ -2013,7 +2314,14 @@ fn menu_bar(
             ),
             MenuItem::Separator => continue,
         };
-        let ns = holder(surface, &label, enabled, &sub_items, &mut loads);
+        let ns = holder(
+            surface,
+            &label,
+            enabled,
+            &sub_items,
+            &mut loads,
+            MenuDispatch::Surface,
+        );
         if window_menu == Some(index) {
             windows_menu = ns.submenu();
         }
@@ -2021,6 +2329,24 @@ fn menu_bar(
     }
     add_services(surface.mtm, &bar);
     (bar, windows_menu, loads)
+}
+
+/// Gives each role item of `items` that has no shortcut its standard one
+/// on a Mac ([`MenuRole::shortcut`]), as [`role_item`] gives the standard
+/// menu bar's. The items `nsh_core::desktop::menu_bar` adds (the Edit and
+/// Window menus, the app menu's) come without one, and AppKit takes an
+/// item's key equivalent only from its shortcut: without this, Cmd+C,
+/// Cmd+W and the rest did nothing (#6446).
+fn with_role_shortcuts(items: &mut [MenuItem]) {
+    for item in items {
+        match item {
+            MenuItem::Action(action) if action.shortcut.is_none() => {
+                action.shortcut = action.role.and_then(|role| role.shortcut(true));
+            }
+            MenuItem::Submenu { items, .. } => with_role_shortcuts(items),
+            MenuItem::Action(_) | MenuItem::Separator => {}
+        }
+    }
 }
 
 /// Brings back the main menu the app replaced. Called only with a
@@ -2096,31 +2422,11 @@ pub(crate) fn close_open_menu() -> Result<(), String> {
 /// the window the last pointer event was in (the main one, or a window of
 /// the app's own, whose content `at` is in then).
 fn popup(surface: &Rc<Surface>, items: &Arc<[MenuItem]>, at: Option<(f32, f32)>) {
-    // Kept while the menu is open: an icon that arrives then shows at once.
-    let mut loads = Vec::new();
-    let menu = menu(surface, "", items, &mut loads);
-    let before = surface.chrome.open_popup.replace(Some(menu.clone()));
-    track_menu(surface, &menu, at);
-    surface.chrome.open_popup.replace(before);
-    drop(loads);
-    if surface.chrome.popup_closed_by_core.replace(false) {
-        return;
-    }
-    // The app's `Menu.popup` promise settles.
-    surface.event(
-        ROOT_ID,
-        EventKind::Menu,
-        EventPayload::Map(vec![
-            ("id", PayloadValue::Number(0.0)),
-            ("closed", PayloadValue::Bool(true)),
-        ]),
-    );
-}
-
-/// Shows a native context menu and lets the test agent choose from it.
-pub(crate) fn track_menu(surface: &Rc<Surface>, menu: &NSMenu, at: Option<(f32, f32)>) {
     let root = crate::input::event_root(surface);
     let root = root.ns();
+    // Kept while the menu is open: an icon that arrives then shows at once.
+    let mut loads = Vec::new();
+    let (menu, popup_target) = popup_menu(surface, "", items, &mut loads);
     // The root view is flipped: y goes down, as the app's. Without a
     // place, where the root's pointer events put the mouse: the hardware
     // cursor's place only when they put it nowhere, as synthesized input
@@ -2135,14 +2441,30 @@ pub(crate) fn track_menu(surface: &Rc<Surface>, menu: &NSMenu, at: Option<(f32, 
         }
     };
     #[cfg(feature = "dev")]
-    OPEN_MENU.with(|open| *open.borrow_mut() = Some(menu.retain()));
-    // Returns once the menu closed (the chosen item's action sent).
+    OPEN_MENU.with(|open| *open.borrow_mut() = Some(menu.clone()));
+    let before = surface.chrome.open_popup.replace(Some(menu.clone()));
+    // Returns once the menu closed (the chosen item's tag kept in `popup_target`).
     menu.popUpMenuPositioningItem_atLocation_inView(None, location, Some(root));
+    surface.chrome.open_popup.replace(before);
+    drop(loads);
     #[cfg(feature = "dev")]
     OPEN_MENU.with(|open| open.borrow_mut().take());
     // A menu opened during a press (`onPressDown`, a long press) took its
     // release: the press ends here, or the view would stay pressed.
     crate::input::cancel_pointer(surface);
+    if surface.chrome.popup_closed_by_core.replace(false) {
+        return;
+    }
+    dispatch_popup_choice(surface, &popup_target);
+    // The app's `Menu.popup` promise settles.
+    surface.event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![
+            ("id", PayloadValue::Number(0.0)),
+            ("closed", PayloadValue::Bool(true)),
+        ]),
+    );
 }
 
 /// The root view moved to a window, or the window changed: a hidden title
@@ -2212,6 +2534,21 @@ mod tests {
         };
         assert_eq!(title(&action, &labels), "コピー");
         assert_eq!(title(&action, &english), "Copy");
+    }
+
+    #[test]
+    fn full_screen_reveal_keeps_the_app_offset_on_a_second_display() {
+        let offset = Some((16.0, Some(15.0)));
+        let position = |left, close| full_screen_position(offset, left, close, 48.0, 14.0);
+        let left = -1470.0;
+        let (shift, top) = position(left, left + 9.0);
+        assert_eq!((shift, top), (7.0, 15.0));
+        assert_eq!(position(0.0, 9.0), (shift, top));
+        assert_eq!(position(left, left + 9.0 + shift), (0.0, top));
+        assert_eq!(
+            full_screen_position(None, left, left + 9.0, 48.0, 14.0),
+            (0.0, 17.0)
+        );
     }
 
     #[test]
@@ -2316,6 +2653,93 @@ mod tests {
         );
     }
 
+    /// The menu bar of an app that sets only its app menu lists the
+    /// standard keys of the Edit and Window menus it gets; a shortcut the
+    /// app gave stays (#6446).
+    #[test]
+    fn menu_bar_roles_get_their_mac_shortcuts() {
+        let role = |role| {
+            MenuItem::Action(MenuAction {
+                id: 0,
+                label: String::new(),
+                shortcut: None,
+                enabled: true,
+                checked: None,
+                role: Some(role),
+                when: nsh_core::keymap::When::Always,
+                icon: None,
+                symbol: None,
+                destructive: false,
+                subtitle: None,
+            })
+        };
+        let own = Shortcut::parse("mod+shift+h", true).unwrap();
+        let mut hide = role(MenuRole::Hide);
+        if let MenuItem::Action(action) = &mut hide {
+            action.shortcut = Some(own);
+        }
+        let app = MenuItem::Submenu {
+            label: "app".into(),
+            enabled: true,
+            items: vec![role(MenuRole::About), hide, role(MenuRole::Quit)],
+            icon: None,
+            symbol: None,
+            inline: false,
+        };
+        let mut bar = nsh_core::desktop::menu_bar(&[app], true);
+        with_role_shortcuts(&mut bar);
+        fn keys(items: &[MenuItem], out: &mut Vec<(MenuRole, Option<String>)>) {
+            for item in items {
+                match item {
+                    MenuItem::Action(a) => out.push((
+                        a.role.unwrap(),
+                        a.shortcut
+                            .as_ref()
+                            .map(|s| s.label_for(nsh_core::platform::Os::MacOs)),
+                    )),
+                    MenuItem::Submenu { items, .. } => keys(items, out),
+                    MenuItem::Separator => {}
+                }
+            }
+        }
+        let mut found = Vec::new();
+        keys(&bar, &mut found);
+        let key = |role| {
+            found
+                .iter()
+                .find(|(r, _)| *r == role)
+                .unwrap_or_else(|| panic!("{role:?} missing"))
+                .1
+                .clone()
+        };
+        for role in [
+            MenuRole::Undo,
+            MenuRole::Redo,
+            MenuRole::Cut,
+            MenuRole::Copy,
+            MenuRole::Paste,
+            MenuRole::SelectAll,
+            MenuRole::Minimize,
+            MenuRole::Close,
+            MenuRole::Quit,
+        ] {
+            assert_eq!(
+                key(role),
+                role.shortcut(true)
+                    .map(|s| s.label_for(nsh_core::platform::Os::MacOs)),
+                "{role:?}"
+            );
+            assert!(key(role).is_some(), "{role:?}");
+        }
+        assert_eq!(key(MenuRole::Close).as_deref(), Some("⌘W"));
+        assert_eq!(key(MenuRole::SelectAll).as_deref(), Some("⌘A"));
+        assert_eq!(
+            key(MenuRole::Hide),
+            Some(own.label_for(nsh_core::platform::Os::MacOs))
+        );
+        assert_eq!(key(MenuRole::About), None);
+    }
+
     #[test]
     fn shortcuts_are_key_equivalents() {
         let equivalent = |text: &str| key_equivalent(&Shortcut::parse(text, true).unwrap());
@@ -2359,6 +2783,30 @@ mod tests {
             equivalent("cmd+delete"),
             ("\u{f728}".to_owned(), NSEventModifierFlags::Command)
         );
+    }
+
+    #[test]
+    fn left_and_right_presses_are_passed_on_whole() {
+        use NSEventType as T;
+        for down in [T::LeftMouseDown, T::RightMouseDown] {
+            assert_eq!(press_part(down), Some(PressPart::Down));
+        }
+        for drag in [T::LeftMouseDragged, T::RightMouseDragged] {
+            assert_eq!(press_part(drag), Some(PressPart::Rest));
+        }
+        for up in [T::LeftMouseUp, T::RightMouseUp] {
+            assert_eq!(press_part(up), Some(PressPart::Up));
+        }
+        // Moves keep AppKit's reveal; other buttons' presses keep their number.
+        for other in [
+            T::MouseMoved,
+            T::ScrollWheel,
+            T::OtherMouseDown,
+            T::OtherMouseUp,
+            T::KeyDown,
+        ] {
+            assert_eq!(press_part(other), None);
+        }
     }
 
     #[test]

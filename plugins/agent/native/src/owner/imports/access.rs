@@ -94,6 +94,9 @@ impl SourceRead {
                     database: path.join(database).to_str().ok_or(Failure::Invalid)?.into(),
                 }
             }
+            ImportLocation::Antigravity { .. } => Location::Antigravity {
+                root: source.path.clone(),
+            },
         };
         Ok(Self {
             adapter: maka_session_import::source::Source {
@@ -139,6 +142,71 @@ fn filename(name: &str) -> bool {
         && name != "."
         && name != ".."
 }
+fn has_empty_or_trailing_segment(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return true;
+    };
+    let check = {
+        #[cfg(windows)]
+        {
+            use std::path::{Component, Prefix};
+            if matches!(
+                path.components().next(),
+                Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(..))
+            ) {
+                text.get(2..).unwrap_or("")
+            } else {
+                text
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            text
+        }
+    };
+    if check.is_empty() || check.chars().last().is_some_and(std::path::is_separator) {
+        return true;
+    }
+    let mut prev_sep = false;
+    for ch in check.chars() {
+        let is_sep = std::path::is_separator(ch);
+        if is_sep && prev_sep {
+            return true;
+        }
+        prev_sep = is_sep;
+    }
+    false
+}
+
+fn relative_capability_path(path: &Path, root: &Path) -> Option<String> {
+    use std::path::Component;
+    let projected_path = maka_sandbox::policy_path_from_resolved(path).ok()?;
+    let projected_root = maka_sandbox::policy_path_from_resolved(root).ok()?;
+    if has_empty_or_trailing_segment(&projected_path)
+        || !maka_sandbox::path_within(&projected_path, &projected_root)
+    {
+        return None;
+    }
+    let root_components = projected_root.components().count();
+    let mut segments = Vec::new();
+    for part in projected_path.components().skip(root_components) {
+        match part {
+            Component::Normal(segment) => {
+                let text = segment.to_str()?;
+                if text.is_empty()
+                    || text.chars().any(char::is_control)
+                    || text.contains(['/', '\\', ':'])
+                {
+                    return None;
+                }
+                segments.push(text);
+            }
+            _ => return None,
+        }
+    }
+    (!segments.is_empty()).then(|| segments.join("/"))
+}
+
 impl maka_session_import::access::ReadSource for SourceRead {
     fn open_file(
         &self,
@@ -149,23 +217,14 @@ impl maka_session_import::access::ReadSource for SourceRead {
             if self.scope.cancellation.is_cancelled() || self.stopping.is_cancelled() {
                 return Err(ReadError::Retired.into());
             }
-            let relative = Path::new(&path)
-                .strip_prefix(&self.source.path)
-                .ok()
-                .and_then(|path| path.to_str())
-                .filter(|path| {
-                    !path.is_empty()
-                        && Path::new(path)
-                            .components()
-                            .all(|part| matches!(part, std::path::Component::Normal(_)))
-                })
+            let relative = relative_capability_path(Path::new(&path), Path::new(&self.source.path))
                 .ok_or(maka_session_import::Error::Invalid(
                     "source media is outside the selected directory capability",
                 ))?;
             Ok(self
                 .files
                 .open_file(OpenFile {
-                    path: relative.into(),
+                    path: relative,
                     symlinks: Symlinks::Reject,
                 })
                 .await?)
@@ -263,5 +322,88 @@ fn read_error(error: ReadError) -> database::Error {
             database::Error::NotFound
         }
         _ => database::Error::Denied,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relative_capability_path;
+    use std::path::Path;
+
+    #[test]
+    fn relative_capability_path_joins_segments_and_rejects_escapes() {
+        #[cfg(windows)]
+        {
+            let root = Path::new(r"\\?\C:\Users\Alice\.gemini\antigravity");
+            let file = Path::new(r"c:\users\alice\.gemini\antigravity\brain\s1\shot.png");
+            assert_eq!(
+                relative_capability_path(file, root).as_deref(),
+                Some("brain/s1/shot.png")
+            );
+            assert_eq!(
+                relative_capability_path(
+                    Path::new("C:/Users/Alice/.gemini/antigravity/brain/s1/shot.png"),
+                    root,
+                )
+                .as_deref(),
+                Some("brain/s1/shot.png")
+            );
+            let unc_root = Path::new(r"\\?\UNC\Server\Share\antigravity");
+            assert_eq!(
+                relative_capability_path(
+                    Path::new("//server/share/antigravity/brain/s1/shot.png"),
+                    unc_root,
+                )
+                .as_deref(),
+                Some("brain/s1/shot.png")
+            );
+            for rejected in [
+                r"C:\Users\Alice\.gemini\other\shot.png",
+                r"C:\Users\Alice\.gemini\antigravity",
+                r"C:\Users\Alice\.gemini\antigravity\brain\..\secret.txt",
+                r"C:\Users\Alice\.gemini\antigravity\brain\.\shot.png",
+                r"C:\Users\Alice\.gemini\antigravity\brain\\shot.png",
+                r"C:\Users\Alice\.gemini\antigravity\brain\shot.png\",
+                "brain/s1/shot.png",
+            ] {
+                assert_eq!(
+                    relative_capability_path(Path::new(rejected), root),
+                    None,
+                    "expected rejection for {rejected}"
+                );
+            }
+            assert_eq!(
+                relative_capability_path(file, Path::new(r"relative\root")),
+                None
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let root = Path::new("/home/alice/.gemini/antigravity");
+            let file = Path::new("/home/alice/.gemini/antigravity/brain/s1/shot.png");
+            assert_eq!(
+                relative_capability_path(file, root).as_deref(),
+                Some("brain/s1/shot.png")
+            );
+            for rejected in [
+                "/home/alice/.gemini/other/shot.png",
+                "/home/alice/.gemini/antigravity",
+                "/home/alice/.gemini/antigravity/brain/../secret.txt",
+                "/home/alice/.gemini/antigravity/brain/./shot.png",
+                "/home/alice/.gemini/antigravity/brain//shot.png",
+                "/home/alice/.gemini/antigravity/brain/shot.png/",
+                "brain/s1/shot.png",
+            ] {
+                assert_eq!(
+                    relative_capability_path(Path::new(rejected), root),
+                    None,
+                    "expected rejection for {rejected}"
+                );
+            }
+            assert_eq!(
+                relative_capability_path(file, Path::new("relative/root")),
+                None
+            );
+        }
     }
 }

@@ -122,7 +122,7 @@ import {
   UiError,
 } from '../../../../products/maka/workbench/app/text';
 import { createComposerPaste } from '../../../../products/maka/workbench/app/composerPaste';
-import { SkillInput } from '../../../../products/maka/workbench/app/SkillInput';
+import { RichInput } from '../../../../products/maka/workbench/app/RichInput';
 import type { ComposerEditor } from '../../../../products/maka/workbench/app/ComposerEditor';
 import { HeroMark } from '../../../../products/maka/workbench/app/QuickBar';
 import logo from '../../../../products/maka/workbench/app/assets/maka.png';
@@ -293,7 +293,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       historyCursor.set(null);
     }
   });
-  const stepHistory = (direction: -1 | 1) => {
+  const historyEditor = () => {
     const owner = props.session();
     const current = predictionEditor();
     if (
@@ -308,35 +308,37 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       listening()
     )
       return;
+    return { owner, node: current.node };
+  };
+  if (platform.os !== 'web')
+    effect(() => {
+      const current = historyEditor();
+      if (current?.owner.promptHistory?.().length)
+        return current.node.bindKey('ctrl+r', () => completion.openHistory(current.owner));
+    });
+  const stepHistory = (direction: -1 | 1) => {
+    const owner = historyEditor()?.owner;
+    if (!owner) return;
     const entries = owner.promptHistory?.() ?? [];
-    const next = stepPromptHistory(entries, historyCursor(), owner.draft(), direction);
+    const recovered = direction === -1 ? completion.clearedDraft(owner) : null;
+    const next =
+      recovered === null
+        ? stepPromptHistory(entries, historyCursor(), owner.draft(), direction)
+        : { text: recovered, cursor: null };
     if (!next) return;
     completion.suppress(owner, next.text);
     owner.changeDraft(next.text);
     historyCursor.set(next.cursor);
   };
   effect(() => {
-    const owner = props.session();
-    const current = predictionEditor();
-    if (
-      !owner ||
-      current?.owner !== owner ||
-      !props.active() ||
-      props.blocked?.() ||
-      !owner.editable() ||
-      hasOpenModalSurface() ||
-      completion.composing() ||
-      completion.opened() !== null ||
-      listening()
-    )
-      return;
+    const current = historyEditor();
+    if (!current) return;
+    const owner = current.owner;
     const entries = owner.promptHistory?.() ?? [];
-    const dirs = promptHistoryDirections(
-      entries,
-      historyCursor(),
-      owner.draft(),
-      editorSelection(),
-    );
+    const dirs =
+      completion.clearedDraft(owner) !== null
+        ? { up: true, down: false }
+        : promptHistoryDirections(entries, historyCursor(), owner.draft(), editorSelection());
     const unbind: (() => void)[] = [];
     if (dirs.up) unbind.push(current.node.bindKey('up', () => stepHistory(-1), { repeat: true }));
     if (dirs.down)
@@ -522,6 +524,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
           .at(-1) ?? path)
       : tr('Choose workspace');
   };
+  const workspaceHidden = () => Boolean(props.hideWorkspace?.());
   const workspaceControl = () =>
     props.workspacePicker || (
       <Button
@@ -817,7 +820,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                 gap: 8,
               }}
             >
-              {workspaceControl()}
+              <If when={!workspaceHidden()}>{workspaceControl()}</If>
               <Button
                 accessibilityLabel={tr('Connections & models')}
                 onPress={props.settings}
@@ -1077,7 +1080,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                         maxHeight: compact() ? 64 : 144,
                       }}
                     >
-                      <SkillInput
+                      <RichInput
                         ref={(node) => {
                           editor.set(node);
                           const target = owner ?? local;
@@ -1369,7 +1372,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                         );
                       }
                       if (slot === 'workspace') {
-                        return <If when={hero()}>{workspaceControl()}</If>;
+                        return <If when={hero() && !workspaceHidden()}>{workspaceControl()}</If>;
                       }
                       if (slot === 'usage') {
                         return (

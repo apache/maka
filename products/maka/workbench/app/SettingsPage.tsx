@@ -1286,6 +1286,7 @@ export function SettingsSearch(props: {
 
 /** A typed value in a row: label on the left, the field filling the right. */
 export function SettingsInput(props: {
+  ref?: (node: InputRef) => void;
   label: string;
   description?: string;
   stacked?: boolean;
@@ -1374,6 +1375,7 @@ export function SettingsInput(props: {
               ref={(node) => {
                 focus.ref?.(node);
                 input = node;
+                props.ref?.(node);
               }}
               accessibilityLabel={props.label}
               autoFocus={!touch && props.autoFocus}
@@ -1416,6 +1418,7 @@ export function SettingsInput(props: {
               ref={(node) => {
                 focus.ref?.(node);
                 input = node;
+                props.ref?.(node);
               }}
               accessibilityLabel={props.label}
               autoFocus={!touch && props.autoFocus}

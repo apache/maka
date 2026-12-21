@@ -40,7 +40,7 @@ pub async fn read(file: &PinnedFile, expected_session_id: &str) -> Result<Transc
     file.with_reader(move |reader| {
         Ok((|| {
             let mut converter = Converter::new(expected);
-            let fingerprint = jsonl::scan(reader, length, |line| converter.accept(line))?;
+            let fingerprint = jsonl::scan_zstd(reader, length, |line| converter.accept(line))?;
             if !converter.has_meta {
                 return Err(Error::Invalid("Codex session metadata is missing"));
             }

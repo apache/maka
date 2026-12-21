@@ -16,11 +16,13 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+pub use super::executor_cache::ExecutorScanCache;
 use super::*;
 mod address;
 mod data_source;
 pub(in crate::session_history) use data_source::CompactionDuration;
 pub(in crate::session_history) use queries::ProjectedToolAt;
+pub use queries::extract_attachment_ids;
 mod queries;
 use crate::store::invalid;
 use address::coordinate;
@@ -28,13 +30,18 @@ pub(in crate::session_history) use address::{location, qualify};
 use maka_agent_facts::{
     history::{HistoryOrder, HistoryRowAddress},
     history_snapshot::{ImportedMessage, SnapshotId, SnapshotPosition},
+    tool_call::ToolStageResolution,
 };
-pub(crate) use queries::TRANSCRIPT_CELL_SQL;
 #[cfg(test)]
-pub(crate) use queries::{FINAL_ATTEMPT_AT_SQL, TERMINATED_AT_SQL};
+pub(crate) use queries::{
+    BOT_RUN_SLEPT_INDEXED_SQL, BOT_RUN_SLEPT_LEGACY_SQL, BOT_TURN_ASSISTANT_PHASE_SQL,
+    COMPLETED_WORK_AGGREGATE_SQL, FINAL_ATTEMPT_AT_SQL, LIVE_POSITIONS_BOT_CHAT_WITH_TURNS_SQL,
+    LIVE_POSITIONS_CHAT_SQL, TERMINATED_AT_SQL, TRANSCRIPT_CELL_SQL,
+};
 use queries::{HasRunToolUpdate, Latest, LivePositions, LiveToolPositions, RequestAt};
 use rusqlite::{OptionalExtension, params};
 use snapshot::{Snapshot, SnapshotSources, Source};
+use std::sync::Arc;
 
 /// Real scoped read capabilities. Addresses and original IDs never construct one.
 #[derive(Clone)]
@@ -50,21 +57,63 @@ pub enum HistoryDataSource {
 pub enum RunRows {
     /// Fetch only rows of the named Run within the anchor's source.
     Only { run: RunId, start: Option<u64> },
-    /// Retain public input, output from the final attempt and checkpoint markers.
-    Folded { run: RunId, attempt: ModelAttemptId },
+    /// Retain public input, output from the final attempt (or a single folded group anchor step), and checkpoint markers.
+    Folded {
+        run: RunId,
+        attempt: Option<ModelAttemptId>,
+        anchor_step: Option<(u64, u64)>,
+    },
 }
-#[derive(Clone, Copy)]
+/// Transcript-level filter applied to live positions in `view="chat"`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TranscriptFilter {
+    #[default]
+    All,
+    /// Ordinary Chat view: skips Room-only turns (turns whose user inputs all have `origin.kind = 'room'`).
+    Chat,
+    /// Bot Chat view: skips Room-only turns unless their turn ID is in `send_user_turns`.
+    BotChat { send_user_turns: Arc<[String]> },
+}
+#[derive(Clone)]
 enum PositionFilter {
     All,
-    Transcript(Option<RunRows>),
+    Transcript {
+        run: Option<RunRows>,
+        transcript: TranscriptFilter,
+    },
 }
 impl PositionFilter {
-    fn run(self) -> Option<RunRows> {
+    fn run(&self) -> Option<RunRows> {
         match self {
             Self::All => None,
-            Self::Transcript(run) => run,
+            Self::Transcript { run, .. } => *run,
         }
     }
+    fn transcript(&self) -> &TranscriptFilter {
+        match self {
+            Self::All => &TranscriptFilter::All,
+            Self::Transcript { transcript, .. } => transcript,
+        }
+    }
+}
+#[derive(Clone)]
+pub struct CompletedWorkGroup {
+    pub first_sequence: u64,
+    pub first_ordinal: u64,
+    pub first_fact: FactId,
+    pub first_role: String,
+    pub first_internal: bool,
+    pub first_at: u64,
+    pub first_tool_use_id: Option<String>,
+    pub last_sequence: u64,
+    pub last_ordinal: u64,
+    pub last_fact: FactId,
+    pub last_role: String,
+    pub last_internal: bool,
+    pub last_tool_use_id: Option<String>,
+    pub first_thought_order: Option<(u64, u64)>,
+    pub first_tool_order: Option<(u64, u64)>,
+    pub first_message_order: Option<(u64, u64)>,
 }
 #[derive(Clone)]
 pub struct CompletedWork {
@@ -74,6 +123,11 @@ pub struct CompletedWork {
     pub tools: u64,
     pub image_sources: Vec<HistoryRowAddress>,
     pub image_count: u64,
+    pub slept: bool,
+    pub reported_worker: Option<String>,
+    pub reported_attachments: Vec<(String, String)>,
+    /// Present when a completed Bot turn has no final assistant body and folds directly into a WorkGroup.
+    pub group: Option<CompletedWorkGroup>,
 }
 
 #[derive(Clone, Debug)]
@@ -110,7 +164,7 @@ impl SourceTree {
     pub fn is_live_only(&self) -> bool {
         self.live_only
     }
-    pub fn sources(&self) -> impl Iterator<Item = (&[RunId], &HistoryDataSource)> {
+    pub fn sources(&self) -> impl DoubleEndedIterator<Item = (&[RunId], &HistoryDataSource)> {
         self.segments
             .iter()
             .map(|segment| (segment.path.as_slice(), &segment.source))
@@ -391,6 +445,7 @@ impl SourceTree {
                 .tool_positions(
                     tool_use_id,
                     bound,
+                    false,
                     section.after_admission,
                     limit - rows.len() as u32,
                 )
@@ -404,6 +459,83 @@ impl SourceTree {
             bound = None;
         }
         Ok(rows)
+    }
+    pub async fn resolve_tools_in_segment(
+        &self,
+        path: &[RunId],
+        snapshot: Option<SnapshotId>,
+        ids: Vec<String>,
+        cache: &mut ExecutorScanCache,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<
+        std::collections::BTreeMap<String, ToolStageResolution<(HistoryRowAddress, HistoryOrder)>>,
+        StoreError,
+    > {
+        let section = &self.segments[self.section(path, snapshot)?];
+        tool_stages::check_cancelled(stop)?;
+        let scope = section.source.scan_scope();
+        let output = section
+            .source
+            .resolve_tools(tool_stages::Request {
+                ids,
+                admission: section.after_admission,
+                stop: stop.clone(),
+                runs: cache.scope_runs(&scope),
+            })
+            .await?;
+        for (run, pair) in output.loaded {
+            cache.insert(scope.clone(), run, pair);
+        }
+        output
+            .resolutions
+            .into_iter()
+            .map(|(id, resolution)| {
+                let ordered = |row: SnapshotPosition| -> Result<_, StoreError> {
+                    let row = qualify(section, &row)?;
+                    Ok((row.address, row.order))
+                };
+                let resolution = match resolution {
+                    ToolStageResolution::Collision => ToolStageResolution::Collision,
+                    ToolStageResolution::Resolved { call, winner } => {
+                        ToolStageResolution::Resolved {
+                            call: call.map(ordered).transpose()?,
+                            winner: winner.map(ordered).transpose()?,
+                        }
+                    }
+                };
+                Ok((id, resolution))
+            })
+            .collect()
+    }
+
+    pub async fn tool_positions_before_in_segment(
+        &self,
+        path: &[RunId],
+        snapshot: Option<SnapshotId>,
+        id: &str,
+        before: Option<(u64, u64)>,
+        limit: u32,
+    ) -> Result<Vec<QualifiedRow>, StoreError> {
+        let section = &self.segments[self.section(path, snapshot)?];
+        section
+            .source
+            .tool_positions(id, before, true, section.after_admission, limit)
+            .await?
+            .iter()
+            .map(|row| qualify(section, row))
+            .collect()
+    }
+    pub async fn canonical_items_in_segment(
+        &self,
+        path: &[RunId],
+        snapshot: Option<SnapshotId>,
+        sequences: Vec<u64>,
+    ) -> Result<std::collections::BTreeMap<u64, HistoryItem>, StoreError> {
+        if sequences.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let section = &self.segments[self.section(path, snapshot)?];
+        section.source.canonical_items(sequences).await
     }
     pub async fn event_position(
         &self,
@@ -481,7 +613,10 @@ impl SourceTree {
                 include_internal,
                 section.after_admission,
                 1,
-                PositionFilter::Transcript(None),
+                PositionFilter::Transcript {
+                    run: None,
+                    transcript: TranscriptFilter::All,
+                },
             )
             .await?;
         rows.first().map(|row| qualify(section, row)).transpose()
@@ -512,14 +647,18 @@ impl SourceTree {
         include_internal: bool,
         limit: u32,
         filter: Option<RunRows>,
+        transcript: TranscriptFilter,
     ) -> Result<Vec<QualifiedRow>, StoreError> {
-        self.positions_filtered(
+        Box::pin(self.positions_filtered(
             anchor,
             reverse,
             include_internal,
             limit,
-            PositionFilter::Transcript(filter),
-        )
+            PositionFilter::Transcript {
+                run: filter,
+                transcript,
+            },
+        ))
         .await
     }
     async fn positions_filtered(
@@ -568,11 +707,16 @@ impl SourceTree {
                         include_internal,
                         current.after_admission,
                         batch,
-                        match filter {
-                            PositionFilter::Transcript(_) if section != anchored_section => {
-                                PositionFilter::Transcript(None)
+                        match &filter {
+                            PositionFilter::Transcript { transcript, .. }
+                                if section != anchored_section =>
+                            {
+                                PositionFilter::Transcript {
+                                    run: None,
+                                    transcript: transcript.clone(),
+                                }
                             }
-                            _ => filter,
+                            _ => filter.clone(),
                         },
                     )
                     .await?;

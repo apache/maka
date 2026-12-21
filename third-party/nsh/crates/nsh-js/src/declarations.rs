@@ -1587,4 +1587,31 @@ declare const text: "export default ignored";
             assert_eq!(actual, declared.join(","), "{specifier}");
         }
     }
+
+    #[test]
+    fn media_session_declares_writable_properties_and_action_handler() {
+        let files = bodies(&[nsh_base::registry().into()]);
+        let (_, index) = files
+            .iter()
+            .find(|(path, _)| path == "nsh/index.d.ts")
+            .expect("nsh/index.d.ts");
+        assert!(
+            index.contains("export declare const MediaSession: MediaSessionModule;"),
+            "{index}"
+        );
+        assert!(
+            index.contains("\n  metadata: MediaMetadata | null;\n"),
+            "metadata must be a read-write property (not readonly): {index}"
+        );
+        assert!(
+            index.contains("\n  playbackState: MediaSessionPlaybackState;\n"),
+            "playbackState must be a read-write property (not readonly): {index}"
+        );
+        assert!(
+            index.contains(
+                "setActionHandler(action: MediaSessionAction, handler: (() => void) | null): void;"
+            ),
+            "{index}"
+        );
+    }
 }

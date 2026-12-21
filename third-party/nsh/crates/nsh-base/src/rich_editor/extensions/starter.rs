@@ -813,7 +813,7 @@ pub fn keymap(schema: &Schema) -> Vec<(String, BoxCommand)> {
 /// compiled expressions are kept per thread rather than recompiled on every
 /// editor mount.
 pub(super) fn regex(pattern: &str) -> Regex {
-    thread_local! {
+    nsh_core::pooled_thread_local! {
         static CACHE: std::cell::RefCell<rustc_hash::FxHashMap<String, Regex>> =
             std::cell::RefCell::new(rustc_hash::FxHashMap::default());
     }

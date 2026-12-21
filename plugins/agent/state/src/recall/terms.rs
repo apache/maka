@@ -16,12 +16,8 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-use std::collections::HashSet;
-
-use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
-use unicode_normalization::{
-    IsNormalized, UnicodeNormalization, char::canonical_combining_class, is_nfc_quick,
-};
+use std::{borrow::Cow, collections::HashSet};
+use unicode_normalization::UnicodeNormalization;
 const GRAM_BITS: u32 = 21;
 
 // Bijective prefix-free encoding within FTS5 `ascii` tokenizer's strict
@@ -126,7 +122,7 @@ pub(crate) fn grams_multi<'a>(texts: impl IntoIterator<Item = &'a str>) -> Strin
     result
 }
 
-pub(crate) fn expression(terms: &[String]) -> String {
+pub(crate) fn expression(terms: &[String], join: &str) -> String {
     terms
         .iter()
         .map(|term| {
@@ -140,55 +136,90 @@ pub(crate) fn expression(terms: &[String]) -> String {
             format!("({tokens})")
         })
         .collect::<Vec<_>>()
-        .join(" OR ")
+        .join(join)
 }
 
-/// Grams guaranteed to survive the Recall index's NFC and lowercase transform.
-pub(super) fn find_expression(query: &str, case_sensitive: bool) -> Option<String> {
-    let mut previous: Option<String> = None;
-    let mut run = String::new();
-    let mut longest = String::new();
-    for ch in query.chars() {
-        let mut class = ClassUnicode::new([ClassUnicodeRange::new(ch, ch)]);
-        if !case_sensitive {
-            class.case_fold_simple();
+fn cjk(c: char) -> bool {
+    matches!(c as u32, 0x3040..=0x30ff | 0x3400..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff | 0x20000..=0x323af)
+}
+
+fn tokens(text: &str, mut emit: impl FnMut(&str)) {
+    let mut chars = text.char_indices().peekable();
+    let mut last_cjk = None;
+    while let Some((start, c)) = chars.next() {
+        if cjk(c) {
+            if let Some(previous) = last_cjk {
+                emit(&text[previous..start + c.len_utf8()]);
+            }
+            last_cjk = Some(start);
+            continue;
         }
-        let mut equivalent = class
-            .ranges()
-            .iter()
-            .flat_map(|range| range.start()..=range.end())
-            .map(|scalar| {
-                let source = scalar.to_string();
-                let first = source.nfd().next().expect("nonempty decomposition");
-                let boundary = canonical_combining_class(first) == 0
-                    && matches!(is_nfc_quick(std::iter::once(first)), IsNormalized::Yes);
-                let normalized: String = source.nfc().collect();
-                // Unicode default lowercase has a context-dependent mapping for capital sigma.
-                let folded = (!normalized.contains('Σ')).then(|| normalized.to_lowercase());
-                (boundary, folded)
-            });
-        let (mut boundary, mut folded) = equivalent.next().expect("nonempty literal class");
-        for (starts_segment, lowercase) in equivalent {
-            boundary &= starts_segment;
-            if folded != lowercase {
-                folded = None;
+        last_cjk = None;
+        if !identifier(c) {
+            continue;
+        }
+        while chars.next_if(|(_, ch)| identifier(*ch)).is_some() {}
+        let end = chars.peek().map_or(text.len(), |(i, _)| *i);
+        let word = &text[start..end];
+        if word.chars().nth(1).is_some() && !word.trim_matches('_').is_empty() {
+            emit(word);
+        }
+        for part in word.split('_') {
+            if part.len() < 2 {
+                continue;
+            }
+            if part.len() != word.len() {
+                emit(part);
+            }
+            let mut from = 0;
+            let bytes = part.as_bytes();
+            for i in 1..bytes.len() {
+                if bytes[i].is_ascii_uppercase()
+                    && (bytes[i - 1].is_ascii_lowercase()
+                        || bytes[i - 1].is_ascii_digit()
+                        || bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase))
+                {
+                    if i - from >= 2 {
+                        emit(&part[from..i]);
+                    }
+                    from = i;
+                }
+            }
+            if from != 0 && part.len() - from >= 2 {
+                emit(&part[from..]);
             }
         }
-        // A starter that cannot compose backwards closes the preceding normalization segment.
-        if boundary && let Some(prefix) = previous.take() {
-            run.push_str(&prefix);
-        } else {
-            if run.chars().count() > longest.chars().count() {
-                std::mem::swap(&mut run, &mut longest);
-            }
-            run.clear();
+    }
+}
+
+pub(super) fn words(body: &str) -> String {
+    let text = if body.is_ascii() {
+        Cow::Borrowed(body)
+    } else {
+        Cow::Owned(body.nfc().collect::<String>())
+    };
+    let mut words = String::with_capacity(text.len());
+    tokens(&text, |token| {
+        if !words.is_empty() {
+            words.push(' ');
         }
-        previous = if boundary { folded } else { None };
-    }
-    if run.chars().count() > longest.chars().count() {
-        longest = run;
-    }
-    // One short conjunction is enough to detect a sparse posting list.
-    let prefix: String = longest.chars().take(8).collect();
-    (!prefix.is_empty()).then(|| expression(&[prefix]))
+        words.push_str(token);
+    });
+    words.to_lowercase()
+}
+
+pub(super) fn word_expression(term: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    tokens(term, |word| parts.push(format!("\"{word}\"")));
+    (!parts.is_empty()).then(|| format!("({})", parts.join(" AND ")))
+}
+
+fn identifier(c: char) -> bool {
+    !cjk(c) && (c.is_alphanumeric() || c == '_')
+}
+
+pub(super) fn inside_identifier(text: &str, at: usize, term: &str) -> bool {
+    let joined = |c| identifier(c) && (c != '_' || term.contains('_'));
+    (term.starts_with(identifier) && text[..at].ends_with(joined))
+        || (term.ends_with(identifier) && text[at + term.len()..].starts_with(joined))
 }

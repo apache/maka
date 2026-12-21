@@ -166,7 +166,7 @@ impl ToolSchedule {
 fn default_timezone() -> String {
     "UTC".into()
 }
-fn agent_can_access_plan(is_bot: bool, session_id: &str, plan: &Plan) -> bool {
+pub(super) fn agent_can_access_plan(is_bot: bool, session_id: &str, plan: &Plan) -> bool {
     is_bot
         || (matches!(&plan.task.created_by, Creator::Agent { session_id: creator } if creator == session_id)
             && plan.task.effect.target().session_id == session_id)
@@ -187,6 +187,7 @@ impl Scheduler {
                     "Manage automations for this conversation (or across conversations when called from the Bot). Creation activates the rule immediately. When it triggers, intentBody is sent to the agent as the message body. ",
                     "For a model connection, the default is steering. Choose followup to wait for the next turn, or agent_run for a new conversation. To wake this conversation later, create an automation with the message you want to receive, then end the current turn. For external agents, the trigger starts a new turn in the same conversation. ",
                     "Use a time schedule or a Code Mode script. Scripts run async JavaScript with the conversation's sandboxed tools (tools.Read, tools.Write, tools.Edit, tools.ApplyPatch, tools.Shell, tools.WebFetch, tools.SessionList, tools.SessionRead, tools.Recall, tools.RecallMore, and permitted tools.mcp__* listed in ALL_TOOLS) and default to 60-second checks. ",
+                    "A failed script check wakes the owning conversation once per failure streak, even for agent_run, without consuming maxFires. ",
                     "Return true, false, or {trigger, dedupeKey, summary, data, state}. Only the boolean trigger is required in an object. Without dedupeKey, boolean checks fire on the first true and rearm only after a false check. With dedupeKey (string up to 64 KiB; empty/null omitted), a true check fires whenever dedupeKey differs from the last fired key, even on consecutive true checks or across false checks—use an event-specific key (e.g. commit SHA, comment ID, or state fingerprint), not a static constant (a static key fires once and never again). Summary and data accompany the message. Use text(...) for diagnostic output. ",
                     "Use state for the persisted JSON cursor/snapshot (up to 64 KiB): read it with load(\"state\"), update it via the returned state field or store(\"state\", value), omit state to keep it, or pass null to clear it. Preview with mode test_script, source and optional state (executes once without saving a task); pass a synthetic prior state to test the trigger: true branch (including dedupeKey, summary, and data) before creating the task. ",
                     "A new discovery plan waits for user approval. While handling an approved discovery's report, the Bot can schedule a one-time follow-up using the same tool profile and authority. Set workerTools when requesting a specific profile. Check approved in the result. If false, ask the user to approve the plan in Proactive Discovery. Keep successful background scheduling confirmations internal and share material findings separately. Only the user can resume a discovery plan they paused. ",
@@ -947,6 +948,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn script_failure_wakes_owner_once_and_repair_preserves_agent_run_budget() {
+        let (script, inspecting, repair) = Script::new();
+        let mock = mock_ai(script.clone(), |script, request, _| async move {
+            let user = last_user(&request);
+            let call = |id: &str, input: Value| {
+                tool_call(id.into(), "ScheduledTask", json!({"request":input}))
+            };
+            match (user, tools_after_last_user(&request)) {
+                ("watch", 0) => call(
+                    "create",
+                    json!({
+                        "mode":"create", "title":"Watch build", "effect":"agent_run",
+                        "intentBody":"REPORT-BUILD", "maxFires":1,
+                        "schedule":{"kind":"script","everySeconds":1,
+                            "source":"throw Error('missing build record');"}
+                    }),
+                ),
+                ("watch", _) => reply("watching"),
+                (_, 0) if user.contains("missing build record") => {
+                    let facts: Value = serde_json::from_str(user.lines().last().unwrap()).unwrap();
+                    call("inspect", json!({"mode":"get", "taskId":facts["taskId"]}))
+                }
+                (_, 1) if user.contains("missing build record") => {
+                    let detail: Value = serde_json::from_str(last_tool(&request).unwrap()).unwrap();
+                    let id = &detail["task"]["id"];
+                    assert_eq!(detail["task"]["createdBy"]["kind"], "agent");
+                    let facts: Value = serde_json::from_str(user.lines().last().unwrap()).unwrap();
+                    assert_eq!(
+                        facts,
+                        json!({
+                            "taskId":id, "title":"Watch build", "revision":1,
+                            "consecutiveErrors":1, "lastError":detail["task"]["lastError"]
+                        })
+                    );
+                    *script.target.lock().await = Some(id.as_str().unwrap().to_owned());
+                    script.pause().await;
+                    call(
+                        "repair",
+                        json!({
+                            "mode":"update", "taskId":id, "revision":facts["revision"],
+                            "schedule":{"kind":"script", "source":"return true;"}
+                        }),
+                    )
+                }
+                _ if user.contains("REPORT-BUILD") => reply("reported"),
+                _ => reply("done"),
+            }
+        })
+        .await;
+        let fx = Boundary::open_with_scheduled_tasks(mock).await;
+        let owner = fx
+            .create_session_with_tools("watcher", &["ScheduledTask"])
+            .await;
+        fx.send(&owner, json!("watch")).await;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            inspecting.await.unwrap();
+            let id = script.target.lock().await.clone().unwrap();
+            let get = || fx.query("schedules", json!({"kind":"get","taskId":id}));
+            loop {
+                let got = get().await;
+                let detail = &got["detail"];
+                if detail["consecutiveErrors"].as_u64().unwrap() >= 2 {
+                    let task = &detail["task"];
+                    assert_eq!(task["fireCount"], 0);
+                    assert!(task["lastFireAt"].is_null());
+                    assert!(
+                        task["lastError"]
+                            .as_str()
+                            .unwrap()
+                            .contains("missing build record")
+                    );
+                    assert!(detail["pendingFire"].is_null(), "{detail}");
+                    assert_eq!(task["runs"][0]["sessionId"], owner);
+                    assert_eq!(task["runs"][0]["outcome"], "failed");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            repair.send(()).unwrap();
+            loop {
+                let got = get().await;
+                let detail = &got["detail"];
+                let task = &detail["task"];
+                if task["status"] == "completed" {
+                    assert_eq!(detail["revision"], 2);
+                    assert!(detail.get("consecutiveErrors").is_none());
+                    assert!(task["lastError"].is_null());
+                    assert_eq!(task["fireCount"], 1);
+                    assert_eq!(task["runs"].as_array().unwrap().len(), 2);
+                    assert_eq!(task["runs"][0]["outcome"], "ok");
+                    assert_ne!(task["runs"][0]["sessionId"].as_str().unwrap(), owner);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("owner should inspect and repair the failed script");
+    }
+
+    #[tokio::test]
     async fn scheduled_task_tool_handles_long_dedupe_keys_script_diagnostics_and_pending_delete() {
         let long_key = format!("snap:{}", "x".repeat(512));
         let task_ref: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
@@ -1140,19 +1242,19 @@ mod tests {
     async fn scheduled_task_get_update_defaults_sorted_list_and_ui_delete_retract() {
         let long_key = format!("pr-snap:{}", "y".repeat(320));
         let script_task: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
-        let wait_ui_delete = Arc::new(tokio::sync::Notify::new());
+        let ui_hold = Arc::new(tokio::sync::Barrier::new(2));
         let ui_stale_wakes = Arc::new(AtomicUsize::new(0));
 
         let long_key_cb = long_key.clone();
         let script_task_cb = script_task.clone();
-        let wait_ui_delete_cb = wait_ui_delete.clone();
+        let ui_hold_cb = ui_hold.clone();
         let ui_stale_wakes_cb = ui_stale_wakes.clone();
 
         let script = Arc::new(Script::default());
         let mock = mock_ai(script, move |_, request, _| {
             let long_key = long_key_cb.clone();
             let script_task = script_task_cb.clone();
-            let wait_ui_delete = wait_ui_delete_cb.clone();
+            let ui_hold = ui_hold_cb.clone();
             let ui_stale_wakes = ui_stale_wakes_cb.clone();
             let user = last_user(&request).to_owned();
             let step = tools_after_last_user(&request);
@@ -1200,10 +1302,8 @@ mod tests {
                                         "title": "One-shot finished",
                                         "intentBody": "ONCE-DONE-FIRED",
                                         "delivery": "followup",
-                                        "schedule": {
-                                            "kind": "once",
-                                            "runAt": now_ms() + 300
-                                        }
+                                        "maxFires": 1,
+                                        "schedule": { "kind": "script", "source": "return true;" }
                                     }
                                 }),
                             )
@@ -1319,7 +1419,8 @@ mod tests {
                     };
                 }
                 if user == "hold-for-ui-delete" {
-                    wait_ui_delete.notified().await;
+                    ui_hold.wait().await;
+                    ui_hold.wait().await;
                     return reply("released");
                 }
                 reply("ok")
@@ -1336,7 +1437,6 @@ mod tests {
         fx.wait_done(&session, &first).await;
         let (script_id, _) = script_task.lock().await.clone().expect("script task");
 
-        // Wait until the script watcher has fired & settled and the one-shot task has completed.
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let page = fx
@@ -1364,7 +1464,10 @@ mod tests {
         let inspect = fx.send(&session, json!("inspect-update-list")).await;
         fx.wait_done(&session, &inspect).await;
 
-        // Verify UI ScheduleChange::Delete atomically retracts a queued pendingFire in one SQLite transaction.
+        let hold = fx.send(&session, json!("hold-for-ui-delete")).await;
+        tokio::time::timeout(Duration::from_secs(10), ui_hold.wait())
+            .await
+            .expect("session should enter the held turn before scheduling");
         let obs = fx.query("observe", json!({ "sessionId": session })).await;
         let s = &obs["session"];
         let created = fx
@@ -1378,7 +1481,13 @@ mod tests {
                         "task": {
                             "title": "UI pending delete",
                             "intentBody": "UI-STALE-PENDING",
-                            "schedule": { "kind": "once", "runAt": now_ms() + 1_200 },
+                            "maxFires": 1,
+                            "schedule": {
+                                "kind": "script",
+                                "source": "return true;",
+                                "startAt": 0,
+                                "everySeconds": 1
+                            },
                             "effect": {
                                 "kind": "session",
                                 "delivery": "followup",
@@ -1404,7 +1513,6 @@ mod tests {
         let ui_task_id = created["taskId"].as_str().unwrap().to_owned();
         let ui_rev = created["revision"].as_u64().unwrap();
 
-        let hold = fx.send(&session, json!("hold-for-ui-delete")).await;
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let got = fx
@@ -1448,10 +1556,9 @@ mod tests {
             .await;
         assert!(detail_after["detail"].is_null(), "{detail_after}");
 
-        wait_ui_delete.notify_one();
+        ui_hold.wait().await;
         fx.wait_done(&session, &hold).await;
         fx.wait_idle(&session).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             ui_stale_wakes.load(Ordering::SeqCst),
             0,

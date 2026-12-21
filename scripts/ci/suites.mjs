@@ -159,6 +159,7 @@ export const suites = {
           'products/maka/workbench/app/messageExportSelectionCore.ts',
           'products/maka/workbench/app/promptHistory.ts',
           'products/maka/workbench/app/promptTemplatesCore.ts',
+          'products/maka/workbench/app/queueOrder.ts',
           'products/maka/workbench/app/roomMessage.ts',
           'products/maka/workbench/app/scopedRoots.ts',
           'products/maka/workbench/app/skillMessageCore.ts',

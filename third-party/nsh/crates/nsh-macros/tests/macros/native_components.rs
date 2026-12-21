@@ -13,6 +13,8 @@ use nsh_core::element::__private::no_native_components as __nsh_native_component
 use nsh_core::element::__private::no_native_components as __nsh_native_components_macos;
 #[cfg(target_os = "android")]
 use nsh_core::element::__private::no_native_components as __nsh_native_components_android;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use nsh_core::element::__private::no_native_components as __nsh_native_components_tui;
 
 /// A crate without `#[native_components]`.
 mod without {}
@@ -28,6 +30,9 @@ macro_rules! register {
         __nsh_native_components_macos($components);
         #[cfg(target_os = "android")]
         __nsh_native_components_android($components);
+        // The terminal host's, on the same desktops.
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        __nsh_native_components_tui($components);
     };
 }
 
@@ -43,7 +48,7 @@ fn the_hosts_register_a_crates_native_components_through_its_entry() {
         use crate::*;
         register!(&registered);
     }
-    assert_eq!(*registered.borrow(), [std::env::consts::OS]);
+    assert_eq!(*registered.borrow(), [std::env::consts::OS, "tui"]);
     {
         #[allow(unused_imports)]
         use without::*;
@@ -51,7 +56,7 @@ fn the_hosts_register_a_crates_native_components_through_its_entry() {
     }
     assert_eq!(
         *registered.borrow(),
-        [std::env::consts::OS],
+        [std::env::consts::OS, "tui"],
         "the stand-in registers nothing"
     );
 }

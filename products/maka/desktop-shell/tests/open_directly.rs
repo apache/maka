@@ -59,6 +59,8 @@ fn direct_windows_launch_forwards_the_root_without_a_console() {
     for (index, (args, expected)) in [
         (vec!["--root", "会话 with spaces"], "会话 with spaces"),
         (vec![], "restart root"),
+        (vec!["-ToastActivated"], "restart root"),
+        (vec!["-ToastActivated", "-Embedding"], "restart root"),
     ]
     .into_iter()
     .enumerate()

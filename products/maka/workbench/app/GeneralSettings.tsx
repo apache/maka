@@ -21,9 +21,7 @@ import { AppIconSettings } from './AppIconSettings';
 import { appIconLabel } from './appIconCatalog';
 import { appIcons, supportsAppIcon } from './appIcons';
 import { SettingsAnchor } from './SettingsAnchor';
-import { BrandIcon } from './BrandIcon';
-import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
-import { dictationPreferences as dictation, supportsDictation } from './dictationPreferences';
+
 import { colorScheme, Image, inputAction, platform, signal, Text, View, windowSize } from 'nsh';
 import { Menu, MenuItem, Select } from 'nsh/base';
 import type {
@@ -121,7 +119,6 @@ const avatarChoices = [
 
 export function GeneralSettings(props: {
   owner: GeneralSettingsOwner;
-  addConnection: () => void;
   reservedSlashTriggers?: () => ReadonlySet<string>;
   createPromptTemplate?: () => number;
 }) {
@@ -134,8 +131,6 @@ export function GeneralSettings(props: {
           if (request.kind === 'root') return <GeneralRoot owner={owner} request={request} />;
           if (request.kind === 'globalInstructions')
             return <GlobalInstructionsEditor owner={owner} request={request} />;
-          if (request.kind === 'dictation')
-            return <DictationSettings addConnection={props.addConnection} />;
           if (request.kind === 'appIcon') return <AppIconSettings />;
           if (request.kind === 'trayMenu') return <TrayMenuSettings />;
           if (request.kind === 'theme') return <ThemeEditor />;
@@ -167,11 +162,6 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
   const owner = props.owner;
   const request = props.request;
   const facts = owner.facts;
-  if (supportsDictation())
-    void dictation
-      .initialize()
-      .then(() => (dictation.enabled() ? dictation.refresh() : undefined))
-      .catch((e) => dictation.error.set(String(e)));
   const toggle = (kind: 'instructions' | 'titles' | 'predictions') =>
     inputAction(owner.toggle, { request, kind });
   const open = (kind: 'personalization' | 'compaction' | 'shell' | 'predictions') =>
@@ -244,16 +234,6 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
       >
         <SettingsAnchor id="conversations">
           <SettingsSection title={tr('Conversations')}>
-            <If when={supportsDictation()}>
-              <SettingsAnchor id="dictation">
-                <SettingsRow
-                  label={tr('Dictation')}
-                  description={dictation.description()}
-                  opens
-                  onPress={inputAction(owner.open, { request, kind: 'dictation' as const })}
-                />
-              </SettingsAnchor>
-            </If>
             <SettingsAnchor id="message-predictions">
               <SettingsSwitch
                 label={tr('Message predictions')}
@@ -375,82 +355,6 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
         </SettingsSection>
       </SettingsAnchor>
       <UpdatesSection />
-    </SettingsBody>
-  );
-}
-
-function DictationSettings(props: { addConnection(): void }) {
-  void dictation.initialize();
-  if (dictation.enabled()) void dictation.refresh().catch((e) => dictation.error.set(String(e)));
-  return (
-    <SettingsBody>
-      <SettingsSection>
-        <SettingsAnchor id="enable-dictation">
-          <SettingsSwitch
-            label={tr('Enable dictation')}
-            description={tr('Use the microphone in chats and Quick Tools.')}
-            checked={dictation.enabled()}
-            disabled={dictation.busy()}
-            onPress={() => void dictation.save('enabled', String(!dictation.enabled()))}
-          />
-        </SettingsAnchor>
-        <DictationMicrophoneSelect />
-      </SettingsSection>
-      <If when={dictation.enabled()}>
-        <SettingsSection>
-          <SettingsSwitch
-            label={tr('Listen when Quick Tools opens')}
-            checked={dictation.listenOnOpen()}
-            disabled={dictation.busy()}
-            onPress={() => void dictation.save('listenOnOpen', String(!dictation.listenOnOpen()))}
-          />
-        </SettingsSection>
-        <SettingsSection note={tr('Dictation uses the API key from this connection.')}>
-          <SettingsRow
-            label={tr('Transcription service')}
-            leading={<BrandIcon id="deepseek" />}
-            trailing={<Text style={{ ...bodyTextStyle, color: C.secondary }}>DeepSeek</Text>}
-          />
-          <If
-            when={dictation.connections().length > 0}
-            else={
-              <SettingsRow
-                label={tr('Add a DeepSeek connection')}
-                description={dictation.useLegacy() ? tr('Saved dictation key') : undefined}
-                opens
-                onPress={props.addConnection}
-              />
-            }
-          >
-            <SettingsSelect
-              label={tr('Model connection')}
-              preview={
-                <If when={!!dictation.current()}>
-                  <BrandIcon id="deepseek" size={16} />
-                </If>
-              }
-              choicePreview={() => <BrandIcon id="deepseek" size={16} />}
-              value={
-                dictation.current()?.basis.connectionId ?? (dictation.useLegacy() ? 'legacy' : '')
-              }
-              choices={[
-                ...dictation
-                  .connections()
-                  .map((c) => ({ value: c.basis.connectionId, title: c.name })),
-                ...(dictation.legacy()
-                  ? [{ value: 'legacy', title: tr('Saved dictation key') }]
-                  : []),
-              ]}
-              placeholder={tr('Choose a model connection')}
-              disabled={dictation.busy()}
-              change={(value) => void dictation.save('connection', value)}
-            />
-          </If>
-        </SettingsSection>
-      </If>
-      <If when={!!dictation.error()}>
-        <SettingsProblem message={dictation.error()} />
-      </If>
     </SettingsBody>
   );
 }

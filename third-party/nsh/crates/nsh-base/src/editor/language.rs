@@ -89,16 +89,16 @@ impl LanguageConfig {
     }
 
     /// Whether typing `open` auto-closes before `next` (the char after the caret): only before whitespace, the end of
-    /// the line, or a closing bracket / quote, and quotes not right after a word character.
+    /// the line, or a closing bracket / quote, and `'` or `"` not right after a word character.
     pub(crate) fn should_auto_close(
         &self,
         open: char,
         prev: Option<char>,
         next: Option<char>,
     ) -> bool {
-        let Some(&(_, close)) = self.auto_close.iter().find(|&&(o, _)| o == open) else {
+        if !self.auto_close.iter().any(|&(o, _)| o == open) {
             return false;
-        };
+        }
         let before_ok = match next {
             None => true,
             Some(c) => {
@@ -111,8 +111,8 @@ impl LanguageConfig {
         if !before_ok {
             return false;
         }
-        // A quote right after a word is an apostrophe or a string prefix being closed, not a new string.
-        open != close || !prev.is_some_and(|c| self.is_word_char(c))
+        // Apostrophes and double quotes right after a word do not open a new pair.
+        !matches!(open, '\'' | '"') || !prev.is_some_and(|c| self.is_word_char(c))
     }
 
     /// Letters, digits, `_` and the language's `word_chars`.
@@ -1427,6 +1427,21 @@ mod tests {
         // An apostrophe in Markdown prose stays single.
         assert!(!language("md").should_auto_close('\'', Some('n'), Some('t')));
         assert!(language("md").should_auto_close('`', Some(' '), None));
+    }
+
+    #[test]
+    fn backticks_auto_close_after_word_characters() {
+        let markdown = language("markdown");
+        assert!(markdown.should_auto_close('`', Some('用'), None));
+        assert!(markdown.should_auto_close('`', Some('o'), None));
+        assert!(!markdown.should_auto_close('`', None, Some('b')));
+        assert!(!markdown.should_auto_close('"', Some('用'), None));
+
+        let ts = language("ts");
+        assert!(ts.should_auto_close('`', Some('l'), None));
+        assert!(!ts.should_auto_close('\'', Some('n'), None));
+        assert!(!ts.should_auto_close('"', Some('o'), None));
+        assert!(!ts.should_auto_close('"', Some('用'), None));
     }
 
     #[test]

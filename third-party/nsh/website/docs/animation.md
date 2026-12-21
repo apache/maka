@@ -1,8 +1,8 @@
 ---
 title: Animation
 description: Motions (ready-made entrances, exits, attention seekers and loops, or your own keyframes), style transitions and keyframe animations, animated values with timing, spring, decay and keyframes, interpolation, composite animations, easing, layout animations, and what runs on the UI thread, in TSX and Rust.
-order: 43
-group: ui
+order: 60
+group: interaction
 demo: guide-animation
 ---
 
@@ -840,7 +840,7 @@ let remove = move || {
 
 | TSX | Rust | Description |
 |---|---|---|
-| `configureNext(config, onEnd?)` | `animate_layout(config)` | Animates the next commit's changes; in TSX, `onEnd` runs when done. |
+| `configureNext(config, onEnd?)` | `animate_layout(config)` | Animates the next commit's changes; in TSX, `onEnd` runs once the batch's Web animations finish or are cancelled. Native hosts use the latest configured phase end (delay plus duration). |
 | `create(duration, type?, property?)` | `LayoutAnimation::all(LayoutTransition::new(curve, ms))` | A config with one curve for all three phases. |
 | `Presets.easeInEaseOut`, `Presets.linear`, `Presets.spring` | `LayoutAnimation::EASE_IN_EASE_OUT`, `LINEAR`, `SPRING` | Ready-made configs. |
 | `easeInEaseOut(onEnd?)`, `linear(onEnd?)`, `spring(onEnd?)` | `animate_layout` with a preset | `configureNext` with a preset. |
@@ -920,7 +920,7 @@ use nsh_core::element::{LayoutTransition, Spring};
 region.animate_layout(LayoutTransition::spring(Spring::from_stiffness(800.0).damping_ratio(0.6)));
 ```
 
-`configureNext`'s `onEnd` runs after the config's `duration`, so give it the spring's settle time when something waits for it.
+For a physical spring, `configureNext` accounts for its settling time automatically when scheduling `onEnd`.
 
 ## Shared elements
 
@@ -948,11 +948,11 @@ view()
     .shared_transition(Some(LayoutTransition::spring(Spring::from_stiffness(380.0))))
 ```
 
-While it moves, the view draws above the views around it, then goes back to its place in the stacking order when the move settles. A scroll view it is in, or a parent with `overflow: hidden`, still clips it.
+While it moves, the view draws above the views around it, then goes back to its place in the stacking order when the move settles. When two moves start in the same update and cross each other, as a photo going back into its row while another opens, the one that ends larger draws in front, and one that starts inside the other's view, moving on its own, draws in front of it. A scroll view it is in, or a parent with `overflow: hidden`, still clips it.
 
 Pairs form only between views that show: a source that a list recycled or a scroll view scrolled out does not pair, and the new view appears in place. Views pair within a `Dialog` or an overlay, but not across one: the core does not know where the platform puts it, so a view in a `Dialog` does not pair with one outside it. With reduced motion the new view is placed at once. Views without a key cost nothing.
 
-When the two ends differ in content, a card opening into its detail, key them with `sharedBounds` instead. The bounds move the same way, with `sharedTransition`, while the content crossfades: the new view fades in and its corners go from the old view's radius to its own, and the old view fades out as its frame moves onto the new bounds (its content keeps its own layout). The old view shows from the first frame where it was, above the views around it, even when it goes with a parent that is removed, so one of the two ends always shows.
+When the two ends differ in content, a card opening into its detail, key them with `sharedBounds` instead. The bounds move the same way, with `sharedTransition`, while the content crossfades: the old view fades out as its frame moves onto the new bounds (its content follows as `sharedResize` says, below), and the new view's corners go from the old view's radius to its own. When both views fill their bounds with an opaque background, drawn without a transform, filter, keyframe animation or other effect, and a view inside the page holds both without clipping either (no scroll view, list cell, shader effect or view that clips its content with `overflow: hidden`, a clip path or a mask between them), the new view shows at once beneath the old one, so the crossfade stays solid and what is behind the pair never shows through. Otherwise the new view fades in as the old one fades out: for example when the two views are in different cells of one list, when a view clips one of them but not the other, when the nearest view holding both is the page or the window itself, or when a `sharedBounds` move of the same update that draws in front (as above) passes over the view one of them is in. The old view shows from the first frame where it was, above the views around it, even when it goes with a parent that is removed, so one of the two ends always shows.
 
 ```tsx tabs
 <View sharedBounds={`card-${id}`} sharedTransition={spring} style={{ borderRadius: 18 }} onPress={() => open.set(id)} />;
@@ -961,13 +961,84 @@ When the two ends differ in content, a card opening into its detail, key them wi
 ```
 
 ```rust tabs
-view().shared_bounds(Some(format!("card-{id}").into()))
+// In the grid
+when(move || open.get() != Some(id), move || {
+    view()
+        .shared_bounds(Some(format!("card-{id}").into()))
+        .rounded(px(18.0))
+        .on_press(move |_: &()| open.set(Some(id)))
+})
+// The detail, made instead of the card
+when(move || open.get() == Some(id), move || {
+    view().shared_bounds(Some(format!("card-{id}").into())).flex_1().rounded(px(6.0))
+})
 ```
 
-Pairs form within one update, so a view on a page pushed onto a `NavStack` does not pair with the one on the page below, which stays. On iOS 18 and later, give the pushed `NavPage` `ios={{ zoomTransition: key }}` (`.ios_zoom_transition(..)`) to zoom it in from that view with UIKit's own transition, and back into it with the swipe back.
+In Rust, the two ends can each be in a `when` of their own, as above, or be the two branches of one `when(..).otherwise(..)`: when it flips, a view with a `sharedBounds` or `sharedElement` key, in either branch, is not changed into another view and takes no other view's place: it is made anew, so the two move as a shared element, as TSX's branches do. A view without a shared element key is changed in place only when the other branch has a view of the same kind in the same place, in order among the views without one, which keeps its state (a scroll position, the text being typed); otherwise it is made anew too. A view with a shared element key is made anew at any depth, also inside a view without one that both branches keep, so its own state (a scroll position, the text being typed) is not kept. This holds while some view shows with a shared element key or one leaves as the `when` flips; with none, a new view with a shared element key has nothing to move from and is matched as a view without one. A `catch_error` going from its view to its fallback, or back on a reset, follows the same rules, so a view with a shared element key in the view and one in the fallback move as a shared element, while a reset that makes the view again as it shows is no switch: its views are changed in place by kind, as a `dynamic`'s runs change them, and a view with a shared element key is not made anew for it. The runs of a `dynamic` change every view of the same kind in place, with a shared element key or not, so its views never move as shared elements from one run to the next.
+
+A plain `sharedElement` moves its corners too: from the radius of the view it came from to its own.
+
+`sharedResize` sets how the content of a moving view follows the frame, on `sharedElement` and `sharedBounds` views and on the views of a `NavPage` with `animation="shared"`:
+
+- `"layout"` (the default): the content is laid out at both ends, and every view in it moves from where it is at one end to where it is at the other, with the frame and on the same curve. A photo that fills its view keeps filling it at every step, as its `objectFit` says, and a label stays at its corner. Text keeps the size it has at the end it moves to, so its lines never break anew mid-move, and slides from where the other end puts it, held by the edge its `textAlign` holds. A `ScrollView` in it moves as a whole: what it scrolls keeps its layout. Content that cannot fit an end (smaller than its minimum sizes) shows as the view's `overflow` says.
+- `"clip"`: the content keeps the layout of the end it moves to and is clipped to the moving frame, whatever the view's `overflow`. The view's own `overflow` comes back when the move ends.
+- `"scale"`: the content keeps that layout and is scaled with the frame, filling its width and centered vertically, so a thumbnail grows into its large view as one picture. The view's background, border and corners are not scaled: they follow the frame as it moves.
+
+```tsx tabs
+<View sharedElement={`photo-${id}`} sharedResize="scale" style={{ borderRadius: 12 }}>
+  <Image source={photo} style={{ width: "100%", aspectRatio: 4 / 3 }} />
+  <Text>{caption}</Text>
+</View>
+```
+
+```rust tabs
+use nsh_core::SharedResize;
+
+view()
+    .shared_element(Some(format!("photo-{id}").into()))
+    .shared_resize(SharedResize::Scale)
+```
+
+For `sharedBounds`, each end follows its own `sharedResize`: with `"layout"`, the old content moves to its layout at the new size as it fades out, and the new content moves from its layout at the old size as it comes in. A `sharedElement` inside a `sharedBounds` view (a photo in a card opening into its detail) moves on its own, from where its pair showed in the card as the card starts: the photo flies as one piece while the text around it crossfades.
+
+```tsx tabs
+<View sharedBounds={`card-${id}`} style={{ borderRadius: 18, overflow: "hidden" }}>
+  <Image sharedElement={`photo-${id}`} source={photo} style={{ flex: 1, objectFit: "cover" }} />
+  <Text>{title}</Text>
+</View>
+```
+
+```rust tabs
+use nsh_core::ResizeMode;
+
+view()
+    .shared_bounds(Some(format!("card-{id}").into()))
+    .rounded(px(18.0))
+    .overflow_hidden()
+    .child(
+        view()
+            .shared_element(Some(format!("photo-{id}").into()))
+            .flex_1()
+            .child(image(photo).size_full().object_fit(ResizeMode::Cover)),
+    )
+    .child(text(title))
+```
+
+A key is unique within its scope. When the same item shows in two places at once, such as a photo in both a "Recent" row and a "Favorites" row, give each group a `sharedScope` (`.shared_scope(..)`): views pair only when both the key and the scope match. A view's scope is the nearest `sharedScope` set on it or on a view around it; the nearest one wins, and scopes do not combine. Views without a scope pair as described above. Setting or changing a scope does not move anything.
+
+```tsx tabs
+<View sharedScope="recent">{recent.map((p) => <Image sharedElement={`photo-${p.id}`} source={p.thumb} />)}</View>
+<View sharedScope="favorites">{favorites.map((p) => <Image sharedElement={`photo-${p.id}`} source={p.thumb} />)}</View>
+```
+
+```rust tabs
+view().shared_scope(Some("favorites".into())).children(/* the favorites' thumbnails */)
+```
+
+Pairs form within one update, so a view on a page pushed onto a `NavStack` does not pair with the one on the page below, which stays, unless the page has `animation="shared"`: then its views grow out of those below and shrink back into them ([NavStack](../elements/nav-stack.md#shared-element-transitions)). On Android 10 and later, they also go back when the user pops the page with the back button or the toolbar's arrow, and with the predictive back gesture (Android 14 and later) they follow the finger; once the user lets go they land with the page's own transition. On iOS, they go back with the swipe back and the back button too: they follow the finger, and once the user lets go they land with UIKit's own transition. On iOS 18 and later, give the pushed `NavPage` `ios={{ zoomTransition: key }}` (`.ios_zoom_transition(..)`) to zoom it in from that view with UIKit's own transition, and back into it with the swipe back. Both look for the view in the page's scope: give the pushed page the `sharedScope` of the group it was opened from.
 
 ```tsx
-<NavPage title="Photo" ios={{ zoomTransition: `photo-${id}` }}>
+<NavPage title="Photo" sharedScope={from} ios={{ zoomTransition: `photo-${id}` }}>
   <View sharedElement={`photo-${id}`} style={{ height: 240 }} />
 </NavPage>
 ```
@@ -1009,7 +1080,7 @@ opacity.timing_with(1.0, Timing::new(600.0, Easing::Linear).frame_rate(30.0));
 glow.keyframes([Keyframe::new(0.4), Keyframe::new(1.0), Keyframe::new(0.4)], KeyframeTiming::new(1600.0).infinite().frame_rate(24.0));
 ```
 
-The screen runs at the highest rate anything on it needs: an animation without `frameRate`, a transition, a scroll, a gesture or a `requestAnimationFrame` loop brings it back to the full rate while it runs, and a composite runs at the highest rate of its steps. The animation's timing is the same at any rate: it ends when it would at the full rate. macOS and iOS lower the screen's rate for these requests, and Android skips intermediate animation frames so views only redraw at the requested rate; the other platforms run every animation at the screen's rate.
+The screen runs at the highest rate anything on it needs: an animation without `frameRate`, a transition, a scroll, a gesture or a `requestAnimationFrame` loop brings it back to the full rate while it runs, and a composite runs at the highest rate of its steps. The animation's timing is the same at any rate: it ends when it would at the full rate. macOS and iOS lower the screen's rate for these requests. Android and Windows skip intermediate animation frames so views only redraw at the requested rate. Other platforms run every animation at the screen's rate.
 
 ## Reduced motion
 

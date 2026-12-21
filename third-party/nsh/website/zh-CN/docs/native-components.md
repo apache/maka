@@ -1,8 +1,8 @@
 ---
 title: 原生组件
 description: 在 NSH 应用中使用宿主应用的视图（地图、播放器、任意 UIView 或 Android View），支持 props、事件、命令和尺寸上报。
-order: 18
-group: platforms
+order: 30
+group: rust
 ---
 
 # 原生组件
@@ -16,7 +16,7 @@ NSH 本身就用系统原生视图渲染，所以原生组件只是同一视图�
 
 > [!NOTE]
 > 原生组件由嵌入 NSH 的应用注册（[iOS](./ios.md)、[Android](./android.md)、[macOS](./macos.md#嵌入-mac-应用)、[Linux](./linux.md#嵌入-gtk-应用)、[Windows](./windows.md#嵌入-win32-应用)，以及 Web 页面，见[在网页上注册](#在网页上注册javascript)）；
-> 在 Windows、macOS、Linux、iOS 和 Android 上也可以由应用自己的 Rust crate 注册，开发宿主和打包出的应用（`nsh package`）会注册这些组件（见[从应用的 crate 注册](#从应用的-crate-注册)）。
+> 在 Windows、macOS、Linux、iOS、Android 和终端里也可以由应用自己的 Rust crate 注册，开发宿主和打包出的应用（`nsh package`）会注册这些组件（见[从应用的 crate 注册](#从应用的-crate-注册)）。
 > 没有任何地方注册的名称会渲染成一个空视图（并记录一次“未知名称”日志）。
 
 ## 整体流程
@@ -265,6 +265,35 @@ prop 变更之后发出的命令能看到新的 prop。
 
 每当内容变化时，以点（iOS）或 dp（Android）为单位上报尺寸。上面的 badge 每次 `text` 变化时都会测量标签，并上报标签尺寸加上内边距，因此
 `alignSelf: "flex-start"` 能让 badge 恰好与文字等宽。
+
+## 键盘焦点
+
+组件默认不是 Tab 停靠点。在元素上设置 `focusable`，它才进入 Tab 顺序：
+
+```tsx
+<DatePicker focusable value={date} />
+```
+
+NSH 的键盘焦点到达组件时，会调用 Rust 的 `NativeComponent::focus(direction)`（Java 为 `NshComponent.focus(int direction)`）。
+Tab 进入时 `direction` 为 `FocusDirection::Forward`，Shift + Tab 为 `Backward`，`ref.focus()` 或点按为 `Programmatic`。
+有自己原生控件的组件把焦点交给第一个、最后一个或当前的控件，并返回 `true`。焦点离开时调用 `blur()`。
+
+组件自己的控件拿着按键时，Tab 离开最后一个控件后由组件交还焦点：`ComponentContext::focus_next()` 把 NSH 的焦点移到组件之后的停靠点，
+`focus_previous()` 移到之前的停靠点（Java 为 `NshComponentContext.focusNext()` / `focusPrevious()`）。两者可在任意线程调用。
+
+```rust
+impl NativeComponent for DatePicker {
+    fn focus(&mut self, direction: FocusDirection) -> bool {
+        // Windows：对选择器窗口里的第一个或最后一个字段调用 SetFocus。
+        self.focus_field(direction == FocusDirection::Backward);
+        true
+    }
+}
+// 在选择器自己的 Tab 处理里，越过最后一个字段时：
+// self.context.focus_next();
+```
+
+Android 上的 Rust 方法和该 trait 的其他方法一样，还多一个 `JNIEnv` 参数。
 
 ## 在 iOS 上注册（Swift）
 
@@ -751,6 +780,22 @@ nsh-platform-android = { version = "0.6", default-features = false }
 ```
 
 宿主在创建每个视图时注册 crate 的组件，早于持有该视图的代码自己的注册：之后在视图上注册的同名组件（`AppView::register_component`）会替换 crate 的。
+
+在[终端](./tui.md)里（`nsh run --target tui`、`nsh test --target tui`、`nsh package --target tui`），平台是 `tui`，组件来自
+`nsh_platform_tui`：`NativeComponent` 把一个 ratatui 组件绘制到它所在区域的 Cell 中。终端在 Linux、macOS 和 Windows 上运行，
+所以这个函数在这三个系统上都会编译，与该桌面平台自己的函数并存：请给它另起一个名字，并在这些系统上依赖 `nsh-platform-tui`：
+
+```rust
+#[native_components(tui)]
+fn tui_components(components: &nsh_platform_tui::Components) {
+    components.register("embed.badge", Box::new(|| Box::new(TerminalBadge::default())));
+}
+```
+
+```toml
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nsh-platform-tui = { version = "0.6", default-features = false }
+```
 
 ## 规则与限制
 
