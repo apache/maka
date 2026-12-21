@@ -917,6 +917,81 @@ impl Bot {
         Ok((head, messages, more))
     }
 
+    async fn page_before(
+        &self,
+        session: &str,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<(Head, Vec<BotMessage>, Option<u64>), StoreError> {
+        let head = self
+            .read::<Head>(&head_key(session))
+            .await?
+            .1
+            .unwrap_or_default();
+        if limit == 0 || head.through == 0 {
+            return Ok((head, vec![], None));
+        }
+        let upper = match before {
+            Some(cursor) => cursor.min(head.through.saturating_add(1)),
+            None => head.through.saturating_add(1),
+        };
+        if upper <= 1 {
+            return Ok((head, vec![], None));
+        }
+        let prefix = messages_prefix(session);
+        let mut collected = Vec::<BotMessage>::new();
+        let mut window_end = upper;
+        let mut span = (limit as u64).saturating_add(1);
+        while collected.len() <= limit && window_end > 1 {
+            let scan_after = window_end.saturating_sub(span.saturating_add(1));
+            let end_key = message_key(session, window_end);
+            let mut cursor = (scan_after > 0).then(|| message_key(session, scan_after));
+            let mut chunk = Vec::new();
+            loop {
+                let page = self
+                    .storage
+                    .scan(Scan {
+                        prefix: prefix.clone(),
+                        after: cursor.clone(),
+                    })
+                    .await?;
+                let mut reached_end = false;
+                for entry in page.entries {
+                    if entry.key >= end_key {
+                        reached_end = true;
+                        break;
+                    }
+                    if let Some(value) = entry.record.data.value() {
+                        let msg = serde_json::from_value::<BotMessage>(value.clone())
+                            .map_err(|error| StoreError::Unavailable(error.to_string()))?;
+                        if msg.sequence < window_end {
+                            chunk.push(msg);
+                        }
+                    }
+                }
+                if reached_end || page.next_after.is_none() {
+                    break;
+                }
+                cursor = page.next_after;
+            }
+            if !chunk.is_empty() {
+                chunk.extend(collected);
+                collected = chunk;
+            }
+            window_end = scan_after.saturating_add(1);
+            span = span.saturating_mul(2);
+        }
+        let has_more_before = collected.len() > limit;
+        if collected.len() > limit {
+            let drop = collected.len() - limit;
+            collected.drain(..drop);
+        }
+        let next_before = has_more_before
+            .then(|| collected.first().map(|message| message.sequence))
+            .flatten();
+        Ok((head, collected, next_before))
+    }
+
     /// Fold outbox pages directly into `turn_id -> <=96B preview` without buffering
     /// full `BotMessage` payloads across pages, honoring request cancellation.
     /// For the active Bot, reuses an in-memory incremental cache keyed by `Head.through`
@@ -1815,6 +1890,8 @@ impl Owner {
         self.bot_outbox(&BotOutboxRead {
             session_id: Some(input.session_id),
             after: 0,
+            before: None,
+            tail: false,
             limit: 0,
         })
         .await
@@ -1853,6 +1930,11 @@ impl Owner {
     }
 
     pub async fn bot_outbox(&self, input: &BotOutboxRead) -> Result<BotOutbox, String> {
+        if (input.after > 0 && (input.before.is_some() || input.tail))
+            || (input.tail && input.before.is_some())
+        {
+            return Err("botOutbox accepts only one of after, before, or tail".into());
+        }
         self.bot.load().await.map_err(|error| error.to_string())?;
         let session_id = self.bot.session();
         let target = input.session_id.clone().or_else(|| session_id.clone());
@@ -1860,18 +1942,30 @@ impl Owner {
             Some(session) => self.bot.is_or_was(session).await?,
             None => false,
         };
-        let (head, messages, more) = match target.as_ref().filter(|_| is_bot) {
-            Some(session) => self
-                .bot
-                .page(session, input.after, (input.limit as usize).min(PAGE))
-                .await
-                .map_err(|error| error.to_string())?,
-            None => (Head::default(), vec![], false),
+        let limit = (input.limit as usize).min(PAGE);
+        let (head, messages, next_after, next_before) = match target.as_ref().filter(|_| is_bot) {
+            Some(session) if input.tail || input.before.is_some() => {
+                let (head, messages, next_before) = self
+                    .bot
+                    .page_before(session, input.before, limit)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                (head, messages, None, next_before)
+            }
+            Some(session) => {
+                let (head, messages, more) = self
+                    .bot
+                    .page(session, input.after, limit)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let next_after = more
+                    .then(|| messages.last().map(|message| message.sequence))
+                    .flatten();
+                (head, messages, next_after, None)
+            }
+            None => (Head::default(), vec![], None, None),
         };
         let through = head.through;
-        let next_after = more
-            .then(|| messages.last().map(|message| message.sequence))
-            .flatten();
         let (read_through, preview) = match target.as_ref().filter(|_| is_bot) {
             Some(session) => {
                 let read = self
@@ -1928,6 +2022,7 @@ impl Owner {
             open_choices,
             messages,
             next_after,
+            next_before,
         })
     }
 }
@@ -2903,6 +2998,54 @@ mod prompt_tests {
         assert_eq!(active_turns, vec!["t-human", "t-async"]);
         assert_eq!(active_items[1]["label"], "Async report ready");
 
+        // End-to-end RPC check: active Bot Chat history folds activity rows instead of downgrading to Conversation.
+        let bot_chat_page = query(
+            "history",
+            json!({
+                "sessionId": bot_a,
+                "through": through,
+                "position": { "kind": "tail" },
+                "view": "chat",
+                "includeThinking": true
+            }),
+        )
+        .await;
+        let bot_chat_chunks = bot_chat_page["chunks"].as_array().expect("chat chunks");
+        let async_chunk = bot_chat_chunks
+            .iter()
+            .find(|c| c["turnId"].as_str() == Some("t-async"))
+            .expect("folded t-async chunk");
+        assert_eq!(
+            async_chunk["work"]["reportedWorker"].as_str(),
+            Some("s_worker")
+        );
+
+        // End-to-end RPC check: botOutbox tail paging returns latest messages and rejects conflicting cursors.
+        let tail_outbox = query("botOutbox", json!({ "sessionId": bot_a, "tail": true })).await;
+        assert_eq!(tail_outbox["messages"][0]["sequence"], 1);
+        assert!(tail_outbox.get("nextBefore").is_none());
+        let conflict = services
+            .request(
+                Identity::Remote {
+                    request_id: Uuid::new_v4(),
+                },
+                CancellationToken::new(),
+            )
+            .expect("request")
+            .call(
+                "agent",
+                0,
+                "botOutbox".to_string(),
+                json!({ "sessionId": bot_a, "after": 1, "tail": true }),
+                Attachments::new(),
+            )
+            .expect("conflict call")
+            .await;
+        assert!(
+            conflict.is_err(),
+            "conflicting after + tail must be rejected"
+        );
+
         // 2. Archive Bot A and open replacement Bot B.
         let read_a = query("sessionRead", json!({ "sessionId": bot_a })).await;
         let archived_a = mutate(
@@ -3826,5 +3969,138 @@ mod prompt_tests {
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].sequence, 2);
         assert_eq!(open[0].choices.prompt, "Cut over to 10.0.0.9");
+    }
+
+    #[tokio::test]
+    async fn bot_outbox_tail_and_before_paging_and_after_compat() {
+        let (_dir, root, bot) = temp_bot_store("bot-tail-paging-").await;
+        let writer = root.data_writer().unwrap();
+        let storage = bot.storage.clone();
+        let session = "s_outbox_tail";
+
+        let mut mutations = Vec::with_capacity(251);
+        for seq in 1..=250u64 {
+            let msg = BotMessage {
+                sequence: seq,
+                message_id: format!("m-{seq}"),
+                index: 0,
+                text: format!("Reply #{seq}"),
+                attachments: Vec::new(),
+                choices: None,
+                at: 10_000 + seq as i64,
+                turn_id: Some(format!("turn-{seq}")),
+                discovery: None,
+            };
+            mutations.push(Mutation {
+                key: message_key(session, seq),
+                expected_revision: None,
+                data: Data::Present(serde_json::to_value(msg).unwrap()),
+            });
+        }
+        mutations.push(Mutation {
+            key: head_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(Head {
+                    through: 250,
+                    ..Head::default()
+                })
+                .unwrap(),
+            ),
+        });
+        writer
+            .write(storage.prepare_statement(mutations, &writer).unwrap())
+            .await
+            .unwrap();
+
+        let (head1, page1, next_before1) = bot.page_before(session, None, 100).await.unwrap();
+        assert_eq!(head1.through, 250);
+        assert_eq!(page1.len(), 100);
+        assert_eq!(page1.first().unwrap().sequence, 151);
+        assert_eq!(page1.last().unwrap().sequence, 250);
+        assert_eq!(next_before1, Some(151));
+
+        let (_, page2, next_before2) = bot.page_before(session, next_before1, 100).await.unwrap();
+        assert_eq!(page2.len(), 100);
+        assert_eq!(page2.first().unwrap().sequence, 51);
+        assert_eq!(page2.last().unwrap().sequence, 150);
+        assert_eq!(next_before2, Some(51));
+
+        let (_, page3, next_before3) = bot.page_before(session, next_before2, 100).await.unwrap();
+        assert_eq!(page3.len(), 50);
+        assert_eq!(page3.first().unwrap().sequence, 1);
+        assert_eq!(page3.last().unwrap().sequence, 50);
+        assert_eq!(next_before3, None);
+
+        let (_, empty0, nb0) = bot.page_before(session, Some(0), 100).await.unwrap();
+        assert!(empty0.is_empty());
+        assert_eq!(nb0, None);
+        let (_, empty1, nb1) = bot.page_before(session, Some(1), 100).await.unwrap();
+        assert!(empty1.is_empty());
+        assert_eq!(nb1, None);
+
+        // Legacy forward paging stays identical.
+        let (_, fwd1, more1) = bot.page(session, 0, 100).await.unwrap();
+        assert_eq!(fwd1.first().unwrap().sequence, 1);
+        assert_eq!(fwd1.last().unwrap().sequence, 100);
+        assert!(more1);
+        let (_, fwd2, more2) = bot.page(session, 100, 100).await.unwrap();
+        assert_eq!(fwd2.first().unwrap().sequence, 101);
+        assert_eq!(fwd2.last().unwrap().sequence, 200);
+        assert!(more2);
+        let (_, fwd3, more3) = bot.page(session, 200, 100).await.unwrap();
+        assert_eq!(fwd3.first().unwrap().sequence, 201);
+        assert_eq!(fwd3.last().unwrap().sequence, 250);
+        assert!(!more3);
+
+        // Sparse sequence gaps are walked back cleanly without dropping messages.
+        let sparse = "s_outbox_sparse";
+        let mut sparse_mutations = Vec::new();
+        for seq in [1u64, 50, 200] {
+            let msg = BotMessage {
+                sequence: seq,
+                message_id: format!("sm-{seq}"),
+                index: 0,
+                text: format!("Sparse #{seq}"),
+                attachments: Vec::new(),
+                choices: None,
+                at: 20_000 + seq as i64,
+                turn_id: Some(format!("st-{seq}")),
+                discovery: None,
+            };
+            sparse_mutations.push(Mutation {
+                key: message_key(sparse, seq),
+                expected_revision: None,
+                data: Data::Present(serde_json::to_value(msg).unwrap()),
+            });
+        }
+        sparse_mutations.push(Mutation {
+            key: head_key(sparse),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(Head {
+                    through: 200,
+                    ..Head::default()
+                })
+                .unwrap(),
+            ),
+        });
+        writer
+            .write(
+                storage
+                    .prepare_statement(sparse_mutations, &writer)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (_, sp1, sp_nb1) = bot.page_before(sparse, None, 2).await.unwrap();
+        assert_eq!(
+            sp1.iter().map(|m| m.sequence).collect::<Vec<_>>(),
+            vec![50, 200]
+        );
+        assert_eq!(sp_nb1, Some(50));
+        let (_, sp2, sp_nb2) = bot.page_before(sparse, sp_nb1, 2).await.unwrap();
+        assert_eq!(sp2.iter().map(|m| m.sequence).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(sp_nb2, None);
     }
 }

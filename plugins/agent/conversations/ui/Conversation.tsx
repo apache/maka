@@ -105,6 +105,7 @@ import {
   documentTargets,
   extractArtifactAttachmentMentions,
   extractDocumentAssetMentions,
+  extractFoldedWorkerReportSummaries,
   extractHistoryAttachmentMentions,
   extractWorkerReportSummary,
   isActiveStreamingRow,
@@ -2053,7 +2054,9 @@ export function Conversation(props: ConversationProps) {
           (row) =>
             (row.position === undefined || row.position.kind === 'live') &&
             row.turnId === turnId &&
-            row.tool?.call?.name === 'sleep',
+            (row.tool?.call?.name === 'sleep' ||
+              row.work?.slept === true ||
+              row.foldedWork?.slept === true),
         );
         if (
           turn &&
@@ -2823,9 +2826,29 @@ export function Conversation(props: ConversationProps) {
     if (!current.missingAttachments.size) attachmentMetadataFailed.set(false);
   };
   const chatHistoryView = (): HistoryListView =>
-    platform.idiom !== 'terminal' && reading() === 'chat' && botView() !== 'bot'
-      ? 'chat'
-      : 'conversation';
+    platform.idiom !== 'terminal' && reading() === 'chat' ? 'chat' : 'conversation';
+  const rowStartTimestamp = (row: Pick<Row, 'timestamp' | 'timing'>): number | null => {
+    const ts = typeof row.timestamp === 'number' ? row.timestamp : null;
+    const started = typeof row.timing?.startedAt === 'number' ? row.timing.startedAt : null;
+    if (ts !== null && started !== null) return Math.min(ts, started);
+    return ts ?? started;
+  };
+  const syncBotOutboxCoverage = () => {
+    if (botView() !== 'bot') return;
+    let oldest: number | null = null;
+    for (const row of historyRows().ordered) {
+      const start = rowStartTimestamp(row);
+      if (start !== null && (oldest === null || start < oldest)) {
+        oldest = start;
+      }
+    }
+    if (oldest !== null) void bot.ensureCoveredBefore(oldest);
+  };
+  effect(() => {
+    if (stableBotView() === 'bot') {
+      untracked(() => syncBotOutboxCoverage());
+    }
+  });
   const history = async (
     through: number | null,
     position: HistoryPosition,
@@ -2955,6 +2978,7 @@ export function Conversation(props: ConversationProps) {
         )
           loadTurnWork(key);
       }
+      syncBotOutboxCoverage();
       if (subscription && page.after === null && latestKnown > page.through)
         void follow().catch(report);
       return true;
@@ -4133,6 +4157,7 @@ export function Conversation(props: ConversationProps) {
             historyWindow.set({ ...current, [direction]: page[direction] });
             publishHistory(page.chunks, page.through, direction === 'before');
           });
+          if (direction === 'before') syncBotOutboxCoverage();
           if (historyWindow()?.after === null && latestKnown > page.through) {
             if (direction === 'after' && page.after === null) reconcilePendingOnTail = true;
             void follow().catch(report);
@@ -4390,6 +4415,11 @@ export function Conversation(props: ConversationProps) {
     };
     navigation.set(target);
     try {
+      const isNavActive = () => alive && navigation() === target;
+      const botLoad =
+        botView() === 'bot' && item.botReply && bot.forTurn(item.turnKey).length === 0
+          ? bot.ensureTurnLoaded(item.turnKey, { isActive: isNavActive })
+          : null;
       if (
         !(await resetHistory(
           position,
@@ -4398,11 +4428,25 @@ export function Conversation(props: ConversationProps) {
             if (!page.chunks.some((chunk) => historyTurnKey(chunk) === item.turnKey))
               throw new UiError('This turn is no longer available.');
           },
-          () => navigation() === target,
+          isNavActive,
         ))
       )
         return;
-      if (navigation() !== target) return;
+      if (botLoad) {
+        await botLoad;
+      } else if (botView() === 'bot' && bot.forTurn(item.turnKey).length === 0) {
+        let targetStart: number | null = null;
+        for (const row of historyRows().byTurn.get(item.turnKey) ?? []) {
+          const start = rowStartTimestamp(row);
+          if (start !== null && (targetStart === null || start < targetStart)) {
+            targetStart = start;
+          }
+        }
+        if (targetStart !== null) {
+          await bot.ensureCoveredBefore(targetStart, { isActive: isNavActive });
+        }
+      }
+      if (!isNavActive()) return;
       if (chapter) turnToc.jumpTo(chapter, item.turnKey);
       else if (reading() === 'trajectory') jumpTrajectoryTurn(item.turnKey);
       else {
@@ -6081,23 +6125,40 @@ export function Conversation(props: ConversationProps) {
     );
   };
 
-  const recordWorkerReportRow = (row: Row, coverage?: RowTextCoverage): string | undefined => {
-    const turnKey = historyTurnKey(row);
-    recordTurnFallback(turnKey, row.position, row.metadataThrough ?? latestKnown, row.field);
-    if (turnKey === undefined) return undefined;
-    const summary = extractWorkerReportSummary(row, coverage);
-    if (!summary) return undefined;
+  const recordWorkerReportSummaries = (
+    turnKey: string | undefined,
+    summaries: readonly WorkerReportSummary[],
+  ): string | undefined => {
+    if (turnKey === undefined || summaries.length === 0) return undefined;
     let bucket = workerReportsByTurn.get(turnKey);
     if (!bucket) {
       bucket = new Map();
       workerReportsByTurn.set(turnKey, bucket);
     }
-    const existing = bucket.get(row.key);
-    if (!existing || isMoreCompleteCoverage(existing.coverage, summary.coverage)) {
-      bucket.set(row.key, summary);
-      return turnKey;
+    let updated = false;
+    for (const summary of summaries) {
+      const existing = bucket.get(summary.key);
+      if (
+        !existing ||
+        isMoreCompleteCoverage(existing.coverage, summary.coverage) ||
+        existing.attachmentIds.join(',') !== summary.attachmentIds.join(',')
+      ) {
+        bucket.set(summary.key, summary);
+        updated = true;
+      }
     }
-    return undefined;
+    return updated ? turnKey : undefined;
+  };
+
+  const recordWorkerReportRow = (row: Row, coverage?: RowTextCoverage): string | undefined => {
+    const turnKey = historyTurnKey(row);
+    recordTurnFallback(turnKey, row.position, row.metadataThrough ?? latestKnown, row.field);
+    if (turnKey === undefined) return undefined;
+    const summaries: WorkerReportSummary[] = [];
+    const raw = extractWorkerReportSummary(row, coverage);
+    if (raw) summaries.push(raw);
+    summaries.push(...extractFoldedWorkerReportSummaries(row));
+    return recordWorkerReportSummaries(turnKey, summaries);
   };
 
   type BotWindowCoverage = {
@@ -6470,8 +6531,20 @@ export function Conversation(props: ConversationProps) {
           const page = await history(fence, position, 'chat');
           if (!current) return;
           fence = page.through;
+          const foldedAffectedBotTurns = new Set<string>();
           for (const chunk of page.chunks) {
-            recordTurnFallback(historyTurnKey(chunk), chunk.position, fence, chunk.field);
+            const chunkTurn = historyTurnKey(chunk);
+            recordTurnFallback(chunkTurn, chunk.position, fence, chunk.field);
+            if (view === 'bot' && (chunk.work || chunk.foldedWork)) {
+              const foldedSummaries = extractFoldedWorkerReportSummaries({
+                key: historyRowKey(chunk.position, chunk.work ? 'work' : chunk.field),
+                metadataThrough: fence,
+                work: chunk.work,
+                foldedWork: chunk.foldedWork,
+              });
+              const updatedTurn = recordWorkerReportSummaries(chunkTurn, foldedSummaries);
+              if (updatedTurn !== undefined) foldedAffectedBotTurns.add(updatedTurn);
+            }
           }
           const pageChanged = mergeHistoryPage(
             page.chunks.filter(
@@ -6486,36 +6559,36 @@ export function Conversation(props: ConversationProps) {
             true,
             fence,
           );
-          if (pageChanged.length > 0) {
-            const pageReady: Row[] = [];
-            for (const row of pageChanged) {
-              if (rowTextCoverage(row).complete) {
-                pendingScanRows.delete(row.key);
-                pageReady.push(row);
-              } else {
-                pendingScanRows.set(row.key, row);
-              }
+          const pageReady: Row[] = [];
+          for (const row of pageChanged) {
+            if (rowTextCoverage(row).complete) {
+              pendingScanRows.delete(row.key);
+              pageReady.push(row);
+            } else {
+              pendingScanRows.set(row.key, row);
             }
-            if (pageReady.length > 0) {
-              const affectedBotTurns = new Set<string>();
-              assetIndex.batch(
-                () => {
+          }
+          if (pageReady.length > 0 || foldedAffectedBotTurns.size > 0) {
+            const affectedBotTurns = new Set<string>(foldedAffectedBotTurns);
+            assetIndex.batch(
+              () => {
+                if (pageReady.length > 0) {
                   upsertRowsIntoAssetIndex(pageReady, botChat, ws, { affectedBotTurns });
-                  if (view === 'bot' && affectedBotTurns.size > 0) {
-                    const known = historyRows();
-                    const coverage = buildBotWindowCoverage(known);
-                    for (const turn of affectedBotTurns) {
-                      const messages = bot.forTurn(turn);
-                      if (messages.length > 0) {
-                        syncBotTurn(turn, messages, known, ws, coverage);
-                      }
+                }
+                if (view === 'bot' && affectedBotTurns.size > 0) {
+                  const known = historyRows();
+                  const coverage = buildBotWindowCoverage(known);
+                  for (const turn of affectedBotTurns) {
+                    const messages = bot.forTurn(turn);
+                    if (messages.length > 0) {
+                      syncBotTurn(turn, messages, known, ws, coverage);
                     }
                   }
-                },
-                { deferPublish: true },
-              );
-              scanPublisher.afterPage();
-            }
+                }
+              },
+              { deferPublish: true },
+            );
+            scanPublisher.afterPage();
           }
           if (page.before === null) break;
           position = { kind: 'before', cursor: page.before };

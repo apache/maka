@@ -4927,6 +4927,14 @@ export interface ServiceMethods {
          */
         after?: number;
         /**
+         * Return the newest messages strictly before this sequence, ordered oldest first.
+         */
+        before?: number | null;
+        /**
+         * Return the newest messages at the tail of the outbox, ordered oldest first.
+         */
+        tail?: boolean;
+        /**
          * Most messages to return, at most 100. Zero reads only the head
          * (`sessionId` and `through`).
          */
@@ -4989,6 +4997,10 @@ export interface ServiceMethods {
          * Pass as `after` to read the next page; absent when caught up.
          */
         nextAfter?: number | null;
+        /**
+         * Pass as `before` to read an older page; absent once the start of the outbox is reached.
+         */
+        nextBefore?: number | null;
       };
     };
     catalog: {
@@ -6059,6 +6071,10 @@ export interface ServiceMethods {
          * Pass as `after` to read the next page; absent when caught up.
          */
         nextAfter?: number | null;
+        /**
+         * Pass as `before` to read an older page; absent once the start of the outbox is reached.
+         */
+        nextBefore?: number | null;
       };
     };
     markRead: {
@@ -7487,6 +7503,14 @@ export interface ServiceMethods {
          */
         after?: number;
         /**
+         * Return the newest messages strictly before this sequence, ordered oldest first.
+         */
+        before?: number | null;
+        /**
+         * Return the newest messages at the tail of the outbox, ordered oldest first.
+         */
+        tail?: boolean;
+        /**
          * Most messages to return, at most 100. Zero reads only the head
          * (`sessionId` and `through`).
          */
@@ -7549,6 +7573,10 @@ export interface ServiceMethods {
          * Pass as `after` to read the next page; absent when caught up.
          */
         nextAfter?: number | null;
+        /**
+         * Pass as `before` to read an older page; absent once the start of the outbox is reached.
+         */
+        nextBefore?: number | null;
       };
     };
     watchChecklist: {

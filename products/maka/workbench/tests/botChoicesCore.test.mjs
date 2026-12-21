@@ -51,7 +51,13 @@ import {
   stepBotChoiceKeyboard,
   toggleChoiceOption,
 } from '../app/botChoicesCore.ts';
-import { botTurnEnding, botTurnReply, createBotTranscriptCore } from '../app/botTranscriptCore.ts';
+import {
+  botTurnEnding,
+  botTurnReply,
+  createBotTranscriptCore,
+  reportedImageSession,
+  reportedWorker,
+} from '../app/botTranscriptCore.ts';
 import { exportMessageFromBotMessage } from '../app/messageExport.ts';
 import { isBotMessageExportable } from '../app/messageExportSelectionCore.ts';
 
@@ -1513,4 +1519,313 @@ test('computeChoiceScrollOffset positions tall-turn choice cards at ~25% viewpor
     }),
     null,
   );
+});
+
+function createPagedMockBotHost(initialMessages, pageSize = 100) {
+  let stored = initialMessages.map((m) => structuredClone(m));
+  const queries = [];
+  let emitWatch = null;
+
+  const host = {
+    async query(_ep, _method, input) {
+      queries.push(structuredClone(input));
+      const through = stored.at(-1)?.sequence ?? 0;
+      if (input.limit === 0) {
+        return {
+          sessionId: 'bot-1',
+          isBot: true,
+          through,
+          messages: [],
+        };
+      }
+      if (input.tail || input.before != null) {
+        const upper = input.before ?? through + 1;
+        const eligible = stored.filter((m) => m.sequence < upper);
+        const start = Math.max(0, eligible.length - pageSize);
+        const slice = eligible.slice(start).map((m) => structuredClone(m));
+        const nextBefore = start > 0 && slice.length > 0 ? slice[0].sequence : null;
+        return {
+          sessionId: 'bot-1',
+          isBot: true,
+          through,
+          nextAfter: null,
+          nextBefore,
+          messages: slice,
+        };
+      }
+      const after = input.after ?? 0;
+      const eligible = stored.filter((m) => m.sequence > after);
+      const slice = eligible.slice(0, pageSize).map((m) => structuredClone(m));
+      const nextAfter = eligible.length > pageSize ? slice.at(-1).sequence : null;
+      return {
+        sessionId: 'bot-1',
+        isBot: true,
+        through,
+        nextAfter,
+        messages: slice,
+      };
+    },
+    async subscribe() {
+      return {
+        async next() {
+          return await new Promise((resolve) => {
+            emitWatch = resolve;
+          });
+        },
+        async close() {},
+      };
+    },
+  };
+
+  return {
+    host,
+    queries,
+    append: (msg) => {
+      stored = [...stored, structuredClone(msg)];
+    },
+    emit: () => emitWatch?.({ sessionId: 'bot-1' }),
+  };
+}
+
+test('botTranscriptCore loads the latest tail page in 1 RPC on large outboxes and backfills older pages on demand', async (t) => {
+  const all = Array.from({ length: 851 }, (_, idx) => {
+    const seq = idx + 1;
+    return {
+      sequence: seq,
+      messageId: 'm-' + seq,
+      index: 0,
+      text: 'Reply #' + seq,
+      at: 100_000 + seq * 1000,
+      turnId: 'turn-' + seq,
+    };
+  });
+  const mock = createPagedMockBotHost(all, 100);
+  let changes = 0;
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {
+      changes += 1;
+    },
+    async () => {},
+    () => 'bot-1',
+  );
+  t.after(() => core.close());
+
+  await core.started;
+  await new Promise(setImmediate);
+
+  // Initial mount must do a single tail RPC (zero after=0 full scans) and expose the latest reply immediately.
+  assert.equal(mock.queries.length, 1);
+  assert.deepEqual(mock.queries[0], { tail: true, sessionId: 'bot-1' });
+  assert.equal(core.latest()?.sequence, 851);
+  assert.equal(core.forTurn('turn-851')[0]?.text, 'Reply #851');
+  assert.equal(core.forTurn('turn-752')[0]?.text, 'Reply #752');
+  assert.equal(core.forTurn('turn-5').length, 0);
+  assert.equal(core.hasMoreBefore(), true);
+  assert.ok(changes >= 1);
+
+  // Scrolling up to turn-680 pulls only the single preceding page (652..751), never scanning back to seq 1.
+  await core.ensureCoveredBefore(100_000 + 680 * 1000);
+  assert.equal(mock.queries.length, 2);
+  assert.deepEqual(mock.queries[1], { before: 752, sessionId: 'bot-1' });
+  assert.equal(core.forTurn('turn-680')[0]?.text, 'Reply #680');
+  assert.equal(core.latest()?.sequence, 851);
+
+  // Clicking an old Prompt Anchor (turn-5) backfills on demand without overwriting latest().
+  const found = await core.ensureTurnLoaded('turn-5');
+  assert.equal(found, true);
+  assert.equal(core.forTurn('turn-5')[0]?.text, 'Reply #5');
+  assert.equal(core.hasMoreBefore(), false);
+  assert.equal(core.latest()?.sequence, 851);
+
+  // Live watch updates continue catching up incrementally from cursor=851 without rescanning older pages.
+  mock.append({
+    sequence: 852,
+    messageId: 'm-852',
+    index: 0,
+    text: 'Reply #852',
+    at: 100_000 + 852 * 1000,
+    turnId: 'turn-852',
+  });
+  const countBeforeLive = mock.queries.length;
+  mock.emit();
+  await new Promise(setImmediate);
+  assert.equal(core.latest()?.sequence, 852);
+  assert.equal(core.forTurn('turn-852')[0]?.text, 'Reply #852');
+  assert.equal(core.forTurn('turn-5')[0]?.text, 'Reply #5');
+  const liveAfterQuery = mock.queries.slice(countBeforeLive).find((q) => q.after != null);
+  assert.deepEqual(liveAfterQuery, { after: 851, sessionId: 'bot-1' });
+});
+
+test('botTranscriptCore falls back cleanly to legacy after=0 paging on real jsonschema and agent_input_invalid rejections', async (t) => {
+  for (const rejection of [
+    "Additional properties are not allowed ('tail' was unexpected)",
+    'agent_input_invalid',
+  ]) {
+    const all = Array.from({ length: 120 }, (_, idx) => {
+      const seq = idx + 1;
+      return {
+        sequence: seq,
+        messageId: 'm-' + seq,
+        index: 0,
+        text: 'Legacy #' + seq,
+        at: 1000 + seq,
+        turnId: 'turn-' + seq,
+      };
+    });
+    const mock = createPagedMockBotHost(all, 100);
+    const rawQuery = mock.host.query;
+    mock.host.query = async (ep, method, input) => {
+      if (input.tail || input.before != null) {
+        throw new Error(rejection);
+      }
+      return rawQuery(ep, method, input);
+    };
+    const core = createBotTranscriptCore(
+      mock.host,
+      'bot-1',
+      () => {},
+      async () => {},
+      () => 'bot-1',
+    );
+    t.after(() => core.close());
+
+    await core.started;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(core.latest()?.sequence, 120, rejection);
+    assert.equal(core.forTurn('turn-1')[0]?.text, 'Legacy #1', rejection);
+    assert.equal(core.forTurn('turn-120')[0]?.text, 'Legacy #120', rejection);
+    assert.equal(core.hasMoreBefore(), false, rejection);
+    core.close();
+  }
+});
+
+test('reportedWorker resolves worker attribution from raw origin, WorkGroup, and FoldedWork', () => {
+  assert.equal(
+    reportedWorker([{ turnId: 't1', origin: { kind: 'bot_worker', sessionId: 'w-raw' } }], 't1'),
+    'w-raw',
+  );
+  assert.equal(
+    reportedWorker([{ turnId: 't2', work: { reportedWorker: 'w-group' } }], 't2'),
+    'w-group',
+  );
+  assert.equal(
+    reportedWorker([{ turnId: 't3', foldedWork: { reportedWorker: 'w-folded' } }], 't3'),
+    'w-folded',
+  );
+  assert.equal(reportedWorker([{ turnId: 't4', foldedWork: {} }], 't4'), undefined);
+});
+
+test('reportedImageSession resolves folded WorkGroup and FoldedWork multi-worker attachments and rejects ambiguous ids', () => {
+  const foldedRow = {
+    role: 'assistant',
+    field: 'body',
+    text: '',
+    foldedWork: {
+      reportedAttachments: [
+        { attachmentId: 'img_z', sessionId: 'worker-z' },
+        { attachmentId: 'img_a', sessionId: 'worker-a' },
+        { attachmentId: 'img_shared', sessionId: 'worker-z' },
+        { attachmentId: 'img_shared', sessionId: 'worker-a' },
+      ],
+    },
+  };
+  assert.equal(reportedImageSession([foldedRow], 'attachment:img_z'), 'worker-z');
+  assert.equal(reportedImageSession([foldedRow], 'maka://runtime/attachments/img_a'), 'worker-a');
+  assert.equal(reportedImageSession([foldedRow], 'attachment:img_shared'), undefined);
+
+  const workRow = {
+    role: 'tool_call',
+    field: 'body',
+    text: '',
+    work: {
+      reportedAttachments: [{ attachmentId: 'img_w', sessionId: 'worker-w' }],
+    },
+  };
+  assert.equal(reportedImageSession([workRow], 'attachment:img_w'), 'worker-w');
+});
+
+test('ensureCoveredBefore uses strict < boundary, ensureTurnLoaded honors cancellation, and concurrent catchUp never regresses earliestAt', async (t) => {
+  // 250 messages where seq 150 and seq 151 share the exact same timestamp (boundary turn split across pages).
+  const boundaryAt = 100_000 + 151 * 1000;
+  const all = Array.from({ length: 250 }, (_, idx) => {
+    const seq = idx + 1;
+    const at = seq === 150 ? boundaryAt : 100_000 + seq * 1000;
+    return {
+      sequence: seq,
+      messageId: 'm-' + seq,
+      index: 0,
+      text: 'Msg #' + seq,
+      at,
+      turnId: seq === 150 || seq === 151 ? 'turn-split' : 'turn-' + seq,
+    };
+  });
+  const mock = createPagedMockBotHost(all, 100);
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {},
+    async () => {},
+    () => 'bot-1',
+  );
+  t.after(() => core.close());
+
+  await core.started;
+  await new Promise(setImmediate);
+  // Tail page loaded 151..250; earliestAt === boundaryAt (seq 151).
+  assert.equal(core.forTurn('turn-split').length, 1);
+
+  // B6: strict < ensures boundary timestamp boundaryAt pulls the preceding page so seq 150 is not missed.
+  await core.ensureCoveredBefore(boundaryAt);
+  assert.equal(core.forTurn('turn-split').length, 2);
+  assert.equal(core.forTurn('turn-split')[0]?.sequence, 150);
+  assert.equal(core.forTurn('turn-split')[1]?.sequence, 151);
+
+  // B7: cancellation stops ensureTurnLoaded before issuing any additional before RPC.
+  const queriesBeforeCancel = mock.queries.length;
+  let active = false;
+  const cancelledFound = await core.ensureTurnLoaded('turn-1', { isActive: () => active });
+  assert.equal(cancelledFound, false);
+  assert.equal(mock.queries.length, queriesBeforeCancel);
+
+  // B8: concurrent incremental catchUp resolving after loadOlderPage must never regress earliestAt.
+  const rawQuery = mock.host.query;
+  const holdCatchUp = Promise.withResolvers();
+  let catchUpStarted = false;
+  mock.host.query = async (ep, method, input) => {
+    if (input.after === 250) {
+      catchUpStarted = true;
+      await holdCatchUp.promise;
+    }
+    return rawQuery(ep, method, input);
+  };
+  mock.append({
+    sequence: 251,
+    messageId: 'm-251',
+    index: 0,
+    text: 'Msg #251',
+    at: 999_000,
+    turnId: 'turn-251',
+  });
+  mock.emit();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(catchUpStarted, true);
+
+  // While catchUp(after=250) is suspended, loadOlderPage pulls page 1..50 (earliestAt -> 101_000).
+  const loadedFinal = await core.loadOlder();
+  assert.equal(loadedFinal, true);
+  assert.equal(core.forTurn('turn-1')[0]?.sequence, 1);
+
+  // Release catchUp(after=250); it must not regress earliestAt back to the pre-loadOlder snapshot.
+  holdCatchUp.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(core.latest()?.sequence, 251);
+  assert.equal(core.forTurn('turn-1')[0]?.sequence, 1);
+
+  // Calling ensureCoveredBefore(200_000) after catchUp must issue ZERO extra queries.
+  const queriesAfter = mock.queries.length;
+  await core.ensureCoveredBefore(200_000);
+  assert.equal(mock.queries.length, queriesAfter);
 });

@@ -984,7 +984,7 @@ pub(crate) fn index_new_fact(
         false
     };
     c.prepare_cached(
-        "INSERT INTO agent_session_history(namespace_id,sequence,run,admission_sequence,step,attempt,kind,prefix_digest,tool_use_id,tool_start,opening_message,fact_id,result_source,historical) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO agent_session_history(namespace_id,sequence,run,admission_sequence,step,attempt,kind,prefix_digest,tool_use_id,tool_start,opening_message,fact_id,result_source,tool_name,historical) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )?
     .execute(params![
         ns_id,
@@ -1000,6 +1000,7 @@ pub(crate) fn index_new_fact(
         false,
         record.id.to_string(),
         result_source(&record.fact),
+        fact_tool_name(&record.fact),
         historical,
     ])?;
     *cursor = Some(HistoryBatchCursor {
@@ -1103,7 +1104,7 @@ pub(crate) fn index(c: &Connection, record: &RecordedFact) -> Result<(), StoreEr
         false
     };
     c.prepare_cached(
-        "INSERT INTO agent_session_history(namespace_id,sequence,run,admission_sequence,step,attempt,kind,prefix_digest,tool_use_id,tool_start,opening_message,fact_id,result_source,historical) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO agent_session_history(namespace_id,sequence,run,admission_sequence,step,attempt,kind,prefix_digest,tool_use_id,tool_start,opening_message,fact_id,result_source,tool_name,historical) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )?
     .execute(params![
         ns_id,
@@ -1119,6 +1120,7 @@ pub(crate) fn index(c: &Connection, record: &RecordedFact) -> Result<(), StoreEr
         false,
         record.id.to_string(),
         result_source(&record.fact),
+        fact_tool_name(&record.fact),
         historical,
     ])?;
     Ok(())
@@ -2824,6 +2826,18 @@ pub(super) fn fact_sequence(
     Ok(Some(sequence))
 }
 
+fn fact_tool_name(fact: &Fact) -> Option<&str> {
+    match fact {
+        Fact::ModelObserved {
+            part: maka_agent_facts::model::ModelPart::ToolCall { call },
+            ..
+        } => Some(call.name.as_str()),
+        Fact::Cell {
+            event: maka_agent_facts::cells::CellEvent::ChildPrepared { name, .. },
+        } => Some(name.as_str()),
+        _ => None,
+    }
+}
 fn result_source(fact: &Fact) -> bool {
     matches!(
         fact,
