@@ -142,7 +142,7 @@ import { InteractionAction } from './InteractionComposer';
 import { registerDesktopLeaseSystemPermissionsOpener } from './desktopLeaseHost';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { createPlugins } from './plugins/registry';
-import { PluginInstances } from './plugins/RuntimeView';
+import { PluginInstances, registerPluginErrorRecovery } from './plugins/RuntimeView';
 import { MirrorBrowser } from './MirrorBrowser';
 import { ConnectComputer, RootEmptyState, WslActivationPanel } from './ComputerModals';
 import { SettingsComputerSwitcher, type WorkspaceBrowserFleet } from './ComputerFilterPopover';
@@ -2410,6 +2410,26 @@ function App(
   cleanup(
     registerDesktopLeaseSystemPermissionsOpener(() => {
       shell.openSettings(undefined, 'system-permissions');
+    }),
+  );
+  cleanup(
+    registerPluginErrorRecovery({
+      isRemote: () =>
+        platform.os !== 'web' &&
+        (settingsOpened()
+          ? activeSettingsRootId() !== null && activeSettingsRootId() !== localRootId
+          : rootId() !== localRootId),
+      switchToLocal: () => {
+        if (settingsOpened()) {
+          applySettingsComputer(localRootId);
+        } else {
+          void showLocal();
+        }
+      },
+      canOpenSettings: () => !settingsOpened(),
+      openSettings: () => {
+        openSettingsFor(platform.os !== 'web' ? localRootId : defaultSettingsRootId());
+      },
     }),
   );
   let trayLauncherControls: {
