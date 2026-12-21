@@ -404,6 +404,35 @@ test('CSV warnings follow quoted cells and headings in original columns and logi
   assert.equal(quote(1, 1, 'x'.repeat(4001 - bytes)).kind, 'tooLarge');
 });
 
+test('matching DOCX and PDF passages from different workspace folders survive draft insertion', () => {
+  const passage = 'Notice within 30 days.';
+  for (const ext of ['docx', 'pdf']) {
+    const name = `Agreement.${ext}`;
+    const suffix = ext === 'pdf' ? ' · Page 2' : '';
+    const quote = (title) => {
+      const path = { bytesBase64: Buffer.from(title).toString('base64') };
+      const source = selectionQuoteSource({ title, path }, 'Attachment');
+      return ext === 'pdf'
+        ? buildPdfQuote(source, 'Page 2', passage)
+        : buildDocxQuote(source, passage);
+    };
+    for (const prefix of ['', '档案'.repeat(12) + '/']) {
+      const east = quote(prefix + 'east/' + name);
+      const west = quote(prefix + 'west/' + name);
+      assert.deepEqual(appendDistinctDraftQuotes([east], [west, east], []), [east, west]);
+      assert.equal(east.text, passage);
+      assert.equal(east.label, (prefix ? '…/' : '') + 'east/' + name + suffix);
+      assert.ok(Buffer.byteLength(east.label) <= 64);
+    }
+    const east = quote('east/' + name);
+    for (const leading of [' ', '\u00a0']) {
+      const spaced = quote(leading + 'east/' + name);
+      assert.deepEqual(appendDistinctDraftQuotes([east], [spaced, east], []), [east, spaced]);
+      assert.equal(spaced.label, leading + 'east/' + name + suffix);
+    }
+  }
+});
+
 test('DOCX quotes keep the original selection separate from the file name', () => {
   const source = '合同 [修订版] 📄.docx';
   const text =

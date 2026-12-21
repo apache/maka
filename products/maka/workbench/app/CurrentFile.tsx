@@ -833,7 +833,10 @@ export function CurrentFile(props: {
     question,
     delivery: props.selectionAsk,
     get source() {
-      if (model.state().kind === 'docx' || model.state().kind === 'pdf')
+      if (
+        !isWorkspacePath(model.target.path) &&
+        (model.state().kind === 'docx' || model.state().kind === 'pdf')
+      )
         return basenameLabel(model.target.title);
       return selectionQuoteSource(model.target, tr('Attachment'));
     },

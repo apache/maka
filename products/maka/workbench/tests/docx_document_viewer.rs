@@ -360,7 +360,7 @@ fn docx_rechecks_content_when_a_directory_hint_arrives_during_draft_insertion() 
             assert!(app.screen().shows("Compare"));
             assert!(app.screen().shows("Idle"));
         } else {
-            app.wait_for("text:insert / Compare / Agreement.docx / Second term: 30 days.")
+            app.wait_for("text:insert / Compare /  Q1/Agreement.docx / Second term: 30 days.")
                 .unwrap();
         }
     }

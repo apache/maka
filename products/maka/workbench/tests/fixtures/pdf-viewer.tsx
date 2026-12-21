@@ -23,6 +23,7 @@ import { formatMessage } from '../../../../../packages/plugin-sdk/src/index.js';
 import { createCurrentFile, CurrentFile, type CurrentFileModel } from '../../app/CurrentFile';
 import type { Host } from '../../app/host';
 import { registerWorkbenchLocaleRuntime } from '../../app/locale';
+import { parentPathOf } from '../../app/reviewState';
 import { bytesToBase64 } from '../../app/viewers/pdfTransport';
 import en from '../../locales/en.json' with { type: 'json' };
 
@@ -173,12 +174,13 @@ function makePdfModel(
     onOpenExternal: opts.onOpenExternal,
     onViewerUrlCalled: opts.onViewerUrlCalled,
   });
+  const path = opts.externalAbsolutePath
+    ? { absolute: opts.externalAbsolutePath }
+    : { bytesBase64: bytesToBase64(new TextEncoder().encode(title)) };
   const base = createCurrentFile(host, {
     sessionId: 'session-pdf',
-    path: opts.externalAbsolutePath
-      ? { absolute: opts.externalAbsolutePath }
-      : { bytesBase64: bytesToBase64(new TextEncoder().encode(title)) },
-    parent: null,
+    path,
+    parent: path.bytesBase64 ? parentPathOf(path) : null,
     title,
   });
   base.activate();
@@ -223,7 +225,7 @@ function Harness() {
     onViewerUrlCalled: () => viewerUrlCalls.set(viewerUrlCalls() + 1),
   };
 
-  const primary = makePdfModel('report.pdf', {
+  const primary = makePdfModel('Q1/tax.pdf', {
     totalBytes: LARGE_PDF_BYTES,
     ...callbacks,
     onRangeRead: () => rangeReads.set(rangeReads() + 1),

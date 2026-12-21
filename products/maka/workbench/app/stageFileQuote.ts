@@ -208,13 +208,23 @@ export function validExcerpt(text: string): boolean {
 
 function excerptLabel(source: string, suffix: string): string {
   const file = source.replace(/[\r\n]+/g, ' ');
-  const extension = file.match(/\.(?:docx|pdf)$/i)?.[0] ?? '';
-  const stem = file.slice(0, file.length - extension.length);
-  return (
-    clampUtf8(stem, 64 - extension.length - new TextEncoder().encode(suffix).length) +
-    extension +
-    suffix
-  );
+  const encoder = new TextEncoder();
+  const budget = 64 - encoder.encode(suffix).length;
+  if (encoder.encode(file).length <= budget) return file + suffix;
+
+  const parts = file.split(/(?=[\\/])/);
+  let tail = '';
+  for (let i = parts.length - 1; i > 0; i--) {
+    const next = parts[i]! + tail;
+    if (ELLIPSIS_UTF8_BYTES + encoder.encode(next).length > budget) break;
+    tail = next;
+  }
+  if (tail) return '…' + tail + suffix;
+
+  const name = parts.at(-1)!.replace(/^[\\/]/, '');
+  const extension = name.match(/\.(?:docx|pdf)$/i)?.[0] ?? '';
+  const stem = name.slice(0, name.length - extension.length);
+  return clampUtf8(stem, budget - extension.length) + extension + suffix;
 }
 
 export function buildDocxQuote(source: string, text: string): QuoteRef | null {

@@ -150,7 +150,7 @@ fn pdf_routes_via_range_read_renders_toolbar_error_states_and_cleans_up_on_deskt
 fn pdf_degrades_gracefully_when_webview_is_unavailable_on_desktop() {
     let mut app = start_pdf_viewer_app(Os::Linux, Idiom::Desktop, false);
 
-    app.wait_for("text:report.pdf").unwrap();
+    app.wait_for("text:Q1/tax.pdf").unwrap();
     app.wait_for("text:Format: PDF 1.7").unwrap();
     app.wait_for("text:Size: 1.50 MiB (1,572,864 bytes)")
         .unwrap();
@@ -167,7 +167,7 @@ fn pdf_degrades_gracefully_when_webview_is_unavailable_on_desktop() {
 fn pdf_renders_graceful_summary_card_in_terminal_mode() {
     let mut app = start_pdf_viewer_app(Os::MacOs, Idiom::Terminal, false);
 
-    app.wait_for("text:report.pdf").unwrap();
+    app.wait_for("text:Q1/tax.pdf").unwrap();
     app.wait_for("text:Format: PDF 1.7").unwrap();
     app.wait_for("text:Size: 1.50 MiB (1,572,864 bytes)")
         .unwrap();
@@ -179,7 +179,7 @@ fn pdf_renders_graceful_summary_card_in_terminal_mode() {
     app.wait_for("text:fullReads=0").unwrap();
 
     app.press("role:button[Reload PDF]").unwrap();
-    app.wait_for("text:report.pdf").unwrap();
+    app.wait_for("text:Q1/tax.pdf").unwrap();
 }
 
 fn open_pdf() -> nsh_testing::Headless {
@@ -188,9 +188,9 @@ fn open_pdf() -> nsh_testing::Headless {
     app
 }
 
-const ASK_PAGE_1: &str = "role:button[Ask about selection · report.pdf · Page 1]";
-const ASK_PAGE_2: &str = "role:button[Ask about selection · report.pdf · Page 2]";
-const ASK_PAGE_3: &str = "role:button[Ask about selection · report.pdf · Page 3]";
+const ASK_PAGE_1: &str = "role:button[Ask about selection · Q1/tax.pdf · Page 1]";
+const ASK_PAGE_2: &str = "role:button[Ask about selection · Q1/tax.pdf · Page 2]";
+const ASK_PAGE_3: &str = "role:button[Ask about selection · Q1/tax.pdf · Page 3]";
 const INPUT: &str = "label:Ask about this text…";
 
 fn press_step(app: &mut nsh_testing::Headless, id: NodeId, kind: EventKind) {
@@ -206,7 +206,7 @@ fn pdf_ask_survives_separate_native_release_and_activation_turns() {
     for (seq, button) in [
         (
             1,
-            "role:button[Ask about selected text in report.pdf · Page 2]",
+            "role:button[Ask about selected text in Q1/tax.pdf · Page 2]",
         ),
         (3, ASK_PAGE_2),
     ] {
@@ -237,7 +237,7 @@ fn pdf_ask_survives_separate_native_release_and_activation_turns() {
 #[test]
 fn pdf_docking_on_release_hides_the_float_but_preserves_a_later_native_press() {
     let mut app = open_pdf();
-    let floating = "role:button[Ask about selected text in report.pdf · Page 2]";
+    let floating = "role:button[Ask about selected text in Q1/tax.pdf · Page 2]";
     for (seq, button, activate) in [
         (1, ASK_PAGE_2, false),
         (2, floating, false),
@@ -292,7 +292,7 @@ fn pdf_losing_the_selection_during_a_native_press_cancels_the_question() {
     assert!(!app.screen().matches(INPUT).unwrap());
     post(&mut app, selection(1, 3, 1));
     app.press(ASK_PAGE_1).unwrap();
-    app.wait_for("text:Quoted · report.pdf · Page 1").unwrap();
+    app.wait_for("text:Quoted · Q1/tax.pdf · Page 1").unwrap();
 }
 
 #[test]
@@ -305,7 +305,7 @@ fn pdf_quotes_the_selected_page_and_only_releases_the_pinned_passage_after_accep
         &mut app,
         serde_json::json!({"type":"clear","docId":1,"seq":1}),
     );
-    app.press("role:button[Ask about selected text in report.pdf · Page 2]")
+    app.press("role:button[Ask about selected text in Q1/tax.pdf · Page 2]")
         .unwrap();
     wait_command(
         &mut app,
@@ -317,11 +317,11 @@ fn pdf_quotes_the_selected_page_and_only_releases_the_pinned_passage_after_accep
         serde_json::json!({"type":"clear","docId":1,"seq":3}),
     );
     post(&mut app, selection(1, 4, 3));
-    app.wait_for("text:Quoted · report.pdf · Page 2").unwrap();
+    app.wait_for("text:Quoted · Q1/tax.pdf · Page 2").unwrap();
     app.wait_for("text:Idle").unwrap();
     app.wait_for("text:rangeReads=1").unwrap();
     app.press("role:button[Send]").unwrap();
-    app.wait_for("text:send / When? / report.pdf · Page 2 / Notice within 30 days.")
+    app.wait_for("text:send / When? / Q1/tax.pdf · Page 2 / Notice within 30 days.")
         .unwrap();
     wait_command(
         &mut app,
@@ -332,7 +332,7 @@ fn pdf_quotes_the_selected_page_and_only_releases_the_pinned_passage_after_accep
     app.wait_for(ASK_PAGE_3).unwrap();
     assert!(!app.shows(INPUT));
     app.press(ASK_PAGE_3).unwrap();
-    app.wait_for("text:Quoted · report.pdf · Page 3").unwrap();
+    app.wait_for("text:Quoted · Q1/tax.pdf · Page 3").unwrap();
     wait_command(
         &mut app,
         serde_json::json!({"type":"pin","docId":1,"seq":4}),
@@ -351,7 +351,7 @@ fn pdf_cancel_restores_only_a_still_selected_passage() {
         &mut app,
         serde_json::json!({"type":"open_ask","docId":1,"seq":2}),
     );
-    app.wait_for("text:Quoted · report.pdf · Page 2").unwrap();
+    app.wait_for("text:Quoted · Q1/tax.pdf · Page 2").unwrap();
     assert!(!app.shows(ASK_PAGE_1));
     app.press("role:button[Cancel]").unwrap();
     app.wait_for(ASK_PAGE_1).unwrap();
@@ -359,7 +359,7 @@ fn pdf_cancel_restores_only_a_still_selected_passage() {
         &mut app,
         serde_json::json!({"type":"open_ask","docId":1,"seq":2}),
     );
-    app.wait_for("text:Quoted · report.pdf · Page 1").unwrap();
+    app.wait_for("text:Quoted · Q1/tax.pdf · Page 1").unwrap();
     wait_command(
         &mut app,
         serde_json::json!({"type":"pin","docId":1,"seq":2}),
@@ -414,7 +414,7 @@ fn pdf_invalid_selections_and_late_messages_cannot_target_a_reloaded_file() {
     app.wait_for(INPUT).unwrap();
     assert!(!app.shows("role:button[Send]"));
     app.press("role:button[Add to Room draft]").unwrap();
-    app.wait_for("text:insert / Keep this / report.pdf · Page 3 / Notice within 30 days.")
+    app.wait_for("text:insert / Keep this / Q1/tax.pdf · Page 3 / Notice within 30 days.")
         .unwrap();
 }
 
@@ -428,7 +428,7 @@ fn pdf_rechecks_the_source_before_delivery_and_retains_an_unsent_question() {
     app.press("role:button[Send]").unwrap();
     app.wait_for("text:/Disk read failed/").unwrap();
     app.wait_for("text:Idle").unwrap();
-    app.wait_for("text:Quoted · report.pdf · Page 2").unwrap();
+    app.wait_for("text:Quoted · Q1/tax.pdf · Page 2").unwrap();
     app.press("text:Replace File").unwrap();
     app.press("role:button[Add to draft]").unwrap();
     app.wait_for("text:Select text again to use your unsent question.")
