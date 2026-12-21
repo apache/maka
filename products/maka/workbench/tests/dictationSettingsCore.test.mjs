@@ -21,8 +21,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   applyDictationPolicyPatch,
+  applyLegacyConnectionFallback,
   blockedReasonMessageKey,
   buildConnectionTarget,
+  createDictationPreferences,
   hasRelevantLoopback,
   isTextDraftDirty,
   nextBaselineAfterLocalDiscreteCommit,
@@ -349,4 +351,399 @@ test('nextBaselineAfterLocalDiscreteCommit advances only for unconflicted aligne
     }),
     1,
   );
+});
+
+function makeSignal(initial) {
+  let current = initial;
+  const read = () => current;
+  read.set = (next) => {
+    current = next;
+  };
+  return read;
+}
+
+function makeMemoryStorage(initial = {}) {
+  const map = new Map(Object.entries(initial));
+  const removed = [];
+  return {
+    map,
+    removed,
+    async getItem(key) {
+      return map.has(key) ? map.get(key) : null;
+    },
+    async setItem(key, value) {
+      map.set(key, value);
+    },
+    async removeItem(key) {
+      removed.push(key);
+      map.delete(key);
+    },
+  };
+}
+
+function deepseekChoice(overrides = {}) {
+  return {
+    name: 'Official DeepSeek',
+    providerName: 'deepseek',
+    basis: { connectionId: 'conn-ds', revision: 1 },
+    supportedProtocols: ['deepseek_tools_asr'],
+    defaultProtocol: 'deepseek_tools_asr',
+    defaultModel: null,
+    audioDestination: 'remote_endpoint',
+    endpointHost: 'api.deepseek.com',
+    hasCredential: true,
+    apiKeyRequired: true,
+    ready: true,
+    blockedReason: null,
+    ...overrides,
+  };
+}
+
+function makeMockHost({ initialStatus, legacyEnvKey = false, commitHandler } = {}) {
+  let currentStatus = structuredClone(initialStatus);
+  return {
+    get status() {
+      return currentStatus;
+    },
+    set status(next) {
+      currentStatus = structuredClone(next);
+    },
+    dictationStoragePrefix() {
+      return 'dictation:';
+    },
+    legacyDictationKey() {
+      return legacyEnvKey;
+    },
+    async query(endpoint, method) {
+      assert.equal(endpoint, 'settings');
+      assert.equal(method, 'dictationStatus');
+      return structuredClone(currentStatus);
+    },
+    async settingsMutation(endpoint, method, input) {
+      assert.equal(endpoint, 'settings');
+      assert.equal(method, 'updateAssistantPreferences');
+      if (commitHandler) {
+        const reply = await commitHandler(input, currentStatus, (next) => {
+          currentStatus = structuredClone(next);
+        });
+        return { reply };
+      }
+      if (input.expectedRevision !== currentStatus.revision) {
+        return {
+          reply: { kind: 'revision_conflict', currentRevision: currentStatus.revision },
+        };
+      }
+      const nextRev = currentStatus.revision + 1;
+      const nextPolicy = input.mutation.value;
+      const matchedChoice = nextPolicy.target
+        ? currentStatus.choices.find((c) => c.basis.connectionId === nextPolicy.target.connectionId)
+        : null;
+      currentStatus = {
+        ...currentStatus,
+        revision: nextRev,
+        policy: nextPolicy,
+        resolved: matchedChoice
+          ? {
+              connectionId: matchedChoice.basis.connectionId,
+              name: matchedChoice.name,
+              providerName: matchedChoice.providerName,
+              basis: matchedChoice.basis,
+              protocol: nextPolicy.target.protocol,
+              model: nextPolicy.target.model ?? null,
+              audioDestination: matchedChoice.audioDestination,
+              endpointHost: matchedChoice.endpointHost,
+              ready: matchedChoice.ready,
+              blockedReason: matchedChoice.blockedReason,
+            }
+          : currentStatus.resolved,
+      };
+      return { reply: { kind: 'committed', revision: nextRev } };
+    },
+  };
+}
+
+test('Scenario 1: upgrade transition carries forward legacy device connection when two ready providers exist', async () => {
+  const ds = deepseekChoice();
+  const openai = cloudChoice();
+  const hostStatus = {
+    revision: 0,
+    policy: { target: null, allowLoopback: false, language: null, prompt: null },
+    choices: [ds, openai],
+    // Host has two runnable providers and no policy.target, so resolved is null.
+    resolved: null,
+  };
+
+  // Pure core overlay selects DeepSeek instead of unconfigured.
+  const overlaid = applyLegacyConnectionFallback(hostStatus, 'conn-ds');
+  assert.equal(overlaid.resolved?.connectionId, 'conn-ds');
+  assert.equal(overlaid.resolved?.ready, true);
+  assert.deepEqual(resolveRecordingTarget(hostStatus, false, 'conn-ds'), {
+    kind: 'ready',
+    basis: ds.basis,
+  });
+
+  // Production controller reads prefix + 'connection' during initialize() and routes to DeepSeek.
+  const storage = makeMemoryStorage({
+    'dictation:enabled': 'true',
+    'dictation:connection': 'conn-ds',
+  });
+  const host = makeMockHost({ initialStatus: hostStatus });
+  const prefs = createDictationPreferences({
+    host,
+    storage,
+    signal: makeSignal,
+    tr: (k) => k,
+    extractMutationValue: (reply) => reply,
+  });
+
+  // Recording directly before manual initialize() must still carry forward conn-ds.
+  const basis = await prefs.recordingConnection();
+  assert.deepEqual(basis, ds.basis);
+  assert.equal(prefs.resolved()?.connectionId, 'conn-ds');
+  assert.equal(prefs.resolved()?.name, 'Official DeepSeek');
+  assert.equal(storage.map.get('dictation:connection'), 'conn-ds');
+});
+
+test('Scenario 2: unavailable or missing legacy device connection fails closed and never falls back to another runnable provider', async () => {
+  const openai = cloudChoice();
+  const singleRunnableOpenAi = {
+    connectionId: openai.basis.connectionId,
+    name: openai.name,
+    providerName: openai.providerName,
+    basis: openai.basis,
+    protocol: openai.defaultProtocol,
+    model: openai.defaultModel,
+    audioDestination: openai.audioDestination,
+    endpointHost: openai.endpointHost,
+    ready: true,
+    blockedReason: null,
+  };
+
+  // Case 2a: saved DeepSeek connection was deleted/disabled; Host proposes OpenAI as single-runnable default.
+  const missingStatus = {
+    revision: 1,
+    policy: { target: null, allowLoopback: false, language: null, prompt: null },
+    choices: [openai],
+    resolved: singleRunnableOpenAi,
+  };
+  assert.deepEqual(resolveRecordingTarget(missingStatus, false, 'conn-ds'), {
+    kind: 'blocked',
+    messageKey: 'The selected connection was removed. Choose another connection.',
+  });
+
+  const storageMissing = makeMemoryStorage({
+    'dictation:enabled': 'true',
+    'dictation:connection': 'conn-ds',
+  });
+  const hostMissing = makeMockHost({ initialStatus: missingStatus });
+  const prefsMissing = createDictationPreferences({
+    host: hostMissing,
+    storage: storageMissing,
+    signal: makeSignal,
+    tr: (k) => k,
+    extractMutationValue: (reply) => reply,
+  });
+  await assert.rejects(
+    () => prefsMissing.recordingConnection(),
+    /The selected connection was removed. Choose another connection./,
+  );
+  assert.equal(prefsMissing.resolved()?.connectionId, 'conn-ds');
+  assert.equal(prefsMissing.resolved()?.ready, false);
+  assert.equal(prefsMissing.resolved()?.blockedReason, 'connection_missing');
+
+  // Case 2b: saved DeepSeek connection is present in choices but missing credential; OpenAI is ready.
+  const unreadyDs = deepseekChoice({
+    hasCredential: false,
+    ready: false,
+    blockedReason: 'missing_credential',
+  });
+  const blockedStatus = {
+    revision: 1,
+    policy: { target: null, allowLoopback: false, language: null, prompt: null },
+    choices: [unreadyDs, openai],
+    resolved: singleRunnableOpenAi,
+  };
+  assert.deepEqual(resolveRecordingTarget(blockedStatus, false, 'conn-ds'), {
+    kind: 'blocked',
+    messageKey: 'Add an API key for this connection in Models settings.',
+  });
+
+  const storageBlocked = makeMemoryStorage({
+    'dictation:enabled': 'true',
+    'dictation:connection': 'conn-ds',
+  });
+  const prefsBlocked = createDictationPreferences({
+    host: makeMockHost({ initialStatus: blockedStatus }),
+    storage: storageBlocked,
+    signal: makeSignal,
+    tr: (k) => k,
+    extractMutationValue: (reply) => reply,
+  });
+  await assert.rejects(
+    () => prefsBlocked.recordingConnection(),
+    /Add an API key for this connection in Models settings./,
+  );
+
+  // Case 2c: legacy 'legacy' sentinel fails closed when env key is gone instead of routing to OpenAI.
+  assert.deepEqual(resolveRecordingTarget(missingStatus, false, 'legacy'), {
+    kind: 'blocked',
+    messageKey: 'The selected transcription connection is unavailable.',
+  });
+  assert.deepEqual(resolveRecordingTarget(missingStatus, true, 'legacy'), {
+    kind: 'legacy',
+  });
+});
+
+test('Scenario 3: unrelated policy edits without policy.target preserve the legacy device key and selection', async () => {
+  const ds = deepseekChoice();
+  const local = loopbackChoice();
+  const hostStatus = {
+    revision: 1,
+    policy: { target: null, allowLoopback: false, language: null, prompt: null },
+    choices: [ds, local],
+    resolved: {
+      connectionId: ds.basis.connectionId,
+      name: ds.name,
+      providerName: ds.providerName,
+      basis: ds.basis,
+      protocol: ds.defaultProtocol,
+      model: null,
+      audioDestination: ds.audioDestination,
+      endpointHost: ds.endpointHost,
+      ready: true,
+      blockedReason: null,
+    },
+  };
+
+  const storage = makeMemoryStorage({
+    'dictation:enabled': 'true',
+    'dictation:connection': 'conn-ds',
+  });
+  const host = makeMockHost({ initialStatus: hostStatus });
+  const prefs = createDictationPreferences({
+    host,
+    storage,
+    signal: makeSignal,
+    tr: (k) => k,
+    extractMutationValue: (reply) => reply,
+  });
+
+  await prefs.refresh();
+
+  // Toggle allowLoopback while policy.target is still null.
+  const loopbackOutcome = await prefs.setAllowLoopback(true);
+  assert.equal(loopbackOutcome?.committedRevision, 2);
+  assert.equal(storage.removed.length, 0);
+  assert.equal(storage.map.get('dictation:connection'), 'conn-ds');
+  assert.equal(prefs.legacyConnection(), 'conn-ds');
+
+  // Save language/prompt without setting target (no model field).
+  const textOutcome = await prefs.saveTextFields({ language: 'zh', prompt: 'Maka' }, 2);
+  assert.equal(textOutcome.kind, 'committed');
+  assert.equal(storage.removed.length, 0);
+  assert.equal(storage.map.get('dictation:connection'), 'conn-ds');
+  assert.equal(prefs.resolved()?.connectionId, 'conn-ds');
+  assert.deepEqual(await prefs.recordingConnection(), ds.basis);
+});
+
+test('Scenario 4: retiring the legacy device key happens only after Host records policy.target, never on rejected saves', async () => {
+  const ds = deepseekChoice();
+  const openai = cloudChoice();
+  const hostStatus = {
+    revision: 1,
+    policy: { target: null, allowLoopback: false, language: null, prompt: null },
+    choices: [ds, openai],
+    resolved: null,
+  };
+
+  // Subcase 4a: rejected save must NOT remove the legacy device key.
+  const storageRejected = makeMemoryStorage({
+    'dictation:enabled': 'true',
+    'dictation:connection': 'conn-ds',
+  });
+  const hostRejected = makeMockHost({
+    initialStatus: hostStatus,
+    commitHandler: () => ({ kind: 'rejected', reason: 'validation_failed' }),
+  });
+  const prefsRejected = createDictationPreferences({
+    host: hostRejected,
+    storage: storageRejected,
+    signal: makeSignal,
+    tr: (k) => k,
+    extractMutationValue: (reply) => reply,
+  });
+  await prefsRejected.refresh();
+  await prefsRejected.selectConnection('conn-openai');
+  assert.equal(storageRejected.removed.length, 0);
+  assert.equal(storageRejected.map.get('dictation:connection'), 'conn-ds');
+  assert.deepEqual(await prefsRejected.recordingConnection(), ds.basis);
+
+  // Subcase 4b: committed target selection retires the legacy device key and hands authority to Host.
+  const storageCommitted = makeMemoryStorage({
+    'dictation:enabled': 'true',
+    'dictation:connection': 'conn-ds',
+  });
+  const hostCommitted = makeMockHost({ initialStatus: hostStatus });
+  const prefsCommitted = createDictationPreferences({
+    host: hostCommitted,
+    storage: storageCommitted,
+    signal: makeSignal,
+    tr: (k) => k,
+    extractMutationValue: (reply) => reply,
+  });
+  await prefsCommitted.refresh();
+  assert.equal(prefsCommitted.resolved()?.connectionId, 'conn-ds');
+
+  const selectOutcome = await prefsCommitted.selectConnection('conn-openai');
+  assert.equal(selectOutcome?.committedRevision, 2);
+  assert.deepEqual(storageCommitted.removed, ['dictation:connection']);
+  assert.equal(storageCommitted.map.has('dictation:connection'), false);
+  assert.equal(prefsCommitted.legacyConnection(), '');
+  assert.deepEqual(await prefsCommitted.recordingConnection(), openai.basis);
+
+  // Subcase 4c: refreshing a Host status that already carries policy.target retires the legacy key too.
+  const storageFromHost = makeMemoryStorage({
+    'dictation:enabled': 'true',
+    'dictation:connection': 'conn-ds',
+  });
+  const hostAlreadyMigrated = makeMockHost({
+    initialStatus: {
+      revision: 3,
+      policy: {
+        target: {
+          kind: 'connection',
+          connectionId: 'conn-openai',
+          protocol: 'openai_audio_transcriptions',
+          model: 'gpt-4o-mini-transcribe',
+        },
+        allowLoopback: false,
+        language: null,
+        prompt: null,
+      },
+      choices: [ds, openai],
+      resolved: {
+        connectionId: 'conn-openai',
+        name: openai.name,
+        providerName: openai.providerName,
+        basis: openai.basis,
+        protocol: openai.defaultProtocol,
+        model: openai.defaultModel,
+        audioDestination: openai.audioDestination,
+        endpointHost: openai.endpointHost,
+        ready: true,
+        blockedReason: null,
+      },
+    },
+  });
+  const prefsFromHost = createDictationPreferences({
+    host: hostAlreadyMigrated,
+    storage: storageFromHost,
+    signal: makeSignal,
+    tr: (k) => k,
+    extractMutationValue: (reply) => reply,
+  });
+  const basis = await prefsFromHost.recordingConnection();
+  assert.deepEqual(basis, openai.basis);
+  assert.deepEqual(storageFromHost.removed, ['dictation:connection']);
+  assert.equal(storageFromHost.map.has('dictation:connection'), false);
 });
