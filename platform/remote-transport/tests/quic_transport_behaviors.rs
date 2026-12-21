@@ -457,6 +457,112 @@ async fn relay_requires_the_configured_bearer() {
 }
 
 #[tokio::test]
+async fn relay_admits_peer_bound_scoped_grants_and_rejects_stolen_or_expired_grants() {
+    use maka_remote_pairing::{RelayGrantScope, mint_relay_grant};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    timeout(DEADLINE * 2, async {
+        let (server, route, _tls) = https_relay().await;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let alice = DeviceIdentity::generate().unwrap();
+        let bob = DeviceIdentity::generate().unwrap();
+
+        let alice_fleet_grant = mint_relay_grant(
+            TOKEN,
+            RelayGrantScope::Fleet,
+            Some(alice.public_key()),
+            now + 300,
+        )
+        .unwrap();
+        let expired_grant = mint_relay_grant(
+            TOKEN,
+            RelayGrantScope::RoomMember,
+            Some(alice.public_key()),
+            now.saturating_sub(10).max(1),
+        )
+        .unwrap();
+        let invite_grant =
+            mint_relay_grant(TOKEN, RelayGrantScope::RoomInvite, None, now + 300).unwrap();
+        let mut tampered_bytes = alice_fleet_grant.as_bytes().to_vec();
+        let last = tampered_bytes.len() - 1;
+        tampered_bytes[last] = if tampered_bytes[last] == b'A' {
+            b'B'
+        } else {
+            b'A'
+        };
+        let tampered_grant = String::from_utf8(tampered_bytes).unwrap();
+
+        for (identity, token, expected_ok) in [
+            (&alice, alice_fleet_grant.as_str(), true),
+            (&bob, alice_fleet_grant.as_str(), false),
+            (&alice, expired_grant.as_str(), false),
+            (&alice, tampered_grant.as_str(), false),
+            (&bob, invite_grant.as_str(), true),
+            (&bob, TOKEN, true),
+        ] {
+            let relay = Relay::new(&route, None, Some(token.to_owned())).unwrap();
+            let endpoint = PeerEndpoint::bind(identity, &[relay], true).await.unwrap();
+            let result = endpoint.wait_for_relay().await;
+            if expected_ok {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error.is::<maka_remote_transport::RelayAuthRejected>(),
+                    "expected RelayAuthRejected, got: {error}"
+                );
+            }
+            endpoint.close().await;
+        }
+
+        let (_dir, host) = logs_host().await;
+        let host_key = host.device_identity().public_key();
+        host.grant_peer_access(PeerId::new(alice.public_key().to_string()).unwrap())
+            .await
+            .unwrap();
+        let host_relay = Relay::new(&route, None, Some(TOKEN.into())).unwrap();
+        let transport = HostPeerTransport::bind(&host, &[host_relay], true)
+            .await
+            .unwrap();
+        transport.wait_for_relay().await.unwrap();
+        let (sender, ingress) = HostPeerTransport::ingress();
+        let cancel = CancellationToken::new();
+        let transport_task = tokio::spawn(transport.serve(sender, cancel.clone(), |_, _| {}));
+        let host_task = tokio::spawn({
+            let host = host.clone();
+            let cancel = cancel.clone();
+            async move { host.serve_peer_streams(ingress, cancel).await }
+        });
+
+        let alice_relay = Relay::new(&route, None, Some(alice_fleet_grant)).unwrap();
+        let alice_ep = PeerEndpoint::bind(&alice, &[alice_relay], true)
+            .await
+            .unwrap();
+        let client = alice_ep
+            .connect(&host_key)
+            .await
+            .unwrap()
+            .connect_client()
+            .await
+            .unwrap();
+        read_logs(&client).await;
+        drop(client);
+        alice_ep.close().await;
+
+        cancel.cancel();
+        transport_task.await.unwrap().unwrap();
+        host_task.await.unwrap().unwrap();
+        host.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .expect("scoped relay grant integration test timed out");
+}
+
+#[tokio::test]
 async fn dialing_classifies_rejection_by_every_configured_relay() {
     use maka_remote_transport::RelayAuthRejected;
     use tokio::{
