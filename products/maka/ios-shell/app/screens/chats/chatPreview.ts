@@ -17,40 +17,81 @@
  * under the License.
  */
 
+import {
+  formatRoomPreviewText,
+  roomAuthorSession,
+  roomMemberId,
+} from '../../../../workbench/app/roomMessage.ts';
 import type { AgentHistoryPage } from '../../bridge';
+import type { RoomMember } from '../../state/sessions';
 
 export interface PreviewMessage {
   id: string;
-  sender: 'You' | 'Assistant' | 'Agent';
+  sender: 'You' | 'Maka' | 'Agent' | { name: string };
   text: string;
 }
 
-export function recentMessages(page: AgentHistoryPage): PreviewMessage[] {
+export function recentMessages(
+  page: AgentHistoryPage,
+  members: readonly RoomMember[] = [],
+): PreviewMessage[] {
   const messages: PreviewMessage[] = [];
   const add = (id: string, sender: PreviewMessage['sender'], body: string) => {
-    const text = body.slice(0, 512).replace(/\s+/g, ' ').trim();
+    let text = '';
+    let count = 0;
+    for (const point of formatRoomPreviewText(body)) {
+      text += point;
+      if (++count === 512) break;
+    }
     if (text) messages.push({ id, sender, text });
   };
   if (page.kind === 'room') {
     const { items } = page.page;
     for (let i = items.length - 1; i >= 0 && messages.length < 3; i--) {
       const message = items[i];
-      if (message.deletedAt == null)
-        add(message.id, message.author.kind === 'human' ? 'You' : 'Agent', message.content.text);
+      if (message.deletedAt == null) {
+        const author = roomAuthorSession(message);
+        const member = members.find((item) => roomMemberId(item) === author);
+        const sender = author === null ? 'You' : member ? { name: member.title } : 'Agent';
+        add(
+          message.id,
+          sender,
+          message.content.text.trim()
+            ? message.content.text
+            : message.content.attachments[0]?.name || '',
+        );
+      }
     }
   } else {
     for (let i = page.chunks.length - 1; i >= 0 && messages.length < 3; i--) {
-      const chunk = page.chunks[i];
+      let chunk = page.chunks[i];
       if (
-        chunk.offset ||
         chunk.field !== 'body' ||
         chunk.tool ||
         chunk.work ||
-        chunk.sourceCitation
+        chunk.sourceCitation ||
+        (chunk.role !== 'assistant' && (chunk.role !== 'user' || chunk.origin))
       )
         continue;
-      if (chunk.role === 'user' && !chunk.origin) add(String(i), 'You', chunk.text);
-      if (chunk.role === 'assistant') add(String(i), 'Assistant', chunk.text);
+      const fragments = [chunk.text];
+      // History keeps origin, sourceCitation, tool and work on every fragment;
+      // attachment descriptors are only on the first one.
+      while (chunk.offset > 0 && i > 0) {
+        const previous = page.chunks[i - 1];
+        if (
+          previous.field !== chunk.field ||
+          JSON.stringify(previous.position) !== JSON.stringify(chunk.position) ||
+          JSON.stringify(previous.order) !== JSON.stringify(chunk.order)
+        )
+          break;
+        i--;
+        chunk = previous;
+        fragments.push(chunk.text);
+      }
+      const body = fragments.reverse().join('');
+      if (chunk.role === 'user')
+        add(String(i), 'You', body.trim() ? body : chunk.attachments?.[0]?.name || '');
+      else add(String(i), 'Maka', body);
     }
   }
   return messages.reverse();

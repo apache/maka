@@ -2590,3 +2590,46 @@ fn a_context_menu_without_a_trigger_warns_and_one_with_does_not() {
         "a menu without a trigger warns once"
     );
 }
+
+#[component]
+fn RefreshingPreviewMenuRow() -> impl IntoElement {
+    let revision = signal(0u32);
+    let shown = signal(false);
+    view()
+        .pt(px(100.0))
+        .child(
+            context_menu()
+                .items(vec![MenuButtonItem::new("rename", "Rename")])
+                .preview_revision(move || Some(revision.get()))
+                .on_preview_show(move || {
+                    shown.set(true);
+                    revision.update(|v| *v += 1);
+                })
+                .on_preview_hide(move || shown.set(false))
+                .preview(view().w(px(300.0)).h(px(120.0)).child(text("Preview")))
+                .trigger(view().test_id("row").w(px(200.0)).h(px(40.0))),
+        )
+        .child(text(move || if shown.get() { "visible" } else { "hidden" }))
+}
+
+#[test]
+fn custom_preview_reports_its_lifecycle_and_forwards_revision() {
+    let mut app = start_on(
+        nsh_testing::windowed_root::<RefreshingPreviewMenuRow>(),
+        Os::Ios,
+    );
+    touch_row(&mut app, nsh_core::TouchPhase::Start);
+    app.app.wait_for("hidden").unwrap();
+    system_menu_event(&mut app, "previewShow", serde_json::Value::Null);
+    app.app.wait_for("visible").unwrap();
+    {
+        let seen = app.seen.lock().unwrap();
+        let id = seen.components[CONTEXT_MENU_COMPONENT];
+        assert_eq!(
+            seen.component_props[&(id, "previewRevision".to_owned())],
+            Some(serde_json::json!(1))
+        );
+    }
+    system_menu_event(&mut app, "previewHide", serde_json::Value::Null);
+    app.app.wait_for("hidden").unwrap();
+}
