@@ -248,6 +248,7 @@
   "OpenAI Chat Completions": "OpenAI Chat Completions 兼容介面",
   "OpenAI Responses": "OpenAI Responses 兼容介面",
   "Opening folder…": "正在開啟檔案夾…",
+  "Optional. Authenticated relays require maka relay.": "可選。啟用令牌驗證需使用 maka relay。",
   "Original upload needs confirmation": "原上載結果待確認",
   "Other font…": "其他字體…",
   "Other plugins": "其他插件",
