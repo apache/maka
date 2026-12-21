@@ -29,7 +29,6 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
 };
-use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 mod blocks;
@@ -1247,19 +1246,10 @@ pub(in crate::maka_server) fn search(
     hosts: Vec<MirrorHost>,
 ) -> DbResult<MirrorSearch> {
     let coverage = coverage(db, hosts)?;
-    let query: String = query.nfc().collect();
-    // FTS5 `detail=none` rejects multi-token phrase queries, so split on unicode61
-    // token boundaries before quoting each term.
-    let literal = query
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" AND ");
+    let (literal, terms) = blocks::search_query(query);
     let mut hits = Vec::new();
     let max_hits = limit(requested_limit) as usize;
     if !literal.is_empty() {
-        let terms = blocks::query_terms(&query);
         let mut statement = db.prepare_cached(
             "SELECT rowid FROM mirror_messages_fts
              WHERE mirror_messages_fts MATCH ?1
@@ -1406,6 +1396,192 @@ mod tests {
             composed,
             "canonically equivalent queries must return the same title and message snippets"
         );
+    }
+
+    #[test]
+    fn mirror_search_matches_both_hangul_spellings_on_an_existing_read_only_index() {
+        let cases = [
+            ("한글", "한글"),
+            ("한글", "한글"),
+            ("한글", "한글"),
+            ("한글", "한글"),
+            ("café한글", "cafe\u{0301}한글"),
+        ];
+        let actual: Vec<_> = cases
+            .iter()
+            .map(|&(indexed, query)| {
+                let (_dir, db) = read_only_search_index(&[("session", indexed, &[indexed])]);
+                let mut snippets: Vec<_> = search_hits(&db, query, None)
+                    .into_iter()
+                    .map(|(_, snippet)| snippet)
+                    .collect();
+                snippets.sort();
+                (indexed, query, snippets)
+            })
+            .collect();
+        let expected: Vec<_> = cases
+            .into_iter()
+            .map(|(indexed, query)| {
+                (
+                    indexed,
+                    query,
+                    vec![
+                        format!("Message: [{indexed}]"),
+                        format!("Title: [{indexed}]"),
+                    ],
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn mirror_search_ranks_and_limits_hangul_matches_once_per_index_row() {
+        let (_dir, db) = read_only_search_index(&[
+            ("composed", "한글", &["한글"]),
+            ("decomposed", "한글", &["한글 한글"]),
+        ]);
+        let all = search_hits(&db, "한글", None);
+        let mut sorted = all.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            [
+                ("composed".into(), "Message: [한글]".into()),
+                ("composed".into(), "Title: [한글]".into()),
+                ("decomposed".into(), "Message: [한글] [한글]".into()),
+                ("decomposed".into(), "Title: [한글]".into()),
+            ]
+        );
+        for query in ["한글", "한글"] {
+            assert_eq!(search_hits(&db, query, None), all);
+            assert_eq!(search_hits(&db, query, Some(1)), all[..1]);
+            assert_eq!(search_hits(&db, query, Some(3)), all[..3]);
+        }
+    }
+
+    #[test]
+    fn mirror_search_requires_all_hangul_terms_in_one_message() {
+        let (_dir, db) = read_only_search_index(&[
+            ("mixed", "unrelated", &["한글 검색"]),
+            ("split", "unrelated", &["한글", "검색"]),
+            ("partial", "unrelated", &["한글"]),
+        ]);
+        assert_eq!(
+            search_hits(&db, "한글 검색", None),
+            [("mixed".into(), "Message: [한글] [검색]".into())]
+        );
+        assert!(
+            search(&db, "한글 검색", None, vec![])
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn mirror_search_retains_original_tokens_changed_by_nfc() {
+        let (_legacy_dir, legacy) = read_only_search_index(&[("legacy", "豈", &["豈"])]);
+        let mut legacy_hits = search_hits(&legacy, "豈", None);
+        legacy_hits.sort();
+        assert_eq!(
+            legacy_hits,
+            [
+                ("legacy".into(), "Message: [豈]".into()),
+                ("legacy".into(), "Title: [豈]".into()),
+            ]
+        );
+
+        let (_mixed_dir, mixed) = read_only_search_index(&[
+            ("legacy", "unrelated", &["豈 needle"]),
+            ("normalized", "unrelated", &["豈 needle"]),
+            ("both", "unrelated", &["豈 豈 needle"]),
+            ("split", "unrelated", &["豈", "needle"]),
+            ("longer", "unrelated", &["豈豈 needle"]),
+        ]);
+        let hits = search_hits(&mixed, "豈 needle", None);
+        assert_eq!(search_hits(&mixed, "豈 needle", Some(1)), hits[..1]);
+        let mut sorted = hits;
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            [
+                ("both".into(), "Message: [豈] [豈] [needle]".into()),
+                ("legacy".into(), "Message: [豈] [needle]".into()),
+                ("normalized".into(), "Message: [豈] [needle]".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn mirror_search_keeps_alphabetic_combining_marks_out_of_raw_fts_alternatives() {
+        let (_dir, db) = read_only_search_index(&[("session", "unrelated", &["ᾳβ"])]);
+        assert_eq!(
+            search_hits(&db, "α\u{0345}β", None),
+            [("session".into(), "Message: [ᾳβ]".into())]
+        );
+    }
+
+    fn read_only_search_index(
+        sessions: &[(&str, &str, &[&str])],
+    ) -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mirror.sqlite");
+        let db = open_database(&path).unwrap();
+        let root_id = "a".repeat(64);
+        db.execute(
+            "INSERT INTO mirror_roots VALUES (?1, 'cursor', 1000, 1, 'revision')",
+            [&root_id],
+        )
+        .unwrap();
+        for (index, &(session_id, title, messages)) in sessions.iter().enumerate() {
+            let rowid = index as i64 + 1;
+            db.execute(
+                "INSERT INTO mirror_sessions (
+                    id, root_id, session_id, title, kind, activity, archived,
+                    pending_approvals_count, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, 0, 0, 0, 0, 1000)",
+                params![rowid, root_id, session_id, format!("Title: {title}")],
+            )
+            .unwrap();
+            let parts = messages
+                .iter()
+                .enumerate()
+                .map(|(index, text)| MirrorMessagePart {
+                    message: MirrorMessage {
+                        message_id: format!("message-{index}"),
+                        sequence: index as u64 + 1,
+                        role: "user".into(),
+                        body_text: format!("Message: {text}"),
+                        created_at_ms: Some(1000),
+                    },
+                    offset: 0,
+                })
+                .collect();
+            blocks::upsert_history_parts(&db, rowid, parts, None).unwrap();
+        }
+        drop(db);
+        let db =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        (dir, db)
+    }
+
+    fn search_hits(db: &Connection, query: &str, limit: Option<u32>) -> Vec<(String, String)> {
+        search(
+            db,
+            query,
+            limit,
+            vec![MirrorHost {
+                root_id: serde_json::from_value(serde_json::json!("a".repeat(64))).unwrap(),
+                display_name: "Mirrored host".into(),
+                online: false,
+            }],
+        )
+        .unwrap()
+        .hits
+        .into_iter()
+        .map(|hit| (hit.session_id, hit.snippet))
+        .collect()
     }
 
     #[test]

@@ -25,6 +25,10 @@ use maka_event_log::content;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, btree_map::Entry};
+use unicode_normalization::{
+    UnicodeNormalization,
+    char::{decompose_canonical, is_combining_mark},
+};
 
 const BLOCK_TARGET_RAW_BYTES: usize = 1024 * 1024;
 const BLOCK_MAX_PARTS: usize = 512;
@@ -684,12 +688,56 @@ pub(super) fn build_snippet(text: &str, terms: &[String]) -> String {
     out
 }
 
-pub(super) fn query_terms(query: &str) -> Vec<String> {
-    query
-        .split(|c: char| !is_token_char(c))
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_lowercase())
-        .collect()
+pub(super) fn search_query(query: &str) -> (String, Vec<String>) {
+    let mut clauses = Vec::new();
+    let mut terms = Vec::new();
+    for raw in query.split(|c| !is_token_char(c) && !is_combining_mark(c)) {
+        let composed: String = raw.nfc().collect();
+        // FTS5 detail=none rejects quoted phrases containing multiple tokens.
+        for word in composed
+            .split(|c| !is_token_char(c))
+            .filter(|w| !w.is_empty())
+        {
+            terms.push(word.to_lowercase());
+            let decomposed = decomposed_hangul(word);
+            // unicode61 can split at combining marks that Rust classifies as alphabetic.
+            let original = (word == composed
+                && raw != word
+                && decomposed.as_deref() != Some(raw)
+                && raw
+                    .chars()
+                    .all(|c| is_token_char(c) && !is_combining_mark(c)))
+            .then_some(raw);
+            if decomposed.is_none() && original.is_none() {
+                clauses.push(format!("\"{word}\""));
+                continue;
+            }
+            let mut clause = format!("(\"{word}\"");
+            for alternative in [decomposed.as_deref(), original].into_iter().flatten() {
+                terms.push(alternative.to_lowercase());
+                clause.push_str(&format!(" OR \"{alternative}\""));
+            }
+            clause.push(')');
+            clauses.push(clause);
+        }
+    }
+    (clauses.join(" AND "), terms)
+}
+
+fn decomposed_hangul(word: &str) -> Option<String> {
+    let is_syllable = |c| ('\u{ac00}'..='\u{d7a3}').contains(&c);
+    if !word.chars().any(is_syllable) {
+        return None;
+    }
+    let mut decomposed = String::with_capacity(word.len());
+    for c in word.chars() {
+        if is_syllable(c) {
+            decompose_canonical(c, |jamo| decomposed.push(jamo));
+        } else {
+            decomposed.push(c);
+        }
+    }
+    Some(decomposed)
 }
 
 #[cfg(test)]
