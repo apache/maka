@@ -181,7 +181,7 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
     }
     const value = parsed();
     return (
-      value !== undefined && (draft.kind !== 'resume' || canResumeWithBudget(draft.expected, value))
+      value !== undefined && (draft.kind !== 'resume' || canResumeWithBudget(current()!, value))
     );
   };
   const submit = async () => {
@@ -446,14 +446,6 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
                     onPress={() => begin({ kind: 'resume', expected: current()! })}
                   />
                 </If>
-                <If when={!done()}>
-                  <GoalAction
-                    id="edit-goal"
-                    title={tr('Edit Goal')}
-                    disabled={disabled()}
-                    onPress={() => begin({ kind: 'edit', expected: current()! })}
-                  />
-                </If>
                 <If when={current()!.status === 'active'}>
                   <GoalAction
                     id="toggle"
@@ -498,6 +490,14 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
             </View>
             <If when={goal.view()?.enabled}>
               <View style={{ gap: 8 }}>
+                <If when={!done()}>
+                  <GoalAction
+                    id="edit-goal"
+                    title={tr('Edit Goal')}
+                    disabled={disabled()}
+                    onPress={() => begin({ kind: 'edit', expected: current()! })}
+                  />
+                </If>
                 <If when={!done() && !limited()}>
                   <GoalAction
                     id="edit-budget"

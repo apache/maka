@@ -85,7 +85,7 @@ export function createGoalContent(props: {
   const changingBudget = () => form() === 'budget';
   const editing = () => {
     const value = form();
-    return typeof value === 'object' ? value?.expected : undefined;
+    return value && typeof value === 'object' ? value.expected : undefined;
   };
   const stale = () => {
     const expected = editing();
@@ -115,8 +115,10 @@ export function createGoalContent(props: {
   const submit = async () => {
     validation.set(true);
     const text = objective().trim();
-    if (!text || stale() || !validBudget() || props.goal.pending()) return;
-    const saved = editing()
+    if (!text || stale() || props.goal.pending()) return;
+    const edit = editing();
+    if (!edit && !validBudget()) return;
+    const saved = edit
       ? await props.goal.edit(current()!, text)
       : await props.goal.create(text, parsedBudget());
     if (saved && alive) resetEditing();
