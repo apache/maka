@@ -247,7 +247,7 @@ impl Desktop {
             }
         })
         .await
-        .unwrap_or_else(|_| self.timed_out(stage))
+        .unwrap_or_else(|_| self.failure(stage))
     }
 
     /// Acts until `done`, slowly enough that a repeat does not undo what the
@@ -279,10 +279,10 @@ impl Desktop {
             }
         })
         .await
-        .unwrap_or_else(|_| self.timed_out(stage))
+        .unwrap_or_else(|_| self.failure(stage))
     }
 
-    fn timed_out(&self, stage: &str) -> ! {
+    fn failure(&self, stage: &str) -> ! {
         self.artifact("failure");
         let mut rendered: Vec<(&str, Vec<Bounds<nsh_terminal::Pixels>>)> = [
             "Focus message composer",
@@ -293,6 +293,9 @@ impl Desktop {
             "Retry message",
             "Continue response",
             "Messages",
+            "Return to latest",
+            "Resume following",
+            "Copy user message",
         ]
         .into_iter()
         .map(|label| (label, self.controls(label)))
@@ -1287,7 +1290,9 @@ async fn desktop_history_anchors_keep_the_reader_off_live_output_until_latest() 
         desktop.submit().await;
         let mut reply = desktop.request(&mut fixture).await;
         reply
-            .delta(&format!("History reply {turn}\n\n{body}"))
+            .delta(&format!(
+                "<details><summary>History reply {turn}</summary>Details</details>\n\n{body}"
+            ))
             .await;
         desktop
             .wait("the reply did not finish", reply.finish())
@@ -1301,19 +1306,35 @@ async fn desktop_history_anchors_keep_the_reader_off_live_output_until_latest() 
     }
     desktop.control("Jump to turn: History prompt 6").await;
     desktop.press("Jump to turn: History prompt 2").await;
+    let prompt_copy = || {
+        let [reply] = desktop.controls("▸ History reply 2")[..] else {
+            return None;
+        };
+        desktop
+            .controls("Copy user message")
+            .into_iter()
+            .filter(|bounds| bounds.bottom() <= reply.top())
+            .max_by(|a, b| a.bottom().partial_cmp(&b.bottom()).unwrap())
+    };
     desktop.control("Return to latest").await;
-    let copy = desktop.control("Copy user message").await;
+    let copy = desktop
+        .until("History prompt 2 did not land above its reply", prompt_copy)
+        .await;
     desktop.hover_at(copy.center());
-    desktop
-        .until("the copy action did not appear on hover", || {
-            desktop.draws_in(copy).then_some(())
+    let copy = desktop
+        .until("the copy action did not appear on History prompt 2", || {
+            prompt_copy().filter(|bounds| desktop.draws_in(*bounds))
         })
         .await;
-    let copy = desktop.control("Copy user message").await;
     let copied = desktop
         .copy_at("the selected user message was not copied", copy.center())
         .await;
-    assert_eq!(copied, "History prompt 2");
+    if copied != "History prompt 2" {
+        desktop.failure(&format!(
+            "expected History prompt 2, copied {copied:?} at {copy:?}; reply bounds: {:?}",
+            desktop.controls("▸ History reply 2")
+        ));
+    }
     desktop.artifact("history-anchor");
     desktop.press("Return to latest").await;
     desktop

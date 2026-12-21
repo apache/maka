@@ -901,14 +901,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         return browser.sessionGroupsError();
       }
       const err = fleet.catalog.sessionGroups().get(filterRoot)?.error;
-      return err ? renderText(errorText(err, 'Could not load groups.')) : '';
+      return err ? renderText(errorText(err, 'Could not load conversations.')) : '';
     }
     if (fleet.localRootId !== null && browser.sessionGroupsError()) {
       return browser.sessionGroupsError();
     }
     for (const state of fleet.catalog.sessionGroups().values()) {
       if (state.error !== undefined) {
-        return renderText(errorText(state.error, 'Could not load groups.'));
+        return renderText(errorText(state.error, 'Could not load conversations.'));
       }
     }
     return browser.sessionGroupsError();

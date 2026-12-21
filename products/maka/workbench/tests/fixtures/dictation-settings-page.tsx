@@ -32,6 +32,7 @@ import type {
 } from '../../../../../packages/plugin-sdk/src/workbench-views';
 import { activate as activateQuickDictation } from '../../../../../plugins/application/dictation/ui';
 import { activate } from '../../../../../plugins/settings/settings/ui';
+import { dictationPreferences } from '../../app/dictationPreferences';
 import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 
@@ -218,6 +219,7 @@ function Fixture() {
 
   return (
     <View style={{ flex: 1 }}>
+      <Text>{`dictation-revision:${dictationPreferences.status()?.revision ?? 'pending'}`}</Text>
       <Text>{`dictation-search-ids:${dictationSearchIds}`}</Text>
       <Text>{`general-has-dictation:${String(generalHasDictation)}`}</Text>
       <View style={{ flex: 1 }}>

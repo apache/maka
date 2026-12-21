@@ -569,7 +569,7 @@ function SessionSearch(props: {
               hoverStyle={{ backgroundColor: stateLayer('hover') }}
               activeStyle={{ backgroundColor: stateLayer('press') }}
             >
-              <Text style={{ ...bodyTextStyle, color: C.text, flex: 1 }} numberOfLines={1}>
+              <Text style={{ ...bodyTextStyle, color: C.text, flex: 1, numberOfLines: 1 }}>
                 {session().title}
               </Text>
               <If when={selected()}>
