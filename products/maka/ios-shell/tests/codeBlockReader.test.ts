@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { codeBlockReader } from '../app/codeBlockReader.ts';
+import { codeBlockReader, writeCode } from '../app/codeBlockReader.ts';
 
 test('line numbers count logical lines including trailing blank lines', () => {
   const code = 'one\r\ntwo\rthree\n\n';
@@ -51,4 +51,13 @@ test('large blocks retain every line and the entire unbroken tail for copying', 
   const reader = codeBlockReader({ code });
   assert.equal(reader.lineCount, 100_001);
   assert.equal(reader.code, code);
+});
+
+test('a refused clipboard write reports failure without a success impact', async () => {
+  const impacts: string[] = [];
+  const impact = (style: string) => impacts.push(style);
+  assert.equal(await writeCode('code', async () => 'failed', impact), 'Copy failed');
+  assert.deepEqual(impacts, []);
+  assert.equal(await writeCode('code', async () => 'written', impact), 'Copied');
+  assert.deepEqual(impacts, ['light']);
 });

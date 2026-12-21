@@ -21,7 +21,8 @@
 
 @interface MakaSymbol : UIView
 @property(nonatomic, strong) UIImageView *glyph;
-@property(nonatomic, copy) NSString *name;
+@property(nonatomic) BOOL disclosure;
+@property(nonatomic) BOOL active;
 @end
 
 @implementation MakaSymbol
@@ -37,21 +38,33 @@ UIView *maka_symbol_new(void) NS_RETURNS_RETAINED {
     view.userInteractionEnabled = NO;
     view.accessibilityElementsHidden = YES;
     view.glyph = [UIImageView new];
-    view.glyph.contentMode = UIViewContentModeScaleAspectFit;
+    view.glyph.contentMode = UIViewContentModeCenter;
     [view addSubview:view.glyph];
     return view;
 }
 
-void maka_symbol_set(MakaSymbol *view, NSString *name) {
-    if ([view.name isEqualToString:name]) return;
-    BOOL animate = view.name && view.window && !UIAccessibilityIsReduceMotionEnabled();
-    view.name = name;
+void maka_symbol_tint(MakaSymbol *view, uint32_t rgba) {
+    view.glyph.tintColor = [UIColor colorWithRed:(rgba >> 24) / 255.0
+                                          green:((rgba >> 16) & 255) / 255.0
+                                           blue:((rgba >> 8) & 255) / 255.0
+                                          alpha:(rgba & 255) / 255.0];
+}
+
+void maka_symbol_set(MakaSymbol *view, bool disclosure, bool active) {
     UIImageView *glyph = view.glyph;
-    if ([name hasPrefix:@"chevron."]) {
-        glyph.tintColor = UIColor.tertiaryLabelColor;
-        if (!glyph.image) glyph.image = [UIImage systemImageNamed:@"chevron.forward"];
+    BOOL sameKind = glyph.image && view.disclosure == disclosure;
+    if (sameKind && view.active == active) return;
+    BOOL animate = sameKind && view.window && !UIAccessibilityIsReduceMotionEnabled();
+    view.disclosure = disclosure;
+    view.active = active;
+    if (disclosure) {
+        if (!sameKind) {
+            UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration
+                configurationWithPointSize:7 weight:UIImageSymbolWeightSemibold];
+            glyph.image = [UIImage systemImageNamed:@"chevron.forward" withConfiguration:config];
+        }
         BOOL rtl = view.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
-        CGFloat angle = [name isEqualToString:@"chevron.down"] ? (rtl ? -M_PI_2 : M_PI_2) : 0;
+        CGFloat angle = active ? (rtl ? -M_PI_2 : M_PI_2) : 0;
         [UIView animateWithDuration:animate ? 0.2 : 0
                               delay:0
                             options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
@@ -59,10 +72,13 @@ void maka_symbol_set(MakaSymbol *view, NSString *name) {
                          completion:nil];
         return;
     }
-    glyph.tintColor = [name hasSuffix:@".circle"] ? UIColor.whiteColor : UIColor.labelColor;
-    UIImage *image = [UIImage systemImageNamed:name];
+    glyph.transform = CGAffineTransformIdentity;
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration
+        configurationWithPointSize:14 weight:UIImageSymbolWeightMedium];
+    UIImage *image = [UIImage systemImageNamed:(active ? @"checkmark" : @"doc.on.doc")
+                             withConfiguration:config];
     if (@available(iOS 17.0, *)) {
-        if (animate && ![name isEqualToString:@"arrow.down.circle"]) {
+        if (image && animate && active) {
             [glyph setSymbolImage:image withContentTransition:[NSSymbolReplaceContentTransition transition]];
             return;
         }
