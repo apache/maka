@@ -91,6 +91,7 @@ import {
 import { spacing, type } from '../../theme/tokens';
 import {
   ActionButton,
+  BannerNotice,
   Button,
   EmptyState,
   glassSurfaceStyle,
