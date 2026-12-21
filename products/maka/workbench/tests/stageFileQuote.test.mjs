@@ -424,6 +424,12 @@ test('matching DOCX and PDF passages from different workspace folders survive dr
       assert.equal(east.label, (prefix ? '…/' : '') + 'east/' + name + suffix);
       assert.ok(Buffer.byteLength(east.label) <= 64);
     }
+    const east = quote('east/' + name);
+    for (const leading of [' ', '\u00a0']) {
+      const spaced = quote(leading + 'east/' + name);
+      assert.deepEqual(appendDistinctDraftQuotes([east], [spaced, east], []), [east, spaced]);
+      assert.equal(spaced.label, leading + 'east/' + name + suffix);
+    }
   }
 });
 

@@ -207,7 +207,7 @@ export function validExcerpt(text: string): boolean {
 }
 
 function excerptLabel(source: string, suffix: string): string {
-  const file = source.trim().replace(/[\r\n]+/g, ' ');
+  const file = source.replace(/[\r\n]+/g, ' ');
   const encoder = new TextEncoder();
   const budget = 64 - encoder.encode(suffix).length;
   if (encoder.encode(file).length <= budget) return file + suffix;

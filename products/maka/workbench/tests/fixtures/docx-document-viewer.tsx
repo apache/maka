@@ -144,7 +144,7 @@ mount(() => {
         ].join('\n\n'),
   });
   const contract = makeDocxModel('Agreement.docx', contractPreview, { withOpenDefault: true });
-  const workspace = makeDocxModel('Q1/Agreement.docx', contractPreview, { workspace: true });
+  const workspace = makeDocxModel(' Q1/Agreement.docx', contractPreview, { workspace: true });
   const inWorkspace = signal(false);
 
   const richFixture = makeDocxModel(
