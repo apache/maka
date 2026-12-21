@@ -45,12 +45,14 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, OnceCell, mpsc};
+use tokio::sync::{Mutex, OnceCell, mpsc, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
 const WORKBENCH_SCOPE: &str = "workbench";
 const RECONNECT_GRACE: Duration = Duration::from_secs(4);
+// Strictly exceeds Client's 3s inner read-drain timeout so outer teardown does not abort it first.
+const REMOTE_APPLICATION_CLOSE_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootKind {
@@ -523,19 +525,97 @@ struct RemoteRoot {
     server_scope: Option<ServerScope>,
     session: Uuid,
     calls: RemoteCallHandle,
-    application: OnceCell<Client>,
+    application: Mutex<Option<Client>>,
+    fault: StdMutex<Option<oneshot::Sender<RemoteClientError>>>,
     stop: CancellationToken,
 }
 
+fn is_fatal_remote_fault(is_authenticated_peer: bool, err: &RemoteClientError) -> bool {
+    matches!(
+        err,
+        RemoteClientError::PeerAccessRevoked | RemoteClientError::LocalAccessBlocked
+    ) || (is_authenticated_peer
+        && matches!(err, RemoteClientError::Transport(_))
+        && !err.is_stream_budget_exhausted())
+}
+
 impl RemoteRoot {
+    fn fault_from_error(&self, err: RemoteClientError) -> String {
+        let message = error(&err);
+        if is_fatal_remote_fault(self.calls.is_authenticated_peer(), &err)
+            && let Some(tx) = self.fault.lock().unwrap().take()
+        {
+            let _ = tx.send(err);
+        }
+        message
+    }
+
+    async fn connect_application(self: &Arc<Self>, fleet: &FleetClient) -> Result<Client> {
+        let calls = self.calls.clone();
+        let peer = calls.is_authenticated_peer();
+        let client_instance = calls.client_instance();
+        let lifetime = self.stop.clone();
+        let root_weak = Arc::downgrade(self);
+        let open: maka_host_runtime::application::host::OpenChannel = Arc::new(move || {
+            let calls = calls.clone();
+            let lifetime = lifetime.clone();
+            let root_weak = root_weak.clone();
+            Box::pin(async move {
+                let result = lifetime
+                    .run_until_cancelled(calls.open_channel())
+                    .await
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotConnected,
+                            "remote Root admission retired",
+                        )
+                    })?;
+                match result {
+                    Ok(channel) => Ok(Box::new(channel) as _),
+                    Err(err) => {
+                        let message = if let Some(root) = root_weak.upgrade() {
+                            root.fault_from_error(err)
+                        } else {
+                            error(err)
+                        };
+                        Err(std::io::Error::other(message))
+                    }
+                }
+            })
+        });
+        let host = if peer {
+            HostClient::connect_authenticated_peer(open, None).await?
+        } else {
+            HostClient::connect_on(open, None, Some(client_instance)).await?
+        };
+        if host.source().state_domain != self.calls.root_id() {
+            return Err("remote application admission changed Roots".into());
+        }
+        // Separate journal ownership keeps workspace and draft state scoped
+        // to the selected Root, including across live admissions.
+        let path = fleet
+            .local
+            .0
+            .journal
+            .path()
+            .with_extension(format!("root-{}.sqlite", self.calls.root_id()));
+        let journal = super::Journal::open(&path).await?;
+        Client::new(host, journal, "receipts".into())
+    }
+
     async fn update(&self, request: update::Request) -> Result<update::Status> {
         self.stop
             .run_until_cancelled(async {
-                let channel = self.calls.open_channel().await.map_err(|err| match err {
-                    RemoteClientError::Transport(_) | RemoteClientError::Io(_) => {
+                let channel = self.calls.open_channel().await.map_err(|err| {
+                    let disconnected = (matches!(err, RemoteClientError::Transport(_))
+                        && !err.is_stream_budget_exhausted())
+                        || matches!(err, RemoteClientError::Io(_));
+                    let message = self.fault_from_error(err);
+                    if disconnected {
                         "Selected Host disconnected".to_owned()
+                    } else {
+                        message
                     }
-                    other => error(other),
                 })?;
                 HostClient::update_channel(channel, self.calls.epoch(), request).await
             })
@@ -551,7 +631,7 @@ impl RemoteRoot {
             .run_until_cancelled(call)
             .await
             .ok_or_else(|| format!("Root '{}' is disconnected", self.calls.root_id()))?
-            .map_err(error)
+            .map_err(|err| self.fault_from_error(err))
     }
 }
 
@@ -727,13 +807,15 @@ impl FleetClient {
     async fn server(&self) -> Result<&StdMutex<Option<ExternalAttachment>>> {
         self.server
             .get_or_try_init(|| async {
-                let loaded = ServerConnection::load(&self.server_path())
-                    .await
-                    .map_err(error)?
-                    .map(|connection| ExternalAttachment {
-                        instance_id: Uuid::new_v4().to_string(),
-                        connection,
-                    });
+                let identity = self.device_identity().await?;
+                let loaded =
+                    ServerConnection::load_with_identity(&self.server_path(), Some(&identity))
+                        .await
+                        .map_err(error)?
+                        .map(|connection| ExternalAttachment {
+                            instance_id: Uuid::new_v4().to_string(),
+                            connection,
+                        });
                 Ok(StdMutex::new(loaded))
             })
             .await
@@ -909,8 +991,9 @@ impl FleetClient {
         allow_insecure_http: bool,
     ) -> Result<()> {
         let _update = self.server_update.lock().await;
+        let identity = self.device_identity().await?;
         let previous = self.current_external_connection().await;
-        let server = ServerConnection::save_membership(
+        let server = ServerConnection::save_membership_with_identity(
             &self.server_path(),
             &server_url,
             server_urls,
@@ -918,6 +1001,7 @@ impl FleetClient {
             device_token,
             allow_insecure_http,
             previous.as_ref(),
+            Some(&identity),
         )
         .await
         .map_err(error)?;
@@ -1233,12 +1317,17 @@ impl FleetClient {
         else {
             return Ok(());
         };
-        let directory = Arc::new(directory_result.map_err(|err| {
-            if let Some(id) = instance_id.as_deref() {
-                self.reject_ephemeral_if_auth_failed(id, &err);
+        let directory = match directory_result {
+            Ok(directory) => Arc::new(directory),
+            Err(err) => {
+                if let Some(id) = instance_id.as_deref() {
+                    self.reject_ephemeral_if_auth_failed(id, &err);
+                } else if err.is_auth_rejected() {
+                    server.clear_relay_grants().await;
+                }
+                return Err(error(err));
             }
-            error(err)
-        })?);
+        };
         let revoked_set: HashSet<RootId> = directory.revoked.iter().cloned().collect();
         let to_dial = self.apply_directory_snapshot(
             expected_epoch,
@@ -1251,6 +1340,9 @@ impl FleetClient {
         }
         let identity = Arc::new(self.device_identity().await?);
         let device_denial = directory.device_denial(&identity);
+        if device_denial.is_some() && instance_id.is_none() {
+            server.clear_relay_grants().await;
+        }
         let mut dials = tokio::task::JoinSet::new();
         for (id, host) in to_dial {
             let directory = directory.clone();
@@ -1408,11 +1500,13 @@ impl FleetClient {
         }
         let session = connection.session();
         let stop = self.shutdown.child_token();
+        let (fault_tx, mut fault_rx) = oneshot::channel();
         let root = Arc::new(RemoteRoot {
             server_scope: server_fence.map(|(_, _, scope)| scope),
             session,
             calls: connection.call_handle(),
-            application: OnceCell::new(),
+            application: Mutex::new(None),
+            fault: StdMutex::new(Some(fault_tx)),
             stop: stop.clone(),
         });
         let mut remotes = self.remotes.lock().unwrap();
@@ -1454,10 +1548,11 @@ impl FleetClient {
         let registry = Arc::downgrade(&self.remotes);
         let reconnect_tx = self.reconnect_tx.clone();
         self.anchors.spawn(async move {
-            let disconnected = tokio::select! {
+            let (disconnected, faulted) = tokio::select! {
                 biased;
-                () = stop.cancelled() => None,
-                result = connection.disconnected() => Some(result),
+                () = stop.cancelled() => (None, false),
+                result = connection.disconnected() => (Some(result), false),
+                Ok(err) = &mut fault_rx => (Some(Err(err)), true),
             };
             let mut should_reconnect = false;
             if let Some(registry) = registry.upgrade() {
@@ -1493,8 +1588,11 @@ impl FleetClient {
                 let _ = reconnect_tx.try_send(());
             }
             stop.cancel();
-            if let Some(application) = root.application.get() {
-                match tokio::time::timeout(Duration::from_secs(3), application.close()).await {
+            let application = root.application.lock().await.take();
+            if let Some(application) = application {
+                match tokio::time::timeout(REMOTE_APPLICATION_CLOSE_TIMEOUT, application.close())
+                    .await
+                {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
                         eprintln!("Close application on remote Root {root_id}: {error}")
@@ -1503,7 +1601,12 @@ impl FleetClient {
                 }
             }
             let cleanup = match disconnected {
-                Some(result) => result.map_err(error),
+                Some(result) => {
+                    if faulted {
+                        connection.abort();
+                    }
+                    result.map_err(error)
+                }
                 None => tokio::time::timeout(Duration::from_secs(3), connection.close())
                     .await
                     .map_err(error)
@@ -1598,52 +1701,37 @@ impl RootScope<'_> {
             Target::Local(client) => return Ok(client.clone()),
             Target::Remote(fleet, root) => (*fleet, root),
         };
-        let application = root.application.get_or_try_init(|| async {
-            let calls = root.calls.clone();
-            let peer = calls.is_authenticated_peer();
-            let client_instance = calls.client_instance();
-            let lifetime = root.stop.clone();
-            let open: maka_host_runtime::application::host::OpenChannel = Arc::new(move || {
-                let calls = calls.clone();
-                let lifetime = lifetime.clone();
-                Box::pin(async move {
-                    let channel = lifetime
-                        .run_until_cancelled(calls.open_channel())
-                        .await
-                        .ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::NotConnected,
-                                "remote Root admission retired",
-                            )
-                        })?
-                        .map_err(std::io::Error::other)?;
-                    Ok(Box::new(channel) as _)
-                })
-            });
-            let host = if peer {
-                HostClient::connect_authenticated_peer(open, None).await?
-            } else {
-                HostClient::connect_on(open, None, Some(client_instance)).await?
-            };
-            if host.source().state_domain != root.calls.root_id() {
-                return Err("remote application admission changed Roots".into());
+        let application = async {
+            let mut slot = root.application.lock().await;
+            if let Some(existing) = slot.as_ref() {
+                if existing.is_alive().await {
+                    return Ok(existing.clone());
+                }
+                if let Some(stale) = slot.take() {
+                    let stop = root.stop.clone();
+                    fleet.anchors.spawn(async move {
+                        tokio::select! {
+                            biased;
+                            _ = stale.retire() => {}
+                            () = stop.cancelled() => {
+                                let _ = tokio::time::timeout(
+                                    REMOTE_APPLICATION_CLOSE_TIMEOUT,
+                                    stale.close(),
+                                )
+                                .await;
+                            }
+                        }
+                    });
+                }
             }
-            // Separate journal ownership keeps workspace and draft state scoped
-            // to the selected Root, including across live admissions.
-            let path = fleet
-                .local
-                .0
-                .journal
-                .path()
-                .with_extension(format!("root-{}.sqlite", root.calls.root_id()));
-            let journal = super::Journal::open(&path).await?;
-            Client::new(host, journal, "receipts".into())
-        });
+            let client = root.connect_application(fleet).await?;
+            *slot = Some(client.clone());
+            Ok(client)
+        };
         root.stop
             .run_until_cancelled(application)
             .await
             .ok_or_else(|| format!("Root '{}' is disconnected", root.calls.root_id()))?
-            .cloned()
     }
 
     pub async fn query(&self, endpoint: &str, method: &str, input: Value) -> Result<Value> {
@@ -1810,5 +1898,1164 @@ impl RootSubscription {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Journal;
+    use futures_util::{SinkExt, StreamExt};
+    use maka_host_runtime::{
+        application::{
+            host::{
+                VERSION,
+                protocol::{Connected, Opening, Request, Response, SessionControl},
+            },
+            transport::{
+                Catalogue,
+                wire::{self, Reply},
+            },
+        },
+        ipc::LocalListener,
+    };
+    use maka_plugin_core::{
+        composition::InstanceId, deployment::DeploymentRef, operation::receipt_reader_contract,
+    };
+    use std::sync::atomic::AtomicUsize;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    use tokio_tungstenite::tungstenite::Message;
+
+    fn test_connected(root_id: &str, epoch: Uuid, session: Uuid) -> Connected {
+        let provider: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let consumer: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let events_contract: maka_plugin_core::contract::Contract = serde_json::from_value(json!({
+            "name": "maka.test.Events",
+            "version": 1,
+            "transport": "remote",
+            "interface": {
+                "kind": "service",
+                "methods": {
+                    "ping": {
+                        "mode": "query",
+                        "input": { "type": "object" },
+                        "output": { "type": "object" },
+                        "resources": {}
+                    },
+                    "write": {
+                        "mode": "mutation",
+                        "input": { "type": "object" },
+                        "output": { "type": "object" },
+                        "resources": {}
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let catalogue: Catalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "receipts": {
+                    "provider": provider,
+                    "export": "Receipts",
+                    "contract": receipt_reader_contract(),
+                    "registration_epoch": Uuid::new_v4(),
+                },
+                "events": {
+                    "provider": provider,
+                    "export": "Events",
+                    "contract": events_contract,
+                    "registration_epoch": Uuid::new_v4(),
+                }
+            }
+        }))
+        .unwrap();
+        Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session,
+            source: DeploymentRef {
+                state_domain: root_id.to_owned(),
+                deployment: Uuid::new_v4(),
+                revision: 1,
+            },
+            consumers: BTreeMap::from([
+                ("receipts".into(), consumer.clone()),
+                ("events".into(), consumer),
+            ]),
+            catalogue,
+            ui: None,
+        }
+    }
+
+    async fn bridge_ws(tcp: tokio::net::TcpStream) -> tokio::io::DuplexStream {
+        let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let (mut ws_tx, mut ws_rx) = ws.split();
+        let (app_io, bridge_io) = tokio::io::duplex(65536);
+        let (mut bridge_r, mut bridge_w) = tokio::io::split(bridge_io);
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = ws_rx.next().await {
+                match msg {
+                    Message::Binary(bytes) => {
+                        if bridge_w.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            let _ = bridge_w.shutdown().await;
+        });
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            loop {
+                match bridge_r.read(&mut buf).await {
+                    Ok(0) | Err(_) => {
+                        let _ = ws_tx.close().await;
+                        break;
+                    }
+                    Ok(n) => {
+                        if ws_tx
+                            .send(Message::Binary(buf[..n].to_vec().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        app_io
+    }
+
+    async fn make_local_fleet(dir: &std::path::Path) -> (FleetClient, tokio::task::JoinHandle<()>) {
+        let socket = dir.join("local-host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let epoch = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let connected = test_connected(&"1".repeat(64), epoch, session);
+        let server = tokio::spawn(async move {
+            let mut anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let _opening: Opening = anchor.read().await.unwrap();
+            wire::write(&mut anchor.inner, &Response::Connected(connected))
+                .await
+                .unwrap();
+            let _ = anchor.read::<SessionControl>().await;
+            let _ = wire::write(&mut anchor.inner, &Response::Closed).await;
+        });
+        let host = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.join("journal.sqlite")).await.unwrap();
+        let local = Client::new(host, journal, "receipts".into()).unwrap();
+        (FleetClient::new(local), server)
+    }
+
+    #[tokio::test]
+    async fn remote_root_application_rebuilds_after_lost_host_session() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (fleet, local_server) = make_local_fleet(dir.path()).await;
+
+        let remote_root_id = "2".repeat(64);
+        let remote_id: RootId = remote_root_id.parse().unwrap();
+        let remote_epoch = Uuid::new_v4();
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+
+        let connect_count = Arc::new(AtomicUsize::new(0));
+        let server_connect_count = connect_count.clone();
+        let server_root_id = remote_root_id.clone();
+        let remote_server = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = ws_listener.accept().await else {
+                    break;
+                };
+                let count = server_connect_count.clone();
+                let root_id = server_root_id.clone();
+                tokio::spawn(async move {
+                    let mut stream = wire::Reader::new(bridge_ws(tcp).await);
+                    let Ok(opening) = stream.read::<Opening>().await else {
+                        return;
+                    };
+                    match opening.request {
+                        Request::FinalizeAccessForRoot { .. } => {
+                            let _ =
+                                wire::write(&mut stream.inner, &Response::Finalized(Ok(()))).await;
+                        }
+                        Request::Connect => {
+                            let nth = count.fetch_add(1, Ordering::AcqRel);
+                            let session = Uuid::new_v4();
+                            let connected = test_connected(&root_id, remote_epoch, session);
+                            let _ = wire::write(&mut stream.inner, &Response::Connected(connected))
+                                .await;
+                            // 0 = RemoteHostConnection anchor, 1 = first application (drops on Refresh),
+                            // 2 = rebuilt application (healthy).
+                            if nth == 1 {
+                                let _ = stream.read::<SessionControl>().await;
+                                // Drop without replying to force HostClient into Phase::Lost.
+                                return;
+                            }
+                            if let Ok(SessionControl::Close) = stream.read::<SessionControl>().await
+                            {
+                                let _ = wire::write(&mut stream.inner, &Response::Closed).await;
+                            }
+                        }
+                        Request::Call { .. } => {
+                            let _ = wire::write(&mut stream.inner, &Response::Accepted).await;
+                            let _open: Value = stream.read().await.unwrap();
+                            let _desc: Value = stream.read().await.unwrap();
+                            let _ = wire::write(&mut stream.inner, &Reply::Ready).await;
+                            let _ = wire::write(
+                                &mut stream.inner,
+                                &Reply::Finished {
+                                    result: Ok(json!({ "recovered": true })),
+                                    cleanup: Ok(()),
+                                },
+                            )
+                            .await;
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        fleet
+            .connect_websocket(WebSocketRoot {
+                root_id: remote_id.clone(),
+                name: Some("remote-box".into()),
+                endpoint: format!("ws://{ws_addr}"),
+                bearer: "test-bearer".into(),
+                client_instance: None,
+            })
+            .await
+            .unwrap();
+
+        let app1 = fleet.root(&remote_id).unwrap().application().await.unwrap();
+        assert!(app1.is_alive().await);
+
+        // Force app1's HostClient into Phase::Lost while outer RemoteHostConnection stays alive.
+        assert!(app1.refresh().await.is_err());
+        assert!(!app1.is_alive().await);
+
+        // RemoteRoot.application() must evict the dead Client and rebuild a working one.
+        let app2 = fleet.root(&remote_id).unwrap().application().await.unwrap();
+        assert!(!app1.same_admission(&app2));
+        assert!(app2.is_alive().await);
+        let value = app2.query("events", "ping", json!({})).await.unwrap();
+        assert_eq!(value, json!({ "recovered": true }));
+
+        fleet.close_remotes().await;
+        fleet.local().close().await.unwrap();
+        remote_server.abort();
+        local_server.await.unwrap();
+    }
+
+    async fn install_direct_peer_remote(
+        fleet: &FleetClient,
+        remote_id: &RootId,
+        server_endpoint: &maka_remote_transport::PeerEndpoint,
+        server_id: &DeviceIdentity,
+        server_managed: bool,
+    ) -> Arc<maka_remote_transport::PeerEndpoint> {
+        let client_id = DeviceIdentity::generate().unwrap();
+        let client_endpoint = Arc::new(
+            maka_remote_transport::PeerEndpoint::bind_direct(&client_id, vec![])
+                .await
+                .unwrap(),
+        );
+        let addrs: Vec<_> = server_endpoint.addr().ip_addrs().copied().collect();
+        let peer_conn = client_endpoint
+            .connect_direct(&server_id.public_key(), addrs)
+            .await
+            .unwrap();
+        let remote_conn = RemoteHostConnection::connect_peer(
+            client_endpoint.clone(),
+            peer_conn,
+            remote_id.as_str(),
+            client_id.public_key().to_string().into(),
+        )
+        .await
+        .unwrap();
+        fleet
+            .install_remote(
+                remote_id.clone(),
+                Some("peer-host".into()),
+                remote_conn,
+                None,
+            )
+            .unwrap();
+        if server_managed {
+            let mut remotes = fleet.remotes.lock().unwrap();
+            let reg = remotes.get_mut(remote_id).unwrap();
+            reg.server_peer =
+                Some(serde_json::from_value(json!(server_id.public_key().to_string())).unwrap());
+        }
+        client_endpoint
+    }
+
+    #[tokio::test]
+    async fn stream_budget_exhausted_does_not_abort_healthy_peer_remote_root() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (fleet, local_server) = make_local_fleet(dir.path()).await;
+        let mut reconnect_rx = fleet.take_reconnect_rx().unwrap();
+
+        let remote_root_id = "3".repeat(64);
+        let remote_id: RootId = remote_root_id.parse().unwrap();
+        let remote_epoch = Uuid::new_v4();
+        let server_id = DeviceIdentity::generate().unwrap();
+        let server_ep = Arc::new(
+            maka_remote_transport::PeerEndpoint::bind_direct(
+                &server_id,
+                vec![maka_remote_transport::HOST_ALPN.to_vec()],
+            )
+            .await
+            .unwrap(),
+        );
+        let accept_ep = server_ep.clone();
+        let server_root_id = remote_root_id.clone();
+        let server_task = tokio::spawn(async move {
+            let conn = accept_ep.accept().await.unwrap().await.unwrap();
+            loop {
+                let Ok((send, recv)) = conn.accept_bi().await else {
+                    break;
+                };
+                let root_id = server_root_id.clone();
+                tokio::spawn(async move {
+                    let mut stream = wire::Reader::new(tokio::io::join(recv, send));
+                    let Ok(opening) = stream.read::<Opening>().await else {
+                        return;
+                    };
+                    match opening.request {
+                        Request::Connect => {
+                            let connected = test_connected(&root_id, remote_epoch, Uuid::new_v4());
+                            let _ = wire::write(&mut stream.inner, &Response::Connected(connected))
+                                .await;
+                            if let Ok(SessionControl::Close) = stream.read::<SessionControl>().await
+                            {
+                                let _ = wire::write(&mut stream.inner, &Response::Closed).await;
+                            }
+                        }
+                        Request::Call { .. } => {
+                            let _ = wire::write(&mut stream.inner, &Response::Accepted).await;
+                            let _open: Value = stream.read().await.unwrap();
+                            let _desc: Value = stream.read().await.unwrap();
+                            let _ = wire::write(&mut stream.inner, &Reply::Ready).await;
+                            let _ = wire::write(
+                                &mut stream.inner,
+                                &Reply::Finished {
+                                    result: Ok(json!({ "still_healthy": true })),
+                                    cleanup: Ok(()),
+                                },
+                            )
+                            .await;
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let client_ep =
+            install_direct_peer_remote(&fleet, &remote_id, &server_ep, &server_id, true).await;
+
+        let app = fleet.root(&remote_id).unwrap().application().await.unwrap();
+        assert!(app.is_alive().await);
+
+        let remote_root = fleet
+            .remotes
+            .lock()
+            .unwrap()
+            .get(&remote_id)
+            .unwrap()
+            .connection
+            .clone()
+            .unwrap();
+        assert!(remote_root.calls.is_authenticated_peer());
+
+        // Route StreamBudgetExhausted through real fault_from_error classification:
+        // it must NOT abort the healthy peer connection or trigger reconnect.
+        let msg = remote_root.fault_from_error(RemoteClientError::Transport(Box::new(
+            maka_remote_client::StreamBudgetExhausted {
+                timeout: Duration::from_secs(15),
+            },
+        )));
+        assert!(msg.contains("stream budget"), "{msg}");
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            matches!(
+                reconnect_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "StreamBudgetExhausted must not trigger root teardown/reconnect"
+        );
+        assert!(
+            fleet.root(&remote_id).is_ok(),
+            "healthy peer Root must stay connected after StreamBudgetExhausted"
+        );
+        let value = app.query("events", "ping", json!({})).await.unwrap();
+        assert_eq!(value, json!({ "still_healthy": true }));
+
+        fleet.close_remotes().await;
+        fleet.local().close().await.unwrap();
+        client_ep.close().await;
+        server_ep.close().await;
+        server_task.abort();
+        local_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_fatal_transport_fault_disconnects_and_triggers_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (fleet, local_server) = make_local_fleet(dir.path()).await;
+        let mut reconnect_rx = fleet.take_reconnect_rx().unwrap();
+
+        let remote_root_id = "4".repeat(64);
+        let remote_id: RootId = remote_root_id.parse().unwrap();
+        let remote_epoch = Uuid::new_v4();
+        let server_id = DeviceIdentity::generate().unwrap();
+        let server_ep = Arc::new(
+            maka_remote_transport::PeerEndpoint::bind_direct(
+                &server_id,
+                vec![maka_remote_transport::HOST_ALPN.to_vec()],
+            )
+            .await
+            .unwrap(),
+        );
+        let accept_ep = server_ep.clone();
+        let server_root_id = remote_root_id.clone();
+        let server_closed = Arc::new(tokio::sync::Notify::new());
+        let notify_server_closed = server_closed.clone();
+        let server_task = tokio::spawn(async move {
+            let conn = accept_ep.accept().await.unwrap().await.unwrap();
+            let close_watch = conn.clone();
+            tokio::spawn(async move {
+                let _ = close_watch.closed().await;
+                notify_server_closed.notify_one();
+            });
+            loop {
+                let Ok((send, recv)) = conn.accept_bi().await else {
+                    break;
+                };
+                let root_id = server_root_id.clone();
+                tokio::spawn(async move {
+                    let mut stream = wire::Reader::new(tokio::io::join(recv, send));
+                    let Ok(opening) = stream.read::<Opening>().await else {
+                        return;
+                    };
+                    if matches!(opening.request, Request::Connect) {
+                        let connected = test_connected(&root_id, remote_epoch, Uuid::new_v4());
+                        let _ =
+                            wire::write(&mut stream.inner, &Response::Connected(connected)).await;
+                        let _ = stream.read::<SessionControl>().await;
+                    }
+                });
+            }
+        });
+
+        let client_ep =
+            install_direct_peer_remote(&fleet, &remote_id, &server_ep, &server_id, true).await;
+
+        let app = fleet.root(&remote_id).unwrap().application().await.unwrap();
+        assert!(app.is_alive().await);
+
+        // Route a genuine peer connection transport failure through fault_from_error.
+        let remote_root = fleet
+            .remotes
+            .lock()
+            .unwrap()
+            .get(&remote_id)
+            .unwrap()
+            .connection
+            .clone()
+            .unwrap();
+        assert!(remote_root.calls.is_authenticated_peer());
+        let _ = remote_root.fault_from_error(RemoteClientError::Transport(Box::new(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "peer connection lost"),
+        )));
+
+        tokio::time::timeout(Duration::from_secs(3), reconnect_rx.recv())
+            .await
+            .expect("fatal peer transport fault must wake reconnect watcher")
+            .expect("reconnect channel must stay open");
+        tokio::time::timeout(Duration::from_secs(3), server_closed.notified())
+            .await
+            .expect("fatal peer fault must abort the underlying QUIC PeerConnection");
+
+        assert!(
+            fleet.root(&remote_id).is_err(),
+            "faulted remote Root must be detached from active connections"
+        );
+        let info = fleet
+            .roots()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.root_id == remote_id)
+            .expect("remote Root info present");
+        assert!(!info.connected);
+        assert_eq!(info.state, RootConnectionState::Reconnecting);
+        assert!(
+            info.last_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("peer connection lost")),
+            "expected transport fault diagnostic, got {:?}",
+            info.last_error
+        );
+
+        fleet.close_remotes().await;
+        fleet.local().close().await.unwrap();
+        client_ep.close().await;
+        server_ep.close().await;
+        server_task.abort();
+        local_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rebuilding_application_preserves_inflight_mutation_on_retiring_client() {
+        use maka_plugin_core::operation::{RecoveryContract, RecoveryProtocol, RecoveryRef};
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (fleet, local_server) = make_local_fleet(dir.path()).await;
+
+        let remote_root_id = "5".repeat(64);
+        let remote_id: RootId = remote_root_id.parse().unwrap();
+        let remote_epoch = Uuid::new_v4();
+        let server_id = DeviceIdentity::generate().unwrap();
+        let server_ep = Arc::new(
+            maka_remote_transport::PeerEndpoint::bind_direct(
+                &server_id,
+                vec![maka_remote_transport::HOST_ALPN.to_vec()],
+            )
+            .await
+            .unwrap(),
+        );
+        let accept_ep = server_ep.clone();
+        let server_root_id = remote_root_id.clone();
+
+        let confirmed_on_host = Arc::new(tokio::sync::Notify::new());
+        let release_mutation = Arc::new(tokio::sync::Notify::new());
+        let cancel_observed = Arc::new(AtomicBool::new(false));
+        let server_confirmed = confirmed_on_host.clone();
+        let server_release = release_mutation.clone();
+        let server_cancel_observed = cancel_observed.clone();
+
+        let connect_count = Arc::new(AtomicUsize::new(0));
+        let sessions = Arc::new(StdMutex::new(BTreeMap::<
+            Uuid,
+            (DeploymentRef, InstanceId, String, RecoveryContract),
+        >::new()));
+        let server_task = tokio::spawn(async move {
+            let conn = accept_ep.accept().await.unwrap().await.unwrap();
+            loop {
+                let Ok((send, recv)) = conn.accept_bi().await else {
+                    break;
+                };
+                let root_id = server_root_id.clone();
+                let count = connect_count.clone();
+                let sessions = sessions.clone();
+                let confirmed = server_confirmed.clone();
+                let release = server_release.clone();
+                let cancel_flag = server_cancel_observed.clone();
+                tokio::spawn(async move {
+                    let mut stream = wire::Reader::new(tokio::io::join(recv, send));
+                    let Ok(opening) = stream.read::<Opening>().await else {
+                        return;
+                    };
+                    match opening.request {
+                        Request::Connect => {
+                            let _ = count.fetch_add(1, Ordering::AcqRel);
+                            let session = Uuid::new_v4();
+                            let connected = test_connected(&root_id, remote_epoch, session);
+                            let desc = connected.catalogue.describe("events").unwrap();
+                            let contract =
+                                RecoveryContract::for_method(&desc.contract, "write").unwrap();
+                            sessions.lock().unwrap().insert(
+                                session,
+                                (
+                                    connected.source.clone(),
+                                    desc.provider.clone(),
+                                    desc.export.clone(),
+                                    contract,
+                                ),
+                            );
+                            let _ = wire::write(&mut stream.inner, &Response::Connected(connected))
+                                .await;
+                            if let Ok(SessionControl::Close) = stream.read::<SessionControl>().await
+                            {
+                                let _ = wire::write(&mut stream.inner, &Response::Closed).await;
+                            }
+                        }
+                        Request::Call { session } => {
+                            let (source, namespace, export, contract) =
+                                sessions.lock().unwrap().get(&session).cloned().unwrap();
+                            let _ = wire::write(&mut stream.inner, &Response::Accepted).await;
+                            let open: Value = stream.read().await.unwrap();
+                            let _desc: Value = stream.read().await.unwrap();
+                            let _ = wire::write(&mut stream.inner, &Reply::Ready).await;
+                            let method = open["method"].as_str().unwrap().to_owned();
+                            if method == "write" {
+                                let operation: Uuid =
+                                    serde_json::from_value(open["source"]["request"].clone())
+                                        .unwrap();
+                                let reference = RecoveryRef {
+                                    source,
+                                    namespace,
+                                    export,
+                                    method: "write".into(),
+                                    fingerprint: format!("sha256-{}", "a".repeat(64)),
+                                    contract,
+                                    recovery: RecoveryProtocol::JournalV1,
+                                    operation,
+                                };
+                                let _ = wire::write(
+                                    &mut stream.inner,
+                                    &Reply::Prepared {
+                                        reference: Box::new(reference.clone()),
+                                    },
+                                )
+                                .await;
+                                let confirm: Value = stream.read().await.unwrap();
+                                assert_eq!(confirm["kind"], "confirm");
+                                confirmed.notify_one();
+
+                                // Ensure stale eviction does NOT send Control::Cancel before completion.
+                                tokio::select! {
+                                    _ = release.notified() => {}
+                                    frame = stream.read::<Value>() => {
+                                        if frame.is_ok_and(|v| v["kind"] == "cancel") {
+                                            cancel_flag.store(true, Ordering::Release);
+                                        }
+                                        return;
+                                    }
+                                }
+                                let reply = OperationReply {
+                                    reference,
+                                    receipt: Receipt::Recorded {
+                                        outcome: OperationOutcome::Returned {
+                                            result: OperationResult::Success {
+                                                value: json!({ "committed": true }),
+                                            },
+                                        },
+                                        cleanup: OperationCleanup::Confirmed,
+                                    },
+                                };
+                                let _ = wire::write(
+                                    &mut stream.inner,
+                                    &Reply::Mutation {
+                                        reply: Box::new(reply),
+                                        cleanup: Ok(()),
+                                    },
+                                )
+                                .await;
+                            } else {
+                                let _ = wire::write(
+                                    &mut stream.inner,
+                                    &Reply::Finished {
+                                        result: Ok(json!({ "fresh_app": true })),
+                                        cleanup: Ok(()),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let client_ep =
+            install_direct_peer_remote(&fleet, &remote_id, &server_ep, &server_id, false).await;
+
+        let app1 = fleet.root(&remote_id).unwrap().application().await.unwrap();
+        let mutation = app1
+            .mutation(
+                Uuid::new_v4(),
+                "events",
+                "write",
+                json!({}),
+                Attachments::new(),
+                None,
+                json!({}),
+            )
+            .await
+            .unwrap();
+        mutation.prepare().await.unwrap();
+
+        let confirm_task = tokio::spawn(async move { mutation.confirm().await });
+        tokio::time::timeout(Duration::from_secs(3), confirmed_on_host.notified())
+            .await
+            .expect("mutation confirm must reach Host");
+
+        // Start graceful retire() on app1: opening_stop cancels (so is_alive() becomes false),
+        // while the accepted mutation must stay untouched until it settles.
+        let retiring_app1 = app1.clone();
+        let retire_task = tokio::spawn(async move { retiring_app1.retire().await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!app1.is_alive().await);
+
+        // Next application() must rebuild a fresh app2 and retire (NOT force-close) app1.
+        let app2 = fleet.root(&remote_id).unwrap().application().await.unwrap();
+        assert!(!app1.same_admission(&app2));
+        assert!(app2.is_alive().await);
+
+        // Give any background eviction task time to run; mutation must NOT be cancelled.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !cancel_observed.load(Ordering::Acquire),
+            "rebuilding application() must not cancel an in-flight mutation on the retiring client"
+        );
+
+        // Release Host completion: app1's mutation finishes cleanly with its receipt.
+        release_mutation.notify_one();
+        let reply = tokio::time::timeout(Duration::from_secs(3), confirm_task)
+            .await
+            .expect("in-flight mutation must settle")
+            .unwrap()
+            .expect("in-flight mutation must succeed without cancellation");
+        assert_eq!(
+            mutation_output(reply).unwrap(),
+            json!({ "committed": true })
+        );
+        tokio::time::timeout(Duration::from_secs(3), retire_task)
+            .await
+            .expect("app1 retire must finish once mutation settles")
+            .unwrap()
+            .unwrap();
+
+        let val = app2.query("events", "ping", json!({})).await.unwrap();
+        assert_eq!(val, json!({ "fresh_app": true }));
+
+        fleet.close_remotes().await;
+        fleet.local().close().await.unwrap();
+        client_ep.close().await;
+        server_ep.close().await;
+        server_task.abort();
+        local_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_root_application_rebuilds_when_only_application_anchor_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (fleet, local_server) = make_local_fleet(dir.path()).await;
+
+        let remote_root_id = "6".repeat(64);
+        let remote_id: RootId = remote_root_id.parse().unwrap();
+        let remote_epoch = Uuid::new_v4();
+        let server_id = DeviceIdentity::generate().unwrap();
+        let server_ep = Arc::new(
+            maka_remote_transport::PeerEndpoint::bind_direct(
+                &server_id,
+                vec![maka_remote_transport::HOST_ALPN.to_vec()],
+            )
+            .await
+            .unwrap(),
+        );
+        let accept_ep = server_ep.clone();
+        let server_root_id = remote_root_id.clone();
+
+        let drop_app1_anchor = Arc::new(tokio::sync::Notify::new());
+        let server_drop_app1 = drop_app1_anchor.clone();
+        let connect_count = Arc::new(AtomicUsize::new(0));
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let server_task = tokio::spawn(async move {
+            let conn = accept_ep.accept().await.unwrap().await.unwrap();
+            loop {
+                let Ok((send, recv)) = conn.accept_bi().await else {
+                    break;
+                };
+                let root_id = server_root_id.clone();
+                let count = connect_count.clone();
+                let calls = call_count.clone();
+                let drop_app1 = server_drop_app1.clone();
+                tokio::spawn(async move {
+                    let mut stream = wire::Reader::new(tokio::io::join(recv, send));
+                    let Ok(opening) = stream.read::<Opening>().await else {
+                        return;
+                    };
+                    match opening.request {
+                        Request::Connect => {
+                            let nth = count.fetch_add(1, Ordering::AcqRel);
+                            let connected = test_connected(&root_id, remote_epoch, Uuid::new_v4());
+                            let _ = wire::write(&mut stream.inner, &Response::Connected(connected))
+                                .await;
+                            // 0 = RemoteHostConnection anchor (stays alive),
+                            // 1 = app1 anchor (dropped on signal while outer link stays alive),
+                            // 2 = rebuilt app2 anchor (stays alive).
+                            if nth == 1 {
+                                drop_app1.notified().await;
+                                let _ = stream.inner.get_mut().shutdown().await;
+                                return;
+                            }
+                            if let Ok(SessionControl::Close) = stream.read::<SessionControl>().await
+                            {
+                                let _ = wire::write(&mut stream.inner, &Response::Closed).await;
+                            }
+                        }
+                        Request::Call { .. } => {
+                            let n = calls.fetch_add(1, Ordering::AcqRel);
+                            let _ = wire::write(&mut stream.inner, &Response::Accepted).await;
+                            let _open: Value = stream.read().await.unwrap();
+                            let _desc: Value = stream.read().await.unwrap();
+                            let _ = wire::write(&mut stream.inner, &Reply::Ready).await;
+                            if n == 0 {
+                                // First call on app2 returns a normal business rejection.
+                                let _ = wire::write(
+                                    &mut stream.inner,
+                                    &Reply::Aborted {
+                                        reason: "business denied".into(),
+                                        cleanup: Ok(()),
+                                    },
+                                )
+                                .await;
+                            } else {
+                                let _ = wire::write(
+                                    &mut stream.inner,
+                                    &Reply::Finished {
+                                        result: Ok(json!({ "rebuilt": true })),
+                                        cleanup: Ok(()),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let client_ep =
+            install_direct_peer_remote(&fleet, &remote_id, &server_ep, &server_id, false).await;
+
+        let app1 = fleet.root(&remote_id).unwrap().application().await.unwrap();
+        assert!(app1.is_alive().await);
+
+        // Independently drop ONLY app1's anchor stream without calling refresh() and
+        // without touching the outer RemoteHostConnection anchor.
+        drop_app1_anchor.notify_one();
+        let became_dead = tokio::time::timeout(Duration::from_secs(2), async {
+            while app1.is_alive().await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            became_dead.is_ok(),
+            "is_alive() must detect an independently closed application anchor"
+        );
+
+        let app2 = fleet.root(&remote_id).unwrap().application().await.unwrap();
+        assert!(!app1.same_admission(&app2));
+        assert!(app2.is_alive().await);
+
+        // Normal business rejection must NOT mark app2 dead or trigger spurious rebuild.
+        let err = app2
+            .query("events", "ping", json!({}))
+            .await
+            .expect_err("expected business rejection");
+        assert!(err.contains("business denied"), "{err}");
+        assert!(app2.is_alive().await);
+        let app2_again = fleet.root(&remote_id).unwrap().application().await.unwrap();
+        assert!(app2.same_admission(&app2_again));
+
+        let val = app2.query("events", "ping", json!({})).await.unwrap();
+        assert_eq!(val, json!({ "rebuilt": true }));
+
+        fleet.close_remotes().await;
+        fleet.local().close().await.unwrap();
+        client_ep.close().await;
+        server_ep.close().await;
+        server_task.abort();
+        local_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rebuilding_application_preserves_inflight_mutation_on_ui_child_client() {
+        use maka_host_runtime::application::host::protocol::UiConnection;
+        use maka_plugin_core::operation::{RecoveryContract, RecoveryProtocol, RecoveryRef};
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (fleet, local_server) = make_local_fleet(dir.path()).await;
+
+        let remote_root_id = "7".repeat(64);
+        let remote_id: RootId = remote_root_id.parse().unwrap();
+        let remote_epoch = Uuid::new_v4();
+        let ui_instance: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let server_id = DeviceIdentity::generate().unwrap();
+        let server_ep = Arc::new(
+            maka_remote_transport::PeerEndpoint::bind_direct(
+                &server_id,
+                vec![maka_remote_transport::HOST_ALPN.to_vec()],
+            )
+            .await
+            .unwrap(),
+        );
+        let accept_ep = server_ep.clone();
+        let server_root_id = remote_root_id.clone();
+
+        let confirmed_on_host = Arc::new(tokio::sync::Notify::new());
+        let release_mutation = Arc::new(tokio::sync::Notify::new());
+        let cancel_observed = Arc::new(AtomicBool::new(false));
+        let server_confirmed = confirmed_on_host.clone();
+        let server_release = release_mutation.clone();
+        let server_cancel_observed = cancel_observed.clone();
+
+        let sessions = Arc::new(StdMutex::new(BTreeMap::<
+            Uuid,
+            (DeploymentRef, InstanceId, String, RecoveryContract),
+        >::new()));
+        let server_task = tokio::spawn(async move {
+            let conn = accept_ep.accept().await.unwrap().await.unwrap();
+            loop {
+                let Ok((send, recv)) = conn.accept_bi().await else {
+                    break;
+                };
+                let root_id = server_root_id.clone();
+                let sessions = sessions.clone();
+                let confirmed = server_confirmed.clone();
+                let release = server_release.clone();
+                let cancel_flag = server_cancel_observed.clone();
+                tokio::spawn(async move {
+                    let mut stream = wire::Reader::new(tokio::io::join(recv, send));
+                    let Ok(opening) = stream.read::<Opening>().await else {
+                        return;
+                    };
+                    match opening.request {
+                        Request::Connect => {
+                            let session = Uuid::new_v4();
+                            let connected = test_connected(&root_id, remote_epoch, session);
+                            let desc = connected.catalogue.describe("events").unwrap();
+                            let contract =
+                                RecoveryContract::for_method(&desc.contract, "write").unwrap();
+                            sessions.lock().unwrap().insert(
+                                session,
+                                (
+                                    connected.source.clone(),
+                                    desc.provider.clone(),
+                                    desc.export.clone(),
+                                    contract,
+                                ),
+                            );
+                            let _ = wire::write(&mut stream.inner, &Response::Connected(connected))
+                                .await;
+                            if let Ok(SessionControl::Close) = stream.read::<SessionControl>().await
+                            {
+                                let _ = wire::write(&mut stream.inner, &Response::Closed).await;
+                            }
+                        }
+                        Request::ConnectUi {
+                            source, instance, ..
+                        } => {
+                            let session = Uuid::new_v4();
+                            let mut connected = test_connected(&root_id, remote_epoch, session);
+                            connected.source = source;
+                            connected.ui = Some(UiConnection {
+                                instance,
+                                imports: BTreeMap::from([("events".into(), vec!["events".into()])]),
+                            });
+                            let desc = connected.catalogue.describe("events").unwrap();
+                            let contract =
+                                RecoveryContract::for_method(&desc.contract, "write").unwrap();
+                            sessions.lock().unwrap().insert(
+                                session,
+                                (
+                                    connected.source.clone(),
+                                    desc.provider.clone(),
+                                    desc.export.clone(),
+                                    contract,
+                                ),
+                            );
+                            let _ = wire::write(&mut stream.inner, &Response::Connected(connected))
+                                .await;
+                            if let Ok(SessionControl::Close) = stream.read::<SessionControl>().await
+                            {
+                                let _ = wire::write(&mut stream.inner, &Response::Closed).await;
+                            }
+                        }
+                        Request::Call { session } => {
+                            let (source, namespace, export, contract) =
+                                sessions.lock().unwrap().get(&session).cloned().unwrap();
+                            let _ = wire::write(&mut stream.inner, &Response::Accepted).await;
+                            let open: Value = stream.read().await.unwrap();
+                            let _desc: Value = stream.read().await.unwrap();
+                            let _ = wire::write(&mut stream.inner, &Reply::Ready).await;
+                            let method = open["method"].as_str().unwrap().to_owned();
+                            if method == "write" {
+                                let operation: Uuid =
+                                    serde_json::from_value(open["source"]["request"].clone())
+                                        .unwrap();
+                                let reference = RecoveryRef {
+                                    source,
+                                    namespace,
+                                    export,
+                                    method: "write".into(),
+                                    fingerprint: format!("sha256-{}", "b".repeat(64)),
+                                    contract,
+                                    recovery: RecoveryProtocol::JournalV1,
+                                    operation,
+                                };
+                                let _ = wire::write(
+                                    &mut stream.inner,
+                                    &Reply::Prepared {
+                                        reference: Box::new(reference.clone()),
+                                    },
+                                )
+                                .await;
+                                let confirm: Value = stream.read().await.unwrap();
+                                assert_eq!(confirm["kind"], "confirm");
+                                confirmed.notify_one();
+
+                                tokio::select! {
+                                    _ = release.notified() => {}
+                                    frame = stream.read::<Value>() => {
+                                        if frame.is_ok_and(|v| v["kind"] == "cancel") {
+                                            cancel_flag.store(true, Ordering::Release);
+                                        }
+                                        return;
+                                    }
+                                }
+                                let reply = OperationReply {
+                                    reference,
+                                    receipt: Receipt::Recorded {
+                                        outcome: OperationOutcome::Returned {
+                                            result: OperationResult::Success {
+                                                value: json!({ "ui_child_committed": true }),
+                                            },
+                                        },
+                                        cleanup: OperationCleanup::Confirmed,
+                                    },
+                                };
+                                let _ = wire::write(
+                                    &mut stream.inner,
+                                    &Reply::Mutation {
+                                        reply: Box::new(reply),
+                                        cleanup: Ok(()),
+                                    },
+                                )
+                                .await;
+                            } else {
+                                let _ = wire::write(
+                                    &mut stream.inner,
+                                    &Reply::Finished {
+                                        result: Ok(json!({ "fresh_parent": true })),
+                                        cleanup: Ok(()),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let client_ep =
+            install_direct_peer_remote(&fleet, &remote_id, &server_ep, &server_id, false).await;
+
+        let app1 = fleet.root(&remote_id).unwrap().application().await.unwrap();
+        let (ui_child, _) = app1
+            .bind_ui(app1.source().clone(), ui_instance)
+            .await
+            .unwrap();
+
+        // Start an accepted in-flight mutation on the UI child (parent has zero mutations).
+        let mutation = ui_child
+            .mutation(
+                Uuid::new_v4(),
+                "events",
+                "write",
+                json!({}),
+                Attachments::new(),
+                None,
+                json!({}),
+            )
+            .await
+            .unwrap();
+        mutation.prepare().await.unwrap();
+        let confirm_task = tokio::spawn(async move { mutation.confirm().await });
+        tokio::time::timeout(Duration::from_secs(3), confirmed_on_host.notified())
+            .await
+            .expect("UI child mutation confirm must reach Host");
+
+        // Trigger parent retire() + application() rebuild while UI child mutation is in flight.
+        let retiring_app1 = app1.clone();
+        let retire_task = tokio::spawn(async move { retiring_app1.retire().await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!app1.is_alive().await);
+
+        let app2 = fleet.root(&remote_id).unwrap().application().await.unwrap();
+        assert!(!app1.same_admission(&app2));
+        assert!(app2.is_alive().await);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !cancel_observed.load(Ordering::Acquire),
+            "parent retire() / application() rebuild must not cancel an in-flight UI child mutation"
+        );
+
+        release_mutation.notify_one();
+        let reply = tokio::time::timeout(Duration::from_secs(3), confirm_task)
+            .await
+            .expect("UI child mutation must settle")
+            .unwrap()
+            .expect("UI child mutation must succeed without cancellation");
+        assert_eq!(
+            mutation_output(reply).unwrap(),
+            json!({ "ui_child_committed": true })
+        );
+        tokio::time::timeout(Duration::from_secs(3), retire_task)
+            .await
+            .expect("parent retire must finish once UI child mutation settles")
+            .unwrap()
+            .unwrap();
+
+        let val = app2.query("events", "ping", json!({})).await.unwrap();
+        assert_eq!(val, json!({ "fresh_parent": true }));
+
+        fleet.close_remotes().await;
+        fleet.local().close().await.unwrap();
+        client_ep.close().await;
+        server_ep.close().await;
+        server_task.abort();
+        local_server.await.unwrap();
     }
 }

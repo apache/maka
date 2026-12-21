@@ -29,6 +29,7 @@ export interface DisplayTurn {
   activityKey: string;
   activity: HistoryRow[];
   bodies: HistoryRow[];
+  failures?: HistoryRow[];
   folded?: AgentHistoryChunk;
   groups: AgentHistoryChunk[];
   quotes?: AgentHistoryChunk['quotes'];
@@ -60,7 +61,8 @@ export function groupHistoryTurns(rows: readonly HistoryRow[]): DisplayTurn[] {
   let previous: DisplayTurn | undefined;
   for (const row of rows) {
     const ch = row.first;
-    if (ch.role === 'user' && !ch.work) {
+    const user = ch.role === 'user' && !ch.work;
+    if (user) {
       const origin = row.first.origin;
       const goal = origin?.kind === 'goal' ? origin : null;
       if (goal || row.text || ch.quotes?.length || ch.attachments?.length) {
@@ -81,21 +83,22 @@ export function groupHistoryTurns(rows: readonly HistoryRow[]): DisplayTurn[] {
               : undefined,
         });
       }
-      continue;
+      if (!ch.foldedWork) continue;
     }
 
     let target = turns.at(-1);
     const turn = historyTurnKey(ch);
-    if (target?.role !== 'assistant' || lastTurn !== turn) {
+    if (user || target?.role !== 'assistant' || lastTurn !== turn) {
       // A steer splits a turn into segments, but usage belongs to the whole turn.
       if (previous && turn !== null && lastTurn === turn) previous.timing = undefined;
+      const key = user ? `${row.key}/folded` : row.key;
       target = {
         kind: 'agent',
-        key: row.key,
+        key,
         role: 'assistant',
         first: ch,
         timing: ch.timing,
-        activityKey: row.key,
+        activityKey: key,
         activity: [],
         bodies: [],
         groups: [],
@@ -105,7 +108,9 @@ export function groupHistoryTurns(rows: readonly HistoryRow[]): DisplayTurn[] {
     }
     lastTurn = turn;
     if (ch.foldedWork) target.folded ??= ch;
-    if (ch.work) target.groups.push(ch);
+    if (user) continue;
+    if (ch.role === 'failure') (target.failures ??= []).push(row);
+    else if (ch.work) target.groups.push(ch);
     else if (!ch.tool && ch.field !== 'thinking') {
       if (row.text) target.bodies.push(row);
     } else target.activity.push(row);

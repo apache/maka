@@ -146,6 +146,13 @@ impl Screen {
         self.state.term.mode().contains(TermMode::BRACKETED_PASTE)
     }
 
+    pub fn clear_display_and_history(&mut self) {
+        use ansi::{ClearMode, Handler as _};
+        self.state.term.clear_screen(ClearMode::All);
+        self.state.term.clear_screen(ClearMode::Saved);
+        self.state.term.goto(0, 0);
+    }
+
     pub fn preview(&self, budget: usize) -> Result<TerminalScreen, ScreenError> {
         self.check()?;
         Ok(self.text_preview(budget))

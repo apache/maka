@@ -28,6 +28,10 @@ use crate::{input::Simulated, surface::Surface, synth, xtest::Xtest};
 
 /// How long a call waits for the main thread at most.
 const MAIN: Duration = Duration::from_secs(10);
+/// How long a screenshot waits for the images it shows at most.
+const IMAGES: Duration = Duration::from_secs(5);
+/// How often a screenshot looks again at images still loading.
+const IMAGE_POLL: Duration = Duration::from_millis(10);
 /// A press's hold, as a quick click's.
 const CLICK: Duration = Duration::from_millis(60);
 /// A display frame, where the window's monitor tells none.
@@ -81,6 +85,67 @@ impl LinuxNative {
     ) -> Option<R> {
         self.on_main(move |surface| crate::window::key_window(surface).map(|w| f(surface, &w)))
             .flatten()
+    }
+
+    /// A picture of the window `find` names, once what changed so far is
+    /// painted and the images it shows are in it: while one is still
+    /// loading ([`crate::image::loading`]: read, decoded, handed to its
+    /// view, faded in), checked again after the frame, the picture waits,
+    /// [`IMAGES`] at most; then it is taken as it is, the images it lacks
+    /// logged. The main thread goes on meanwhile.
+    fn shot(
+        &self,
+        find: impl Fn(&Rc<Surface>) -> Result<gtk::Window, String> + Clone + Send + 'static,
+    ) -> Result<Vec<u8>, String> {
+        enum Shot {
+            Loading,
+            Taken(Result<Vec<u8>, String>),
+        }
+        let key = self.key;
+        let deadline = Instant::now() + IMAGES;
+        loop {
+            let last = Instant::now() >= deadline;
+            let (tx, rx) = mpsc::channel();
+            let find = find.clone();
+            glib::MainContext::default().invoke_with_priority(glib::Priority::DEFAULT, move || {
+                let window = match Surface::by_key(key)
+                    .ok_or_else(|| "the window is gone".to_owned())
+                    .and_then(|s| find(&s))
+                {
+                    Ok(window) => window,
+                    Err(e) => {
+                        let _ = tx.send(Shot::Taken(Err(e)));
+                        return;
+                    }
+                };
+                if !last && !crate::image::loading(window.upcast_ref()).is_empty() {
+                    let _ = tx.send(Shot::Loading);
+                    return;
+                }
+                synth::after_paint(&window, move |w| {
+                    // The frame may have started loads of its own (a view
+                    // it laid out larger).
+                    let loading = crate::image::loading(w.upcast_ref());
+                    if loading.is_empty() || last {
+                        if !loading.is_empty() {
+                            log::warn!(
+                                "screenshot taken without the images still loading after {} s: {}",
+                                IMAGES.as_secs(),
+                                loading.join(", ")
+                            );
+                        }
+                        let _ = tx.send(Shot::Taken(synth::shot(w)));
+                    } else {
+                        let _ = tx.send(Shot::Loading);
+                    }
+                });
+            });
+            match rx.recv_timeout(MAIN) {
+                Ok(Shot::Taken(shot)) => return shot,
+                Ok(Shot::Loading) => std::thread::sleep(IMAGE_POLL),
+                Err(_) => return Err("the window drew no picture".to_owned()),
+            }
+        }
     }
 
     /// `f` with the surface on the main thread, waited for; `None` once
@@ -581,52 +646,26 @@ impl Native for LinuxNative {
     }
 
     fn screenshot(&self) -> Result<Vec<u8>, String> {
-        let (tx, rx) = mpsc::channel();
-        let key = self.key;
         let target = self.target.load(Ordering::Relaxed);
-        glib::MainContext::default().invoke_with_priority(glib::Priority::DEFAULT, move || {
+        self.shot(move |s| {
             // The window the app shows, as `resize`: in window model v2 the
             // surface's own window is a host that never shows, and the
             // app's `<Window>` is one of its own.
-            let Some(window) = Surface::by_key(key).and_then(|s| {
-                if target != ROOT_ID {
-                    crate::window::native_window(&s, target)
-                } else {
-                    crate::window::key_window(&s)
-                }
-            }) else {
-                let _ = tx.send(Err("the window is gone".to_owned()));
-                return;
-            };
-            // Once what changed so far is painted.
-            synth::after_paint(&window, move |w| {
-                let _ = tx.send(synth::shot(w));
-            });
-        });
-        rx.recv_timeout(MAIN)
-            .map_err(|_| "the window drew no picture".to_owned())?
+            if target != ROOT_ID {
+                crate::window::native_window(s, target)
+            } else {
+                crate::window::key_window(s)
+            }
+            .ok_or_else(|| "the window is gone".to_owned())
+        })
     }
 
     fn window_screenshot(&self, window: NodeId) -> Result<Vec<u8>, String> {
-        let (tx, rx) = mpsc::channel();
-        let key = self.key;
-        glib::MainContext::default().invoke_with_priority(glib::Priority::DEFAULT, move || {
-            let Some(surface) = Surface::by_key(key) else {
-                let _ = tx.send(Err("the window is gone".to_owned()));
-                return;
-            };
-            // The main window's for `ROOT_ID`.
-            let Some(native) = crate::window::native_window(&surface, window) else {
-                let _ = tx.send(Err(format!("no window of the app has root node {window}")));
-                return;
-            };
-            // Once what changed so far is painted, as `screenshot`.
-            synth::after_paint(&native, move |w| {
-                let _ = tx.send(synth::shot(w));
-            });
-        });
-        rx.recv_timeout(MAIN)
-            .map_err(|_| "the window drew no picture".to_owned())?
+        // The main window's for `ROOT_ID`.
+        self.shot(move |s| {
+            crate::window::native_window(s, window)
+                .ok_or_else(|| format!("no window of the app has root node {window}"))
+        })
     }
 
     fn resize(&self, width: Points, height: Points) -> Result<(), String> {
@@ -714,4 +753,80 @@ fn shifted(c: char) -> char {
         .iter()
         .find(|(plain, _)| *plain == c)
         .map_or(c.to_ascii_uppercase(), |(_, up)| *up)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use nsh_core::{ImageOptions, ImageSource, MountItem, ResizeMode, ViewKind};
+
+    use super::*;
+
+    #[test]
+    fn a_screenshot_waits_for_the_images_still_loading() {
+        let _ = crate::gtk_test::run(a_screenshot_waits_for_the_images_still_loading_inner);
+    }
+
+    fn a_screenshot_waits_for_the_images_still_loading_inner() {
+        // A red square the server sends half a second after it is asked.
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#f00"/></svg>"##;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/red.svg", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request);
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{svg}",
+                svg.len()
+            );
+        });
+        let surface = crate::gtk_test::surface();
+        crate::gtk_test::apply(
+            &surface,
+            &[
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::Image,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: crate::gtk_test::frame(0.0, 0.0, 100.0, 100.0),
+                },
+            ],
+        );
+        surface.root.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, 200.0, 200.0);
+        let _window = crate::gtk_test::show(&surface);
+        let view = crate::gtk_test::view(&surface, 2);
+        crate::image::set(
+            &surface,
+            &view,
+            Some(&ImageSource {
+                uri: url.as_str().into(),
+                ..Default::default()
+            }),
+            ResizeMode::Stretch,
+            &ImageOptions::default(),
+        );
+        let native = LinuxNative::new(surface.key());
+        let shot = std::thread::spawn(move || native.screenshot());
+        assert!(crate::gtk_test::wait_until(|| shot.is_finished()));
+        let png = shot.join().unwrap().expect("a screenshot");
+        let texture = gdk::Texture::from_bytes(&glib::Bytes::from(&png)).unwrap();
+        let (width, height) = (texture.width() as usize, texture.height() as usize);
+        let mut pixels = vec![0; width * height * 4];
+        texture.download(&mut pixels, width * 4);
+        // The middle of the image view (BGRA, premultiplied): red.
+        let scale = width / 200;
+        let at = (50 * scale * width + 50 * scale) * 4;
+        assert_eq!(&pixels[at..at + 4], [0, 0, 255, 255], "{width}×{height}");
+    }
 }

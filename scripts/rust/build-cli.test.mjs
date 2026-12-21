@@ -234,6 +234,10 @@ test('CLI builds use the requested target and artifact path', async (t) => {
             { encoding: 'utf8' },
           ),
         );
+        assert.deepEqual(
+          parsed.CFBundleURLTypes.map((type) => type.CFBundleURLSchemes),
+          [['maka']],
+        );
         assert.deepEqual(parsed.NSAppTransportSecurity, {
           NSAllowsLocalNetworking: true,
           NSAllowsArbitraryLoadsInWebContent: true,
@@ -260,6 +264,7 @@ test('CLI builds use the requested target and artifact path', async (t) => {
       assert.deepEqual(hostIcon, icon);
       assert.deepEqual(await readdir(join(host, 'Resources')), ['Maka.icns']);
       const hostPlist = await readFile(join(host, 'Info.plist'), 'utf8');
+      assert.doesNotMatch(hostPlist, /<key>CFBundleURLTypes<\/key>/u);
       for (const [key, value] of [
         ['CFBundleExecutable', 'maka-host-shell'],
         ['CFBundleIconFile', 'Maka'],

@@ -86,13 +86,19 @@ export type SessionLink = {
   rootId?: string;
   sessionId: string;
   inChat: boolean;
+  binding?: string;
 };
 
 type DeepLink =
   | SessionLink
+  | { target: 'roomInvite'; uri: string }
   | { target: 'chats' | 'pending' | 'settings' | 'scan' }
   | { target: 'server'; invitation: ServerInvite };
 const deepLinkRequest = signal<DeepLink | null>(null);
+
+export function openNotification(target: { rootId: string; sessionId: string; binding: string }) {
+  deepLinkRequest.set({ target: 'session', ...target, inChat: false });
+}
 
 export const currentDeepLink = () => deepLinkRequest();
 export const clearDeepLink = () => deepLinkRequest.set(null);
@@ -366,10 +372,6 @@ function applySnapshot(next: HostStateSnapshot) {
     }
     syncReconnect(prev === null);
   });
-
-  if (next.pendingPairUri) {
-    handleIncomingUrl(next.pendingPairUri);
-  }
 }
 
 export function isValidPairUri(raw: string): boolean {
@@ -388,14 +390,27 @@ function sessionLink(url: string, sourceRoot?: string): SessionLink | undefined 
     };
 }
 
-export function openChatLink(url: string, rootId: string, preview: (path: string) => void) {
+export function openChatLink(
+  url: string,
+  ...workspace: [] | [rootId: string, preview: (path: string) => void]
+) {
+  if (url.startsWith('maka://room-invite/')) return handleIncomingUrl(url);
+  if (!workspace.length) {
+    if (!/^maka:/i.test(url)) void openUrl(url);
+    return;
+  }
+  const [rootId, preview] = workspace;
   const link = sessionLink(url, rootId);
   if (link) return deepLinkRequest.set(link);
   if (/^maka:/i.test(url)) return;
   if (/^(?:file:|[a-z]:[\\/])/i.test(url)) return showToast(tr('Invalid file'));
-  if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return void openUrl(url);
-  const target = url.split(/[?#]/, 1)[0]!;
-  if (!target) return;
+  const raw = url.split(/[?#]/, 1)[0]!;
+  if (!raw) return;
+  // Match Workbench: Cargo.toml:15 and Makefile:9 are files, tel:12345 is a URI.
+  const target = raw.replace(/:0*[1-9]\d*(?::0*[1-9]\d*)?$/, '');
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw)?.[1];
+  if (scheme && (target !== scheme || !(scheme.includes('.') || /^[A-Z]/.test(scheme))))
+    return void openUrl(url);
   let path: string;
   try {
     path = decodeURIComponent(target).replace(/^(?:\.\/)+/, '');
@@ -420,6 +435,10 @@ export function handleIncomingUrl(url: string) {
   }
   if (currentDeepLink()?.target === 'session') clearDeepLink();
   const trimmed = url.trim();
+  if (trimmed.startsWith('maka://room-invite/')) {
+    deepLinkRequest.set({ target: 'roomInvite', uri: trimmed });
+    return;
+  }
   if (trimmed.startsWith('maka://pair/')) {
     pairingError.set(null);
     incomingPairUri.set(trimmed);
@@ -906,8 +925,9 @@ export function startHostPool() {
 
   setInterval(refreshDirectory, 15_000);
   void bootstrap().then(
-    (initial) => {
+    ({ pendingUri, ...initial }) => {
       applySnapshot(initial);
+      if (pendingUri) handleIncomingUrl(pendingUri);
       bootstrapped.set(true);
       refreshDirectory();
     },

@@ -59,6 +59,8 @@ frame id:faded 0 299 40 40
 frame id:box 0 356 50 20
 tap id:grow
 frame id:box 0 356 150 20
+wait 300
+expect Layout ends: 1
 # A physical spring animates the next commit, and one view's change.
 tap id:spring
 expect Laid out: sprung 150
@@ -98,6 +100,8 @@ frame id:label 10 10 180 17
 covers [nsh] gpuView
 # core-shader
 tap id:case-core-shader
+# frameRate affects drawing only. The shader and its children keep
+# their layout, and errors from the mounted source still reach the app.
 expect Over the shader
 frame id:shader 0 64 200 100
 frame id:label 10 10 180 17
@@ -264,6 +268,7 @@ covers [nsh] List
 tap id:case-core-reactive
 expect Sum: 3
 expect Peek: 3
+expect Tabs: all, first: all
 expect Effect runs: 1
 expect Batched: yes
 expect Child shown
@@ -277,6 +282,7 @@ expect Effect runs: 2
 tap id:both
 expect Sum: 30
 expect Peek: 30
+expect Tabs: all,sent, first: all
 expect Effect runs: 3
 tap id:toggle
 expect Child hidden
@@ -332,6 +338,27 @@ expect Called: end
 # An alignment it does not know is a TypeError, at the call.
 tap id:unknown
 expect Unknown alignment: TypeError
+# core-shared-resize
+tap id:case-core-shared-resize
+expect Card
+frame id:photo-small 0 0 40 30
+frame id:card-small 40 0 60 40
+frame id:note-small 100 0 30 30
+frame id:note-fill 5 5 20 20
+# Opened: the moves land on the new views' own frames, whichever way
+# their content follows them.
+tap id:toggle
+expect Card detail
+frame id:photo-large 0 0 200 150
+frame id:card-large 200 0 120 200
+frame id:note-large 320 0 80 80
+frame id:note-fill 10 10 60 60
+tap id:toggle
+expect Open
+frame id:photo-small 0 0 40 30
+frame id:card-small 40 0 60 40
+frame id:note-small 100 0 30 30
+frame id:note-fill 5 5 20 20
 # core-resource
 tap id:case-core-resource
 # Resources without a source: a value at once, an initial value while the
@@ -396,6 +423,29 @@ expect Child gone
 absent Child: pending
 expect Child aborts: 1
 covers [nsh] resource
+# core-loading
+tap id:case-core-loading
+# A linked signal follows its source until set, then again once it changes.
+expect Selected: a
+tap id:pick
+expect Selected: b
+tap id:options
+expect Selected: c
+covers [nsh] linkedSignal
+# The first load shows the fallback, then the content.
+expect Loads: 1
+expect Infos: refetching false, typed, aborted false, loaded
+expect Waiting
+tap id:resolve
+expect User: ready user 1
+absent Waiting
+covers [nsh] Loading
+# A new read value loads again and keeps the value; no fallback again.
+tap id:next
+expect Loads: 2
+expect User: refreshing user 1
+tap id:resolve
+expect User: ready user 2
 # asset-imports
 tap id:case-asset-imports
 # an imported video, and any file imported with `?url`, is its URL

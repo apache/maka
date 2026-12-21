@@ -106,9 +106,12 @@
   is made. `PRESETS` (the `presets!` table: name, `MotionKind`, one-line doc,
   timing, tracks) is `MotionPreset`, `motions` in JS (`js::animation::tables`), the `MotionName` declarations, and the
   docs' list; `presets_are_well_formed` checks each kind (enter ends at rest, exit starts at rest, attention does both,
-  loops are endless) and the offsets. JS sends `{ type: "keyframes", node, ... }` and `{ type: "motion", nodes,
+  loops are endless) and the offsets. QuickJS sends `{ type: "keyframes", node, ... }` and `{ type: "motion", channels,
   motion, reduced }` composite specs that `nsh-js` `protocol.rs` decodes through `js::animation`
   (`keyframes_composite`, `motion_spec`: a preset's name, channels' keyframes, or WAAPI-style frames placed by index).
+  QuickJS snapshots a motion's initial numbers at creation. A channel gets its native value on the first read or
+  when a composite starts a track on it. Reading one transform scale step also makes its product. Binding the
+  full `motion.style` reads all nine channels and both products, ready for any later `play` without rebinding.
   Reduced motion is decided in the faces (`createMotion`'s `play` reads the environment, Rust's `Motion::play` reads
   `reduce_motion()`; `ignoreReduceMotion` / `play_ignoring_reduce_motion` opt out): a reduced motion is a zero-duration
   `Timing` per channel to where it ends (`keyframe_ends`). `Animated`, `timing` and `keyframes` play as written.
@@ -178,8 +181,10 @@
   `TextColors`); on Android the `TEXT` item carries the text's one color (`uniform_color`) and `TextBox.recolor`
   runs a `ValueAnimator` on the view's transition (reduced motion: animators off, at once).
   Infinite style keyframes on Android views pause while the view, an ancestor, or its window is hidden, and
-  resume from the held position when shown again. Finite keyframes keep their timing, and scroll clipping
-  does not pause a keyframe.
+  resume from the held position when shown again. They pause out of sight too (the view's parent not shown or
+  wholly off screen, as a scroll view clips it: `Mounter.inSight`) at the frame they reached, and play on from it
+  before the frame they come into sight in (`Mounter.heldKeyframes`, the held looks' pre-draw listener): hwui draws a
+  window frame for any view invalidated, seen or not. Finite keyframes keep their timing.
 - **Web**: animated values run in Rust as elsewhere; layout animations, transitions, keyframes and screen transitions
   are Web Animations and CSS made to match the Linux backend (`web.md` "Animation"); a text's color is a CSS
   transition of its element's `color`, which its runs inherit.
@@ -190,7 +195,9 @@
   highest rate; `None` as soon as one runs uncapped; a composite asks for the highest of its steps while it runs),
   `transition::Live::frame_rate` a view's keyframes while they run alone. Platforms that can lower their frame rate
   honor it while nothing else wants frames (macOS: `macos.md` "Frames"; iOS: the graph's display link and Core
-  Animation's keyframes; Android: `Native.tick` skips intermediate `Choreographer` frames without touching views);
+  Animation's keyframes; Android: `Native.tick` skips intermediate `Choreographer` frames without touching views, and
+  a style keyframe animation's `ValueAnimator` sets its view once a period of the animation clock, `Mounter.keyframes`;
+  Windows: the [ticker](windows.md) skips intermediate `WM_NSH_TICK` messages for both kinds of animation);
   the others run at the screen's rate.
 
 ## Page transitions
@@ -198,10 +205,49 @@
 A page comes and goes with its `animation`. `"shared"` is a fade around the page's shared elements (heroes):
 `core/shared.rs` pairs each one keyed in the commit that pushes the page on top with `shared_source` on the page
 below, noted as leaving without leaving, and on the pop that source with the leaving hero, as same-commit pairs
-(`pair_heroes`). The backends only fade the page. The pages hear `onTransitionStart` / `onTransitionEnd` /
-`onGestureCancel` (payload `navigation::transition_payload`) from the backend that runs the motion: `Nav::start` /
-`end` on the desktops, `moveScreens` on the web, `StackBox` on Android, the navigation delegate's `willShow` and its
-coordinator on iOS; a change at once sends start and end together.
+(`pair_heroes`). Every pairing, and the iOS zoom source (`screen_config`), matches the key within one layout root
+and one `sharedScope`: the nearest one around the view, or for a zoom, the page's. The backends only fade the page.
+A pop the platform makes itself (a back gesture or back button) cannot wait for JS, so the core sends each hero page's
+pairs ahead, as `ScreenConfig::hero_links` (by the same rule as its own pop, sent again only when keys, scopes or the
+stack change); the platform moves the heroes along its own transition and tells the engine before the page's
+`Dismiss` (`EngineControl::heroes_returned`), and the core then moves nothing back when the app takes the page out.
+On Android, `StackBox` flies them in a layer above both pages, on the same progress as the pages (the finger, then
+the stack's own animation), and dismisses the page once they land.
+On iOS, the navigation delegate's `willShow` flies them above both pages alongside UIKit's transition (the finger,
+then UIKit's own curve), and the page's `Dismiss` follows once it completes.
+The pages hear `onTransitionStart` / `onTransitionEnd` / `onGestureCancel` (payload `navigation::transition_payload`)
+from the backend that runs the motion: `Nav::start` / `end` on the desktops, `moveScreens` on the web, `StackBox` on
+Android, the navigation delegate's `willShow`, `didShow` and its coordinator on iOS; a change at once sends start and
+end together.
+
+## Shared moves and their content
+
+`sharedResize` says how a shared element's content follows the moving frame. By default (`"layout"`,
+`core/shared_layout.rs`) the core lays a copy of the content out at the size the move starts from, in the commit that
+pairs it, and puts each view's frame at both ends in the same batch as the element's, under its layout animation: the
+backends animate them as they animate any layout animation's frames, and nothing new is asked of them. Texts keep the
+size of their end, and a scroll view moves whole (what it scrolls is not laid out again). The pair's corners go along
+with a style transition, as `sharedBounds`' crossfade does. `"clip"` and `"scale"` keep the content at its end's layout:
+the core sends `MountItem::FrameContent` before the frame it applies to, and each backend clips and scales the children
+in step with the frame animation it already runs (the shared stepper `transition::Live` on the desktops), giving the view
+its own `overflow` back when the move ends or another frame replaces it. The view's own paint (background, border,
+corners, shadow) follows the frame unscaled.
+
+How a `sharedBounds` pair crossfades is decided in the core as well (`core/shared.rs`): which end fades, and where the
+old view is drawn relative to the new one, so that two ends with opaque backgrounds never let the back show through
+halfway. The backends only run the removal fade and style transitions the batch asks for.
+
+A move lifts the element and the views it is in above their siblings (`zIndex`) until it settles. Moves that start
+in one commit are ranked so that two crossing ones never leave one under the other's lifted container: the one
+ending larger goes in front, and one that starts inside another's view and moves on its own goes in front of that one.
+A shared element moving inside another one that moves is carried by it and keeps its place among its siblings. The
+hero links a page sends (`ScreenConfig::hero_links`) are listed in the same order.
+
+Rust components end a pair as JS does: while a view on the page carries a shared element key, a released view
+leaves the tree before what is in it is released (`release_expanded`), so the old end is noted with all it holds;
+with no key, views are released as before. A region's run keeps the views of the same kind the last one made, except
+across a `when`'s flip (or a `catch_error` going between its view and its fallback), which makes a view with a key
+anew (as JS makes each branch), so a pair's two ends can be its two branches; a `dynamic`'s runs keep every view.
 
 ## Pointer-driven motion follows the pointer
 

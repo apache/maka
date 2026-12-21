@@ -18,6 +18,7 @@
  */
 
 import { computed, Text, windowSize, type JSX, type Signal } from 'nsh';
+import { roomInvitation } from './RoomInviteCard';
 import { tr } from './locale';
 import {
   Button,
@@ -39,7 +40,12 @@ export function UserMessageBody(props: {
   menu?(body: JSX.Element): JSX.Element;
   onCollapse?(): void;
 }) {
-  const preview = computed(() => userMessagePreview(props.text(), windowSize().width < 600));
+  const preview = computed(() =>
+    userMessagePreview(
+      props.text().replace(roomInvitation, () => tr('Room invitation')),
+      windowSize().width < 600,
+    ),
+  );
   const expanded = () => props.expanded();
   const label = () => (expanded() ? tr('Collapse message') : tr('Expand message'));
   const previewBody = () => (

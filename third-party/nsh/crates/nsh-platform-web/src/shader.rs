@@ -43,6 +43,11 @@ pub(crate) extern "C" fn nsh_shader_first_frame(id: u32, source_revision: u64) -
     super::send(|app| app.control.shader_first_frame(id, source_revision))
 }
 
+/// Whether a shader layer can be sent to the page yet.
+pub(crate) fn available() -> bool {
+    ENCODE.with(|e| e.get().is_some())
+}
+
 /// [`encode`] when the runtime has shaders; `null` (no layer) otherwise,
 /// which is all a runtime without a compiler can have.
 pub(crate) fn encode_layer(layer: Option<&ShaderLayer>) -> String {
@@ -73,7 +78,7 @@ thread_local! {
 #[cfg(feature = "rust-parts")]
 pub(crate) fn note(item: &nsh_core::MountItem) {
     use nsh_core::MountItem;
-    if ENCODE.with(|e| e.get()).is_some() {
+    if available() {
         return;
     }
     let (key, has_layer) = match item {
@@ -100,7 +105,7 @@ pub(crate) fn note(item: &nsh_core::MountItem) {
 #[cfg(feature = "rust-parts")]
 pub(crate) fn gate_ran() -> Vec<nsh_core::MountItem> {
     REQUESTED.with(|r| r.set(false));
-    if ENCODE.with(|e| e.get()).is_none() {
+    if !available() {
         return Vec::new();
     }
     WAITING.with(|w| w.borrow_mut().drain().map(|(_, item)| item).collect())
@@ -173,6 +178,9 @@ fn encode(layer: Option<&ShaderLayer>) -> String {
     });
     if matches!(layer.role, ShaderRole::Fill | ShaderRole::Effect) && layer.source_revision != 0 {
         encoded["sourceRevision"] = layer.source_revision.to_string().into();
+    }
+    if let Some(hz) = layer.frame_rate {
+        encoded["frameRate"] = hz.into();
     }
     encoded.to_string()
 }

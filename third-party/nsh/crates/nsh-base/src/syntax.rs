@@ -10,7 +10,26 @@
 //! without highlighting again. What maps to nothing keeps the code's own
 //! color (the app's).
 
-use nsh_core::{element::StyleRefinement, prelude::*};
+use std::{cell::RefCell, sync::Arc};
+
+use nsh_core::{
+    element::{StyleRefinement, Tokens},
+    prelude::*,
+};
+
+/// The prefix of the syntax group's tokens: the theme file's
+/// `"syntax": { "keyword": { "color": … } }` is token `syntax-keyword`
+/// ([`crate::theme`]).
+pub(crate) const SYNTAX: &str = "syntax-";
+/// The suffix of a key's `font_style` token: 1 italic, 0 normal.
+pub(crate) const ITALIC: &str = "-italic";
+/// The suffix of a key's `font_weight` token.
+pub(crate) const WEIGHT: &str = "-font-weight";
+
+nsh_core::pooled_thread_local! {
+    /// The tokens' styles for the tokens last read, by [`Token`].
+    static PALETTE: RefCell<Option<(Arc<Tokens>, [StyleRefinement; 12])>> = const { RefCell::new(None) };
+}
 
 #[cfg(all(feature = "highlight", target_arch = "wasm32"))]
 pub(crate) use self::syntect_syntaxes::load_async;
@@ -41,8 +60,10 @@ pub(crate) enum Token {
     Deletion,
     Bold,
     Italic,
-    /// An operator: a keyword when it is a word (Rust's `as`), else
-    /// plain. Settled by its text ([`Token::settle`]).
+    /// An operator that is a word (Rust's `as`, `typeof`): colored as a
+    /// keyword unless the theme's `syntax.operator` sets its own. One that
+    /// is a symbol (`=`) is plain, no token ([`Token::settle`]), so code
+    /// is not split into more spans for it.
     Operator,
     /// A grammar's plain `storage.type`, which some give declarations
     /// and types alike (Rust's `let` and `f32`). Settled by its text.
@@ -51,22 +72,121 @@ pub(crate) enum Token {
 
 #[cfg_attr(not(feature = "highlight"), allow(dead_code))]
 impl Token {
-    /// Allsum's reading palette (its `--hl-*` tokens), light and dark.
+    /// The style of the token: the theme's `syntax` group
+    /// ([`crate::theme`], GPUI Kit's `SyntaxColors` keys) where it sets the
+    /// token's key, else Allsum's reading palette ([`Token::built_in`]).
+    /// Reading it subscribes to the theme, as [`nsh_core::element::tokens`]
+    /// does; outside an engine (a unit test) it is the built-in palette.
     pub(crate) fn style(self) -> StyleRefinement {
-        let s = StyleRefinement::default();
+        if nsh_core::element::try_os().is_none() {
+            return self.built_in();
+        }
+        let tokens = nsh_core::element::tokens();
+        PALETTE.with_borrow_mut(|palette| match palette {
+            Some((of, styles)) if Arc::ptr_eq(of, &tokens) => styles[self as usize].clone(),
+            _ => {
+                let styles = Self::ALL.map(|t| t.themed(&tokens));
+                let style = styles[self as usize].clone();
+                *palette = Some((tokens, styles));
+                style
+            }
+        })
+    }
+
+    const ALL: [Token; 12] = [
+        Self::Comment,
+        Self::Keyword,
+        Self::String,
+        Self::Number,
+        Self::Title,
+        Self::Attr,
+        Self::Built,
+        Self::Deletion,
+        Self::Bold,
+        Self::Italic,
+        Self::Operator,
+        Self::Storage,
+    ];
+
+    /// The key of the token in the theme's `syntax` group (GPUI Kit's
+    /// `SyntaxColors` names). A diff's removed lines keep the built-in
+    /// color; bold and italic text has no color.
+    pub(crate) fn syntax_key(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Comment => "comment",
+            Self::Keyword | Self::Storage => "keyword",
+            Self::String => "string",
+            Self::Number => "number",
+            Self::Title => "title",
+            Self::Attr => "attribute",
+            Self::Built => "type",
+            Self::Operator => "operator",
+            Self::Deletion | Self::Bold | Self::Italic => return None,
+        })
+    }
+
+    /// The token's style in `tokens`: what the theme's `syntax` group
+    /// sets for its key, the built-in style for what it leaves out.
+    fn themed(self, tokens: &Tokens) -> StyleRefinement {
+        let Some(key) = self.syntax_key() else {
+            return self.built_in();
+        };
+        // A word operator takes what the theme sets for keywords when it
+        // sets nothing for operators.
+        let keys: &[&str] = match self {
+            Self::Operator => &[key, "keyword"],
+            _ => &[key],
+        };
+        let color = |suffix: &str| {
+            keys.iter()
+                .find_map(|k| tokens.color(&format!("{SYNTAX}{k}{suffix}")))
+        };
+        let number = |suffix: &str| {
+            keys.iter()
+                .find_map(|k| tokens.number(&format!("{SYNTAX}{k}{suffix}")))
+        };
+        let color = color("").or(self.built_in_color());
+        let italic = number(ITALIC).map_or(self == Self::Comment, |n| n != 0.0);
+        let weight = number(WEIGHT);
+        let mut s = StyleRefinement::default();
+        if let Some(c) = color {
+            s = s.text_color(c);
+        }
+        if italic {
+            s = s.italic();
+        }
+        if let Some(w) = weight {
+            s = s.font_weight(FontWeight(w.clamp(1.0, 1000.0) as u16));
+        }
+        s
+    }
+
+    /// The built-in color of the token, light and dark.
+    fn built_in_color(self) -> Option<AdaptiveColor> {
         let color = AdaptiveColor::rgb;
+        Some(match self {
+            Self::Comment => color(0x6e7781, 0x7d7a72),
+            Self::Keyword | Self::Operator => color(0x8250df, 0xc4a7ff),
+            Self::String => color(0x116329, 0x9fd68a),
+            Self::Number => color(0x953800, 0xf5b27a),
+            Self::Title => color(0x0550ae, 0x82b8ff),
+            Self::Attr => color(0x7d4e00, 0xf0c674),
+            Self::Built => color(0x0a7285, 0x6fd3d8),
+            Self::Deletion => color(0xcf222e, 0xf87171),
+            Self::Bold | Self::Italic | Self::Storage => return None,
+        })
+    }
+
+    /// Allsum's reading palette (its `--hl-*` tokens), light and dark.
+    pub(crate) fn built_in(self) -> StyleRefinement {
+        let mut s = StyleRefinement::default();
+        if let Some(c) = self.built_in_color() {
+            s = s.text_color(c);
+        }
         match self {
-            Self::Comment => s.text_color(color(0x6e7781, 0x7d7a72)).italic(),
-            Self::Keyword => s.text_color(color(0x8250df, 0xc4a7ff)),
-            Self::String => s.text_color(color(0x116329, 0x9fd68a)),
-            Self::Number => s.text_color(color(0x953800, 0xf5b27a)),
-            Self::Title => s.text_color(color(0x0550ae, 0x82b8ff)),
-            Self::Attr => s.text_color(color(0x7d4e00, 0xf0c674)),
-            Self::Built => s.text_color(color(0x0a7285, 0x6fd3d8)),
-            Self::Deletion => s.text_color(color(0xcf222e, 0xf87171)),
+            Self::Comment | Self::Italic => s.italic(),
             Self::Bold => s.font_weight(FontWeight::BOLD),
-            Self::Italic => s.italic(),
-            Self::Operator | Self::Storage => s,
+            _ => s,
         }
     }
 
@@ -102,7 +222,7 @@ impl Token {
             Self::Operator => text
                 .chars()
                 .all(|c| c.is_ascii_alphabetic())
-                .then_some(Self::Keyword),
+                .then_some(Self::Operator),
             Self::Storage if DECLARING.contains(&text) => Some(Self::Keyword),
             Self::Storage => Some(Self::Built),
             token => Some(token),
@@ -148,7 +268,7 @@ mod syntect_syntaxes {
     /// web): once per process, on a blocking thread where the caller can.
     static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
 
-    thread_local! {
+    nsh_core::pooled_thread_local! {
         /// The token of each scope met (building a scope's name is slow).
         static TOKENS: RefCell<HashMap<Scope, Option<Token>>> = RefCell::default();
     }
@@ -404,4 +524,96 @@ pub(crate) fn warn_no_highlight() {
             "code is shown unhighlighted: nsh-base was built without the feature `highlight`"
         )
     });
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use nsh_core::{element::StyleRefinement, prelude::*};
+
+    use super::Token;
+
+    fn tokens(json: &str) -> nsh_core::element::Tokens {
+        let (tokens, ignored) = crate::theme::read_tokens(Some(json)).unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+        tokens
+    }
+
+    #[test]
+    fn the_syntax_group_colors_its_keys_and_leaves_the_rest_built_in() {
+        let t = tokens(
+            r##"{ "cssVars": {
+                "light": { "syntax": {
+                    "keyword": { "color": "#d73a49" },
+                    "comment": { "color": "#6a737d", "font_style": "normal" },
+                    "title": { "font_weight": 600 }
+                } },
+                "dark": { "syntax": { "keyword": { "color": "#ff7b72" } } }
+            } }"##,
+        );
+        let s = StyleRefinement::default();
+        let keyword = s.clone().text_color(AdaptiveColor::rgb(0xd73a49, 0xff7b72));
+        assert_eq!(Token::Keyword.themed(&t), keyword);
+        // Storage words and operators are keywords in GPUI Kit's names.
+        assert_eq!(Token::Storage.themed(&t), keyword);
+        // A word operator follows keywords while `operator` is unset.
+        assert_eq!(Token::Operator.themed(&t), keyword);
+        assert_eq!(
+            Token::Comment.themed(&t),
+            s.clone().text_color(AdaptiveColor::rgb(0x6a737d, 0x6a737d))
+        );
+        // Only the weight is set: the color stays the built-in one.
+        assert_eq!(
+            Token::Title.themed(&t),
+            s.clone()
+                .text_color(AdaptiveColor::rgb(0x0550ae, 0x82b8ff))
+                .font_weight(FontWeight(600))
+        );
+        for token in [
+            Token::String,
+            Token::Number,
+            Token::Attr,
+            Token::Built,
+            Token::Deletion,
+        ] {
+            assert_eq!(token.themed(&t), token.built_in(), "{token:?}");
+        }
+    }
+
+    #[test]
+    fn a_word_operator_takes_the_operator_key_over_the_keyword_one() {
+        let t = tokens(
+            r##"{ "cssVars": { "theme": { "syntax": {
+                "keyword": { "color": "#d73a49" },
+                "operator": { "color": "#005cc5", "font_style": "italic" }
+            } } } }"##,
+        );
+        assert_eq!(
+            Token::Operator.themed(&t),
+            StyleRefinement::default()
+                .text_color(AdaptiveColor::rgb(0x005cc5, 0x005cc5))
+                .italic()
+        );
+    }
+
+    #[test]
+    fn without_a_syntax_group_every_token_is_built_in() {
+        let t = crate::theme::read_tokens(None).unwrap().0;
+        for token in Token::ALL {
+            assert_eq!(token.themed(&t), token.built_in(), "{token:?}");
+        }
+    }
+
+    #[test]
+    fn what_the_syntax_group_cannot_read_is_left_out() {
+        let (t, ignored) = crate::theme::read_tokens(Some(
+            r#"{ "cssVars": { "light": { "syntax": {
+                "tag": { "color": "red" },
+                "string": { "color": "red", "font_style": "oblique" }
+            } } } }"#,
+        ))
+        .unwrap();
+        assert_eq!(ignored.len(), 2, "{ignored:?}");
+        assert!(t.color("syntax-string").is_some());
+        assert!(t.color("syntax-tag").is_none());
+    }
 }

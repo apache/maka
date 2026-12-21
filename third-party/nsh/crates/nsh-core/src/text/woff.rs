@@ -16,7 +16,7 @@ const LINKED: Option<Decode> = Some(decode);
 #[cfg(feature = "woff-gate")]
 const LINKED: Option<Decode> = None;
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The decoder this runtime has ([`LINKED`], or what [`set_decoder`] set).
     static DECODER: Cell<Option<Decode>> = const { Cell::new(LINKED) };
     /// What asks the platform for the decoder ([`set_requester`]).

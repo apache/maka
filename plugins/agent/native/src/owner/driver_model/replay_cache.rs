@@ -361,7 +361,7 @@ pub(super) fn peek_session_prefix_stats(session_id: &str) -> PrefixReuseStats {
 }
 
 #[cfg(test)]
-pub(super) fn take_session_prefix_stats(session_id: &str) -> PrefixReuseStats {
+pub(in crate::owner) fn take_session_prefix_stats(session_id: &str) -> PrefixReuseStats {
     session_prefix_stats_store()
         .lock()
         .unwrap()

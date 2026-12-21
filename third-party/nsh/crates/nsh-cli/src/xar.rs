@@ -16,12 +16,43 @@ const MAX_SIZE: u64 = 16 * 1024 * 1024;
 
 /// Where a file's bytes are in the heap, and how they are encoded (a
 /// file without an `<encoding>` is stored as it is).
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, PartialEq)]
 struct Entry {
     offset: u64,
     length: u64,
     size: u64,
     compressed: bool,
+}
+
+/// Unvalidated `<data>` fields collected for a top-level `<file>` entry until
+/// its `<name>` matches the requested file.
+#[derive(Default)]
+struct RawEntry {
+    offset: Option<String>,
+    length: Option<String>,
+    size: Option<String>,
+    encoding: Option<String>,
+}
+
+impl RawEntry {
+    fn into_entry(self, name: &str) -> anyhow::Result<Entry> {
+        let compressed = match self.encoding.as_deref() {
+            None | Some("application/octet-stream") => false,
+            Some("application/x-gzip") => true,
+            Some(other) => bail!("unsupported xar encoding {other}"),
+        };
+        let parse = |raw: Option<String>, field: &str| -> anyhow::Result<u64> {
+            let raw = raw.with_context(|| format!("xar entry {name} is missing <{field}>"))?;
+            raw.parse::<u64>()
+                .with_context(|| format!("invalid xar <{field}> for {name}"))
+        };
+        Ok(Entry {
+            offset: parse(self.offset, "offset")?,
+            length: parse(self.length, "length")?,
+            size: parse(self.size, "size")?,
+            compressed,
+        })
+    }
 }
 
 /// The contents of top-level file `name` of the xar archive `file`.
@@ -78,8 +109,8 @@ fn find(toc: &str, name: &str) -> anyhow::Result<Option<Entry>> {
     let mut reader = quick_xml::Reader::from_str(toc);
     // The open elements, so that only `xar/toc/file` entries count.
     let mut path: Vec<String> = Vec::new();
-    let mut current: Option<(String, Entry)> = None;
-    let mut found = None;
+    let mut current: Option<(String, RawEntry)> = None;
+    let mut found: Option<RawEntry> = None;
     let mut text = String::new();
     loop {
         match reader
@@ -89,8 +120,8 @@ fn find(toc: &str, name: &str) -> anyhow::Result<Option<Entry>> {
             Event::Start(e) => {
                 let tag = e.name().as_ref().to_owned();
                 encoding(&e, &path, current.as_mut())?;
-                if tag == "file" && path.len() == 2 {
-                    current = Some((String::new(), Entry::default()));
+                if tag == "file" && path == ["xar", "toc"] {
+                    current = Some((String::new(), RawEntry::default()));
                 }
                 path.push(tag);
                 text.clear();
@@ -101,15 +132,14 @@ fn find(toc: &str, name: &str) -> anyhow::Result<Option<Entry>> {
                 let tag = path.pop().unwrap_or_default();
                 let depth = path.len();
                 if let Some((file_name, entry)) = current.as_mut() {
-                    let value = || text.trim().parse::<u64>();
                     // The file's own name and its `<data>`'s fields, not an
                     // extended attribute's (`<ea>`), which has the same.
                     let in_data = depth == 4 && path[3] == "data";
                     match (depth, tag.as_str()) {
                         (3, "name") => *file_name = text.trim().to_owned(),
-                        (4, "offset") if in_data => entry.offset = value()?,
-                        (4, "length") if in_data => entry.length = value()?,
-                        (4, "size") if in_data => entry.size = value()?,
+                        (4, "offset") if in_data => entry.offset = Some(text.trim().to_owned()),
+                        (4, "length") if in_data => entry.length = Some(text.trim().to_owned()),
+                        (4, "size") if in_data => entry.size = Some(text.trim().to_owned()),
                         _ => {}
                     }
                 }
@@ -126,15 +156,16 @@ fn find(toc: &str, name: &str) -> anyhow::Result<Option<Entry>> {
             _ => {}
         }
     }
-    Ok(found)
+    found.map(|entry| entry.into_entry(name)).transpose()
 }
 
-/// Reads `<encoding style="…">` of the top-level file's `<data>` (open
-/// elements `path`) into the entry being read.
+/// Records `<encoding style="…">` of the top-level file's `<data>` (open
+/// elements `path`) on the entry being read, deferring validation until
+/// the entry matches the requested file.
 fn encoding(
     element: &quick_xml::events::BytesStart<'_>,
     path: &[String],
-    current: Option<&mut (String, Entry)>,
+    current: Option<&mut (String, RawEntry)>,
 ) -> anyhow::Result<()> {
     if element.name().as_ref() != "encoding" || path.len() != 4 || path[3] != "data" {
         return Ok(());
@@ -143,11 +174,7 @@ fn encoding(
         return Ok(());
     };
     let style = style.normalized_value(quick_xml::XmlVersion::Implicit1_0)?;
-    entry.compressed = match style.as_ref() {
-        "application/x-gzip" => true,
-        "application/octet-stream" => false,
-        other => bail!("unsupported xar encoding {other}"),
-    };
+    entry.encoding = Some(style.into_owned());
     Ok(())
 }
 
@@ -163,6 +190,20 @@ mod tests {
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(bytes).unwrap();
         encoder.finish().unwrap()
+    }
+
+    fn archive_with_toc(toc: &str, heap: &[u8]) -> Vec<u8> {
+        let toc = zlib(toc.as_bytes());
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&28u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&(toc.len() as u64).to_be_bytes());
+        out.extend_from_slice(&(10_000u64).to_be_bytes());
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&toc);
+        out.extend_from_slice(heap);
+        out
     }
 
     /// A xar archive as `productbuild` lays one out: a package directory
@@ -188,19 +229,11 @@ mod tests {
             distribution.len(),
             stored.len()
         );
-        let toc = zlib(toc.as_bytes());
-        let mut out = Vec::new();
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&28u16.to_be_bytes());
-        out.extend_from_slice(&1u16.to_be_bytes());
-        out.extend_from_slice(&(toc.len() as u64).to_be_bytes());
-        out.extend_from_slice(&(10_000u64).to_be_bytes());
-        out.extend_from_slice(&1u32.to_be_bytes());
-        out.extend_from_slice(&toc);
-        out.extend_from_slice(&[0u8; 20]); // the checksum
-        out.extend_from_slice(nested);
-        out.extend_from_slice(&stored);
-        out
+        let mut heap = Vec::new();
+        heap.extend_from_slice(&[0u8; 20]); // the checksum
+        heap.extend_from_slice(nested);
+        heap.extend_from_slice(&stored);
+        archive_with_toc(&toc, &heap)
     }
 
     #[test]
@@ -216,5 +249,148 @@ mod tests {
         let bytes = archive(b"x");
         let error = read_file(&mut Cursor::new(bytes), "PackageInfo").unwrap_err();
         assert_eq!(error.to_string(), "the archive has no file PackageInfo");
+    }
+
+    #[test]
+    fn ignores_unrelated_entries_with_unsupported_encodings_or_invalid_numbers() {
+        let distribution = b"<installer-gui-script/>";
+        let stored = zlib(distribution);
+        let toc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<xar><toc><checksum style="sha1"><offset>0</offset><size>20</size></checksum>
+<file id="1">
+ <data>
+  <encoding style="application/x-bzip2"/>
+  <offset>not-a-number</offset><length>bad</length><size>-1</size>
+ </data>
+ <name>Payload.bz2</name>
+</file>
+<file id="2">
+ <name>Extra.lzma</name>
+ <data>
+  <encoding style="application/x-lzma"></encoding>
+  <offset>99999999999999999999999999999</offset>
+ </data>
+</file>
+<file id="3">
+ <type>directory</type>
+ <file id="4">
+  <name>Distribution</name>
+  <data><encoding style="application/x-bzip2"/><offset>bad</offset><length>bad</length><size>bad</size></data>
+ </file>
+ <name>app.pkg</name>
+</file>
+<file id="5">
+ <data>
+  <encoding style="application/x-gzip"/>
+  <offset>20</offset><length>{}</length><size>{}</size>
+ </data>
+ <name>Distribution</name>
+</file>
+</toc></xar>"#,
+            stored.len(),
+            distribution.len(),
+        );
+        let mut heap = vec![0u8; 20];
+        heap.extend_from_slice(&stored);
+        let bytes = archive_with_toc(&toc, &heap);
+
+        let read = read_file(&mut Cursor::new(bytes), "Distribution").unwrap();
+        assert_eq!(read, distribution);
+    }
+
+    #[test]
+    fn rejects_requested_file_with_unsupported_encoding() {
+        for encoding_tag in [
+            r#"<encoding style="application/x-bzip2"/>"#,
+            r#"<encoding style="application/x-bzip2"></encoding>"#,
+        ] {
+            let toc = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<xar><toc>
+<file id="1">
+ <name>Distribution</name>
+ <data>{encoding_tag}<offset>0</offset><length>1</length><size>1</size></data>
+</file>
+</toc></xar>"#
+            );
+            let bytes = archive_with_toc(&toc, b"x");
+            let error = read_file(&mut Cursor::new(bytes), "Distribution").unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "unsupported xar encoding application/x-bzip2"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_requested_file_with_malformed_or_missing_numeric_fields() {
+        let cases = [
+            // Malformed offset / length / size
+            "<offset>bad</offset><length>1</length><size>1</size>",
+            "<offset>0</offset><length>bad</length><size>1</size>",
+            "<offset>0</offset><length>1</length><size>bad</size>",
+            // Missing offset / length / size
+            "<length>1</length><size>1</size>",
+            "<offset>0</offset><size>1</size>",
+            "<offset>0</offset><length>1</length>",
+        ];
+        for data_body in cases {
+            let toc = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<xar><toc>
+<file id="1">
+ <name>Distribution</name>
+ <data><encoding style="application/octet-stream"/>{data_body}</data>
+</file>
+</toc></xar>"#
+            );
+            let bytes = archive_with_toc(&toc, b"x");
+            assert!(
+                read_file(&mut Cursor::new(bytes), "Distribution").is_err(),
+                "expected error for data body: {data_body}"
+            );
+        }
+
+        // Directory entry has no `<data>` at all.
+        let bytes = archive(b"x");
+        assert!(read_file(&mut Cursor::new(bytes), "app.pkg").is_err());
+    }
+
+    #[test]
+    fn nested_file_does_not_override_outer_entry_or_match_top_level() {
+        let toc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xar><toc>
+<file id="1">
+ <name>app.pkg</name>
+ <type>directory</type>
+ <file id="2">
+  <name>Distribution</name>
+  <data><encoding style="application/octet-stream"/><offset>0</offset><length>1</length><size>1</size></data>
+ </file>
+</file>
+</toc></xar>"#;
+        let bytes = archive_with_toc(toc, b"x");
+        let error = read_file(&mut Cursor::new(bytes), "Distribution").unwrap_err();
+        assert_eq!(error.to_string(), "the archive has no file Distribution");
+
+        // A nested `<file>` cannot overwrite the outer top-level entry's name
+        // or `<data>` fields, and entries without `<encoding>` read raw bytes.
+        let toc = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xar><toc>
+<file id="1">
+ <name>Distribution</name>
+ <data><offset>0</offset><length>5</length><size>5</size></data>
+ <file id="2">
+  <name>Other</name>
+  <data><encoding style="application/x-bzip2"/><offset>99</offset><length>99</length><size>99</size></data>
+ </file>
+</file>
+</toc></xar>"#;
+        let bytes = archive_with_toc(toc, b"plain");
+        assert_eq!(
+            read_file(&mut Cursor::new(bytes), "Distribution").unwrap(),
+            b"plain"
+        );
     }
 }

@@ -121,6 +121,7 @@ mod tests {
                 tools: None,
                 limits: None,
                 selection: ModelSelection {
+                    host_root_id: None,
                     connection_id: "provider".into(),
                     model_id: label.into(),
                     service_tier: None,

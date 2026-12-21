@@ -3,7 +3,9 @@
 // `navigationController:willShowViewController:` sees, which differs for an
 // animated `setViewControllers` (a pop by code), a change without UIKit's
 // animation (fade, shared: no transition coordinator) and a swipe the user
-// lets go (UIKit calls it again, cancelled).
+// lets go (UIKit calls it again, cancelled). A pop the user makes (the back
+// button, a swipe carried through) ends before the page is dismissed: the app
+// removes the page then, and an end after that would reach no page.
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 
@@ -50,29 +52,46 @@ test("a fade page popped before its motion is over hears its first end before th
   expect(app.shows("text:root:")).toBe(true);
 });
 
+// The push's own start and end come first: a gesture does not clear the log.
+const pushed = "detail:start:false,end:false";
+
 test("a back swipe let go short of halfway tells only its cancel", async () => {
   const app = await open("./Transition.tsx");
   await push(app, "default");
   await app.wait(800);
   await app.dragAndHold("id:edge", { x: 60, y: 0 });
   try {
-    await app.waitFor("text:detail:start:false,end:false,start:true");
+    await app.waitFor(`text:${pushed},start:true`);
   } finally {
     await app.drop();
   }
-  await app.waitFor("text:detail:start:false,end:false,start:true,cancel:true");
+  await app.waitFor(`text:${pushed},start:true,cancel:true`);
   await app.wait(800);
-  expect(app.shows("text:detail:start:false,end:false,start:true,cancel:true")).toBe(true);
+  expect(app.shows(`text:${pushed},start:true,cancel:true`)).toBe(true);
   expect(app.shows("text:depth:2")).toBe(true);
   expect(app.shows("text:root:")).toBe(true);
 });
 
-test("a back swipe carried through tells the page that leaves", async () => {
+test("a back swipe carried through ends the page that leaves before it is dismissed", async () => {
   const app = await open("./Transition.tsx");
   await push(app, "default");
   await app.wait(800);
   await app.drag("id:edge", { x: 300, y: 0 });
   await app.waitFor("text:depth:1");
-  await app.waitFor("text:detail:start:false,end:false,start:true,end:true");
+  await app.waitFor(`text:${pushed},start:true,end:true,dismiss`);
+  await app.wait(800);
+  expect(app.shows(`text:${pushed},start:true,end:true,dismiss`)).toBe(true);
+  expect(app.shows("text:root:")).toBe(true);
+});
+
+test("the back button ends the page that leaves before it is dismissed", async () => {
+  const app = await open("./Transition.tsx");
+  await push(app, "default");
+  await app.wait(800);
+  await app.back();
+  await app.waitFor("text:depth:1");
+  await app.waitFor(`text:${pushed},start:true,end:true,dismiss`);
+  await app.wait(800);
+  expect(app.shows(`text:${pushed},start:true,end:true,dismiss`)).toBe(true);
   expect(app.shows("text:root:")).toBe(true);
 });

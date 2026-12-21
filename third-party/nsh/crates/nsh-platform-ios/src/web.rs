@@ -559,6 +559,13 @@ impl WebHost {
             let Some(web) = web else { return };
             let _: () = msg_send![&web, setNavigationDelegate: &**handler];
             let _: () = msg_send![&web, setUIDelegate: &**handler];
+            // Safari's Web Inspector reaches the page in development hosts
+            // only, never in packaged apps (iOS 16.4 on; earlier systems
+            // have no switch).
+            let responds: bool = msg_send![&web, respondsToSelector: objc2::sel!(setInspectable:)];
+            if responds {
+                let _: () = msg_send![&web, setInspectable: Bool::new(cfg!(feature = "dev"))];
+            }
             let ui: &UIView = &*(Retained::as_ptr(&web) as *const UIView);
             ui.setAutoresizingMask(
                 UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,

@@ -233,12 +233,16 @@ mod tests {
             "export interface WindowsBackdrop {\n  material: WindowsBackdropMaterial;\n}"
         ));
         assert!(elements.contains("export type WindowsBackdropMaterial = \"blur\";"));
+        assert!(elements.contains(
+            "export type AuxClickEvent = Pick<MouseEvent, \"position\" | \"pagePosition\" | \"modifiers\"> &\n  ({ button: Exclude<MouseButton, \"left\"> } | { button: \"other\"; nativeButton: number });"
+        ));
         for (interface, prop) in [
             ("HostProps", "  onPress?: (e: PressEvent) => void;"),
             ("HostProps", "  onLongPress?: (e: PressEvent) => void;"),
             ("HostProps", "  onPressDown?: (e: PressEvent) => void;"),
             ("HostProps", "  onPressUp?: (e: PressEvent) => void;"),
             ("HostProps", "  onMouseUp?: (e: MouseEvent) => void;"),
+            ("HostProps", "  onAuxClick?: (e: AuxClickEvent) => void;"),
             ("HostProps", "  onLayout?: (e: { bounds: Bounds }) => void;"),
             ("AndroidHostProps", "  elevation?: number;"),
             ("IOSHostProps", "  backdropMaterial?: BackdropMaterial;"),
@@ -299,6 +303,9 @@ mod tests {
             ("IOSDialogHostProps", "  zoomTransition?: string;"),
             ("NavPageHostProps", "  headerBackTitle?: string;"),
             ("NavPageHostProps", "  popOnBack?: boolean;"),
+            ("HostProps", "  sharedScope?: string;"),
+            // A page's scope is its heroes' and its zoom's.
+            ("NavPageHostProps", "  sharedScope?: string;"),
             (
                 "DesktopWebViewHostProps",
                 "  allowsBackForwardNavigationGestures?: boolean;",
@@ -353,6 +360,33 @@ mod tests {
             "placeholderTextColor?",
         ] {
             assert!(!elements.contains(internal), "{internal}");
+        }
+    }
+
+    /// `MacOsViewProps` and `WindowsViewProps` (`popupMacos`, `popupWindows`
+    /// of `nsh/base`'s popups) are typed as the views' `MacOSProps` and
+    /// `WindowsProps` and pass on the keys those take: `backdrop`, the one
+    /// each takes. A new macOS or Windows view prop is a field of theirs too,
+    /// decoded in `element/host.rs` and bound in `nsh-base`'s
+    /// `PopupPlatform`, or a popup would take it and drop it.
+    #[test]
+    fn platform_view_props_cover_the_platforms_host_props() {
+        let elements = super::host::declarations();
+        for (interface, only) in [
+            ("MacOSHostProps", "backdrop?: MacOsBackdrop;"),
+            ("WindowsHostProps", "backdrop?: WindowsBackdrop;"),
+        ] {
+            let start = elements
+                .find(&format!("export interface {interface} {{\n"))
+                .unwrap_or_else(|| panic!("{interface} is declared"));
+            let body = &elements[start..];
+            let body = &body[body.find('{').unwrap() + 1..body.find("\n}").unwrap()];
+            let keys: Vec<&str> = body
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("/*") && !l.starts_with('*'))
+                .collect();
+            assert_eq!(keys, [only], "{interface}");
         }
     }
 

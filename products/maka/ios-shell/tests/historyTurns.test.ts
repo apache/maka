@@ -72,3 +72,14 @@ test('final prose before a citation opens the turn caption with executor duratio
   assert.equal(details.usage?.output_tokens, 14);
   assert.equal(details.rate, 0.25);
 });
+
+test('folded work on a prompt keeps a subsequent failure out of the reply text', () => {
+  const prompt = row('prompt', '1', 'user');
+  Object.assign(prompt.first, { foldedWork: {} });
+  const failure = row('failed', '1', 'failure');
+  const turns = groupHistoryTurns([prompt, failure]);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[1].folded, prompt.first);
+  assert.deepEqual(turns[1].failures, [failure]);
+  assert.deepEqual(turns[1].bodies, []);
+});

@@ -78,9 +78,17 @@ export function createComputerPermissionSetup(
     update({ status });
     if (status.outcome) stop();
   };
+  let fastChecks = 0;
   const poll = () => {
     stop();
-    if (pending()) stop = schedule(() => void refresh(), 1500);
+    if (!pending()) return;
+    stop = schedule(
+      () => {
+        if (fastChecks > 0) fastChecks--;
+        void refresh();
+      },
+      fastChecks > 0 ? 500 : 1500,
+    );
   };
   const refresh = async () => {
     if (!pending() || reading) return;
@@ -122,13 +130,14 @@ export function createComputerPermissionSetup(
     update({
       operation: 'requesting',
       active: grant,
-      attempted: [...state.attempted, grant],
       error: null,
     });
     try {
       const status = await client.request(grant);
       accept(status);
       if (!pending() || cancelRequested) return;
+      update({ attempted: [...state.attempted, grant] });
+      fastChecks = 4;
       if (
         !status.grants.some((entry) => entry.grant === grant && entry.effective) &&
         state.actions.includes(grant)
@@ -155,6 +164,10 @@ export function createComputerPermissionSetup(
     update({ operation: 'opening', error: null });
     try {
       await client.action(action);
+      if (action === state.active) {
+        fastChecks = 4;
+        poll();
+      }
     } catch (error) {
       if (pending()) update({ error });
     } finally {

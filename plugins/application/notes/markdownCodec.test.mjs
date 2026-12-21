@@ -32,6 +32,7 @@ import {
   formatTimestamp,
   hydrateLiveBlocks,
   joinFrontmatter,
+  normalizeVideoSrcInput,
   parseFrontmatterMeta,
   preprocessDisplayMathMarkdown,
   serializeDocToMarkdown,
@@ -872,4 +873,46 @@ test('H1-H6 headings round-trip and appear in outline with exact levels', () => 
     md,
     '# Level 1\n\n## Level 2\n\n### Level 3\n\n#### Level 4\n\n##### Level 5\n\n###### Level 6\n',
   );
+});
+
+test('normalizeVideoSrcInput converts Windows, verbatim, UNC, Explorer-quoted, and POSIX local paths into file URLs', () => {
+  assert.equal(
+    normalizeVideoSrcInput('C:\\Users\\alice\\Videos\\demo.mp4'),
+    'file:///C:/Users/alice/Videos/demo.mp4',
+  );
+  assert.equal(
+    normalizeVideoSrcInput('"C:\\Users\\alice\\My Videos\\clip [1]#?.mp4"'),
+    'file:///C:/Users/alice/My%20Videos/clip%20%5B1%5D%23%3F.mp4',
+  );
+  assert.equal(
+    normalizeVideoSrcInput('\\\\?\\C:\\Users\\alice\\demo.mp4'),
+    'file:///C:/Users/alice/demo.mp4',
+  );
+  assert.equal(
+    normalizeVideoSrcInput('\\\\?\\UNC\\server\\share\\My Videos\\demo.mp4'),
+    'file://server/share/My%20Videos/demo.mp4',
+  );
+  assert.equal(
+    normalizeVideoSrcInput('C:/Users/alice/demo.mp4'),
+    'file:///C:/Users/alice/demo.mp4',
+  );
+  assert.equal(
+    normalizeVideoSrcInput('\\\\server\\share\\My Videos\\demo.mp4'),
+    'file://server/share/My%20Videos/demo.mp4',
+  );
+  assert.equal(
+    normalizeVideoSrcInput('/Users/alice/My Videos/demo [1].mp4'),
+    'file:///Users/alice/My%20Videos/demo%20%5B1%5D.mp4',
+  );
+  assert.equal(normalizeVideoSrcInput('//cdn.example.com/demo.mp4'), '//cdn.example.com/demo.mp4');
+  assert.equal(
+    normalizeVideoSrcInput('file:///C:/Users/alice/demo.mp4'),
+    'file:///C:/Users/alice/demo.mp4',
+  );
+  assert.equal(
+    normalizeVideoSrcInput('https://example.com/demo.mp4?t=10'),
+    'https://example.com/demo.mp4?t=10',
+  );
+  assert.equal(normalizeVideoSrcInput('note-asset://abc123.mp4'), 'note-asset://abc123.mp4');
+  assert.equal(normalizeVideoSrcInput('   '), '');
 });

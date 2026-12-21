@@ -6,7 +6,7 @@ use rquickjs::{
     module::{Declarations, Exports, ModuleDef},
 };
 #[cfg(not(target_arch = "wasm32"))]
-use rquickjs::{Coerced, IntoJs, function::Opt};
+use rquickjs::{Coerced, function::Opt};
 
 fn domain_to_ascii(domain: &str) -> String {
     url::quirks::domain_to_ascii(domain)
@@ -17,6 +17,7 @@ fn domain_to_unicode(domain: &str) -> String {
 
 #[cfg(any(target_arch = "wasm32", test))]
 mod browser;
+mod file_path;
 #[cfg(target_arch = "wasm32")]
 use browser::{file_url_to_path, format, url_to_http_options};
 
@@ -79,7 +80,8 @@ fn path_to_file_url<'js>(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn file_url_to_path<'js>(cx: Ctx<'js>, input: Coerced<String>) -> Result<String> {
-    quickjs_jit_stdlib::url::file_url_to_path(cx.clone(), input.0.into_js(&cx)?)
+    file_path::file_url_to_path(&input.0, cfg!(windows))
+        .map_err(|error| rquickjs::Exception::throw_type(&cx, error))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

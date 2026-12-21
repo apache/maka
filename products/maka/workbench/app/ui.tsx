@@ -464,6 +464,10 @@ export const composerToolbarControlStyle = () =>
         paddingHorizontal: 6,
         paddingVertical: 0,
       } as const);
+/** Leading icon/mark/chevron slot width shared by desktop stream rows. */
+export const DISCLOSURE_LEADING_SLOT = 16;
+/** Gap between the leading slot and label lane on desktop stream rows. */
+export const DISCLOSURE_GAP = 8;
 /**
  * Horizontal padding of the disclosure rows in a turn (status, process group,
  * thinking, tool). The desktop gives them one value so their chevrons and
@@ -476,7 +480,7 @@ export const disclosureInset = (terminal: number) => (platform.idiom === 'termin
  * cell layout.
  */
 export const disclosureContentInset = (terminal: number) =>
-  platform.idiom === 'terminal' ? terminal : 24;
+  platform.idiom === 'terminal' ? terminal : DISCLOSURE_LEADING_SLOT + DISCLOSURE_GAP;
 /**
  * A switch or action row among labelled text fields. On the desktop it gets the
  * fields' box, so its inset text lines up with the text typed in them.
@@ -839,6 +843,8 @@ export function ActionButton(props: {
   ref?: (node: ViewRef) => void;
   label: string;
   accessibilityLabel?: string;
+  onPressDown?: () => void;
+  onPressUp?: () => void;
   onPress(): void;
   disabled?: boolean;
   selected?: boolean;
@@ -878,6 +884,8 @@ export function ActionButton(props: {
       }
       disabled={props.disabled}
       selected={props.selected}
+      onPressDown={props.onPressDown}
+      onPressUp={props.onPressUp}
       onPress={props.onPress}
       style={{
         ...controlStyle(),
@@ -1024,6 +1032,8 @@ export function Disclosure(props: {
   reserveChevron?: boolean;
   /** On the desktop, what the row is, in place of the chevron. */
   icon?: Parameters<typeof Icon>[0]['name'];
+  /** Optional desktop-only vertical optical nudge inside the 16×16 leading icon slot. */
+  iconOffsetY?: number;
   /**
    * On the desktop, when there is no mark or icon: `'blank'` keeps the icon's
    * 16 pt place empty instead of a chevron; `'none'` omits the leading slot.
@@ -1071,21 +1081,42 @@ export function Disclosure(props: {
           // The row spans its container; the chevron and label start at its edge.
           justifyContent: 'flex-start',
           alignItems: 'center',
-          gap: 8,
+          gap: DISCLOSURE_GAP,
         }}
         hoverStyle={quietHoverStyle()}
         activeStyle={quietActiveStyle()}
         focusStyle={quietFocusStyle()}
       >
-        <If when={leading() === 'mark'}>{props.mark?.()}</If>
-        <If when={leading() === 'icon'}>
-          <Icon name={props.icon!} color={C.secondary} />
-        </If>
-        <If when={leading() === 'chevron'}>
-          <DisclosureChevron open={props.open} />
-        </If>
-        <If when={leading() === 'blank'}>
-          <View style={{ width: 16, height: 16 }} />
+        <If when={leading() !== 'none'}>
+          <View
+            style={
+              platform.idiom === 'terminal'
+                ? { flexShrink: 0 }
+                : {
+                    width: DISCLOSURE_LEADING_SLOT,
+                    height: DISCLOSURE_LEADING_SLOT,
+                    flexShrink: 0,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }
+            }
+          >
+            <If when={leading() === 'mark'}>{props.mark?.()}</If>
+            <If when={leading() === 'icon'}>
+              <View
+                style={
+                  platform.idiom !== 'terminal' && !isTouchIdiom() && props.iconOffsetY
+                    ? { transform: [{ translateY: props.iconOffsetY }] }
+                    : undefined
+                }
+              >
+                <Icon name={props.icon!} color={C.secondary} />
+              </View>
+            </If>
+            <If when={leading() === 'chevron'}>
+              <DisclosureChevron open={props.open} />
+            </If>
+          </View>
         </If>
         {props.children}
       </Button>

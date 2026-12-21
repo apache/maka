@@ -2,6 +2,7 @@
 //! `nsh check` start no Cargo, even when the nshm reached the app as a crate
 //! (crates.io is where TSX nshm are published).
 //! A shared build can coexist with a local target's workspace.
+//! `nsh compat record` refuses a crate that offers its hosts no API.
 
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
@@ -201,4 +202,26 @@ fn a_shared_web_build_preserves_the_native_workspace() {
         fs::read(local.join("Cargo.lock")).expect("the native workspace's lockfile"),
         b"version = 4\n"
     );
+}
+
+#[test]
+fn an_nshm_without_rust_has_no_api_to_record() {
+    let dir =
+        Directory(std::env::temp_dir().join(format!("nsh-cli-compat-{}", std::process::id())));
+    let root = &dir.0;
+    let _ = fs::remove_dir_all(root);
+    carrier(
+        &root.join("app"),
+        "use nsh_core::prelude::*;\n\n#[native_module(\"acme-stats/native\")]\n\
+         fn native(_registry: &mut Registry) {}\n",
+    );
+    let (output, cargo) = run(root, &["compat", "record"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("registers no `#[native_module]`"),
+        "{stderr}"
+    );
+    assert!(!cargo, "nsh compat record started cargo: {stderr}");
+    assert!(!root.join("app/nsh-api").exists());
 }

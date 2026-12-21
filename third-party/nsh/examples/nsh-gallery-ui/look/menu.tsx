@@ -5,7 +5,7 @@
 // jump menu) and by the website's demos (through `demo.ts`). `nsh/base`'s
 // menus draw none of it.
 import type { JSX, TextStyle, ViewStyle } from "nsh";
-import { horizontalSizeClass, platform, Text, token, View } from "nsh";
+import { horizontalSizeClass, platform, Text, token, verticalSizeClass, View } from "nsh";
 import { Icon } from "../icons";
 import { popInStyles, type PopupSide, popupSurface } from "../popup";
 import { alpha, colors, finish, terminal } from "../theme";
@@ -15,18 +15,20 @@ const pointer = platform.desktop;
 
 /**
  * Whether a menu is a popup at its trigger, as `nsh/base` presents it: on
- * the desktops, and on a tablet (an iPad, an Android tablet, a touch
- * tablet's browser) while its window is regular in width; a sheet
- * elsewhere. Read it in a getter or a binding: a tablet's window can be
- * resized across it.
+ * the desktops, on a tablet (an iPad, an Android tablet, a touch
+ * tablet's browser) while its window is regular in width, and on a
+ * foldable iPhone's inner screen (regular in both width and height); a
+ * sheet elsewhere. Read it in a getter or a binding: a tablet's window
+ * can be resized, and a phone folded, across it.
  */
 export function menuIsPopup(): boolean {
   return (
     pointer ||
-    (platform.idiom === "pad" &&
-      !platform.catalyst &&
-      horizontalSizeClass() === "regular" &&
-      (platform.os === "ios" || platform.os === "android" || platform.os === "web"))
+    (horizontalSizeClass() === "regular" &&
+      ((platform.os === "ios" &&
+        !platform.catalyst &&
+        (platform.idiom === "pad" || verticalSizeClass() === "regular")) ||
+        (platform.idiom === "pad" && (platform.os === "android" || platform.os === "web"))))
   );
 }
 

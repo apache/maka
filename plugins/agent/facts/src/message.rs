@@ -101,6 +101,9 @@ impl MessageOrigin {
                     RoomAuthor::Human => {
                         crate::i18n::session::origin_room_human_mention(language).to_owned()
                     }
+                    RoomAuthor::RemoteHuman { .. }
+                    | RoomAuthor::GuestHuman { .. }
+                    | RoomAuthor::GuestAgent { .. } => format!("{author} mentioned you in a Room."),
                     RoomAuthor::Session { execution } => {
                         crate::i18n::session::origin_room_session_mention(
                             language,
@@ -212,17 +215,25 @@ impl MessageOrigin {
                 if let Some(root) = root_id {
                     crate::interaction::entity_id(root)?;
                 }
-                if let crate::room::RoomAuthor::Remote {
-                    root_id,
-                    session_id,
-                } = author
-                {
-                    crate::interaction::entity_id(root_id)?;
-                    crate::interaction::entity_id(session_id)?;
-                }
-                if let crate::room::RoomAuthor::Session { execution } = author {
-                    crate::interaction::entity_id(&execution.session_id)?;
-                    crate::interaction::entity_id(&execution.turn_id)?;
+                use crate::room::RoomAuthor;
+                match author {
+                    RoomAuthor::Human => {}
+                    RoomAuthor::RemoteHuman { root_id } => crate::interaction::entity_id(root_id)?,
+                    RoomAuthor::Remote {
+                        root_id,
+                        session_id,
+                    } => {
+                        crate::interaction::entity_id(root_id)?;
+                        crate::interaction::entity_id(session_id)?;
+                    }
+                    RoomAuthor::Session { execution } => {
+                        crate::interaction::entity_id(&execution.session_id)?;
+                        crate::interaction::entity_id(&execution.turn_id)?;
+                    }
+                    RoomAuthor::GuestHuman { membership_id, .. }
+                    | RoomAuthor::GuestAgent { membership_id, .. } => {
+                        crate::interaction::entity_id(membership_id)?
+                    }
                 }
                 if let Some(message) = reply_to {
                     crate::interaction::entity_id(message)?;

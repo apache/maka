@@ -123,12 +123,14 @@ export function localLinuxInstallScript(channel = 'nightly') {
     isRelease
       ? 'Comment=Apache Maka (incubating)'
       : 'Comment=Apache Maka (incubating) Nightly developer build',
-    'Exec=$INSTALL_DIR/maka-desktop-shell',
+    'Exec="$INSTALL_DIR/maka-desktop-shell" %u',
+    'MimeType=x-scheme-handler/maka;',
     'Icon=org.apache.maka.desktop',
     'Terminal=false',
     'Categories=Development;Utility;',
     'StartupWMClass=org.apache.maka.desktop',
     'EOF',
+    'if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true; fi',
     isRelease
       ? 'echo "Installed Apache Maka (incubating) to $INSTALL_DIR"'
       : 'echo "Installed Maka (unofficial nightly build) to $INSTALL_DIR"',
@@ -251,12 +253,14 @@ export function renderInstallScript({
     isRelease
       ? 'Comment=Apache Maka (incubating)'
       : 'Comment=Apache Maka (incubating) Nightly developer build',
-    'Exec=${INSTALL_DIR}/maka-desktop-shell',
+    'Exec="${INSTALL_DIR}/maka-desktop-shell" %u',
+    'MimeType=x-scheme-handler/maka;',
     'Icon=org.apache.maka.desktop',
     'Terminal=false',
     'Categories=Development;Utility;',
     'StartupWMClass=org.apache.maka.desktop',
     'EOF',
+    '  if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true; fi',
     '',
     isRelease
       ? '  echo "Installed Apache Maka (incubating) to ${INSTALL_DIR}"'

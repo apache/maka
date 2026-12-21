@@ -59,11 +59,17 @@ import {
   menuDetailTextStyle,
   PILL,
 } from './ui';
+import {
+  filterLaunchpadStages,
+  isLaunchpadWorkspaceAllowed,
+  WORKSPACE_FILES_PACKAGE_ID,
+} from './stage/launchpadCore';
 import { orderWorktrees } from './WorktreePicker';
 import type { WorkspaceFileTarget } from './workspaceFileState';
 
 export function StageLaunchpad(props: {
   sessionId: string | null;
+  hideWorkspaceTools?: boolean;
   reviewStore: ReviewStore;
   openTerminals(): void;
   openAgentTerminals(): void;
@@ -94,9 +100,12 @@ export function StageLaunchpad(props: {
     loadSeq += 1;
   });
 
+  const workspaceAllowed = () =>
+    isLaunchpadWorkspaceAllowed(props.sessionId, props.hideWorkspaceTools);
+
   effect(() => {
     const sid = props.sessionId;
-    if (!sid) {
+    if (!sid || !workspaceAllowed()) {
       revisions.set(null);
       githubRepo.set(null);
       pulls.set([]);
@@ -143,20 +152,29 @@ export function StageLaunchpad(props: {
   effect(() => {
     const q = query().trim();
     const sid = props.sessionId;
+    const allowWorkspace = workspaceAllowed();
     const seq = ++searchSeq;
-    if (!q || /^#?\d+$/.test(q)) {
+    if (!q || (allowWorkspace && /^#?\d+$/.test(q))) {
       fileResults.set([]);
       stageResults.set([]);
       return;
     }
     const rt = props.runtime;
     if (rt) {
-      const stages = rt.stages();
-      const workspaceDirectory = props.directory?.();
+      const stages = rt
+        .stages()
+        .filter(
+          (item) => allowWorkspace || item.instance.package?.id !== WORKSPACE_FILES_PACKAGE_ID,
+        );
+      const workspaceDirectory = allowWorkspace ? props.directory?.() : undefined;
       void Promise.all(
         stages.map((item) =>
           rt
-            .searchStage(item, q, { sessionId: sid, workspaceDirectory })
+            .searchStage(item, q, {
+              sessionId: sid,
+              workspaceDirectory,
+              workspaceAvailable: allowWorkspace,
+            })
             .catch(() => [] as readonly StageSearchItem[]),
         ),
       ).then((batches) => {
@@ -166,7 +184,7 @@ export function StageLaunchpad(props: {
     } else {
       stageResults.set([]);
     }
-    if (!sid) {
+    if (!sid || !allowWorkspace) {
       fileResults.set([]);
       return;
     }
@@ -193,7 +211,7 @@ export function StageLaunchpad(props: {
   });
 
   const parsedPrNumber = computed(() => {
-    if (!props.sessionId) return null;
+    if (!workspaceAllowed()) return null;
     const m = /^#?(\d+)$/.exec(query().trim());
     return m ? Number(m[1]) : null;
   });
@@ -297,25 +315,14 @@ export function StageLaunchpad(props: {
   };
 
   const newCards = () => {
-    const declared = (props.runtime?.stages() ?? [])
-      .filter(
-        (item) =>
-          item.declaration.kind === 'stage' &&
-          item.declaration.launchpad &&
-          (props.sessionId !== null || item.instance.package?.id !== 'maka.agent.workspace-files'),
-      )
-      .slice()
-      .sort((a, b) => {
-        const ao = a.declaration.kind === 'stage' ? (a.declaration.order ?? 100) : 100;
-        const bo = b.declaration.kind === 'stage' ? (b.declaration.order ?? 100) : 100;
-        return ao - bo;
-      });
+    const allowWorkspace = workspaceAllowed();
+    const declared = filterLaunchpadStages(props.runtime?.stages() ?? [], allowWorkspace);
     if (declared.length > 0) {
       return declared.map((item) => {
         const label =
-          item.instance.package?.id === 'maka.agent.workspace-files' && item.id === 'terminals'
+          item.instance.package?.id === WORKSPACE_FILES_PACKAGE_ID && item.id === 'terminals'
             ? tr('Terminal')
-            : item.instance.package?.id === 'maka.agent.workspace-files' &&
+            : item.instance.package?.id === WORKSPACE_FILES_PACKAGE_ID &&
                 item.id === 'agent-terminals'
               ? tr('Agent commands')
               : item.declaration.kind === 'stage'
@@ -334,7 +341,7 @@ export function StageLaunchpad(props: {
         };
       });
     }
-    if (props.sessionId === null) return [];
+    if (!allowWorkspace) return [];
     return [
       ...(platform.os === 'web'
         ? []
@@ -396,9 +403,7 @@ export function StageLaunchpad(props: {
             <View
               role="button"
               accessibilityLabel={
-                props.sessionId !== null
-                  ? tr('Search files, PR #number, or branch…')
-                  : tr('Search…')
+                workspaceAllowed() ? tr('Search files, PR #number, or branch…') : tr('Search…')
               }
               onPress={() => searchInput?.focus()}
               style={{
@@ -419,14 +424,10 @@ export function StageLaunchpad(props: {
               onChange={({ value }) => query.set(value)}
               onSubmit={submitSearch}
               placeholder={
-                props.sessionId !== null
-                  ? tr('Search files, PR #number, or branch…')
-                  : tr('Search…')
+                workspaceAllowed() ? tr('Search files, PR #number, or branch…') : tr('Search…')
               }
               accessibilityLabel={
-                props.sessionId !== null
-                  ? tr('Search files, PR #number, or branch…')
-                  : tr('Search…')
+                workspaceAllowed() ? tr('Search files, PR #number, or branch…') : tr('Search…')
               }
               style={{
                 ...bodyTextStyle,

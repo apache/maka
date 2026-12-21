@@ -2141,7 +2141,10 @@ fn loaded(
                 quiet(|| s.decor_mut().set_image(Some((picture, natural)), fade));
             }
             // The placeholder (if any) stays.
-            Err(message) => log::warn!("image failed: {message}"),
+            Err(message) => {
+                let uri = image.source.as_ref().map_or("", |s| &*s.uri);
+                log::warn!("image `{uri}` failed: {message}");
+            }
         }
         (events, id)
     };
@@ -2170,6 +2173,64 @@ fn loaded(
     }
 }
 
+/// The images a picture of `windows` would miss, by URI: those [`missing`]
+/// from the image views and canvases shown in them. Views out of sight
+/// (hidden, a screen under the top one, clipped away) are left out. A
+/// test's screenshot waits for none to be left ([`crate::agent`]).
+#[cfg(any(feature = "dev", test))]
+pub(crate) fn loading(
+    surface: &Surface,
+    windows: &[Retained<objc2_app_kit::NSWindow>],
+) -> Vec<String> {
+    let views: Vec<NshView> = surface.mounter.borrow().views.values().cloned().collect();
+    let mut uris = Vec::new();
+    for view in views {
+        let missing = missing(&view);
+        if missing.is_empty() {
+            continue;
+        }
+        // A leaf is in no view hierarchy: its window is its host's.
+        let mut host = view.clone();
+        while host.is_leaf_layer() {
+            let Some(parent) = host.parent_view() else {
+                break;
+            };
+            host = parent;
+        }
+        let Some(window) = host.ns().window() else {
+            continue;
+        };
+        if windows
+            .iter()
+            .any(|w| std::ptr::eq::<objc2_app_kit::NSWindow>(&**w, &*window))
+            && view.shown()
+        {
+            uris.extend(missing);
+        }
+    }
+    uris
+}
+
+/// What `view` does not show yet of what it will, by URI: its source while
+/// it waits for a size to decode at, loads (a first load or a larger size)
+/// or fades in, and the bitmaps its canvas still loads. A failed image is
+/// not missing: the view shows what it shows on error.
+#[cfg(any(feature = "dev", test))]
+fn missing(view: &NshView) -> Vec<String> {
+    let s = view.state();
+    let image = s.image.as_ref().and_then(|image| {
+        let source = image.source.as_ref()?;
+        let fading = || s.decor().is_some_and(crate::decor::Decor::fading);
+        (image.pending || image.load.is_some() || fading()).then(|| source.uri.to_string())
+    });
+    let canvas = s
+        .canvas
+        .as_deref()
+        .into_iter()
+        .flat_map(crate::canvas::loading);
+    image.into_iter().chain(canvas).collect()
+}
+
 /// The natural size in points of a picture of `own` size loaded from
 /// `source`: the size the source declares, an SVG's intrinsic size, or its
 /// pixels over the file name's density.
@@ -2194,6 +2255,107 @@ mod tests {
 
     const SVG_ICON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="#000"/></svg>"##;
     const SVG_LOGO: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="24"><rect width="24" height="24" fill="#f00"/><rect x="24" width="24" height="24" fill="#00f"/></svg>"##;
+
+    #[test]
+    fn missing_lists_what_an_image_view_still_loads() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+        use nsh_engine::Environment;
+
+        // SAFETY: a detached hierarchy with no windows, on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface = Surface::detached_for_tests(mtm, Environment::default());
+        {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::Image,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ] {
+                mounter.apply(&surface, &item);
+            }
+        }
+        let view = surface.mounter.borrow().views.get(&2).cloned().unwrap();
+        let uri = "https://example.com/a.png";
+        let source = ImageSource {
+            uri: uri.into(),
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&source),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        // Waiting for a size to decode at.
+        assert!(view.state().image.as_ref().unwrap().pending);
+        assert_eq!(missing(&view), [uri]);
+
+        // Loading, as `start` leaves it.
+        {
+            let mut s = view.state_mut();
+            let image = s.image.as_mut().unwrap();
+            image.pending = false;
+            image.load = Some(Load {
+                ticket: None,
+                ids: (0, 0),
+            });
+        }
+        assert_eq!(missing(&view), [uri]);
+
+        // Fading in, until Core Animation is done with the fade.
+        let generation = view.state().image.as_ref().unwrap().generation;
+        let picture = decoded(SVG_LOGO, 0).unwrap();
+        let lease = DisplayLease::none();
+        view.state_mut().image.as_mut().unwrap().options.fade_ms = Some(300.0);
+        loaded(&surface, &view, generation, Ok((picture, lease)), true);
+        assert!(view.state().image.as_ref().unwrap().load.is_none());
+        assert_eq!(missing(&view), [uri]);
+
+        // A failed image is not waited for: the view shows its error.
+        let view = {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 3,
+                    kind: ViewKind::Image,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 3,
+                    before: None,
+                },
+            ] {
+                mounter.apply(&surface, &item);
+            }
+            mounter.views.get(&3).cloned().unwrap()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&ImageSource {
+                uri: "asset:/missing.png".into(),
+                ..Default::default()
+            }),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        assert_eq!(missing(&view), ["asset:/missing.png"]);
+        let generation = {
+            let mut s = view.state_mut();
+            let image = s.image.as_mut().unwrap();
+            image.pending = false;
+            image.generation
+        };
+        loaded(&surface, &view, generation, Err("not found".into()), false);
+        assert!(missing(&view).is_empty());
+    }
 
     /// `bytes` decoded with its longest side `longest` pixels (0: its own).
     fn decoded(bytes: &[u8], longest: u32) -> Result<Picture, String> {

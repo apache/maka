@@ -34,7 +34,7 @@ use std::rc::Rc;
 use gtk4::{graphene, gsk, prelude::*};
 pub(crate) use nsh_core::transition::Live;
 use nsh_core::{
-    AttributedText, Bounds, LayoutAnimation, Points, ViewKind, ViewStyle,
+    AttributedText, Bounds, LayoutAnimation, Points, SharedResize, Size, ViewKind, ViewStyle,
     transition::{self, Extra},
 };
 
@@ -191,6 +191,18 @@ pub(crate) fn frame_changed(
     // The old frame shows until the first tick.
     let to = std::mem::replace(&mut view.state_mut().frame, old);
     animate(surface, view, |live| live.move_frame(old, to, t));
+}
+
+/// The frame move [`frame_changed`] just started is a shared element's
+/// (`MountItem::FrameContent`): while it runs, the view's children are
+/// clipped to its moving frame (`ViewState::clips`), and with
+/// [`SharedResize::Scale`] drawn scaled to it
+/// ([`Live::content_scale`]). Nothing when the frame did not animate.
+pub(crate) fn follow_content(view: &NshView, resize: SharedResize, size: Size<Points>) {
+    if let Some(live) = view.state_mut().live.as_deref_mut() {
+        live.follow_content(resize, size);
+    }
+    view.changed();
 }
 
 /// `view`'s style changed from `old` (the new one is in its state).

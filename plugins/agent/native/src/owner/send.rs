@@ -739,7 +739,11 @@ impl Owner {
             mentions: _,
             reply_to: _,
         } = input;
-        let delivery = delivery.unwrap_or(SendDelivery::Steer);
+        let delivery = if matches!(origin, Some(MessageOrigin::Room { .. })) && self.bot.is(&id) {
+            SendDelivery::Queue
+        } else {
+            delivery.unwrap_or(SendDelivery::Steer)
+        };
         if !unprepared.has_content() {
             return Err("agent_message_invalid".into());
         }

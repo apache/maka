@@ -2402,7 +2402,18 @@ mod probe_swr_tests {
             .await
             .unwrap();
         assert!(refreshing);
-        assert!(vals.is_empty());
+        assert_eq!(vals[0]["models"]["models"][0]["id"], "model-5");
+        let (updated, refreshing, _) = ext2
+            .catalog(
+                env.cwd.clone(),
+                Some(runtime.clone()),
+                catalog::Read::Resolve,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!refreshing);
+        assert_eq!(updated[0]["models"]["models"][0]["id"], "new-model");
         let usage = ext2
             .usage_limits(
                 env.cwd.clone(),

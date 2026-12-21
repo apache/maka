@@ -17,7 +17,11 @@
  * under the License.
  */
 
-import { escHtml, renderMarkdownToHtml } from '../../../../plugins/shared/markdownHtml.ts';
+import {
+  ASTERISK_EMPHASIS_RE,
+  escHtml,
+  renderMarkdownToHtml,
+} from '../../../../plugins/shared/markdownHtml.ts';
 import { type BotChoicePromptLike, formatBotMessagePlainText } from './botChoicesCore.ts';
 import { exportImagePalette } from './exportImageTheme.ts';
 
@@ -141,7 +145,7 @@ export function exportMessageFromBotMessage(
   return {
     id: message.messageId || `bot-${message.sequence}`,
     role: 'bot',
-    author: options.botLabel?.trim() || 'Maka',
+    author: options.botLabel?.trim() || 'Baka',
     timestamp: message.at,
     markdown: formatBotMessagePlainText(message),
     modelName: options.modelName?.trim() || undefined,
@@ -340,7 +344,7 @@ function stripInlineMarkdown(raw: string): string {
   text = text.replace(/\*\*(.+?)\*\*/g, '$1');
   text = text.replace(/__(.+?)__/g, '$1');
   text = text.replace(/~~(.+?)~~/g, '$1');
-  text = text.replace(/(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)/g, '$1');
+  text = text.replace(ASTERISK_EMPHASIS_RE, '$1');
   text = text.replace(/(?<![\w\\])_(?!_)(.+?)(?<!_)_(?!\w)/g, '$1');
 
   if (stashed.length === 0) return text;

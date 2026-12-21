@@ -325,6 +325,7 @@ impl PreparedPrompt {
         settings: &crate::preparation::PromptSettings<'_>,
         tools: &[Arc<maka_model::ToolDefinition>],
         prior: Option<maka_model::ChatWirePrefix>,
+        ephemeral_tail_messages: usize,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<maka_model::ChatWirePrefix>, crate::RunError> {
         // Any active MediaView may need decode/resize promotion (or later fit_image_request
@@ -348,7 +349,13 @@ impl PreparedPrompt {
         let prepared = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(crate::RunError::Cancelled),
-            prepared = maka_model::ChatWirePrefix::prepare(&encoding, recipes, resources, prior) => prepared?,
+            prepared = maka_model::ChatWirePrefix::prepare_with_ephemeral_tail(
+                &encoding,
+                recipes,
+                resources,
+                prior,
+                ephemeral_tail_messages,
+            ) => prepared?,
         };
         let Some((prefix, wire)) = prepared else {
             return Ok(None);

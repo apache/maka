@@ -18,6 +18,7 @@
  */
 
 import * as workbenchUi from '../../workbench/app/App';
+import { managementCommands } from '../../../../plugins/agent/conversations/managementCommands';
 import * as conversationsUi from '../../../../plugins/agent/conversations/ui/index';
 import * as composerUi from '../../../../plugins/agent/composer/ui/index';
 import * as workspaceFilesUi from '../../../../plugins/workspace/workspace-files/ui/index';
@@ -126,8 +127,8 @@ export function buildWebUiCatalog() {
           },
           bot: {
             kind: 'command',
-            title: text('Open Bot'),
-            description: text('Your persistent Bot conversation, created on first use'),
+            title: text('Open Baka'),
+            description: text('Your persistent Baka conversation, created on first use'),
             order: 25,
             trigger: 'bot',
           },
@@ -153,6 +154,7 @@ export function buildWebUiCatalog() {
             order: 50,
             trigger: 'settings',
           },
+          ...managementCommands,
           files: {
             kind: 'command',
             title: text('Files'),
@@ -174,6 +176,14 @@ export function buildWebUiCatalog() {
             description: text('Summarize context for the next request'),
             order: 70,
             trigger: 'compact',
+            takesArgument: true,
+          },
+          copy: {
+            kind: 'command',
+            title: localizedTitle('Copy reply'),
+            description: localizedTitle('Copy the latest reply or use /copy N to count back'),
+            order: 75,
+            trigger: 'copy',
             takesArgument: true,
           },
           latest: {

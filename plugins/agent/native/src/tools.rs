@@ -684,8 +684,9 @@ pub(crate) fn catalog(
                         Group::History,
                         Some(AutomationOperation::SessionRead),
                     ),
+                    "agentRole" => (Some(Kind::AgentRole), Group::Sessions, None),
                     "sessionManage" | "respond" | "sessionStop" | "roles" | "role"
-                    | "saveRole" | "deleteRole" | "agentRole" => (None, Group::Sessions, None),
+                    | "saveRole" | "deleteRole" => (None, Group::Sessions, None),
                     _ => (None, Group::Other, None),
                 }
             } else if contract == &process_contract {
@@ -1418,7 +1419,7 @@ impl maka_tools::request::RequestBinding for SkillBinding {
     }
 }
 
-const RESOURCES_ONLY_READ_DESCRIPTION: &str = "Read a Maka resource by URI (no local workspace file access). Supported URIs: maka://session/<id> or session:<id> (Conversation or Room transcript), maka://session/<id>/tool-results/<event-id>, maka://session/<id>/attachments/<id>, attachment:<id>, and archive:<event-id> (short unique ID prefixes are accepted for attachment/archive). Returns UTF-8 text pages, images (PNG/JPEG/GIF/WebP), or bounded audio attachments. Pass page.next unchanged to continue reading.";
+const RESOURCES_ONLY_READ_DESCRIPTION: &str = "Read a Maka resource by URI (no local workspace file access). Supported URIs: maka://session/<id> or session:<id> (Conversation or Room transcript), maka://session/<id>/tool-results/<event-id>, maka://session/<id>/attachments/<id>, attachment:<id>, and archive:<event-id> (short unique ID prefixes are accepted for attachment/archive). Returns UTF-8 text pages, images (PNG/JPEG/GIF/WebP), or bounded audio attachments. Pass page.next unchanged to continue reading. When the user references local workspace paths or Stage selections, delegate reading or editing them to a worker via SessionCreate + SessionSend.";
 
 struct ReadResourceBinding {
     service: Service,

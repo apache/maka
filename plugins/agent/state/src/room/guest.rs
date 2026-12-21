@@ -1,0 +1,623 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::{
+    Connection, Notification, OptionalExtension, Prepared, Query, Statement, StoreError, invalid,
+    isolated_rejection, params,
+};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Home {
+    pub peer_id: String,
+    pub root_id: String,
+}
+
+pub struct BeginJoin {
+    pub home: Home,
+    pub invite_id: String,
+    pub room_id: String,
+    pub room_title: String,
+    pub home_name: String,
+    pub mode: String,
+    pub routes_json: String,
+    pub local_session_id: Option<String>,
+    pub human_display_name: String,
+    pub at: i64,
+}
+
+pub struct Join {
+    pub join_id: String,
+    pub membership_id: Option<String>,
+    pub human_display_name: String,
+    pub agent: Option<super::invite::AgentHint>,
+    pub key_file: String,
+}
+
+impl Statement for BeginJoin {
+    type Value = Join;
+    type Output = Join;
+
+    fn execute(&self, db: &Connection) -> Result<Prepared<Join>, StoreError> {
+        let Self {
+            home: Home { peer_id, root_id },
+            invite_id,
+            room_id,
+            room_title,
+            home_name,
+            mode,
+            routes_json,
+            local_session_id,
+            human_display_name,
+            at,
+        } = self;
+        db.execute(
+            "INSERT INTO agent_room_guest_identities(home_peer_id,home_root_id,key_file)
+             VALUES (?,?,?) ON CONFLICT(home_peer_id,home_root_id) DO NOTHING",
+            params![
+                peer_id,
+                root_id,
+                format!("room-guest-{}.ed25519", Uuid::new_v4())
+            ],
+        )?;
+        db.execute(
+            "INSERT INTO agent_joined_remote_rooms(join_id,invite_id,home_root_id,home_peer_id,room_id,room_title,home_name,mode,routes_json,local_session_id,human_display_name,state,joined_at,updated_at)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)
+             ON CONFLICT(home_peer_id,home_root_id,room_id) WHERE state!='revoked'
+             DO UPDATE SET join_id=CASE WHEN invite_id!=excluded.invite_id THEN excluded.join_id ELSE join_id END,
+                invite_id=excluded.invite_id,room_title=excluded.room_title,
+                home_name=excluded.home_name,mode=excluded.mode,routes_json=excluded.routes_json,
+                local_session_id=CASE WHEN invite_id!=excluded.invite_id THEN excluded.local_session_id ELSE local_session_id END,
+                human_display_name=CASE WHEN invite_id!=excluded.invite_id THEN excluded.human_display_name ELSE human_display_name END,
+                joined_at=CASE WHEN invite_id!=excluded.invite_id THEN excluded.joined_at ELSE joined_at END,
+                updated_at=excluded.updated_at
+             WHERE state='pending'",
+            params![
+                Uuid::new_v4().to_string(),
+                invite_id,
+                root_id,
+                peer_id,
+                room_id,
+                room_title,
+                home_name,
+                mode,
+                routes_json,
+                local_session_id,
+                human_display_name,
+                at,
+                at
+            ],
+        )?;
+        let (mut value, session) = db
+            .query_row("SELECT membership_id,human_display_name,local_session_id,key_file,join_id
+             FROM agent_joined_remote_rooms JOIN agent_room_guest_identities USING(home_peer_id,home_root_id)
+             WHERE home_peer_id=? AND home_root_id=? AND room_id=? AND state IN ('pending','active')", params![peer_id, root_id, room_id], |row| {
+                Ok((
+                    Join {
+                        membership_id: row.get(0)?,
+                        human_display_name: row.get(1)?,
+                        agent: None,
+                        key_file: row.get(3)?,
+                        join_id: row.get(4)?,
+                    },
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .optional()?
+            .ok_or_else(|| invalid("Room departure is in progress"))?;
+        if &session != local_session_id
+            && !(value.membership_id.is_some() && local_session_id.is_none())
+        {
+            return Err(invalid("Room is already bound to another local identity"));
+        }
+        if value.membership_id.is_none()
+            && let Some(session_id) = session
+        {
+            let title = db
+                .query_row("SELECT configuration->>'title' FROM session_control s WHERE id=? AND archived=0
+                 AND coalesce(configuration->>'incognito',0)=0
+                 AND NOT EXISTS (SELECT 1 FROM agent_rooms WHERE session=s.id)
+                 AND NOT EXISTS (SELECT 1 FROM session_retirements WHERE session_id=s.id AND remove_session=1)", [&session_id], |r| r.get(0))
+                .optional()?
+                .ok_or(StoreError::SessionNotFound)?;
+            value.agent = Some(super::invite::AgentHint { session_id, title });
+        }
+        Ok(Prepared {
+            value,
+            changed: true,
+            notification: Notification::NONE,
+        })
+    }
+
+    fn committed(value: Join) -> Join {
+        value
+    }
+    fn isolated_rejection(error: &StoreError) -> bool {
+        isolated_rejection(error)
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum JoinedState {
+    Active,
+    Leaving,
+    Revoked,
+}
+
+#[derive(Debug)]
+pub struct JoinedRoom {
+    pub local_session_id: Option<String>,
+    pub home: Home,
+    pub room_id: String,
+    pub room_title: String,
+    pub state: JoinedState,
+    pub routes_json: String,
+    pub key_file: Option<String>,
+}
+
+pub struct Joined(pub String);
+impl Query for Joined {
+    type Output = Option<JoinedRoom>;
+
+    fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
+        let mut stmt = db.prepare("SELECT home_peer_id,home_root_id,room_id,room_title,state,routes_json,key_file,local_session_id
+             FROM agent_joined_remote_rooms LEFT JOIN agent_room_guest_identities USING(home_peer_id,home_root_id)
+             WHERE membership_id=?")?;
+        let mut rows = stmt.query([self.0])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        Ok(Some(JoinedRoom {
+            home: Home {
+                peer_id: row.get(0)?,
+                root_id: row.get(1)?,
+            },
+            room_id: row.get(2)?,
+            room_title: row.get(3)?,
+            state: match row
+                .get_ref(4)?
+                .as_str()
+                .map_err(|_| invalid("invalid guest state"))?
+            {
+                "active" => JoinedState::Active,
+                "leaving" => JoinedState::Leaving,
+                "revoked" => JoinedState::Revoked,
+                _ => return Err(invalid("invalid guest state")),
+            },
+            routes_json: row.get(5)?,
+            key_file: row.get(6)?,
+            local_session_id: row.get(7)?,
+        }))
+    }
+}
+
+pub struct Resume;
+impl Query for Resume {
+    type Output = Vec<String>;
+    fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
+        let mut stmt = db.prepare("SELECT membership_id FROM agent_joined_remote_rooms WHERE state IN ('active','leaving')")?;
+        Ok(stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+}
+
+pub struct Deny(pub String);
+
+impl Statement for Deny {
+    type Value = Option<String>;
+    type Output = Self::Value;
+    fn execute(&self, db: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let removed = db
+            .query_row(
+                "DELETE FROM agent_joined_remote_rooms WHERE join_id=? AND state='pending'
+             RETURNING home_peer_id,home_root_id",
+                [&self.0],
+                read_home,
+            )
+            .optional()?;
+        let value = removed
+            .as_ref()
+            .map(|home| release(db, home))
+            .transpose()?
+            .flatten();
+        Ok(Prepared {
+            value,
+            changed: removed.is_some(),
+            notification: Notification::NONE,
+        })
+    }
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+    fn isolated_rejection(error: &StoreError) -> bool {
+        isolated_rejection(error)
+    }
+}
+
+fn read_home(row: &rusqlite::Row<'_>) -> rusqlite::Result<Home> {
+    Ok(Home {
+        peer_id: row.get(0)?,
+        root_id: row.get(1)?,
+    })
+}
+
+fn release(db: &Connection, home: &Home) -> Result<Option<String>, StoreError> {
+    Ok(db
+        .query_row("DELETE FROM agent_room_guest_identities
+         WHERE home_peer_id=?1 AND home_root_id=?2 AND NOT EXISTS (
+            SELECT 1 FROM agent_joined_remote_rooms WHERE home_peer_id=?1 AND home_root_id=?2 AND state!='revoked')
+         RETURNING key_file", params![home.peer_id, home.root_id], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+pub enum Change {
+    Activate {
+        join_id: String,
+        routes_json: Option<String>,
+    },
+    Title(String),
+    Routes(String),
+    Leave,
+    Revoke,
+}
+
+fn strip_relay_grants_json(raw: &str) -> Result<Option<String>, StoreError> {
+    let mut value: serde_json::Value = serde_json::from_str(raw)?;
+    let mut stripped = false;
+    if let Some(relays) = value.get_mut("relays").and_then(|v| v.as_array_mut()) {
+        for relay in relays {
+            if let Some(obj) = relay.as_object_mut()
+                && obj.remove("relayGrant").is_some()
+            {
+                stripped = true;
+            }
+        }
+    }
+    if stripped {
+        Ok(Some(serde_json::to_string(&value)?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub struct Update {
+    pub membership_id: String,
+    pub change: Change,
+    pub at: i64,
+}
+
+impl Statement for Update {
+    type Value = Option<String>;
+    type Output = Option<String>;
+
+    fn execute(&self, db: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let Self {
+            membership_id: id,
+            change,
+            at,
+        } = self;
+        let mut key = None;
+        let changed = match change {
+            Change::Activate {
+                join_id,
+                routes_json,
+            } => {
+                let home = db
+                    .query_row(
+                        "UPDATE agent_joined_remote_rooms
+                         SET membership_id=?1,state='active',routes_json=COALESCE(?2,routes_json),updated_at=?3
+                         WHERE join_id=?4 AND (state='pending' OR (state='active' AND membership_id=?1))
+                         RETURNING home_peer_id,home_root_id",
+                        params![id, routes_json, at, join_id],
+                        read_home,
+                    )
+                    .optional()?
+                    .ok_or_else(|| invalid("guest join no longer pending"))?;
+                if let Some(routes_json) = routes_json {
+                    db.execute(
+                        "UPDATE agent_joined_remote_rooms SET routes_json=?1,updated_at=?2
+                         WHERE home_peer_id=?3 AND home_root_id=?4 AND state IN ('active','leaving') AND routes_json!=?1",
+                        params![routes_json, at, home.peer_id, home.root_id],
+                    )?;
+                }
+                1
+            }
+            Change::Title(title) => db.execute("UPDATE agent_joined_remote_rooms SET room_title=?,updated_at=? WHERE membership_id=? AND state='active'", params![title, at, id])?,
+            Change::Routes(routes_json) => {
+                let home = db
+                    .query_row(
+                        "SELECT home_peer_id,home_root_id FROM agent_joined_remote_rooms
+                         WHERE membership_id=?1 AND state IN ('active','leaving')",
+                        [id],
+                        read_home,
+                    )
+                    .optional()?;
+                if let Some(home) = home {
+                    db.execute(
+                        "UPDATE agent_joined_remote_rooms SET routes_json=?1,updated_at=?2
+                         WHERE home_peer_id=?3 AND home_root_id=?4 AND state IN ('active','leaving') AND routes_json!=?1",
+                        params![routes_json, at, home.peer_id, home.root_id],
+                    )?
+                } else {
+                    0
+                }
+            }
+            Change::Leave => db.execute("UPDATE agent_joined_remote_rooms SET state='leaving',updated_at=? WHERE membership_id=? AND state='active'", params![at, id])?,
+            Change::Revoke => {
+                let row = db
+                    .query_row(
+                        "SELECT home_peer_id,home_root_id,routes_json FROM agent_joined_remote_rooms
+                         WHERE membership_id=?1 AND state IN ('active','leaving')",
+                        [id],
+                        |row| Ok((read_home(row)?, row.get::<_, String>(2)?)),
+                    )
+                    .optional()?;
+                if let Some((home, current_routes)) = row {
+                    let stripped = strip_relay_grants_json(&current_routes)?;
+                    db.execute(
+                        "UPDATE agent_joined_remote_rooms
+                         SET state='revoked',routes_json=COALESCE(?1,routes_json),updated_at=?2
+                         WHERE membership_id=?3 AND state IN ('active','leaving')",
+                        params![stripped, at, id],
+                    )?;
+                    key = release(db, &home)?;
+                    1
+                } else {
+                    0
+                }
+            }
+        };
+        let notification = if matches!(change, Change::Routes(_)) {
+            Notification::NONE
+        } else {
+            Notification::METADATA
+        };
+        Ok(Prepared {
+            value: key,
+            changed: changed != 0,
+            notification,
+        })
+    }
+
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+    fn isolated_rejection(error: &StoreError) -> bool {
+        isolated_rejection(error)
+    }
+}
+
+pub struct Received(pub String, pub Uuid);
+impl Query for Received {
+    type Output = bool;
+    fn execute(self, db: &Connection) -> Result<bool, StoreError> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_room_guest_wakes WHERE membership_id=? AND op_id=?)",
+            params![self.0, self.1.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+pub struct RecordRejected(pub String, pub Uuid);
+impl Statement for RecordRejected {
+    type Value = ();
+    type Output = ();
+    fn execute(&self, db: &Connection) -> Result<Prepared<()>, StoreError> {
+        let terminal = serde_json::to_string(&super::Terminal::Failed)?;
+        let changed = db.execute(
+            "INSERT OR IGNORE INTO agent_room_guest_wakes(membership_id,op_id,message,terminal,settled)
+             SELECT membership_id,?,NULL,?,0 FROM agent_joined_remote_rooms
+             WHERE membership_id=? AND state='active'",
+            params![self.1.to_string(), terminal, self.0],
+        )? != 0;
+        let session: Option<String> = db
+            .query_row(
+                "SELECT local_session_id FROM agent_joined_remote_rooms WHERE membership_id=?",
+                [&self.0],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(Prepared {
+            value: (),
+            changed,
+            notification: Notification::NONE.with_sessions(session),
+        })
+    }
+    fn committed(_: ()) {}
+    fn isolated_rejection(e: &StoreError) -> bool {
+        isolated_rejection(e)
+    }
+}
+
+pub struct Completion(pub String);
+impl Query for Completion {
+    type Output = Option<(Uuid, super::Terminal)>;
+    fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
+        let row: Option<(String, String)> = db
+            .prepare_cached(
+                "SELECT w.op_id,w.terminal FROM agent_room_guest_wakes w
+             JOIN agent_joined_remote_rooms j ON j.membership_id=w.membership_id
+             WHERE w.membership_id=? AND w.settled=0 AND w.terminal IS NOT NULL AND j.state='active'
+             LIMIT 1",
+            )?
+            .query_row([self.0], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        row.map(|(id, status)| {
+            Ok((
+                Uuid::parse_str(&id).map_err(|_| invalid("Invalid wake"))?,
+                serde_json::from_str(&status)?,
+            ))
+        })
+        .transpose()
+    }
+}
+
+pub struct Settle(pub String, pub Uuid);
+impl Statement for Settle {
+    type Value = ();
+    type Output = ();
+    fn execute(&self, db: &Connection) -> Result<Prepared<()>, StoreError> {
+        let changed = db.execute(
+            "UPDATE agent_room_guest_wakes SET settled=1 WHERE membership_id=? AND op_id=? AND settled=0",
+            params![self.0, self.1.to_string()],
+        )? != 0;
+        Ok(Prepared {
+            value: (),
+            changed,
+            notification: Notification::NONE,
+        })
+    }
+    fn committed(_: ()) {}
+    fn isolated_rejection(e: &StoreError) -> bool {
+        isolated_rejection(e)
+    }
+}
+
+pub struct ActiveMembership {
+    pub peer: String,
+    pub root: String,
+    pub room: String,
+}
+impl Query for ActiveMembership {
+    type Output = Option<(String, String)>;
+
+    fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
+        Ok(db.query_row(
+            "SELECT membership_id,room_title FROM agent_joined_remote_rooms
+             WHERE home_peer_id=? AND home_root_id=? AND room_id=? AND state!='revoked' AND state='active'",
+             params![self.peer,self.root,self.room],|row| Ok((row.get(0)?,row.get(1)?))
+        ).optional()?)
+    }
+}
+
+pub struct ActiveRooms {
+    pub local_session: Option<String>,
+}
+
+pub struct ActiveRoom {
+    pub binding: Binding,
+    pub host_name: String,
+    pub mode: String,
+    pub name: String,
+}
+impl Query for ActiveRooms {
+    type Output = Vec<ActiveRoom>;
+
+    fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
+        let mut stmt = db.prepare_cached(
+            "SELECT membership_id,home_root_id,room_id,room_title,updated_at,local_session_id,
+                    home_name,mode,human_display_name FROM agent_joined_remote_rooms
+             WHERE state!='revoked' AND state='active' AND (?1 IS NULL OR local_session_id=?1)
+             ORDER BY joined_at DESC,membership_id",
+        )?;
+        Ok(stmt
+            .query_map([self.local_session], |row| {
+                Ok(ActiveRoom {
+                    binding: Binding::read(row)?,
+                    host_name: row.get(6)?,
+                    mode: row.get(7)?,
+                    name: row.get(8)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+}
+
+pub struct Binding {
+    pub id: String,
+    pub root: String,
+    pub room: String,
+    pub title: String,
+    pub updated: u64,
+    pub session: Option<String>,
+}
+impl Binding {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            root: row.get(1)?,
+            room: row.get(2)?,
+            title: row.get(3)?,
+            updated: row.get(4)?,
+            session: row.get(5)?,
+        })
+    }
+
+    pub fn uri(&self) -> String {
+        room_uri(&self.root, &self.room)
+    }
+}
+
+pub fn room_uri(root: &str, room: &str) -> String {
+    format!("maka://root/{root}/session/{room}")
+}
+
+pub enum Bindings {
+    Room {
+        root: String,
+        room: String,
+    },
+    Page {
+        after: String,
+        limit: usize,
+        query: Option<String>,
+        session: Option<String>,
+    },
+}
+impl Query for Bindings {
+    type Output = Vec<Binding>;
+    fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
+        let mut stmt;
+        let mut rows = match self {
+            Self::Room { root, room } => {
+                stmt = db.prepare_cached(
+                    "SELECT membership_id,home_root_id,room_id,room_title,updated_at,local_session_id
+                     FROM agent_joined_remote_rooms
+                    WHERE state!='revoked' AND state='active' AND home_root_id=? AND room_id=? LIMIT 2",
+                )?;
+                stmt.query(params![root, room])?
+            }
+            Self::Page {
+                after,
+                limit,
+                query,
+                session,
+            } => {
+                stmt = db.prepare_cached(
+                    "SELECT membership_id,home_root_id,room_id,room_title,updated_at,local_session_id
+                     FROM agent_joined_remote_rooms
+                   WHERE state='active' AND membership_id>?1 AND instr(lower(room_title),?2)>0
+                     AND (?3 IS NULL OR local_session_id=?3)
+                   ORDER BY membership_id LIMIT ?4",
+                )?;
+                stmt.query(params![after, query.unwrap_or_default(), session, limit])?
+            }
+        };
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(Binding::read(row)?);
+        }
+        Ok(out)
+    }
+}

@@ -16,9 +16,9 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-use super::*;
+use super::{query::STAGES, *};
 use regex::{Regex, RegexBuilder};
-use rusqlite::{ToSql, params, params_from_iter};
+use rusqlite::params;
 
 const FIND_BATCH: u32 = 64;
 /// Request-local verification work, shared across historical tree sections.
@@ -158,104 +158,20 @@ pub(crate) fn find_index(
                 && (input.include_internal || !seg.is_thinking)
         })
         .collect();
-    // Wide global postings cost more than walking a session's ordered rows.
-    let (skip_indexed, candidate_ids) = if input.after.is_none()
-        && let Some(expression) = terms::find_expression(&input.query, input.case_sensitive)
-    {
-        let mut statement = c.prepare_cached(
-            "SELECT rowid FROM agent_recall_terms WHERE agent_recall_terms MATCH ? LIMIT ?",
-        )?;
-        let raw_rowids = statement
-            .query_map(params![expression, FIND_BATCH + 1], |row| {
-                row.get::<_, i64>(0)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        if raw_rowids.is_empty() {
-            if unsealed.is_empty() {
-                check(stop)?;
-                return Ok((
-                    FindPage {
-                        matches: Vec::new(),
-                        next_after: None,
-                    },
-                    None,
-                ));
-            }
-            (true, None)
-        } else if raw_rowids.len() <= FIND_BATCH as usize {
-            let mut ids = Vec::new();
-            let mut block_ids = Vec::new();
-            for rowid in raw_rowids {
-                if rowid < 0 {
-                    ids.push(-rowid);
-                } else {
-                    block_ids.push(rowid);
-                }
-            }
-            if !block_ids.is_empty() {
-                let mut expand = c.prepare_cached(
-                    "SELECT id FROM agent_recall_messages INDEXED BY agent_recall_messages_block
-                     WHERE block_id IN (SELECT value FROM json_each(?1)) AND namespace_id = ?2",
-                )?;
-                let expanded = expand
-                    .query_map(params![serde_json::to_string(&block_ids)?, ns_id], |r| {
-                        r.get::<_, i64>(0)
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                ids.extend(expanded);
-            }
-            if ids.is_empty() {
-                if unsealed.is_empty() {
-                    check(stop)?;
-                    return Ok((
-                        FindPage {
-                            matches: Vec::new(),
-                            next_after: None,
-                        },
-                        None,
-                    ));
-                }
-                (true, None)
-            } else {
-                let extra =
-                    index::superseded_rows_for_targets(c, ns_id, &ids, cut.through_sequence)?;
-                ids.extend(extra);
-                ids.sort_unstable();
-                ids.dedup();
-                (false, Some(ids))
-            }
-        } else {
-            (false, None)
-        }
-    } else {
-        (false, None)
-    };
-    // Fetch headers before bodies, keeping one oversized source from multiplying
-    // memory with the next 64 sources. The first row may itself exceed the budget.
-    let headers = if skip_indexed {
-        Vec::new()
-    } else {
+    let headers = {
         let visible = if input.include_internal {
             ""
         } else {
             " AND d.internal=0"
         };
-        let source = if candidate_ids.is_some() {
-            "json_each(?7) candidate CROSS JOIN agent_recall_messages d ON d.id=candidate.value"
-        } else {
-            "agent_recall_messages d"
-        };
+        let cut_visible = query::row_visible_at("?2");
         let mut statement = c.prepare_cached(&format!(
-            r#"SELECT d.sequence,d.ordinal,COALESCE(d.body_ref_end-COALESCE(d.body_ref_start,0),d.body_bytes) FROM {source}
+            r#"SELECT d.sequence,d.ordinal,COALESCE(d.body_ref_end-COALESCE(d.body_ref_start,0),d.body_bytes) FROM agent_recall_messages d {STAGES}
              CROSS JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
-             WHERE d.namespace_id=?1 AND d.sequence<=?2 AND (d.sequence,d.ordinal)>(?3,?4)
-               AND h.admission_sequence>?5 AND (d.body_ref_sequence IS NULL OR d.body_ref_sequence>?2){visible} AND d.role<>'"compaction"'
+             WHERE d.namespace_id=?1 AND {cut_visible} AND (d.sequence,d.ordinal)>(?3,?4)
+               AND h.admission_sequence>?5{visible} AND d.role<>'"compaction"'
              ORDER BY d.sequence,d.ordinal LIMIT ?6"#
         ))?;
-        let encoded = candidate_ids
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
         let bounds = params![
             ns_id,
             number(cut.through_sequence)?,
@@ -265,21 +181,13 @@ pub(crate) fn find_index(
             FIND_BATCH + 1
         ];
         statement
-            .query_map(
-                params_from_iter(
-                    bounds
-                        .iter()
-                        .copied()
-                        .chain(encoded.as_ref().map(|ids| ids as &dyn ToSql)),
-                ),
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            )?
+            .query_map(bounds, |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
             .collect::<Result<Vec<_>, _>>()?
     };
 
@@ -327,6 +235,7 @@ pub(crate) fn find_index(
     let mut statement = c.prepare_cached(
         "SELECT maka_content_text(body,body_encoding),maka_content_text(fields_json,fields_encoding),body_ref_sequence,body_ref_start,body_ref_end,block_id,block_slot FROM agent_recall_messages WHERE namespace_id=? AND sequence=? AND ordinal=?"
     )?;
+    let mut blocks = blocks::BlockReader::default();
     for entry in entries {
         check(stop)?;
         match entry {
@@ -351,7 +260,7 @@ pub(crate) fn find_index(
                 let (mut body, fields_json) = if let (Some(block_id), Some(block_slot)) =
                     (row.get::<_, Option<i64>>(5)?, row.get::<_, Option<i64>>(6)?)
                 {
-                    let slot = blocks::load_slot(c, block_id, block_slot)?;
+                    let slot = blocks.slot(c, block_id, block_slot)?;
                     (slot.body, slot.fields_json)
                 } else {
                     (row.get::<_, String>(0)?, row.get::<_, String>(1)?)
@@ -365,10 +274,18 @@ pub(crate) fn find_index(
                     if unsigned(ref_seq)? <= cut.through_sequence {
                         continue;
                     }
-                    body = index::resolve_body_ref(c, ns_id, seq, ref_seq, ref_start, ref_end)?;
+                    body = index::resolve_body_ref(
+                        c,
+                        ns_id,
+                        seq,
+                        ref_seq,
+                        ref_start,
+                        ref_end,
+                        &mut blocks,
+                    )?;
                 }
                 for span in fields {
-                    if span.internal && !input.include_internal {
+                    if !input.include_internal && !span.is_public() {
                         continue;
                     }
                     let text = body.get(span.start..span.end).ok_or_else(|| {
@@ -490,17 +407,20 @@ pub(crate) fn landmarks_selected_index(
     let Some(ns_id) = crate::namespace::find_id(c, owner_key, &cut.session)? else {
         return Ok(vec![]);
     };
-    let sql = "WITH prompts AS (
+    let cut_visible = query::row_visible_at("?2");
+    let sql = format!(
+        "WITH prompts AS (
         SELECT d.turn,
                COALESCE(
                    MIN(CASE WHEN d.origin_json IS NULL THEN d.sequence END),
                    MIN(d.sequence)
                ) AS first
-        FROM agent_recall_messages d
-        WHERE d.namespace_id=?1 AND d.sequence<=?2 AND d.internal=0
+        FROM agent_recall_messages d {STAGES}
+        WHERE d.namespace_id=?1 AND {cut_visible} AND d.internal=0
           AND d.role='\"user\"'
           AND (d.origin_json IS NULL
-               OR (?6 IS NOT NULL AND d.turn IN (SELECT value FROM json_each(?6))))
+               OR (?6 IS NOT NULL AND d.turn IN (SELECT value FROM json_each(?6)))
+               OR EXISTS(SELECT 1 FROM agent_room_reply_landmarks WHERE session=?7 AND turn=d.turn))
           AND EXISTS(SELECT 1 FROM agent_session_history h
                      WHERE h.namespace_id=d.namespace_id AND h.sequence=d.sequence
                        AND h.admission_sequence>?4)
@@ -516,15 +436,16 @@ pub(crate) fn landmarks_selected_index(
         ORDER BY first,turn LIMIT ?3
     )
     SELECT s.turn, s.first, (
-        SELECT d.sequence FROM agent_recall_messages d INDEXED BY agent_recall_turn
-        WHERE d.namespace_id=?1 AND d.turn=s.turn AND d.sequence<=?2 AND d.internal=0
+        SELECT d.sequence FROM agent_recall_messages d INDEXED BY agent_recall_turn {STAGES}
+        WHERE d.namespace_id=?1 AND d.turn=s.turn AND {cut_visible} AND d.internal=0
           AND EXISTS(SELECT 1 FROM agent_session_history h
                      WHERE h.namespace_id=d.namespace_id AND h.sequence=d.sequence
                        AND h.admission_sequence>?4)
         ORDER BY d.sequence DESC LIMIT 1
     )
-    FROM sampled s ORDER BY s.first,s.turn";
-    let mut statement = c.prepare_cached(sql)?;
+    FROM sampled s ORDER BY s.first,s.turn"
+    );
+    let mut statement = c.prepare_cached(&sql)?;
     let ranks_json = ranks.map(serde_json::to_string).transpose()?;
     let mut rows = statement.query(params![
         ns_id,
@@ -533,8 +454,8 @@ pub(crate) fn landmarks_selected_index(
         number(min_admission)?,
         ranks_json,
         extra_turns_json,
+        cut.session,
     ])?;
-    let has_extra = extra_turns_json.is_some();
     let unsealed =
         index::unsealed_external_segment_headers(c, ns_id, cut.through_sequence, min_admission)?;
     let mut out = vec![];
@@ -543,14 +464,14 @@ pub(crate) fn landmarks_selected_index(
         let turn: String = row.get(0)?;
         let first: i64 = row.get(1)?;
         let last: i64 = row.get(2)?;
-        let detail_sql = r#"SELECT ordinal,substr(maka_content_text(body,body_encoding),1,96),origin_json,block_id,block_slot FROM agent_recall_messages WHERE namespace_id=?1 AND turn=?2 AND sequence=?3 AND internal=0 AND role='"user"' AND (origin_json IS NULL OR ?4) ORDER BY (origin_json IS NULL) DESC, ordinal LIMIT 1"#;
+        let detail_sql = r#"SELECT ordinal,substr(maka_content_text(body,body_encoding),1,96),origin_json,block_id,block_slot FROM agent_recall_messages WHERE namespace_id=?1 AND turn=?2 AND sequence=?3 AND internal=0 AND role='"user"' ORDER BY (origin_json IS NULL) DESC, ordinal LIMIT 1"#;
         let (ordinal, inline_body, origin_raw, block_id, block_slot): (
             i64,
             String,
             Option<String>,
             Option<i64>,
             Option<i64>,
-        ) = c.query_row(detail_sql, params![ns_id, turn, first, has_extra], |r| {
+        ) = c.query_row(detail_sql, params![ns_id, turn, first], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?;
         let origin: Option<maka_agent_facts::message::MessageOrigin> =
@@ -571,7 +492,16 @@ pub(crate) fn landmarks_selected_index(
             };
             landmark_label(&body)
         };
-        let last_ordinal:i64=c.query_row("SELECT MAX(ordinal) FROM agent_recall_messages WHERE namespace_id=? AND turn=? AND sequence=? AND internal=0",params![ns_id,turn,last],|r|r.get(0))?;
+        let last_ordinal: i64 = c
+            .prepare_cached(&format!(
+                "SELECT MAX(d.ordinal) FROM agent_recall_messages d {STAGES}
+             WHERE d.namespace_id=?1 AND d.turn=?3 AND d.sequence=?4
+               AND d.internal=0 AND {cut_visible}"
+            ))?
+            .query_row(
+                params![ns_id, number(cut.through_sequence)?, turn, last],
+                |r| r.get(0),
+            )?;
         let mut last_position = RowPosition {
             source_sequence: unsigned(last)?,
             item_index: unsigned(last_ordinal)?,
@@ -670,7 +600,13 @@ impl Query for ReadPositions {
         } else {
             "AND d.internal=0"
         };
-        let mut statement=c.prepare_cached(&format!("SELECT d.sequence,d.ordinal FROM agent_recall_messages d WHERE d.namespace_id=? AND d.sequence<=? AND (d.sequence,d.ordinal){comparison}(?,?) {visible} ORDER BY d.sequence {order},d.ordinal {order} LIMIT ?"))?;
+        let cut_visible = query::row_visible_at("?2");
+        let mut statement = c.prepare_cached(&format!(
+            "SELECT d.sequence,d.ordinal FROM agent_recall_messages d {STAGES}
+             WHERE d.namespace_id=?1 AND {cut_visible}
+               AND (d.sequence,d.ordinal){comparison}(?3,?4) {visible}
+             ORDER BY d.sequence {order},d.ordinal {order} LIMIT ?5"
+        ))?;
         let mut rows = statement.query(params![
             ns_id,
             number(cut.through_sequence)?,
@@ -731,13 +667,16 @@ pub(crate) fn landmarks_count_index(
     let Some(ns_id) = crate::namespace::find_id(c, owner_key, &cut.session)? else {
         return Ok(0);
     };
+    let cut_visible = query::row_visible_at("?2");
     let count: i64 = c.query_row(
-        "SELECT COUNT(*) FROM(SELECT d.turn FROM agent_recall_messages d JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence WHERE d.namespace_id=?1 AND d.sequence<=?2 AND h.admission_sequence>?3 AND d.internal=0 AND d.role='\"user\"' AND (d.origin_json IS NULL OR (?4 IS NOT NULL AND d.turn IN (SELECT value FROM json_each(?4)))) GROUP BY d.turn)",
+        &format!("SELECT COUNT(*) FROM(SELECT d.turn FROM agent_recall_messages d {STAGES} JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence WHERE d.namespace_id=?1 AND {cut_visible} AND h.admission_sequence>?3 AND d.internal=0 AND d.role='\"user\"' AND (d.origin_json IS NULL OR (?4 IS NOT NULL AND d.turn IN (SELECT value FROM json_each(?4)))
+            OR EXISTS(SELECT 1 FROM agent_room_reply_landmarks WHERE session=?5 AND turn=d.turn)) GROUP BY d.turn)"),
         params![
             ns_id,
             number(cut.through_sequence)?,
             number(min_admission)?,
             extra_turns_json,
+            cut.session,
         ],
         |r| r.get(0),
     )?;

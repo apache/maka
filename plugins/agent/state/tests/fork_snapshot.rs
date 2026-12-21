@@ -875,17 +875,12 @@ async fn live_fork_defers_navigation_index_until_search_and_handles_cancellation
 }
 
 impl Fixture {
-    async fn append_interrupted_cell_run(
+    fn prepare_tool(
         &self,
-        session: &str,
-        prompt: &str,
+        run: RunId,
         call: &str,
-        terminal: Terminal,
-        settlement: Option<ToolSettlement>,
-        queue_final_notice: bool,
         at_ms: u64,
-    ) -> RunId {
-        let (run, head, claim) = self.admit_message(session, prompt, at_ms).await;
+    ) -> (AgentStepLink, ToolKey, Vec<Change>, Vec<ContentBlob>) {
         let surface = ContentBlob::json(&CompositionSurface {
             system_prompt: None,
             tools: Vec::new(),
@@ -905,8 +900,81 @@ impl Fixture {
             attempt,
             call: call.to_string(),
         };
+        let facts = [
+            Fact::StepPrepared {
+                step,
+                request: req.reference().clone(),
+                adjudications: vec![],
+            },
+            Fact::ModelAttemptPrepared { attempt, step },
+            Fact::ModelAttemptAdmitted {
+                attempt,
+                upstream: json!({}),
+            },
+            Fact::ModelObserved {
+                attempt,
+                index: 0,
+                continuation: None,
+                part: ModelPart::ToolCall {
+                    call: ModelToolCall {
+                        id: call.into(),
+                        name: "exec".into(),
+                        input: ToolInput::Json(json!({"code":"1 + 1"})),
+                        provider_options: None,
+                        provider_executed: false,
+                    },
+                },
+            },
+            Fact::ModelClosed {
+                attempt,
+                outcome: Outcome::Success,
+                diagnostic: None,
+                usage: ModelUsage::default(),
+                protocol: json!({}),
+            },
+            Fact::ModelCleanupObserved {
+                attempt,
+                cleanup: OperationCleanup::Confirmed,
+            },
+            Fact::ToolDecided {
+                tool: tool.clone(),
+                decision: ToolDecision::Approved {
+                    input: self.empty.reference().clone(),
+                    resources: vec![],
+                    approval: None,
+                    display: ToolDisplay::default(),
+                    semantics: ToolSemantics::Parallel,
+                },
+            },
+            Fact::ToolAdmitted { tool: tool.clone() },
+        ];
+        let changes = facts
+            .into_iter()
+            .zip([10, 20, 30, 40, 50, 55, 60, 70])
+            .map(|(fact, offset)| Change::new(fact, UnixMillis((at_ms + offset) as i64)))
+            .collect();
+        (
+            AgentStepLink { run, step, attempt },
+            tool,
+            changes,
+            vec![surface, req],
+        )
+    }
+
+    async fn append_interrupted_cell_run(
+        &self,
+        session: &str,
+        prompt: &str,
+        call: &str,
+        terminal: Terminal,
+        settlement: Option<ToolSettlement>,
+        queue_final_notice: bool,
+        at_ms: u64,
+    ) -> RunId {
+        let (run, head, claim) = self.admit_message(session, prompt, at_ms).await;
+        let (link, tool, mut changes, mut contents) = self.prepare_tool(run, call, at_ms);
         let owner = CellOwner::Agent {
-            link: AgentStepLink { run, step, attempt },
+            link,
             call: call.to_string(),
         };
         let cell = owner.cell_id().unwrap();
@@ -968,80 +1036,7 @@ impl Fixture {
         })
         .unwrap();
 
-        let mut changes = vec![
-            Change::new(
-                Fact::StepPrepared {
-                    step,
-                    request: req.reference().clone(),
-                    adjudications: Vec::new(),
-                },
-                UnixMillis((at_ms + 10) as i64),
-            ),
-            Change::new(
-                Fact::ModelAttemptPrepared { attempt, step },
-                UnixMillis((at_ms + 20) as i64),
-            ),
-            Change::new(
-                Fact::ModelAttemptAdmitted {
-                    attempt,
-                    upstream: json!({}),
-                },
-                UnixMillis((at_ms + 30) as i64),
-            ),
-            Change::new(
-                Fact::ModelObserved {
-                    attempt,
-                    index: 0,
-                    continuation: None,
-                    part: ModelPart::ToolCall {
-                        call: ModelToolCall {
-                            id: call.to_string(),
-                            name: "exec".into(),
-                            input: ToolInput::Json(json!({"code": "1 + 1"})),
-                            provider_options: None,
-                            provider_executed: false,
-                        },
-                    },
-                },
-                UnixMillis((at_ms + 40) as i64),
-            ),
-            Change::new(
-                Fact::ModelClosed {
-                    attempt,
-                    outcome: Outcome::Success,
-                    diagnostic: None,
-                    usage: ModelUsage::default(),
-                    protocol: json!({}),
-                },
-                UnixMillis((at_ms + 50) as i64),
-            ),
-            Change::new(
-                Fact::ModelCleanupObserved {
-                    attempt,
-                    cleanup: OperationCleanup::Confirmed,
-                },
-                UnixMillis((at_ms + 55) as i64),
-            ),
-            Change::new(
-                Fact::ToolDecided {
-                    tool: tool.clone(),
-                    decision: ToolDecision::Approved {
-                        input: self.empty.reference().clone(),
-                        resources: Vec::new(),
-                        approval: None,
-                        display: ToolDisplay {
-                            title: None,
-                            presentation: None,
-                        },
-                        semantics: ToolSemantics::Parallel,
-                    },
-                },
-                UnixMillis((at_ms + 60) as i64),
-            ),
-            Change::new(
-                Fact::ToolAdmitted { tool: tool.clone() },
-                UnixMillis((at_ms + 70) as i64),
-            ),
+        changes.extend([
             Change {
                 id: cell.started_fact_id(),
                 at: UnixMillis((at_ms + 80) as i64),
@@ -1084,16 +1079,14 @@ impl Fixture {
                 },
                 UnixMillis((at_ms + 110) as i64),
             ),
-        ];
-        let mut contents = vec![
-            surface,
-            req,
+        ]);
+        contents.extend([
             evidence.clone(),
             report.clone(),
             tool_return.clone(),
             tool_accepted.clone(),
             child_return.clone(),
-        ];
+        ]);
         if let Some(settlement) = settlement {
             changes.push(Change::new(
                 Fact::Cell {
@@ -1970,4 +1963,134 @@ async fn historical_unclosed_failed_run_with_unadmitted_blocker_replays_reads_an
             .await,
         Err(StoreError::InvalidTransition(_))
     ));
+}
+
+#[tokio::test]
+async fn snapshot_search_unwraps_operation_replies_without_leaking_envelope_fields() {
+    use maka_agent_facts::{
+        operation::{RecordedOperationReply, RecordedOperationResult},
+        tool_call::RejectionKind,
+    };
+    use maka_agent_state::recall::Field;
+    use maka_plugin_core::operation::{OperationOutcome, OperationResult, Receipt, RecoveryRef};
+
+    let fx = Fixture::open().await;
+    let stop = CancellationToken::new();
+    let (session, at) = ("s_op_reply_search", 1_700_000_000_000);
+    fx.create_session(session, "OpReply Search", at).await;
+    let (run, head, claim) = fx.admit_message(session, "run", at + 10).await;
+    let (link, tool, mut changes, mut contents) = fx.prepare_tool(run, "c1", at + 10);
+    let digest = format!("sha256-{}", "a".repeat(64));
+    let reference: RecoveryRef = serde_json::from_value(json!({
+        "source": {"stateDomain":"a".repeat(64),"deployment":Uuid::new_v4(),"revision":1},
+        "namespace":[Uuid::new_v4()], "export":"t", "method":"m",
+        "operation":Uuid::new_v4(), "fingerprint":digest, "recovery":"journal_v1",
+        "contract":{"name":"c","version":1,"transport":"local","digest":digest}
+    }))
+    .unwrap();
+    let stamp = |offset| UnixMillis((at + offset) as i64);
+    changes.push(Change::new(
+        Fact::ToolOriginalBound {
+            tool: tool.clone(),
+            reference: reference.clone(),
+        },
+        stamp(100),
+    ));
+    let value = ContentBlob::json(&OperationResult::Success {
+        value: json!("observed-secret-val"),
+    })
+    .unwrap();
+    changes.push(Change::new(
+        Fact::OperationObserved {
+            tool,
+            reply: RecordedOperationReply {
+                reference,
+                receipt: Receipt::Recorded {
+                    outcome: OperationOutcome::Returned {
+                        result: RecordedOperationResult::Referenced {
+                            content: value.reference().clone(),
+                            is_error: false,
+                        },
+                    },
+                    cleanup: OperationCleanup::Confirmed,
+                },
+            },
+        },
+        stamp(110),
+    ));
+    contents.push(value);
+    let owner = CellOwner::Agent {
+        link,
+        call: "c1".into(),
+    };
+    let cell = owner.cell_id().unwrap();
+    let child_op = Uuid::new_v4();
+    let cell_src = ContentBlob::json(&json!({"code":"tools.Read()"})).unwrap();
+    changes.push(Change {
+        id: cell.started_fact_id(),
+        at: stamp(120),
+        fact: Fact::Cell {
+            event: CellEvent::Started {
+                cell,
+                owner,
+                source: cell_src.reference().clone(),
+            },
+        },
+    });
+    let prepared = CellEvent::ChildPrepared {
+        cell,
+        operation: child_op,
+        name: "Read".into(),
+        semantics: ToolSemantics::Parallel,
+        input: cell_src.reference().clone(),
+        resources: vec![],
+    };
+    let rejected = CellEvent::ChildRejected {
+        cell,
+        operation: child_op,
+        reason: RejectionKind::PolicyDenied,
+        diagnostic: "child-rejected-unique-diagnostic".into(),
+    };
+    changes.extend(
+        [(130, prepared), (140, rejected)]
+            .map(|(offset, event)| Change::new(Fact::Cell { event }, stamp(offset))),
+    );
+    contents.push(cell_src);
+    fx.store
+        .append(&claim, head, changes, contents)
+        .await
+        .unwrap();
+    let history = fx.history(session);
+    let snap = history
+        .capture_snapshot(
+            CaptureRequest {
+                id: SnapshotId::new(),
+                cut: history.capture().await.unwrap(),
+            },
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    let tree = SourceTree::snapshot(&snap).await.unwrap();
+    for (needle, include_internal, field) in [
+        ("observed-secret-val", false, Some(Field::Result)),
+        (
+            "child-rejected-unique-diagnostic",
+            false,
+            Some(Field::Result),
+        ),
+        ("journal_v1", false, None),
+        ("stateDomain", false, None),
+        ("cleanup", false, None),
+        ("deployment", false, None),
+        ("journal_v1", true, Some(Field::Receipt)),
+    ] {
+        let mut request = find_request(needle);
+        request.include_internal = include_internal;
+        let page = tree.find_page(request, stop.clone()).await.unwrap();
+        match field {
+            Some(field) => assert!(page.matches.iter().any(|m| m.field == field), "{needle}"),
+            None => assert!(page.matches.is_empty(), "{needle}"),
+        }
+    }
 }

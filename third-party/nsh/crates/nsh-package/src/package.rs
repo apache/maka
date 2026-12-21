@@ -1,12 +1,16 @@
 //! `.nshpkg`: building and verifying packages.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read as _,
+};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::{
     Error,
+    host::{NshmRequirement, Requirements},
     keys::{PublicKey, SecretKey, hex},
     trust::Certificate,
 };
@@ -122,6 +126,30 @@ impl Extension {
 
 /// The header field an extension is in (and its name in `critical`).
 const EXTENSION: &str = "extension";
+/// The header field that declares payload compression (and its name in `critical`).
+const COMPRESSION: &str = "compression";
+/// The zstd codec name written to `Header::compression` and `FileEntry::compression`.
+const COMPRESSION_ZSTD: &str = "zstd";
+/// First runtime version whose `nsh-package` reads zstd-compressed payloads.
+/// Packages explicitly targeting an older `minRuntime` stay uncompressed so
+/// those runtimes can still load them.
+///
+/// Matches `Cargo.toml`'s current `0.10.0` on `main` (so `open()` and
+/// `check_min_runtime()` accept it before a release bump); pre-PR `0.10.0` /
+/// `0.10.1` runtimes still refuse compressed packages via `header.critical`.
+/// Bump this to the first release version that ships zstd support (e.g.
+/// `0.10.2` or `0.11.0`) when cutting that release so `HostProfile::check`
+/// filters out older `0.10.x` hosts before download.
+const COMPRESSION_MIN_RUNTIME: &str = "0.10.0";
+/// Zstd compression level used when assembling packages. Packages are built
+/// once and downloaded many times, and zstd decompression speed is independent
+/// of compression level.
+const ZSTD_LEVEL: i32 = 19;
+/// Cap on any single decompressed file (256 MiB) to guard against compression bombs.
+const MAX_DECOMPRESSED_FILE: usize = 256 << 20;
+/// Cap on the initial pre-allocated decode buffer (16 MiB) so a forged zstd
+/// frame header cannot trigger a 256 MiB allocation before decoding fails.
+const MAX_INITIAL_DECOMPRESS_CAP: usize = 16 << 20;
 
 /// What a file in a package is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +174,9 @@ struct FileEntry {
     offset: u64,
     size: u64,
     sha256: String,
+    /// Codec applied to this file's stored bytes (`"zstd"`), omitted when raw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compression: Option<String>,
     /// Fields of a newer runtime, which may change what the bytes are.
     #[serde(flatten, skip_serializing)]
     unknown: BTreeMap<String, serde_json::Value>,
@@ -153,10 +184,14 @@ struct FileEntry {
 
 impl FileEntry {
     /// What the file is, if this runtime knows how to read it: a newer
-    /// kind, or a field that may change what its bytes are (compressed,
-    /// say), leaves it unused (it is still hashed).
+    /// kind, an unknown compression codec, or a field that may change what
+    /// its bytes are leaves it unused (it is still hashed).
     fn known_kind(&self) -> Option<FileKind> {
-        self.kind.filter(|_| self.unknown.is_empty())
+        let codec_ok = self
+            .compression
+            .as_deref()
+            .is_none_or(|c| c == COMPRESSION_ZSTD);
+        self.kind.filter(|_| self.unknown.is_empty() && codec_ok)
     }
 }
 
@@ -203,6 +238,19 @@ pub struct Header {
     /// Set for an extension package (see [`Extension`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extension: Option<Extension>,
+    /// Payload compression used by one or more entries in `files` (`"zstd"`).
+    /// Always named in `critical` when set, so older runtimes that do not know
+    /// `compression` refuse the package cleanly instead of ignoring compressed
+    /// files and failing mid-load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compression: Option<String>,
+    /// The Rust nshm it calls into, by crate name. Not critical: a runtime
+    /// that does not know it runs the package as before.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    requires: BTreeMap<String, NshmRequirement>,
+    /// The optional runtime parts it does not load without. Not critical.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    parts: BTreeSet<String>,
     /// Fields a runtime must understand to run the package: a runtime that
     /// does not know one of them refuses it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -212,8 +260,10 @@ pub struct Header {
     unknown: BTreeMap<String, serde_json::Value>,
 }
 
-/// What goes into a package.
+/// What goes into a package: [`Contents::new`], then the builder methods
+/// for what it has besides the app and its source.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Contents {
     /// The app.
     pub app: App,
@@ -234,6 +284,78 @@ pub struct Contents {
     /// Set to build an extension package rather than an app's: `app` is
     /// then the extension.
     pub extension: Option<Extension>,
+    /// The Rust nshm it calls into, by crate name (see [`NshmRequirement`]);
+    /// versions are `MAJOR.MINOR.PATCH`. Hosts that link none of a required
+    /// one, or an incompatible version, do not run the package.
+    pub requires: BTreeMap<String, NshmRequirement>,
+    /// The optional runtime parts it does not load without (`plot`).
+    pub parts: BTreeSet<String>,
+}
+
+impl Contents {
+    /// A package of `app` whose bundle is `source`, with nothing else.
+    pub fn new(app: App, source: impl Into<String>) -> Contents {
+        Contents {
+            app,
+            capabilities: None,
+            source: source.into(),
+            bytecode: None,
+            source_map: None,
+            assets: Vec::new(),
+            min_runtime: None,
+            extension: None,
+            requires: BTreeMap::new(),
+            parts: BTreeSet::new(),
+        }
+    }
+
+    /// Declares `capabilities` (JSON form).
+    pub fn capabilities(mut self, capabilities: serde_json::Value) -> Contents {
+        self.capabilities = Some(capabilities);
+        self
+    }
+
+    /// Adds the bundle as bytecode compiled for `version`.
+    pub fn bytecode(mut self, bytecode: Vec<u8>, version: impl Into<String>) -> Contents {
+        self.bytecode = Some((bytecode, version.into()));
+        self
+    }
+
+    /// Adds the source map.
+    pub fn source_map(mut self, source_map: impl Into<String>) -> Contents {
+        self.source_map = Some(source_map.into());
+        self
+    }
+
+    /// Adds an asset at `path` (as in `asset:/<path>`).
+    pub fn asset(mut self, path: impl Into<String>, bytes: Vec<u8>) -> Contents {
+        self.assets.push((path.into(), bytes));
+        self
+    }
+
+    /// Lowers the minimum runtime to `min_runtime` (`MAJOR.MINOR.PATCH`).
+    pub fn min_runtime(mut self, min_runtime: impl Into<String>) -> Contents {
+        self.min_runtime = Some(min_runtime.into());
+        self
+    }
+
+    /// Builds an extension package: `app` is then the extension.
+    pub fn extension(mut self, extension: Extension) -> Contents {
+        self.extension = Some(extension);
+        self
+    }
+
+    /// Also requires nshm crate `name` as `requirement` says.
+    pub fn require(mut self, name: impl Into<String>, requirement: NshmRequirement) -> Contents {
+        self.requires.insert(name.into(), requirement);
+        self
+    }
+
+    /// Also requires runtime part `part`.
+    pub fn part(mut self, part: impl Into<String>) -> Contents {
+        self.parts.insert(part.into());
+        self
+    }
 }
 
 fn check_path(path: &str) -> Result<(), Error> {
@@ -317,7 +439,41 @@ pub fn build(
     if let Some(min) = &contents.min_runtime {
         crate::check_min_runtime(min).map_err(Error::Format)?;
     }
+    check_requirements(contents)?;
     assemble(contents, key, certificate, created_at)
+}
+
+/// Checks a package's requirements before signing: crate and part
+/// names as Cargo writes them, and versions as signers write them (a host
+/// would read anything else as unmet).
+fn check_requirements(contents: &Contents) -> Result<(), Error> {
+    let is_name = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    for (name, requirement) in &contents.requires {
+        if !is_name(name) {
+            return Err(Error::Format(format!(
+                "required nshm `{}` is not a crate name",
+                name.escape_debug()
+            )));
+        }
+        if !crate::is_full_version(&requirement.version) {
+            return Err(Error::Format(format!(
+                "required nshm `{name}` version `{}` is not a version (MAJOR.MINOR.PATCH, e.g. 0.3.0)",
+                requirement.version
+            )));
+        }
+    }
+    if let Some(part) = contents.parts.iter().find(|p| !is_name(p)) {
+        return Err(Error::Format(format!(
+            "required runtime part `{}` is not a part name",
+            part.escape_debug()
+        )));
+    }
+    Ok(())
 }
 
 /// Signs a package again with `key`, which `certificate` certifies (it must
@@ -371,6 +527,64 @@ pub fn resign(bytes: &[u8], key: &SecretKey, certificate: &Certificate) -> Resul
     Ok(out)
 }
 
+/// Compresses `data` with zstd when doing so shrinks it; otherwise returns the
+/// original bytes uncompressed. Uses `zstd::bulk::compress` so the exact
+/// uncompressed length is recorded in the zstd frame header for single-pass
+/// pre-allocated decoding.
+fn maybe_compress(data: &[u8]) -> Result<(Vec<u8>, Option<String>), Error> {
+    if data.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let compressed = zstd::bulk::compress(data, ZSTD_LEVEL)
+        .map_err(|e| Error::Format(format!("zstd compress: {e}")))?;
+    if compressed.len() < data.len() {
+        Ok((compressed, Some(COMPRESSION_ZSTD.to_owned())))
+    } else {
+        Ok((data.to_vec(), None))
+    }
+}
+
+/// Decompresses `data` according to `file.compression`, enforcing
+/// [`MAX_DECOMPRESSED_FILE`].
+fn decode_file_data(data: &[u8], file: &FileEntry) -> Result<Vec<u8>, Error> {
+    match file.compression.as_deref() {
+        None => Ok(data.to_vec()),
+        Some(COMPRESSION_ZSTD) => {
+            let initial_cap = match zstd::zstd_safe::get_frame_content_size(data) {
+                Ok(Some(size)) if size > MAX_DECOMPRESSED_FILE as u64 => {
+                    return Err(Error::Format(format!(
+                        "file `{}` exceeds maximum decompressed size",
+                        file.path
+                    )));
+                }
+                Ok(Some(size)) => (size as usize).min(MAX_INITIAL_DECOMPRESS_CAP),
+                _ => 0,
+            };
+            let decoder = zstd::stream::read::Decoder::new(data).map_err(|e| {
+                Error::Format(format!("file `{}`: invalid zstd stream: {e}", file.path))
+            })?;
+            let mut out = Vec::with_capacity(initial_cap);
+            decoder
+                .take((MAX_DECOMPRESSED_FILE + 1) as u64)
+                .read_to_end(&mut out)
+                .map_err(|e| {
+                    Error::Format(format!("file `{}`: zstd decompress: {e}", file.path))
+                })?;
+            if out.len() > MAX_DECOMPRESSED_FILE {
+                return Err(Error::Format(format!(
+                    "file `{}` exceeds maximum decompressed size",
+                    file.path
+                )));
+            }
+            Ok(out)
+        }
+        Some(other) => Err(Error::Format(format!(
+            "file `{}` uses unsupported compression `{other}`",
+            file.path
+        ))),
+    }
+}
+
 /// The package bytes, signed by `key`, without checking the certificate.
 fn assemble(
     contents: &Contents,
@@ -378,53 +592,82 @@ fn assemble(
     certificate: &Certificate,
     created_at: u64,
 ) -> Result<Vec<u8>, Error> {
-    let mut blobs: Vec<(String, FileKind, &[u8])> = vec![(
+    let min_runtime = contents
+        .min_runtime
+        .clone()
+        .unwrap_or_else(|| crate::RUNTIME_VERSION.to_owned());
+    let compress = crate::version_at_least(&min_runtime, COMPRESSION_MIN_RUNTIME);
+
+    let mut raw_blobs: Vec<(String, FileKind, &[u8])> = vec![(
         "bundle.js".into(),
         FileKind::Source,
         contents.source.as_bytes(),
     )];
     let mut bytecode_version = String::new();
     if let Some((bytecode, version)) = &contents.bytecode {
-        blobs.push(("bundle.nshc".into(), FileKind::Bytecode, bytecode));
+        raw_blobs.push(("bundle.nshc".into(), FileKind::Bytecode, bytecode));
         bytecode_version = version.clone();
     }
     if let Some(map) = &contents.source_map {
-        blobs.push(("bundle.js.map".into(), FileKind::SourceMap, map.as_bytes()));
+        raw_blobs.push(("bundle.js.map".into(), FileKind::SourceMap, map.as_bytes()));
     }
     for (path, bytes) in &contents.assets {
-        blobs.push((path.clone(), FileKind::Asset, bytes));
+        raw_blobs.push((path.clone(), FileKind::Asset, bytes));
     }
-    let mut files = Vec::with_capacity(blobs.len());
+
+    let mut stored_blobs: Vec<Vec<u8>> = Vec::with_capacity(raw_blobs.len());
+    let mut files = Vec::with_capacity(raw_blobs.len());
     let mut offset = 0u64;
-    for (path, kind, data) in &blobs {
+    let mut any_compressed = false;
+    for (path, kind, raw) in raw_blobs {
+        let (data, compression) = if compress {
+            maybe_compress(raw)?
+        } else {
+            (raw.to_vec(), None)
+        };
+        if compression.is_some() {
+            any_compressed = true;
+        }
+        let size = data.len() as u64;
         files.push(FileEntry {
-            path: path.clone(),
-            kind: Some(*kind),
+            path,
+            kind: Some(kind),
             offset,
-            size: data.len() as u64,
-            sha256: hex(&Sha256::digest(data)),
+            size,
+            sha256: hex(&Sha256::digest(&data)),
+            compression,
             unknown: BTreeMap::new(),
         });
-        offset += data.len() as u64;
+        offset += size;
+        stored_blobs.push(data);
     }
     check_assets(&files)?;
+
+    let mut critical: Vec<String> = contents
+        .extension
+        .iter()
+        .map(|_| EXTENSION.to_owned())
+        .collect();
+    let header_compression = if any_compressed {
+        critical.push(COMPRESSION.to_owned());
+        Some(COMPRESSION_ZSTD.to_owned())
+    } else {
+        None
+    };
+
     let header = Header {
         app: contents.app.clone(),
         capabilities: contents.capabilities.clone(),
         bytecode_version,
-        min_runtime: contents
-            .min_runtime
-            .clone()
-            .unwrap_or_else(|| crate::RUNTIME_VERSION.to_owned()),
+        min_runtime,
         created_at,
         certificate: certificate.clone(),
         files,
         extension: contents.extension.clone(),
-        critical: contents
-            .extension
-            .iter()
-            .map(|_| EXTENSION.to_owned())
-            .collect(),
+        compression: header_compression,
+        requires: contents.requires.clone(),
+        parts: contents.parts.clone(),
+        critical,
         unknown: BTreeMap::new(),
     };
     let header = serde_json::to_vec(&header).expect("serializable");
@@ -434,7 +677,7 @@ fn assemble(
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&(header.len() as u32).to_le_bytes());
     out.extend_from_slice(&header);
-    for (_, _, data) in &blobs {
+    for data in &stored_blobs {
         out.extend_from_slice(data);
     }
     let signature = key.sign(PACKAGE, &out);
@@ -470,6 +713,10 @@ pub struct VerifiedPackage {
     /// extension. Where an app's package is expected, one with this set
     /// must be refused (and the other way around).
     pub extension: Option<Extension>,
+    /// Its requirements of its host: the minimum runtime (which this runtime
+    /// meets, or it would not have verified), the Rust nshm and the runtime
+    /// parts. [`crate::HostProfile::check`] says whether a host meets them.
+    pub requirements: Requirements,
     /// What this runtime left unused, as a newer signer wrote it: top-level
     /// header fields it does not know, files of kinds (or with fields) it
     /// does not know. Unknown `app` fields are ignored without a mention.
@@ -562,7 +809,8 @@ pub fn source_map(bytes: &[u8]) -> Result<Option<String>, Error> {
         return Ok(None);
     };
     let data = file_data(bytes, data_start, signed, file)?;
-    String::from_utf8(data.to_vec())
+    let data = decode_file_data(data, file)?;
+    String::from_utf8(data)
         .map(Some)
         .map_err(|_| Error::Format("the source map is not UTF-8".into()))
 }
@@ -620,6 +868,15 @@ impl Header {
     pub fn extension(&self) -> Option<&Extension> {
         self.extension.as_ref()
     }
+
+    /// Its requirements of its host, for [`crate::HostProfile::check`].
+    pub fn requirements(&self) -> Requirements {
+        Requirements {
+            min_runtime: Some(self.min_runtime.clone()),
+            requires: self.requires.clone(),
+            parts: self.parts.clone(),
+        }
+    }
 }
 
 /// Verifies `bytes` against `roots`, refusing revoked release keys.
@@ -652,6 +909,13 @@ pub(crate) fn open(
             "it needs `{field}`, which this runtime does not support (a newer runtime does)"
         )));
     }
+    if let Some(codec) = header.compression.as_deref()
+        && codec != COMPRESSION_ZSTD
+    {
+        return Err(Error::Format(format!(
+            "it needs compression `{codec}`, which this runtime does not support (a newer runtime does)"
+        )));
+    }
     check_app_id(&header.app.id)?;
     certified.covers(&header.app.id, header.created_at)?;
     if !crate::version_at_least(crate::RUNTIME_VERSION, &header.min_runtime) {
@@ -673,6 +937,7 @@ pub(crate) fn open(
         key_id,
         created_at: header.created_at,
         extension: header.extension.clone(),
+        requirements: header.requirements(),
         ignored: header
             .unknown
             .keys()
@@ -688,18 +953,24 @@ pub(crate) fn open(
         };
         match kind {
             FileKind::Source => {
-                package.source = String::from_utf8(data.to_vec())
+                let decoded = decode_file_data(data, file)?;
+                package.source = String::from_utf8(decoded)
                     .map_err(|_| Error::Format("source is not UTF-8".into()))?;
                 seen_source = true;
             }
             FileKind::Bytecode if header.bytecode_version == bytecode_version => {
-                package.bytecode = Some(data.to_vec());
+                package.bytecode = Some(decode_file_data(data, file)?);
             }
             // Compiled for another runtime: the source runs instead.
             FileKind::Bytecode => {}
-            FileKind::SourceMap => package.source_map = String::from_utf8(data.to_vec()).ok(),
+            FileKind::SourceMap => {
+                let decoded = decode_file_data(data, file)?;
+                package.source_map = String::from_utf8(decoded).ok();
+            }
             FileKind::Asset => {
-                package.assets.push((file.path.clone(), data.to_vec()));
+                package
+                    .assets
+                    .push((file.path.clone(), decode_file_data(data, file)?));
             }
         }
     }
@@ -715,21 +986,13 @@ mod tests {
     use crate::{TrustStore, certify};
 
     fn contents(id: &str) -> Contents {
-        Contents {
-            app: App {
-                id: id.into(),
-                name: "Demo".into(),
-                version: "1.0.0".into(),
-                build: 1,
-            },
-            capabilities: None,
-            source: "1".into(),
-            bytecode: None,
-            source_map: None,
-            assets: Vec::new(),
-            min_runtime: None,
-            extension: None,
-        }
+        let app = App {
+            id: id.into(),
+            name: "Demo".into(),
+            version: "1.0.0".into(),
+            build: 1,
+        };
+        Contents::new(app, "1")
     }
 
     /// A signer that skips its own checks still cannot get past a device.
@@ -1016,7 +1279,7 @@ mod tests {
                 .is_some()
         );
         let bytes = newer(&with_bytecode, &key, &cert, |header, _| {
-            header["files"][1]["compression"] = "zstd".into();
+            header["files"][1]["encoding"] = "custom".into();
         });
         let package = store.verify(&bytes, "v").unwrap();
         assert!(package.bytecode().is_none());
@@ -1110,7 +1373,7 @@ mod tests {
             header["expiresAt"] = 1.into();
             header["critical"] = serde_json::json!(["expiresAt"]);
             header["app"]["channel"] = "beta".into();
-            header["files"][1]["compression"] = "zstd".into();
+            header["files"][1]["encoding"] = "custom".into();
             header["files"]
                 .as_array_mut()
                 .unwrap()
@@ -1128,7 +1391,7 @@ mod tests {
         assert_eq!(json["expiresAt"], 1);
         assert_eq!(json["critical"], serde_json::json!(["expiresAt"]));
         assert_eq!(json["app"]["channel"], "beta");
-        assert_eq!(json["files"][1]["compression"], "zstd");
+        assert_eq!(json["files"][1]["encoding"], "custom");
         assert_eq!(json["files"][2]["kind"], "chunk");
         // Still refused here, as before: this runtime does not know `expiresAt`.
         assert!(
@@ -1221,6 +1484,160 @@ mod tests {
         assert!(store.verify(&bytes, "v").is_ok());
     }
 
+    fn with_requirements() -> Contents {
+        contents("com.example.demo")
+            .require("acme-ui", NshmRequirement::new("0.3.0"))
+            .require(
+                "acme-chart",
+                NshmRequirement::new("1.2.0-beta.1").optional(true),
+            )
+            .part("plot")
+            .part("rich-editor")
+    }
+
+    /// What a package needs of its host is written as given and read back,
+    /// from the header and from the verified package, and is not critical.
+    #[test]
+    fn requirements_round_trip() {
+        let (key, cert, store) = signer();
+        let bytes = build(&with_requirements(), &key, &cert).unwrap();
+        let json = header_json(&bytes);
+        assert_eq!(
+            json["requires"],
+            serde_json::json!({
+                "acme-chart": { "version": "1.2.0-beta.1", "optional": true },
+                "acme-ui": { "version": "0.3.0" },
+            })
+        );
+        assert_eq!(json["parts"], serde_json::json!(["plot", "rich-editor"]));
+        // Runtimes that do not know them run the package as before.
+        assert!(json.get("critical").is_none());
+
+        let header = verify_signature(&bytes).unwrap();
+        assert_eq!(header.requirements().requires, with_requirements().requires);
+        assert_eq!(header.requirements().parts, with_requirements().parts);
+        let verified = store.verify(&bytes, "v").unwrap();
+        assert_eq!(verified.requirements, header.requirements());
+        assert_eq!(
+            verified.requirements.min_runtime.as_deref(),
+            Some(crate::RUNTIME_VERSION)
+        );
+        assert_eq!(verified.requirements.requires["acme-ui"].version, "0.3.0");
+        assert!(verified.requirements.requires["acme-chart"].optional);
+        assert!(verified.ignored.is_empty(), "{:?}", verified.ignored);
+    }
+
+    /// A package that needs nothing beyond its runtime has neither field,
+    /// and one from a signer that did not know them reads as needing none.
+    #[test]
+    fn requirements_are_left_out_when_empty() {
+        let (key, cert, store) = signer();
+        let bytes = build(&contents("com.example.demo"), &key, &cert).unwrap();
+        let json = header_json(&bytes);
+        assert!(json.get("requires").is_none());
+        assert!(json.get("parts").is_none());
+        let verified = store.verify(&bytes, "v").unwrap();
+        assert!(verified.requirements.requires.is_empty());
+        assert!(verified.requirements.parts.is_empty());
+        // Empty ones as a signer may still write them.
+        let bytes = newer(&contents("com.example.demo"), &key, &cert, |header, _| {
+            header["requires"] = serde_json::json!({});
+            header["parts"] = serde_json::json!([]);
+        });
+        let verified = store.verify(&bytes, "v").unwrap();
+        assert!(verified.requirements.requires.is_empty());
+        assert!(verified.ignored.is_empty());
+    }
+
+    /// Signing again keeps both as the first signer wrote them, entries
+    /// and fields this runtime does not know included.
+    #[test]
+    fn resigning_keeps_requirements() {
+        let (ci, ci_cert, _) = signer();
+        let (key, cert, store) = signer();
+        let original = newer(&with_requirements(), &ci, &ci_cert, |header, _| {
+            header["requires"]["acme-ui"]["future"] = 1.into();
+        });
+        let bytes = resign(&original, &key, &cert).unwrap();
+        let (before, after) = (header_json(&original), header_json(&bytes));
+        assert_eq!(after["requires"], before["requires"]);
+        assert_eq!(after["parts"], before["parts"]);
+        assert_eq!(after["requires"]["acme-ui"]["future"], 1);
+        let verified = store.verify(&bytes, "v").unwrap();
+        assert_eq!(verified.requirements.requires, with_requirements().requires);
+    }
+
+    /// Fields a newer signer adds inside an entry are ignored: they could
+    /// only narrow which hosts run the package, never widen what it may do.
+    #[test]
+    fn unknown_fields_of_requirements_are_ignored() {
+        let (key, cert, store) = signer();
+        let bytes = newer(&with_requirements(), &key, &cert, |header, _| {
+            header["requires"]["acme-ui"]["below"] = "0.5.0".into();
+        });
+        let verified = store.verify(&bytes, "v").unwrap();
+        assert_eq!(verified.requirements.requires, with_requirements().requires);
+    }
+
+    /// Fields of the wrong form are malformed, as for any known field.
+    #[test]
+    fn malformed_requirements_are_refused() {
+        let (key, cert, store) = signer();
+        for edit in [
+            serde_json::json!({ "requires": ["acme-ui"] }),
+            serde_json::json!({ "requires": { "acme-ui": "0.3.0" } }),
+            serde_json::json!({ "requires": { "acme-ui": { "optional": true } } }),
+            serde_json::json!({ "parts": "plot" }),
+        ] {
+            let bytes = newer(&contents("com.example.demo"), &key, &cert, |header, _| {
+                for (field, value) in edit.as_object().unwrap() {
+                    header[field] = value.clone();
+                }
+            });
+            assert!(
+                matches!(store.verify(&bytes, "v"), Err(Error::Format(_))),
+                "{edit}"
+            );
+        }
+    }
+
+    /// The signer refuses names and versions a host could not read.
+    #[test]
+    fn signers_check_requirements() {
+        let (key, cert, _) = signer();
+        let require = |name: &str, version: &str| {
+            contents("com.example.demo").require(name, NshmRequirement::new(version))
+        };
+        assert!(build(&require("acme_ui-2", "0.3.0+abc"), &key, &cert).is_ok());
+        // Unlike the minimum runtime, it may be newer than the signer.
+        assert!(build(&require("acme-ui", "999.0.0"), &key, &cert).is_ok());
+        for (name, version) in [
+            ("acme-ui", "0.3"),
+            ("acme-ui", "^0.3.0"),
+            ("acme-ui", "0.3.x"),
+            ("acme-ui", "0.3.0.1"),
+            ("acme-ui", "0.3.99999999999999999999"),
+            ("", "0.3.0"),
+            ("acme/ui", "0.3.0"),
+            ("acme ui", "0.3.0"),
+        ] {
+            assert!(
+                matches!(
+                    build(&require(name, version), &key, &cert),
+                    Err(Error::Format(_))
+                ),
+                "{name:?} {version:?}"
+            );
+        }
+        for part in ["", "rich editor", "a/b"] {
+            let with = contents("com.example.demo").part(part);
+            assert!(
+                matches!(build(&with, &key, &cert), Err(Error::Format(_))),
+                "{part:?}"
+            );
+        }
+    }
+
     #[test]
     fn api_versions_read_and_accept() {
         let v = |s: &str| s.parse::<ApiVersion>().unwrap();
@@ -1275,5 +1692,213 @@ mod tests {
             header["extension"]["api"] = "one".into();
         });
         assert!(matches!(store.verify(&bad, "v"), Err(Error::Format(_))));
+    }
+
+    /// Compressible files (source, bytecode, source map, assets) are stored
+    /// with per-file zstd compression, while tiny/incompressible files stay
+    /// raw. Verification, source map extraction, bytecode fallback and
+    /// re-signing all round-trip cleanly.
+    #[test]
+    fn zstd_compressed_files_round_trip() {
+        let (key, cert, store) = signer();
+        let (platform, platform_cert, platform_store) = signer();
+        let source = "export function main() { return 'hello world'; }\n".repeat(128);
+        let bytecode = vec![0x42u8; 4096];
+        let map = r#"{"version":3,"sources":["App.tsx"],"mappings":"AAAA"}"#.repeat(64);
+        let compressible_asset = vec![b'A'; 2048];
+        let tiny_asset = vec![1u8, 2, 3];
+
+        let pkg_contents = Contents::new(
+            App {
+                id: "com.example.demo".into(),
+                name: "Demo".into(),
+                version: "1.0.0".into(),
+                build: 1,
+            },
+            source.clone(),
+        )
+        .bytecode(bytecode.clone(), "bc-1")
+        .source_map(map.clone())
+        .asset("text/readme.txt", compressible_asset.clone())
+        .asset("tiny.bin", tiny_asset.clone());
+
+        let bytes = build(&pkg_contents, &key, &cert).unwrap();
+        let raw_total =
+            source.len() + bytecode.len() + map.len() + compressible_asset.len() + tiny_asset.len();
+        assert!(
+            bytes.len() < raw_total / 2,
+            "expected compressed package ({} B) to be well under raw size ({raw_total} B)",
+            bytes.len()
+        );
+
+        let json = header_json(&bytes);
+        assert_eq!(json["compression"], "zstd");
+        assert_eq!(json["critical"], serde_json::json!(["compression"]));
+        assert_eq!(json["files"][0]["compression"], "zstd");
+        assert_eq!(json["files"][1]["compression"], "zstd");
+        assert_eq!(json["files"][2]["compression"], "zstd");
+        assert_eq!(json["files"][3]["compression"], "zstd");
+        assert!(json["files"][4].get("compression").is_none());
+
+        let verified = store.verify(&bytes, "bc-1").unwrap();
+        assert_eq!(verified.source, source);
+        assert_eq!(verified.bytecode(), Some(bytecode.as_slice()));
+        assert_eq!(verified.source_map.as_deref(), Some(map.as_str()));
+        assert_eq!(
+            verified.assets,
+            [
+                ("text/readme.txt".to_owned(), compressible_asset),
+                ("tiny.bin".to_owned(), tiny_asset),
+            ]
+        );
+        assert!(verified.ignored.is_empty(), "{:?}", verified.ignored);
+
+        // Bytecode compiled for another runtime still falls back to compressed source.
+        let fallback = store.verify(&bytes, "bc-other").unwrap();
+        assert!(fallback.bytecode().is_none());
+        assert_eq!(fallback.source, source);
+
+        // Standalone source_map() decompresses too.
+        assert_eq!(source_map(&bytes).unwrap().as_deref(), Some(map.as_str()));
+
+        // Resigning keeps compression + critical intact and verifies under the new root.
+        let resigned = resign(&bytes, &platform, &platform_cert).unwrap();
+        let resigned_json = header_json(&resigned);
+        assert_eq!(resigned_json["compression"], "zstd");
+        assert_eq!(
+            resigned_json["critical"],
+            serde_json::json!(["compression"])
+        );
+        let verified = platform_store.verify(&resigned, "bc-1").unwrap();
+        assert_eq!(verified.source, source);
+        assert_eq!(verified.bytecode(), Some(bytecode.as_slice()));
+    }
+
+    /// An old-style reader that does not know `compression` sees it in
+    /// `unknown` and refuses the package via `critical` before reading files.
+    #[test]
+    fn old_style_reader_refuses_compressed_package_via_critical() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OldHeader {
+            #[serde(default)]
+            critical: Vec<String>,
+            #[serde(flatten)]
+            unknown: BTreeMap<String, serde_json::Value>,
+        }
+
+        let (key, cert, store) = signer();
+        let source = "console.log('repeat');\n".repeat(64);
+        let pkg = Contents::new(
+            App {
+                id: "com.example.demo".into(),
+                name: "Demo".into(),
+                version: "1.0.0".into(),
+                build: 1,
+            },
+            source,
+        )
+        .bytecode(vec![7u8; 1024], "bc-1");
+        let bytes = build(&pkg, &key, &cert).unwrap();
+
+        let len = u32::from_le_bytes(bytes[8..PREFIX].try_into().unwrap()) as usize;
+        let old: OldHeader = serde_json::from_slice(&bytes[PREFIX..PREFIX + len]).unwrap();
+        let refused = old
+            .critical
+            .iter()
+            .find(|f| old.unknown.contains_key(f.as_str()));
+        assert_eq!(refused.map(String::as_str), Some("compression"));
+
+        // This runtime also refuses a future codec declared in header.compression.
+        let future = newer(&pkg, &key, &cert, |header, _| {
+            header["compression"] = "lz4".into();
+        });
+        assert!(
+            matches!(store.verify(&future, "bc-1"), Err(Error::Format(m)) if m.contains("lz4"))
+        );
+    }
+
+    /// A corrupted zstd payload is refused cleanly with `Error::Format`.
+    #[test]
+    fn corrupted_zstd_payload_is_refused() {
+        let (key, cert, store) = signer();
+        let forged = newer(
+            &contents("com.example.demo"),
+            &key,
+            &cert,
+            |header, data| {
+                let garbage = b"not a valid zstd frame";
+                data.clear();
+                data.extend_from_slice(garbage);
+                header["compression"] = "zstd".into();
+                header["critical"] = serde_json::json!(["compression"]);
+                header["files"][0]["compression"] = "zstd".into();
+                header["files"][0]["size"] = garbage.len().into();
+                header["files"][0]["sha256"] = hex(&Sha256::digest(garbage)).into();
+            },
+        );
+        assert!(matches!(store.verify(&forged, "v"), Err(Error::Format(_))));
+    }
+
+    /// Packages explicitly targeting a `minRuntime` older than
+    /// `COMPRESSION_MIN_RUNTIME` stay uncompressed so older runtimes can run them.
+    #[test]
+    fn older_min_runtime_stays_uncompressed() {
+        let (key, cert, store) = signer();
+        let source = "console.log('compat');\n".repeat(64);
+        let pkg = Contents::new(
+            App {
+                id: "com.example.demo".into(),
+                name: "Demo".into(),
+                version: "1.0.0".into(),
+                build: 1,
+            },
+            source.clone(),
+        )
+        .bytecode(vec![5u8; 1024], "bc-1")
+        .min_runtime("0.8.0");
+
+        let bytes = build(&pkg, &key, &cert).unwrap();
+        let json = header_json(&bytes);
+        assert_eq!(json["minRuntime"], "0.8.0");
+        assert!(json.get("compression").is_none());
+        assert!(json.get("critical").is_none());
+        assert!(json["files"][0].get("compression").is_none());
+        assert!(json["files"][1].get("compression").is_none());
+
+        let verified = store.verify(&bytes, "bc-1").unwrap();
+        assert_eq!(verified.source, source);
+        assert_eq!(verified.bytecode(), Some(&[5u8; 1024][..]));
+    }
+
+    /// Extensions and compression both appear in `critical` and round-trip together.
+    #[test]
+    fn extension_and_compression_combine_in_critical() {
+        let (key, cert, store) = signer();
+        let source = "export const ext = true;\n".repeat(64);
+        let pkg = Contents::new(
+            App {
+                id: "com.example.app.tools".into(),
+                name: "Tools".into(),
+                version: "1.0.0".into(),
+                build: 1,
+            },
+            source.clone(),
+        )
+        .extension(Extension::new("com.example.app", ApiVersion::new(1, 2)));
+
+        let bytes = build(&pkg, &key, &cert).unwrap();
+        let json = header_json(&bytes);
+        assert_eq!(
+            json["critical"],
+            serde_json::json!(["extension", "compression"])
+        );
+        assert_eq!(json["compression"], "zstd");
+        let verified = store.verify(&bytes, "v").unwrap();
+        assert_eq!(verified.source, source);
+        assert_eq!(
+            verified.extension,
+            Some(Extension::new("com.example.app", ApiVersion::new(1, 2)))
+        );
     }
 }

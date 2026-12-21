@@ -366,7 +366,7 @@ struct CachedRow {
     read: u64,
 }
 
-thread_local! {
+nsh_core::pooled_thread_local! {
     static ROWS: RefCell<RowCache> = RefCell::default();
 }
 

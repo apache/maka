@@ -537,7 +537,11 @@ impl RunAccess {
             && owner.settings.bot
             && owner.bot.is(&self.execution.session_id)
         {
-            tools.extend([bot::SEND_USER.to_owned(), bot::SLEEP.to_owned()]);
+            tools.extend([
+                bot::SEND_USER.to_owned(),
+                bot::DISMISS_CHOICE.to_owned(),
+                bot::SLEEP.to_owned(),
+            ]);
         }
         current.permissions.request_permissions &= self
             .spec

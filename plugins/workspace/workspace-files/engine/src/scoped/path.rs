@@ -159,7 +159,7 @@ pub(crate) fn normalize_system_root_alias(path: PathBuf) -> PathBuf {
     path
 }
 
-pub(super) fn within_canonical_root(absolute: &Path, root: &Path) -> bool {
+pub(crate) fn within_canonical_root(absolute: &Path, root: &Path) -> bool {
     #[cfg(unix)]
     {
         absolute.strip_prefix(root).is_ok()
@@ -196,7 +196,7 @@ pub(super) fn has_parent_dir(path: &Path) -> bool {
     })
 }
 
-pub(super) fn join_preserving_components(base: &Path, relative: &Path) -> PathBuf {
+pub(crate) fn join_preserving_components(base: &Path, relative: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let mut joined = base.as_os_str().to_owned();
