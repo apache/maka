@@ -80,10 +80,14 @@ impl Statement for BeginJoin {
             "INSERT INTO agent_joined_remote_rooms(join_id,invite_id,home_root_id,home_peer_id,room_id,room_title,home_name,mode,routes_json,local_session_id,human_display_name,state,joined_at,updated_at)
              VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)
              ON CONFLICT(home_peer_id,home_root_id,room_id) WHERE state!='revoked'
-             DO UPDATE SET join_id=excluded.join_id,invite_id=excluded.invite_id,room_title=excluded.room_title,
-                home_name=excluded.home_name,mode=excluded.mode,local_session_id=excluded.local_session_id,
-                human_display_name=excluded.human_display_name,joined_at=excluded.joined_at,updated_at=excluded.updated_at
-             WHERE state='pending' AND invite_id!=excluded.invite_id",
+             DO UPDATE SET join_id=CASE WHEN invite_id!=excluded.invite_id THEN excluded.join_id ELSE join_id END,
+                invite_id=excluded.invite_id,room_title=excluded.room_title,
+                home_name=excluded.home_name,mode=excluded.mode,routes_json=excluded.routes_json,
+                local_session_id=CASE WHEN invite_id!=excluded.invite_id THEN excluded.local_session_id ELSE local_session_id END,
+                human_display_name=CASE WHEN invite_id!=excluded.invite_id THEN excluded.human_display_name ELSE human_display_name END,
+                joined_at=CASE WHEN invite_id!=excluded.invite_id THEN excluded.joined_at ELSE joined_at END,
+                updated_at=excluded.updated_at
+             WHERE state='pending'",
             params![
                 Uuid::new_v4().to_string(),
                 invite_id,
@@ -99,11 +103,6 @@ impl Statement for BeginJoin {
                 at,
                 at
             ],
-        )?;
-        db.execute(
-            "UPDATE agent_joined_remote_rooms SET routes_json=?1,updated_at=?2
-             WHERE home_peer_id=?3 AND home_root_id=?4 AND state!='revoked' AND routes_json!=?1",
-            params![routes_json, at, peer_id, root_id],
         )?;
         let (mut value, session) = db
             .query_row("SELECT membership_id,human_display_name,local_session_id,key_file,join_id
@@ -122,7 +121,9 @@ impl Statement for BeginJoin {
             })
             .optional()?
             .ok_or_else(|| invalid("Room departure is in progress"))?;
-        if &session != local_session_id {
+        if &session != local_session_id
+            && !(value.membership_id.is_some() && local_session_id.is_none())
+        {
             return Err(invalid("Room is already bound to another local identity"));
         }
         if value.membership_id.is_none()
@@ -269,10 +270,33 @@ fn release(db: &Connection, home: &Home) -> Result<Option<String>, StoreError> {
 }
 
 pub enum Change {
-    Activate(String),
+    Activate {
+        join_id: String,
+        routes_json: Option<String>,
+    },
     Title(String),
+    Routes(String),
     Leave,
     Revoke,
+}
+
+fn strip_relay_grants_json(raw: &str) -> Result<Option<String>, StoreError> {
+    let mut value: serde_json::Value = serde_json::from_str(raw)?;
+    let mut stripped = false;
+    if let Some(relays) = value.get_mut("relays").and_then(|v| v.as_array_mut()) {
+        for relay in relays {
+            if let Some(obj) = relay.as_object_mut()
+                && obj.remove("relayGrant").is_some()
+            {
+                stripped = true;
+            }
+        }
+    }
+    if stripped {
+        Ok(Some(serde_json::to_string(&value)?))
+    } else {
+        Ok(None)
+    }
 }
 
 pub struct Update {
@@ -293,22 +317,68 @@ impl Statement for Update {
         } = self;
         let mut key = None;
         let changed = match change {
-            Change::Activate(join_id) => {
-                let count = db.execute("UPDATE agent_joined_remote_rooms SET membership_id=?1,state='active',updated_at=?2
-                     WHERE join_id=?3 AND (state='pending' OR (state='active' AND membership_id=?1))", params![id, at, join_id])?;
-                if count == 0 {
-                    return Err(invalid("guest join no longer pending"));
+            Change::Activate {
+                join_id,
+                routes_json,
+            } => {
+                let home = db
+                    .query_row(
+                        "UPDATE agent_joined_remote_rooms
+                         SET membership_id=?1,state='active',routes_json=COALESCE(?2,routes_json),updated_at=?3
+                         WHERE join_id=?4 AND (state='pending' OR (state='active' AND membership_id=?1))
+                         RETURNING home_peer_id,home_root_id",
+                        params![id, routes_json, at, join_id],
+                        read_home,
+                    )
+                    .optional()?
+                    .ok_or_else(|| invalid("guest join no longer pending"))?;
+                if let Some(routes_json) = routes_json {
+                    db.execute(
+                        "UPDATE agent_joined_remote_rooms SET routes_json=?1,updated_at=?2
+                         WHERE home_peer_id=?3 AND home_root_id=?4 AND state IN ('active','leaving') AND routes_json!=?1",
+                        params![routes_json, at, home.peer_id, home.root_id],
+                    )?;
                 }
-                count
+                1
             }
             Change::Title(title) => db.execute("UPDATE agent_joined_remote_rooms SET room_title=?,updated_at=? WHERE membership_id=? AND state='active'", params![title, at, id])?,
-            Change::Leave => db.execute("UPDATE agent_joined_remote_rooms SET state='leaving',updated_at=? WHERE membership_id=? AND state='active'", params![at, id])?,
-            Change::Revoke => {
+            Change::Routes(routes_json) => {
                 let home = db
-                    .query_row("UPDATE agent_joined_remote_rooms SET state='revoked',updated_at=? WHERE membership_id=? AND state IN ('active','leaving')
-                     RETURNING home_peer_id,home_root_id", params![at, id], read_home)
+                    .query_row(
+                        "SELECT home_peer_id,home_root_id FROM agent_joined_remote_rooms
+                         WHERE membership_id=?1 AND state IN ('active','leaving')",
+                        [id],
+                        read_home,
+                    )
                     .optional()?;
                 if let Some(home) = home {
+                    db.execute(
+                        "UPDATE agent_joined_remote_rooms SET routes_json=?1,updated_at=?2
+                         WHERE home_peer_id=?3 AND home_root_id=?4 AND state IN ('active','leaving') AND routes_json!=?1",
+                        params![routes_json, at, home.peer_id, home.root_id],
+                    )?
+                } else {
+                    0
+                }
+            }
+            Change::Leave => db.execute("UPDATE agent_joined_remote_rooms SET state='leaving',updated_at=? WHERE membership_id=? AND state='active'", params![at, id])?,
+            Change::Revoke => {
+                let row = db
+                    .query_row(
+                        "SELECT home_peer_id,home_root_id,routes_json FROM agent_joined_remote_rooms
+                         WHERE membership_id=?1 AND state IN ('active','leaving')",
+                        [id],
+                        |row| Ok((read_home(row)?, row.get::<_, String>(2)?)),
+                    )
+                    .optional()?;
+                if let Some((home, current_routes)) = row {
+                    let stripped = strip_relay_grants_json(&current_routes)?;
+                    db.execute(
+                        "UPDATE agent_joined_remote_rooms
+                         SET state='revoked',routes_json=COALESCE(?1,routes_json),updated_at=?2
+                         WHERE membership_id=?3 AND state IN ('active','leaving')",
+                        params![stripped, at, id],
+                    )?;
                     key = release(db, &home)?;
                     1
                 } else {
@@ -316,10 +386,15 @@ impl Statement for Update {
                 }
             }
         };
+        let notification = if matches!(change, Change::Routes(_)) {
+            Notification::NONE
+        } else {
+            Notification::METADATA
+        };
         Ok(Prepared {
             value: key,
             changed: changed != 0,
-            notification: Notification::METADATA,
+            notification,
         })
     }
 

@@ -34,8 +34,9 @@ use axum::{
     routing::{get, post},
 };
 use maka_remote_pairing::{
-    FLEET_GRANT_BUCKET_SECS, FLEET_GRANT_MIN_TTL_SECS, RelayEndpoint, RelayGrantScope, RelaySecret,
-    parse_peer_id,
+    FLEET_GRANT_BUCKET_SECS, FLEET_GRANT_MIN_TTL_SECS, ROOM_INVITE_GRANT_MAX_TTL_SECS,
+    ROOM_MEMBER_GRANT_BUCKET_SECS, ROOM_MEMBER_GRANT_MIN_TTL_SECS, RelayEndpoint, RelayGrantScope,
+    RelaySecret, bucketed_rolling_exp, parse_peer_id,
 };
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
@@ -90,8 +91,19 @@ impl CoLocatedRelay {
 }
 
 pub(super) fn fleet_grant_exp_unix_secs(now_ms: u64) -> u64 {
-    let now_secs = now_ms / 1000;
-    ((now_secs / FLEET_GRANT_BUCKET_SECS) + 1) * FLEET_GRANT_BUCKET_SECS + FLEET_GRANT_MIN_TTL_SECS
+    bucketed_rolling_exp(
+        now_ms / 1000,
+        FLEET_GRANT_MIN_TTL_SECS,
+        FLEET_GRANT_BUCKET_SECS,
+    )
+}
+
+fn room_member_grant_exp_unix_secs(now_ms: u64) -> u64 {
+    bucketed_rolling_exp(
+        now_ms / 1000,
+        ROOM_MEMBER_GRANT_MIN_TTL_SECS,
+        ROOM_MEMBER_GRANT_BUCKET_SECS,
+    )
 }
 
 pub(super) enum ControlProfile {
@@ -244,6 +256,92 @@ impl Public {
                     .mint_grant(RelayGrantScope::Fleet, Some(sub), exp)
                     .map_err(|error| Error::Internal(error.into()))?;
                 grants.insert(route.url, token);
+            }
+        }
+        Ok(grants)
+    }
+
+    pub(super) fn mint_host_room_grants(
+        &self,
+        scope: ListenerScope,
+        headers: Option<&HeaderMap>,
+        request: &HostRelayGrantRequest,
+        now_ms: u64,
+    ) -> ApiResult<BTreeMap<String, String>> {
+        let (sub, exp_unix_secs) = match request.scope {
+            RelayGrantScope::RoomInvite => {
+                if request.peer_id.is_some() {
+                    return Err(Error::Invalid("room_invite grant must not bind a peerId"));
+                }
+                let expires_at_ms = request
+                    .expires_at_ms
+                    .ok_or(Error::Invalid("room_invite grant requires expiresAtMs"))?;
+                if expires_at_ms <= now_ms {
+                    return Err(Error::Invalid(
+                        "room_invite expiresAtMs must be in the future",
+                    ));
+                }
+                let max_expires_ms =
+                    now_ms.saturating_add(ROOM_INVITE_GRANT_MAX_TTL_SECS.saturating_mul(1000));
+                if expires_at_ms > max_expires_ms {
+                    return Err(Error::Invalid(
+                        "room_invite expiresAtMs exceeds maximum TTL",
+                    ));
+                }
+                (None, expires_at_ms.div_ceil(1000))
+            }
+            RelayGrantScope::RoomMember => {
+                if request.expires_at_ms.is_some() {
+                    return Err(Error::Invalid(
+                        "room_member grant TTL is managed by the server",
+                    ));
+                }
+                let peer_id = request
+                    .peer_id
+                    .as_ref()
+                    .ok_or(Error::Invalid("room_member grant requires peerId"))?;
+                let sub = parse_peer_id(peer_id.as_str())
+                    .map_err(|_| Error::Invalid("invalid peer ID"))?;
+                (Some(sub), room_member_grant_exp_unix_secs(now_ms))
+            }
+            RelayGrantScope::Fleet | RelayGrantScope::ServerJoin => {
+                return Err(Error::Invalid(
+                    "host relay-grant endpoint only permits room_invite and room_member scopes",
+                ));
+            }
+        };
+        let mut grants = BTreeMap::new();
+        for route in self.visible_control_relays(scope, headers) {
+            if let Some(secret) = self.control_secret(&route.url) {
+                let token = secret
+                    .mint_grant(request.scope, sub, exp_unix_secs)
+                    .map_err(|error| Error::Internal(error.into()))?;
+                grants.insert(route.url, token);
+            }
+        }
+        if let Some(raw_secret) = self.relay_auth_token.as_deref() {
+            let own_secret =
+                RelaySecret::new(raw_secret).map_err(|error| Error::Internal(error.into()))?;
+            let caller_relays = self.caller_relay_urls(scope, headers);
+            let mut candidates = Vec::new();
+            for route in self.relay_urls.iter().chain(caller_relays.iter()) {
+                if !self.is_configured_control_relay(route)
+                    && !candidates
+                        .iter()
+                        .any(|existing: &RelayEndpoint| existing.url == route.url)
+                {
+                    candidates.push(route.clone());
+                }
+            }
+            let has_non_loopback = candidates.iter().any(|route| !is_loopback_relay_url(route));
+            for route in candidates {
+                if has_non_loopback && is_loopback_relay_url(&route) {
+                    continue;
+                }
+                let token = own_secret
+                    .mint_grant(request.scope, sub, exp_unix_secs)
+                    .map_err(|error| Error::Internal(error.into()))?;
+                grants.entry(route.url).or_insert(token);
             }
         }
         Ok(grants)
@@ -487,6 +585,7 @@ pub(super) fn router(api: Api, https: bool, scope: ListenerScope) -> Router {
         .route("/api/v1/invites", post(invite))
         .route("/api/v1/hosts/join", post(host_join))
         .route("/api/v1/hosts/heartbeat", post(heartbeat))
+        .route("/api/v1/host/relay-grant", post(mint_host_relay_grant))
         .route("/api/v1/hosts/revoke", post(revoke_host))
         .route("/api/v1/hosts/check-device", post(check_host_device))
         .route("/api/v1/devices/join", post(device_join))
@@ -634,6 +733,26 @@ async fn heartbeat(
         api.public
             .mint_fleet_grants(scope, Some(&headers), &host_peer_id, now)?;
     Ok(Json(heartbeat))
+}
+
+async fn mint_host_relay_grant(
+    State(api): State<Api>,
+    Extension(scope): Extension<ListenerScope>,
+    headers: HeaderMap,
+    TimedJson(request): TimedJson<HostRelayGrantRequest>,
+) -> ApiResult<Json<HostRelayGrantResponse>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    let now = api
+        .store
+        .transaction(move |db, now| {
+            directory::require_host(db, token)?;
+            Ok(now)
+        })
+        .await?;
+    let relay_grants = api
+        .public
+        .mint_host_room_grants(scope, Some(&headers), &request, now)?;
+    Ok(Json(HostRelayGrantResponse { relay_grants }))
 }
 
 async fn directory(
@@ -1203,5 +1322,301 @@ mod tests {
             .expect("relay B Fleet grant verifies");
         assert_eq!(verified_b.scope, RelayGrantScope::Fleet);
         peer_endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn host_relay_grant_endpoint_enforces_host_auth_room_scopes_and_ttl_limits() {
+        use crate::maka_server::{MakaServer, MakaServerConfig, ServerUpdates};
+        use crate::server::{RelayServer, RelayTls};
+        use maka_remote_pairing::DeviceIdentity;
+
+        let state = tempfile::tempdir().unwrap();
+        let root_secret = "api-host-relay-grant-root-secret";
+        let secret = RelaySecret::new(root_secret).unwrap();
+        let tls = RelayTls::self_signed(vec!["localhost".into()]).unwrap();
+        let relay = RelayServer::bind(
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Some(&tls),
+            Some(root_secret),
+        )
+        .await
+        .unwrap();
+        let route = RelayEndpoint {
+            url: format!("https://localhost:{}/", relay.https_addr().unwrap().port()),
+            quic_port: None,
+            cert_sha256: relay.cert_sha256().map(hex::encode),
+        };
+        let configured = crate::Relay::new(&route, None, Some(root_secret.into())).unwrap();
+        let loopback = "127.0.0.1:0".parse().unwrap();
+        let config = MakaServerConfig {
+            state_dir: state.path().join("server"),
+            relay_http: None,
+            relay_https: Some(loopback),
+            quic: Some(loopback),
+            api_http: Some(loopback),
+            api_https: None,
+            advertise_host: None,
+            extra_advertise_hosts: Vec::new(),
+            credentials: Some(RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap()),
+            publish_pin: true,
+            relay_auth_token: None,
+            admin_token: None,
+            notify_webhook: None,
+            limits: Default::default(),
+            web_origins: Vec::new(),
+            web_limits: Default::default(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            updates: ServerUpdates::Development,
+            web_ui: None,
+            allow_insecure_http: false,
+        };
+        let (server, ready) = MakaServer::bind_with_control_relays(config, &[configured])
+            .await
+            .unwrap();
+        let client = crate::maka_server::MakaServerClient::new(
+            &format!("http://{}/", ready.api_http_addr.unwrap()),
+            crate::TlsTrust::System,
+        )
+        .unwrap();
+        let host_inv = server
+            .inviter()
+            .create_invite(InviteRequest {
+                role: InviteRole::Host,
+                label: None,
+                ttl_secs: 60,
+                max_uses: 1,
+                control: false,
+            })
+            .await
+            .unwrap();
+        let host_id = DeviceIdentity::generate().unwrap();
+        let host_joined = client
+            .join_host(
+                &host_inv.token,
+                &host_id,
+                "a".repeat(64).parse().unwrap(),
+                "JoinedHost".into(),
+            )
+            .await
+            .unwrap();
+        let dev_inv = server
+            .inviter()
+            .create_invite(InviteRequest {
+                role: InviteRole::Device,
+                label: None,
+                ttl_secs: 60,
+                max_uses: 1,
+                control: false,
+            })
+            .await
+            .unwrap();
+        let dev_id = DeviceIdentity::generate().unwrap();
+        let dev_joined = client
+            .join_device(&dev_inv.token, &dev_id, "Phone".into())
+            .await
+            .unwrap();
+
+        let guest = DeviceIdentity::generate().unwrap();
+        let guest_peer: ServerPeerId = guest.public_key().to_string().try_into().unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        // 1. Valid Host mints RoomInvite & RoomMember grants without ever seeing root_secret.
+        let inv_resp = client
+            .mint_host_relay_grant(
+                &host_joined.host_token,
+                &HostRelayGrantRequest {
+                    scope: RelayGrantScope::RoomInvite,
+                    peer_id: None,
+                    expires_at_ms: Some(now_ms + 3600_000),
+                },
+            )
+            .await
+            .unwrap();
+        let inv_grant = &inv_resp.relay_grants[&route.url];
+        assert!(!inv_grant.contains(root_secret));
+        let verified_inv = secret
+            .verify_grant(inv_grant, &guest.public_key(), now_ms / 1000)
+            .unwrap();
+        assert_eq!(verified_inv.scope, RelayGrantScope::RoomInvite);
+        assert_eq!(verified_inv.sub, None);
+
+        let mem_resp = client
+            .mint_host_relay_grant(
+                &host_joined.host_token,
+                &HostRelayGrantRequest {
+                    scope: RelayGrantScope::RoomMember,
+                    peer_id: Some(guest_peer.clone()),
+                    expires_at_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        let mem_grant = &mem_resp.relay_grants[&route.url];
+        assert!(!mem_grant.contains(root_secret));
+        let verified_mem = secret
+            .verify_grant(mem_grant, &guest.public_key(), now_ms / 1000)
+            .unwrap();
+        assert_eq!(verified_mem.scope, RelayGrantScope::RoomMember);
+        assert_eq!(verified_mem.sub, Some(guest.public_key()));
+
+        // 2. Device token and Admin token are rejected (403 Forbidden).
+        for non_host_token in [
+            dev_joined.device_token.as_str(),
+            ready.admin_token.as_deref().unwrap(),
+        ] {
+            let err = client
+                .mint_host_relay_grant(
+                    non_host_token,
+                    &HostRelayGrantRequest {
+                        scope: RelayGrantScope::RoomMember,
+                        peer_id: Some(guest_peer.clone()),
+                        expires_at_ms: None,
+                    },
+                )
+                .await
+                .err()
+                .expect("non-host token must be denied");
+            assert_eq!(
+                err.downcast_ref::<crate::maka_server::ApiError>()
+                    .unwrap()
+                    .status,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+
+        // 3. Disallowed scopes (Fleet / ServerJoin) and excessive RoomInvite TTL are rejected (400).
+        for bad_req in [
+            HostRelayGrantRequest {
+                scope: RelayGrantScope::Fleet,
+                peer_id: Some(guest_peer.clone()),
+                expires_at_ms: None,
+            },
+            HostRelayGrantRequest {
+                scope: RelayGrantScope::ServerJoin,
+                peer_id: None,
+                expires_at_ms: Some(now_ms + 60_000),
+            },
+            HostRelayGrantRequest {
+                scope: RelayGrantScope::RoomInvite,
+                peer_id: None,
+                expires_at_ms: Some(now_ms + (ROOM_INVITE_GRANT_MAX_TTL_SECS + 3600) * 1000),
+            },
+            HostRelayGrantRequest {
+                scope: RelayGrantScope::RoomMember,
+                peer_id: None,
+                expires_at_ms: None,
+            },
+        ] {
+            let err = client
+                .mint_host_relay_grant(&host_joined.host_token, &bad_req)
+                .await
+                .err()
+                .expect("invalid host relay-grant request must fail");
+            assert_eq!(
+                err.downcast_ref::<crate::maka_server::ApiError>()
+                    .unwrap()
+                    .status,
+                StatusCode::BAD_REQUEST
+            );
+        }
+
+        // Exact 30-day TTL (720h) must not be rejected due to sub-second div_ceil rounding.
+        let exact_30d = client
+            .mint_host_relay_grant(
+                &host_joined.host_token,
+                &HostRelayGrantRequest {
+                    scope: RelayGrantScope::RoomInvite,
+                    peer_id: None,
+                    expires_at_ms: Some(now_ms + ROOM_INVITE_GRANT_MAX_TTL_SECS * 1000 - 1),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(exact_30d.relay_grants.len(), 1);
+
+        server.shutdown().await.unwrap();
+        relay.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_relay_grant_mints_for_server_own_authenticated_relay() {
+        use crate::{
+            TlsTrust,
+            maka_server::{MakaServer, MakaServerClient, MakaServerConfig, ServerUpdates},
+            server::RelayTls,
+        };
+        use maka_remote_pairing::DeviceIdentity;
+
+        let own_secret_str = "server-own-co-located-relay-secret";
+        let own_secret = RelaySecret::new(own_secret_str).unwrap();
+        let tls = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let trust = TlsTrust::LeafSha256(tls.cert_sha256());
+        let dir = tempfile::tempdir().unwrap();
+        let addr = Some("127.0.0.1:0".parse().unwrap());
+        let (server, ready) = MakaServer::bind(MakaServerConfig {
+            state_dir: dir.path().into(),
+            relay_http: None,
+            api_http: None,
+            relay_https: addr,
+            api_https: addr,
+            quic: None,
+            advertise_host: None,
+            extra_advertise_hosts: vec![],
+            credentials: Some(tls),
+            publish_pin: true,
+            relay_auth_token: Some(own_secret_str.into()),
+            admin_token: None,
+            notify_webhook: None,
+            limits: Default::default(),
+            web_origins: vec![],
+            web_limits: Default::default(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            updates: ServerUpdates::Development,
+            web_ui: None,
+            allow_insecure_http: false,
+        })
+        .await
+        .unwrap();
+        let host_id = DeviceIdentity::generate().unwrap();
+        let member_peer = DeviceIdentity::generate().unwrap();
+        let joined = server
+            .join_local_host(&host_id, "01".repeat(32).parse().unwrap(), "Host".into())
+            .await
+            .unwrap();
+        let client = MakaServerClient::new(&ready.server_url, trust).unwrap();
+        let own_url = ready.relay_urls[0].url.clone();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let minted = client
+            .mint_host_relay_grant(
+                &joined.host_token,
+                &HostRelayGrantRequest {
+                    scope: RelayGrantScope::RoomMember,
+                    peer_id: Some(
+                        ServerPeerId::try_from(member_peer.public_key().to_string()).unwrap(),
+                    ),
+                    expires_at_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        let token = minted
+            .relay_grants
+            .get(&own_url)
+            .expect("server must mint room_member grant for its own relay_auth_token relay");
+        assert!(!token.contains(own_secret_str));
+        let verified = own_secret
+            .verify_grant(token, &member_peer.public_key(), now_ms / 1000)
+            .unwrap();
+        assert_eq!(verified.scope, RelayGrantScope::RoomMember);
+        assert_eq!(verified.sub, Some(member_peer.public_key()));
+        server.shutdown().await.unwrap();
     }
 }

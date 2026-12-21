@@ -41890,6 +41890,9 @@ export const contracts: {
               sessionId: {
                 type: ['string', 'null'],
               },
+              needsRouteRefresh: {
+                type: 'boolean',
+              },
             },
             additionalProperties: false,
             required: [

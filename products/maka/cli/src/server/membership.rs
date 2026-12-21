@@ -88,6 +88,12 @@ pub(crate) struct Membership {
     pub(crate) config_sync_key: Option<String>,
     #[serde(skip)]
     pub(crate) builtin_public_relays: Vec<Relay>,
+    #[serde(skip)]
+    pub(crate) builtin_local_relay_url: Option<String>,
+    #[serde(skip)]
+    pub(crate) builtin_room_relays: Vec<RelayEndpoint>,
+    #[serde(skip)]
+    pub(crate) builtin_room_relays_authenticated: bool,
 }
 
 impl Membership {
@@ -682,6 +688,9 @@ impl Membership {
             local_override: None,
             config_sync_key: None,
             builtin_public_relays: Vec::new(),
+            builtin_local_relay_url: None,
+            builtin_room_relays: Vec::new(),
+            builtin_room_relays_authenticated: false,
         }
     }
 }
