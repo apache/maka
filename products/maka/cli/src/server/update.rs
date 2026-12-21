@@ -124,19 +124,41 @@ fn installer(
     }))
 }
 
+fn path_within(path: &Path, root: &Path) -> bool {
+    match (
+        maka_sandbox::policy_path_from_resolved(path),
+        maka_sandbox::policy_path_from_resolved(root),
+    ) {
+        (Ok(path), Ok(root)) => maka_sandbox::path_within(&path, &root),
+        _ => path.starts_with(root),
+    }
+}
+
+fn path_eq(a: &Path, b: &Path) -> bool {
+    match (
+        maka_sandbox::policy_path_from_resolved(a),
+        maka_sandbox::policy_path_from_resolved(b),
+    ) {
+        (Ok(a), Ok(b)) => maka_sandbox::compare_paths(&a, &b).is_eq(),
+        _ => a == b,
+    }
+}
+
 fn protect_installation(
     root: &Path,
     paths: &[Option<PathBuf>],
     cwd: &Path,
 ) -> Result<(), HostError> {
     let cwd = cwd.canonicalize()?;
-    if cwd.starts_with(root) && cwd != root {
+    if path_within(&cwd, root) && !path_eq(&cwd, root) {
         return Err(
             "Start the Server outside the installation subdirectories before updating.".into(),
         );
     }
     for path in paths.iter().flatten() {
-        if path.canonicalize()?.starts_with(root) || std::path::absolute(path)?.starts_with(root) {
+        let resolved = path.canonicalize()?;
+        let absolute = std::path::absolute(path)?;
+        if path_within(&resolved, root) || path_within(&absolute, root) {
             return Err(
                 "Move --state-dir and TLS files outside the Maka installation before updating."
                     .into(),
@@ -217,5 +239,21 @@ mod tests {
         assert!(protect_installation(&installation, &[Some(tls)], &cwd).is_err());
         let paths = [Some(cwd.clone())];
         protect_installation(&installation, &paths, &cwd).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_guard_matches_verbatim_root_against_non_verbatim_and_mixed_case_paths() {
+        let root = Path::new(r"\\?\C:\Program Files\Maka");
+        assert!(path_within(Path::new(r"C:\Program Files\Maka\state"), root));
+        assert!(path_within(
+            Path::new(r"c:\program files\maka\tls\server.pem"),
+            root
+        ));
+        assert!(path_eq(Path::new(r"c:\program files\maka"), root));
+        assert!(!path_within(
+            Path::new(r"C:\Program Files\Maka-Other\state"),
+            root
+        ));
     }
 }

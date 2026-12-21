@@ -666,20 +666,32 @@ export function RegionEmptyError(props: {
   retryLabel?: string;
   action?: RegionFeedbackAction;
   secondaryAction?: RegionFeedbackAction;
+  actions?: readonly RegionFeedbackAction[];
   style?: ViewStyle;
 }) {
   const tone = () => props.tone ?? 'danger';
   const iconName = () => props.icon ?? toneIcon(tone());
   const compact = () => props.compact ?? false;
-  const primaryAction = (): RegionFeedbackAction | undefined =>
-    props.action ??
-    (props.retry
-      ? {
-          label: props.retryLabel ?? tr('Retry'),
-          onPress: props.retry,
-          primary: true,
-        }
-      : undefined);
+  const resolvedActions = (): readonly RegionFeedbackAction[] => {
+    if (props.actions) return props.actions;
+    const list: RegionFeedbackAction[] = [];
+    if (props.secondaryAction) {
+      list.push({ ...props.secondaryAction, primary: props.secondaryAction.primary ?? false });
+    }
+    const primary =
+      props.action ??
+      (props.retry
+        ? {
+            label: props.retryLabel ?? tr('Retry'),
+            onPress: props.retry,
+            primary: true,
+          }
+        : undefined);
+    if (primary) {
+      list.push({ ...primary, primary: primary.primary ?? true });
+    }
+    return list;
+  };
 
   return (
     <View
@@ -738,66 +750,50 @@ export function RegionEmptyError(props: {
           {props.detail}
         </Text>
       </If>
-      <If when={primaryAction() !== undefined || props.secondaryAction !== undefined}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <If when={props.secondaryAction !== undefined}>
-            <Button
-              accessibilityLabel={props.secondaryAction!.label}
-              disabled={props.secondaryAction!.disabled}
-              onPress={props.secondaryAction!.onPress}
-              style={{
-                ...controlStyle(),
-                height: compact() ? 28 : 32,
-                paddingHorizontal: 12,
-                borderRadius: radius(PILL),
-                justifyContent: 'center',
-                alignItems: 'center',
-                borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
-                borderColor: C.line,
-                backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
-              }}
-              surface="filled"
-              fill={props.surface === 'chrome' ? C.raised : C.card}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
-            >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                {props.secondaryAction!.label}
-              </Text>
-            </Button>
-          </If>
-          <If when={primaryAction() !== undefined}>
-            <Button
-              accessibilityLabel={primaryAction()!.label}
-              disabled={primaryAction()!.disabled}
-              onPress={primaryAction()!.onPress}
-              style={{
-                ...controlStyle(),
-                height: compact() ? 28 : 32,
-                paddingHorizontal: 12,
-                borderRadius: radius(PILL),
-                justifyContent: 'center',
-                alignItems: 'center',
-                borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
-                borderColor: C.line,
-                backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
-              }}
-              surface="filled"
-              fill={props.surface === 'chrome' ? C.raised : C.card}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
-            >
-              <Text
+      <If when={resolvedActions().length > 0}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 8,
+            flexWrap: 'wrap',
+          }}
+        >
+          <Each of={resolvedActions()} key={(item) => item.label}>
+            {(item) => (
+              <Button
+                accessibilityLabel={item().label}
+                disabled={item().disabled}
+                onPress={() => item().onPress()}
                 style={{
-                  ...captionTextStyle,
-                  fontWeight: fontWeights.medium,
-                  color: primaryAction()!.primary === false ? C.secondary : C.accentText,
+                  ...controlStyle(),
+                  height: compact() ? 28 : 32,
+                  paddingHorizontal: 12,
+                  borderRadius: radius(PILL),
+                  justifyContent: 'center',
+                  alignItems: 'center',
+                  borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
+                  borderColor: C.line,
+                  backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
                 }}
+                surface="filled"
+                fill={props.surface === 'chrome' ? C.raised : C.card}
+                focusStyle={quietFocusStyle()}
+                disabledStyle={controlDisabledStyle}
               >
-                {primaryAction()!.label}
-              </Text>
-            </Button>
-          </If>
+                <Text
+                  style={{
+                    ...captionTextStyle,
+                    fontWeight: item().primary ? fontWeights.medium : fontWeights.regular,
+                    color: item().primary ? C.accentText : C.secondary,
+                  }}
+                >
+                  {item().label}
+                </Text>
+              </Button>
+            )}
+          </Each>
         </View>
       </If>
     </View>

@@ -22,6 +22,7 @@ use crate::{
     store::invalid,
 };
 use maka_agent_facts::artifact::content_digest;
+use maka_agent_facts::history_snapshot::SnapshotPosition;
 use rusqlite::{OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -496,7 +497,9 @@ fn decode_history_item(
     if owner != actual_owner
         || session != actual_session
         || kind != recorded.fact.kind()
-        || locator != tool_locator(&recorded).map(|value| value.0)
+        || locator
+            != maka_agent_facts::tool_call::fact_tool_use_id(recorded.run, &recorded.fact)
+                .map(|value| value.0)
     {
         return Err(invalid(
             "canonical history header kind/locator/namespace differs from its original fact",
@@ -732,7 +735,10 @@ pub(super) fn validate_source_fields(
     locator: Option<&str>,
 ) -> Result<(), StoreError> {
     if kind != record.fact.kind()
-        || locator != tool_locator(record).as_ref().map(|(id, _)| id.as_str())
+        || locator
+            != maka_agent_facts::tool_call::fact_tool_use_id(record.run, &record.fact)
+                .as_ref()
+                .map(|(id, _)| id.as_str())
         || fact_scope(c, record)? != *scope
     {
         return Err(invalid(
@@ -960,7 +966,7 @@ pub(crate) fn index_new_fact(
     };
     let prefix = chain(&previous, sequence, body_digest)?;
     let scope = fact_scope_with_attempts(c, record, true, attempts, cells)?;
-    let locator = tool_locator(record);
+    let locator = maka_agent_facts::tool_call::fact_tool_use_id(record.run, &record.fact);
     let historical = if let Fact::RunAdmitted { spec: expected } = &record.fact {
         let (value, reference) = spec(
             c,
@@ -978,7 +984,7 @@ pub(crate) fn index_new_fact(
         false
     };
     c.prepare_cached(
-        "INSERT INTO agent_session_history(namespace_id,sequence,run,admission_sequence,step,attempt,kind,prefix_digest,tool_use_id,tool_start,opening_message,fact_id,result_source,historical) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO agent_session_history(namespace_id,sequence,run,admission_sequence,step,attempt,kind,prefix_digest,tool_use_id,tool_start,opening_message,fact_id,result_source,tool_name,historical) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )?
     .execute(params![
         ns_id,
@@ -994,6 +1000,7 @@ pub(crate) fn index_new_fact(
         false,
         record.id.to_string(),
         result_source(&record.fact),
+        fact_tool_name(&record.fact),
         historical,
     ])?;
     *cursor = Some(HistoryBatchCursor {
@@ -1079,7 +1086,7 @@ pub(crate) fn index(c: &Connection, record: &RecordedFact) -> Result<(), StoreEr
     // are hashed rather than today's reserialized/redacted semantic projection.
     let prefix = chain(&previous, sequence, &digest)?;
     let scope = fact_scope(c, record)?;
-    let locator = tool_locator(record);
+    let locator = maka_agent_facts::tool_call::fact_tool_use_id(record.run, &record.fact);
     let historical = if let Fact::RunAdmitted { spec: expected } = &record.fact {
         let (value, reference) = spec(
             c,
@@ -1097,7 +1104,7 @@ pub(crate) fn index(c: &Connection, record: &RecordedFact) -> Result<(), StoreEr
         false
     };
     c.prepare_cached(
-        "INSERT INTO agent_session_history(namespace_id,sequence,run,admission_sequence,step,attempt,kind,prefix_digest,tool_use_id,tool_start,opening_message,fact_id,result_source,historical) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO agent_session_history(namespace_id,sequence,run,admission_sequence,step,attempt,kind,prefix_digest,tool_use_id,tool_start,opening_message,fact_id,result_source,tool_name,historical) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )?
     .execute(params![
         ns_id,
@@ -1113,6 +1120,7 @@ pub(crate) fn index(c: &Connection, record: &RecordedFact) -> Result<(), StoreEr
         false,
         record.id.to_string(),
         result_source(&record.fact),
+        fact_tool_name(&record.fact),
         historical,
     ])?;
     Ok(())
@@ -1568,6 +1576,59 @@ pub(super) fn with_source<T>(
         row.ok_or_else(|| invalid("content is not retained by this original queue source"))?;
     read_blob(c, row, reference, consume)
 }
+pub(crate) fn session_has_facts(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(
+           SELECT 1 FROM agent_run_specs s
+           JOIN agent_facts f ON f.run=s.run
+           WHERE s.owner=?1 AND s.session=?2
+         )",
+    )?
+    .query_row(params![owner, session], |r| r.get(0))?)
+}
+
+pub(crate) fn history_missing_tail(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(
+           SELECT 1 FROM agent_facts f
+           JOIN agent_run_specs s ON s.run=f.run
+           WHERE s.owner=?1 AND s.session=?2
+             AND f.sequence > COALESCE(
+               (SELECT MAX(h.sequence) FROM agent_session_history h
+                JOIN agent_namespaces ns ON ns.id=h.namespace_id
+                WHERE ns.owner=?1 AND ns.session=?2),
+               0
+             )
+         )",
+    )?
+    .query_row(params![owner, session], |r| r.get(0))?)
+}
+
+pub(crate) fn repair_history(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+) -> Result<bool, StoreError> {
+    let history = HistoryNamespace {
+        owner: owner.clone(),
+        session: session.to_owned(),
+    };
+    let owner_json = scope_key(&history)?;
+    if !history_missing_tail(c, &owner_json, session)? {
+        return Ok(false);
+    }
+    rebuild(c, &history)?;
+    Ok(true)
+}
+
 pub(super) fn rebuild(
     c: &Connection,
     history: &HistoryNamespace,
@@ -2100,7 +2161,7 @@ pub(super) fn view_at(
     observe: impl FnMut(u64, &RecordedFact),
 ) -> Result<crate::fold::RunView, StoreError> {
     resolve_cut(c, history, cut)?;
-    view_through(c, history, run, cut.through_sequence, observe)
+    view_through(c, history, run, cut.through_sequence, None, observe)
 }
 
 pub(super) fn executor_view_at(
@@ -2109,6 +2170,7 @@ pub(super) fn executor_view_at(
     history: &HistoryNamespace,
     cut: &HistoryCut,
     run: RunId,
+    stop: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<
     (
         std::sync::Arc<crate::fold::RunView>,
@@ -2132,8 +2194,10 @@ pub(super) fn executor_view_at(
         (std::sync::Arc<crate::fold::RunView>, std::sync::Arc<ExecutorTranscript>),
         StoreError,
     > {
+        #[cfg(test)]
+        super::executor_cache::record_cold_load(run);
         let mut transcript = ExecutorTranscript::default();
-        let view = view_through(c, history, run, cut.through_sequence, |sequence, record| {
+        let view = view_through(c, history, run, cut.through_sequence, stop, |sequence, record| {
             transcript.observe(sequence, record);
         })?;
         Ok((std::sync::Arc::new(view), std::sync::Arc::new(transcript)))
@@ -2146,8 +2210,10 @@ pub(super) fn executor_view_at(
     };
     let key = super::executor_cache::ExecutorRunKey {
         store_id,
-        owner_key,
-        session: history.session.clone(),
+        scope: super::executor_cache::ExecutorScope::Live {
+            owner_key,
+            session: history.session.clone(),
+        },
         run,
     };
     super::executor_cache::executor_view_cache().get_or_load(key, target_revision, |prefix| {
@@ -2167,6 +2233,9 @@ pub(super) fn executor_view_at(
             ])?;
             let mut out_of_cut = false;
             while let Some(row) = rows.next()? {
+                if let Some(stop) = stop {
+                    tool_stages::check_cancelled(stop)?;
+                }
                 let row_sequence = read_u64(row, 3)?;
                 if row_sequence > cut.through_sequence {
                     out_of_cut = true;
@@ -2187,6 +2256,46 @@ pub(super) fn executor_view_at(
         }
         cold_load()
     })
+}
+
+pub(crate) const RUN_STOPPED_AT_SQL: &str =
+    "SELECT sequence FROM agent_session_history INDEXED BY agent_session_history_run
+     WHERE run=?1 AND step IS NULL AND kind IN ('stop_requested','risk_adjudicated')
+       AND kind NOT IN ('cell','external_task_observed','external_effect')
+       AND namespace_id=?2 AND sequence<=?3";
+
+pub(super) fn run_stopped_at(
+    c: &Connection,
+    history: &HistoryNamespace,
+    cut: &HistoryCut,
+    run: RunId,
+) -> Result<bool, StoreError> {
+    let (_, ns_id) = resolve_cut(c, history, cut)?;
+    let Some(ns_id) = ns_id else {
+        return Ok(false);
+    };
+    let sequences = c
+        .prepare_cached(RUN_STOPPED_AT_SQL)?
+        .query_map(
+            params![run.to_string(), ns_id, bind_u64(cut.through_sequence)?],
+            |row| read_u64(row, 0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    if sequences.is_empty() {
+        return Ok(false);
+    }
+    Ok(window_items(c, history, cut, &sequences)?
+        .into_values()
+        .any(|item| {
+            matches!(
+                item.recorded.fact,
+                Fact::StopRequested { .. }
+                    | Fact::RiskAdjudicated {
+                        scope: maka_agent_facts::durable::RiskActionScope::RunCancellation,
+                        ..
+                    }
+            )
+        }))
 }
 
 pub(super) fn preview_evidence(
@@ -2254,6 +2363,7 @@ pub(super) fn recovery_failure_at(
             history,
             run,
             sequence.min(cut.through_sequence),
+            None,
             |_, _| {},
         )?
     };
@@ -2265,6 +2375,7 @@ fn view_through(
     history: &HistoryNamespace,
     run: RunId,
     through_sequence: u64,
+    stop: Option<&tokio_util::sync::CancellationToken>,
     mut observe: impl FnMut(u64, &RecordedFact),
 ) -> Result<crate::fold::RunView, StoreError> {
     let source = run_source(c, history, run)?;
@@ -2275,6 +2386,9 @@ fn view_through(
     let mut statement=c.prepare_cached("SELECT f.schema_version,maka_content_bytes(b.payload,b.encoding),b.content_sha256,f.sequence FROM agent_facts f JOIN contents b ON b.id=f.body_content_id WHERE f.run=? AND f.sequence<=? ORDER BY f.revision")?;
     let mut rows = statement.query(params![run.to_string(), bind_u64(through_sequence)?])?;
     while let Some(row) = rows.next()? {
+        if let Some(stop) = stop {
+            tool_stages::check_cancelled(stop)?;
+        }
         let bytes: Vec<u8> = row.get(1)?;
         let digest: String = row.get(2)?;
         if content_digest(&bytes) != digest {
@@ -2286,93 +2400,213 @@ fn view_through(
     }
     Ok(view)
 }
-fn tool_locator(record: &RecordedFact) -> Option<(String, bool)> {
+const LIVE_TOOL_STAGES_SQL: &str =
+    "SELECT d.run,h.sequence,h.admission_sequence,h.fact_id,d.ordinal,d.internal,
+            f.schema_version,f.revision,maka_content_bytes(b.payload,b.encoding),b.content_sha256,
+            h.kind,h.tool_start,m.external_settlement
+     FROM agent_session_history h INDEXED BY agent_session_history_tool
+     CROSS JOIN agent_recall_messages d
+       ON d.namespace_id=h.namespace_id AND d.sequence=h.sequence AND d.ordinal=0
+     LEFT JOIN agent_facts f ON f.sequence=h.sequence AND f.id=h.fact_id AND f.run=h.run
+     LEFT JOIN contents b ON b.id=f.body_content_id
+     LEFT JOIN agent_history_tool_metadata m ON m.sequence=h.sequence
+     WHERE h.namespace_id=?1 AND h.tool_use_id=?2 AND h.sequence<=?3 AND h.admission_sequence>?4
+       AND (h.tool_start=1 OR h.result_source=1 OR h.kind IN
+            ('model_observed','operation_observed','cell','external_effect'))
+     ORDER BY h.sequence";
+
+fn live_tool_stage(
+    row: &rusqlite::Row<'_>,
+    id: &str,
+) -> Result<
+    Option<(
+        SnapshotPosition,
+        maka_agent_facts::tool_call::ToolHistoryStage,
+    )>,
+    StoreError,
+> {
     use maka_agent_facts::{
-        cells::CellEvent, external_effects::ExternalEffectEvent, model::ModelPart,
+        external_effects::ExternalEffectEvent,
+        tool_call::{fact_tool_use_id, tool_history_stage},
     };
-    let (operation, start) = match &record.fact {
-        Fact::ModelObserved {
-            attempt,
-            part: ModelPart::ToolCall { call },
-            ..
-        } => (format!("{attempt}:{}", call.id), true),
-        Fact::ModelObserved {
-            attempt,
-            part: ModelPart::ToolResult { id, .. },
-            ..
-        } => (format!("{attempt}:{id}"), false),
-        Fact::ToolsLoaded { tool, .. }
-        | Fact::HostToolResultRecorded { tool, .. }
-        | Fact::ToolDecided { tool, .. }
-        | Fact::ToolAdmitted { tool, .. }
-        | Fact::ToolPreventedBeforeHostAdmission { tool, .. }
-        | Fact::ApprovalConsumed { tool, .. }
-        | Fact::ToolOriginalBound { tool, .. }
-        | Fact::LocalToolReturned { tool, .. }
-        | Fact::OperationObserved { tool, .. }
-        | Fact::ToolResultAccepted { tool, .. }
-        | Fact::ApprovalRecorded { tool, .. }
-        | Fact::ApprovalRefused { tool, .. } => (crate::fold::tool_key(tool), false),
-        Fact::Cell { event } => match event {
-            CellEvent::ChildPrepared {
-                cell, operation, ..
-            } => (format!("cell:{cell}:{operation}"), true),
-            CellEvent::ChildDisplayRecorded {
-                cell, operation, ..
-            }
-            | CellEvent::ChildRejected {
-                cell, operation, ..
-            }
-            | CellEvent::ChildApprovalRecorded {
-                cell, operation, ..
-            }
-            | CellEvent::ChildApprovalConsumed {
-                cell, operation, ..
-            }
-            | CellEvent::ChildAdmitted {
-                cell, operation, ..
-            }
-            | CellEvent::ChildBound {
-                cell, operation, ..
-            }
-            | CellEvent::ChildResultRecorded {
-                cell, operation, ..
-            }
-            | CellEvent::LocalChildReturned {
-                cell, operation, ..
-            }
-            | CellEvent::ChildObserved {
-                cell, operation, ..
-            } => (format!("cell:{cell}:{operation}"), false),
-            _ => return None,
-        },
-        Fact::ExternalTaskObserved { task, output, .. } => {
-            use maka_agent_facts::executor::Output;
-            match output {
-                Output::ToolStart { tool_call_id, .. } => (format!("{task}:{tool_call_id}"), true),
-                Output::ToolProgress { tool_call_id, .. }
-                | Output::ToolResult { tool_call_id, .. } => {
-                    (format!("{task}:{tool_call_id}"), false)
-                }
-                _ => return None,
-            }
+    let run: RunId = identity(row.get(0)?)?;
+    let fact: FactId = identity(row.get(3)?)?;
+    let version: u32 = row.get(6)?;
+    let revision: u64 = read_u64(row, 7)?;
+    let bytes = row
+        .get_ref(8)?
+        .as_blob()
+        .map_err(|_| invalid("canonical tool stage body is missing"))?;
+    let digest: String = row.get(9)?;
+    let kind = row
+        .get_ref(10)?
+        .as_str()
+        .map_err(|_| invalid("invalid canonical history fact kind"))?;
+    let start: bool = row.get(11)?;
+    check_bytes(bytes, &digest)?;
+    let recorded = decode_record(version, bytes)?;
+    if recorded.run != run
+        || recorded.id != fact
+        || recorded.revision != revision
+        || version != SCHEMA_VERSION
+        || recorded.schema_version != version
+        || recorded.fact.kind() != kind
+        || !fact_tool_use_id(run, &recorded.fact)
+            .is_some_and(|(actual, is_start)| actual == id && is_start == start)
+    {
+        return Err(invalid(
+            "canonical tool stage differs from its original fact",
+        ));
+    }
+    let settlement = if matches!(
+        recorded.fact,
+        Fact::ExternalEffect {
+            event: ExternalEffectEvent::Returned { .. }
         }
-        Fact::ExternalEffect { event } => {
-            let key = event.key();
-            // external_effects::persist enforces descriptor.operation_id == "external:{task}:{operation}"
-            // within the same transaction, so tool_locator does not need to re-decode the descriptor.
-            (
-                format!("external:{}:{}", key.task, key.operation),
-                matches!(event, ExternalEffectEvent::Prepared { .. }),
-            )
-        }
-        _ => return None,
+    ) {
+        Some(
+            decode_external_settlement(row.get(12)?)?
+                .ok_or_else(|| invalid("canonical external return settlement is missing"))?,
+        )
+    } else {
+        None
     };
-    Some((
-        maka_agent_facts::tool_call::tool_use_id(record.run, &operation),
-        start,
-    ))
+    tool_history_stage(&recorded.fact, settlement)
+        .map(|stage| Ok((tool_position_row(row)?, stage)))
+        .transpose()
 }
+
+pub(super) fn resolve_tool_stages(
+    c: &Connection,
+    history: &SessionHistory,
+    cut: &HistoryCut,
+    request: tool_stages::Request,
+) -> Result<tool_stages::Output, StoreError> {
+    let scope = &history.namespace;
+    crate::recall::checked_source_cut(c, &scope.owner, cut)?;
+    let Some(namespace) = crate::namespace::find_owner_id(c, &scope.owner, &scope.session)? else {
+        return Ok(request.empty());
+    };
+    let store_id = history.data.store_instance_id();
+    let mut probe = c.prepare_cached(
+        "SELECT h.run,h.kind
+         FROM agent_session_history h INDEXED BY agent_session_history_tool
+         WHERE h.namespace_id=?1 AND h.tool_use_id=?2 AND h.sequence<=?3
+           AND h.admission_sequence>?4 ORDER BY h.sequence LIMIT 1",
+    )?;
+    let mut position = c.prepare_cached(
+        "SELECT h.run,h.sequence,h.admission_sequence,h.fact_id,d.ordinal,d.internal
+         FROM agent_session_history h
+         CROSS JOIN agent_recall_messages d
+           ON d.namespace_id=h.namespace_id AND d.sequence=h.sequence AND d.ordinal=0 AND d.run=h.run
+         WHERE h.namespace_id=?1 AND h.sequence=?2 AND h.run=?3 AND h.fact_id=?4
+           AND h.sequence<=?5 AND h.admission_sequence>?6 AND h.tool_use_id=?7",
+    )?;
+    request.resolve(
+        c,
+        LIVE_TOOL_STAGES_SQL,
+        &namespace,
+        cut.through_sequence,
+        |runs, id, bounds, stop| {
+            let key: Option<(String, String)> = probe
+                .query_row(
+                    params![namespace, id, bounds.through, bounds.admission],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((run, kind)) = key else {
+                return Ok(Some(ToolStageResolution::Resolved {
+                    call: None,
+                    winner: None,
+                }));
+            };
+            if kind != "external_task_observed" {
+                return Ok(None);
+            }
+            let run_id = identity(run.clone())?;
+            let load = || executor_view_at(c, store_id, scope, cut, run_id, Some(stop));
+            let lookup =
+                |(sequence, fact): (u64, FactId)| {
+                    let mut rows = position.query(params![
+                        namespace,
+                        bind_u64(sequence)?,
+                        run,
+                        fact.to_string(),
+                        bounds.through,
+                        bounds.admission,
+                        id
+                    ])?;
+                    tool_position_row(rows.next()?.ok_or_else(|| {
+                        invalid("executor tool stage position differs from its fact")
+                    })?)
+                };
+            tool_stages::executor_positions(runs, run_id, id, load, lookup).map(Some)
+        },
+        live_tool_stage,
+    )
+}
+
+pub(super) fn tool_position_row(row: &rusqlite::Row<'_>) -> Result<SnapshotPosition, StoreError> {
+    Ok(SnapshotPosition::Canonical {
+        run: identity(row.get(0)?)?,
+        sequence: read_u64(row, 1)?,
+        admission_sequence: read_u64(row, 2)?,
+        fact: identity(row.get(3)?)?,
+        item_index: read_u64(row, 4)?,
+        internal: row.get(5)?,
+    })
+}
+
+pub(super) struct ToolPositionWindow {
+    pub id: String,
+    pub bound: Option<(u64, u64)>,
+    pub reverse: bool,
+    pub admission: u64,
+    pub limit: u32,
+}
+
+impl ToolPositionWindow {
+    pub(super) fn query(
+        self,
+        c: &Connection,
+        from: &str,
+        order: (&str, &str),
+        source: &dyn rusqlite::ToSql,
+        through: u64,
+    ) -> Result<Vec<SnapshotPosition>, StoreError> {
+        let (major, minor) = order;
+        let (cmp, direction, default_bound) = if self.reverse {
+            ("<", "DESC", (i64::MAX as u64, i64::MAX as u64))
+        } else {
+            (">", "ASC", (0, 0))
+        };
+        let bound = self.bound.unwrap_or(default_bound);
+        let through = if self.reverse {
+            through.min(bound.0)
+        } else {
+            through
+        };
+        let mut stmt = c.prepare_cached(&format!(
+            "{from} AND {major} {cmp}= ?5 AND ({major},{minor}) {cmp} (?5,?6)
+             ORDER BY {major} {direction},{minor} {direction} LIMIT ?7"
+        ))?;
+        let mut rows = stmt.query(params![
+            source,
+            self.id,
+            bind_u64(through)?,
+            bind_u64(self.admission)?,
+            bind_u64(bound.0)?,
+            bind_u64(bound.1)?,
+            self.limit,
+        ])?;
+        let mut positions = Vec::new();
+        while let Some(row) = rows.next()? {
+            positions.push(tool_position_row(row)?);
+        }
+        Ok(positions)
+    }
+}
+
 pub(crate) fn captured_tool_call(
     c: &Connection,
     cut: &HistoryCut,
@@ -2592,6 +2826,18 @@ pub(super) fn fact_sequence(
     Ok(Some(sequence))
 }
 
+fn fact_tool_name(fact: &Fact) -> Option<&str> {
+    match fact {
+        Fact::ModelObserved {
+            part: maka_agent_facts::model::ModelPart::ToolCall { call },
+            ..
+        } => Some(call.name.as_str()),
+        Fact::Cell {
+            event: maka_agent_facts::cells::CellEvent::ChildPrepared { name, .. },
+        } => Some(name.as_str()),
+        _ => None,
+    }
+}
 fn result_source(fact: &Fact) -> bool {
     matches!(
         fact,
@@ -2640,12 +2886,18 @@ pub(super) fn tool_result_metadata(
             is_error,
             image,
             images,
-            external_settlement: external_settlement
-                .map(|settlement| serde_json::from_value(serde_json::Value::String(settlement)))
-                .transpose()?,
+            external_settlement: decode_external_settlement(external_settlement)?,
         })
     })
     .transpose()
+}
+
+fn decode_external_settlement(
+    settlement: Option<String>,
+) -> Result<Option<maka_agent_facts::tool_call::ToolSettlement>, StoreError> {
+    Ok(settlement
+        .map(|settlement| serde_json::from_value(serde_json::Value::String(settlement)))
+        .transpose()?)
 }
 
 pub(super) fn resolve_tool_result(
@@ -2697,8 +2949,9 @@ pub(super) fn resolve_tool_result(
             "tool result index does not reference an original retained result fact",
         ));
     }
-    let (use_id, _) = tool_locator(&item.recorded)
-        .ok_or_else(|| invalid("tool result has no original tool identity"))?;
+    let (use_id, _) =
+        maka_agent_facts::tool_call::fact_tool_use_id(item.recorded.run, &item.recorded.fact)
+            .ok_or_else(|| invalid("tool result has no original tool identity"))?;
     let starts: Vec<u64> = c
         .prepare_cached(
             "SELECT sequence FROM agent_session_history

@@ -4,15 +4,14 @@ import { reduceMotion } from "nsh";
 import { createAnimatedValue } from "nsh";
 import { platform } from "nsh";
 import { keymap } from "nsh";
-import { Button as BaseButton, Sheet as BaseSheet, Switch, Tooltip } from "nsh/base";
+import { Button as BaseButton, Sheet as BaseSheet, Switch } from "nsh/base";
 import { Icon, type IconName } from "./icons";
-import { createPresence, type PopupSide } from "./popup";
 import { alpha, colors, finish, focusRing, motion, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, toneColor, toneTint, type Tone, wholeRows } from "./theme";
 import { buttonGlyph, buttonLabel, buttonLook, type ButtonLookOptions, type ButtonSize, roundButtonGlyph, roundButtonLook } from "./look/button";
 import { pressSink } from "./look/press";
 import { switchLook } from "./look/switch";
 import { play } from "./sound";
-import { backdrop, sheetGrabber, sheetPanel, tooltipLook, tooltipNote, tooltipText } from "./look/overlay";
+import { backdrop, sheetGrabber, sheetPanel } from "./look/overlay";
 import { density, sectionSurface } from "./look/surface";
 import { progressFill, progressGlide, progressRail, progressRemaining } from "./look/meter";
 
@@ -691,38 +690,4 @@ export function Sheet(props: { open: boolean; onClose: () => void; children: JSX
 }
 
 export { Icon, IconLabel, type IconName } from "./icons";
-
-/**
- * A short text as an element's `tooltip`: a `Tooltip` of `nsh/base` in a
- * small bubble of the theme's `popover` tokens (`tooltipLook`) that comes in with `popIn`
- * from its side (`placement`, default above), with the keys of a
- * `shortcut` after the text. In the terminal the tooltip is a line of the
- * status line: the text and its keys, no bubble.
- */
-export function Tip(props: { label: string; shortcut?: string; placement?: PopupSide; delay?: number }) {
-  if (terminal) {
-    return (
-      <Tooltip delay={props.delay}>
-        <View style={{ flexDirection: "row", gap: TERMINAL_COLUMN, paddingHorizontal: TERMINAL_COLUMN }}>
-          <Text class="text-foreground">{props.label}</Text>
-          <If when={props.shortcut}>
-            <Text class="text-muted-foreground">{props.shortcut}</Text>
-          </If>
-        </View>
-      </Tooltip>
-    );
-  }
-  const presence = createPresence(props.placement ?? "top");
-  return (
-    <Tooltip placement={props.placement} delay={props.delay} onOpen={presence.show} onClose={presence.hide}>
-      <View class={tooltipLook().class} style={presence.style}>
-        <Text class={tooltipText}>{props.label}</Text>
-        <If when={props.shortcut}>
-          <Text class={tooltipNote} style={{ fontVariant: ["tabular-nums"] }}>
-            {props.shortcut}
-          </Text>
-        </If>
-      </View>
-    </Tooltip>
-  );
-}
+export { Tip } from "./tip";

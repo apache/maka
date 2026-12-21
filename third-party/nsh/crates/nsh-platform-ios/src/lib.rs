@@ -74,6 +74,7 @@ mod file_drop;
 mod fps;
 mod gpu;
 mod haptics;
+mod hero;
 mod image;
 mod input;
 mod interaction;
@@ -87,15 +88,16 @@ mod picker;
 mod presenting;
 mod press;
 mod scroll_edge;
+mod scroll_handoff;
 mod scroll_watch;
 mod selectable_view;
 mod shader;
 mod sight;
 mod split;
 mod state_words;
-// Sound (`Sound`, `AudioPlayer`) and the notification center, shared with
-// macOS.
-use nsh_platform_apple::{audio, notifications};
+// Sound (`Sound`, `AudioPlayer`), system media controls and the notification
+// center, shared with macOS.
+use nsh_platform_apple::{audio, media_session, notifications};
 mod surface;
 #[cfg(feature = "dev")]
 mod synth;
@@ -179,13 +181,64 @@ fn root() -> Option<nsh_engine::Root> {
     root.map(|root| root())
 }
 
-/// The UI sets engines serve: [`set_ui_sets`]'s, else [`default_ui_sets`].
+/// The UI sets engines serve: [`set_ui_sets`]'s, else those of the crate
+/// built with [`ui_sets!`], else [`default_ui_sets`].
 fn ui_sets() -> Vec<nsh_core::element::Registry> {
-    UI_SETS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .unwrap_or_else(default_ui_sets)
+    let set = UI_SETS.read().unwrap_or_else(|e| e.into_inner()).clone();
+    set.or_else(app_ui_sets).unwrap_or_else(default_ui_sets)
+}
+
+/// The sets of [`ui_sets!`], when `cargo xtask ios-embed --runtime` builds
+/// the library (feature `app-ui-sets`): a symbol the linker resolves, unlike
+/// Android's `dlsym` lookup, which an app's dead stripping and symbol
+/// stripping would defeat.
+#[cfg(feature = "app-ui-sets")]
+fn app_ui_sets() -> Option<Vec<nsh_core::element::Registry>> {
+    unsafe extern "Rust" {
+        fn nsh_app_ui_sets() -> Vec<nsh_core::element::Registry>;
+    }
+    // SAFETY: [`ui_sets!`] defines it with this signature, and only it does;
+    // the task builds this feature only into a crate that calls it, and
+    // checks the library defines it.
+    Some(unsafe { nsh_app_ui_sets() })
+}
+
+#[cfg(not(feature = "app-ui-sets"))]
+fn app_ui_sets() -> Option<Vec<nsh_core::element::Registry>> {
+    None
+}
+
+/// Makes the library this crate is built into serve `$sets` (an expression
+/// giving the `Vec<Registry>` of `nsh/base` and the app's own UI sets),
+/// read each time an engine starts, unless a host calls [`set_ui_sets`]
+/// first. For an embedding app written in Swift, which cannot call
+/// [`set_ui_sets`]: its own runtime crate calls this once, as on Android,
+/// and `cargo xtask ios-embed --runtime <crate>` builds it into
+/// `NativeShell` (`docs/dev/embedding.md`). Other builds of the crate
+/// ignore the sets.
+///
+/// Call it once per final library: it defines an unmangled symbol, so a
+/// second call, in this crate or in another crate linked into the same
+/// library, fails to link with a duplicate symbol.
+#[macro_export]
+macro_rules! ui_sets {
+    ($sets:expr) => {
+        #[unsafe(no_mangle)]
+        fn nsh_app_ui_sets() -> ::std::vec::Vec<$crate::Registry> {
+            $sets
+        }
+    };
+}
+
+/// What this host offers the signed packages it runs: the host profile
+/// ([`nsh_engine::host_profile()`]) of the UI sets its engines serve
+/// ([`set_ui_sets`]'s, or a runtime crate's [`ui_sets!`]). A launcher
+/// choosing a package (`nsh_engine::updates::launch`) or verifying one
+/// (`nsh_engine::load_package`) passes it, so a package needing a Rust
+/// nshm or a runtime part this build lacks is refused before it runs.
+#[cfg(feature = "js")]
+pub fn host_profile() -> nsh_engine::package::HostProfile {
+    nsh_engine::host_profile(&ui_sets())
 }
 
 /// All of `nsh/base` in the iOS SDK, as in Android's `NshView`: its Swift
@@ -205,6 +258,10 @@ fn default_ui_sets() -> Vec<nsh_core::element::Registry> {
     ])]
 }
 
+pub use nsh_core::FocusDirection;
+/// What [`ui_sets!`] gives.
+pub use nsh_core::element::Registry;
+
 pub use crate::{
     app::{AppOptions, AppSource, in_app_bundle, run_app},
     application::{
@@ -218,3 +275,26 @@ pub use crate::{
     text::CoreTextEngine,
     view::AppView,
 };
+
+/// A runtime crate's sets ([`ui_sets!`]) as `cargo xtask ios-embed
+/// --runtime` builds it, with feature `app-ui-sets`: this test binary is such
+/// a crate.
+#[cfg(all(test, feature = "app-ui-sets"))]
+mod tests {
+    use nsh_core::element::Registry;
+
+    crate::ui_sets!(vec![nsh_base::registry(), Registry::ui_set("test/app")]);
+
+    fn specifiers(sets: &[Registry]) -> Vec<Option<&'static str>> {
+        sets.iter().map(Registry::specifier).collect()
+    }
+
+    /// Without [`crate::set_ui_sets`] (no test calls it), engines serve the
+    /// crate's sets, read when asked.
+    #[test]
+    fn engines_serve_the_sets_of_ui_sets() {
+        let expected = [Some("nsh/base"), Some("test/app")];
+        assert_eq!(specifiers(&crate::app_ui_sets().unwrap()), expected);
+        assert_eq!(specifiers(&crate::ui_sets()), expected);
+    }
+}

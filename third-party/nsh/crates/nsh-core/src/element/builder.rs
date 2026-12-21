@@ -10,10 +10,11 @@ use super::{
     style::{StyleRefinement, Styled, Variant},
 };
 use crate::{
-    AccessibilityProp, AccessibilityRole, AccessibilityState, AccessibilityValue, Bounds,
-    ContextMenuEvent, EdgeInsets, EventKind, EventPayload, Hsla, ImageSource, KeyCapture, KeyEvent,
-    ListContentStyle, LiveRegion, MouseEvent, NativeProp, NodeId, PanActivation, PinchEvent,
-    PointerEvents, Points, PressEvent, Prop, Size, Tag, TouchEvent, WheelEvent,
+    AccessibilityProp, AccessibilityRole, AccessibilityState, AccessibilityValue, AuxClickEvent,
+    Bounds, CanDrop, ContextMenuEvent, DragEvent, DragValue, EdgeInsets, EventKind, EventPayload,
+    Hsla, ImageSource, KeyCapture, KeyEvent, ListContentStyle, LiveRegion, MouseEvent, NativeProp,
+    NodeId, PanActivation, PinchEvent, PointerEvents, Points, PressEvent, Prop, Size, Tag,
+    TouchEvent, WheelEvent,
     geometry::{Axis, DevicePixels, Radians},
     style::Color,
 };
@@ -214,6 +215,7 @@ impl<E: Event> AnyEvent for E {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct RareAttrs {
     pub(crate) accessible: Option<bool>,
+    pub(crate) fallback_image_button: Option<Arc<str>>,
     pub(crate) hint: Option<SharedString>,
     pub(crate) description: Option<SharedString>,
     pub(crate) value: Option<AccessibilityValue>,
@@ -225,6 +227,11 @@ pub(crate) struct RareAttrs {
     /// What the ref the view put on the element names (not a prop): held
     /// while the element is, however long the ref's owner lives.
     pub(crate) element_ref: Option<super::element_ref::RefTarget>,
+    /// What the component ref put on a component's element names
+    /// ([`ComponentElement::component_ref`]): kept beside its element ref,
+    /// as a ref in TS gives both the node and the methods; both name the
+    /// component's node.
+    pub(crate) component_ref: Option<super::element_ref::RefTarget>,
     /// Style properties bound to native animation nodes (held while
     /// bound).
     pub(crate) animated: Vec<(crate::StyleDecl, super::LiveNode)>,
@@ -263,6 +270,7 @@ pub(crate) struct RareAttrs {
 impl RareAttrs {
     pub(crate) fn is_empty(&self) -> bool {
         self.accessible.is_none()
+            && self.fallback_image_button.is_none()
             && self.hint.is_none()
             && self.description.is_none()
             && self.value.is_none()
@@ -271,6 +279,7 @@ impl RareAttrs {
             && self.inset_margin.is_none()
             && self.drawing.is_none()
             && self.element_ref.is_none()
+            && self.component_ref.is_none()
             && self.animated.is_empty()
             && self.bound.is_empty()
             && !self.selectable_view
@@ -361,6 +370,23 @@ impl Attrs {
     #[inline]
     pub(crate) fn take_element_ref(&mut self) -> Option<super::element_ref::RefTarget> {
         self.rare.as_mut().and_then(|r| r.element_ref.take())
+    }
+
+    #[inline]
+    pub(crate) fn component_ref(&self) -> Option<&super::element_ref::RefTarget> {
+        self.rare.as_ref().and_then(|r| r.component_ref.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn set_component_ref(&mut self, target: Option<super::element_ref::RefTarget>) {
+        if target.is_some() || self.rare.is_some() {
+            self.rare_mut().component_ref = target;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_component_ref(&mut self) -> Option<super::element_ref::RefTarget> {
+        self.rare.as_mut().and_then(|r| r.component_ref.take())
     }
 
     #[inline]
@@ -619,7 +645,7 @@ impl Position {
     /// The last one.
     #[track_caller]
     pub fn is_last(&self) -> bool {
-        self.index() + 1 == self.count()
+        self.index().checked_add(1) == Some(self.count())
     }
 }
 
@@ -2003,6 +2029,90 @@ pub trait Interactive: Element {
         )
     }
 
+    /// Makes it a drag source carrying `value` to the drop destinations of
+    /// the app ([`Self::on_drop`]; TSX `dragValue`), as GPUI's `on_drag`
+    /// and SwiftUI's `draggable`. A pointer drags once it moved 4 points,
+    /// a finger after a long press, so a press, a context menu and a
+    /// scroll still work; Escape cancels the drag. Its `data-dragging:`
+    /// classes apply while it is dragged. See [`crate::drag`].
+    fn drag_value(mut self, value: impl IntoReactive<DragValue>) -> Self {
+        super::host::bind_prop(self.node(), value, |v| Prop::DragValue(Some(v)));
+        self
+    }
+
+    /// What follows the pointer while it is dragged ([`Self::drag_value`];
+    /// TSX `dragPreview`): `preview`, its top left corner at the pointer,
+    /// over everything and taking no touches. Without one nothing follows
+    /// the pointer.
+    fn drag_preview(mut self, preview: impl IntoElement) -> Self {
+        let mut holder = ElNode::new(Tag::Overlay);
+        holder.key = Some("dragPreview".into());
+        holder.attrs.pointer_events = PointerEvents::None;
+        for prop in [
+            crate::OverlayProp::DragPreview(true),
+            crate::OverlayProp::Placement(crate::overlay::Placement::Bottom),
+            crate::OverlayProp::Align(crate::overlay::Align::Start),
+            crate::OverlayProp::Offset(Points::ZERO),
+            crate::OverlayProp::Margin(Points::ZERO),
+        ] {
+            super::host::set(&mut holder, Prop::Overlay(prop));
+        }
+        holder.children.push(preview.into_element().0);
+        let node = self.node();
+        node.children
+            .retain(|c| c.key.as_deref() != Some("dragPreview"));
+        node.children.push(holder);
+        self
+    }
+
+    /// Whether this drop destination takes a drag's value, asked once per
+    /// drag (TSX `canDrop`, GPUI's `can_drop`). Without it, it takes every
+    /// value.
+    fn can_drop(mut self, can_drop: impl Into<CanDrop>) -> Self {
+        super::host::set(self.node(), Prop::CanDrop(Some(can_drop.into())));
+        self
+    }
+
+    /// A drag it takes came over this drop destination (TSX
+    /// `onDragEnter`). Its `data-drag-over:` classes apply until it leaves.
+    fn on_drag_enter<M>(self, listener: impl IntoListener<DragEvent, M>) -> Self {
+        self.on(
+            EventKind::DragEnter,
+            events::typed(listener.into_listener(), events::drag),
+        )
+    }
+
+    /// A drag it takes moved over this drop destination, and as it came:
+    /// where the pointer is in it ([`DragEvent::position`], of
+    /// [`DragEvent::size`]), to show where a drop would go (TSX
+    /// `onDragOver`).
+    fn on_drag_over<M>(self, listener: impl IntoListener<DragEvent, M>) -> Self {
+        self.on(
+            EventKind::DragOver,
+            events::typed(listener.into_listener(), events::drag),
+        )
+    }
+
+    /// The drag left this drop destination without dropping on it (TSX
+    /// `onDragLeave`).
+    fn on_drag_leave<M>(self, listener: impl IntoListener<DragEvent, M>) -> Self {
+        self.on(
+            EventKind::DragLeave,
+            events::typed(listener.into_listener(), events::drag),
+        )
+    }
+
+    /// A drag it takes was let go over it, with where (TSX `onDrop`).
+    /// Listening makes it a drop destination; when destinations are
+    /// nested, the innermost under the pointer that takes the value gets
+    /// the drag. See [`crate::drag`].
+    fn on_drop<M>(self, listener: impl IntoListener<DragEvent, M>) -> Self {
+        self.on(
+            EventKind::Drop,
+            events::typed(listener.into_listener(), events::drag),
+        )
+    }
+
     /// The mouse came over it or an element inside it (never on touches):
     /// where (the DOM's `mouseenter`).
     fn on_mouse_enter<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
@@ -2071,6 +2181,20 @@ pub trait Interactive: Element {
         self.on(
             EventKind::MouseUp,
             events::typed(listener.into_listener(), events::mouse),
+        )
+    }
+
+    /// A non-primary mouse button was pressed and released within the press
+    /// slop without an existing action (such as a context menu or back
+    /// navigation) taking either transition, as the DOM's `auxclick`: which
+    /// button (`button`), where, and with the modifier keys. Dispatched after
+    /// [`Self::on_mouse_up`], bubbling inside out from the nearest live view
+    /// shared by the press and release hit paths to enabled listening
+    /// ancestors (macOS, Windows, Linux, GPUI, Web and TUI).
+    fn on_aux_click<M>(self, listener: impl IntoListener<AuxClickEvent, M>) -> Self {
+        self.on(
+            EventKind::AuxClick,
+            events::typed(listener.into_listener(), events::aux_click),
         )
     }
 
@@ -2231,8 +2355,8 @@ pub trait Interactive: Element {
 
     /// Claims the touches of a gesture as `claim` says (TS:
     /// `onStartShouldSetResponder`, `PanResponder`): as the responder it
-    /// hears them alone (`on_responder_*`), and native scroll views around
-    /// it stop taking them over. Several claims may be given.
+    /// hears them alone (`on_responder_*`), and native scroll views and
+    /// pans around it stop taking them over. Several claims may be given.
     fn claim_touches(mut self, claim: super::TouchClaim) -> Self {
         if let Some(pan) = claim.pan {
             super::host::set(self.node(), Prop::PanActivation(Some(pan)));
@@ -2915,6 +3039,15 @@ impl Interactive for View {}
 impl ParentElement for View {}
 
 impl View {
+    /// A pressable wrapper for a rendered image. The core gives it the
+    /// image button's role, label and focus stop only while its content
+    /// has no controls of its own. Internal to TextView.
+    #[doc(hidden)]
+    pub fn __fallback_image_button(mut self, alt: &str) -> Self {
+        self.0.attrs.rare_mut().fallback_image_button = Some(Arc::from(alt));
+        self
+    }
+
     /// Its frame follows the element carrying `target` (a tab list's
     /// indicator on the selected tab): along the main axis of its parent
     /// (vertical in a flex column, else horizontal) it spans that element's
@@ -2976,6 +3109,18 @@ impl View {
         self
     }
 
+    /// The scope of the shared element keys on it and in it (TS:
+    /// `sharedScope`): views pair, and a hero page or a zooming page finds
+    /// its source, only with the same key in the same scope, the nearest
+    /// one set around a view (itself included) being its scope. Two lists
+    /// showing the same items keep their keys apart this way; a page set
+    /// to the scope of one of them grows out of that one. Changing it moves
+    /// nothing. `None` (the default): keys pair as they do without scopes.
+    pub fn shared_scope(mut self, scope: impl IntoReactive<Option<std::sync::Arc<str>>>) -> Self {
+        super::host::bind_prop(&mut self.0, scope, Prop::SharedScope);
+        self
+    }
+
     /// How it moves as a shared element (TS: `sharedTransition`); `None`
     /// (the default) eases in and out over 300ms.
     pub fn shared_transition(
@@ -2983,6 +3128,29 @@ impl View {
         transition: impl IntoReactive<Option<crate::LayoutTransition>>,
     ) -> Self {
         super::host::bind_prop(&mut self.0, transition, Prop::SharedTransition);
+        self
+    }
+
+    /// How its content follows its bounds while it moves as a shared
+    /// element (TS: `sharedResize`). [`SharedResize::Layout`] (the
+    /// default) lays it out at both ends and moves each view in it from one
+    /// layout to the other with the bounds; [`SharedResize::Clip`] keeps
+    /// the layout of where it is going and clips it to the moving bounds,
+    /// [`SharedResize::Scale`] scales that layout to them, evenly, filling
+    /// their width (Compose's `ScaleToBounds`). Its own background, border
+    /// and corners follow the bounds either way, and once they settle the
+    /// content shows as its `overflow` says.
+    ///
+    /// ```
+    /// # use nsh_core::{SharedResize, element::view};
+    /// let photo = view().shared_resize(SharedResize::Scale);
+    /// ```
+    ///
+    /// [`SharedResize::Layout`]: crate::SharedResize::Layout
+    /// [`SharedResize::Clip`]: crate::SharedResize::Clip
+    /// [`SharedResize::Scale`]: crate::SharedResize::Scale
+    pub fn shared_resize(mut self, resize: impl IntoReactive<crate::SharedResize>) -> Self {
+        super::host::bind_prop(&mut self.0, resize, Prop::SharedResize);
         self
     }
 }
@@ -3168,7 +3336,47 @@ impl Image {
     }
 }
 
+impl Interactive for ListElement {}
 impl super::Scrollable for ListElement {}
+
+impl ListElement {
+    /// The list's laid-out content size changed (in points; TS:
+    /// `onContentSizeChange`): reported at most once per commit without
+    /// requiring a scroll, after visible rows finish measuring.
+    pub fn on_content_size_change<M>(self, listener: impl IntoListener<Size<Points>, M>) -> Self {
+        self.on(
+            EventKind::ContentSizeChange,
+            events::typed(listener.into_listener(), events::size),
+        )
+    }
+
+    /// The viewable rows changed (TS: `onViewableItemsChange`).
+    pub fn on_viewable_items_change<M>(
+        self,
+        listener: impl IntoListener<super::virtual_list::ViewableItems, M>,
+    ) -> Self {
+        self.on(
+            EventKind::ViewableItemsChange,
+            events::typed(listener.into_listener(), super::virtual_list::viewable),
+        )
+    }
+
+    /// Scrolled close to the start, once the user or a scroll command
+    /// moved the list (TS: `onLoadMoreAtStart`).
+    pub fn on_load_more_at_start<M>(self, listener: impl IntoListener<(), M>) -> Self {
+        self.on(
+            EventKind::LoadMoreAtStart,
+            events::typed(listener.into_listener(), events::unit),
+        )
+    }
+
+    /// How close to the start [`Self::on_load_more_at_start`] fires, in
+    /// viewports (default 1; TS: `loadMoreAtStartThreshold`).
+    pub fn load_more_at_start_threshold(mut self, viewports: f32) -> Self {
+        super::host::set(&mut self.0, Prop::LoadMoreAtStartThreshold(viewports));
+        self
+    }
+}
 
 impl super::ListLayout for ListElement {
     fn config(&mut self) -> &mut ListConfig {
@@ -3531,7 +3739,7 @@ impl<C: Component> ComponentElement<C> {
 
     /// Puts `handle` on this component: its updates go to it.
     pub fn component_ref(mut self, handle: &super::ComponentRef<C>) -> Self {
-        self.node.attrs.set_element_ref(handle.element().target());
+        self.node.attrs.set_component_ref(handle.element().target());
         self
     }
 
@@ -3869,7 +4077,7 @@ pub trait ComponentBuilder: Element {
         self.__element()
             .node
             .attrs
-            .set_element_ref(handle.element().target());
+            .set_component_ref(handle.element().target());
         self
     }
 }
@@ -3968,5 +4176,116 @@ mod style_tests {
         assert!(declared.then(&typed).is_typed());
         assert!(typed.then(&declared).is_typed());
         assert!(!declared.then(&declared).is_typed());
+    }
+}
+
+#[cfg(test)]
+mod list_element_tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::{
+        PayloadValue,
+        element::{ListLayout, virtual_list},
+        geometry::px,
+    };
+
+    #[test]
+    fn list_element_builders_register_events_and_threshold() {
+        let content_size = Rc::new(Cell::new(None));
+        let viewable = Rc::new(Cell::new(None));
+        let load_more_at_start = Rc::new(Cell::new(0_u32));
+        let pressed = Rc::new(Cell::new(0_u32));
+
+        let cs = content_size.clone();
+        let vw = viewable.clone();
+        let lms = load_more_at_start.clone();
+        let pr = pressed.clone();
+
+        let mut host = view().list(
+            Items::__new("items"),
+            move |l| {
+                l.on_content_size_change(move |size: &Size<Points>| cs.set(Some(*size)))
+                    .on_viewable_items_change(move |items: &virtual_list::ViewableItems| {
+                        vw.set(Some(*items))
+                    })
+                    .on_load_more_at_start(move || lms.set(lms.get() + 1))
+                    .load_more_at_start_threshold(1.5)
+                    .on_press(move || pr.set(pr.get() + 1))
+            },
+            |c, _| c,
+        );
+        let list_node = host.node().children.pop().expect("list child");
+
+        assert!(
+            list_node
+                .attrs
+                .props
+                .iter()
+                .any(|p| matches!(p, Prop::LoadMoreAtStartThreshold(v) if *v == 1.5))
+        );
+
+        let fire = |kind: EventKind, payload: &EventPayload| {
+            let (_, listener) = list_node
+                .handlers
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .unwrap_or_else(|| panic!("missing handler for {kind:?}"));
+            listener.call(payload);
+        };
+
+        fire(
+            EventKind::ContentSizeChange,
+            &EventPayload::Map(vec![
+                ("width", PayloadValue::Number(320.0)),
+                ("height", PayloadValue::Number(960.0)),
+            ]),
+        );
+        assert_eq!(content_size.get(), Some(Size::new(px(320.0), px(960.0))));
+
+        fire(
+            EventKind::ViewableItemsChange,
+            &virtual_list::viewable_payload(Some((2, 5)), Some((0, 3))),
+        );
+        assert_eq!(
+            viewable.get(),
+            Some(virtual_list::ViewableItems {
+                viewable: Some((2, 5)),
+                previous: Some((0, 3)),
+            })
+        );
+
+        fire(EventKind::LoadMoreAtStart, &EventPayload::None);
+        assert_eq!(load_more_at_start.get(), 1);
+
+        fire(EventKind::Press, &EventPayload::None);
+        assert_eq!(pressed.get(), 1);
+    }
+
+    #[test]
+    fn follow_end_accepts_points_and_optional_points() {
+        let config_of = |configure: fn(ListElement) -> ListElement| -> Option<f32> {
+            let mut host = view().list(Items::__new("items"), configure, |c, _| c);
+            let mut list_node = host.node().children.pop().expect("list child");
+            list_node.list_config().expect("list config").follow_end
+        };
+
+        assert_eq!(config_of(|l| l.follow_end(px(40.0))), Some(40.0));
+        assert_eq!(config_of(|l| l.follow_end(Some(px(24.0)))), Some(24.0));
+        assert_eq!(config_of(|l| l.follow_end(None)), None);
+        assert_eq!(config_of(|l| l.follow_end(px(-5.0))), Some(0.0));
+    }
+
+    #[test]
+    fn position_is_last_handles_usize_max_without_overflow() {
+        let runtime = super::super::reactive::Runtime::default();
+        let _entered = runtime.enter();
+        let (owner, ()) = super::super::reactive::create_root(|| {
+            assert!(!Position::fixed(usize::MAX, 0).is_last());
+            assert!(!Position::fixed(usize::MAX, usize::MAX).is_last());
+            assert!(Position::fixed(2, 3).is_last());
+            assert!(!Position::fixed(1, 3).is_last());
+        });
+        owner.dispose();
     }
 }

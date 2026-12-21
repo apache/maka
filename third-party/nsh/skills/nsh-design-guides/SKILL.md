@@ -60,6 +60,7 @@ order (`grep -n '^## ' references/design-guides.md`):
 | Designing data-heavy interfaces       | Tables, lists, trees, dashboards, dense inspectors                     |
 | Interface language                    | Any user-facing text: labels, buttons, titles, errors, empty states    |
 | Internationalization and platform fit | Multi-locale copy, Chinese terminology, platform conventions           |
+| Liquid Glass and macOS-style interfaces | Liquid Glass on macOS 26+ and iOS 26+, earlier macOS/iOS, Android, Windows Acrylic and Linux fallbacks, interactive glass pills, macOS window geometry and Settings windows |
 | Guidance for AI-generated interfaces  | Always when an agent produces UI                                       |
 | Accessibility and keyboard (required) | Always; keyboard operation, focus, names and roles are musts           |
 | Accessibility checklist               | Before finishing; any failure blocks finishing                         |

@@ -110,3 +110,14 @@ test("an older exit cannot finish a newer interrupted exit", async () => {
   await app.press("Underlying button");
   expect(app.shows("text:taps:1")).toBe(true);
 });
+
+test("a drag on a blocking responder inside leaves the panel open", async () => {
+  const app = await open("./App.tsx");
+  await show(app, "Index");
+  await app.drag("id:index", { x: 0, y: 130 });
+  await app.wait(450);
+  expect(app.shows("text:closed:0 reason:none cancel:0")).toBe(true);
+  expect(app.shows("Sheet body")).toBe(true);
+  await app.drag("id:handle", { x: 0, y: 130 });
+  await app.waitFor("text:closed:1 reason:swipe cancel:1");
+});

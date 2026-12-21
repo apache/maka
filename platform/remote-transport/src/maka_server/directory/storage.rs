@@ -46,7 +46,7 @@ pub(in crate::maka_server) struct ExcludedSessionRow {
 pub(in crate::maka_server) fn require_admin(db: &Connection, token: TokenHash) -> DbResult<()> {
     match authenticate(db, token)? {
         Principal::Admin => Ok(()),
-        Principal::Host | Principal::Device(_) => Err(Error::Forbidden),
+        Principal::Host(_) | Principal::Device(..) => Err(Error::Forbidden),
     }
 }
 

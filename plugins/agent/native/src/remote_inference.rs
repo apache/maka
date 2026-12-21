@@ -36,6 +36,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -44,32 +45,51 @@ pub(crate) const EXTERNAL_CHANNEL: &str = "agent.remote_external";
 
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
-const CATALOG_CACHE_TTL: Duration = Duration::from_secs(60);
 const CONVERSATION_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_CACHED_CONVERSATIONS: usize = 64;
 
-#[derive(Clone)]
-pub(crate) struct CachedPeerCatalog {
-    pub native: Vec<ModelChoice>,
-    pub external: Vec<ModelChoice>,
-    pub fetched_at: Instant,
+pub(crate) struct PeerCatalog {
+    pub choices: Vec<ModelChoice>,
+    pub discovery: protocol::Discovery,
+    pub digest: [u8; 32],
+}
+
+impl PeerCatalog {
+    pub(crate) fn new(choices: Vec<ModelChoice>, discovery: protocol::Discovery) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        let disc = match discovery {
+            protocol::Discovery::Ready => 2u8,
+            protocol::Discovery::Refreshing => 3u8,
+            protocol::Discovery::Failed => 4u8,
+        };
+        hasher.update([disc]);
+        if let Ok(bytes) = serde_json::to_vec(&choices) {
+            hasher.update(&bytes);
+        }
+        Self {
+            choices,
+            discovery,
+            digest: hasher.finalize().into(),
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct RemoteInference {
     router: Option<Arc<dyn RootRouter>>,
-    catalog_cache: Mutex<BTreeMap<String, CachedPeerCatalog>>,
+    catalogs: Mutex<BTreeMap<String, watch::Receiver<Option<PeerCatalog>>>>,
+    catalog_changes: watch::Sender<()>,
     conversations: Mutex<BTreeMap<(String, Uuid), (Instant, maka_model::Conversation)>>,
-    registrations: Mutex<Vec<RootStreamRegistration>>,
+    registrations: Mutex<Option<(RootStreamRegistration, RootStreamRegistration)>>,
 }
 
 impl RemoteInference {
     pub(crate) fn new(router: Option<Arc<dyn RootRouter>>) -> Arc<Self> {
         Arc::new(Self {
             router,
-            catalog_cache: Mutex::new(BTreeMap::new()),
-            conversations: Mutex::new(BTreeMap::new()),
-            registrations: Mutex::new(Vec::new()),
+            ..Self::default()
         })
     }
 
@@ -98,8 +118,8 @@ impl RemoteInference {
     ) {
         let model_owner = owner.clone();
         let external_owner = owner;
-        let mut regs = self.registrations.lock().unwrap();
-        if let Some(reg) = context.register_root_stream(
+        let mut registrations = self.registrations.lock().unwrap();
+        let model = context.register_root_stream(
             MODEL_CHANNEL,
             Arc::new(move |peer: RootStreamPeer, stream, cancel| {
                 let owner = model_owner.clone();
@@ -110,10 +130,8 @@ impl RemoteInference {
                     model::handle_model_stream(owner, peer, stream, cancel).await;
                 })
             }),
-        ) {
-            regs.push(reg);
-        }
-        if let Some(reg) = context.register_root_stream(
+        );
+        let external = context.register_root_stream(
             EXTERNAL_CHANNEL,
             Arc::new(move |peer: RootStreamPeer, stream, cancel| {
                 let owner = external_owner.clone();
@@ -124,13 +142,12 @@ impl RemoteInference {
                     external::handle_external_stream(owner, peer, stream, cancel).await;
                 })
             }),
-        ) {
-            regs.push(reg);
-        }
+        );
+        *registrations = model.zip(external);
     }
 
     pub(crate) fn clear_handlers(&self) {
-        self.registrations.lock().unwrap().clear();
+        self.registrations.lock().unwrap().take();
     }
 
     pub(crate) fn get_or_create_conversation(
@@ -161,18 +178,85 @@ impl RemoteInference {
         conv
     }
 
-    pub(crate) fn cached_catalog_fresh(&self, root_id: &str) -> Option<CachedPeerCatalog> {
-        let guard = self.catalog_cache.lock().unwrap();
-        let entry = guard.get(root_id)?;
-        (entry.fetched_at.elapsed() < CATALOG_CACHE_TTL).then(|| entry.clone())
+    pub(crate) fn catalog_changes(&self) -> watch::Receiver<()> {
+        self.catalog_changes.subscribe()
     }
 
-    pub(crate) fn store_catalog(&self, root_id: String, entry: CachedPeerCatalog) {
-        self.catalog_cache.lock().unwrap().insert(root_id, entry);
+    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+
+        let mut peers = self.peers();
+        peers.sort_by(|a, b| a.root_id.cmp(&b.root_id));
+        let catalogs = self.catalogs.lock().unwrap();
+        let mut hasher = Sha256::new();
+        for peer in &peers {
+            hasher.update(peer.root_id.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(peer.name.as_bytes());
+            hasher.update(b"\0");
+            hasher.update([u8::from(peer.online)]);
+            if peer.online
+                && let Some(rx) = catalogs.get(&peer.root_id)
+            {
+                match rx.borrow().as_ref() {
+                    None => hasher.update([1u8]),
+                    Some(page) => {
+                        hasher.update([2u8]);
+                        hasher.update(page.digest);
+                    }
+                }
+            } else {
+                hasher.update([0u8]);
+            }
+        }
+        hasher.finalize().into()
     }
 
-    pub(crate) fn all_cached_catalogs(&self) -> BTreeMap<String, CachedPeerCatalog> {
-        self.catalog_cache.lock().unwrap().clone()
+    pub(crate) fn catalog(
+        self: &Arc<Self>,
+        owner: &Owner,
+        peer: &PeerRootSummary,
+        refresh: bool,
+    ) -> Option<watch::Receiver<Option<PeerCatalog>>> {
+        let mut catalogs = self.catalogs.lock().unwrap();
+        let cached = catalogs.get(&peer.root_id);
+        if !refresh {
+            return cached.cloned();
+        }
+        if let Some(rx) = cached
+            && rx
+                .borrow()
+                .as_ref()
+                .is_none_or(|page| page.discovery != protocol::Discovery::Failed)
+        {
+            return Some(rx.clone());
+        }
+        let router = self.router()?;
+        let (tx, rx) = watch::channel(None);
+        catalogs.insert(peer.root_id.clone(), rx.clone());
+        let remote = self.clone();
+        let peer = peer.clone();
+        owner.background(move |stop| async move {
+            tokio::select! {
+                () = stop.cancelled() => {},
+                () = tx.closed() => return,
+                result = model::watch_peer_catalog(&router, &peer, &tx, &remote.catalog_changes) => {
+                    if let Err(error) = result {
+                        tracing::debug!(root_id = %peer.root_id, %error, "Remote model catalog closed");
+                    }
+                }
+            }
+            tx.send_replace(None);
+            let mut catalogs = remote.catalogs.lock().unwrap();
+            if let Some(current) = catalogs.get(&peer.root_id)
+                && current.same_channel(&tx.subscribe())
+            {
+                catalogs.remove(&peer.root_id);
+                drop(catalogs);
+                remote.catalog_changes.send_replace(());
+            }
+        });
+        Some(rx)
     }
 }
 
@@ -459,5 +543,47 @@ mod tests {
         let clean2 = sanitize_remote_error_message(raw2);
         assert!(!clean2.contains("internal.corp.local"), "{clean2}");
         assert!(clean2.contains("[redacted-url]"), "{clean2}");
+    }
+
+    #[test]
+    fn peer_catalog_failed_discovery_retains_native_choices_and_distinct_digest() {
+        let choice = ModelChoice {
+            host_root_id: Some("peer-b".into()),
+            host_name: Some("Host B".into()),
+            provider_id: Some("openai".into()),
+            service_tiers: vec![],
+            selection: maka_agent_facts::executor::BackendPreference::Model {
+                host_root_id: Some("peer-b".into()),
+                connection_id: "conn-b".into(),
+                model_id: "gpt-5".into(),
+                service_tier: None,
+                thinking_level: None,
+            },
+            aliases: vec![],
+            source_name: "OpenAI".into(),
+            label: "GPT-5".into(),
+            thinking_levels: vec!["high".into()],
+            default_thinking_level: None,
+        };
+        let failed_page = PeerCatalog::new(vec![choice.clone()], protocol::Discovery::Failed);
+        let ready_page = PeerCatalog::new(vec![choice], protocol::Discovery::Ready);
+        assert_ne!(failed_page.digest, ready_page.digest);
+        assert_eq!(failed_page.choices.len(), 1);
+
+        let remote = RemoteInference::new(None);
+        let (_tx, rx) = watch::channel(Some(failed_page));
+        remote.catalogs.lock().unwrap().insert("peer-b".into(), rx);
+        let cached = remote
+            .catalogs
+            .lock()
+            .unwrap()
+            .get("peer-b")
+            .cloned()
+            .expect("cached channel");
+        assert!(matches!(
+            cached.borrow().as_ref().unwrap().discovery,
+            protocol::Discovery::Failed
+        ));
+        assert_eq!(cached.borrow().as_ref().unwrap().choices.len(), 1);
     }
 }

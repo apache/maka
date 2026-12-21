@@ -105,7 +105,9 @@ import {
 } from './markdownCodec';
 import {
   buildNoteSessionPrompt,
+  canAccessWorkspaceNotes,
   normalizeNoteStatus,
+  resolveNotesStageRoute,
   truncateCodePoints,
   WORKFLOW_STATUSES,
 } from './noteFilters.ts';
@@ -174,6 +176,8 @@ export function NotesStageView(props: {
 }) {
   const { stageProps, host, store } = props;
   const sessionId = stageProps.sessionId;
+  const workspaceAllowed = () =>
+    canAccessWorkspaceNotes(sessionId, stageProps.workspaceAvailable?.());
 
   const sessionState = signal<NotesSessionSnapshot>({
     doc: null,
@@ -472,7 +476,7 @@ export function NotesStageView(props: {
     },
     codeRef: {
       host,
-      sessionId,
+      sessionId: workspaceAllowed() ? sessionId : null,
       openCodeLink(target) {
         stageProps.stage.open(target);
       },
@@ -1136,7 +1140,12 @@ export function NotesStageView(props: {
     linksPopoverOpen.set(false);
     if (item.scope === 'personal' && item.personalId) {
       void openPersonalNote(item.personalId);
-    } else if (item.scope === 'workspace' && item.workspacePath && sessionId) {
+    } else if (
+      item.scope === 'workspace' &&
+      item.workspacePath &&
+      workspaceAllowed() &&
+      sessionId
+    ) {
       void loadWorkspaceFile({
         sessionId,
         path: item.workspacePath,
@@ -1977,20 +1986,42 @@ export function NotesStageView(props: {
       if (remembered && remembered.params === params) {
         store.vault().deleteTab(tabKey!);
         if (remembered.target.kind === 'workspace') {
-          void loadWorkspaceFile(remembered.target.target);
+          if (workspaceAllowed()) {
+            void loadWorkspaceFile(remembered.target.target);
+          } else if (stageProps.stage.openRawFile?.(remembered.target.target)) {
+            stageProps.stage.close();
+          }
         } else {
           void openPersonalNote(remembered.target.id);
         }
         return;
       }
-      if (params && 'kind' in params && params.kind === 'file') {
+      const decision = resolveNotesStageRoute(params, {
+        workspaceAllowed: workspaceAllowed(),
+        hasCurrentDoc: Boolean(docSession.current),
+      });
+      if (
+        decision.kind === 'workspace-file' &&
+        params &&
+        'kind' in params &&
+        params.kind === 'file'
+      ) {
         void loadWorkspaceFile(params.fileTarget as WorkspaceMarkdownFileTarget);
-      } else if (params && 'uri' in params && params.uri.startsWith('note://')) {
-        const id = parseNoteUri(params.uri);
+      } else if (decision.kind === 'blocked-file') {
+        if (
+          params &&
+          'kind' in params &&
+          params.kind === 'file' &&
+          stageProps.stage.openRawFile?.(params.fileTarget)
+        ) {
+          stageProps.stage.close();
+        }
+      } else if (decision.kind === 'personal-uri') {
+        const id = parseNoteUri(decision.uri);
         void openPersonalNote(id || undefined);
-      } else if (params && 'kind' in params && params.kind === 'personal') {
-        void openPersonalNote(params.noteId);
-      } else if (!docSession.current) {
+      } else if (decision.kind === 'personal-id') {
+        void openPersonalNote(decision.noteId);
+      } else if (decision.kind === 'default-personal') {
         void openPersonalNote();
       }
     });
@@ -2021,9 +2052,13 @@ export function NotesStageView(props: {
 
   effect(() => {
     const sid = sessionId;
+    if (!canAccessWorkspaceNotes(sid, stageProps.workspaceAvailable?.())) {
+      workspaceDocs.set([]);
+      return;
+    }
     const needsList =
       switcherOpen() || linksPopoverOpen() || stageProps.fullscreen() || wikiQuery() !== null;
-    if (!sid || !needsList) return;
+    if (!needsList) return;
     void listWorkspaceMarkdownFiles(host, sid)
       .then((files) => {
         if (alive) workspaceDocs.set(files);
@@ -2979,6 +3014,7 @@ export function NotesStageView(props: {
         <View
           style={{
             flex: 1,
+            flexDirection: 'column',
             minHeight: 0,
             minWidth: 0,
             display: stageMode() === 'doc' ? 'flex' : 'none',
@@ -3565,6 +3601,7 @@ export function NotesStageView(props: {
             styles={buildNotesEditorStyles(stageProps.fullscreen())}
             style={{
               display: sessionState().doc === null || sourceMode() ? 'none' : 'flex',
+              flexDirection: 'column',
               flex: 1,
               minHeight: 0,
               backgroundColor: C.panel,

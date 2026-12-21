@@ -87,10 +87,11 @@ and disappear in one frame, and everything a pointer reveals is also reachable f
 apps (ratatui's, gitui, MS Edit) do is the reference; the desktop look and motion are not. `nsh-base`'s
 components branch on `terminal::is_terminal()` for this, so the desktops and mobile keep their own behavior.
 
-The viewport's bottom row is the status line (`crates/nsh-base/src/status_line.rs`): a toast's message and the
-tooltip of what the pointer or the focus the keyboard moved is on show there, one at a time. The components claim it
-(`claim`) and draw it (`line`) through that module, so they share its place and its rule: a toast wins over a hint,
-and of two claims of a kind the newer shows.
+A terminal `ToastStack` keeps a status line at the viewport's bottom (`crates/nsh-base/src/status_line.rs`).
+The newest claim shows and other stacks leave their rows invisible. Tooltips open next to their triggers.
+The root reports one Cell of bottom safe area while it hosts a status line (a `Summary` overlay), even when
+the stack is empty, so a footer using `paddingBottom: "env(safe-area-inset-bottom)"` stays put between toasts.
+A one-row terminal keeps its only row. This leaves the viewport unchanged. Pages and modals keep their own insets.
 
 A pressable mark of one Cell (a trigger's `▾`, a field's clear `×`, a mask toggle, a stepper's `−` / `+`) takes a slot
 of three Cells, ` ▾ `, and the whole slot takes the press, so a pointer need not land on the glyph itself. Slots
@@ -135,6 +136,12 @@ the HUD when it is part of an app frame. An uninstrumented transport displays `-
 `PerfMonitor` supplies the active FPS and engine timings (its four cold frames are skipped for FPS); the
 terminal phase history includes every app frame. The budget and baseline are in [Performance](performance.md#terminal-frame-budget).
 Changes to terminal rendering, input or layout include before / after benchmark numbers and trace counts.
+
+To check a small change in scroll time, build both revisions in release mode and run
+`bench_terminal_scroll` in pairs on the same machine. Run each revision first in half the pairs
+to limit the effect of run order. For each workload, record the apply + draw median and p95 from
+each run. Report the median and range of each metric across runs, along with the number of pairs
+and any runs that missed the frame budget.
 
 For a full-terminal embedder, enable `AppOptions::fps` or call `AppView::set_fps_monitor(bool)`, wrap the
 writer with `view.measure_writer(writer)` and the backend with `view.measure_backend(backend)`, then draw with
@@ -296,9 +303,12 @@ compared side by side with the others. Its layout and colors' meanings are the g
   `mount.rs` applies a whole batch before callbacks, drawing or input can observe it. Replacing or stopping an
   app drops its engine and inbox, so messages from the previous app cannot reach the next one.
 - **One retained view per node.** `view.rs` stores tree links, point frames, styles, props, events and laid-out
-  text, indexed by node id. `render.rs` walks children in paint order, propagating clipping, visibility, opacity
-  and pointer policy, and paints each view's fill, borders, text and content into the buffer Cell by Cell,
-  keeping every Cell's resolved colors so translucent layers blend (Drawing below).
+  text. Component ids keep increasing across replacements. `mount.rs` keeps boxed views in the core's
+  `IdTable` for direct lookup and traversal in id order. `Remove` detaches a view for reinsertion.
+  `Delete` drops the view and lets the table reclaim empty pages. `render.rs` walks children in paint order,
+  propagating clipping, visibility, opacity and pointer policy, and paints each view's fill, borders, text and
+  content into the buffer Cell by Cell, keeping every Cell's resolved colors so translucent layers blend
+  (Drawing below).
 - **Input belongs to the embedder.** `Input` is independent of a terminal backend. Mouse positions are absolute
   terminal Cells; `handle` localizes them against the last rendered area, follows the painted hit regions and
   uses the core's `input::Press` to deliver PressDown, PressUp and Press. Releasing outside the area cancels the
@@ -327,8 +337,10 @@ placeholders (`TERM` naming kitty or Ghostty, `TERM_PROGRAM=ghostty`, `KITTY_WIN
 pass the query through: they get half blocks. Without a `CSI 16 t` answer the Cell's pixels come from the window's
 size (`TIOCGWINSZ`), else they are guessed from the Cell's proportion. Embedding defaults to bounded limits; the Development host explicitly selects standalone limits.
 `register_component` creates per-node widgets with ordered property updates, commands and buffer rendering;
-reserved `nsh/` names are rejected. Native component input, sizing and richer context belong to the native
-component ticket. The Release runner is a separate slice.
+reserved `nsh/` names are rejected. The view's registry is a `Components`: an app's crate registers into it with
+`#[native_components(tui)]`, whose entry the generated `tui-host` passes to `set_components`, and `AppView::new` calls
+that before the code holding the view can register, so a name registered on the view afterwards replaces the crate's.
+Native component input, sizing and richer context belong to the native component ticket. The Release runner is a separate slice.
 
 The surface reports the Terminal idiom (`Idiom::Terminal`, `platform.idiom` `"terminal"`) and the machine's
 operating system (macOS, Windows or Linux), as the desktop development hosts report theirs, so `fs/promises` and
@@ -690,6 +702,8 @@ What the system draws on other platforms is drawn in the same look (`dialog.rs`,
 - **Alerts** (`AlertDialog.show`, `Command::Dialog`): the screen is dimmed and the dialog is a centered box (at
   most 64 Cells wide) cleared of what is under it, with a rounded dim border, the title in the top border, the
   message wrapped inside and the buttons as `< OK >` in a row at the bottom right; a sheet lists them one per row.
+  On a short terminal the buttons take priority. A sheet keeps at least one message row if it can also show an option.
+  The last visible message row ends in `…` if more follow. A sheet scrolls to keep the focused option in view.
   The focused button is reversed, the default one bold, a destructive one red. An alert puts its cancel button
   first and a sheet last; focus starts on the default button. Tab and the arrows move between buttons, Enter and
   Space choose, Escape chooses cancel or dismisses a cancelable dialog; a press on a button chooses it, one
@@ -703,7 +717,8 @@ What the system draws on other platforms is drawn in the same look (`dialog.rs`,
   whose box opens beside its row; a box with a checkable item keeps a one-Cell column at its rows' right end, a
   Cell inside the line and a Cell after the shortcuts, for the `✓` of a checked item and a submenu's `›`, as
   `nsh/base`'s `Menu`, `Select` and `Combobox` place their marks; disabled items faint, separators a line across the box, the focused row on the
-  selection band (reversed without surfaces). Up / Down, Tab / Shift+Tab and Ctrl+N / Ctrl+P go round the items that
+  selection band (reversed without surfaces). Each menu scrolls independently to keep the focused row in view.
+  Up / Down, Tab / Shift+Tab and Ctrl+N / Ctrl+P go round the items that
   can be chosen, Home / End to the ends, a letter to the next item it starts; Right, Enter or Space opens a submenu,
   Left closes it; Enter or Space chooses, Escape (Ctrl+G) closes a submenu, then the menu. The pointer moves the
   focus and opens submenus; a press on an item chooses it, outside the boxes closes the menu and reaches nothing
@@ -804,7 +819,13 @@ scroll, to the content endpoints for Home/End. Page selection uses the next comp
 never presses an off-screen control. These user-driven offsets keep the applied count unchanged; only core
 ScrollBy and ScrollTo increment it.
 
-Each wheel step moves three rows vertically, or six columns horizontally (three columns times two). Shift sends
+The nearest enabled `onWheel` on the hit path receives raw notches as `WheelDelta::Lines`, with the
+pointer at the center of its Cell. The painter records each view's index in the frame's geometry.
+If the listener has no matching entry in this frame, the wheel falls through to native scrolling.
+The core's `input::wheel_listener` and `input::wheel_along` decide whether the listener takes the wheel.
+A listener on or around a Scroll observes the event and lets the Scroll move.
+
+Each native scroll step moves three rows vertically, or six columns horizontally (three columns times two). Shift sends
 vertical wheel steps horizontally. The core's
 `input::scroll_target` selects the innermost Scroll under the pointer that can move; at an edge the same-axis
 parent can take the event. This search stays inside the newest modal. A vertical wheel uses a horizontal view
@@ -1075,14 +1096,14 @@ A press on the Cell of a pressable span (a nested `<Text onPress>`, a `TextView`
 desktop backends: the innermost span around the character drawn there takes it before the views around its
 text, and it fires only when released on that span.
 
-The text drawn inside a view with an `href` (`ViewProps::href`, which `nsh/base`'s `Link` sets from its own
-while enabled) reaches the terminal as an OSC 8 hyperlink to it, which the terminal emulator opens (while the
-host captures the mouse, most emulators open it on a modified click). The buffer keeps plain symbols, so layout,
-ratatui's diff, selection, search and the test agent's screen are as without links (`link.rs`); the painter
-records the Cells that hold a glyph drawn inside the innermost such view, the frame keeps those no overlay drew
-over, and `MeasuredBackend` wraps each such Cell the diff hands it in a link of its own (`ESC ] 8 ;
-id=nsh-<view> ; URL ESC \`, the symbol, `ESC ] 8 ; ; ESC \`): a Cell redrawn alone carries its link whole, and
-the Cells of one link share its view's id. A Cell whose link changed (a new URL over the same text, the link
+The terminal draws OSC 8 hyperlinks for enabled `Link` views (`ViewProps::href`) and inline links in text
+(`AttributedText::link_hrefs`, set for `TextView` links). Each glyph takes the URL of the innermost span with a
+valid URL, falling back to the surrounding view's link. While the host captures the mouse, most emulators open
+the URL on a modified click. The buffer keeps plain symbols for layout, ratatui's diff, selection, search and
+the test agent's screen. The painter records linked glyphs and `link::finish` drops any an overlay covered.
+`MeasuredBackend` wraps each linked Cell the diff hands it in its own OSC 8 pair (`ESC ] 8 ;
+id=nsh-<node> ; URL ESC \`, the symbol, `ESC ] 8 ; ; ESC \`). A Cell redrawn alone carries its link whole.
+The Cells of one link share the view's or span's id. A Cell whose link changed (a new URL over the same text, the link
 gone) is drawn again whatever the diff finds, as the terminal keeps the old link there. Only an `href` that
 `openUrl` would take (`check_url`: no path of the app's, no whitespace or control character) is a link, its
 characters outside ASCII percent-encoded. `TerminalCapabilities::hyperlinks` turns links off; the host does so

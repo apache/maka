@@ -66,8 +66,9 @@ pub(crate) use libraries::{Library, file_sha256};
 /// Minimum Android version (API 26, Android 8.0), as the runtime is built.
 pub(crate) const MIN_SDK: u32 = 26;
 /// The Android version apps target unless `nsh.json` `android.targetSdk`
-/// names another (API 35, Android 15: what Google Play requires).
-pub(crate) const DEFAULT_TARGET_SDK: u32 = 35;
+/// names another (API 36, Android 16: what Google Play requires of new apps
+/// and updates since 2026-08-31).
+pub(crate) const DEFAULT_TARGET_SDK: u32 = 36;
 /// The ABIs the runtime is built for: `nsh package --abi`'s values.
 pub(crate) const ABIS: [&str; 3] = ["arm64-v8a", "armeabi-v7a", "x86_64"];
 /// The ABIs `nsh package` puts into an APK unless `--abi` names others:
@@ -144,6 +145,11 @@ impl Sdk {
                 exact.display()
             ),
         }
+    }
+
+    /// The SDK's directory.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
     }
 
     pub(crate) fn adb(&self) -> PathBuf {
@@ -355,6 +361,11 @@ pub(crate) struct Apk<'a> {
     /// (`webview.media`): `RECORD_AUDIO` and `CAMERA` are declared.
     pub(crate) microphone: bool,
     pub(crate) camera: bool,
+    /// Packaged APK with app self-updates configured (`nsh.json` `"updater"`):
+    /// `REQUEST_INSTALL_PACKAGES` is declared so Android's package installer
+    /// can install downloaded APK updates. Always `false` for `.aab` (Play
+    /// Store) builds and the development host.
+    pub(crate) request_install_packages: bool,
     /// The Java libraries of the app and its crates (`android.libraries`):
     /// jar, dex and AAR files, packaged after the runtime's
     /// ([`libraries::prepare`], [`libraries::dex`]).
@@ -1226,6 +1237,7 @@ fn declared_permissions(apk: &Apk<'_>) -> Vec<String> {
         (apk.notifications, "POST_NOTIFICATIONS"),
         (apk.microphone, "RECORD_AUDIO"),
         (apk.camera, "CAMERA"),
+        (apk.request_install_packages, "REQUEST_INSTALL_PACKAGES"),
     ] {
         if declared {
             permissions.push(format!("android.permission.{name}"));
@@ -1383,6 +1395,14 @@ fn manifest_xml(
     };
     let queries = &additions.queries;
     let components = &additions.application;
+    let updater_provider = if apk.request_install_packages {
+        format!(
+            "\n        <!-- Narrow, read-only provider for digest-verified update APKs\n            (`UpdateApkProvider.uriForFile`): registered only for direct-APK\n            builds with whole-app updates. -->\n        <provider android:name=\"com.longbridge.nsh.UpdateApkProvider\"\n            android:authorities=\"{package}.nsh-updater\"\n            android:exported=\"false\"\n            android:grantUriPermissions=\"true\" />",
+            package = apk.package
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{package}">{permissions}
@@ -1405,7 +1425,7 @@ fn manifest_xml(
         <provider android:name="com.longbridge.nsh.FilesProvider"
             android:authorities="{package}.files"
             android:exported="false"
-            android:grantUriPermissions="true" />
+            android:grantUriPermissions="true" />{updater_provider}
         <activity android:name="{activity}" android:exported="true"{launch_mode}{screen_orientation}
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
@@ -1836,30 +1856,52 @@ const SERIAL_ENV: &str = "ANDROID_SERIAL";
 /// device named but not ready is an error: another one would get the app.
 pub(crate) fn device(sdk: &Sdk, wanted: Option<&str>) -> anyhow::Result<String> {
     let from_env = env::var(SERIAL_ENV).ok();
-    let wanted = match wanted {
+    let chosen = choose_device(&devices(sdk)?, named(wanted, from_env.as_deref()))?;
+    if let Some(warning) = chosen.warning {
+        crate::ui::warn(warning);
+    }
+    Ok(chosen.serial)
+}
+
+/// The serial `wanted` (`--device`) or `ANDROID_SERIAL` names, when that
+/// device is connected; an error when it is and is not ready. `None`: none
+/// is named, or `wanted` names none that is connected.
+pub(crate) fn named_device(sdk: &Sdk, wanted: Option<&str>) -> anyhow::Result<Option<String>> {
+    let from_env = env::var(SERIAL_ENV).ok();
+    let Some(named) = named(wanted, from_env.as_deref()) else {
+        return Ok(None);
+    };
+    let devices = devices(sdk)?;
+    if named.from != SERIAL_ENV && !devices.iter().any(|d| d.serial == named.serial) {
+        return Ok(None);
+    }
+    Ok(Some(choose_device(&devices, Some(named))?.serial))
+}
+
+/// The device asked for: `--device`'s, else `ANDROID_SERIAL`'s.
+fn named<'a>(wanted: Option<&'a str>, from_env: Option<&'a str>) -> Option<Wanted<'a>> {
+    match wanted {
         Some(serial) => Some(Wanted {
             serial,
             from: "--device",
         }),
         None => from_env
-            .as_deref()
             .map(str::trim)
             .filter(|serial| !serial.is_empty())
             .map(|serial| Wanted {
                 serial,
                 from: SERIAL_ENV,
             }),
-    };
+    }
+}
+
+/// What `adb devices` lists.
+fn devices(sdk: &Sdk) -> anyhow::Result<Vec<AdbDevice>> {
     let output = Command::new(sdk.adb())
         .arg("devices")
         .output()
         .context("run adb devices")?;
-    let devices = parse_devices(&String::from_utf8_lossy(&output.stdout));
-    let chosen = choose_device(&devices, wanted)?;
-    if let Some(warning) = chosen.warning {
-        crate::ui::warn(warning);
-    }
-    Ok(chosen.serial)
+    Ok(parse_devices(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// A device or emulator `adb devices` lists.
@@ -2175,8 +2217,146 @@ pub(crate) fn adb(sdk: &Sdk, serial: &str, args: &[&str]) -> anyhow::Result<Stri
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// What a device's screen shows an app: views draw, and a test's steps
+/// reach them, only on a screen that is on and unlocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Screen {
+    /// On: `dumpsys power` says `mWakefulness=Awake`.
+    pub(crate) awake: bool,
+    /// The lock screen shows: `dumpsys window policy`'s
+    /// `KeyguardServiceDelegate` says `showing=true`.
+    pub(crate) locked: bool,
+}
+
+impl Screen {
+    /// From `dumpsys power` and `dumpsys window policy`; what they do not
+    /// say counts as on and unlocked (a device that reports neither).
+    fn parse(power: &str, policy: &str) -> Screen {
+        let awake = power
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("mWakefulness="))
+            .is_none_or(|state| state.trim() == "Awake");
+        let locked = policy
+            .split_once("KeyguardServiceDelegate")
+            .and_then(|(_, delegate)| {
+                delegate
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("showing="))
+            })
+            .is_some_and(|showing| showing.trim() == "true");
+        Screen { awake, locked }
+    }
+
+    fn of(sdk: &Sdk, serial: &str) -> anyhow::Result<Screen> {
+        Ok(Screen::parse(
+            &adb(sdk, serial, &["shell", "dumpsys", "power"])?,
+            &adb(sdk, serial, &["shell", "dumpsys", "window", "policy"])?,
+        ))
+    }
+}
+
+/// Turns `serial`'s screen on and dismisses its lock screen where that
+/// takes no credential (a swipe), before an app is started there. Returns
+/// whether the screen is still locked: a PIN, pattern or password only the
+/// user can enter.
+pub(crate) fn wake(sdk: &Sdk, serial: &str) -> anyhow::Result<bool> {
+    let screen = Screen::of(sdk, serial)?;
+    if screen.awake && !screen.locked {
+        return Ok(false);
+    }
+    if !screen.awake {
+        adb(
+            sdk,
+            serial,
+            &["shell", "input", "keyevent", "KEYCODE_WAKEUP"],
+        )?;
+    }
+    // A screen turned on may show the lock screen it did not report asleep.
+    adb(sdk, serial, &["shell", "wm", "dismiss-keyguard"])?;
+    // The lock screen leaves in an animation.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let screen = Screen::of(sdk, serial)?;
+        if !screen.locked || std::time::Instant::now() >= deadline {
+            return Ok(screen.locked);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// [`wake`] before `nsh run` or `nsh package --run` starts an app: a
+/// screen still locked is the user's to unlock, and the app waits behind
+/// it.
+pub(crate) fn wake_for_run(sdk: &Sdk, serial: &str) -> anyhow::Result<()> {
+    if wake(sdk, serial)? {
+        crate::ui::warn(locked_message(serial));
+    }
+    Ok(())
+}
+
+/// [`wake`]'s message for a screen still locked.
+pub(crate) fn locked_message(serial: &str) -> String {
+    format!(
+        "{serial}'s screen is locked: unlock it, the app's views draw only on an unlocked screen \
+         (Settings › Developer options › Stay awake keeps a charging device's screen on)"
+    )
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// A dozing or asleep screen and a showing lock screen, as Android 8
+    /// to 17 print them; a device that prints neither counts as ready.
+    #[test]
+    fn a_screen_is_ready_when_awake_and_unlocked() {
+        use super::Screen;
+        let power = |state: &str| {
+            format!(
+                "POWER MANAGER (dumpsys power)\n  mWakefulness={state}\n  mWakefulnessChanging=false\n"
+            )
+        };
+        let policy = |showing: bool| {
+            format!(
+                "WINDOW MANAGER POLICY STATE (dumpsys window policy)\n    mKeyguardOccluded=false\n    KeyguardServiceDelegate\n      showing={showing}\n      inputRestricted={showing}\n      occluded=false\n"
+            )
+        };
+        assert_eq!(
+            Screen::parse(&power("Awake"), &policy(false)),
+            Screen {
+                awake: true,
+                locked: false
+            }
+        );
+        assert_eq!(
+            Screen::parse(&power("Dozing"), &policy(true)),
+            Screen {
+                awake: false,
+                locked: true
+            }
+        );
+        assert_eq!(
+            Screen::parse(&power("Asleep"), &policy(false)),
+            Screen {
+                awake: false,
+                locked: false
+            }
+        );
+        assert_eq!(
+            Screen::parse("", ""),
+            Screen {
+                awake: true,
+                locked: false
+            }
+        );
+        // Another `showing=` before the delegate's is not the lock screen's.
+        assert!(
+            !Screen::parse(
+                &power("Awake"),
+                &format!("    showing=true\n{}", policy(false))
+            )
+            .locked
+        );
+    }
 
     /// `nsh.json` `localizedNames`: the label becomes a string resource,
     /// with the name in each language's `values-` directory.
@@ -2234,6 +2414,85 @@ mod tests {
         let manifest = manifest_xml(&localized, &java.manifest, false);
         assert!(
             manifest.contains("android:label=\"@string/nsh_app_name\""),
+            "{manifest}"
+        );
+    }
+
+    #[test]
+    fn request_install_packages_and_updater_provider_are_declared_only_when_enabled() {
+        let java = super::libraries::Contents::default();
+        let plain = super::manifest_xml(&apk(false, false), &java.manifest, false);
+        assert!(
+            !plain.contains("REQUEST_INSTALL_PACKAGES"),
+            "plain APK must not declare REQUEST_INSTALL_PACKAGES: {plain}"
+        );
+        assert!(
+            !plain.contains("UpdateApkProvider") && !plain.contains(".nsh-updater"),
+            "plain APK must not declare UpdateApkProvider: {plain}"
+        );
+
+        // Even if a merged/app permission declares REQUEST_INSTALL_PACKAGES
+        // (e.g. an AAB build whose dependency requests it), UpdateApkProvider
+        // stays omitted so direct-APK self-update remains gated off.
+        let explicit = vec!["android.permission.REQUEST_INSTALL_PACKAGES".to_owned()];
+        let merged_only = super::Apk {
+            request_install_packages: false,
+            permissions: &explicit,
+            ..apk(false, false)
+        };
+        let merged_manifest = super::manifest_xml(&merged_only, &java.manifest, false);
+        assert!(
+            merged_manifest.contains("android.permission.REQUEST_INSTALL_PACKAGES"),
+            "{merged_manifest}"
+        );
+        assert!(
+            !merged_manifest.contains("UpdateApkProvider")
+                && !merged_manifest.contains(".nsh-updater"),
+            "merged REQUEST_INSTALL_PACKAGES must not register UpdateApkProvider: {merged_manifest}"
+        );
+
+        let updater = super::Apk {
+            request_install_packages: true,
+            ..apk(false, false)
+        };
+        let manifest = super::manifest_xml(&updater, &java.manifest, false);
+        assert_eq!(
+            manifest
+                .matches("android.permission.REQUEST_INSTALL_PACKAGES")
+                .count(),
+            1,
+            "{manifest}"
+        );
+        assert_eq!(
+            manifest
+                .matches(r#"<provider android:name="com.longbridge.nsh.UpdateApkProvider""#)
+                .count(),
+            1,
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(r#"android:authorities="com.example.app.nsh-updater""#),
+            "{manifest}"
+        );
+
+        let both = super::Apk {
+            request_install_packages: true,
+            permissions: &explicit,
+            ..apk(false, false)
+        };
+        let manifest = super::manifest_xml(&both, &java.manifest, false);
+        assert_eq!(
+            manifest
+                .matches("android.permission.REQUEST_INSTALL_PACKAGES")
+                .count(),
+            1,
+            "{manifest}"
+        );
+        assert_eq!(
+            manifest
+                .matches(r#"<provider android:name="com.longbridge.nsh.UpdateApkProvider""#)
+                .count(),
+            1,
             "{manifest}"
         );
     }
@@ -2530,6 +2789,7 @@ mod tests {
             notifications,
             microphone: false,
             camera: false,
+            request_install_packages: false,
             libraries: &[],
             library_cache: std::path::Path::new("."),
             manifest_placeholders: Some(&NO_PLACEHOLDERS),
@@ -2715,10 +2975,11 @@ mod tests {
         let types = nsh_core::file_type::file_types_from_json(&serde_json::json!([
             { "name": "Images", "extensions": ["png"], "mimeTypes": ["image/png"] },
             { "name": "Documents", "extensions": ["pdf"], "mimeTypes": ["application/pdf", "image/png"] },
+            { "name": "Text", "extensions": ["txt"], "mimeTypes": ["text/plain"] },
             { "name": "Notes", "extensions": ["note"] }
         ]));
         let mime_types = crate::package::file_mime_types(&types);
-        assert_eq!(mime_types, ["image/png", "application/pdf"]);
+        assert_eq!(mime_types, ["image/png", "application/pdf", "text/plain"]);
         let manifest = manifest_of(&super::Apk {
             share_mime_types: &mime_types,
             ..apk(false, false)
@@ -2738,20 +2999,23 @@ mod tests {
             );
             assert!(filter.contains(r#"<data android:mimeType="image/png" />"#));
             assert!(filter.contains(r#"<data android:mimeType="application/pdf" />"#));
+            // Text shared to the app comes through the same filter, once.
+            assert!(filter.contains(r#"<data android:mimeType="text/plain" />"#));
+            assert_eq!(filter.matches("text/plain").count(), 1, "{filter}");
             assert!(!filter.contains("BROWSABLE"), "{filter}");
         }
         // The running app gets the share (`onNewIntent`), and `AppActivity`
         // checks it against the same list.
         assert!(manifest.contains(r#"android:launchMode="singleTask""#));
         assert!(manifest.contains(
-            r#"<meta-data android:name="com.longbridge.nsh.SHARE_MIME_TYPES" android:value="image/png application/pdf" />"#
+            r#"<meta-data android:name="com.longbridge.nsh.SHARE_MIME_TYPES" android:value="image/png application/pdf text/plain" />"#
         ));
         let application = manifest.find("<application").unwrap();
         let activity = manifest.find("<activity").unwrap();
         let at = manifest.find("SHARE_MIME_TYPES").unwrap();
         assert!(application < at && at < activity, "{manifest}");
         // Opt in: neither an absent declaration nor extensions alone adds share filters.
-        let extensions_only = crate::package::file_mime_types(&types[2..]);
+        let extensions_only = crate::package::file_mime_types(&types[3..]);
         for share_mime_types in [&[][..], &extensions_only] {
             let none = manifest_of(&super::Apk {
                 share_mime_types,
@@ -3293,7 +3557,7 @@ mod tests {
             "",
             &[(
                 "META-INF/com/android/build/gradle/aar-metadata.properties",
-                b"minCompileSdk=36\n",
+                b"minCompileSdk=37\n",
             )],
         );
         let error = super::libraries::prepare(&apk, &dir)
@@ -3301,7 +3565,7 @@ mod tests {
             .to_string();
         assert!(
             error.contains(
-                "(its minCompileSdk), the app against 35: set nsh.json `android.targetSdk` to 36"
+                "(its minCompileSdk), the app against 36: set nsh.json `android.targetSdk` to 37"
             ),
             "{error}"
         );

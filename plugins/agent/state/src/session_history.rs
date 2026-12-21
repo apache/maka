@@ -19,7 +19,10 @@
 
 //! Session history is a scoped read of canonical Agent facts, not a second
 //! event sink. A captured prefix is immutable even when old work settles late.
-use maka_agent_facts::durable::*;
+use maka_agent_facts::{
+    durable::*,
+    tool_call::{ToolStageReducer, ToolStageResolution},
+};
 use maka_event_log::{
     StoreError,
     connection::Query,
@@ -39,6 +42,7 @@ pub mod snapshot;
 pub mod source_tree;
 mod sql;
 pub mod tool_result_source;
+mod tool_stages;
 pub use continuation::ContinuationSource;
 pub(crate) use continuation::admit_continuation;
 #[cfg(test)]
@@ -46,7 +50,8 @@ pub(crate) use fork::{FORK_ADMITTED_RUNS_SQL, FORK_RUN_END_SQL, FORK_VALIDATE_BA
 pub use sql::decode_prefix_digest;
 #[cfg(test)]
 pub(crate) use sql::{
-    HISTORY_HEAD_SQL, HISTORY_ITEMS_SQL, HISTORY_LATEST_RUN_SQL, RUNS_REPLAY_COVERED_REV_SQL,
+    HISTORY_HEAD_SQL, HISTORY_ITEMS_SQL, HISTORY_LATEST_RUN_SQL, RUN_STOPPED_AT_SQL,
+    RUNS_REPLAY_COVERED_REV_SQL,
 };
 pub(crate) use sql::{
     HistoryBatchCursor, encode_prefix_digest, index_new_fact, index_queue, index_retained_known,
@@ -56,6 +61,7 @@ pub(crate) use sql::{
     capture_at, captured_tool_call, check_bytes, source_content_at, sources_at, validate_cut,
     validate_cut_resolved,
 };
+pub(crate) use sql::{history_missing_tail, repair_history, session_has_facts};
 
 pub use maka_agent_facts::history_snapshot::HistoryCut;
 pub use metrics::{
@@ -87,10 +93,11 @@ pub struct ToolResultMetadata {
     pub images: u32,
     pub external_settlement: Option<maka_agent_facts::tool_call::ToolSettlement>,
 }
-/// Read-time projection of native assistant text at a captured history cut.
+/// Read-time projection of executor output at a captured history cut.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecutorTranscript {
     messages: std::collections::BTreeMap<(String, bool), ExecutorText>,
+    tools: std::collections::BTreeMap<String, ToolStageReducer<(u64, FactId)>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutorText {
@@ -114,11 +121,24 @@ impl ExecutorTranscript {
         })
     }
 
+    fn tool_stages(&self, id: &str) -> Option<ToolStageResolution<(u64, FactId)>> {
+        self.tools.get(id).cloned().map(ToolStageReducer::finish)
+    }
+
     fn observe(&mut self, sequence: u64, record: &RecordedFact) {
         use maka_agent_facts::executor::Output;
         let Fact::ExternalTaskObserved { output, .. } = &record.fact else {
             return;
         };
+        use maka_agent_facts::tool_call::{fact_tool_use_id, tool_history_stage};
+        if let Some(stage) = tool_history_stage(&record.fact, None)
+            && let Some((id, _)) = fact_tool_use_id(record.run, &record.fact)
+        {
+            self.tools
+                .entry(id)
+                .or_default()
+                .observe((sequence, record.id), Some(stage));
+        }
         let (id, text, thinking) = match output {
             Output::OutputDelta { message_id, text } => (message_id, text, false),
             Output::ThinkingDelta { message_id, text } => (message_id, text, true),
@@ -147,7 +167,12 @@ impl ExecutorTranscript {
                     .saturating_add(entry.body.len_bytes())
                     .saturating_add(96)
             })
-            .sum()
+            .chain(
+                self.tools
+                    .keys()
+                    .map(|id| id.capacity().saturating_add(128)),
+            )
+            .fold(0, usize::saturating_add)
     }
 }
 
@@ -206,6 +231,20 @@ pub struct SessionHistory {
 struct HistoryNamespace {
     owner: RunOwner,
     session: String,
+}
+
+pub(crate) fn rebuild_history_owner(
+    c: &Connection,
+    owner_json: &str,
+    session: &str,
+) -> Result<(), StoreError> {
+    let owner: RunOwner = serde_json::from_str(owner_json)?;
+    let history = HistoryNamespace {
+        owner,
+        session: session.to_owned(),
+    };
+    sql::rebuild(c, &history)?;
+    Ok(())
 }
 
 pub struct LiveObservation {
@@ -588,6 +627,10 @@ impl SessionHistory {
         self.query_hot(Request(self.clone(), cut.clone(), run, step))
             .await
     }
+    pub async fn run_stopped_at(&self, cut: &HistoryCut, run: RunId) -> Result<bool, StoreError> {
+        self.query_hot(RunStopped(self.clone(), cut.clone(), run))
+            .await
+    }
     pub async fn content(&self, run: RunId, reference: &ContentRef) -> Result<Vec<u8>, StoreError> {
         self.query_hot(Content(self.clone(), run, reference.clone()))
             .await
@@ -932,6 +975,13 @@ impl Query for Request {
         sql::request_preparation(c, &self.0.namespace, &self.1, self.2, self.3)
     }
 }
+struct RunStopped(SessionHistory, HistoryCut, RunId);
+impl Query for RunStopped {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::run_stopped_at(c, &self.0.namespace, &self.1, self.2)
+    }
+}
 struct Content(SessionHistory, RunId, ContentRef);
 impl Query for Content {
     type Output = Vec<u8>;
@@ -1141,6 +1191,7 @@ impl Query for ExecutorViewAt {
             &self.0.namespace,
             &self.1,
             self.2,
+            None,
         )
     }
 }

@@ -235,8 +235,6 @@ pub(super) fn focus_admission() {
             .unwrap()
     );
     key(&surface, "escape");
-    pump_until(&surface, || surface.text_input_target().is_none());
-    key(&surface, "escape");
     pump_until(&surface, || {
         surface.editor_text().as_deref() == Some("editor:1")
     });
@@ -678,8 +676,6 @@ mount(App);
         assert!(!recorded.iter().any(|e| e == "keymap-escape"));
     }
 
-    // 2. Unbind the `escape` shortcut via `f2` through NSApplication's local key monitor,
-    //    then verify ordinary 3-step desktop Escape navigation (cancel preedit -> blur -> dismiss).
     send_key("\u{f705}", 120, false);
     pump(&mut || editor.string().to_string() == "ready");
     events.lock().unwrap().clear();
@@ -711,11 +707,8 @@ mount(App);
 
     send_key("\u{1b}", 53, true);
     pump(&mut || {
-        events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|entry| entry == "key:Escape")
+        let recorded = events.lock().unwrap();
+        recorded.iter().any(|e| e == "key:Escape") && recorded.iter().any(|e| e == "modal-closed")
     });
     assert!(
         window
@@ -724,16 +717,6 @@ mount(App);
             .is_none(),
         "non-composing Escape must leave the editor"
     );
-    assert!(!events.lock().unwrap().iter().any(|e| e == "modal-closed"));
-
-    send_key("\u{1b}", 53, true);
-    pump(&mut || {
-        events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|entry| entry == "modal-closed")
-    });
 
     view.stop();
     window.close();

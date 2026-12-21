@@ -51,6 +51,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 zstd.workspace = true
 maka-mock-ai.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "test-util"] }

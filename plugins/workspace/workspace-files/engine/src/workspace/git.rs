@@ -43,13 +43,13 @@ pub fn metadata(path: &Path) -> io::Result<Vec<std::path::PathBuf>> {
     };
     let entry = directory.join(".git");
     if is_empty_metadata_directory(&entry)? {
-        return Ok(vec![dunce::canonicalize(entry)?]);
+        return Ok(vec![maka_sandbox::canonical_policy_path(entry)?]);
     }
     let repository = discover(directory)?;
     let mut paths = vec![
-        dunce::canonicalize(directory.join(".git"))?,
-        dunce::canonicalize(repository.git_dir())?,
-        dunce::canonicalize(repository.common_dir())?,
+        maka_sandbox::canonical_policy_path(directory.join(".git"))?,
+        maka_sandbox::canonical_policy_path(repository.git_dir())?,
+        maka_sandbox::canonical_policy_path(repository.common_dir())?,
     ];
     paths.sort();
     paths.dedup();
@@ -82,4 +82,45 @@ pub(crate) fn discover(path: &Path) -> io::Result<gix::Repository> {
         .strict_config(true)
         .open(directory)
         .map_err(|error| invalid(&format!("workspace Git discovery failed: {error}")))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use maka_sandbox::filesystem::{Access, Policy, Rule};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    #[test]
+    fn metadata_returns_policy_valid_paths_for_long_windows_repositories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = maka_sandbox::canonical_policy_path(temp.path()).unwrap();
+        let mut repo = root.clone();
+        while repo.as_os_str().encode_wide().count() < 265 {
+            repo.push("long_segment_0123456789_abcdef");
+        }
+        let verbatim_repo = PathBuf::from(format!(r"\\?\{}", repo.display()));
+        let verbatim_git = verbatim_repo.join(".git");
+        std::fs::create_dir_all(&verbatim_git).unwrap();
+
+        let paths = metadata(&verbatim_repo).unwrap();
+        assert_eq!(paths.len(), 1);
+        assert!(
+            !paths[0].to_string_lossy().starts_with(r"\\?\"),
+            "metadata path leaked verbatim prefix: {}",
+            paths[0].display()
+        );
+        Policy {
+            default: Access::Write,
+            rules: paths
+                .iter()
+                .map(|path| Rule::subtree(path, Access::Read))
+                .collect(),
+            deny_globs: Vec::new(),
+        }
+        .compile()
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&verbatim_repo);
+    }
 }

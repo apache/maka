@@ -282,7 +282,7 @@ impl ToolPreparer for Goals {
                                         "Goal changed before status update; read it again",
                                     ));
                                 }
-                                saved.goal.report(report);
+                                saved.goal.report(report).map_err(failed)?;
                                 captured
                                     .goals
                                     .repository

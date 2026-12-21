@@ -43,6 +43,7 @@ function makeMockHost(opts: {
   viewerUrlFailCount?: number;
   consumeNextRangeError?: () => string | null;
   registerWatchReject?: (rejecter: ((err: Error) => void) | null) => void;
+  registerDirectoryHint: (notify: (() => void) | null) => void;
   onRangeRead: () => void;
   onFullReadCalled: () => void;
   onOpenExternal: () => void;
@@ -90,9 +91,10 @@ function makeMockHost(opts: {
             emittedReady = true;
             return { kind: 'ready' };
           }
-          return new Promise<null>((resolve, reject) => {
+          return new Promise<{ kind: 'changed' } | null>((resolve, reject) => {
             resolvePending = resolve;
             rejectPending = reject;
+            opts.registerDirectoryHint(() => resolve({ kind: 'changed' }));
             opts.registerWatchReject?.((err) => {
               const r = rejectPending;
               rejectPending = null;
@@ -103,6 +105,7 @@ function makeMockHost(opts: {
         },
         close: async () => {
           closed = true;
+          opts.registerDirectoryHint(null);
           opts.registerWatchReject?.(null);
           resolvePending?.(null);
           resolvePending = null;
@@ -140,6 +143,7 @@ function makePdfModel(
 ): {
   model: CurrentFileModel;
   markStale: () => void;
+  replaceFile: () => void;
   failNextRangeRead: () => void;
   failWatch: () => void;
 } {
@@ -147,6 +151,7 @@ function makePdfModel(
   const staleOverride = signal(false);
   let nextRangeError: string | null = null;
   let rejectWatch: ((err: Error) => void) | null = null;
+  let directoryHint: (() => void) | null = null;
   const host = makeMockHost({
     totalBytes: opts.totalBytes,
     version: () => `v${versionCounter()}`,
@@ -159,6 +164,9 @@ function makePdfModel(
     },
     registerWatchReject: (fn) => {
       rejectWatch = fn;
+    },
+    registerDirectoryHint: (fn) => {
+      directoryHint = fn;
     },
     onRangeRead: opts.onRangeRead,
     onFullReadCalled: opts.onFullReadCalled,
@@ -181,10 +189,12 @@ function makePdfModel(
       staleOverride.set(false);
       versionCounter.set(versionCounter() + 1);
       base.refresh();
+      directoryHint?.();
     },
   };
   return {
     model,
+    replaceFile: () => versionCounter.set(versionCounter() + 1),
     markStale() {
       staleOverride.set(true);
     },
@@ -203,9 +213,11 @@ function Harness() {
   const externalOpens = signal(0);
   const viewerUrlCalls = signal(0);
   const closed = signal(false);
+  const room = signal(false);
+  const receipt = signal('Idle');
 
   const callbacks = {
-    onRangeRead: () => rangeReads.set(rangeReads() + 1),
+    onRangeRead: () => {},
     onFullReadCalled: () => fullReads.set(fullReads() + 1),
     onOpenExternal: () => externalOpens.set(externalOpens() + 1),
     onViewerUrlCalled: () => viewerUrlCalls.set(viewerUrlCalls() + 1),
@@ -214,6 +226,7 @@ function Harness() {
   const primary = makePdfModel('report.pdf', {
     totalBytes: LARGE_PDF_BYTES,
     ...callbacks,
+    onRangeRead: () => rangeReads.set(rangeReads() + 1),
   });
   const external = makePdfModel('manual.pdf', {
     totalBytes: 8192,
@@ -244,6 +257,16 @@ function Harness() {
         <Text>{() => `fullReads=${fullReads()}`}</Text>
         <Text>{() => `externalOpens=${externalOpens()}`}</Text>
         <Text>{() => `viewerUrlCalls=${viewerUrlCalls()}`}</Text>
+        <Text>{receipt()}</Text>
+        <Button onPress={() => room.set(!room())}>
+          <Text>Room</Text>
+        </Button>
+        <Button onPress={() => active().replaceFile()}>
+          <Text>Replace File</Text>
+        </Button>
+        <Button onPress={() => active().failNextRangeRead()}>
+          <Text>Fail Next Read</Text>
+        </Button>
         <Button accessibilityLabel="Mark Stale" onPress={() => active().markStale()}>
           <Text>Mark Stale</Text>
         </Button>
@@ -307,7 +330,23 @@ function Harness() {
       </View>
       <If when={!closed()} else={<Text>Stage Closed</Text>}>
         <Each of={[active()]} key={(item) => item.model.target.title}>
-          {(item) => <CurrentFile model={item().model} openImageViewer={() => {}} />}
+          {(item) => (
+            <CurrentFile
+              model={item().model}
+              openImageViewer={() => {}}
+              onAsk={(quote) => {
+                receipt.set('File ' + quote.text);
+                return true;
+              }}
+              selectionAsk={{
+                mode: () => (room() ? 'roomDraft' : 'send'),
+                deliver(quote, text, action) {
+                  receipt.set([action, text, quote.label, quote.text].join(' / '));
+                  return true;
+                },
+              }}
+            />
+          )}
         </Each>
       </If>
     </View>

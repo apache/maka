@@ -99,7 +99,7 @@ pub type RootStreamHandler = Arc<
 #[derive(Default)]
 pub struct RootStreamRegistry {
     next_id: std::sync::atomic::AtomicU64,
-    handlers: std::sync::RwLock<BTreeMap<String, (u64, RootStreamHandler)>>,
+    handlers: tokio::sync::watch::Sender<BTreeMap<String, (u64, RootStreamHandler)>>,
 }
 
 impl RootStreamRegistry {
@@ -112,10 +112,9 @@ impl RootStreamRegistry {
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.handlers
-            .write()
-            .unwrap()
-            .insert(channel.clone(), (id, handler));
+        self.handlers.send_modify(|handlers| {
+            handlers.insert(channel.clone(), (id, handler));
+        });
         RootStreamRegistration {
             registry: self.clone(),
             channel,
@@ -125,8 +124,7 @@ impl RootStreamRegistry {
 
     pub fn get(&self, channel: &str) -> Option<RootStreamHandler> {
         self.handlers
-            .read()
-            .unwrap()
+            .borrow()
             .get(channel)
             .map(|(_, handler)| handler.clone())
     }
@@ -138,15 +136,37 @@ pub struct RootStreamRegistration {
     id: u64,
 }
 
+impl RootStreamRegistration {
+    pub fn replaced(&self) -> impl Future<Output = bool> + Send + use<> {
+        let mut handlers = self.registry.handlers.subscribe();
+        let channel = self.channel.clone();
+        let id = self.id;
+        async move {
+            handlers
+                .wait_for(|handlers| {
+                    handlers
+                        .get(&channel)
+                        .is_some_and(|(current, _)| *current != id)
+                })
+                .await
+                .is_ok()
+        }
+    }
+}
+
 impl Drop for RootStreamRegistration {
     fn drop(&mut self) {
-        let mut handlers = self.registry.handlers.write().unwrap();
-        if handlers
-            .get(&self.channel)
-            .is_some_and(|(id, _)| *id == self.id)
-        {
-            handlers.remove(&self.channel);
-        }
+        self.registry.handlers.send_if_modified(|handlers| {
+            if handlers
+                .get(&self.channel)
+                .is_some_and(|(id, _)| *id == self.id)
+            {
+                handlers.remove(&self.channel);
+                true
+            } else {
+                false
+            }
+        });
     }
 }
 

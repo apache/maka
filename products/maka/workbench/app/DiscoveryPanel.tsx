@@ -51,6 +51,8 @@ import {
   discoveryIntervalError,
   discoveryTasks,
   discoveryWorkerTools,
+  isDiscoveryPlanEditable,
+  isNonNativeDiscoveryBackend,
   type DiscoveryApproval,
   type DiscoveryWorkerTools,
 } from './discoveryCore';
@@ -119,6 +121,7 @@ function DiscoveryModelField(props: {
   host: Host;
   model: ModelSelection | null;
   verified: SettingsModelChoice | null;
+  nativeFallbackNotice?: boolean;
   disabled: boolean;
   change(choice: SettingsModelChoice): void;
   configure(): void;
@@ -186,6 +189,11 @@ function DiscoveryModelField(props: {
             {choice().connectionName}
           </Text>
         )}
+      </If>
+      <If when={props.nativeFallbackNotice}>
+        <Text style={{ ...captionTextStyle, color: C.muted }}>
+          {tr('Proactive discovery currently runs on native API model connections.')}
+        </Text>
       </If>
       <If when={failure()}>
         <Text style={{ ...captionTextStyle, color: C.danger }}>{failure()}</Text>
@@ -255,6 +263,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   const formModel = signal<Pick<DiscoveryApproval, 'model' | 'thinkingLevel'> | null>(null);
   const formTarget = signal<DiscoveryApproval['target'] | null>(null);
   const formChoice = signal<SettingsModelChoice | null>(null);
+  const usingNativeFallback = signal(false);
   const intervalError = () =>
     discoveryIntervalError(Number(minutes()), editingPlan()?.task.schedule);
   const selectedTools = signal<DiscoveryToolSelection>({});
@@ -335,7 +344,8 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   const schedule = async (input: unknown) =>
     settingsValue((await props.host.control('schedule', input)).reply) as any;
   const capture = async (ticket = formGeneration): Promise<DiscoveryApproval> => {
-    const { session } = await props.host.query('agent', 'observe', { sessionId: props.sessionId });
+    const observed = await props.host.query('agent', 'observe', { sessionId: props.sessionId });
+    const session = observed.session;
     const target = {
       sessionId: session.id,
       workspace: session.workspace,
@@ -343,17 +353,29 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
       boundaryRevision: session.boundaryRevision,
       binding: session.binding,
     };
-    if (alive && editing() && ticket === formGeneration) formTarget.set(target);
+    const nonNative = isNonNativeDiscoveryBackend(session.backend ?? observed.rememberedBackend);
+    if (alive && editing() && ticket === formGeneration) {
+      formTarget.set(target);
+      usingNativeFallback.set(nonNative);
+    }
     const chosen = formModel() ?? (await props.selection());
     if (!chosen) throw new UiError('Choose a model before sending.');
-    const resolved = await props.host.query('settings', 'resolveModel', chosen.model);
-    if (alive && ticket === formGeneration)
+    const picked = {
+      model: chosen.model,
+      thinkingLevel: chosen.thinkingLevel ?? null,
+    };
+    const resolved = await props.host.query('settings', 'resolveModel', picked.model);
+    if (alive && ticket === formGeneration) {
       formChoice.set(resolved.kind === 'ready' ? resolved.choice : null);
+      if (nonNative && !formModel()) {
+        formModel.set(picked);
+      }
+    }
     if (resolved.kind !== 'ready')
       throw new UiError('Model unavailable: {model}. Choose another model.', {
-        model: chosen.model.modelId,
+        model: picked.model.modelId,
       });
-    return { target, ...chosen };
+    return { target, ...picked };
   };
   const readDetail = async (id: string) => {
     const ticket = ++generation;
@@ -486,6 +508,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     minutes.set(schedule?.kind === 'interval' ? String(schedule.everySeconds / 60) : '30');
     cadence.set(discoveryCadence(schedule));
     editing.set(true);
+    usingNativeFallback.set(false);
     formChoice.set(null);
     formTarget.set(effect?.kind === 'discovery' ? effect.target : null);
     formModel.set(
@@ -771,10 +794,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     return effect?.kind === 'discovery' ? effect : null;
   };
   const last = () => detail()?.task.runs[0];
-  const editablePlan = () => {
-    const status = detail()?.task.status;
-    return status === 'active' || status === 'paused';
-  };
+  const editablePlan = () => isDiscoveryPlanEditable(detail());
   const time = (at: number | null | undefined) => (at == null ? '—' : timeFormat.format(at));
   const outcome = (): MessageKey =>
     last()?.outcome === 'failed'
@@ -1005,9 +1025,6 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
         </If>
         <If when={!editing() && snapshot() !== null}>
           <View style={{ gap: 4 }}>
-            <Text style={{ ...captionTextStyle, color: C.secondary, userSelect: 'text' }}>
-              {tr('Discovery workspace')}: {snapshot()!.target.workspace.path}
-            </Text>
             <Text style={{ ...captionTextStyle, color: C.secondary }}>
               {tr('Discovery permissions')}:{' '}
               {resolvedWorkerTools() === 'session'
@@ -1021,10 +1038,17 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
                 {discoverySelectionLabel(planSelection()!)}
               </Text>
             </If>
-            <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+            <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
               <Text style={{ ...captionTextStyle, color: C.secondary, flexShrink: 1 }}>
                 {tr('Discovery model')}: {modelLabel()}
               </Text>
+              <If when={editablePlan()}>
+                {action(
+                  'Change discovery model',
+                  () => void edit(false, !detail()!.approved),
+                  stale() || firing(),
+                )}
+              </If>
             </View>
           </View>
         </If>
@@ -1093,24 +1117,11 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
             </If>
           </View>
           <View style={formDivider()}>
-            <View style={formRow}>
-              <Text style={formLabel()}>{tr('Workspace')}</Text>
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  flexShrink: 1,
-                  textAlign: 'right',
-                  color: C.secondary,
-                  userSelect: 'text',
-                }}
-              >
-                {formTarget()?.workspace.path ?? '—'}
-              </Text>
-            </View>
             <DiscoveryModelField
               host={props.host}
               model={formModel()?.model ?? basis()?.model ?? null}
               verified={formChoice()}
+              nativeFallbackNotice={usingNativeFallback()}
               disabled={busy()}
               change={changeDraftModel}
               configure={() => {

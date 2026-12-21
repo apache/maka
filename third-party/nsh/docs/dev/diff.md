@@ -10,13 +10,13 @@ user-facing page is `website/elements/diff-view.md`; how each module works insid
 
 | File | What |
 |---|---|
-| `mod.rs` | The component: `DiffViewProps`, `DiffViewEvent` (`Change`, `LineNumberPress`, `StatsChange`, `LineSelectionChange`, `FileToggle`, `Scroll`, `HunkBoundsChange`), `DiffViewApi` (the ref's methods); the values: `DiffLayout`, `DiffInline`, `DiffIndicators`, `DiffSide`, `DiffExpand`, `DiffFileStatus` (`PropEnum`s), `DiffHunk`, `DiffHunkBounds`, `DiffStats`, `DiffSeparator`, `DiffChange`, `DiffLine`, `DiffLineRange`, `DiffAnnotation`, `DiffFile` (`JsObject`s) |
+| `mod.rs` | The component: `DiffViewProps`, `DiffViewEvent` (`Change`, `LineNumberPress`, `StatsChange`, `LineSelectionChange`, `FileToggle`, `Scroll`, `HunkBoundsChange`, `VisibleRangeChange`), `DiffViewApi` (the ref's methods); the values: `DiffLayout`, `DiffInline`, `DiffIndicators`, `DiffSide`, `DiffExpand`, `DiffFileStatus` (`PropEnum`s), `DiffHunk`, `DiffHunkBounds`, `DiffStats`, `DiffSeparator`, `DiffChange`, `DiffLine`, `DiffLineRange`, `DiffAnnotation`, `DiffDecoration`, `DiffRevealOptions`, `DiffFile`, `DiffVisibleLines`, `DiffVisibleRange` (`JsObject`s) |
 | `parts.rs` | The parts the app styles: one `parts!` list makes `DiffViewClasses`, `DiffViewStyles` (each a `PartStyle`) and `DiffViewPart` |
 | `model.rs` | `DiffModel`: the line diff and its hunks, the pairs of changed lines that are alike, the words changed within a pair, reverting and accepting one hunk |
 | `layout.rs` | `rows`: the rows a diff shows (`Row::Line`, `Row::Separator`; `Row::File`, a file header, made by `files.rs`), `Expansions` (what the user expanded of each gap), patch hunk headers |
-| `files.rs` | A patch's files: each diffed on its own and joined into the two sides (`join`), their header rows (`Row::File`) and collapsing (`Files`), each file's highlighting (`Segment`), the default file header |
+| `files.rs` | A patch's files: each diffed on its own and joined into the two sides (`join`), their header rows (`Row::File`) and collapsing (`Files`), each hunk's highlighting (`Segment`), the default file header |
 | `patch.rs` | Unified diffs: `parse_patch` into `FilePatch`es and `PatchHunk`s, the texts a view shows of a file (`FilePatch::texts`), applying a patch (`FilePatch::apply`) |
-| `controller.rs` | `Dv` and `State`: the two sides (text, rope, line starts, highlighter, numbering), the model and rows, the revisions bindings subscribe to, what props and the ref do; the cells and spans of a row |
+| `controller.rs` | `Dv` and `State`: the two sides (text, rope, line starts, highlighter, numbering, the app's decorations as `Piece`s), the model and rows, the revisions bindings subscribe to, what props and the ref do; the cells and spans of a row |
 | `highlight.rs` | Exact edits to a side's rope and cached syntax tokens |
 | `geometry.rs` | `Geometry`: each row's top and height (its wrapped lines, the annotations under it), finding the rows at a height; `wrap_starts`: where a line wraps at a column count |
 | `review.rs` | What a reviewer does: line selection on the numbers (press, Shift-press, mouse drag), hover and the app's add control, annotations' heights, navigation between changes, the scroll position and the changes' bounds (an overview ruler's), the split sides' horizontal sync |
@@ -68,7 +68,9 @@ set (`language` is every file's). A patch's texts are excerpts, so reverting and
 `oldValue` / `newValue`.
 
 Files (`files.rs`): each file's texts are diffed on their own, then joined into the view's two texts, so the rows,
-cells and ref work as for one file. `ignoreWhitespace` applies to each file's diff the same way: a hunk that changes
+cells and ref work as for one file. A patch is compared block by block (`FilePatch::blocks`: a run of changed lines
+between context lines, ended also by lines the headers show the patch skips); `ignoreWhitespace` compares the whole
+texts, and applies to each file's diff the same way: a hunk that changes
 only whitespace shows its header and lines with no change counted. Indexes stay coherent this way:
 
 - **Lines.** File `i`'s lines start at its `old_at` / `new_at` in the joined texts; each file's text ends with a line
@@ -85,8 +87,9 @@ A header row (`Row::File`, one row tall) is above each file when the patch has s
 while a new patch still has them. `collapseFile`, `expandFile` and `toggleFile` (the ref, by path) collapse and
 expand, and each change is reported with `onFileToggle` (the default header toggles on a press; the app's calls
 `toggleFile`). `files()` lists the files, `scrollToFile(path)` scrolls a header to the top, and `goToHunk` expands a
-collapsed file first. Each file and side is highlighted on its own (`Segment`, a highlighter and rope per file), so
-one file's syntax state never runs into the next; a frame's budget is shared among the files in view.
+collapsed file first. Each hunk and side is highlighted on its own (`Segment`, a highlighter and rope per hunk): the
+lines between two hunks are not in the patch, so neither a file's nor a hunk's syntax state runs into the next (a
+comment left open at a hunk's end colors only that hunk); a frame's budget is shared among the hunks in view.
 `FilePatch::apply` applies a patch to the old file's text, giving the new one.
 
 ## The view
@@ -149,6 +152,17 @@ reached that place and has not scrolled from it, or is still scrolling to it), e
 change near the end that cannot reach the top still counts; they wrap around. `currentHunk` is that change, else the
 one at the top of the view, else the first starting in view.
 
+**Revealing a line.** `revealLine` finds the line in the side's text (`State::text_line`: with a patch, through
+the file's hunks, as decorations are, `file_runs`), makes it show, then places its row (`scroll_to_line`). A line
+in collapsed unchanged lines shows through `State::expand_to`: its gap (the model's hunks, by binary search) is
+expanded from the nearer end with `Expansions::show` (never less than was expanded) until the line and
+`contextLines` lines past it show, the first gap only up and the last only down, as their separators expand; a
+line of a collapsed file expands the file. The row's box is `Geometry`'s (`top`, `text_height`: wrapped lines and
+the annotations above count, the line's own annotations are below the box), and `reveal_y` places it as
+`ScrollAlignment` says (`nearest` as CSSOM View's), clamped by `scroll_to_y`; without an animation it sets `scroll_y` at once, as `setScrollOffset` does, so the
+rows in view and a reveal right after it follow. Before the first layout it waits as the other jumps do
+(`Jump::Line`).
+
 **Scroll position.** `onScroll` reports the vertical scroll view as `ScrollEvent`'s keys do (`offset`, `contentSize`,
 `size`; `offset.x` is 0 and the rows are as wide as the viewport). One effect (`report_scroll`) reads `scroll_y`,
 `viewport` and the rows' height (`rows_height`, which follows `rev` and `geo`), so a scroll, a resize and every
@@ -163,6 +177,17 @@ recompute it) and emits when the list differs from the one reported last: a chan
 their height (one changed line becoming another), which `onScroll`'s values cannot show. `setScrollOffset` sets
 `scroll_y` and scrolls the view without an animation, clamped to the rows, for a thumb that follows the pointer
 (`goToHunk` and `scrollToFile`, discrete jumps, animate).
+
+**Lines in view.** `visibleRange()` and `onVisibleRangeChange` give the lines of each side in the viewport, for an
+app that decorates only those (a decoration per token of a long file, both sides, is a list too long to cross to the
+view). `review::rows_in_view` finds the rows in the viewport with two `Geometry::row_at` searches (rows partly shown
+included, a row starting at the bottom edge not; no overscan, as the `Editor`'s `visibleRange`), and
+`State::visible_lines` walks only those rows, joining each side's lines into runs of consecutive lines, in a patch's
+file lines with its path (`Side::number`, `Files::file_of`): a separator, a hunk header or a file header between rows
+breaks the numbering and so the run, and a run never spans hidden lines. A third effect (`report_visible_range`)
+follows `scroll_y`, the viewport, the content inset, `rev` and `geo`; it lists the lines only when the rows in view or
+the rows themselves changed (the same rows under `rev` and `geo` are the same lines), and emits when they differ from
+those reported last, so a scroll within the same rows costs two searches and reports nothing.
 
 `onStatsChange` reports `{ stats }`, a `DiffStats` (`{ added, deleted, hunks }`), once when the view is made and again whenever the
 texts are diffed to counts other than those reported last (new props, a hunk kept or reverted), so an app's "+8 −8 ·
@@ -179,7 +204,7 @@ Each side has its own `editor::highlight::Highlighter` over a rope of its text, 
 engine's registered languages and highlighters first, then the built-in ones. The
 controller hands both sides' jobs (and guesses, for lines far past the parse) to one blocking thread at a time, up to
 1000 lines past each side's last line in view, as the `Editor` does; the syntaxes load in the first job (on
-WebAssembly after a frame, from the page). A patch's files each have a highlighter per side, in their own language
+WebAssembly after a frame, from the page). A patch's hunks each have a highlighter per side, in their file's language
 (`files::Segment`), whose jobs go out with the others'. Colors are `crate::syntax`'s tokens, as the `Editor`'s and
 `TextView`'s code blocks.
 
@@ -189,6 +214,25 @@ those between edits. The parser revisits the changed lines and converges on the 
 line can show the colors of its retained text until the parser reaches it. Guesses are tied to the text they read,
 and the component owns the syntax loading and parsing tasks across prop updates. In a patch, an unchanged segment
 at the same index keeps its colors and any parser job.
+
+## Decorations
+
+`decorations` (`DiffDecoration`: the `Editor`'s decoration fields that style text and rows, plus `side` and, for a
+patch, `path`) are resolved once, when they or the texts change (`State::resolve_decorations`), into each side's
+`Piece`s: one per line a decoration covers, in that side's bytes, sorted by line and on a line outer ones first. A
+cell takes its line's pieces with two binary searches, so a decoration per token on a long file costs the rows in view
+only. A UTF-16 column becomes a byte through a table of the line last looked up (none for an ASCII line), as the
+`Editor`'s `diagnostics::resolve` does. With a patch, a decoration's file lines map onto the joined text through the
+file's hunks (`Files::lines` and the side's `numbers`); lines outside its hunks have no pieces. Decorations are not
+the `Editor`'s type: `EditorDecoration` has no side, and its fonts, labels and gutter and ruler marks would change rows
+`DiffView` measures in columns of one font.
+
+`controller::decorated_spans` cuts a line where tokens, inline changes or pieces begin or end (the sorted merge of the
+first two when a line has no pieces). The innermost piece with a `token` replaces the highlighter's; the classes and
+styles of the pieces over a span join into its `Look`, outer first. A row's `lineClass` / `lineStyle` draw in a view
+behind its text, over the tint. A change of `decorations` bumps `hl_rev`, so only the cells in view are made again.
+`highlighting={false}` drops the highlighter's tokens from the cells and stops `load_syntaxes` and
+`schedule_highlight`: the texts are not parsed while it is off.
 
 ## Parts and their defaults
 

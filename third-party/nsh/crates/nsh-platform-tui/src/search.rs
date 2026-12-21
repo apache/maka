@@ -15,7 +15,6 @@ use ratatui_core::{
     style::{Modifier, Style},
 };
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use crate::{
     CellSize,
@@ -101,9 +100,8 @@ impl Minibuffer {
             .tree
             .views
             .iter()
-            .enumerate()
             .filter_map(|(index, view)| {
-                let scroll = view.as_ref()?.scroll.as_ref()?;
+                let scroll = view.scroll.as_ref()?;
                 Some((index as NodeId, Point::new(scroll.x, scroll.y)))
             })
             .collect();
@@ -240,10 +238,11 @@ impl Minibuffer {
         let mut shown = session.query.len();
         let mut used = 0;
         for (index, grapheme) in session.query.grapheme_indices(true).rev() {
-            if used + grapheme.width() > available {
+            let width = crate::grapheme_width(grapheme);
+            if used + width > available {
                 break;
             }
-            used += grapheme.width();
+            used += width;
             shown = index;
         }
         let style = if session.failing {

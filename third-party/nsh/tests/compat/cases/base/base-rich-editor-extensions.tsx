@@ -58,6 +58,15 @@ function App() {
     });
     step("UnsetLink", () => `${links.run(unsetLink())} ${links.isActive("link")}`);
     step("ToggleLink", () => `${links.run(toggleLink({ href: "web+app:x" }))} ${links.isActive("link")}`);
+    step("Unlink Markdown", () => {
+      links.setContent("https://example.org", "markdown");
+      links.run(setTextSelection(2));
+      const linked = links.isActive("link");
+      links.run(unsetLink());
+      links.setContent(links.getMarkdown(), "markdown");
+      links.run(setTextSelection(2));
+      return `${linked} ${links.getText()} ${links.isActive("link")}`;
+    });
 
     const counted = createRichEditor({ content: "Hello world", plugins: [characterCount({ limit: 12, mode: "textSize", autoTrim: true })] });
     step("Count", () => `${counted.characters()} ${counted.words()} ${counted.characterLimit} ${counted.characters("nodeSize")}`);

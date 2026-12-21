@@ -74,7 +74,7 @@ final class SelectionHandle extends View {
         if (java.util.Objects.equals(this.color, color)) return;
         // Without a color the theme's tint stays: `setTintList(null)` would
         // clear it too and draw the handle's untinted (white) bitmap.
-        if (color != null) drawable.setTint(color);
+        if (color != null) drawable.setTint(SelectionColors.handle(color));
         else if (this.color != null) drawable = themed();
         this.color = color;
         invalidate();

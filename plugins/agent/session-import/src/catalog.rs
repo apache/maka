@@ -43,6 +43,7 @@ const PAGE_BYTES: usize = 48 * 1024;
 pub enum Format {
     Codex,
     ClaudeCode,
+    Antigravity,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -158,83 +159,92 @@ fn scan(
     hash: String,
     after: Option<Key>,
 ) -> Result<Page, Error> {
-    let mut roots = match format {
-        Format::Codex => vec![("sessions".to_owned(), false)],
-        Format::ClaudeCode => vec![("projects".to_owned(), false)],
-    };
-    if format == Format::Codex && query.include_archived {
-        roots.push(("archived_sessions".into(), true));
-    }
     let mut candidates = BTreeMap::new();
-    for (root, archived) in roots {
-        let mut directories = vec![(root, 0)];
-        while let Some((directory, depth)) = directories.pop() {
-            let result = reader.visit_directory(&directory, Symlinks::Reject, |item| {
-                let path = format!("{directory}/{}", item.name);
-                match item.kind {
-                    Kind::Directory
-                        if format == Format::ClaudeCode && depth == 0
-                            || format == Format::Codex =>
-                    {
-                        directories.push((path, depth + 1))
-                    }
-                    Kind::File if item.name.ends_with(".jsonl") => {
-                        let info = match reader.file_info(OpenFile {
-                            path: path.clone(),
-                            symlinks: Symlinks::Reject,
-                        }) {
-                            Ok(info) => info,
-                            Err(maka_capabilities::filesystem::ReadError::Io(error))
-                                if matches!(
-                                    error.kind(),
-                                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                                ) =>
-                            {
-                                return Ok(());
-                            }
-                            Err(error) => return Err(error.into()),
-                        };
-                        let key = Key {
-                            mtime: info.modified_at.unwrap_or(0),
-                            path: path.clone(),
-                        };
-                        if after.as_ref().is_some_and(|after| &key <= after)
-                            || (candidates.len() > query.limit
-                                && candidates
-                                    .last_key_value()
-                                    .is_some_and(|(last, _)| &key >= last))
+    if format == Format::Antigravity {
+        scan_antigravity(&reader, &query, after.as_ref(), &mut candidates)?;
+    } else {
+        let mut roots = match format {
+            Format::Codex => vec![("sessions".to_owned(), false)],
+            Format::ClaudeCode => vec![("projects".to_owned(), false)],
+            Format::Antigravity => unreachable!(),
+        };
+        if format == Format::Codex && query.include_archived {
+            roots.push(("archived_sessions".into(), true));
+        }
+        for (root, archived) in roots {
+            let mut directories = vec![(root, 0)];
+            while let Some((directory, depth)) = directories.pop() {
+                let result = reader.visit_directory(&directory, Symlinks::Reject, |item| {
+                    let path = format!("{directory}/{}", item.name);
+                    match item.kind {
+                        Kind::Directory
+                            if format == Format::ClaudeCode && depth == 0
+                                || format == Format::Codex =>
                         {
-                            return Ok(());
+                            directories.push((path, depth + 1))
                         }
-                        let entry = match summary::read(&reader, format, path, archived, info) {
-                            Ok(Some(entry)) => entry,
-                            Ok(None) => return Ok(()),
-                            Err(Error::Read(ReadError::Io(error)))
-                                if matches!(
-                                    error.kind(),
-                                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                                ) =>
+                        Kind::File
+                            if item.name.ends_with(".jsonl")
+                                || (format == Format::Codex
+                                    && item.name.ends_with(".jsonl.zst")) =>
+                        {
+                            let info = match reader.file_info(OpenFile {
+                                path: path.clone(),
+                                symlinks: Symlinks::Reject,
+                            }) {
+                                Ok(info) => info,
+                                Err(maka_capabilities::filesystem::ReadError::Io(error))
+                                    if matches!(
+                                        error.kind(),
+                                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                                    ) =>
+                                {
+                                    return Ok(());
+                                }
+                                Err(error) => return Err(error.into()),
+                            };
+                            let key = Key {
+                                mtime: info.modified_at.unwrap_or(0),
+                                path: path.clone(),
+                            };
+                            if after.as_ref().is_some_and(|after| &key <= after)
+                                || (candidates.len() > query.limit
+                                    && candidates
+                                        .last_key_value()
+                                        .is_some_and(|(last, _)| &key >= last))
                             {
                                 return Ok(());
                             }
-                            Err(error) => return Err(error),
-                        };
-                        if matches_query(&entry, &query) {
-                            candidates.insert(key, entry);
-                            if candidates.len() > query.limit + 1 {
-                                candidates.pop_last();
+                            let entry = match summary::read(&reader, format, path, archived, info) {
+                                Ok(Some(entry)) => entry,
+                                Ok(None) => return Ok(()),
+                                Err(Error::Read(ReadError::Io(error)))
+                                    if matches!(
+                                        error.kind(),
+                                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                                    ) =>
+                                {
+                                    return Ok(());
+                                }
+                                Err(error) => return Err(error),
+                            };
+                            if matches_query(&entry, &query) {
+                                candidates.insert(key, entry);
+                                if candidates.len() > query.limit + 1 {
+                                    candidates.pop_last();
+                                }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                    Ok::<_, Error>(())
+                });
+                match result {
+                    Ok(()) => {}
+                    Err(Error::Read(ReadError::Io(error)))
+                        if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
                 }
-                Ok::<_, Error>(())
-            });
-            match result {
-                Ok(()) => {}
-                Err(Error::Read(ReadError::Io(error)))
-                    if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
             }
         }
     }
@@ -249,6 +259,118 @@ fn scan(
             Ok((cursor, entry))
         }),
     )
+}
+
+pub(crate) fn valid_antigravity_path(path: &str, session_id: &str) -> bool {
+    if !summary::safe_id(session_id, true) {
+        return false;
+    }
+    let Some(prefix) = path
+        .strip_suffix("/.system_generated/logs/transcript_full.jsonl")
+        .or_else(|| path.strip_suffix("/.system_generated/logs/transcript.jsonl"))
+    else {
+        return false;
+    };
+    prefix == session_id
+        || prefix
+            .strip_prefix("brain/")
+            .is_some_and(|rest| rest == session_id)
+}
+
+fn scan_antigravity(
+    reader: &Reader<'_>,
+    query: &Query,
+    after: Option<&Key>,
+    candidates: &mut BTreeMap<Key, Entry>,
+) -> Result<(), Error> {
+    if query.cwd.is_some() {
+        return Ok(());
+    }
+    let mut scan_root = |base: &str| -> Result<bool, Error> {
+        let result = reader.visit_directory(base, Symlinks::Reject, |item| {
+            if !matches!(item.kind, Kind::Directory) || !summary::safe_id(&item.name, true) {
+                return Ok(());
+            }
+            let prefix = if base.is_empty() {
+                item.name.clone()
+            } else {
+                format!("{base}/{}", item.name)
+            };
+            let mut chosen = None;
+            for leaf in ["transcript_full.jsonl", "transcript.jsonl"] {
+                let candidate = format!("{prefix}/.system_generated/logs/{leaf}");
+                match reader.file_info(OpenFile {
+                    path: candidate.clone(),
+                    symlinks: Symlinks::Reject,
+                }) {
+                    Ok(info) => {
+                        chosen = Some((candidate, info));
+                        break;
+                    }
+                    Err(ReadError::Invalid(_)) => {}
+                    Err(ReadError::Io(error))
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound
+                                | io::ErrorKind::PermissionDenied
+                                | io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let Some((path, info)) = chosen else {
+                return Ok(());
+            };
+            let key = Key {
+                mtime: info.modified_at.unwrap_or(0),
+                path: path.clone(),
+            };
+            if after.is_some_and(|after| &key <= after)
+                || (candidates.len() > query.limit
+                    && candidates
+                        .last_key_value()
+                        .is_some_and(|(last, _)| &key >= last))
+            {
+                return Ok(());
+            }
+            let entry = match summary::read(reader, Format::Antigravity, path, false, info) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return Ok(()),
+                Err(Error::Read(ReadError::Io(error)))
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            if matches_query(&entry, query) {
+                candidates.insert(key, entry);
+                if candidates.len() > query.limit + 1 {
+                    candidates.pop_last();
+                }
+            }
+            Ok::<_, Error>(())
+        });
+        match result {
+            Ok(()) => Ok(true),
+            Err(Error::Read(ReadError::Io(error)))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    };
+    if !scan_root("brain")? {
+        let _ = scan_root("")?;
+    }
+    Ok(())
 }
 
 fn page(
@@ -304,22 +426,96 @@ fn normalize_text(value: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     value.nfc().collect::<String>().trim().to_lowercase()
 }
+fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
+    let Some(rest) = path.strip_prefix("//?/") else {
+        return std::borrow::Cow::Borrowed(path);
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":/" {
+        return std::borrow::Cow::Borrowed(rest);
+    }
+    if rest.len() >= 4 && bytes[..3].eq_ignore_ascii_case(b"UNC") && bytes[3] == b'/' {
+        let tail = &rest[4..];
+        let mut parts = tail.split('/');
+        if parts
+            .next()
+            .is_some_and(|server| !server.is_empty() && !matches!(server, "?" | "."))
+            && parts.next().is_some_and(|share| !share.is_empty())
+        {
+            return std::borrow::Cow::Owned(format!("//{tail}"));
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
 fn normalize_path(value: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let folded = value.nfc().collect::<String>().replace('\\', "/");
-    let path = folded.trim_end_matches('/');
-    let path = if path.is_empty() && !folded.is_empty() {
+    let stripped = strip_windows_verbatim_prefix(&folded);
+    let path = stripped.trim_end_matches('/');
+    let path = if path.is_empty() && !stripped.is_empty() {
         "/"
     } else {
         path
     };
-    if folded.as_bytes().get(1..3) == Some(b":/") && folded.as_bytes()[0].is_ascii_alphabetic() {
+    let is_windows_drive = stripped.as_bytes().get(1..3) == Some(b":/")
+        && stripped.as_bytes()[0].is_ascii_alphabetic();
+    let is_windows_unc = stripped.starts_with("//") && !stripped.starts_with("///") && {
+        let mut parts = stripped[2..].split('/');
+        parts
+            .next()
+            .is_some_and(|server| !server.is_empty() && !matches!(server, "?" | "."))
+            && parts.next().is_some_and(|share| !share.is_empty())
+    };
+    if is_windows_drive {
         if path.len() == 2 {
             format!("{}/", path.to_lowercase())
         } else {
             path.to_lowercase()
         }
+    } else if is_windows_unc {
+        path.to_lowercase()
     } else {
         path.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_path;
+
+    #[test]
+    fn normalize_path_strips_windows_verbatim_prefixes_and_folds_drive_and_unc_case() {
+        assert_eq!(
+            normalize_path(r"\\?\C:\Users\Alice\Repo\"),
+            normalize_path(r"C:\Users\Alice\Repo")
+        );
+        assert_eq!(
+            normalize_path(r"\\?\C:\Users\Alice\Repo"),
+            "c:/users/alice/repo"
+        );
+        assert_eq!(normalize_path(r"\\?\C:\"), "c:/");
+        assert_eq!(normalize_path(r"C:\"), "c:/");
+        assert_eq!(
+            normalize_path(r"\\?\UNC\Server\Share\Repo\"),
+            normalize_path(r"\\server\share\repo")
+        );
+        assert_eq!(
+            normalize_path(r"\\?\unc\Server\Share\Repo"),
+            "//server/share/repo"
+        );
+        assert_eq!(
+            normalize_path(r"\\?\Volume{1234}\Repo"),
+            "//?/Volume{1234}/Repo"
+        );
+        assert_eq!(
+            normalize_path(r"\\?\UNC\.\Share\Repo"),
+            "//?/UNC/./Share/Repo"
+        );
+        assert_eq!(
+            normalize_path(r"\\?\UNC\?\Share\Repo"),
+            "//?/UNC/?/Share/Repo"
+        );
+        assert_eq!(normalize_path("/Users/Alice/Repo/"), "/Users/Alice/Repo");
+        assert_eq!(normalize_path("/"), "/");
     }
 }

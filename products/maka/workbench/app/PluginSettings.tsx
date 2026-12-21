@@ -30,7 +30,7 @@ import { capabilityDescriptionKey, capabilityTitleKey } from './DesktopLeaseDial
 import { desktopCapabilitySupported, desktopLeaseHost } from './desktopLeaseHost';
 import { C, captionTextStyle, fontWeights } from './ui';
 import { sameValue } from '../../../../plugins/shared/value';
-import { entryLabel, groupEnabledState } from './pluginGrouping';
+import { entryLabel, groupEnabledState, visibleDetailFieldSections } from './pluginGrouping';
 import {
   formatVersionLabel,
   groupInstalledVersion,
@@ -189,7 +189,6 @@ function PluginList(props: {
           owner={owner}
           request={props.request}
           title={tr('Maka plugins')}
-          note={tr('Manage plugins for this connection. Your conversation and draft stay open.')}
           groups={owner.filteredGroups().filter((group) => !group.members.some(props.quickTool))}
         />
       </SettingsAnchor>
@@ -217,7 +216,7 @@ function PluginGroup(props: {
   owner: PluginSettingsOwner;
   request: PluginAction;
   title: string;
-  note: string;
+  note?: string;
   groups: PluginEntryGroup[];
 }) {
   const owner = props.owner;
@@ -319,27 +318,13 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
     }
     return items;
   };
-  const visibleSections = (): MemberFields[] => {
-    const detail = owner.detailFields();
-    if (!detail) return [];
-    if (detail.kind === 'nested') {
-      return [{ instance: detail.instance, page: detail.page }];
-    }
-    if (detail.pages.length <= 1) return detail.pages;
-    const nonEmpty = detail.pages.filter((entry) => entry.page.fields.length > 0);
-    return nonEmpty.length > 0 ? nonEmpty : [detail.pages[0]];
-  };
+  const visibleSections = (): MemberFields[] => visibleDetailFieldSections(owner.detailFields());
   return (
     <SettingsBody>
       <If when={pluginDescription(plugin())}>
         <SettingsLede>{pluginDescription(plugin())!}</SettingsLede>
       </If>
-      <SettingsSection
-        note={tr(
-          'Saved configuration · revision {revision}. Enabled shows the saved setting. Changes may take a moment to apply.',
-          { revision: String(owner.inventory()!.source.revision) },
-        )}
-      >
+      <SettingsSection>
         <SettingsSwitch
           label={tr('Enabled')}
           status={
@@ -549,7 +534,7 @@ function PluginDetail(props: { owner: PluginSettingsOwner; request: PluginAction
           );
         }}
       </Each>
-      <If when={!allStructural() && visibleSections().length === 0 && !owner.loading()}>
+      <If when={!allStructural() && !owner.detailFields() && !owner.loading()}>
         <SettingsProblem retry={inputAction(owner.reload, request)} />
       </If>
       <If when={removable()}>
@@ -641,7 +626,7 @@ function PluginField(props: { owner: PluginSettingsOwner; request: PluginAction 
         <If when={field.options.length === 0 && field.kind === 'number'}>
           <SettingsInput
             label={tr('Plugin value {name}', { name: field.label })}
-            description={tr('Enter a number. Decimal text is kept exactly.')}
+            description={tr('Enter a number.')}
             value={typed()}
             autoFocus
             disabled={owner.disabled()}

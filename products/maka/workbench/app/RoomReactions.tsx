@@ -686,6 +686,19 @@ export function RoomQuickReactBar(props: {
 }
 
 /** Mini 14px actor avatar used inside borderless Telegram-style reaction pills (for 1-2 reactors). */
+function roomActorKey(actor: AgentRoomActor): string {
+  switch (actor.kind) {
+    case 'human':
+      return 'human';
+    case 'session':
+      return actor.sessionId;
+    case 'guest_human':
+      return `guest_human:${actor.membershipId}`;
+    case 'guest_agent':
+      return `guest_agent:${actor.membershipId}`;
+  }
+}
+
 function MiniActorAvatar(props: {
   actor: AgentRoomActor;
   name(id: string): string;
@@ -708,7 +721,7 @@ function MiniActorAvatar(props: {
       </View>
     );
   }
-  const id = props.actor.sessionId;
+  const id = roomActorKey(props.actor);
   return (
     <View
       style={{
@@ -810,7 +823,7 @@ function RoomReactionPill(props: {
   });
 
   const actorLabel = (actor: AgentRoomActor) =>
-    actor.kind === 'human' ? tr('You') : props.name(actor.sessionId);
+    actor.kind === 'human' ? tr('You') : props.name(roomActorKey(actor));
 
   const pillButton = (
     <View style={{ position: 'relative' }}>
@@ -880,10 +893,7 @@ function RoomReactionPill(props: {
           }
         >
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-            <Each
-              of={props.reaction().actors}
-              key={(a) => (a.kind === 'human' ? 'human' : a.sessionId)}
-            >
+            <Each of={props.reaction().actors} key={roomActorKey}>
               {(actor, idx) => (
                 <MiniActorAvatar actor={actor()} name={props.name} overlap={idx() > 0} />
               )}
@@ -924,10 +934,7 @@ function RoomReactionPill(props: {
         <Text style={{ ...captionTextStyle, color: C.muted }}>{String(count())}</Text>
       </View>
       <View style={{ gap: 4 }}>
-        <Each
-          of={props.reaction().actors}
-          key={(a) => (a.kind === 'human' ? 'human' : a.sessionId)}
-        >
+        <Each of={props.reaction().actors} key={roomActorKey}>
           {(actor) =>
             actor().kind === 'session' ? (
               <Button

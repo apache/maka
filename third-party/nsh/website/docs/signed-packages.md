@@ -136,10 +136,85 @@ The version is `MAJOR.MINOR.PATCH`; a pre-release suffix (`0.2.0-beta.1`) counts
 be newer than the CLI. Try the package on a host app with that runtime before you upload it: an import or a function
 the older runtime lacks fails when the module loads.
 
+### Native code a package needs
+
+Besides the runtime, a package can name the native code it calls into, so a host can tell whether it has it before
+running anything:
+
+- **nshm** (`requires` in the header): the Rust nshm it uses, by crate name, each with the lowest version that has
+  what the package uses. A host meets one when it links that crate at a compatible version that is not lower: `0.3.0`
+  is met by `0.3.x` from `0.3.0` on but not by `0.4.0`, `1.2.0` by any `1.x` from `1.2.0` on. Pre-release suffixes
+  are ignored, as for the minimum runtime. An entry marked optional is also met by a host that does not
+  link the crate, but not by one that links an incompatible version. nshm written in TypeScript are compiled into the
+  bundle and are not listed, nor is the app's own crate.
+- **Runtime parts** (`parts`): the optional parts of the runtime, such as `plot` or `rich-editor`, without which
+  the package does not load. Parts whose absence only degrades it are not listed.
+
+Both are left out when a package needs none. A runtime that does not know them runs the package as before (the
+minimum runtime still applies).
+
+`nsh publish` fills both from what the bundle imports, in every chunk:
+
+- `requires` lists each Rust nshm the app links whose modules the bundle imports, at the version the bundle was
+  compiled against: the one `nsh.lock` pins, or for an nshm the app's crate depends on in its `Cargo.toml` alone, the
+  one Cargo resolved. An nshm the prebuilt runtime serves, such as `nsh-icon`, is listed at most at
+  the version that runtime links, so the app's builds from it run the package. An nshm the bundle loads only with
+  `import()` is marked optional: on a host without it, the `import()` rejects and the package
+  [handles that](./nshm.md#using-an-nshm). One it imports statically (`import … from`) is required. NSH's own nshm, such as `nsh-extra`, are not: they are released with the runtime at its
+  version, which the minimum runtime already covers.
+  When an nshm ships an [API record](./nshm.md#recording-its-api), `nsh publish` also checks the version against what
+  the package uses of it: the components and their props, the members of its modules, its classes and the types of what
+  it passes and gets back. It refuses to sign a package that requires a version older than the one that first offered
+  all of them, naming what it uses, and notes when an older version would do. The default stays the version the bundle
+  was compiled against. An nshm without a record is listed as before, with a note.
+- `parts` lists the parts whose modules the bundle imports: `editor` for an `Editor`, `diff` for a `DiffView`,
+  `rich-editor`, `plot`, `term`, `emoji-picker`, the `zlib` and `crypto` modules, and `extra-<module>` for each module
+  of `nsh-extra` (`extra-camera` for `Camera`, `extra-speech` for `Speech`).
+
+Both come from the imports the bundle names: a module loaded by a computed name (`import(name)`), or `nsh/base` or
+`nsh-extra` taken whole (`import * as`), adds nothing, and `nsh publish` warns that the package's needs do not cover it. A host that
+lacks what such a module needs refuses the package with an error when it loads it.
+
+It prints them after the package:
+
+```text
+.nsh/out/com.example.notes-12.nshpkg: com.example.notes 1.4.0 (build 12), 3 assets, 412 KB, signed by …, for runtime 0.9.0 or newer
+  needs runtime >= 0.9.0, nshm acme-maps ^1.2.0 (optional), acme-ui ^0.3.4, parts editor, extra-camera
+```
+
+A host describes what it offers as a host profile: its runtime version, the nshm it links and the runtime parts it
+has. Rust hosts and distribution services compare a profile with a package's
+requirements through `nsh_package::HostProfile::check`, which names every requirement the host does not meet.
+A host app that fetches its packages itself can send its profile, as JSON, to the service it fetches them from, so
+the service offers only packages that build runs: Rust hosts serialize `host_profile()`, iOS apps read
+`NshTrust.hostProfile` and Android apps `NshTrust.getHostProfile()`.
+
+A host app refuses a package whose native code it does not have, before any of its code runs, and says what is
+missing:
+
+```text
+this host cannot run the package: it needs `acme-ui` 0.4.0 or a compatible newer version; the host links 0.3.1, which is not compatible
+```
+
+| Message (after `this host cannot run the package:`) | What to do |
+| --- | --- |
+| ``it needs `…` 0.3.0 or a compatible newer version, which the host does not link`` | The host app's build does not have that nshm: ship a host build with it, or load it with `import()` if the package runs without it |
+| ``it needs `…` 0.3.4 or a compatible newer version; the host links 0.3.1`` | The host's nshm is older: ship a host build with a newer one, or build the package with the host's version locked in `nsh.lock` |
+| ``it needs `…` 0.4.0 or a compatible newer version; the host links 0.3.1, which is not compatible`` | The host links another compatibility range of the nshm: build the package against the host's |
+| ``it needs the runtime part `…`, which the host was built without`` | The host app was built without that part of the runtime (`plot`, `rich-editor`…): ship a host build with it |
+
+Where the package is refused depends on how it arrives: verifying it with the host's profile
+(`load_package` / `verify_package` on GPUI, `openPackage` on iOS and Android) refuses it before anything is
+accepted; an engine whose UI sets do not meet it runs none of its code and reports a load error; an
+[OTA update](./ota-updates.md#at-each-start) is not started, and the app runs what it ran before. A package that
+imports a module no UI set of the host registers fails to load with an error naming the module, whether it declares
+what it needs or not.
+
 ### What a package holds
 
 A package is one file: a JSON header (app id, name, version, build, the declared capabilities, the bytecode version,
-the minimum runtime, the signing time, the release key's certificate and a table of files with their SHA-256), then
+the minimum runtime, the [native code it needs](#native-code-a-package-needs), the signing time, the release key's
+certificate and a table of files with their SHA-256), then
 the files, then the release key's Ed25519 signature over everything before it. The files are:
 
 - the app's JS source (always),
@@ -184,8 +259,8 @@ com.example.counter-2.nshpkg: com.example.counter 1.0.0 (build 2), signed again 
 | `-o, --out <file>` | The package to write. It may be the package read. Default: `.nsh/out/<id>-<build>.nshpkg`. |
 
 The package keeps everything CI put in it: the files, the app id, version and build, the declared capabilities, the
-[minimum runtime](#which-runtimes-run-a-package) and what a [newer version of NSH](#packages-from-newer-versions-of-nsh)
-wrote. The certificate, the signing time and the signature become the new key's, so the package has a SHA-256 of its
+[minimum runtime](#which-runtimes-run-a-package), the [native code it needs](#native-code-a-package-needs) and what a
+[newer version of NSH](#packages-from-newer-versions-of-nsh) wrote. The certificate, the signing time and the signature become the new key's, so the package has a SHA-256 of its
 own, the one to [revoke](#revoke-keys-and-packages) it by.
 
 Before it signs, `nsh publish` checks that the package is intact (signed by the key its certificate names, its file
@@ -265,13 +340,14 @@ so it runs off the UI thread; running the result happens on it.
 **GPUI (Rust)**, where the host app can also accept a package only once it proved healthy:
 
 ```rust
-use nsh_platform_gpui::{accept_package, package::{PublicKey, TrustStore}, verify_package};
+use nsh_platform_gpui::{accept_package, host_profile, package::{PublicKey, TrustStore}, verify_package};
 
 let mut trust = TrustStore::open(state_dir)?;
 trust.add_root(PublicKey::from_base64(ROOT_PUB)?);
 
 // Off the main thread: verified as strictly as ever, but the build is not recorded yet.
-let package = verify_package(&trust, &bytes, &packages_dir)?;
+// `host_profile()`: the nshm and runtime parts this app's build offers packages.
+let package = verify_package(&trust, &bytes, &packages_dir, &host_profile())?;
 view.read(cx).run_package(&package);
 // Later, once its first frame showed and no fatal error came for a while:
 accept_package(&mut trust, &package)?;
@@ -301,7 +377,8 @@ runOnUiThread(() -> nsh.runPackage(pkg));
 Until a package is accepted, the build accepted before still verifies, so a host app whose new package fails can go
 back to the one it ran (`AppView::on_error`'s fatal errors, or a crash before accepting, are the signals). Builds
 older than the accepted one stay refused, and a package revoked in between is not accepted. `load_package` verifies and
-accepts at once, as `openPackage` does on iOS and Android.
+accepts at once, as `openPackage` does on iOS and Android. Both take the host profile, so a package whose
+[native code](#native-code-a-package-needs) the host lacks is refused before anything is accepted.
 
 The package's declared [capabilities](./sandbox-and-capabilities.md) travel with it: a package can do only what it
 declares, and only what the host app grants on top.
@@ -327,7 +404,7 @@ nsh publish App.tsx --key keys/release.secret --cert keys/release.cert --source-
 ```
 
 ```text
-✓ wrote the source map to .nsh/out/com.example.counter-2.nshpkg.map (6.1 KB)
+✓ Wrote the source map to .nsh/out/com.example.counter-2.nshpkg.map (6.1 KB)
 ```
 
 Devices then report the bundle's positions (`at n (bundle.js:1:80)`). Keep the map with the package it belongs to,

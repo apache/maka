@@ -152,6 +152,7 @@ mount(() => {
         <Text>Batch</Text>
       </Button>
       <ReplyActions
+        details={{ label: 'Details', onSelect: () => status.set('details') }}
         bodies={bodies}
         details={{ label: 'Details', onSelect: () => status.set('details') }}
         actions={actions}

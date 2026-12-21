@@ -29,7 +29,7 @@ use maka_agent_facts::{
 };
 use maka_capabilities::filesystem::ReadRange;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc};
 
 pub(crate) fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, Error> {
     value
@@ -362,11 +362,8 @@ pub(crate) async fn media(
             body: MediaBody::Inline(decode_media(body).await?),
         });
     }
-    let path = if let Some(file) = uri.strip_prefix("file://") {
-        if file.contains('%') {
-            return Err(Error::Unsupported("percent-encoded source file URL".into()));
-        }
-        Path::new(file).to_path_buf()
+    let path = if let Some(file) = local_file_uri_path(uri)? {
+        Path::new(file.as_ref()).to_path_buf()
     } else if uri.contains("://") {
         return Err(Error::Unsupported(
             "remote media URL is not a captured file".into(),
@@ -468,4 +465,143 @@ pub(crate) fn responses_options(item: &Value) -> Result<Option<Value>, Error> {
 async fn decode_media(value: &str) -> Result<Vec<u8>, Error> {
     let value = value.to_owned();
     Ok(tokio::task::spawn_blocking(move || STANDARD.decode(value)).await??)
+}
+
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+/// Parse a local `file://` URI into a local filesystem path string.
+///
+/// Handles RFC 8089 Windows drive URIs (`file:///C:/...`, `file://localhost/C:/...`,
+/// `file://C:/...`) and POSIX `file:///...` / `file://localhost/...` URIs, while
+/// rejecting percent-encoded and non-local remote authorities.
+pub(crate) fn local_file_uri_path(uri: &str) -> Result<Option<Cow<'_, str>>, Error> {
+    let Some(rest) = uri
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        .map(|_| &uri[7..])
+    else {
+        return Ok(None);
+    };
+    if rest.contains('%') {
+        return Err(Error::Unsupported("percent-encoded source file URL".into()));
+    }
+    let path = if let Some(after_host) = rest
+        .get(..9)
+        .filter(|h| h.eq_ignore_ascii_case("localhost"))
+        .map(|_| &rest[9..])
+        && after_host.starts_with('/')
+    {
+        after_host
+    } else {
+        rest
+    };
+    if is_windows_drive_path(path) {
+        return Ok(Some(Cow::Borrowed(path)));
+    }
+    if let Some(stripped) = path.strip_prefix('/')
+        && is_windows_drive_path(stripped)
+    {
+        return Ok(Some(Cow::Borrowed(stripped)));
+    }
+    if path.starts_with('/') {
+        return Ok(Some(Cow::Borrowed(path)));
+    }
+    Err(Error::Unsupported(
+        "remote file URL is not a local captured file".into(),
+    ))
+}
+
+/// Normalize a media locator for claim hashing so equivalent Windows paths and
+/// `file://` URIs (e.g. `C:\Users\dev\a.png` and `file:///c:/Users/dev/a.png`)
+/// produce identical claim digests.
+pub(crate) fn canonical_media_locator(locator: &str) -> Cow<'_, str> {
+    let raw = match local_file_uri_path(locator) {
+        Ok(Some(path)) => path,
+        _ => Cow::Borrowed(locator.strip_prefix("file://").unwrap_or(locator)),
+    };
+    if is_windows_drive_path(raw.as_ref()) {
+        let mut normalized = raw.replace('\\', "/");
+        if let Some(first) = normalized.as_bytes().first().copied()
+            && first.is_ascii_lowercase()
+        {
+            // SAFETY: replacing an ASCII lowercase byte with its ASCII uppercase byte
+            // preserves UTF-8 validity.
+            unsafe {
+                normalized.as_bytes_mut()[0] = first.to_ascii_uppercase();
+            }
+        }
+        return Cow::Owned(normalized);
+    }
+    raw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_file_uri_path_handles_windows_drive_and_posix_uris() {
+        assert_eq!(
+            local_file_uri_path("file:///C:/Users/dev/shot.png")
+                .unwrap()
+                .as_deref(),
+            Some("C:/Users/dev/shot.png")
+        );
+        assert_eq!(
+            local_file_uri_path("file://localhost/C:/Users/dev/shot.png")
+                .unwrap()
+                .as_deref(),
+            Some("C:/Users/dev/shot.png")
+        );
+        assert_eq!(
+            local_file_uri_path("FILE://C:/Users/dev/shot.png")
+                .unwrap()
+                .as_deref(),
+            Some("C:/Users/dev/shot.png")
+        );
+        assert_eq!(
+            local_file_uri_path("file:///Users/dev/shot.png")
+                .unwrap()
+                .as_deref(),
+            Some("/Users/dev/shot.png")
+        );
+        assert_eq!(
+            local_file_uri_path("file://localhost/Users/dev/shot.png")
+                .unwrap()
+                .as_deref(),
+            Some("/Users/dev/shot.png")
+        );
+        assert_eq!(
+            local_file_uri_path("https://example.com/a.png").unwrap(),
+            None
+        );
+        assert!(local_file_uri_path("file:///C:/Users/a%20b.png").is_err());
+        assert!(local_file_uri_path("file://attacker.example/share/a.png").is_err());
+        assert!(local_file_uri_path("file://server/file.png").is_err());
+    }
+
+    #[test]
+    fn canonical_media_locator_matches_raw_windows_paths_and_file_uris() {
+        let expected = "C:/Users/dev/shot.png";
+        assert_eq!(canonical_media_locator(r"C:\Users\dev\shot.png"), expected);
+        assert_eq!(canonical_media_locator(r"c:\Users\dev\shot.png"), expected);
+        assert_eq!(
+            canonical_media_locator("file:///C:/Users/dev/shot.png"),
+            expected
+        );
+        assert_eq!(
+            canonical_media_locator("file://localhost/c:/Users/dev/shot.png"),
+            expected
+        );
+        assert_eq!(
+            canonical_media_locator("file:///Users/dev/shot.png"),
+            "/Users/dev/shot.png"
+        );
+    }
 }

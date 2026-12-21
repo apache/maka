@@ -553,7 +553,7 @@ export function createAttachmentPreview(
       if (row) row.failed = false;
       if (job.preview)
         state.set({
-          request: { ...job.preview, info: job.preview.info ?? info },
+          request: { ...job.preview, info },
           kind: 'ready',
           url: entry.url,
         });

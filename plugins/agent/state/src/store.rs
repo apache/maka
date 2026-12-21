@@ -607,6 +607,24 @@ impl Store {
             ))
             .await
     }
+    pub async fn latest_imported_sessions_by_source(
+        &self,
+        owner: RunOwner,
+        prefix: String,
+        adapter: String,
+        external_session_ids: Vec<String>,
+    ) -> Result<std::collections::HashMap<String, String>, StoreError> {
+        self.data
+            .query(
+                crate::session_history::snapshot::LatestImportedSessionsBySource {
+                    owner,
+                    prefix,
+                    adapter,
+                    external_session_ids,
+                },
+            )
+            .await
+    }
     pub async fn publication_item(
         &self,
         run: RunId,

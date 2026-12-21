@@ -2,17 +2,38 @@
 // layout, back handling and modal surfaces remain in the Rust core/platform.
 export function createNavigation(reactive, dom, environment, animation) {
   const { signal, computed, effect, untracked, split, batch } = reactive;
-  const rt = dom.rt, pages = new WeakSet(), popped = new WeakMap();
+  const rt = dom.rt, pages = new WeakMap(), popped = new WeakMap();
+  // A stack state can drive several mounted stacks, each with its own page.
+  const animations = new WeakMap();
   const except = (props, keys) => split(props, keys)[1];
+  // Removing a missing page must not publish a new array to onChange.
+  function removeEntry(entries, match) {
+    const current = untracked(entries);
+    const index = current.findLastIndex(match);
+    if (index < 0) return;
+    const next = current.slice();
+    next.splice(index, 1);
+    entries.set(next);
+  }
   function createNavStack(routes) {
     if (!Array.isArray(routes)) throw new TypeError("createNavStack: an array of routes");
     const entries = signal(routes.map(route => ({ route })));
     const edit = fn => { const next = untracked(entries).slice(); fn(next); entries.set(next); };
+    const pop = count => {
+      const current = untracked(entries);
+      const keep = Math.max(1, current.length - count);
+      if (keep >= current.length) return;
+      // Reconcile disposes the outgoing page before its render effects run.
+      // Read only its transition while the route still exists.
+      const bindings = animations.get(current.at(-1));
+      if (bindings) for (const read of bindings) untracked(read);
+      entries.set(current.slice(0, keep));
+    };
     const state = {
       routes: computed(() => entries().map(entry => entry.route)),
       push(route) { edit(next => next.push({ route })); },
-      pop(count = 1) { edit(next => next.splice(Math.max(1, next.length - Math.trunc(Math.max(0, Number(count)) || 0)))); },
-      popToRoot() { edit(next => next.splice(1)); },
+      pop(count = 1) { pop(Math.trunc(Math.max(0, Number(count)) || 0)); },
+      popToRoot() { pop(Infinity); },
       replace(route) { edit(next => { next.pop(); next.push({ route }); }); },
       setRoutes(routes) {
         const old = untracked(entries).slice();
@@ -22,7 +43,7 @@ export function createNavigation(reactive, dom, environment, animation) {
           const entry = old[index]; old[index] = null; return entry;
         }));
       },
-      remove(route) { edit(next => { const index = next.findLastIndex(entry => entry.route === route); if (index >= 0) next.splice(index, 1); }); },
+      remove(route) { removeEntry(entries, entry => entry.route === route); },
     };
     Object.defineProperty(state, "__nshEntries", { value: entries });
     return state;
@@ -34,8 +55,17 @@ export function createNavigation(reactive, dom, environment, animation) {
   }
   const withInsets = (insets, children) => environment.insets.Provider({ value: insets, get children() { return children(); } });
   function NavPage(props) {
-    const node = rt.element("screen"); pages.add(node);
-    rt.spread(node, except(props, ["children", "header", "headerLeft", "headerRight", "headerTitle", "onDismiss", "onBackPress", "onInsets"]));
+    const node = rt.element("screen");
+    rt.spread(node, except(props, ["children", "header", "headerLeft", "headerRight", "headerTitle", "animation", "onDismiss", "onBackPress", "onInsets"]));
+    // Merged props are a proxy. Read the value through it so a live spread
+    // follows the same graph as an explicit animation getter.
+    let read;
+    if ("animation" in props) read = computed(previous => {
+      const value = props.animation;
+      if (value !== previous) rt.prop(node, "animation", value);
+      return value;
+    });
+    pages.set(node, read);
     const [insets, onInsets] = nativeInsets(true);
     rt.prop(node, "onInsets", onInsets);
     dom.listen(node, "onDismiss", () => { popped.get(node)?.(); props.onDismiss?.(); });
@@ -68,7 +98,17 @@ export function createNavigation(reactive, dom, environment, animation) {
         // list of it: the page is the screen (as nsh-js's `sole_screen`).
         if (Array.isArray(rendered) && rendered.length === 1 && pages.has(rendered[0])) rendered = rendered[0];
         const page = pages.has(rendered) ? rendered : NavPage({ children: rendered });
-        popped.set(page, () => entries.set(untracked(entries).filter(value => value !== entry)));
+        const transition = pages.get(page);
+        if (transition) {
+          let bindings = animations.get(entry);
+          if (!bindings) {
+            bindings = new Set();
+            animations.set(entry, bindings);
+          }
+          bindings.add(transition);
+          reactive.cleanup(() => bindings.delete(transition));
+        }
+        popped.set(page, () => removeEntry(entries, value => value === entry));
         return page;
       };
       if (typeof rendered !== "function") return screenFor(rendered);

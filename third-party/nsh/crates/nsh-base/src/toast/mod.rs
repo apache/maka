@@ -14,9 +14,9 @@
 //! shows.
 //!
 //! A terminal has its own interaction: the stack shows only its newest
-//! toast, on the status line (`crate::status_line`, the bottom row it
-//! shares with tooltips, a toast first), and a newer one replaces it there;
-//! nothing stacks, expands or animates.
+//! toast on the bottom row (`crate::status_line`). A mounted stack keeps
+//! one row in the root's bottom safe area, even between toasts. Nothing
+//! stacks, expands or animates.
 //!
 //! The imperative layer (`toast("Copied")` from anywhere, with a title, a
 //! description and an action) is a styled library's, as `gpui-component`'s

@@ -150,3 +150,59 @@ fn check_reports_json_when_it_cannot_run() {
         "{report}"
     );
 }
+
+#[test]
+fn check_validates_static_shader_sources_with_the_runtime_compiler() {
+    let dir = app(
+        "check-shaders",
+        r#"import { Shader as Fx, ShaderEffect } from "nsh";
+import { Shader } from "./other";
+const HEAD = `fn shade(uv: vec2f) -> vec4f {`;
+const TAIL = "return vec4f(uv, 0., 1.); }";
+const BAD = `${HEAD}\nreturn mystery; }` as const;
+const LIGHTS = { bad: "invalid" } as const;
+const LOOP = LOOP;
+let mutable = "not WGSL";
+const ui = <>
+  <Fx source={HEAD + TAIL} />
+  <Fx source={BAD} />
+  <Fx source={BAD} />
+  <Fx source={LIGHTS[props.effect]} />
+  <ShaderEffect source="invalid" />
+  <Fx source={`partial ${body()}`} />
+  <Fx source={LOOP} />
+  <Fx source={mutable} />
+  <Fx source="ignored" {...props} />
+  <Shader source="not NSH" />
+</>;
+function local(Fx) { return <Fx source="shadowed" />; }
+function parameter(BAD) { return <Fx source={BAD} />; }
+"#,
+    );
+    fs::write(dir.0.join("tsc"), "#!/bin/sh\nexit 0\n").unwrap();
+    let output = nsh()
+        .args(["check", "--format", "json", "--tsc"])
+        .arg(dir.0.join("tsc"))
+        .arg(&dir.0)
+        .output()
+        .unwrap();
+    let report = report(&output);
+    assert!(output.status.success(), "{report}");
+    let shaders: Vec<_> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "nsh-invalid-shader")
+        .collect();
+    assert_eq!(shaders.len(), 2, "{report}");
+    for (shader, line) in shaders.iter().zip([5, 14]) {
+        assert_eq!(shader["severity"], "warning");
+        assert_eq!(shader["file"], "App.tsx");
+        assert_eq!(shader["line"], line);
+        assert!(shader["column"].as_u64().unwrap() > 1);
+    }
+    assert!(
+        shaders[0]["message"].as_str().unwrap().contains("2:"),
+        "{report}"
+    );
+}

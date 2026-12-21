@@ -447,7 +447,11 @@ impl Owner {
         let mut next_cursor = None;
         let mut pages_scanned = 0usize;
 
-        while matched.len() < limit && pages_scanned < 16 {
+        let joined_after = exclusive_after
+            .as_deref()
+            .and_then(|c| c.strip_prefix("joined:"))
+            .map(str::to_owned);
+        while joined_after.is_none() && matched.len() < limit && pages_scanned < 16 {
             pages_scanned += 1;
             let position = match &exclusive_after {
                 Some(cursor) => SessionPosition::At {
@@ -541,6 +545,33 @@ impl Owner {
             }
         }
 
+        if !exclude_incognito
+            && next_cursor.is_none()
+            && matches!(input.kind, Some(SessionKind::Room))
+            && matches!(input.scope, SessionToolScope::All)
+            && ws_filter.is_none()
+            && matches!(input.activity, None | Some(SessionActivity::Idle))
+        {
+            let remaining = limit - matched.len();
+            let after = joined_after.unwrap_or_default();
+            let rooms = self
+                .message_writer(scope)?
+                .query(maka_agent_state::room::guest::Bindings::Page {
+                    after: after.clone(),
+                    limit: remaining + 1,
+                    query: query_lower,
+                    session: scope.identity.agent().map(|exec| exec.session_id.clone()),
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            if rooms.len() > remaining {
+                next_cursor = Some(format!(
+                    "joined:{}",
+                    rooms[..remaining].last().map_or(after.as_str(), |r| &r.id)
+                ));
+            }
+            matched.extend(rooms.iter().take(remaining).map(joined_rooms::summary));
+        }
         let peers = if include_peers {
             self.root_router
                 .as_ref()
@@ -890,6 +921,40 @@ impl Owner {
         }
 
         let session_id = self.resolve_caller_or_target(input.session_id, scope)?;
+        let session_id = session_id
+            .strip_prefix("maka://session/")
+            .unwrap_or(&session_id);
+        let (root, session_id) = cross_root::session_target(None, session_id)?;
+        if let Some(root) = root
+            && root != self.data_source.state_domain
+        {
+            use maka_agent_state::room::projection::RoomRequest;
+            if input.row.is_some() {
+                return Err("row is only valid for Agent conversations".into());
+            }
+            let binding = self
+                .joined(&root, &session_id, scope)
+                .await?
+                .ok_or("Room not joined")?;
+            let request = if let Some(query) = search_query {
+                RoomRequest::Search { query, limit: 32 }
+            } else {
+                let (through, position) =
+                    room_position(cursor.as_deref(), message_id, input.anchor, input.position)?;
+                RoomRequest::Page {
+                    position,
+                    through,
+                    limit: 48,
+                }
+            };
+            return self
+                .read_joined(
+                    binding,
+                    request,
+                    matches!(input.view, SessionTranscriptView::StatusOnly),
+                )
+                .await;
+        }
         let observed = service::history_observation_for_tool(
             self,
             scope,
@@ -1022,61 +1087,24 @@ impl Owner {
                     after_cursor: None,
                 })
             } else {
-                let (through, pos) = if let Some(cur) = cursor.as_deref() {
-                    match decode_cursor(cur)? {
-                        OpaqueSessionCursor::RoomBefore {
-                            through,
-                            message_id,
-                        } => (Some(through), RoomPosition::Before { message_id }),
-                        OpaqueSessionCursor::RoomAfter {
-                            through,
-                            message_id,
-                        } => (Some(through), RoomPosition::After { message_id }),
-                        _ => return Err("Cursor belongs to an Agent session, not a Room".into()),
-                    }
-                } else if let Some(mid) = message_id {
-                    let pos = match input.anchor.unwrap_or(RoomAnchorMode::At) {
-                        RoomAnchorMode::At => RoomPosition::Message { message_id: mid },
-                        RoomAnchorMode::Before => RoomPosition::Before { message_id: mid },
-                        RoomAnchorMode::After => RoomPosition::After { message_id: mid },
-                        RoomAnchorMode::Around => RoomPosition::Around { message_id: mid },
-                    };
-                    (None, pos)
-                } else {
-                    let p = match input.position.unwrap_or(SessionWindowPosition::Tail) {
-                        SessionWindowPosition::Tail => RoomPosition::Tail,
-                        SessionWindowPosition::Start => RoomPosition::Start,
-                    };
-                    (None, p)
-                };
-
+                let (through, pos) =
+                    room_position(cursor.as_deref(), message_id, input.anchor, input.position)?;
                 let page = rooms
                     .page(session_id.clone(), through, pos, 48)
                     .await
                     .map_err(|e| humanize_agent_error(e.to_string()))?;
-                let before_cursor = page.before.as_ref().and_then(|mid| {
-                    encode_cursor(&OpaqueSessionCursor::RoomBefore {
-                        through: page.through,
-                        message_id: mid.clone(),
-                    })
-                });
-                let after_cursor = page.after.as_ref().and_then(|mid| {
-                    encode_cursor(&OpaqueSessionCursor::RoomAfter {
-                        through: page.through,
-                        message_id: mid.clone(),
-                    })
-                });
                 let names = participant_name_map(&page.participants);
                 let items = page
                     .items
                     .into_iter()
                     .map(|m| fact_to_room_post_entry(m, &names))
                     .collect();
-                Some(SessionTranscript::Room {
+                Some(room_transcript(
                     items,
-                    before_cursor,
-                    after_cursor,
-                })
+                    page.through,
+                    page.before,
+                    page.after,
+                ))
             }
         } else {
             Box::pin(self.read_agent_transcript(
@@ -1610,6 +1638,20 @@ impl Owner {
         if let Some(target) = root
             && target != self.data_source.state_domain
         {
+            if let Some(member) = self.joined(&target, &input.session_id, scope).await? {
+                if input.backend.is_some() || input.expected_run_id.is_some() {
+                    return Err("Room posts have no backend or run".into());
+                }
+                let post = PostToRoom {
+                    session_id: member.uri(),
+                    text: input.message,
+                    mentions: input.mentions,
+                    reply_to: input.reply_to,
+                };
+                return self
+                    .send_joined(member, post, &input.attachments, operation, scope)
+                    .await;
+            }
             return self.send_remote(input, target, operation, scope).await;
         }
         let is_room = self
@@ -1695,8 +1737,69 @@ impl Owner {
         operation: &RecoveryRef,
         scope: &Scope,
     ) -> Result<NativeMutation<SessionManageOutput>, String> {
-        let session_id = input.session_id;
+        if let SessionManageAction::JoinRoom { uri, name } = input.action {
+            let RoomJoined {
+                session_id,
+                membership_id,
+            } = self
+                .join_room(
+                    JoinRoom {
+                        uri,
+                        name,
+                        session_id: input.session_id,
+                    },
+                    joined_rooms::RoomJoinSource::SessionManage,
+                    scope,
+                )
+                .await?;
+            return Ok(NativeMutation::Returned(SessionManageOutput::RoomJoined {
+                session_id,
+                membership_id,
+            }));
+        }
+        let session_id = input
+            .session_id
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("sessionId is required except for join_room")?;
         match input.action {
+            SessionManageAction::JoinRoom { .. } => unreachable!(),
+            SessionManageAction::CreateRoomInvite {
+                mode,
+                max_uses,
+                expires_at_ms,
+            } => {
+                let RoomInviteCreated { invite_id, uri, .. } = self
+                    .create_room_invite(
+                        CreateRoomInvite {
+                            session_id,
+                            mode,
+                            max_uses,
+                            expires_at_ms,
+                        },
+                        scope,
+                    )
+                    .await?;
+                Ok(NativeMutation::Returned(
+                    SessionManageOutput::RoomInviteCreated { uri, invite_id },
+                ))
+            }
+            SessionManageAction::RevokeRoomInvite { invite_id } => {
+                self.revoke_room_invite(
+                    RevokeRoomInvite {
+                        session_id,
+                        invite_id,
+                    },
+                    scope,
+                )
+                .await?;
+                Ok(NativeMutation::Returned(
+                    SessionManageOutput::RoomInviteRevoked,
+                ))
+            }
+            SessionManageAction::LeaveRoom => {
+                self.leave_room(&session_id, scope).await?;
+                Ok(NativeMutation::Returned(SessionManageOutput::RoomLeft))
+            }
             SessionManageAction::Update {
                 title,
                 labels,
@@ -2008,15 +2111,13 @@ fn fact_to_room_post_entry(
     names: &std::collections::HashMap<String, String>,
 ) -> RoomPostEntry {
     let author_name = match &m.author {
-        RoomAuthor::Human => Some("Human".to_owned()),
-        RoomAuthor::Remote {
-            root_id,
-            session_id,
-        } => Some(format!("{root_id}/{session_id}")),
+        RoomAuthor::GuestHuman { display_name, .. }
+        | RoomAuthor::GuestAgent { display_name, .. } => Some(display_name.clone()),
         RoomAuthor::Session { execution } => names
             .get(&execution.session_id)
             .cloned()
             .or_else(|| Some(execution.session_id.clone())),
+        author => Some(author.to_string()),
     };
     let attachments = m
         .content
@@ -2101,17 +2202,13 @@ fn format_room_post_markdown(
 ) -> String {
     let mut out = String::new();
     let author = match &post.author {
-        RoomAuthor::Human => "Human".to_owned(),
-        RoomAuthor::Remote {
-            root_id,
-            session_id,
-        } => format!("{root_id}/{session_id}"),
         RoomAuthor::Session { execution } => match &post.author_name {
             Some(name) if name != &execution.session_id => {
                 format!("{name} ({})", execution.session_id)
             }
             _ => format!("Agent {}", execution.session_id),
         },
+        author => author.to_string(),
     };
     let ts = format_utc_millis(post.at);
     out.push_str(&format!(
@@ -2176,6 +2273,12 @@ fn format_room_post_markdown(
                     .iter()
                     .map(|a| match a {
                         RoomActor::Human => "Human".to_owned(),
+                        RoomActor::GuestHuman { membership_id } => {
+                            format!("Guest human ({membership_id})")
+                        }
+                        RoomActor::GuestAgent { membership_id } => {
+                            format!("Guest agent ({membership_id})")
+                        }
                         RoomActor::Session { session_id } => names
                             .get(session_id)
                             .cloned()
@@ -2220,4 +2323,63 @@ fn format_room_post_markdown(
     }
     out.push('\n');
     out
+}
+
+fn room_position(
+    cursor: Option<&str>,
+    message_id: Option<String>,
+    anchor: Option<RoomAnchorMode>,
+    position: Option<SessionWindowPosition>,
+) -> Result<(Option<u64>, RoomPosition), String> {
+    let (through, pos) = if let Some(cur) = cursor {
+        match decode_cursor(cur)? {
+            OpaqueSessionCursor::RoomBefore {
+                through,
+                message_id,
+            } => (Some(through), RoomPosition::Before { message_id }),
+            OpaqueSessionCursor::RoomAfter {
+                through,
+                message_id,
+            } => (Some(through), RoomPosition::After { message_id }),
+            _ => return Err("Cursor belongs to an Agent session, not a Room".into()),
+        }
+    } else if let Some(mid) = message_id {
+        let pos = match anchor.unwrap_or(RoomAnchorMode::At) {
+            RoomAnchorMode::At => RoomPosition::Message { message_id: mid },
+            RoomAnchorMode::Before => RoomPosition::Before { message_id: mid },
+            RoomAnchorMode::After => RoomPosition::After { message_id: mid },
+            RoomAnchorMode::Around => RoomPosition::Around { message_id: mid },
+        };
+        (None, pos)
+    } else {
+        let p = match position.unwrap_or(SessionWindowPosition::Tail) {
+            SessionWindowPosition::Tail => RoomPosition::Tail,
+            SessionWindowPosition::Start => RoomPosition::Start,
+        };
+        (None, p)
+    };
+
+    Ok((through, pos))
+}
+pub(super) fn room_transcript(
+    items: Vec<RoomPostEntry>,
+    through: u64,
+    before: Option<String>,
+    after: Option<String>,
+) -> SessionTranscript {
+    SessionTranscript::Room {
+        items,
+        before_cursor: before.and_then(|message_id| {
+            encode_cursor(&OpaqueSessionCursor::RoomBefore {
+                through,
+                message_id,
+            })
+        }),
+        after_cursor: after.and_then(|message_id| {
+            encode_cursor(&OpaqueSessionCursor::RoomAfter {
+                through,
+                message_id,
+            })
+        }),
+    }
 }

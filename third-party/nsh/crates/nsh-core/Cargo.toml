@@ -114,6 +114,12 @@ fs-gate = []
 # Only the web runtime turns it on; without it every target, wasm32
 # included, includes `Sound` and `AudioPlayer` in `nsh`.
 audio-gate = []
+# `MediaSession` from a gate (`runtime::media_session_registry`):
+# `runtime::registries()` leaves it out so a web runtime can keep
+# `runtime::media_session` behind `nsh_feature_media_session` for apps that
+# import it. Only the web runtime turns it on; without it every target,
+# wasm32 included, includes `MediaSession` in `nsh`.
+media-session-gate = []
 # The browser host renders `<WebView>` as an `<iframe>` and never intercepts
 # or stages native web view downloads (`webview::downloads`). Only the web
 # runtime turns this on; native hosts and standalone `nsh-core` builds keep

@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 mod produce;
 mod query;
 pub(in crate::session_history) use query::{FindInput, LocalFindPage, LocalFound, LocalLandmark};
-const VERSION: i64 = 6;
+const VERSION: i64 = 7;
 const METADATA_ONLY_VERSION: i64 = VERSION << 32;
 const CHUNK_BYTES: usize = 32 * 1024;
 
