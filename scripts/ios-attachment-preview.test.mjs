@@ -164,6 +164,11 @@ test('chat links keep workspace files in the source session and web links in the
   const open = (url) => openChatLink(url, 'root', (path) => files.push(path));
   open('ios-send-motion-v2-light.mp4');
   open('./clips/%E6%B5%85%20v2.mp4?download=1#t=4');
+  open('Cargo.toml:15');
+  open('Makefile:9:2');
+  open('./src/index.ts:42:8?raw=1');
+  open('logs/run%3A15');
+  open('tel:12345');
   open('https://example.org/movie.mp4');
   open('maka://session/other');
   for (const bad of [
@@ -175,8 +180,15 @@ test('chat links keep workspace files in the source session and web links in the
     '#section',
   ])
     open(bad);
-  assert.deepEqual(files, ['ios-send-motion-v2-light.mp4', 'clips/浅 v2.mp4']);
-  assert.deepEqual(web, ['https://example.org/movie.mp4']);
+  assert.deepEqual(files, [
+    'ios-send-motion-v2-light.mp4',
+    'clips/浅 v2.mp4',
+    'Cargo.toml',
+    'Makefile',
+    'src/index.ts',
+    'logs/run:15',
+  ]);
+  assert.deepEqual(web, ['tel:12345', 'https://example.org/movie.mp4']);
   assert.equal(currentDeepLink().rootId, 'root');
   assert.equal(currentDeepLink().sessionId, 'other');
 });
@@ -220,6 +232,38 @@ test('workspace movies pin range versions and revalidate the path when reopened'
       );
     }
     preview.close();
+  }
+});
+
+test('retry publishes the current workspace file metadata after replacement', async (t) => {
+  let mimeType = 'image/png';
+  let bytes = 79;
+  const { preview, transition } = chat(t, 0, undefined, async () => ({
+    version: 'sha256:' + crypto.createHash('sha256').update(Buffer.alloc(bytes)).digest('hex'),
+    mimeType,
+    totalBytes: bytes,
+    dataBase64: Buffer.alloc(bytes).toString('base64'),
+  }));
+  await preview.open({
+    location: { kind: 'remote', source: { kind: 'workspace', path: 'reports/latest' } },
+  });
+  assert.equal(preview.state().kind, 'ready');
+  const reconnect = () => transition({ refresh() {} }, false);
+  const displayError = () => preview.displayFailed(preview.state().url, 'decode failed');
+  for (const [fail, type, size] of [
+    [reconnect, 'application/pdf', 6644],
+    [reconnect, 'image/png', 79],
+    [displayError, 'image/png', 178],
+    [displayError, 'application/pdf', 6644],
+  ]) {
+    fail();
+    mimeType = type;
+    bytes = size;
+    preview.retry();
+    await setImmediate();
+    const state = preview.state();
+    assert.equal(state.kind, 'ready');
+    assert.deepEqual(state.request.info, { name: 'latest', mimeType, bytes });
   }
 });
 

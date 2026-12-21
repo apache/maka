@@ -389,9 +389,13 @@ export function openChatLink(url: string, rootId: string, preview: (path: string
   if (link) return deepLinkRequest.set(link);
   if (/^maka:/i.test(url)) return;
   if (/^(?:file:|[a-z]:[\\/])/i.test(url)) return showToast(tr('Invalid file'));
-  if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return void openUrl(url);
-  const target = url.split(/[?#]/, 1)[0]!;
-  if (!target) return;
+  const raw = url.split(/[?#]/, 1)[0]!;
+  if (!raw) return;
+  // Match Workbench: Cargo.toml:15 and Makefile:9 are files, tel:12345 is a URI.
+  const target = raw.replace(/:0*[1-9]\d*(?::0*[1-9]\d*)?$/, '');
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw)?.[1];
+  if (scheme && (target !== scheme || !(scheme.includes('.') || /^[A-Z]/.test(scheme))))
+    return void openUrl(url);
   let path: string;
   try {
     path = decodeURIComponent(target).replace(/^(?:\.\/)+/, '');
