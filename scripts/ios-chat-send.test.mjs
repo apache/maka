@@ -23,6 +23,7 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { compileFunction } from 'node:vm';
 import { transformSync } from 'esbuild';
+import * as fileQuotes from '../products/maka/ios-shell/app/state/fileQuotes.ts';
 
 function fixture({ idle = false, delivery = () => 'unknown' } = {}) {
   let owner;
@@ -154,6 +155,7 @@ function fixture({ idle = false, delivery = () => 'unknown' } = {}) {
         }
       },
     },
+    './fileQuotes': fileQuotes,
     './hostPool': {
       activeHostInfo: () => ({ generation: 1, endpoints: [] }),
       hostById: () => null,
