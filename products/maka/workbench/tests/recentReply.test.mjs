@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { recentBotReply } from '../app/messageExportSelectionCore.ts';
 import { recentReplyTarget } from '../app/history.ts';
 
 test('recent reply ordinals count distinct copyable bodies across reverse pages', () => {
@@ -55,6 +56,24 @@ test('recent reply ordinals count distinct copyable bodies across reverse pages'
     ]) {
       const select = recentReplyTarget(ordinal);
       assert.deepEqual(select(chunks.slice(cut)) ?? select(chunks.slice(0, cut)), expected);
+    }
+  }
+});
+
+test('Bot reply ordinals count visible text and choice prompts across outbox pages', () => {
+  const first = { text: 'first' };
+  const prompt = { text: '', choices: { options: [{ label: 'Run' }] } };
+  const last = { text: 'last' };
+  const messages = [first, { text: '   ' }, prompt, last, { text: '', attachments: [{}] }];
+  for (let cut = 0; cut <= messages.length; cut++) {
+    for (const [ordinal, expected] of [
+      [1, last],
+      [2, prompt],
+      [3, first],
+      [4, null],
+    ]) {
+      const select = recentBotReply(ordinal);
+      assert.equal(select(messages.slice(cut)) ?? select(messages.slice(0, cut)), expected);
     }
   }
 });

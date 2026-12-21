@@ -341,6 +341,7 @@ import {
   botSelectionId,
   historySelectionId,
   isBotMessageExportable,
+  recentBotReply,
   isHistoryRowExportable,
   parseBotSelectionId,
   parseHistorySelectionId,
@@ -349,6 +350,7 @@ import {
   createMessageBatchExportController,
   MessageSelectionBar,
 } from '../../../../products/maka/workbench/app/MessageSelectionBar';
+import { formatBotMessagePlainText } from '../../../../products/maka/workbench/app/botChoicesCore';
 import type { BotTranscriptMessage } from '../../../../products/maka/workbench/app/botTranscript';
 import { InlineSections, MarkdownToc } from '../../../../products/maka/workbench/app/MarkdownToc';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
@@ -358,6 +360,7 @@ import { FinalActions } from '../../../../products/maka/workbench/app/FinalActio
 import { SideNotes } from '../../../../products/maka/workbench/app/SideQuestionCard';
 import {
   readOriginal,
+  reportClipboardError,
   writeClipboardText,
 } from '../../../../products/maka/workbench/app/MessageCopy';
 import {
@@ -7385,6 +7388,49 @@ export function Conversation(props: ConversationProps) {
     }
     return dedupePromptHistory(texts);
   });
+  const replyPageLimit = 24;
+  const botReplyText = async (ordinal: number, current: () => boolean) => {
+    const find = recentBotReply(ordinal);
+    let before: number | undefined;
+    for (let i = 0; i < replyPageLimit; i++) {
+      const page = await host.query('agent', 'botOutbox', {
+        sessionId,
+        ...(before === undefined ? { tail: true } : { before }),
+      });
+      if (!current() || !page.isBot) return null;
+      const message = find(page.messages);
+      if (message) return formatBotMessagePlainText(message);
+      if (page.nextBefore == null || (before !== undefined && page.nextBefore >= before)) break;
+      before = page.nextBefore;
+    }
+    return null;
+  };
+  const assistantReplyText = async (ordinal: number, current: () => boolean) => {
+    const find = recentReplyTarget(ordinal);
+    let position: HistoryPosition = { kind: 'tail' };
+    let fence: number | null = null;
+    for (let i = 0; i < replyPageLimit; i++) {
+      const page = await history(fence, position, 'chat');
+      if (!current()) return null;
+      fence = page.through;
+      const target = find(page.chunks);
+      if (target)
+        return readOriginal(
+          host,
+          {
+            sessionId,
+            through: fence,
+            role: 'assistant',
+            position: target,
+            key: historyRowKey(target),
+          },
+          current,
+        );
+      if (!page.before) break;
+      position = { kind: 'before', cursor: page.before };
+    }
+    return null;
+  };
   let copyRequest = 0;
   effect(() => {
     if (!props.visible()) copyRequest++;
@@ -7564,40 +7610,33 @@ export function Conversation(props: ConversationProps) {
     },
     async copyReply(argument) {
       const request = ++copyRequest;
-      const current = () => alive && props.visible() && request === copyRequest;
-      const ordinal = argument ? Number(argument) : 1;
-      if (argument && (!/^[1-9]\d*$/.test(argument) || !Number.isSafeInteger(ordinal)))
-        throw new UiError('Use /copy or /copy followed by a positive integer.');
-      const find = recentReplyTarget(ordinal);
-      let position: HistoryPosition = { kind: 'tail' };
-      let fence: number | null = null;
-      for (let i = 0; i < 24 && current(); i++) {
-        const page = await history(fence, position, 'chat');
+      let view: ReturnType<typeof botView> | undefined;
+      const current = () =>
+        alive &&
+        props.visible() &&
+        request === copyRequest &&
+        (view === undefined || view === botView());
+      try {
+        const ordinal = argument ? Number(argument) : 1;
+        if (argument && (!/^[1-9]\d*$/.test(argument) || !Number.isSafeInteger(ordinal)))
+          throw new UiError('Use /copy or /copy followed by a positive integer.');
+        await bot.whenIdentified;
         if (!current()) return false;
-        fence = page.through;
-        const target = find(page.chunks);
-        if (target) {
-          const text = await readOriginal(
-            host,
-            {
-              sessionId,
-              through: fence,
-              role: 'assistant',
-              position: target,
-              key: historyRowKey(target),
-            },
-            current,
-          );
-          if (!current() || text === null) return false;
-          await writeClipboardText(text);
-          if (current()) toast.show({ id: 'message.copy', tone: 'info', message: tr('Copied') });
-          return true;
-        }
-        if (!page.before) break;
-        position = { kind: 'before', cursor: page.before };
+        view = botView();
+        if (view === 'unknown') throw new UiError('Conversation history is unavailable');
+        const text =
+          view === 'bot'
+            ? await botReplyText(ordinal, current)
+            : await assistantReplyText(ordinal, current);
+        if (!current()) return false;
+        if (text === null) throw new UiError('No matching reply found in recent messages.');
+        await writeClipboardText(text);
+        if (current()) toast.show({ id: 'message.copy', tone: 'info', message: tr('Copied') });
+        return true;
+      } catch (reason) {
+        if (current()) reportClipboardError(reason);
+        return false;
       }
-      if (!current()) return false;
-      throw new UiError('No matching reply found in recent messages.');
     },
     jumpLatest(turnId, reload = false) {
       if (!alive) return;
