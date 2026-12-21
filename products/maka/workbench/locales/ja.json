@@ -4870,5 +4870,7 @@
   "Optional language code, such as en or zh.": "任意の言語コード（例：ja、en、zh）。",
   "Optional names or terms to guide recognition.": "認識精度を高めるための任意の名前や専門用語。",
   "Names, acronyms, or domain terms": "固有名詞、略語、専門用語",
-  "Enter an API key to enable dictation.": "音声入力を有効にするには API キーを入力してください。"
+  "Enter an API key to enable dictation.": "音声入力を有効にするには API キーを入力してください。",
+  "Proactive discovery currently runs on native API model connections.": "プロアクティブ調査は現在、ネイティブ API モデル接続で実行されます。",
+  "Add a native API model connection in Models settings to run discovery.": "プロアクティブ調査を実行するには、モデル設定でネイティブ API モデル接続を追加してください。"
 }

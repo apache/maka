@@ -300,6 +300,8 @@ import { BotRestart } from '../../../../products/maka/workbench/app/BotRestart';
 import { sameValue } from '../../../shared/value';
 import { SessionAutomationsBadge } from '../../../../products/maka/workbench/app/Automations';
 import { DiscoveryPanel } from '../../../../products/maka/workbench/app/DiscoveryPanel';
+import { pickFallbackNativeModel } from '../../../../products/maka/workbench/app/discoveryCore';
+import { readSettingsModels } from '../../../../products/maka/workbench/app/settingsModels';
 import {
   botOutlineSources,
   quoteBotMessage,
@@ -4638,6 +4640,32 @@ export function Conversation(props: ConversationProps) {
       thinkingLevel: backend.thinkingLevel ?? null,
     };
   };
+  const discoverySelection = async () => {
+    const observed = await observe();
+    if (!alive) return null;
+    const backend = observed.session.backend ?? observed.rememberedBackend;
+    if (backend?.kind === 'model') {
+      const resolved = await host.query('agent', 'model', { backend });
+      if (!alive) return null;
+      if (resolved.kind !== 'ready')
+        throw new UiError('Model unavailable: {model}. Choose another model.', {
+          model: backend.modelId,
+        });
+      return {
+        model: nativeModelSelection(backend),
+        thinkingLevel: backend.thinkingLevel ?? null,
+      };
+    }
+    const catalog = await readSettingsModels(host, () => alive);
+    if (!alive || !catalog) return null;
+    const fallback = pickFallbackNativeModel(catalog);
+    if (!fallback)
+      throw new UiError('Add a native API model connection in Models settings to run discovery.');
+    return {
+      model: fallback.selection,
+      thinkingLevel: null,
+    };
+  };
   // Goal iterations run on the conversation's own source, native model or external Agent.
   const goalBackend = async (): Promise<BackendIdentity> => {
     const observed = await observe();
@@ -8841,7 +8869,7 @@ export function Conversation(props: ConversationProps) {
               <DiscoveryPanel
                 host={host}
                 sessionId={sessionId}
-                selection={() => selection()}
+                selection={() => discoverySelection()}
                 openWorker={openWorker}
                 chooseModel={() => props.chooseModel?.()}
               />

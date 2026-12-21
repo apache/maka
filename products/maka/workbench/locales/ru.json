@@ -4870,5 +4870,7 @@
   "Optional language code, such as en or zh.": "Необязательный код языка, например ru, en или zh.",
   "Optional names or terms to guide recognition.": "Необязательные имена или термины для повышения точности распознавания.",
   "Names, acronyms, or domain terms": "Имена, аббревиатуры или термины",
-  "Enter an API key to enable dictation.": "Введите API-ключ, чтобы включить диктовку."
+  "Enter an API key to enable dictation.": "Введите API-ключ, чтобы включить диктовку.",
+  "Proactive discovery currently runs on native API model connections.": "Проактивное обнаружение сейчас работает через нативные подключения API-моделей.",
+  "Add a native API model connection in Models settings to run discovery.": "Добавьте нативное подключение API-модели в настройках моделей, чтобы запустить проактивное обнаружение."
 }

@@ -4870,5 +4870,7 @@
   "Optional language code, such as en or zh.": "Código de idioma opcional, como pt, en ou zh.",
   "Optional names or terms to guide recognition.": "Nomes ou termos opcionais para orientar o reconhecimento.",
   "Names, acronyms, or domain terms": "Nomes, siglas ou termos técnicos",
-  "Enter an API key to enable dictation.": "Informe uma chave de API para ativar o ditado."
+  "Enter an API key to enable dictation.": "Informe uma chave de API para ativar o ditado.",
+  "Proactive discovery currently runs on native API model connections.": "A descoberta proativa atualmente é executada em conexões de modelos de API nativos.",
+  "Add a native API model connection in Models settings to run discovery.": "Adicione uma conexão de modelo de API nativo nas configurações de Modelos para executar a descoberta."
 }

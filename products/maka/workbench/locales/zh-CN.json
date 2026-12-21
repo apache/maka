@@ -4870,5 +4870,7 @@
   "Optional language code, such as en or zh.": "可选语言代码，例如 zh 或 en。",
   "Optional names or terms to guide recognition.": "可选人名或专业术语，用于提升识别准确度。",
   "Names, acronyms, or domain terms": "人名、缩写或领域术语",
-  "Enter an API key to enable dictation.": "请先输入 API 密钥以开启听写。"
+  "Enter an API key to enable dictation.": "请先输入 API 密钥以开启听写。",
+  "Proactive discovery currently runs on native API model connections.": "主动发现目前使用原生 API 模型连接运行。",
+  "Add a native API model connection in Models settings to run discovery.": "请在「模型」设置中添加原生 API 模型连接以运行主动发现。"
 }
