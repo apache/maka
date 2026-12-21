@@ -4888,5 +4888,11 @@
   "Names, acronyms, or domain terms": "固有名詞、略語、専門用語",
   "Enter an API key to enable dictation.": "音声入力を有効にするには API キーを入力してください。",
   "Proactive discovery currently runs on native API model connections.": "プロアクティブ調査は現在、ネイティブ API モデル接続で実行されます。",
-  "Add a native API model connection in Models settings to run discovery.": "プロアクティブ調査を実行するには、モデル設定でネイティブ API モデル接続を追加してください。"
+  "Add a native API model connection in Models settings to run discovery.": "プロアクティブ調査を実行するには、モデル設定でネイティブ API モデル接続を追加してください。",
+  "Import": "インポート",
+  "Back from import settings": "インポート設定から戻る",
+  "Add folder…": "フォルダーを追加…",
+  "Default folder: {path}": "既定のフォルダー: {path}",
+  "Clear folder filter": "フォルダーフィルターをクリア",
+  "Disable include archived": "アーカイブを含めるをオフ"
 }

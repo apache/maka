@@ -71,6 +71,7 @@ import {
   encodeChannelSearchTarget,
   isChannelSettingsContribution,
 } from './channelSettingsCore';
+import { parseImportSettingsPage } from './importConversationCore';
 import { filterSettings, resolveSettingsPage, type SearchDestination } from './settingsSearch';
 import {
   SettingsSearch,
@@ -112,6 +113,7 @@ const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> 
   [CHANNELS_SETTINGS_ID]: 'conversation',
   network: 'globe',
   storage: 'folder',
+  imports: 'download',
   'remote-access': 'inspector',
   plugins: 'app',
   'system-permissions': 'shield',
@@ -248,7 +250,9 @@ export function ModelSettings(props: {
   const anchor = signal<AnchorRequest | null>(null);
   const highlight = (id: string) => anchor.set({ id, finish: () => anchor.set(null) });
   const setAnchorHighlight = (id: string | null) => (id ? highlight(id) : anchor.set(null));
-  const initialAnchor = props.input.page?.split('#')[1];
+  const initialAnchor = parseImportSettingsPage(props.input.page)
+    ? undefined
+    : props.input.page?.split('#')[1];
   if (initialAnchor) highlight(initialAnchor);
   const resultNodes = new Map<string, ViewRef>();
   const catalog = computed(() =>
@@ -411,24 +415,31 @@ export function ModelSettings(props: {
     untracked(() => {
       const requestedPage = props.input.page;
       if (!requestedPage || !alive || busy()) return;
+      const importTarget = parseImportSettingsPage(requestedPage);
+      const [requestedBase, requestedFragment] = requestedPage.split('#');
       const targetRoute = {
         instance: props.context.instance,
-        id:
-          requestedPage === 'external-agents'
+        id: importTarget
+          ? 'imports'
+          : requestedBase === 'external-agents'
             ? 'connections'
-            : requestedPage === 'tray-menu'
+            : requestedBase === 'tray-menu'
               ? 'general'
-              : requestedPage,
+              : requestedBase!,
       };
       const target = resolveSettingsPage(pages(), targetRoute, (item) =>
         matches(item, targetRoute),
       );
       if (!target) return;
       const from = contributed()?.key ?? null;
-      if (requestedPage === 'tray-menu') {
+      if (requestedPage === 'tray-menu' || importTarget || requestedFragment) {
         const targetRow: SearchDestination = {
           page: target.key,
-          id: 'tray-menu',
+          id: importTarget
+            ? requestedPage
+            : requestedPage === 'tray-menu'
+              ? 'tray-menu'
+              : requestedFragment!,
           title: '',
           group: '',
           keywords: [],

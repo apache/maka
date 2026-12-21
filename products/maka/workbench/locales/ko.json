@@ -4888,5 +4888,11 @@
   "Names, acronyms, or domain terms": "이름, 약어 또는 전문 용어",
   "Enter an API key to enable dictation.": "받아쓰기를 활성화하려면 API 키를 입력하세요.",
   "Proactive discovery currently runs on native API model connections.": "능동 탐색은 현재 네이티브 API 모델 연결로 실행됩니다.",
-  "Add a native API model connection in Models settings to run discovery.": "능동 탐색을 실행하려면 모델 설정에서 네이티브 API 모델 연결을 추가하세요."
+  "Add a native API model connection in Models settings to run discovery.": "능동 탐색을 실행하려면 모델 설정에서 네이티브 API 모델 연결을 추가하세요.",
+  "Import": "가져오기",
+  "Back from import settings": "가져오기 설정에서 뒤로",
+  "Add folder…": "폴더 추가…",
+  "Default folder: {path}": "기본 폴더: {path}",
+  "Clear folder filter": "폴더 필터 지우기",
+  "Disable include archived": "보관된 항목 포함 해제"
 }

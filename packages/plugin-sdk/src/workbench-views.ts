@@ -499,6 +499,8 @@ export interface SettingsViewInput {
   close(): void;
   /** Close Settings if needed and open a Stage URI (for example `note://...`) in the main window. */
   openStageUri?(uri: string): boolean;
+  /** Close Settings and open an Agent conversation on the active Settings computer. */
+  openSession?(sessionId: string): Promise<boolean>;
   /** True when the host renders its own top bar above Settings, so inline title bars are omitted. */
   topChrome?(): boolean;
   /** False when configuring a remote/WSL computer rather than the local desktop host. */

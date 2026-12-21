@@ -4888,5 +4888,11 @@
   "Names, acronyms, or domain terms": "人名、缩写或领域术语",
   "Enter an API key to enable dictation.": "请先输入 API 密钥以开启听写。",
   "Proactive discovery currently runs on native API model connections.": "主动发现目前使用原生 API 模型连接运行。",
-  "Add a native API model connection in Models settings to run discovery.": "请在「模型」设置中添加原生 API 模型连接以运行主动发现。"
+  "Add a native API model connection in Models settings to run discovery.": "请在「模型」设置中添加原生 API 模型连接以运行主动发现。",
+  "Import": "导入",
+  "Back from import settings": "从导入设置返回",
+  "Add folder…": "添加目录…",
+  "Default folder: {path}": "默认目录：{path}",
+  "Clear folder filter": "清除目录筛选",
+  "Disable include archived": "取消包含已归档"
 }
