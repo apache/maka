@@ -31,7 +31,7 @@ import {
   View,
   windowSize,
 } from 'nsh';
-import { Input, Switch } from 'nsh/base';
+import { Input } from 'nsh/base';
 import type {
   AgentDirectories,
   AgentImportChange,
@@ -70,6 +70,7 @@ import { mutateRoot, rootClient, type RootClient } from './rootClient';
 import { rootWrite } from './rootWrites';
 import type { RootInfo } from './scopedRoots';
 import { unwrapControlReceipt } from './sessionLifecycle';
+import { SettingsSwitchControl } from './SettingsPage';
 import { formatSidebarRelativeTime, isValidRelativeTimestamp } from './sidebarRelativeTime';
 import { errorText, renderText } from './text';
 import {
@@ -1768,9 +1769,6 @@ export function ImportConversationDialog(props: ImportConversationDialogProps) {
                     surface="subtle"
                     disabled={importing()}
                     accessibilityLabel={tr('Switch computer')}
-                    onPress={() => {
-                      if (!importing()) computerPopoverOpen.set(!computerPopoverOpen());
-                    }}
                     style={{
                       ...controlStyle(),
                       minHeight: 28,
@@ -2121,12 +2119,6 @@ export function ImportConversationDialog(props: ImportConversationDialogProps) {
                         disabled={importing()}
                         selected={filterPopoverOpen() || hasActiveFilters()}
                         accessibilityLabel={tr('Filters')}
-                        onPress={() => {
-                          if (importing()) return;
-                          const next = !filterPopoverOpen();
-                          if (!next) commitCwdDraft();
-                          filterPopoverOpen.set(next);
-                        }}
                         style={{
                           ...controlStyle(),
                           minHeight: 32,
@@ -2267,10 +2259,10 @@ export function ImportConversationDialog(props: ImportConversationDialogProps) {
                       <Text style={{ fontSize: fontSizes.secondary, color: C.text }}>
                         {tr('Include archived')}
                       </Text>
-                      <Switch
+                      <SettingsSwitchControl
                         accessibilityLabel={tr('Include archived')}
                         checked={includeArchived()}
-                        onChange={({ checked }) => includeArchived.set(checked)}
+                        onChange={() => includeArchived.set(!includeArchived())}
                       />
                     </View>
                   </Popover>
