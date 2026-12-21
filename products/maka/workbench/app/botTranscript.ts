@@ -52,6 +52,14 @@ export function createBotTranscript(
     forTurn: (turnId: string) => (version(), core.forTurn(turnId)),
     turns: () => (version(), core.turns()),
     latest: () => (version(), core.latest()),
+    hasMoreBefore: () => (version(), core.hasMoreBefore()),
+    loadOlder: () => core.loadOlder(),
+    ensureTurnLoaded: (
+      turnId: string,
+      options?: { isActive?: () => boolean; stopBefore?: number },
+    ) => core.ensureTurnLoaded(turnId, options),
+    ensureCoveredBefore: (timestamp: number, options?: { isActive?: () => boolean }) =>
+      core.ensureCoveredBefore(timestamp, options),
     applyChoiceResolution: core.applyChoiceResolution,
     close: () => core.close(),
   };

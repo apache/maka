@@ -9852,10 +9852,17 @@ export interface HistoryFoldedWork {
   messages: number;
   imageCount: number;
   images: HistoryWorkImage[];
+  slept?: boolean;
+  reportedWorker?: string | null;
+  reportedAttachments?: HistoryReportedAttachment[];
 }
 export interface HistoryWorkImage {
   position: HistoryRowAddress;
   image?: number | null;
+}
+export interface HistoryReportedAttachment {
+  attachmentId: string;
+  sessionId: string;
 }
 export interface HistoryWorkGroup {
   end: Cursor;
@@ -9886,6 +9893,9 @@ export interface HistoryWorkGroup {
   messages: number;
   imageCount: number;
   images: HistoryWorkImage[];
+  slept?: boolean;
+  reportedWorker?: string | null;
+  reportedAttachments?: HistoryReportedAttachment[];
 }
 export interface HistoryToolCall {
   /**

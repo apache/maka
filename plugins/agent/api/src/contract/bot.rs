@@ -73,6 +73,12 @@ pub struct BotOutboxRead {
     /// Return messages with a sequence greater than this cursor, oldest first.
     #[serde(default)]
     pub after: u64,
+    /// Return the newest messages strictly before this sequence, ordered oldest first.
+    #[serde(default)]
+    pub before: Option<u64>,
+    /// Return the newest messages at the tail of the outbox, ordered oldest first.
+    #[serde(default)]
+    pub tail: bool,
     /// Most messages to return, at most 100. Zero reads only the head
     /// (`sessionId` and `through`).
     #[serde(default = "default_limit")]
@@ -281,6 +287,9 @@ pub struct BotOutbox {
     pub preview: String,
     /// Pass as `after` to read the next page; absent when caught up.
     pub next_after: Option<u64>,
+    /// Pass as `before` to read an older page; absent once the start of the outbox is reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<u64>,
 }
 
 /// Acknowledge only the outbox sequence actually exposed in the foreground UI.

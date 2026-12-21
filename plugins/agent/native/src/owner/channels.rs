@@ -1130,6 +1130,8 @@ impl Owner {
                 .bot_outbox(&BotOutboxRead {
                     session_id: Some(session.clone()),
                     after: 0,
+                    before: None,
+                    tail: false,
                     limit: 0,
                 })
                 .await?;
@@ -1263,6 +1265,8 @@ impl Owner {
             .bot_outbox(&BotOutboxRead {
                 session_id: Some(session.clone()),
                 after: pending.outbox_cursor,
+                before: None,
+                tail: false,
                 limit: 100,
             })
             .await?;
@@ -1405,6 +1409,8 @@ impl Owner {
                 .bot_outbox(&BotOutboxRead {
                     session_id: Some(bot_session.clone()),
                     after: 0,
+                    before: None,
+                    tail: false,
                     limit: 0,
                 })
                 .await?;
@@ -1433,6 +1439,8 @@ impl Owner {
             .bot_outbox(&BotOutboxRead {
                 session_id: Some(bot_session.clone()),
                 after: min_cursor,
+                before: None,
+                tail: false,
                 limit: 100,
             })
             .await?;
@@ -2235,6 +2243,8 @@ impl Owner {
                                                 .bot_outbox(&BotOutboxRead {
                                                     session_id: Some(bot_session.clone()),
                                                     after: 0,
+                                                    before: None,
+                                                    tail: false,
                                                     limit: 0,
                                                 })
                                                 .await?;

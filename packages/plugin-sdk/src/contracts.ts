@@ -3048,6 +3048,20 @@ export const contracts: {
                 minimum: 0,
                 default: 0,
               },
+              before: {
+                description:
+                  'Return the newest messages strictly before this sequence, ordered oldest first.',
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                default: null,
+              },
+              tail: {
+                description:
+                  'Return the newest messages at the tail of the outbox, ordered oldest first.',
+                type: 'boolean',
+                default: false,
+              },
               limit: {
                 description:
                   'Most messages to return, at most 100. Zero reads only the head\n(`sessionId` and `through`).',
@@ -3153,6 +3167,13 @@ export const contracts: {
               },
               nextAfter: {
                 description: 'Pass as `after` to read the next page; absent when caught up.',
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
+              nextBefore: {
+                description:
+                  'Pass as `before` to read an older page; absent once the start of the outbox is reached.',
                 type: ['integer', 'null'],
                 format: 'uint64',
                 minimum: 0,
@@ -22628,6 +22649,18 @@ export const contracts: {
                       $ref: '#/$defs/HistoryWorkImage',
                     },
                   },
+                  slept: {
+                    type: 'boolean',
+                  },
+                  reportedWorker: {
+                    type: ['string', 'null'],
+                  },
+                  reportedAttachments: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/HistoryReportedAttachment',
+                    },
+                  },
                 },
                 additionalProperties: false,
                 required: ['thoughts', 'tools', 'messages', 'imageCount', 'images'],
@@ -22746,6 +22779,19 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
+              HistoryReportedAttachment: {
+                type: 'object',
+                properties: {
+                  attachmentId: {
+                    type: 'string',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['attachmentId', 'sessionId'],
+              },
               HistoryWorkGroup: {
                 type: 'object',
                 properties: {
@@ -22822,6 +22868,18 @@ export const contracts: {
                     type: 'array',
                     items: {
                       $ref: '#/$defs/HistoryWorkImage',
+                    },
+                  },
+                  slept: {
+                    type: 'boolean',
+                  },
+                  reportedWorker: {
+                    type: ['string', 'null'],
+                  },
+                  reportedAttachments: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/HistoryReportedAttachment',
                     },
                   },
                 },
@@ -33911,6 +33969,18 @@ export const contracts: {
                       $ref: '#/$defs/HistoryWorkImage',
                     },
                   },
+                  slept: {
+                    type: 'boolean',
+                  },
+                  reportedWorker: {
+                    type: ['string', 'null'],
+                  },
+                  reportedAttachments: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/HistoryReportedAttachment',
+                    },
+                  },
                 },
                 additionalProperties: false,
                 required: ['thoughts', 'tools', 'messages', 'imageCount', 'images'],
@@ -34029,6 +34099,19 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
+              HistoryReportedAttachment: {
+                type: 'object',
+                properties: {
+                  attachmentId: {
+                    type: 'string',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['attachmentId', 'sessionId'],
+              },
               HistoryWorkGroup: {
                 type: 'object',
                 properties: {
@@ -34105,6 +34188,18 @@ export const contracts: {
                     type: 'array',
                     items: {
                       $ref: '#/$defs/HistoryWorkImage',
+                    },
+                  },
+                  slept: {
+                    type: 'boolean',
+                  },
+                  reportedWorker: {
+                    type: ['string', 'null'],
+                  },
+                  reportedAttachments: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/HistoryReportedAttachment',
                     },
                   },
                 },
@@ -36254,6 +36349,13 @@ export const contracts: {
               },
               nextAfter: {
                 description: 'Pass as `after` to read the next page; absent when caught up.',
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
+              nextBefore: {
+                description:
+                  'Pass as `before` to read an older page; absent once the start of the outbox is reached.',
                 type: ['integer', 'null'],
                 format: 'uint64',
                 minimum: 0,
@@ -74055,6 +74157,20 @@ export const contracts: {
                 minimum: 0,
                 default: 0,
               },
+              before: {
+                description:
+                  'Return the newest messages strictly before this sequence, ordered oldest first.',
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                default: null,
+              },
+              tail: {
+                description:
+                  'Return the newest messages at the tail of the outbox, ordered oldest first.',
+                type: 'boolean',
+                default: false,
+              },
               limit: {
                 description:
                   'Most messages to return, at most 100. Zero reads only the head\n(`sessionId` and `through`).',
@@ -74160,6 +74276,13 @@ export const contracts: {
               },
               nextAfter: {
                 description: 'Pass as `after` to read the next page; absent when caught up.',
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
+              nextBefore: {
+                description:
+                  'Pass as `before` to read an older page; absent once the start of the outbox is reached.',
                 type: ['integer', 'null'],
                 format: 'uint64',
                 minimum: 0,
