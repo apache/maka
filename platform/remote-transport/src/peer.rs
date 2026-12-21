@@ -32,8 +32,9 @@ use iroh_relay::{
     client::{ClientBuilder, ConnectError as RelayConnectError},
 };
 use maka_remote_pairing::{
-    DeviceIdentity, DevicePublicKey, RelayEndpoint, SAS_EXPORTER_LABEL, SignedPairingTicket,
-    derive_handshake_sas, parse_peer_id, room_invite::RoomRoutes,
+    DeviceIdentity, DevicePublicKey, FLEET_GRANT_ROTATE_LEAD_SECS, RelayEndpoint, RelaySecret,
+    SAS_EXPORTER_LABEL, SignedPairingTicket, derive_handshake_sas, parse_peer_id,
+    parse_relay_grant_exp_unix_secs, room_invite::RoomRoutes,
 };
 use rustls::pki_types::ServerName;
 use std::{
@@ -80,7 +81,8 @@ pub struct Relay {
     pub(crate) public: RelayEndpoint,
     name: ServerName<'static>,
     trust: TlsTrust,
-    has_auth_token: bool,
+    secret: Option<RelaySecret>,
+    grant_exp_unix_secs: Option<u64>,
 }
 
 impl Relay {
@@ -89,11 +91,24 @@ impl Relay {
     }
 
     pub fn has_auth_token(&self) -> bool {
-        self.has_auth_token
+        self.secret.is_some()
     }
 
     pub fn is_publicly_dialable(&self) -> bool {
-        !self.has_auth_token && !matches!(self.trust, TlsTrust::CaDer(_))
+        self.secret.is_none() && !matches!(self.trust, TlsTrust::CaDer(_))
+    }
+
+    pub fn supports_control_grants(&self) -> bool {
+        !matches!(self.trust, TlsTrust::CaDer(_))
+    }
+
+    pub fn grant_exp_unix_secs(&self) -> Option<u64> {
+        self.grant_exp_unix_secs
+    }
+
+    #[cfg(feature = "relay-server")]
+    pub(crate) fn relay_secret(&self) -> Option<&RelaySecret> {
+        self.secret.as_ref()
     }
 
     pub fn matches_url(&self, route: &RelayEndpoint) -> bool {
@@ -103,6 +118,7 @@ impl Relay {
             .is_ok_and(|url| url == self.config.url)
     }
 
+    #[cfg(feature = "relay-server")]
     pub(crate) fn matches_relay_url(&self, url: &RelayUrl) -> bool {
         self.config.url == *url
     }
@@ -138,17 +154,23 @@ impl Relay {
             RelayUrl::from(url),
             validated.quic_port.map(RelayQuicConfig::new),
         );
-        let has_auth_token = auth_token.is_some();
-        if let Some(token) = auth_token {
-            validate_bearer(&token)?;
-            config = config.with_auth_token(token);
-        }
+        let (secret, grant_exp_unix_secs) = match auth_token {
+            Some(token) => {
+                validate_bearer(&token)?;
+                let exp = parse_relay_grant_exp_unix_secs(&token);
+                let secret = RelaySecret::new(&token)?;
+                config = config.with_auth_token(token);
+                (Some(secret), exp)
+            }
+            None => (None, None),
+        };
         Ok(Self {
             config,
             public: endpoint.clone(),
             name,
             trust,
-            has_auth_token,
+            secret,
+            grant_exp_unix_secs,
         })
     }
 }
@@ -165,6 +187,7 @@ pub struct PeerEndpoint {
     pub(crate) local_key: DevicePublicKey,
     routes: BTreeMap<RelayUrl, RelayEndpoint>,
     relay_map: RelayMap,
+    min_grant_exp_unix_secs: Option<u64>,
 }
 
 impl PeerEndpoint {
@@ -247,11 +270,13 @@ impl PeerEndpoint {
         if relay_only {
             builder = builder.clear_ip_transports();
         }
+        let min_grant_exp_unix_secs = relays.iter().filter_map(Relay::grant_exp_unix_secs).min();
         Ok(Self {
             endpoint: builder.bind().await?,
             local_key: identity.public_key(),
             routes,
             relay_map: map,
+            min_grant_exp_unix_secs,
         })
     }
 
@@ -318,6 +343,78 @@ impl PeerEndpoint {
             .find(|relay| routes.contains(relay))
     }
 
+    pub fn local_key(&self) -> DevicePublicKey {
+        self.local_key
+    }
+
+    pub fn has_route(&self, route: &RelayEndpoint) -> bool {
+        self.routes.values().any(|configured| configured == route)
+    }
+
+    pub fn matches_route_url(&self, url: &str) -> bool {
+        url.parse::<RelayUrl>()
+            .is_ok_and(|parsed| self.routes.contains_key(&parsed))
+    }
+
+    pub fn min_grant_exp_unix_secs(&self) -> Option<u64> {
+        self.min_grant_exp_unix_secs
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.endpoint.is_closed()
+    }
+
+    pub fn has_relay_auth_denied(&self) -> bool {
+        let statuses = self.endpoint.home_relay_status().get();
+        !self.routes.is_empty()
+            && statuses
+                .iter()
+                .any(|status| self.routes.contains_key(status.url()) && relay_auth_denied(status))
+    }
+
+    /// Returns true when next_relays contains at least one relay whose auth token differs from
+    /// what this endpoint was bound with and whose grant is not already expired at now_unix_secs.
+    pub fn has_newer_valid_grant(&self, now_unix_secs: u64, next_relays: &[Relay]) -> bool {
+        next_relays.iter().any(|next| {
+            let Some(next_token) = next.config.auth_token.as_deref() else {
+                return false;
+            };
+            if next
+                .grant_exp_unix_secs()
+                .is_some_and(|exp| now_unix_secs > exp)
+            {
+                return false;
+            }
+            self.relay_map
+                .get(&next.config.url)
+                .and_then(|cfg| cfg.auth_token.clone())
+                .as_deref()
+                != Some(next_token)
+        })
+    }
+
+    /// iroh 1.6.0's ActiveRelayActor snapshots auth_token at spawn and reuses the same
+    /// ClientBuilder on reconnect regardless of RelayMap edits. Callers must recreate the
+    /// PeerEndpoint (close old, bind new) when this returns true so reconnects use the fresh grant.
+    pub fn grant_needs_rotation(&self, now_unix_secs: u64, next_relays: &[Relay]) -> bool {
+        if self.has_relay_auth_denied() {
+            return true;
+        }
+        let Some(current_exp) = self.min_grant_exp_unix_secs else {
+            return false;
+        };
+        let next_exp = next_relays
+            .iter()
+            .filter(|relay| self.routes.contains_key(&relay.config.url))
+            .filter_map(Relay::grant_exp_unix_secs)
+            .min();
+        let Some(next_exp) = next_exp else {
+            return false;
+        };
+        next_exp > current_exp
+            && current_exp.saturating_sub(now_unix_secs) <= FLEET_GRANT_ROTATE_LEAD_SECS
+    }
+
     pub async fn connect_route(
         &self,
         host_key: &DevicePublicKey,
@@ -335,6 +432,24 @@ impl PeerEndpoint {
             ConnectOptions::default(),
         ))
         .await
+    }
+
+    pub async fn connect_routes(
+        &self,
+        host_key: &DevicePublicKey,
+        routes: &[RelayEndpoint],
+    ) -> Result<PeerConnection> {
+        let matching: Vec<TransportAddr> = self
+            .routes
+            .iter()
+            .filter(|(_, endpoint)| routes.contains(endpoint))
+            .map(|(url, _)| TransportAddr::Relay(url.clone()))
+            .collect();
+        if matching.is_empty() {
+            return Err("no matching relay is configured on this endpoint".into());
+        }
+        self.with_relay_auth(self.connect_via(host_key, matching, ConnectOptions::default()))
+            .await
     }
 
     pub async fn connect_shared(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {

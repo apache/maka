@@ -364,7 +364,7 @@ impl MakaServer {
                 let registered = if builtin {
                     control_relays
                         .iter()
-                        .filter(|relay| relay.is_publicly_dialable())
+                        .filter(|relay| relay.supports_control_grants())
                         .map(|relay| relay.public.clone())
                         .collect()
                 } else {
@@ -565,23 +565,34 @@ impl MakaServer {
                         }
                     }
                 }
+                let control_relay_secrets = control_relays
+                    .iter()
+                    .filter(|relay| relay.supports_control_grants())
+                    .filter_map(|relay| {
+                        relay
+                            .relay_secret()
+                            .map(|secret| (relay.url().to_owned(), secret.clone()))
+                    })
+                    .collect();
                 api::Public {
                     update: api::Update::new(options.version, options.updates, stop.clone()),
                     web_ui: options.web_ui,
+                    builtin,
                     server_url,
                     server_urls,
                     cert_sha256: pin.filter(|_| api_https_addr.is_some()).cloned(),
                     relay_urls,
                     control_relay_urls: ready.control_relay_urls.clone(),
+                    control_relay_secrets,
                     profile: control.as_ref().map(|(peer, _)| {
                         let routes = if builtin {
                             api::ControlProfile::Builtin
                         } else {
                             api::ControlProfile::Live {
                                 endpoint: peer.endpoint.clone(),
-                                open_relays: control_relays
+                                relays: control_relays
                                     .iter()
-                                    .filter(|relay| relay.is_publicly_dialable())
+                                    .filter(|relay| relay.supports_control_grants())
                                     .cloned()
                                     .collect(),
                             }

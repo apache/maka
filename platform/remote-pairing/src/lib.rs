@@ -24,8 +24,9 @@ pub mod room_invite;
 
 pub use identity::{DeviceIdentity, DevicePublicKey, parse_peer_id};
 pub use relay_grant::{
+    FLEET_GRANT_BUCKET_SECS, FLEET_GRANT_MIN_TTL_SECS, FLEET_GRANT_ROTATE_LEAD_SECS,
     MAX_RELAY_GRANT_BYTES, RELAY_GRANT_PREFIX, RelayGrantError, RelayGrantScope, RelaySecret,
-    VerifiedRelayGrant, mint_relay_grant, verify_relay_grant,
+    VerifiedRelayGrant, mint_relay_grant, parse_relay_grant_exp_unix_secs, verify_relay_grant,
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};

@@ -181,6 +181,8 @@ pub struct Heartbeat {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub server_urls: Vec<String>,
     pub relay_auth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub relay_grants: std::collections::BTreeMap<String, String>,
     pub revoked_peers: Vec<RevokedPeer>,
     pub revoked_hosts: Vec<RevokedHost>,
     pub authorized_hosts: Vec<ServerPeerId>,

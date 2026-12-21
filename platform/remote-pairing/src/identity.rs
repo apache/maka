@@ -83,6 +83,7 @@ impl DevicePublicKey {
     }
 }
 
+#[derive(Clone)]
 pub struct DeviceIdentity(Zeroizing<[u8; 32]>);
 
 impl DeviceIdentity {

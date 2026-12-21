@@ -20,7 +20,9 @@
 mod membership;
 mod update;
 
-pub(super) use membership::{BuiltinLocalEnrollment, Membership, enroll, enroll_builtin_local};
+pub(super) use membership::{
+    BuiltinLocalEnrollment, Membership, RelayRefresh, RoamOutcome, enroll, enroll_builtin_local,
+};
 
 use clap::{Args, Subcommand, ValueEnum};
 use maka_host_runtime::{
@@ -242,6 +244,16 @@ pub(super) struct ServerUp {
     relay: Vec<String>,
     #[arg(long, requires = "relay")]
     relay_cert_sha256: Option<String>,
+    /// Root Bearer secret for external --relay endpoints used to mint scoped peer grants.
+    #[arg(
+        long,
+        requires = "relay",
+        conflicts_with = "control_relay_auth_token_env"
+    )]
+    control_relay_auth_token: Option<String>,
+    /// Environment variable containing the root Bearer secret for external --relay endpoints.
+    #[arg(long, requires = "relay", conflicts_with = "control_relay_auth_token")]
+    control_relay_auth_token_env: Option<String>,
     /// Plain HTTP relay listener.
     #[arg(long)]
     http: Option<SocketAddr>,
@@ -905,6 +917,12 @@ impl ServerUp {
             tickets: self.web_tickets.unwrap_or(defaults.tickets),
             host_offers: self.web_host_offers.unwrap_or(defaults.host_offers),
         };
+        let control_relay_auth_token = match self.control_relay_auth_token_env {
+            Some(name) => Some(std::env::var(&name).map_err(|error| {
+                format!("cannot read control relay Bearer token from {name}: {error}")
+            })?),
+            None => self.control_relay_auth_token,
+        };
         let relays = self
             .relay
             .into_iter()
@@ -916,7 +934,7 @@ impl ServerUp {
                         cert_sha256: self.relay_cert_sha256.clone(),
                     },
                     None,
-                    None,
+                    control_relay_auth_token.clone(),
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;

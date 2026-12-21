@@ -727,13 +727,15 @@ impl FleetClient {
     async fn server(&self) -> Result<&StdMutex<Option<ExternalAttachment>>> {
         self.server
             .get_or_try_init(|| async {
-                let loaded = ServerConnection::load(&self.server_path())
-                    .await
-                    .map_err(error)?
-                    .map(|connection| ExternalAttachment {
-                        instance_id: Uuid::new_v4().to_string(),
-                        connection,
-                    });
+                let identity = self.device_identity().await?;
+                let loaded =
+                    ServerConnection::load_with_identity(&self.server_path(), Some(&identity))
+                        .await
+                        .map_err(error)?
+                        .map(|connection| ExternalAttachment {
+                            instance_id: Uuid::new_v4().to_string(),
+                            connection,
+                        });
                 Ok(StdMutex::new(loaded))
             })
             .await
@@ -909,8 +911,9 @@ impl FleetClient {
         allow_insecure_http: bool,
     ) -> Result<()> {
         let _update = self.server_update.lock().await;
+        let identity = self.device_identity().await?;
         let previous = self.current_external_connection().await;
-        let server = ServerConnection::save_membership(
+        let server = ServerConnection::save_membership_with_identity(
             &self.server_path(),
             &server_url,
             server_urls,
@@ -918,6 +921,7 @@ impl FleetClient {
             device_token,
             allow_insecure_http,
             previous.as_ref(),
+            Some(&identity),
         )
         .await
         .map_err(error)?;
@@ -1233,12 +1237,17 @@ impl FleetClient {
         else {
             return Ok(());
         };
-        let directory = Arc::new(directory_result.map_err(|err| {
-            if let Some(id) = instance_id.as_deref() {
-                self.reject_ephemeral_if_auth_failed(id, &err);
+        let directory = match directory_result {
+            Ok(directory) => Arc::new(directory),
+            Err(err) => {
+                if let Some(id) = instance_id.as_deref() {
+                    self.reject_ephemeral_if_auth_failed(id, &err);
+                } else if err.is_auth_rejected() {
+                    server.clear_relay_grants().await;
+                }
+                return Err(error(err));
             }
-            error(err)
-        })?);
+        };
         let revoked_set: HashSet<RootId> = directory.revoked.iter().cloned().collect();
         let to_dial = self.apply_directory_snapshot(
             expected_epoch,
@@ -1251,6 +1260,9 @@ impl FleetClient {
         }
         let identity = Arc::new(self.device_identity().await?);
         let device_denial = directory.device_denial(&identity);
+        if device_denial.is_some() && instance_id.is_none() {
+            server.clear_relay_grants().await;
+        }
         let mut dials = tokio::task::JoinSet::new();
         for (id, host) in to_dial {
             let directory = directory.clone();

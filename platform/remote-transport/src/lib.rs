@@ -24,6 +24,7 @@ mod server_api;
 #[cfg(feature = "server-api-client")]
 pub use server_api::{
     SERVER_API_ALPN, ServerApiRelayTransport, ServerInvitation, ServerProfile, ServerRelayTarget,
+    is_authenticated_https_fallback, lookup_relay_grant,
 };
 mod tls;
 pub mod websocket;
