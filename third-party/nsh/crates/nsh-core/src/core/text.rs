@@ -1056,55 +1056,43 @@ impl<M: TextEngine> Core<M> {
         use taffy::{MaybeResolve, ResolveOrZero};
 
         let style = self.layout.style(layout);
-        let has_fixed_max = style
+        let max_w = style
             .max_size
             .width
-            .maybe_resolve(None, |_, _| 0.0)
-            .is_some();
-        if style.size.width.is_auto() && (width.is_some() || has_fixed_max) {
+            .maybe_resolve(width, |_, _| 0.0)
+            .map(|w| w.max(0.0));
+        if style.size.width.is_auto() && (width.is_some() || max_w.is_some()) {
             self.layout_root(layout, attachment_space(None));
             let laid_width = self.layout.unrounded_layout(layout).size.width;
             let style = self.layout.style(layout);
-            let content_inset = if style.box_sizing == taffy::BoxSizing::ContentBox {
-                style
-                    .padding
+            let available_w = width.map(|w| {
+                let margin_x = style
+                    .margin
                     .resolve_or_zero(width, |_, _| 0.0)
-                    .horizontal_axis_sum()
-                    + style
-                        .border
-                        .resolve_or_zero(width, |_, _| 0.0)
-                        .horizontal_axis_sum()
-            } else {
-                0.0
-            };
-            let margin_x = style
-                .margin
-                .resolve_or_zero(width, |_, _| 0.0)
-                .horizontal_axis_sum();
-            let available_w = width.map(|w| (w - margin_x).max(0.0));
-            let min_w = style
-                .min_size
-                .width
-                .maybe_resolve(width, |_, _| 0.0)
-                .map(|w| w.max(0.0));
-            let max_w = style
-                .max_size
-                .width
-                .maybe_resolve(width, |_, _| 0.0)
-                .map(|w| w.max(0.0));
-            let cap = max_w.map(|m| {
-                let upper = available_w.map_or(m, |w| m.min((w - content_inset).max(0.0)));
-                min_w.map_or(upper, |min| upper.max(min))
+                    .horizontal_axis_sum();
+                (w - margin_x).max(0.0)
             });
-            let border_box_cap = cap.map(|c| c + content_inset);
-            let capped = border_box_cap.is_some_and(|c| laid_width >= c);
-            if !capped && available_w.is_none_or(|w| laid_width <= w) {
-                return;
+            if let Some(max_w) = max_w {
+                let content_inset = if style.box_sizing == taffy::BoxSizing::ContentBox {
+                    (style.padding.resolve_or_zero(width, |_, _| 0.0)
+                        + style.border.resolve_or_zero(width, |_, _| 0.0))
+                    .horizontal_axis_sum()
+                } else {
+                    0.0
+                };
+                let min_w = style
+                    .min_size
+                    .width
+                    .maybe_resolve(width, |_, _| 0.0)
+                    .map(|w| w.max(0.0));
+                let upper = available_w.map_or(max_w, |w| max_w.min((w - content_inset).max(0.0)));
+                let cap = min_w.map_or(upper, |min| upper.max(min));
+                if laid_width >= cap + content_inset {
+                    self.layout_root_with_width(layout, cap, attachment_space(width));
+                    return;
+                }
             }
-            if let Some(cap) = cap
-                && capped
-            {
-                self.layout_root_with_width(layout, cap, attachment_space(width));
+            if available_w.is_none_or(|w| laid_width <= w) {
                 return;
             }
         }

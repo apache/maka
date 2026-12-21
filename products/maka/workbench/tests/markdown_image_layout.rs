@@ -35,25 +35,6 @@ impl MarkdownImageTestHost {
     pub fn system_locale(&self) -> String {
         "en".into()
     }
-    #[getter]
-    pub fn root_id(&self) -> String {
-        "local".into()
-    }
-    pub fn refresh_directory(&self) {}
-    pub fn notify_network_change(&self) {}
-    pub fn list_roots(&self) -> Vec<maka_workbench::bindings::RootInfo> {
-        vec![]
-    }
-    pub fn markdown_link(&self, target: String) -> serde_json::Value {
-        if let Some(id) = target.strip_prefix("attachment:") {
-            serde_json::json!({"kind": "attachment", "id": id})
-        } else {
-            serde_json::json!({"kind": "remote", "uri": target})
-        }
-    }
-    pub fn asset_uri(&self, path: String) -> String {
-        format!("asset:/{path}")
-    }
 }
 
 fn start() -> nsh_testing::Headless {
@@ -91,8 +72,7 @@ fn start() -> nsh_testing::Headless {
 }
 
 fn image_bounds_on(screen: &nsh_testing::Screen, label: &str) -> Option<(f32, f32)> {
-    let id = screen.id(&format!("role:image[{label}]")).ok()?;
-    let node = screen.layout_nodes().into_iter().find(|n| n.id == id)?;
+    let node = screen.layout(&format!("role:image[{label}]")).ok()??;
     Some((node.bounds.size.width.0, node.bounds.size.height.0))
 }
 
