@@ -4534,6 +4534,32 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
+                    const: 'edit',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  goalId: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  objective: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId', 'goalId', 'revision', 'objective'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
                     const: 'control',
                   },
                   sessionId: {
