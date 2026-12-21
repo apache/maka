@@ -154,7 +154,6 @@ mount(() => {
       <ReplyActions
         details={{ label: 'Details', onSelect: () => status.set('details') }}
         bodies={bodies}
-        details={{ label: 'Details', onSelect: () => status.set('details') }}
         actions={actions}
         onQuote={() => false}
         share={{
