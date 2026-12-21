@@ -1,5 +1,7 @@
 {
   "Check status": "Verificar status",
+  "Show details for this message": "Mostrar detalhes da mensagem",
+  "Hide details for this message": "Ocultar detalhes da mensagem",
   "Show message details": "Mostrar detalhes das mensagens",
   "Hide message details": "Ocultar detalhes das mensagens",
   "{count} input tokens": "{count} tokens de entrada",

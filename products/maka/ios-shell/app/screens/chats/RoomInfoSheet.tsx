@@ -152,7 +152,11 @@ export function RoomInfoSheet(props: {
   };
   return (
     <ConversationSheet title={tr('Room info')} onClose={props.onClose} busy={busy()}>
-      <Scroll style={{ flex: 1 }} keyboardShouldPersistTaps="handled">
+      <Scroll
+        contentStyle={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
+        style={{ flex: 1 }}
+        keyboardShouldPersistTaps="handled"
+      >
         <Text
           style={{
             ...type.title2,

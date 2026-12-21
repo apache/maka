@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
 import {
   canSubmitInteraction,
@@ -269,15 +270,6 @@ export function historyQuote(row: HistoryRow, text: string): QuoteRef {
 export function isCompleteHistoryRow(row: HistoryRow): boolean {
   const { last } = row;
   return row.first.offset === 0 && chunkEnd(last) === last.totalBytes;
-}
-
-export function historyTurnKey(chunk: AgentHistoryChunk): string | null {
-  const position = chunk.position;
-  const id = position.kind === 'imported' ? chunk.importedTurn : chunk.turnId;
-  if (id == null) return null;
-  return JSON.stringify(
-    position.kind === 'live' ? ['live', id] : [position.kind, position.path, position.snapshot, id],
-  );
 }
 
 type AgentPage = Extract<AgentHistoryPage, { kind: 'ready' }>;

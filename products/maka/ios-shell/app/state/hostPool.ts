@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { createUsageHosts } from './usageHosts';
 import {
   batch,
   computed,
@@ -139,6 +140,8 @@ export function hostConnectionState(rootId: string): HostConnectionState {
     ? connections[rootId]
     : { status: 'offline' };
 }
+
+export const usageHosts = createUsageHosts(hostQuery);
 
 export function activeHostInfo(rootId: string): ActiveHostInfo | null {
   const state = hostConnectionState(rootId);
@@ -329,6 +332,7 @@ function applySnapshot(next: HostStateSnapshot) {
   const prev = snapshot();
   if (prev && next.revision <= prev.revision) return;
   batch(() => {
+    usageHosts.prune(next.connections);
     snapshot.set(next);
     paths.update((previous) =>
       Object.fromEntries(
