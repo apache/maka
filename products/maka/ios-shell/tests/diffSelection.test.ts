@@ -25,6 +25,12 @@ const diff = diffLines(
   '--- a/file\n+++ b/file\n@@ -10,3 +21,4 @@\n same\n-before\n+  after\n+你好\n tail\n@@ -90 +101 @@\n-last\n+end\n\\ No newline at end of file\n',
 );
 
+test('the default quote prefers the new file while navigation starts on the deletion', () => {
+  const lines = diffLines('@@ -1 +1 @@\n-timeout = 10\n+timeout = 20');
+  assert.equal(lines.snippet(lines.defaultQuote), 'timeout = 20');
+  assert.equal(lines.snippet(lines.move(null, 1, false)!), 'timeout = 10');
+});
+
 test('arrows follow unified rows through a replacement', () => {
   const top = diff.move(null, 1, false)!;
   assert.equal(diff.move(top, -1, false), undefined);
@@ -37,7 +43,7 @@ test('arrows follow unified rows through a replacement', () => {
 });
 
 test('Shift reverses at the anchor and never mixes the opposite side into a quote', () => {
-  const anchor = diff.move(diff.first, 1, false)!;
+  const anchor = diff.move(diff.defaultQuote, 1, false)!;
   const up = diff.move(anchor, -1, true)!;
   assert.equal(diff.label(up), '10-11');
   assert.equal(diff.snippet(up), 'same\nbefore');
@@ -55,9 +61,9 @@ test('quotes and copy include all selected lines but not hidden gaps or EOF mark
 
 test('deletion-only patches start on the old side and empty patches offer no line', () => {
   const deleted = diffLines('@@ -1,2 +0,0 @@\n-first\n-');
-  assert.equal(deleted.snippet(deleted.first), 'first');
-  const both = deleted.move(deleted.first, 1, true)!;
+  assert.equal(deleted.snippet(deleted.defaultQuote), 'first');
+  const both = deleted.move(deleted.defaultQuote, 1, true)!;
   assert.equal(deleted.snippet(both), 'first\n');
   assert.equal(deleted.move(both, 1, true), undefined);
-  assert.equal(diffLines('Binary files differ').first, undefined);
+  assert.equal(diffLines('Binary files differ').defaultQuote, undefined);
 });
