@@ -245,7 +245,6 @@ impl RecallStore {
         through: Option<u64>,
     ) -> Result<HistoryCut, StoreError> {
         crate::cold_archive::ensure_thawed(&self.data, &self.owner, &session).await?;
-        ensure_session_caught_up_through(&self.data, &self.owner, &session, through, None).await?;
         self.data
             .query(Capture(self.clone(), session, through))
             .await
@@ -327,91 +326,60 @@ impl RecallStore {
     ) -> Result<Batch, StoreError> {
         query.normalize()?;
         check(&stop)?;
-        let mut repair_rounds = 0u32;
-        loop {
-            let attempt =
+        match crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
+            self.data.query(TrySearch(
+                self.clone(),
+                query.clone(),
+                before,
+                after,
+                stop.clone(),
+            ))
+        })
+        .await?
+        {
+            SearchAttempt::Ready(batch) => Ok(batch),
+            SearchAttempt::NeedsCatchUp(mut snapshot) => {
+                let mut history_repaired = Vec::new();
+                for (session, through) in &snapshot.lagging {
+                    let progress = catch_up_session_batches(
+                        &self.data,
+                        &self.owner,
+                        session,
+                        Some(*through),
+                        Some(&stop),
+                    )
+                    .await?;
+                    if progress.history_repaired {
+                        history_repaired.push(session.clone());
+                    }
+                }
+                for session in history_repaired {
+                    check(&stop)?;
+                    let cut = self
+                        .data
+                        .query(Capture(self.clone(), session.clone(), None))
+                        .await?;
+                    catch_up_session_batches(
+                        &self.data,
+                        &self.owner,
+                        &session,
+                        Some(cut.through_sequence),
+                        Some(&stop),
+                    )
+                    .await?;
+                    snapshot.cuts.insert(session, cut);
+                }
                 crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
-                    self.data.query(TrySearch(
+                    self.data.query(Search(
                         self.clone(),
                         query.clone(),
+                        snapshot.cuts.clone(),
                         before,
                         after,
                         stop.clone(),
                     ))
                 })
-                .await?;
-            let attempt = match attempt {
-                SearchAttempt::NeedsCatchUp(mut snapshot) => {
-                    let mut history_repaired = Vec::new();
-                    for (session, through) in &snapshot.lagging {
-                        crate::cold_archive::ensure_thawed(&self.data, &self.owner, session)
-                            .await?;
-                        let progress = catch_up_session_batches(
-                            &self.data,
-                            &self.owner,
-                            session,
-                            Some(*through),
-                            Some(&stop),
-                        )
-                        .await?;
-                        if progress.history_repaired {
-                            history_repaired.push(session.clone());
-                        }
-                    }
-                    for session in history_repaired {
-                        check(&stop)?;
-                        let cut = self
-                            .data
-                            .query(Capture(self.clone(), session.clone(), None))
-                            .await?;
-                        catch_up_session_batches(
-                            &self.data,
-                            &self.owner,
-                            &session,
-                            Some(cut.through_sequence),
-                            Some(&stop),
-                        )
-                        .await?;
-                        snapshot.cuts.insert(session, cut);
-                    }
-                    crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
-                        self.data.query(Search(
-                            self.clone(),
-                            query.clone(),
-                            snapshot.cuts.clone(),
-                            before,
-                            after,
-                            stop.clone(),
-                        ))
-                    })
-                    .await?
-                }
-                other => other,
-            };
-            match attempt {
-                SearchAttempt::Ready(batch) => return Ok(batch),
-                SearchAttempt::NeedsHistoryRepair(sessions) => {
-                    repair_rounds += 1;
-                    if repair_rounds > 2 {
-                        return Err(invalid("Recall history chain remained corrupt"));
-                    }
-                    let mut repaired = false;
-                    for session in sessions {
-                        check(&stop)?;
-                        repaired |= self
-                            .data
-                            .write(RepairSessionHistory(self.owner.clone(), session))
-                            .await?;
-                    }
-                    if !repaired && repair_rounds > 1 {
-                        return Err(invalid("Recall history chain remained corrupt"));
-                    }
-                }
-                SearchAttempt::NeedsCatchUp(_) => {
-                    return Err(invalid(
-                        "Recall search cuts remained behind canonical history",
-                    ));
-                }
+                .await
             }
         }
     }
@@ -427,25 +395,25 @@ impl RecallStore {
         check(&stop)?;
         self.session(&session)?;
         crate::cold_archive::ensure_thawed(&self.data, &self.owner, &session).await?;
-        let through = match &cut {
+        let cut = match cut {
             Some(cut) => {
                 if cut.session != session {
                     return Err(StoreError::EventConflict);
                 }
-                Some(cut.through_sequence)
+                cut
             }
-            None => None,
+            None => self.capture(session.clone(), None).await?,
         };
-        ensure_session_caught_up_through(&self.data, &self.owner, &session, through, Some(&stop))
+        if cut.through_sequence > 0 {
+            ensure_session_caught_up_through(
+                &self.data,
+                &self.owner,
+                &session,
+                Some(cut.through_sequence),
+                Some(&stop),
+            )
             .await?;
-        let cut = match cut {
-            Some(cut) => cut,
-            None => {
-                self.data
-                    .query(Capture(self.clone(), session.clone(), None))
-                    .await?
-            }
-        };
+        }
         crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
             self.data.query(ReadContext(
                 self.clone(),
@@ -536,7 +504,6 @@ pub(crate) struct SearchSnapshot {
 }
 pub(crate) enum SearchAttempt {
     Ready(Batch),
-    NeedsHistoryRepair(Vec<String>),
     NeedsCatchUp(SearchSnapshot),
 }
 struct TrySearch(RecallStore, SearchQuery, usize, usize, CancellationToken);
@@ -557,7 +524,7 @@ struct Search(
     CancellationToken,
 );
 impl Query for Search {
-    type Output = crate::session_history::snapshot::IndexedRead<SearchAttempt>;
+    type Output = crate::session_history::snapshot::IndexedRead<Batch>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         crate::session_history::snapshot::IndexedRead::from_result(query::search(c, self))
     }
@@ -608,10 +575,9 @@ enum CatchUpAttempt {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RebuildOutcome {
-    Rebuilt { history_repaired: bool },
+    Rebuilt,
     SkippedArchived,
     SkippedHealthy,
-    SkippedHistoryIncomplete,
 }
 
 struct CatchUpLoopResult {
@@ -635,7 +601,6 @@ pub(crate) async fn catch_up_session_batches(
     let mut history_repaired = false;
     let mut rebuilt = false;
     let mut healthy_retried = false;
-    let mut history_retried = false;
     loop {
         let status = catch_up_session_loop(data, owner, session, through, stop).await?;
         history_repaired |= status.history_repaired;
@@ -655,29 +620,9 @@ pub(crate) async fn catch_up_session_batches(
             .write(RebuildCatchUp(owner.clone(), session.to_owned()))
             .await?
         {
-            RebuildOutcome::Rebuilt {
-                history_repaired: repaired,
-            } => {
-                rebuilt = true;
-                history_repaired |= repaired;
-            }
+            RebuildOutcome::Rebuilt => rebuilt = true,
             RebuildOutcome::SkippedArchived => {
                 return Ok(CatchUpProgress { history_repaired });
-            }
-            RebuildOutcome::SkippedHistoryIncomplete => {
-                if history_retried {
-                    return Err(invalid(format!(
-                        "session history for {session} remained incomplete during Recall rebuild"
-                    )));
-                }
-                history_retried = true;
-                let repaired = data
-                    .write(RepairSessionHistory(owner.clone(), session.to_owned()))
-                    .await?;
-                history_repaired |= repaired;
-                if repaired {
-                    return Ok(CatchUpProgress { history_repaired });
-                }
             }
             RebuildOutcome::SkippedHealthy => {
                 if healthy_retried {
@@ -741,14 +686,6 @@ pub async fn ensure_session_caught_up_through(
 ) -> Result<(), StoreError> {
     if let Some(stop) = stop {
         check(stop)?;
-    }
-    let repair = data
-        .query(NeedsHistoryRepair(owner.clone(), session.to_owned()))
-        .await?;
-    if repair {
-        data.write(RepairSessionHistory(owner.clone(), session.to_owned()))
-            .await?;
-        return Ok(());
     }
     let needs = data
         .query(NeedsCatchUpSession(
@@ -814,56 +751,6 @@ impl Query for NeedsCatchUpSession {
     fn execute(self, c: &Connection) -> Result<bool, StoreError> {
         let owner = serde_json::to_string(&self.0)?;
         index::needs_catch_up_session(c, &owner, &self.1, self.2)
-    }
-}
-
-struct NeedsHistoryRepair(RunOwner, String);
-impl Query for NeedsHistoryRepair {
-    type Output = bool;
-    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
-        let owner = serde_json::to_string(&self.0)?;
-        index::needs_history_repair(c, &owner, &self.1)
-    }
-}
-
-struct RepairSessionHistory(RunOwner, String);
-impl Statement for RepairSessionHistory {
-    type Value = bool;
-    type Output = bool;
-    fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
-        let owner = serde_json::to_string(&self.0)?;
-        if crate::cold_archive::is_archived_sync(c, &owner, &self.1)? {
-            return Ok(Prepared {
-                value: false,
-                changed: false,
-                notification: Notification::NONE,
-            });
-        }
-        let repaired = crate::session_history::history_incomplete(c, &owner, &self.1)?
-            || crate::session_history::history_chain_corrupt(c, &owner, &self.1)?;
-        if repaired {
-            crate::session_history::rebuild_history_owner(c, &owner, &self.1)?;
-            index::rebuild_owner_session_repaired(c, &owner, &self.1)?;
-            index::reconcile_orphaned_catalog(c, &owner, &self.1)?;
-        }
-        Ok(Prepared {
-            value: repaired,
-            changed: repaired,
-            notification: if repaired {
-                Notification::METADATA.with_sessions([self.1.clone()])
-            } else {
-                Notification::NONE
-            },
-        })
-    }
-    fn committed(repaired: bool) -> bool {
-        repaired
-    }
-    fn isolated_rejection(e: &StoreError) -> bool {
-        matches!(
-            e,
-            StoreError::InvalidTransition(_) | StoreError::EventConflict | StoreError::Json(_)
-        )
     }
 }
 
@@ -1009,42 +896,18 @@ impl Statement for RebuildCatchUp {
             });
         }
         match index::session_state(c, &owner, &self.1)? {
-            index::SessionState::HistoryIncomplete => {
-                return Ok(Prepared {
-                    value: RebuildOutcome::SkippedHistoryIncomplete,
-                    changed: false,
-                    notification: Notification::NONE,
-                });
-            }
-            index::SessionState::Healthy | index::SessionState::Lagging => {
-                return Ok(Prepared {
-                    value: RebuildOutcome::SkippedHealthy,
-                    changed: false,
-                    notification: Notification::NONE,
-                });
-            }
-            index::SessionState::HistoryCorrupt => {
-                crate::session_history::rebuild_history_owner(c, &owner, &self.1)?;
-                index::rebuild_owner_session_repaired(c, &owner, &self.1)?;
-                index::reconcile_orphaned_catalog(c, &owner, &self.1)?;
-                return Ok(Prepared {
-                    value: RebuildOutcome::Rebuilt {
-                        history_repaired: true,
-                    },
-                    changed: true,
-                    notification: Notification::METADATA.with_sessions([self.1.clone()]),
-                });
-            }
+            index::SessionState::Healthy | index::SessionState::Lagging => Ok(Prepared {
+                value: RebuildOutcome::SkippedHealthy,
+                changed: false,
+                notification: Notification::NONE,
+            }),
             index::SessionState::Diverged => {
-                index::rebuild_owner_session_repaired(c, &owner, &self.1)?;
-                index::reconcile_orphaned_catalog(c, &owner, &self.1)?;
-                return Ok(Prepared {
-                    value: RebuildOutcome::Rebuilt {
-                        history_repaired: false,
-                    },
+                index::rebuild_owner_session(c, &owner, &self.1)?;
+                Ok(Prepared {
+                    value: RebuildOutcome::Rebuilt,
                     changed: true,
                     notification: Notification::METADATA.with_sessions([self.1.clone()]),
-                });
+                })
             }
         }
     }

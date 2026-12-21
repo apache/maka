@@ -46,9 +46,6 @@ impl Statement for Capture {
         }
         if let Some(guard) = &self.2 {
             guard.validate(c)?;
-        }
-        crate::recall::index::catch_up_session(c, &self.0.owner, &owner, &self.0.session)?;
-        if self.2.is_some() {
             super::super::fork::validate_current(c, &self.0, &self.1.cut)?;
         }
         let mut continuation = match &self.3 {
@@ -65,6 +62,7 @@ impl Statement for Capture {
             None => None,
         };
         super::super::sql::validate_cut(c, &self.0.owner, &self.0.session, &self.1.cut)?;
+        crate::recall::index::catch_up_session(c, &self.0.owner, &owner, &self.0.session)?;
         let mut builder = Builder::new(c, self.1.id);
         let mut admissions = std::collections::BTreeMap::new();
         {

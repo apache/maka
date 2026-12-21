@@ -30,14 +30,6 @@ pub(crate) const FORK_VALIDATE_BASELINE_SQL: &str = "SELECT sequence FROM agent_
 
 impl SessionHistory {
     pub async fn fork_cut(&self, position: ForkPosition) -> Result<HistoryCut, StoreError> {
-        crate::recall::ensure_session_caught_up_through(
-            &self.data,
-            &self.namespace.owner,
-            &self.namespace.session,
-            None,
-            None,
-        )
-        .await?;
         self.query_hot(ForkCut(self.namespace.clone(), position))
             .await
     }

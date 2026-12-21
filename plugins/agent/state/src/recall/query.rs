@@ -48,28 +48,6 @@ fn live_session_divergence_sql() -> String {
              )
            )
            OR (
-             NOT EXISTS(
-               SELECT 1 FROM agent_rooms room
-               WHERE room.owner=ns.owner AND room.session=ns.session
-             )
-             AND EXISTS(
-               SELECT 1 FROM agent_catalog_sessions c
-               WHERE c.owner=ns.owner AND c.session=ns.session
-                 AND (
-                   c.last_sequence <> COALESCE(
-                     (SELECT MAX(h.sequence) FROM agent_session_history h WHERE h.namespace_id=ns.id),
-                     0
-                   )
-                   OR (
-                     NOT EXISTS(SELECT 1 FROM agent_session_history h WHERE h.namespace_id=ns.id)
-                     AND c.terminal_sequence <> 0
-                   )
-                 )
-             )
-           )
-           OR {tail}
-           OR {missing_tail}
-           OR (
              NOT EXISTS(SELECT 1 FROM agent_session_history h WHERE h.namespace_id=ns.id)
              AND (
                rh.sequence IS NOT NULL
@@ -87,8 +65,6 @@ fn live_session_divergence_sql() -> String {
            )
          )",
         HISTORY_PREFIX_DIGEST = super::HISTORY_PREFIX_DIGEST_SQL,
-        tail = index::HISTORY_PROJECTION_DIVERGENCE_SQL,
-        missing_tail = index::HISTORY_MISSING_TAIL_SQL,
     )
 }
 static SEARCH_LAG_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -815,27 +791,6 @@ pub(super) fn try_search_or_capture(
         return Ok(SearchAttempt::NeedsCatchUp(snapshot));
     }
     let batch = search_inner(c, store, query, None, before, after, stop)?;
-    finish_search_attempt(c, &owner, batch)
-}
-
-fn finish_search_attempt(
-    c: &Connection,
-    owner: &str,
-    batch: Batch,
-) -> Result<SearchAttempt, crate::session_history::snapshot::IndexedReadError> {
-    let mut corrupt = Vec::new();
-    let mut checked = BTreeSet::new();
-    for hit in &batch.hits {
-        let session = hit.cut.session.as_str();
-        if checked.insert(session)
-            && crate::session_history::history_chain_corrupt(c, owner, session)?
-        {
-            corrupt.push(session.to_owned());
-        }
-    }
-    if !corrupt.is_empty() {
-        return Ok(SearchAttempt::NeedsHistoryRepair(corrupt));
-    }
     Ok(SearchAttempt::Ready(batch))
 }
 
@@ -906,11 +861,9 @@ fn retain_candidate(
 pub(super) fn search(
     c: &Connection,
     input: Search,
-) -> Result<SearchAttempt, crate::session_history::snapshot::IndexedReadError> {
+) -> Result<Batch, crate::session_history::snapshot::IndexedReadError> {
     let Search(store, query, fixed_cuts, before, after, stop) = input;
-    let owner = store.key()?;
-    let batch = search_inner(c, store, query, Some(fixed_cuts), before, after, stop)?;
-    finish_search_attempt(c, &owner, batch)
+    search_inner(c, store, query, Some(fixed_cuts), before, after, stop)
 }
 
 fn search_inner(

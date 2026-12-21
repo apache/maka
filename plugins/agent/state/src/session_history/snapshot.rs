@@ -135,6 +135,14 @@ impl SessionHistory {
         request: CaptureRequest,
         stop: tokio_util::sync::CancellationToken,
     ) -> Result<Snapshot, StoreError> {
+        crate::recall::ensure_session_caught_up_through(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+            Some(request.cut.through_sequence),
+            Some(&stop),
+        )
+        .await?;
         let manifest = self
             .data
             .write(capture::Capture(
@@ -179,6 +187,14 @@ impl SessionHistory {
         {
             return Err(invalid("continuation guard belongs to another source"));
         }
+        crate::recall::ensure_session_caught_up_through(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+            Some(request.cut.through_sequence),
+            Some(&stop),
+        )
+        .await?;
         let manifest = self
             .data
             .write(capture::Capture(

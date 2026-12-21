@@ -4185,8 +4185,6 @@ pub(super) fn rebuild(
         return Ok(());
     }
     if let Some(namespace) = crate::namespace::find_id(c, &owner, session)? {
-        crate::session_history::rebuild_history_owner(c, &owner, session)?;
-        reconcile_orphaned_catalog(c, &owner, session)?;
         rebuild_deferred_session(c, namespace.as_i64(), &owner, session, false)?;
     }
     Ok(())
@@ -4424,24 +4422,6 @@ pub(crate) fn rebuild_deferred_session(
         }
         c.execute(
             "DELETE FROM agent_recall_external_segments WHERE namespace_id=?",
-            [namespace],
-        )?;
-    }
-    if preserve_dialog {
-        c.execute(
-            "DELETE FROM agent_recall_meta WHERE ns_id=?1
-             AND NOT EXISTS(SELECT 1 FROM agent_recall_messages m WHERE m.id=agent_recall_meta.id)",
-            [namespace],
-        )?;
-        c.execute(
-            "DELETE FROM agent_recall_tool_stages WHERE namespace_id=?1
-             AND NOT EXISTS(SELECT 1 FROM agent_recall_messages m WHERE m.id=agent_recall_tool_stages.id)",
-            [namespace],
-        )?;
-    } else {
-        c.execute("DELETE FROM agent_recall_meta WHERE ns_id=?", [namespace])?;
-        c.execute(
-            "DELETE FROM agent_recall_tool_stages WHERE namespace_id=?",
             [namespace],
         )?;
     }
@@ -4721,33 +4701,10 @@ fn stale_empty_history_needs_repair(
     if session_has_recall_state(c, owner, session, ns_id)? {
         return Ok(true);
     }
-    if crate::session_history::session_has_facts(c, owner, session)? {
-        return Ok(true);
-    }
-    Ok(c.prepare_cached(
-        "SELECT EXISTS(
-           SELECT 1 FROM agent_catalog_sessions c
-           WHERE c.owner=?1 AND c.session=?2
-             AND (c.last_sequence<>0 OR c.terminal_sequence<>0)
-             AND NOT EXISTS(
-               SELECT 1 FROM agent_rooms room
-               WHERE room.owner=?1 AND room.session=?2
-             )
-         )",
-    )?
-    .query_row(params![owner, session], |r| r.get(0))?)
+    crate::session_history::session_has_facts(c, owner, session)
 }
 
 pub(crate) fn rebuild_owner_session(
-    c: &Connection,
-    owner: &str,
-    session: &str,
-) -> Result<(), StoreError> {
-    crate::session_history::rebuild_history_owner(c, owner, session)?;
-    rebuild_owner_session_repaired(c, owner, session)
-}
-
-pub(crate) fn rebuild_owner_session_repaired(
     c: &Connection,
     owner: &str,
     session: &str,
@@ -4756,87 +4713,6 @@ pub(crate) fn rebuild_owner_session_repaired(
         return Ok(());
     };
     rebuild_deferred_session(c, ns_id.as_i64(), owner, session, false)
-}
-
-pub(crate) fn reconcile_orphaned_catalog(
-    c: &Connection,
-    owner: &str,
-    session: &str,
-) -> Result<bool, StoreError> {
-    let cleared = c
-        .prepare_cached(
-            "UPDATE agent_catalog_sessions
-             SET last_sequence=0, terminal_sequence=0
-             WHERE owner=?1 AND session=?2
-               AND (last_sequence<>0 OR terminal_sequence<>0)
-               AND NOT EXISTS(
-                 SELECT 1 FROM agent_rooms room
-                 WHERE room.owner=?1 AND room.session=?2
-               )
-               AND NOT EXISTS(
-                 SELECT 1 FROM agent_session_history h
-                 JOIN agent_namespaces ns ON ns.id=h.namespace_id
-                 WHERE ns.owner=?1 AND ns.session=?2
-               )
-               AND NOT EXISTS(
-                 SELECT 1 FROM agent_facts f
-                 JOIN agent_run_specs sp ON sp.run=f.run
-                 WHERE sp.owner=?1 AND sp.session=?2
-               )",
-        )?
-        .execute(params![owner, session])?;
-    let changed = c
-        .prepare_cached(
-            "UPDATE agent_catalog_sessions
-             SET last_sequence=COALESCE(
-                   (SELECT MAX(h.sequence) FROM agent_session_history h
-                    JOIN agent_namespaces ns ON ns.id=h.namespace_id
-                    WHERE ns.owner=?1 AND ns.session=?2),
-                   0
-                 ),
-                 terminal_sequence=MAX(
-                   terminal_sequence,
-                   COALESCE(
-                     (SELECT MAX(h.sequence) FROM agent_session_history h
-                      JOIN agent_namespaces ns ON ns.id=h.namespace_id
-                      WHERE ns.owner=?1 AND ns.session=?2
-                        AND h.kind='run_terminated'
-                        AND NOT EXISTS(
-                          SELECT 1 FROM agent_session_history ha
-                          WHERE ha.namespace_id=h.namespace_id
-                            AND ha.run=h.run AND ha.historical=1
-                        )),
-                     0
-                   )
-                 )
-             WHERE owner=?1 AND session=?2
-               AND NOT EXISTS(
-                 SELECT 1 FROM agent_rooms room
-                 WHERE room.owner=?1 AND room.session=?2
-               )
-               AND (
-                 last_sequence <> COALESCE(
-                   (SELECT MAX(h.sequence) FROM agent_session_history h
-                    JOIN agent_namespaces ns ON ns.id=h.namespace_id
-                    WHERE ns.owner=?1 AND ns.session=?2),
-                   0
-                 )
-                 OR terminal_sequence < COALESCE(
-                   (SELECT MAX(h.sequence) FROM agent_session_history h
-                    JOIN agent_namespaces ns ON ns.id=h.namespace_id
-                    WHERE ns.owner=?1 AND ns.session=?2
-                      AND h.kind='run_terminated'
-                      AND NOT EXISTS(
-                        SELECT 1 FROM agent_session_history ha
-                        WHERE ha.namespace_id=h.namespace_id
-                          AND ha.run=h.run AND ha.historical=1
-                      )),
-                   0
-                 )
-               )",
-        )?
-        .execute(params![owner, session])?;
-    Ok(cleared > 0 || changed > 0)
 }
 
 fn resolve_stale_empty_history(
@@ -4851,9 +4727,8 @@ fn resolve_stale_empty_history(
     if crate::session_history::session_has_facts(c, owner, session)? {
         return Err(CatchUpDivergence::HistoryIncomplete.into());
     }
-    let catalog_changed = reconcile_orphaned_catalog(c, owner, session)?;
     if !session_has_recall_state(c, owner, session, ns_id)? {
-        return Ok(catalog_changed);
+        return Ok(false);
     }
     rebuild_owner_session(c, owner, session)?;
     Ok(true)
@@ -4909,34 +4784,6 @@ pub(crate) fn needs_catch_up_session(
     })
 }
 
-pub(crate) fn needs_history_repair(
-    c: &Connection,
-    owner: &str,
-    session: &str,
-) -> Result<bool, StoreError> {
-    if crate::cold_archive::is_archived_sync(c, owner, session)? {
-        return Ok(false);
-    }
-    crate::session_history::history_projection_corrupt(c, owner, session)
-}
-
-pub(crate) const HISTORY_MISSING_TAIL_SQL: &str = "EXISTS(
-  SELECT 1 FROM agent_facts f
-  JOIN agent_run_specs sp ON sp.run=f.run
-  WHERE sp.owner=ns.owner AND sp.session=ns.session
-    AND f.sequence > COALESCE(
-      (SELECT MAX(h.sequence) FROM agent_session_history h WHERE h.namespace_id=ns.id),
-      0
-    )
-)";
-
-pub(crate) const HISTORY_PROJECTION_DIVERGENCE_SQL: &str = "EXISTS(
-  SELECT 1 FROM agent_facts f
-  JOIN agent_run_specs sp ON sp.run=f.run
-  LEFT JOIN agent_session_history h ON h.sequence=f.sequence AND h.namespace_id=ns.id
-  WHERE sp.owner=ns.owner AND sp.session=ns.session AND h.sequence IS NULL
-)";
-
 pub(crate) fn owner_lagging_predicate() -> String {
     format!(
         "NOT EXISTS(SELECT 1 FROM agent_session_archives a WHERE a.namespace_id=ns.id)
@@ -4954,28 +4801,6 @@ pub(crate) fn owner_lagging_predicate() -> String {
              )
            )
            OR (
-             NOT EXISTS(
-               SELECT 1 FROM agent_rooms room
-               WHERE room.owner=ns.owner AND room.session=ns.session
-             )
-             AND EXISTS(
-               SELECT 1 FROM agent_catalog_sessions c
-               WHERE c.owner=ns.owner AND c.session=ns.session
-                 AND (
-                   c.last_sequence <> COALESCE(
-                     (SELECT MAX(h.sequence) FROM agent_session_history h WHERE h.namespace_id=ns.id),
-                     0
-                   )
-                   OR (
-                     NOT EXISTS(SELECT 1 FROM agent_session_history h WHERE h.namespace_id=ns.id)
-                     AND c.terminal_sequence <> 0
-                   )
-                 )
-             )
-           )
-           OR {}
-           OR {}
-           OR (
              NOT EXISTS(SELECT 1 FROM agent_session_history h WHERE h.namespace_id=ns.id)
              AND (
                rh.sequence IS NOT NULL
@@ -4992,9 +4817,7 @@ pub(crate) fn owner_lagging_predicate() -> String {
              )
            )
          )",
-        super::HISTORY_PREFIX_DIGEST_SQL,
-        HISTORY_PROJECTION_DIVERGENCE_SQL,
-        HISTORY_MISSING_TAIL_SQL
+        super::HISTORY_PREFIX_DIGEST_SQL
     )
 }
 
@@ -5024,34 +4847,11 @@ static OWNER_LAGGING_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-fn owner_history_chain_corrupt_session(
-    c: &Connection,
-    owner: &str,
-) -> Result<Option<String>, StoreError> {
-    let mut stmt = c.prepare_cached(
-        "SELECT ns.session FROM agent_namespaces ns
-         WHERE ns.owner=?1
-           AND EXISTS(SELECT 1 FROM agent_session_history h WHERE h.namespace_id=ns.id)
-         ORDER BY ns.id",
-    )?;
-    let mut rows = stmt.query([owner])?;
-    while let Some(row) = rows.next()? {
-        let session: String = row.get(0)?;
-        if crate::session_history::history_chain_corrupt(c, owner, &session)? {
-            return Ok(Some(session));
-        }
-    }
-    Ok(None)
-}
-
 pub(crate) fn needs_catch_up_owner(c: &Connection, owner: &str) -> Result<bool, StoreError> {
     let lagging: bool = c
         .prepare_cached(NEEDS_CATCH_UP_OWNER_SQL.as_str())?
         .query_row([owner], |r| r.get(0))?;
-    if lagging {
-        return Ok(true);
-    }
-    Ok(owner_history_chain_corrupt_session(c, owner)?.is_some())
+    Ok(lagging)
 }
 
 /// Bound per-transaction Recall catch-up work so a cold projection yields the
@@ -5102,8 +4902,6 @@ pub(crate) enum SessionState {
     Healthy,
     Lagging,
     Diverged,
-    HistoryIncomplete,
-    HistoryCorrupt,
 }
 
 pub(crate) fn session_state(
@@ -5115,12 +4913,6 @@ pub(crate) fn session_state(
         return Ok(SessionState::Healthy);
     };
     let archived = crate::cold_archive::is_archived_sync(c, owner, session)?;
-    if !archived && crate::session_history::history_incomplete(c, owner, session)? {
-        return Ok(SessionState::HistoryIncomplete);
-    }
-    if !archived && crate::session_history::history_chain_corrupt(c, owner, session)? {
-        return Ok(SessionState::HistoryCorrupt);
-    }
     let latest: Option<i64> = c
         .prepare_cached(NEEDS_CATCH_UP_LATEST_SQL)?
         .query_row([ns_id], |r| r.get(0))?;
@@ -5128,11 +4920,13 @@ pub(crate) fn session_state(
         if archived {
             return Ok(SessionState::Healthy);
         }
-        return Ok(if session_has_recall_state(c, owner, session, ns_id)? {
-            SessionState::Diverged
-        } else {
-            SessionState::Healthy
-        });
+        return Ok(
+            if stale_empty_history_needs_repair(c, owner, session, ns_id)? {
+                SessionState::Diverged
+            } else {
+                SessionState::Healthy
+            },
+        );
     };
     let head_row: Option<(i64, String)> = c
         .prepare_cached(
@@ -5250,10 +5044,6 @@ fn catch_up_session_inner(
         )?
         .query_row(params![owner, session], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    let mut previous_prefix = match &head_row {
-        Some((_, digest)) => digest.clone(),
-        None => crate::session_history::seed(expected_owner, session)?,
-    };
     let mut after = match head_row {
         Some((seq, digest)) => {
             if seq > latest || seq < 0 {
@@ -5264,12 +5054,9 @@ fn catch_up_session_inner(
                     "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=? AND sequence=?",
                 )?
                 .query_row(params![ns_id, seq], |r| {
-                    Ok(crate::session_history::decode_prefix_digest_value(
-                        r.get_ref(0)?,
-                    ))
+                    crate::session_history::read_prefix_digest(r, 0)
                 })
-                .optional()?
-                .flatten();
+                .optional()?;
             if expected_digest.as_deref() != Some(digest.as_str()) {
                 return Err(CatchUpDivergence::DigestMismatch.into());
             }
@@ -5295,9 +5082,9 @@ fn catch_up_session_inner(
     let mut any = false;
     let mut exhausted = false;
     loop {
-        let headers: Vec<(i64, i64, String, Vec<u8>, Option<String>)> = c
+        let headers: Vec<(i64, i64, String, Vec<u8>)> = c
             .prepare_cached(
-                "SELECT h.sequence, r.spec_content_id, b.content_sha256, maka_content_bytes(b.payload, b.encoding), h.prefix_digest
+                "SELECT h.sequence, r.spec_content_id, b.content_sha256, maka_content_bytes(b.payload, b.encoding)
                  FROM agent_session_history h
                  JOIN agent_facts f ON f.sequence = h.sequence
                  JOIN agent_run_specs r ON r.run = h.run
@@ -5307,27 +5094,15 @@ fn catch_up_session_inner(
                  LIMIT ?",
             )?
             .query_map(params![ns_id, after, stop_at, page_limit], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    crate::session_history::decode_prefix_digest_value(r.get_ref(4)?),
-                ))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<Result<_, _>>()?;
         if headers.is_empty() {
             exhausted = true;
             break;
         }
-        for (sequence, spec_id, digest, bytes, stored_prefix) in headers {
+        for (sequence, spec_id, digest, bytes) in headers {
             let seq_u64 = unsigned(sequence)?;
-            let Some(stored_prefix) = stored_prefix else {
-                return Err(CatchUpDivergence::HistoryIncomplete.into());
-            };
-            if crate::session_history::chain(&previous_prefix, seq_u64, &digest)? != stored_prefix {
-                return Err(CatchUpDivergence::HistoryIncomplete.into());
-            }
             if cached_spec.as_ref().is_none_or(|(id, _)| *id != spec_id) {
                 let spec_bytes: Vec<u8> = c
                     .prepare_cached(
@@ -5364,7 +5139,6 @@ fn catch_up_session_inner(
                 &mut pending_fts,
             )?;
             after = sequence;
-            previous_prefix = stored_prefix;
             any = true;
         }
         if batch_limit.is_some() {
@@ -5392,39 +5166,24 @@ pub(crate) fn catch_up_session(
         return Ok(false);
     }
     if crate::session_history::repair_history(c, expected_owner, session)? {
-        rebuild_owner_session_repaired(c, owner, session)?;
-        reconcile_orphaned_catalog(c, owner, session)?;
+        rebuild_owner_session(c, owner, session)?;
         return Ok(true);
     }
     match catch_up_session_inner(c, expected_owner, owner, session, None, None) {
-        Ok(step) => {
-            if crate::session_history::history_incomplete(c, owner, session)? {
-                let repaired =
-                    crate::session_history::repair_history_incomplete(c, expected_owner, session)?;
-                if repaired {
-                    rebuild_owner_session_repaired(c, owner, session)?;
-                    reconcile_orphaned_catalog(c, owner, session)?;
-                    return Ok(true);
-                }
-            }
-            if crate::session_history::history_chain_corrupt(c, owner, session)? {
-                crate::session_history::rebuild_history_owner(c, owner, session)?;
-                rebuild_owner_session_repaired(c, owner, session)?;
-                reconcile_orphaned_catalog(c, owner, session)?;
-                return Ok(true);
-            }
-            let catalog_changed = reconcile_orphaned_catalog(c, owner, session)?;
-            Ok(step.changed || catalog_changed)
-        }
+        Ok(step) => Ok(step.changed),
         Err(CatchUpError::Diverged(CatchUpDivergence::HistoryIncomplete)) => {
+            if crate::cold_archive::is_archived_sync(c, owner, session)? {
+                return Ok(false);
+            }
             crate::session_history::rebuild_history_owner(c, owner, session)?;
-            rebuild_owner_session_repaired(c, owner, session)?;
-            reconcile_orphaned_catalog(c, owner, session)?;
+            rebuild_owner_session(c, owner, session)?;
             Ok(true)
         }
         Err(CatchUpError::Diverged(_)) => {
+            if crate::cold_archive::is_archived_sync(c, owner, session)? {
+                return Ok(false);
+            }
             rebuild_owner_session(c, owner, session)?;
-            reconcile_orphaned_catalog(c, owner, session)?;
             Ok(true)
         }
         Err(error) => Err(error.into_store()),
@@ -5457,7 +5216,7 @@ pub(crate) fn catch_up_session_step(
             changed_session: changed.then(|| session.to_owned()),
         });
     }
-    let step = match catch_up_session_inner(
+    match catch_up_session_inner(
         c,
         expected_owner,
         owner,
@@ -5465,59 +5224,19 @@ pub(crate) fn catch_up_session_step(
         through,
         Some(CATCH_UP_BATCH_LIMIT),
     ) {
-        Ok(step) => step,
+        Ok(step) => Ok(step),
         Err(CatchUpError::Diverged(CatchUpDivergence::HistoryIncomplete)) => {
             crate::session_history::rebuild_history_owner(c, owner, session)?;
-            rebuild_owner_session_repaired(c, owner, session)?;
-            reconcile_orphaned_catalog(c, owner, session)?;
-            return Ok(CatchUpStep {
+            rebuild_owner_session(c, owner, session)?;
+            Ok(CatchUpStep {
                 changed: true,
                 has_more: false,
                 history_repaired: true,
                 changed_session: Some(session.to_owned()),
-            });
+            })
         }
-        Err(error) => return Err(error),
-    };
-    if step.has_more || step.history_repaired {
-        return Ok(step);
+        Err(error) => Err(error),
     }
-    if crate::session_history::history_incomplete(c, owner, session)? {
-        let repaired =
-            crate::session_history::repair_history_incomplete(c, expected_owner, session)?;
-        if repaired {
-            rebuild_owner_session_repaired(c, owner, session)?;
-            reconcile_orphaned_catalog(c, owner, session)?;
-            return Ok(CatchUpStep {
-                changed: true,
-                has_more: false,
-                history_repaired: true,
-                changed_session: Some(session.to_owned()),
-            });
-        }
-    }
-    if crate::session_history::history_chain_corrupt(c, owner, session)? {
-        crate::session_history::rebuild_history_owner(c, owner, session)?;
-        rebuild_owner_session_repaired(c, owner, session)?;
-        reconcile_orphaned_catalog(c, owner, session)?;
-        return Ok(CatchUpStep {
-            changed: true,
-            has_more: false,
-            history_repaired: true,
-            changed_session: Some(session.to_owned()),
-        });
-    }
-    let catalog_changed = reconcile_orphaned_catalog(c, owner, session)?;
-    Ok(CatchUpStep {
-        changed: step.changed || catalog_changed,
-        has_more: step.has_more,
-        history_repaired: step.history_repaired,
-        changed_session: if catalog_changed {
-            Some(session.to_owned())
-        } else {
-            step.changed_session
-        },
-    })
 }
 
 /// Project at most one bounded batch for the first lagging or diverged session under `expected_owner`.
@@ -5530,32 +5249,19 @@ pub(crate) fn catch_up_owner_step(
         .prepare_cached(OWNER_LAGGING_SESSION_SQL.as_str())?
         .query_map([&owner], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
-    if sessions.is_empty() {
-        let Some(session) = owner_history_chain_corrupt_session(c, &owner)? else {
-            return Ok(CatchUpStep {
-                changed: false,
-                has_more: false,
-                history_repaired: false,
-                changed_session: None,
-            });
-        };
-        crate::session_history::rebuild_history_owner(c, &owner, &session)?;
-        rebuild_owner_session_repaired(c, &owner, &session)?;
-        reconcile_orphaned_catalog(c, &owner, &session)?;
-        let has_more = owner_history_chain_corrupt_session(c, &owner)?.is_some();
+    let Some(first) = sessions.first() else {
         return Ok(CatchUpStep {
-            changed: true,
-            has_more,
-            history_repaired: true,
-            changed_session: Some(session),
+            changed: false,
+            has_more: false,
+            history_repaired: false,
+            changed_session: None,
         });
-    }
+    };
     let step_for = |session: &str| -> Result<CatchUpStep, StoreError> {
         match catch_up_session_step(c, expected_owner, &owner, session, None) {
             Ok(step) => Ok(step),
             Err(CatchUpError::Diverged(_)) => {
                 rebuild_owner_session(c, &owner, session)?;
-                reconcile_orphaned_catalog(c, &owner, session)?;
                 Ok(CatchUpStep {
                     changed: true,
                     has_more: false,
@@ -5566,7 +5272,7 @@ pub(crate) fn catch_up_owner_step(
             Err(error) => Err(error.into_store()),
         }
     };
-    let mut step = step_for(&sessions[0])?;
+    let mut step = step_for(first)?;
     if sessions.len() > 1 {
         if step.changed {
             step.has_more = true;
