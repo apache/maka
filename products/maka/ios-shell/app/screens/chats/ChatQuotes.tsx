@@ -59,6 +59,7 @@ import { createTextCopy } from '../../copyText';
 import { motion, spacing, type } from '../../theme/tokens';
 import { Button, glassContentPressStyle, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
 import { AttachmentMenu } from './AttachmentStrip';
+import type { SentQuote } from './quoteSelection';
 import { chatDrag } from './chatDrag';
 import { isFinalBody, type ReplyShare } from './replyShare';
 
@@ -542,12 +543,26 @@ export function ReplyActions(props: {
   );
 }
 
-export function HistoryQuotes(props: { quotes: NonNullable<AgentHistoryChunk['quotes']> }) {
+export function HistoryQuotes(props: {
+  quotes: SentQuote[];
+  onLocate?: (quote: SentQuote) => void;
+}) {
+  const canLocate = (entry: SentQuote) =>
+    !!(props.onLocate && (entry.sourceMessageId || entry.sourceTurnId));
   return (
     <Each of={props.quotes}>
       {(entry) => (
         <View
+          role={canLocate(entry()) ? 'button' : undefined}
+          accessibilityLabel={
+            canLocate(entry())
+              ? tr('Show original: {text}', { text: entry().text.slice(0, 80) })
+              : undefined
+          }
+          onPress={canLocate(entry()) ? () => props.onLocate?.(entry()) : undefined}
+          class={canLocate(entry()) ? 'active:opacity-70' : ''}
           style={{
+            minHeight: canLocate(entry()) ? 44 : undefined,
             paddingLeft: 8,
             paddingVertical: 2,
             gap: 2,

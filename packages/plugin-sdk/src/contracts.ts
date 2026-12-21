@@ -21741,6 +21741,15 @@ export const contracts: {
                   'Display preview only; the original input retains complete text and provenance.',
                 type: 'object',
                 properties: {
+                  sourceMessageId: {
+                    type: ['string', 'null'],
+                  },
+                  sourceTurnId: {
+                    type: ['string', 'null'],
+                  },
+                  sourceSessionId: {
+                    type: ['string', 'null'],
+                  },
                   text: {
                     type: 'string',
                   },
@@ -32683,6 +32692,15 @@ export const contracts: {
                   'Display preview only; the original input retains complete text and provenance.',
                 type: 'object',
                 properties: {
+                  sourceMessageId: {
+                    type: ['string', 'null'],
+                  },
+                  sourceTurnId: {
+                    type: ['string', 'null'],
+                  },
+                  sourceSessionId: {
+                    type: ['string', 'null'],
+                  },
                   text: {
                     type: 'string',
                   },

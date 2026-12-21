@@ -185,6 +185,8 @@ import {
   replyAnchor,
   replyQuoteRows,
   rowAnchor,
+  sentQuoteSource,
+  type SentQuote,
 } from './quoteSelection';
 import { dedupePromptHistory } from '../../../../workbench/app/promptHistory';
 import {
@@ -1646,8 +1648,9 @@ export function ChatScreen(
     clearSections();
   });
 
+  type SentTarget = { quote: SentQuote; from: AgentHistoryChunk };
   type QuoteJump =
-    | { kind: 'seeking'; anchor: SideAnchor; generation: number | undefined }
+    | { kind: 'seeking'; anchor?: SideAnchor; generation: number | undefined }
     | { kind: 'position'; key: string; offset: number; fromEnd: boolean };
   const quoteJump = signal<QuoteJump | null>(null);
   const cancelJump = () => quoteJump.set(null);
@@ -2277,7 +2280,10 @@ export function ChatScreen(
     });
     return true;
   };
-  const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
+  const AgentTranscriptItem = (props: {
+    turn: DisplayTurn;
+    onLocate: (target: SentTarget) => void;
+  }) => {
     const key = props.turn.key;
     const candidate = computed(() => selection.candidate(props.turn));
     let mounted = true;
@@ -2348,6 +2354,7 @@ export function ChatScreen(
             onReply={() => actions.quoteReply(appendQuote)}
           >
             <AgentMessage
+              onLocate={props.onLocate}
               drag={drag}
               actions={actions}
               hasReply={hasReply()}
@@ -2361,6 +2368,7 @@ export function ChatScreen(
     );
   };
   const AgentMessage = (props: {
+    onLocate: (target: SentTarget) => void;
     drag: (view: ViewRef) => void;
     actions: ReturnType<typeof createReplyActions>;
     hasReply: boolean;
@@ -2459,7 +2467,14 @@ export function ChatScreen(
               : undefined
           }
         >
-          <HistoryQuotes quotes={props.turn.quotes ?? []} />
+          <HistoryQuotes
+            quotes={props.turn.quotes ?? []}
+            onLocate={
+              selection.active()
+                ? undefined
+                : (quote) => props.onLocate({ quote, from: props.turn.first })
+            }
+          />
           <Each of={props.turn.bodies} key={(row) => row.key}>
             {(row) => (
               <UserMessageBody
@@ -3016,7 +3031,16 @@ export function ChatScreen(
       if (index < 0 || !props.active()) return;
       jumpToIndex(index, !replace && !reduceMotion());
     };
-    cleanup(cancelJump);
+    const highlighted = signal<string>();
+    let highlightTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearHighlight = () => {
+      clearTimeout(highlightTimer);
+      highlighted.set(undefined);
+    };
+    cleanup(() => {
+      cancelJump();
+      clearHighlight();
+    });
     effect(() => {
       const jump = quoteJump();
       if (!jump) return;
@@ -3024,21 +3048,35 @@ export function ChatScreen(
         !props.active() ||
         (jump.kind === 'seeking' &&
           (generation() !== jump.generation ||
-            !quotes().some(({ anchor }) => anchor === jump.anchor)))
+            (jump.anchor && !quotes().some(({ anchor }) => anchor === jump.anchor))))
       )
         cancelJump();
     });
-    const locateQuote = async (anchor: SideAnchor) => {
+    const locateQuote = async (target: SideAnchor | SentTarget) => {
       const list = transcriptRef();
       if (!props.active() || !list || quoteJump()?.kind === 'seeking') return;
+      const unavailable = () => showToast(tr('Source unavailable'));
+      const anchor = 'position' in target ? target : undefined;
+      let matches: (row: AgentHistoryChunk) => boolean;
+      if ('quote' in target) {
+        const source = sentQuoteSource(target.quote, sessionId);
+        if (!source) return unavailable();
+        matches = (row) => source(row) && compareHistoryRows(row, target.from) < 0;
+      } else {
+        const address = historyAddressKey(target.position);
+        matches = (row) =>
+          row.offset === 0 &&
+          compareHistoryRows(row, target) === 0 &&
+          historyAddressKey(row.position) === address;
+      }
       closeSearch();
+      clearHighlight();
       const pending = { kind: 'seeking', anchor, generation: generation() } as const;
       const current = () =>
         quoteJump() === pending &&
         generation() === pending.generation &&
         props.active() &&
         transcriptRef() === list;
-      const unavailable = () => showToast(tr('Source unavailable'));
       const keepOrigin = !!sectionOrigin() || showLatest();
       pagingDrag = undefined;
       composerSheet.set(null);
@@ -3058,11 +3096,16 @@ export function ChatScreen(
             ? headSize.height
             : undefined;
         const reached = (row: AgentHistoryChunk) => {
+          if (!anchor) return matches(row);
           const order = compareHistoryRows(row, anchor);
           return order < 0 || (order === 0 && row.offset === 0);
         };
         const head = ctrl.chunks()[0];
-        if (head && hasMoreBefore() && !reached(head)) {
+        const findSource = () =>
+          turns().findLastIndex((turn) => turn.bodies.some(({ first }) => matches(first)));
+        let index = findSource();
+        if (index < 0 && head && hasMoreBefore() && !reached(head)) {
+          if (ctrl.loadingEarlier() || ctrl.loading()) return unavailable();
           const loaded = await ctrl.loadEarlier(ctrl.earlierFailed(), {
             seek: { reached, current },
           });
@@ -3070,18 +3113,12 @@ export function ChatScreen(
           const ready = await list.measureScrollPosition();
           if (!current()) return;
           if (!ready) return unavailable();
+          index = findSource();
         }
-        const address = historyAddressKey(anchor.position);
-        const index = turns().findIndex((turn) =>
-          turn.bodies.some(
-            ({ first }) =>
-              first.offset === 0 &&
-              compareHistoryRows(first, anchor) === 0 &&
-              historyAddressKey(first.position) === address,
-          ),
-        );
         if (index < 0) return unavailable();
         list.scrollToIndex({ index, viewOffset: transcriptTop(), animated: !reduceMotion() });
+        highlighted.set(turns()[index].key);
+        highlightTimer = setTimeout(clearHighlight, 1800);
         // Let onScroll detach when the jump actually moves away from the tail.
         if (!origin || !position) return;
         const fromEnd = headHeight !== undefined;
@@ -3098,6 +3135,7 @@ export function ChatScreen(
       }
     };
     const returnFromQuote = () => {
+      clearHighlight();
       const jump = quoteJump();
       cancelJump();
       if (!jump || jump.kind === 'seeking') return;
@@ -3861,10 +3899,14 @@ export function ChatScreen(
             <Each of={[item()]} key={(row) => row.key}>
               {(row) => (
                 <View>
-                  <If when={searchHit()?.rowKey === row().key}>
+                  <If when={searchHit()?.rowKey === row().key || highlighted() === row().key}>
                     <View
                       accessible
-                      accessibilityLabel={matchLabel(searchHit(), hasMoreBefore())}
+                      accessibilityLabel={
+                        searchHit()?.rowKey === row().key
+                          ? matchLabel(searchHit(), hasMoreBefore())
+                          : tr('Original message')
+                      }
                       accessibilityState={{ selected: true }}
                       style={{
                         pointerEvents: 'none',
@@ -3885,7 +3927,9 @@ export function ChatScreen(
                     else={
                       <If
                         when={(row() as DisplayTurn).goalObjective !== undefined}
-                        else={<AgentTranscriptItem turn={row() as DisplayTurn} />}
+                        else={
+                          <AgentTranscriptItem turn={row() as DisplayTurn} onLocate={locateQuote} />
+                        }
                       >
                         <GoalContinuation objective={(row() as DisplayTurn).goalObjective!} />
                       </If>

@@ -24,6 +24,7 @@ import {
   foldedReplySegment,
   lastAnchoredRow,
   replyQuoteRows,
+  sentQuoteSource,
 } from '../app/screens/chats/quoteSelection.ts';
 import type { HistoryRow } from '../app/state/chat';
 
@@ -73,4 +74,29 @@ test('multi-reply quotes keep prose in order while side questions use the last a
   assert.equal(lastAnchoredRow(bodies), last);
   assert.equal(lastAnchoredRow([citation, live]), undefined);
   assert.equal(replyQuoteRows([first], bodies, field), undefined);
+});
+
+test('sent quotes seek the original body, not a fragment, duplicate excerpt or sibling in its turn', () => {
+  const quote = { text: 'repeat', truncated: false, sourceMessageId: 'm', sourceTurnId: 't' };
+  const source = sentQuoteSource(quote, 'chat');
+  assert.ok(source);
+  const prompt = { ...row('m', 'user', 'repeat').first, messageId: 'm', turnId: 't', offset: 0 };
+  const reply = { ...prompt, role: 'assistant' as const, messageId: 'reply' };
+  assert.equal(source(prompt), true);
+  assert.equal(source(reply), false);
+  assert.equal(source({ ...prompt, turnId: 'other' }), false);
+  assert.equal(source({ ...prompt, offset: 42 }), false);
+  const combined = sentQuoteSource({ ...quote, sourceMessageId: undefined }, 'chat');
+  assert.ok(combined);
+  assert.equal(combined(prompt), false);
+  assert.equal(combined({ ...reply, field: 'thinking' }), false);
+  assert.equal(combined(reply), true);
+});
+
+test('foreign or unaddressed quotes cannot initiate a local history seek', () => {
+  const preview = { text: 'same', truncated: false };
+  assert.equal(sentQuoteSource(preview, 'chat'), undefined);
+  const quote = { ...preview, sourceSessionId: 'elsewhere', sourceMessageId: 'm' };
+  assert.equal(sentQuoteSource(quote, 'chat'), undefined);
+  assert.ok(sentQuoteSource(quote, 'elsewhere'));
 });
