@@ -358,7 +358,9 @@ pub(in crate::deployment) async fn execute(
 ) -> Result<(), HostError> {
     let mut command = tokio::process::Command::new(executable);
     crate::operation::check()?;
-    let remaining = crate::operation::remaining(std::time::Duration::from_secs(900));
+    let remaining = crate::operation::remaining(std::time::Duration::from_millis(
+        crate::operation::MAX_TIMEOUT_MS,
+    ));
     command
         .args(args)
         .args(["--timeout-ms", &remaining.as_millis().max(1).to_string()])

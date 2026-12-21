@@ -21,7 +21,7 @@ use clap::{Args, Parser, Subcommand};
 use maka_host_runtime::HostError;
 use std::{future::Future, path::PathBuf, pin::Pin, process::ExitCode};
 
-use crate::{candidate, code, serve};
+use crate::{candidate, code, operation::MAX_TIMEOUT_MS, serve};
 
 #[derive(Parser)]
 #[command(name = "maka", version, about = "Maka")]
@@ -29,7 +29,7 @@ pub(super) struct Cli {
     #[command(flatten)]
     terminal: Option<crate::terminal_args::Args>,
     /// Total observation budget for a finite Host operation, including cleanup.
-    #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..=600_000))]
+    #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT_MS))]
     timeout_ms: Option<u64>,
     #[arg(long, hide = true)]
     operation_worker: bool,
@@ -218,7 +218,7 @@ impl Cli {
         if finite {
             let default = match &self.command {
                 Some(Command::Host(HostCommand::Status(_) | HostCommand::Logs(_))) => 15_000,
-                Some(Command::Host(HostCommand::AutoUpdate(_))) => 900_000,
+                Some(Command::Host(HostCommand::AutoUpdate(_))) => MAX_TIMEOUT_MS,
                 _ => 180_000,
             };
             let timeout = std::time::Duration::from_millis(self.timeout_ms.unwrap_or(default));
