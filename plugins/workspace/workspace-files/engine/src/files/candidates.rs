@@ -89,10 +89,12 @@ impl Directory {
         let target = self.anchors.last().expect("target anchor");
         let mut rules = [const { Vec::new() }; 4];
         for anchor in &self.anchors[..self.anchors.len() - 1] {
-            let relative = anchor
-                .path
-                .strip_prefix(&self.anchors[0].path)
-                .map_err(|_| error("files_changed"))?;
+            let relative = crate::scoped::relative_to_captured(
+                &anchor.path,
+                &self.anchors[0].path,
+                &self.anchors[0].directory,
+            )
+            .ok_or_else(|| error("files_changed"))?;
             load_directory_rules(&mut rules, &anchor.directory, relative, cancel)?;
         }
         let hidden = query.starts_with('.');
@@ -291,10 +293,12 @@ impl Directory {
         )];
         let mut rules = [const { Vec::new() }; 4];
         for anchor in &self.anchors[..self.anchors.len() - 1] {
-            let relative = anchor
-                .path
-                .strip_prefix(&self.anchors[0].path)
-                .map_err(|_| error("files_changed"))?;
+            let relative = crate::scoped::relative_to_captured(
+                &anchor.path,
+                &self.anchors[0].path,
+                &self.anchors[0].directory,
+            )
+            .ok_or_else(|| error("files_changed"))?;
             load_directory_rules(&mut rules, &anchor.directory, relative, cancel)?;
         }
         while let Some(work) = pending.pop() {

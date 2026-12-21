@@ -62,6 +62,7 @@
   "Base URL": "Базовый URL",
   "Bearer token": "Токен Bearer",
   "Bindings": "Привязки",
+  "Bot workspace is unavailable. Check your home folder or restart Bot, then retry.": "Рабочая область Bot недоступна. Проверьте домашнюю папку или перезапустите Bot и повторите попытку.",
   "Bring to Main Draft": "Добавить в черновик основного чата",
   "Browser profile: {browser} · {generation}": "Профиль браузера: {browser} · {generation}",
   "Bundled skills": "Встроенные навыки",
@@ -962,5 +963,10 @@
   "No available projects": "Нет доступных проектов",
   "Maka Bot can’t be edited in bulk.": "Массовое редактирование недоступно для Maka Bot.",
   "Already in this project: {count}": "Уже в этом проекте: {count}",
-  "The project directory is unavailable.": "Каталог проекта недоступен."
+  "The project directory is unavailable.": "Каталог проекта недоступен.",
+  "Notifications are off in Settings.": "Уведомления отключены в настройках.",
+  "Notifications": "Уведомления",
+  "Turn completed": "Ход завершён",
+  "Turn failed": "Сбой хода",
+  "You may not receive notifications when Maka is in the background or disconnected.": "Если Maka работает в фоновом режиме или соединение прервано, уведомления могут не приходить."
 }

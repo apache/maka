@@ -17,22 +17,23 @@
  * under the License.
  */
 
-import type { Copy } from './types';
 import { incubatorDisclaimer } from './en';
+import type { Copy } from './types';
 
 export const zhCN: Copy = {
   locale: 'zh-CN',
   langLabel: '中文',
   siteName: 'Apache Maka (Incubating)',
-  positioning: 'Apache Maka (Incubating) 是一个高性能 Agent 工作台，完整记录它做过的每一件事。',
+  positioning:
+    'Apache Maka (Incubating) 是一个本地优先的原生 AI Agent 工作台，一套 Rust + NSH 引擎驱动桌面端（零 Electron）、iOS、终端与 Web。',
   theme: {
     toDark: '切换到深色模式',
     toLight: '切换到浅色模式',
   },
   sceneAlt:
-    '一轮交互的运行时事件：模型说、执行命令、请求权限、你批准了、拿到结果、编辑文件、本轮结束。',
+    'Apache Maka 原生桌面工作台暗色实机界面，展示左侧项目会话栏、真实工具执行结果、性能对比表格与底部模型控制台。',
   nav: {
-    docs: '文档',
+    features: '核心能力',
     downloads: '下载',
     community: '社区',
     security: '安全',
@@ -41,91 +42,101 @@ export const zhCN: Copy = {
     menu: '菜单',
   },
   hero: {
-    headline: ['一个高性能的 Agent 工作台，', '并完整记录', '它做过的每一件事。'],
-    lede: '原生 Rust CLI 和 TUI，通过公共插件能力运行任务，将模型交互和工具效果保存为可恢复的执行事实。',
-    nightly: 'CLI 分发',
-    source: '从源码构建',
-    fine: '原生预览包不是 ASF release',
-    architecture: '阅读架构文档',
+    eyebrow: 'Apache 孵化器项目 · 本地优先 · 零 Electron',
+    headline: ['原生 AI Agent 工作台，', '全端就绪，随时接管。'],
+    lede: '同一套本地优先 Rust + NSH 引擎，原生驱动 macOS、Windows、Linux 桌面端（零 Electron）、iOS、终端图形界面与自托管 Web。',
+    download: '获取 Maka',
+    github: 'GitHub',
+    fine: 'Apache-2.0 开源协议 · 官方签名源码包与全平台原生便利安装包',
+    workbenchAlt:
+      'Apache Maka 原生桌面端暗色实机截图：左侧项目会话与 Maka Bot 导航，主区域展示带工具执行和延迟对比表的真实对话，底部集成模型切换栏。',
+    platforms: ['macOS', 'Windows', 'Linux', 'iOS', '终端图形工作台', '自托管 Web'],
+    stageCaption: '截取自原生 macOS 桌面工作台实机运行画面（零 Electron）',
   },
-  scene: {
-    events: [
-      {
-        tone: 'mut',
-        name: 'Text',
-        label: '模型说',
-        detail: '「我重新跑一下失败的测试。」',
-      },
-      {
-        tone: '',
-        name: 'FunctionCall',
-        label: '执行命令',
-        detail: 'Shell · just test',
-      },
-      {
-        tone: 'warn',
-        name: 'permissionRequest',
-        label: '请求权限',
-        detail: '超出沙箱',
-      },
-      {
-        tone: 'ok',
-        name: 'permissionDecision',
-        label: '你批准了',
-        detail: '已写进日志',
-      },
-      {
-        tone: '',
-        name: 'FunctionResponse',
-        label: '拿到结果',
-        detail: 'exit 1 · 裁剪展示，全量保留',
-      },
-      {
-        tone: 'dim',
-        name: 'FunctionCall',
-        label: '编辑文件',
-        detail: 'resume.rs',
-      },
-      {
-        tone: 'dim ok',
-        name: 'endInvocation',
-        label: '本轮结束',
-        detail: '运行完成',
-      },
-    ],
-    highWater: '到这里已确认',
-    caption: '一轮交互 · 7 条运行时事件 · 只追加写入',
-    formula: 'State(t) = Project(Log[0…t])',
-  },
-  host: {
-    h3: '只有一个运行时宿主',
-    p: 'CLI、TUI 和插件共享同一个执行与权限边界。',
-    more: '了解运行时宿主如何工作',
-    clients: ['CLI / TUI', '插件'],
-    core: 'Runtime Host',
-    coreSmall: '掌控执行',
-  },
-  log: {
-    h3: '日志即运行时',
-    p: '每条消息、每次工具调用、每个权限决定和每次终止，都是一条只追加写入的运行时事件（RuntimeEvent）。界面、下一轮 prompt 和崩溃恢复都从这份日志推导出来，日志之外没有第二份权威副本。',
-    more: 'Log Is the Runtime',
+  capabilities: {
+    eyebrow: '产品能力',
+    h2: '为真实工作而生，不止于聊天窗口。',
+    lede: '把常驻 Agent、多方协作房间、手机 IM 频道与日常工作台融为一体，本地运行、原生流畅、随时接续。',
+    native: {
+      eyebrow: '01 · 全端原生，零 Electron',
+      h3: '一套原生引擎，覆盖你的每一块屏幕。',
+      p: '原生 Rust + NSH 引擎同时驱动 macOS / Windows / Linux 桌面端、iOS、终端图形工作台与自托管 Web。关掉窗口，后台任务照常执行，重开瞬间接续。',
+      surfaces: [
+        { name: 'macOS 桌面端', detail: '原生 Metal 渲染' },
+        { name: 'Windows / Linux', detail: '原生 GPU 壳' },
+        { name: 'iOS 客户端', detail: '随时随地掌控' },
+        { name: '终端工作台', detail: '像素图形 + TUI' },
+        { name: '自托管 Web', detail: '浏览器直连' },
+        { name: '后台常驻 Host', detail: '关窗不中断' },
+      ],
+      status: '关闭桌面窗口后，正在执行的 Agent 任务依然在后台持续完成。',
+    },
+    bot: {
+      eyebrow: '02 · 个人 Bot 与 6 大 IM 频道',
+      h3: '你的常驻 Maka Bot，手机上直接派活。',
+      p: '把长期目标（Goals）、定时任务与主动巡检交给 Maka Bot。需要你拍板的事项汇总到「待你处理」队列，并无缝打通 6 大主流 IM 频道。',
+      channels: ['微信', '飞书', '钉钉', 'Slack', 'Discord', 'Telegram'],
+      pillars: ['待你处理队列', '主动发现', '长期 Goals', '定时自动化'],
+    },
+    rooms: {
+      eyebrow: '03 · 多方协作 Rooms 与并行隔离 Worker',
+      h3: '房间里群策群力，后台并行开干。',
+      p: '在多方协作 Room 中让人与多个 Agent 通过 @ 提及、引用与置顶高效协同；复杂任务直接派发给隔离 Git Worktree 中的并行 Worker 与可复用 Roles。',
+      highlights: [
+        {
+          title: '多方协作 Room',
+          detail: '人 + 多 Agent 同屏协作，原生支持 @ 提及、消息引用、置顶与分工。',
+        },
+        {
+          title: '并行隔离 Git Worktree',
+          detail: '多个编码 Worker 在独立分支与工作树并发推进，互不干扰、不弄脏主工作区。',
+        },
+        {
+          title: '可复用 Agent Roles',
+          detail: '将模型、工具集与权限边界沉淀为角色模板，随时一键拉起评审、调研或执行助手。',
+        },
+      ],
+      imageAlt:
+        'Apache Maka 桌面工作台实机截图，展示 Parallel worktree audit 会话与顶部展开的 3 个并行子 Agent 列表。',
+    },
+    ecosystem: {
+      eyebrow: '04 · 任意模型、任意编码 Agent、真实动手',
+      h3: '开放生态，真正能操作电脑与浏览器。',
+      p: '支持 70+ 模型 Provider，原生调度 Claude Code、Codex 与 Antigravity；全面兼容 MCP 与双向 ACP，具备浏览器连接器与 macOS 桌面操作能力，并由 OS 级沙箱守护边界。',
+      groups: [
+        { label: '模型与编码 Agent', items: ['70+ 模型 Provider', 'Claude Code', 'Codex', 'Antigravity'] },
+        { label: '开放协议', items: ['MCP 工具生态', '双向 ACP 协议'] },
+        { label: '真实执行与安全', items: ['Browser Connector', 'macOS 桌面控制', 'OS 级沙箱隔离'] },
+      ],
+    },
+    workspace: {
+      eyebrow: '05 · 内置日常工作台与多机互联 Fleet',
+      h3: '对话之外，顺手搞定每一天的工作。',
+      p: '内置 Notes 笔记、Quick Tools 快捷工具与 Generative UI 交互式卡片，支持 12 种界面语言与 40+ 图标主题，更能把多台电脑组成安全互联的 Fleet 协同运行。',
+      stats: [
+        { value: '12', label: '种语言' },
+        { value: '40+', label: '图标主题' },
+        { value: '70+', label: '模型 Provider' },
+      ],
+      tags: ['内置 Notes 笔记', 'Quick Tools', 'Generative UI', '多机互联 Fleet'],
+    },
   },
   get: {
-    h3: '获取 Maka',
-    p: '三条路径，边界分明。',
-    nightly: {
-      title: '原生 CLI 分发',
-      body: 'npm 薄封装选择对应平台的 Rust 可执行文件。',
-      note: '预览',
+    h2: '开始使用 Apache Maka',
+    p: '按需选择获取方式——带签名的正式 Apache 源码包与开箱即用的便利安装包始终清晰区分。',
+    installers: {
+      title: '桌面端与移动端安装包',
+      body: '开箱即用的 macOS .dmg、Windows 安装程序、Linux 压缩包与 iOS Nightly .ipa。',
+      note: '便利构建 · 非 ASF release',
     },
-    source: {
-      title: '从源码构建',
-      body: '克隆仓库，运行 just setup 和 just run。',
-      note: 'APACHE-2.0',
+    cli: {
+      title: 'CLI 与终端工作台',
+      body: '通过 npm i -g @maka-agent/cli 一键安装，快速开启终端图形工作台与无头任务。',
+      note: '预览包 · 非 ASF release',
     },
     releases: {
-      title: 'Apache Releases',
-      body: '带签名的源码包才是正式 Apache release，安装包只是便利构建。',
+      title: '官方 Apache Releases',
+      body: '从 ASF 镜像下载正式签名源码包，并通过 KEYS 与 SHA-512 校验完整性。',
       note: 'KEYS · SHA-512 · .asc',
     },
   },
@@ -145,55 +156,69 @@ export const zhCN: Copy = {
   },
   downloads: {
     title: '下载',
-    lede: '带签名的源码包才是正式 release。本页其余内容都是便利构建，并且都明确标注。',
+    lede: '带签名的源码包是 Apache 软件基金会的正式 release。下方的桌面安装包、CLI 启动器与 Nightly 构建均为便利构建，均已明确标注。',
     onThisPage: '本页目录',
     copy: '复制',
     copied: '已复制',
     status: {
-      h3: '当前状态',
-      release: {
-        label: '最新版本',
+      h3: '当前可用版本',
+      release: { label: '正式 ASF Release' },
+      installers: {
+        label: '桌面便利安装包',
+        value: '0.3.0 对应的 macOS (.dmg)、Windows (.exe) 与 Linux (.tar.gz)。',
+        note: '便利构建',
       },
       nightly: {
-        label: '原生 CLI',
-        value: '绑定源码的平台包',
+        label: 'CLI 与 Nightly（含 iOS）',
+        value: 'npm i -g @maka-agent/cli 及最新桌面端与 iOS .ipa 构建。',
         note: '预览',
-      },
-      source: {
-        label: '源码',
-        value: 'GitHub 上的 apache/maka，Apache License 2.0。',
-        note: 'APACHE-2.0',
       },
     },
     releases: {
-      h2: 'Apache releases',
-      p: '带签名的源码包就是正式 Apache release。源码包链接走 ASF 下载服务；校验和与签名请从 ASF 分发目录下载。',
+      h2: '官方 Apache 源码包',
+      badge: '正式 ASF Release',
+      p: '带签名的源码归档是 Apache Maka (Incubating) 的正式发布产物。源码包请通过 ASF 下载镜像获取，校验和与 PGP 签名请直接从 downloads.apache.org 下载。',
       checksum: 'SHA-512',
       signature: '签名',
       archiveNote: '历史版本归档在',
     },
     verify: {
       h2: '验证 release',
-      p: '以下命令校验最新版本。校验历史版本时，请替换路径中的版本号。',
-      keys: '第 1 步：导入 release manager 的公钥',
-      signature: '第 2 步：校验签名',
-      checksum: '第 3 步：核对校验和',
+      p: '使用源码归档前，请务必对照 ASF 官方分发目录验证 PGP 签名与 SHA-512 校验和。',
+      keys: '第 1 步：导入 release 签名公钥',
+      signature: '第 2 步：校验 PGP 签名',
+      checksum: '第 3 步：核对 SHA-512 校验和',
     },
-    nightly: {
-      h2: '原生 CLI 分发',
-      note: '预览软件，不是 ASF release',
-      p: 'Rust CLI 使用精确版本的原生平台包分发。npm 启动器只选择并运行可执行文件；构建与发布流程见 CLI 分发文档。',
-      windows: 'macOS arm64、Linux x64（glibc）、Windows x64。',
-    },
-    source: {
-      h2: '从源码构建',
-      prerequisites: [
-        'Rust stable、Node.js 26、npm 12.2.1 和 just。',
-        'macOS 需要 Xcode Command Line Tools，Linux Computer Use 需要 X11 开发库。',
-      ],
-      clone: '第 1 步：克隆仓库',
-      build: '第 2 步：安装依赖并构建全部 workspace',
-      after: '贡献指南介绍构建、验证和插件开发。',
+    convenience: {
+      h2: '便利构建（桌面端、CLI 与 Nightly）',
+      note: '便利构建 — 非正式 ASF release',
+      p: '预编译桌面安装包、全局 CLI 与 Nightly 快照（含 iOS）面向快速上手提供便利分发，不属于 Apache 软件基金会正式 release。',
+      macos: {
+        title: 'macOS (Apple Silicon)',
+        detail: '适用于 macOS arm64 的原生 Metal 桌面端（.dmg）。',
+        action: '下载 Maka-0.3.0-macos-arm64.dmg',
+      },
+      windows: {
+        title: 'Windows (x64)',
+        detail: '适用于 Windows x64 的原生桌面安装程序（-setup.exe）。',
+        action: '下载 Maka-0.3.0-windows-x64-setup.exe',
+      },
+      linux: {
+        title: 'Linux (x64 & arm64)',
+        detail: '适用于现代 Linux 的原生桌面端与 CLI 预编译包。',
+        x64: 'Linux x64 (.tar.gz)',
+        arm64: 'Linux arm64 (.tar.gz)',
+      },
+      cli: {
+        title: 'CLI 与终端工作台',
+        detail: '全局 npm 启动器，自动拉取并运行对应平台的原生 Rust CLI 与终端工作台。',
+        commandLabel: '全局安装 Maka CLI',
+      },
+      nightly: {
+        title: 'Nightly 夜间构建（含桌面端与 iOS .ipa）',
+        detail: '来自 main 分支的最新自动化构建，包含 Maka-nightly-ios-arm64.ipa 与桌面端最新特性。',
+        action: '前往 GitHub 查看 Nightly 构建',
+      },
     },
   },
   browserConnectorPrivacy: {
@@ -286,9 +311,5 @@ export const zhCN: Copy = {
       asfLinkLabel: 'ASF 公共隐私政策',
       asfAfter: '。',
     },
-  },
-  features: {
-    h2: '一个原生运行时',
-    p: '执行、权限与持久状态由同一个 Rust Runtime Host 管理。',
   },
 };

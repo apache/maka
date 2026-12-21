@@ -176,6 +176,7 @@ project:
 github:
   description: >-
     Apache Maka (Incubating) is a high-performance agent workspace that keeps a complete record of everything it did.
+  homepage: https://maka.apache.org
   labels:
     - ai
     - ai-agent

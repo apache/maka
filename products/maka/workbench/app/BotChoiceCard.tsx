@@ -38,9 +38,14 @@ import {
   formatChoiceResolutionSummary,
   handleBotChoiceOptionPress,
   initialChoiceFocusIndex,
+  isBotChoiceDismissed,
+  isSingleActionChoice,
   mapBotChoiceErrorKey,
+  resolveChoiceSubmitDraft,
   setChoiceNote,
   stepBotChoiceKeyboard,
+  type BotChoiceDismissInput,
+  type BotChoiceDismissResultLike,
   type BotChoiceDraft,
   type BotChoiceKeyboardKey,
   type BotChoicePointerClickState,
@@ -66,21 +71,31 @@ import {
   inputTextStyle,
   layered,
   lineWidth,
+  quietFocusStyle,
   radius,
+  stateLayer,
+  textTooltip,
 } from './ui';
 
 export type BotChoiceSubmitHandler = (
   input: BotChoiceRespondInput,
 ) => Promise<BotChoiceRespondResultLike>;
 
+export type BotChoiceDismissHandler = (
+  input: BotChoiceDismissInput,
+) => Promise<BotChoiceDismissResultLike>;
+
 export function BotChoiceCard(props: {
+  compact?: boolean;
   sessionId?: string;
   sequence: number;
   choices: () => BotChoicePromptLike;
   onSubmit?: BotChoiceSubmitHandler;
+  onDismiss?: BotChoiceDismissHandler;
 }) {
   const draft = signal<BotChoiceDraft>(createChoiceDraft());
   const submitting = signal(false);
+  const dismissing = signal(false);
   const errorKey = signal<ReturnType<typeof mapBotChoiceErrorKey> | null>(null);
   const optionListFocused = signal(false);
   const focusedIndex = signal(-1);
@@ -94,12 +109,27 @@ export function BotChoiceCard(props: {
   const isTerminal = () => platform.idiom === 'terminal';
   const resolution = () => props.choices().resolution ?? null;
   const readOnly = () => !props.sessionId || !props.onSubmit;
-  const controlsDisabled = () => submitting() || readOnly();
+  const busy = () => submitting() || dismissing();
+  const controlsDisabled = () => busy() || readOnly();
   const isMulti = () => props.choices().mode === 'multi';
+  const singleAction = () => isSingleActionChoice(props.choices());
   const modeLabel = () => (isMulti() ? tr('Multiple choice') : tr('Single choice'));
 
-  const canConfirm = () =>
+  const canSubmitDraft = () =>
     Boolean(!controlsDisabled() && !resolution() && canSubmitChoice(props.choices(), draft()));
+  const canConfirm = () => {
+    if (controlsDisabled() || resolution()) return false;
+    if (singleAction()) return true;
+    return canSubmitChoice(props.choices(), draft());
+  };
+  const canSubmitNoteOnly = () =>
+    Boolean(
+      singleAction() &&
+        props.choices().allowOther &&
+        draft().note.trim().length > 0 &&
+        canSubmitDraft(),
+    );
+  const canDismiss = () => Boolean(!busy() && !resolution() && props.sessionId && props.onDismiss);
 
   const activeDescendant = (): ViewRef | null => {
     optionRefsVersion();
@@ -110,13 +140,18 @@ export function BotChoiceCard(props: {
     return option ? (optionRefs.get(option.id) ?? null) : null;
   };
 
-  const onConfirm = async (draftOverride?: BotChoiceDraft) => {
-    if (submitting() || readOnly() || resolution() || !props.sessionId || !props.onSubmit) return;
-    const activeDraft = draftOverride ?? draft();
+  const onConfirm = async (draftOverride?: BotChoiceDraft, selectSingleAction = false) => {
+    if (busy() || readOnly() || resolution() || !props.sessionId || !props.onSubmit) return;
+    const currentPrompt = props.choices();
+    const activeDraft = resolveChoiceSubmitDraft(
+      currentPrompt,
+      draftOverride ?? draft(),
+      selectSingleAction,
+    );
     const payload = buildChoiceRespondInput(
       props.sessionId,
       props.sequence,
-      props.choices(),
+      currentPrompt,
       activeDraft,
     );
     if (!payload) return;
@@ -132,6 +167,24 @@ export function BotChoiceCard(props: {
       errorKey.set(mapBotChoiceErrorKey(reason));
     } finally {
       submitting.set(false);
+    }
+  };
+
+  const onDismiss = async () => {
+    if (!canDismiss() || !props.sessionId || !props.onDismiss) return;
+    pointerClickState = createChoicePointerClickState();
+    dismissing.set(true);
+    errorKey.set(null);
+    try {
+      await props.onDismiss({
+        sessionId: props.sessionId,
+        sequence: props.sequence,
+        choiceId: props.choices().id,
+      });
+    } catch (reason) {
+      errorKey.set(mapBotChoiceErrorKey(reason));
+    } finally {
+      dismissing.set(false);
     }
   };
 
@@ -232,8 +285,8 @@ export function BotChoiceCard(props: {
             borderWidth: lineWidth(),
             borderColor: C.line,
             borderRadius: radius(8),
-            padding: isTerminal() ? 8 : 12,
-            gap: isTerminal() ? 6 : 10,
+            padding: props.compact ? (isTerminal() ? 6 : 10) : isTerminal() ? 8 : 12,
+            gap: props.compact ? (isTerminal() ? 4 : 8) : isTerminal() ? 6 : 10,
           }}
         >
           <View
@@ -244,119 +297,150 @@ export function BotChoiceCard(props: {
               gap: 8,
             }}
           >
-            <Text
-              style={{
-                ...bodyTextStyle,
-                color: C.text,
-                fontWeight: fontWeights.semibold,
-                flex: 1,
-                flexShrink: 1,
-              }}
-            >
-              {props.choices().prompt}
-            </Text>
-            <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>
-              {`#${props.choices().id} · ${modeLabel()}`}
-            </Text>
+            <View style={{ flex: 1, flexShrink: 1, gap: 2 }}>
+              <Text
+                style={{
+                  ...bodyTextStyle,
+                  color: C.text,
+                  fontWeight: fontWeights.semibold,
+                }}
+              >
+                {props.choices().prompt}
+              </Text>
+              <If when={singleAction() && Boolean(props.choices().options[0]?.description?.trim())}>
+                <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                  {props.choices().options[0]!.description!}
+                </Text>
+              </If>
+            </View>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+              <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>
+                {singleAction()
+                  ? `#${props.choices().id}`
+                  : `#${props.choices().id} · ${modeLabel()}`}
+              </Text>
+              <If when={Boolean(props.onDismiss) && !readOnly()}>
+                <Button
+                  accessibilityLabel={tr('Dismiss item')}
+                  tooltip={isTerminal() ? undefined : textTooltip(() => tr('Dismiss item'))}
+                  disabled={!canDismiss()}
+                  onPress={() => void onDismiss()}
+                  style={{
+                    width: isTerminal() ? 20 : 24,
+                    height: isTerminal() ? 20 : 24,
+                    borderRadius: radius(6),
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                  hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                  activeStyle={{ backgroundColor: stateLayer('press') }}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Icon name="close" color={C.muted} />
+                </Button>
+              </If>
+            </View>
           </View>
 
-          <View
-            ref={(node) => {
-              optionListRef = node;
-              cleanup(() => {
-                if (optionListRef === node) optionListRef = null;
-              });
-            }}
-            focusable={!controlsDisabled() && !resolution() && props.choices().options.length > 0}
-            accessible
-            role={isMulti() ? 'group' : 'radiogroup'}
-            accessibilityLabel={props.choices().prompt}
-            accessibilityActiveDescendant={activeDescendant()}
-            onFocus={onOptionListFocus}
-            onBlur={onOptionListBlur}
-            style={{ gap: isTerminal() ? 4 : 6 }}
-          >
-            <Each of={props.choices().options} key={(option) => option.id}>
-              {(option) => {
-                const optionIndex = () =>
-                  props.choices().options.findIndex((item) => item.id === option().id);
-                const selected = () => draft().selectedIds.includes(option().id);
-                const keyboardFocused = () =>
-                  optionListFocused() &&
-                  !controlsDisabled() &&
-                  clampChoiceFocusIndex(props.choices().options.length, focusedIndex()) ===
-                    optionIndex();
-                const fillColor = () =>
-                  selected()
-                    ? layered(C.card, 'selected')
-                    : keyboardFocused()
-                      ? isTerminal()
-                        ? C.raised
-                        : layered(C.background, 'hover')
-                      : C.background;
-                return (
-                  <Button
-                    ref={(node) => {
-                      const id = option().id;
-                      optionRefs.set(id, node);
-                      optionRefsVersion.set(untracked(optionRefsVersion) + 1);
-                      cleanup(() => {
-                        if (optionRefs.get(id) === node) {
-                          optionRefs.delete(id);
-                          optionRefsVersion.set(untracked(optionRefsVersion) + 1);
-                        }
-                      });
-                    }}
-                    role={isMulti() ? 'checkbox' : 'radio'}
-                    accessibilityLabel={option().label}
-                    accessibilityState={{ checked: selected(), disabled: controlsDisabled() }}
-                    selected={selected()}
-                    disabled={controlsDisabled()}
-                    focusable={false}
-                    onPress={() => onOptionPress(option().id, Math.max(0, optionIndex()))}
-                    style={{
-                      alignSelf: 'stretch',
-                      flexDirection: 'row',
-                      alignItems: 'flex-start',
-                      gap: 10,
-                      paddingHorizontal: isTerminal() ? 6 : 10,
-                      paddingVertical: isTerminal() ? 4 : 8,
-                      borderRadius: radius(6),
-                      borderWidth: lineWidth(),
-                      borderColor: selected() || keyboardFocused() ? C.accent : C.line,
-                      backgroundColor: fillColor(),
-                      ...(keyboardFocused() && !isTerminal()
-                        ? {
-                            outlineStyle: 'solid' as const,
-                            outlineWidth: 2,
-                            outlineColor: focusRingColor(),
-                            outlineOffset: -2,
-                          }
-                        : {}),
-                    }}
-                    surface="filled"
-                    fill={fillColor()}
-                  >
-                    <View style={{ paddingTop: isTerminal() ? 0 : 2 }}>
-                      <ChoiceIndicator
-                        kind={isMulti() ? 'checkbox' : 'radio'}
-                        checked={selected()}
-                        disabled={controlsDisabled()}
-                      />
-                    </View>
-                    <View style={{ flex: 1, flexShrink: 1, gap: 2 }}>
-                      <Text style={{ ...bodyTextStyle, color: C.text }}>{option().label}</Text>
-                      <If when={Boolean(option().description?.trim())}>
-                        <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                          {option().description!}
-                        </Text>
-                      </If>
-                    </View>
-                  </Button>
-                );
+          <If when={!singleAction()}>
+            <View
+              ref={(node) => {
+                optionListRef = node;
+                cleanup(() => {
+                  if (optionListRef === node) optionListRef = null;
+                });
               }}
-            </Each>
-          </View>
+              focusable={!controlsDisabled() && !resolution() && props.choices().options.length > 0}
+              accessible
+              role={isMulti() ? 'group' : 'radiogroup'}
+              accessibilityLabel={props.choices().prompt}
+              accessibilityActiveDescendant={activeDescendant()}
+              onFocus={onOptionListFocus}
+              onBlur={onOptionListBlur}
+              style={{ gap: isTerminal() ? 4 : 6 }}
+            >
+              <Each of={props.choices().options} key={(option) => option.id}>
+                {(option) => {
+                  const optionIndex = () =>
+                    props.choices().options.findIndex((item) => item.id === option().id);
+                  const selected = () => draft().selectedIds.includes(option().id);
+                  const keyboardFocused = () =>
+                    optionListFocused() &&
+                    !controlsDisabled() &&
+                    clampChoiceFocusIndex(props.choices().options.length, focusedIndex()) ===
+                      optionIndex();
+                  const fillColor = () =>
+                    selected()
+                      ? layered(C.card, 'selected')
+                      : keyboardFocused()
+                        ? isTerminal()
+                          ? C.raised
+                          : layered(C.background, 'hover')
+                        : C.background;
+                  return (
+                    <Button
+                      ref={(node) => {
+                        const id = option().id;
+                        optionRefs.set(id, node);
+                        optionRefsVersion.set(untracked(optionRefsVersion) + 1);
+                        cleanup(() => {
+                          if (optionRefs.get(id) === node) {
+                            optionRefs.delete(id);
+                            optionRefsVersion.set(untracked(optionRefsVersion) + 1);
+                          }
+                        });
+                      }}
+                      role={isMulti() ? 'checkbox' : 'radio'}
+                      accessibilityLabel={option().label}
+                      accessibilityState={{ checked: selected(), disabled: controlsDisabled() }}
+                      selected={selected()}
+                      disabled={controlsDisabled()}
+                      focusable={false}
+                      onPress={() => onOptionPress(option().id, Math.max(0, optionIndex()))}
+                      style={{
+                        alignSelf: 'stretch',
+                        flexDirection: 'row',
+                        alignItems: 'flex-start',
+                        gap: 10,
+                        paddingHorizontal: isTerminal() ? 6 : 10,
+                        paddingVertical: isTerminal() ? 4 : 8,
+                        borderRadius: radius(6),
+                        borderWidth: lineWidth(),
+                        borderColor: selected() || keyboardFocused() ? C.accent : C.line,
+                        backgroundColor: fillColor(),
+                        ...(keyboardFocused() && !isTerminal()
+                          ? {
+                              outlineStyle: 'solid' as const,
+                              outlineWidth: 2,
+                              outlineColor: focusRingColor(),
+                              outlineOffset: -2,
+                            }
+                          : {}),
+                      }}
+                      surface="filled"
+                      fill={fillColor()}
+                    >
+                      <View style={{ paddingTop: isTerminal() ? 0 : 2 }}>
+                        <ChoiceIndicator
+                          kind={isMulti() ? 'checkbox' : 'radio'}
+                          checked={selected()}
+                          disabled={controlsDisabled()}
+                        />
+                      </View>
+                      <View style={{ flex: 1, flexShrink: 1, gap: 2 }}>
+                        <Text style={{ ...bodyTextStyle, color: C.text }}>{option().label}</Text>
+                        <If when={Boolean(option().description?.trim())}>
+                          <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                            {option().description!}
+                          </Text>
+                        </If>
+                      </View>
+                    </Button>
+                  );
+                }}
+              </Each>
+            </View>
+          </If>
 
           <If when={Boolean(props.choices().allowOther) && !readOnly()}>
             <Input
@@ -376,8 +460,8 @@ export function BotChoiceCard(props: {
                 noteComposing = false;
               }}
               onSubmit={() => {
-                if (!noteComposing && canConfirm()) {
-                  void onConfirm();
+                if (!noteComposing && canSubmitDraft()) {
+                  void onConfirm(undefined, false);
                 }
               }}
               style={{
@@ -400,37 +484,73 @@ export function BotChoiceCard(props: {
               <If when={errorKey() !== null}>
                 <Text style={{ ...captionTextStyle, color: C.danger }}>{tr(errorKey()!)}</Text>
               </If>
-              <Button
-                accessibilityLabel={tr('Submit decision')}
-                disabled={!canConfirm()}
-                onPress={() => void onConfirm()}
-                style={{
-                  ...controlStyle(),
-                  alignSelf: 'stretch',
-                  width: '100%',
-                  justifyContent: 'center',
-                  alignItems: 'center',
-                  minHeight: isTerminal() ? 24 : 34,
-                  paddingHorizontal: 12,
-                  paddingVertical: isTerminal() ? 4 : 8,
-                  backgroundColor: canConfirm() ? C.action : C.card,
-                  borderWidth: lineWidth(),
-                  borderColor: canConfirm() ? C.action : C.line,
-                }}
-                surface={canConfirm() ? 'action' : 'filled'}
-                fill={canConfirm() ? C.action : C.card}
-                focusVisibleStyle={canConfirm() ? actionFocusStyle() : cardFocusStyle()}
-              >
-                <Text
+              <View style={{ flexDirection: 'row', gap: 8, alignSelf: 'stretch' }}>
+                <Button
+                  accessibilityLabel={tr('Submit decision')}
+                  disabled={!canConfirm()}
+                  onPress={() => void onConfirm(undefined, singleAction())}
                   style={{
-                    ...captionTextStyle,
-                    fontWeight: fontWeights.semibold,
-                    color: canConfirm() ? C.onAction : C.muted,
+                    ...controlStyle(),
+                    flex: 1,
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                    minHeight: isTerminal() ? 24 : 34,
+                    paddingHorizontal: 12,
+                    paddingVertical: isTerminal() ? 4 : 8,
+                    backgroundColor: canConfirm() ? C.action : C.card,
+                    borderWidth: lineWidth(),
+                    borderColor: canConfirm() ? C.action : C.line,
                   }}
+                  surface={canConfirm() ? 'action' : 'filled'}
+                  fill={canConfirm() ? C.action : C.card}
+                  focusStyle={canConfirm() ? actionFocusStyle() : cardFocusStyle()}
                 >
-                  {submitting() ? tr('Submitting…') : tr('Confirm')}
-                </Text>
-              </Button>
+                  <Text
+                    style={{
+                      ...captionTextStyle,
+                      fontWeight: fontWeights.semibold,
+                      color: canConfirm() ? C.onAction : C.muted,
+                    }}
+                  >
+                    {submitting()
+                      ? tr('Submitting…')
+                      : singleAction()
+                        ? props.choices().options[0]!.label
+                        : tr('Confirm')}
+                  </Text>
+                </Button>
+                <If when={canSubmitNoteOnly()}>
+                  <Button
+                    accessibilityLabel={tr('Confirm')}
+                    disabled={!canSubmitNoteOnly()}
+                    onPress={() => void onConfirm(undefined, false)}
+                    style={{
+                      ...controlStyle(),
+                      justifyContent: 'center',
+                      alignItems: 'center',
+                      minHeight: isTerminal() ? 24 : 34,
+                      paddingHorizontal: 12,
+                      paddingVertical: isTerminal() ? 4 : 8,
+                      backgroundColor: C.card,
+                      borderWidth: lineWidth(),
+                      borderColor: C.line,
+                    }}
+                    surface="filled"
+                    fill={C.card}
+                    focusStyle={cardFocusStyle()}
+                  >
+                    <Text
+                      style={{
+                        ...captionTextStyle,
+                        fontWeight: fontWeights.semibold,
+                        color: C.text,
+                      }}
+                    >
+                      {tr('Confirm')}
+                    </Text>
+                  </Button>
+                </If>
+              </View>
             </View>
           </If>
         </View>
@@ -438,9 +558,16 @@ export function BotChoiceCard(props: {
     >
       {() => {
         const settled = resolution()!;
-        const hasSelectedLabels = settled.selectedLabels.some((label) => label.trim().length > 0);
-        const summary = formatChoiceResolutionSummary(settled, props.choices());
+        const dismissed = isBotChoiceDismissed(settled);
+        const hasSelectedLabels =
+          !dismissed && settled.selectedLabels.some((label) => label.trim().length > 0);
+        const summary = dismissed ? '' : formatChoiceResolutionSummary(settled, props.choices());
         const note = settled.note?.trim() ?? '';
+        const settledLabel = dismissed
+          ? settled.dismissedBy === 'bot'
+            ? tr('Dismissed by Maka')
+            : tr('Dismissed')
+          : tr('Decided');
         return (
           <View
             style={{
@@ -471,11 +598,14 @@ export function BotChoiceCard(props: {
                   flexShrink: 1,
                 }}
               >
-                <Icon name="check" color={C.accentText} />
+                <Icon
+                  name={dismissed ? 'close' : 'check'}
+                  color={dismissed ? C.muted : C.accentText}
+                />
                 <Text
                   style={{
                     ...captionTextStyle,
-                    color: C.secondary,
+                    color: dismissed ? C.muted : C.secondary,
                     fontWeight: fontWeights.medium,
                     flexShrink: 1,
                   }}
@@ -484,7 +614,7 @@ export function BotChoiceCard(props: {
                 </Text>
               </View>
               <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>
-                {`#${props.choices().id} · ${tr('Decided')}`}
+                {`#${props.choices().id} · ${settledLabel}`}
               </Text>
             </View>
             <If when={hasSelectedLabels}>
@@ -494,7 +624,7 @@ export function BotChoiceCard(props: {
             </If>
             <If when={note.length > 0}>
               <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                {`${tr('Note')}: ${note}`}
+                {dismissed ? note : `${tr('Note')}: ${note}`}
               </Text>
             </If>
           </View>

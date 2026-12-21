@@ -397,6 +397,8 @@ export interface ComposerViewInput<Element = unknown> {
   shelfStatus?(): ComposerShelfStatus | null;
   stopAction(): () => void;
   chooseWorkspace(): void;
+  /** Hides workspace controls in empty/hero composer states (e.g. for Bot sessions). */
+  hideWorkspace?(): boolean;
   /** Optional product-owned directory switcher, in the existing composer location. */
   readonly workspacePicker?: Element;
   /** Optional product-owned usage limits indicator rendered in the composer toolbar. */

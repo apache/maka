@@ -89,6 +89,10 @@ const sessionsByHost = signal<Record<string, SessionWindow>>({});
 type BotOutbox = ServiceMethods['agent']['botOutbox']['output'];
 const botsByHost = signal<Record<string, BotOutbox>>({});
 
+export function isHostBotSession(rootId: string, sessionId: string): boolean {
+  return botsByHost()[rootId]?.sessionId === sessionId;
+}
+
 export const scopedBots = computed(() =>
   connectedHosts()
     .filter(
@@ -309,6 +313,42 @@ export function hostSessions(rootId: string): readonly ScopedSession[] {
 
 export function findScopedSession(rootId: string, sessionId: string): ScopedSession | undefined {
   return hostSessions(rootId).find((s) => s.session.id === sessionId);
+}
+
+export async function markSessionRead(
+  rootId: string,
+  generation: number,
+  sessionId: string,
+  messageId: string,
+) {
+  const result = await hostMutate<ServiceMethods['agent']['markRead']['output']>(
+    'agent',
+    'markRead',
+    { sessionId, messageId },
+    { rootId, generation },
+  );
+  if (result.kind === 'rejected')
+    throw new Error('Host rejected markRead', { cause: result.reason });
+  if (activeHostInfo(rootId)?.generation !== generation) return;
+  const { session } = result;
+  if (session.id !== sessionId || session.hasUnread || session.lastReadMessageId !== messageId)
+    return;
+  // A scrolled catalog defers new heads. Update only the acknowledged tail,
+  // keeping the cursor, row order and any newer pending head intact.
+  const window = sessionsByHost()[rootId];
+  const snapshot = window?.snapshot;
+  if (!snapshot || snapshot.generation !== generation || window.kind === 'extending') return;
+  const index = snapshot.catalog.sessions.findIndex((row) => row.id === sessionId);
+  const row = snapshot.catalog.sessions[index];
+  if (!row?.hasUnread || row.tailMessageId !== messageId) return;
+  const sessions = snapshot.catalog.sessions.slice();
+  sessions[index] = { ...row, hasUnread: false, lastReadMessageId: messageId };
+  const items = snapshot.items.slice();
+  items[index] = { ...items[index], session: sessions[index] };
+  setWindow(rootId, {
+    ...window,
+    snapshot: { generation, items, catalog: { ...snapshot.catalog, sessions } },
+  });
 }
 
 const sessionFilter = () => (showArchived() ? 'archived' : 'all');

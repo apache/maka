@@ -159,7 +159,7 @@ export function ChatContext(props: {
                       ...(props.status && props.status !== hostStatusText(props.rootId)
                         ? [props.status]
                         : []),
-                      props.subtitle,
+                      ...(props.subtitle ? [props.subtitle] : []),
                       hostStatusText(props.rootId),
                     ].join(' · ')}
                     onPress={() => open(pin().id)}
