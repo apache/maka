@@ -418,6 +418,11 @@ function PublicRelay({ owner, address }: Props & { address(node: InputRef): void
                   ? tr('Relay URL')
                   : tr('Relay {number}', { number: String(index() + 1) })
               }
+              description={
+                index() === 0
+                  ? tr('Works with any standard iroh relay, or your own maka relay.')
+                  : undefined
+              }
               ref={(node) => {
                 if (index() === 0) address(node);
               }}
@@ -484,6 +489,11 @@ function PublicRelay({ owner, address }: Props & { address(node: InputRef): void
               </If>
               <SettingsSelect
                 label={tr('Bearer token')}
+                description={
+                  index() === 0
+                    ? tr('Optional. Authenticated relays require maka relay.')
+                    : undefined
+                }
                 value={owner.relayAuth(relay())}
                 disabled={disabled()}
                 choices={[
