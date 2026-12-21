@@ -98,6 +98,8 @@
   "Computer name": "コンピュータ名",
   "Computer name is too long.": "コンピュータ名が長すぎます。",
   "Channels": "チャネル",
+  "Move {name} down": "{name} を下へ移動",
+  "Move {name} up": "{name} を上へ移動",
   "No accounts": "アカウントなし",
   "No channels": "チャネルなし",
   "Pairing request": "ペアリング要求",

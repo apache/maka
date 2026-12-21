@@ -98,6 +98,8 @@
   "Computer name": "电脑名称",
   "Computer name is too long.": "电脑名称太长了。",
   "Channels": "通道",
+  "Move {name} down": "将 {name} 下移",
+  "Move {name} up": "将 {name} 上移",
   "No accounts": "暂无账号",
   "No channels": "暂无通道",
   "Pairing request": "配对请求",

@@ -1297,6 +1297,7 @@ test('shared history and Room changes select iOS without selecting it for unrela
     return plan.suites.root?.filter.includes('package(=maka-ios-shell)') ?? false;
   };
   assert.ok(selectsIos('history.ts'));
+  assert.ok(selectsIos('queueOrder.ts'));
   assert.ok(selectsIos('roomMessage.ts'));
   assert.ok(selectsIos('skillTokenText.ts'));
   assert.equal(selectsIos('Conversation.tsx'), false);
