@@ -41,9 +41,16 @@ pub(super) fn read(
         Format::Codex => 512 * 1024,
         Format::ClaudeCode => 256 * 1024,
     };
-    let head = window(reader, &path, 0, budget)?;
+    let (raw, raw_complete) = window(reader, &path, 0, budget)?;
+    let (head, complete) = if format == Format::Codex && path.ends_with(".jsonl.zst") {
+        let Some(decompressed) = decompress_head(&raw, budget, raw_complete) else {
+            return Ok(None);
+        };
+        decompressed
+    } else {
+        (raw, raw_complete)
+    };
     let mut scan = Scan::default();
-    let complete = info.length <= head.len() as u64;
     observe(&head, complete, format, &mut scan);
     if format == Format::ClaudeCode {
         if scan.cwd.is_none() {
@@ -54,7 +61,7 @@ pub(super) fn read(
         }
         if info.length > head.len() as u64 {
             let offset = (info.length.saturating_sub(budget as u64)).max(head.len() as u64);
-            let tail = window(reader, &path, offset, budget)?;
+            let (tail, _) = window(reader, &path, offset, budget)?;
             // Discard the first partial row unless the two windows touch at a newline.
             let start = if offset == head.len() as u64 && head.last() == Some(&b'\n') {
                 0
@@ -72,9 +79,13 @@ pub(super) fn read(
     let filename = path.rsplit('/').next().unwrap_or(&path);
     let id = match format {
         Format::Codex => {
+            let stem = filename
+                .strip_suffix(".jsonl.zst")
+                .or_else(|| filename.strip_suffix(".jsonl"))
+                .unwrap_or("");
             let Some(id) = scan
                 .id
-                .filter(|id| safe_id(id, false) && filename.ends_with(&format!("-{id}.jsonl")))
+                .filter(|id| safe_id(id, false) && stem.ends_with(&format!("-{id}")))
             else {
                 return Ok(None);
             };
@@ -111,17 +122,50 @@ pub(super) fn safe_id(id: &str, claude: bool) -> bool {
                 }
         })
 }
-fn window(reader: &Reader<'_>, path: &str, offset: u64, limit: usize) -> Result<Vec<u8>, Error> {
-    Ok(reader
-        .read(ReadViewInput {
-            file: ReadFile {
-                path: path.into(),
-                offset,
-                limit,
-            },
-            symlinks: Symlinks::Reject,
-        })?
-        .bytes)
+fn window(
+    reader: &Reader<'_>,
+    path: &str,
+    offset: u64,
+    limit: usize,
+) -> Result<(Vec<u8>, bool), Error> {
+    let page = reader.read(ReadViewInput {
+        file: ReadFile {
+            path: path.into(),
+            offset,
+            limit,
+        },
+        symlinks: Symlinks::Reject,
+    })?;
+    Ok((page.bytes, page.next_offset.is_none()))
+}
+
+fn decompress_head(raw: &[u8], budget: usize, file_fully_read: bool) -> Option<(Vec<u8>, bool)> {
+    use std::io::{ErrorKind, Read};
+    if !raw.starts_with(&jsonl::ZSTD_MAGIC) {
+        return None;
+    }
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(raw).ok()?;
+    decoder.window_log_max(jsonl::ZSTD_WINDOW_LOG_MAX).ok()?;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    while out.len() < budget {
+        let remaining = budget - out.len();
+        let target = remaining.min(chunk.len());
+        match decoder.read(&mut chunk[..target]) {
+            Ok(0) => return Some((out, file_fully_read)),
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error)
+                if !file_fully_read
+                    && !out.is_empty()
+                    && error.kind() == ErrorKind::UnexpectedEof =>
+            {
+                return Some((out, false));
+            }
+            Err(_) => return None,
+        }
+    }
+    Some((out, false))
 }
 #[derive(Default)]
 struct Scan {
