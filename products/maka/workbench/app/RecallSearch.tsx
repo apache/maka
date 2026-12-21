@@ -29,7 +29,7 @@ import {
   Text,
   View,
 } from 'nsh';
-import { Input } from 'nsh/base';
+import { Input, Select } from 'nsh/base';
 import type { InputRef, ListRef } from 'nsh';
 import { keymap } from 'nsh';
 import type {
@@ -39,6 +39,8 @@ import type {
   HistoryRowAddress,
   RecallQuery,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import type { WorkspaceBrowserFleet } from './ComputerFilterPopover';
+import { rootClient } from './rootClient';
 import { useHost } from './host';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -69,6 +71,7 @@ export type RecallTarget = {
   anchor?: RecallAnchor;
 };
 type Request = {
+  rootId: string;
   id: number;
   terms: RecallQuery['terms'];
   /** The one conversation searched, or null for all of them. */
@@ -116,6 +119,7 @@ function excerptRuns(passage: AgentRecallPassage) {
 }
 
 export function RecallSearch(props: {
+  fleet?: WorkspaceBrowserFleet;
   origin: string | null;
   /** Start in the origin conversation only; the dialog can widen the search. */
   within?: boolean;
@@ -125,6 +129,23 @@ export function RecallSearch(props: {
 }) {
   const host = useHost();
   const origin = props.origin;
+  const fleet = props.fleet;
+  const rootId = signal(host.rootId);
+  const computers = computed(
+    () =>
+      fleet
+        ?.roots()
+        .filter(
+          (root) =>
+            root.rootId === host.rootId ||
+            root.rootId === rootId() ||
+            (root.connected && root.endpoints.includes('agent')),
+        )
+        .map((root) => ({
+          value: root.rootId,
+          title: root.rootId === fleet.localRootId ? tr('This computer') : root.name,
+        })) ?? [],
+  );
   const query = signal('');
   const within = signal(props.within === true && origin !== null);
   const state = signal<SearchState>({ kind: 'empty' });
@@ -197,10 +218,10 @@ export function RecallSearch(props: {
     if (request.reading || request.closing) return;
     request.reading = true;
     try {
-      request.stream ??= await host.subscribe('agent', 'recall', {
-        terms: request.terms,
-        session_id: request.sessionId,
-      });
+      const input = { terms: request.terms, session_id: request.sessionId };
+      request.stream ??= await (request.rootId === host.rootId
+        ? host.subscribe('agent', 'recall', input)
+        : rootClient(request.rootId).subscribe('recall', input));
       if (!alive || wanted !== request) return;
       const page = await request.stream.next();
       if (!alive || wanted !== request) return;
@@ -242,12 +263,21 @@ export function RecallSearch(props: {
     const [first, ...rest] = text.trim().split(/\s+/);
     const terms: RecallQuery['terms'] | null = first ? [first, ...rest] : null;
     const sessionId = within() ? origin : null;
-    const signature = JSON.stringify([terms, sessionId]);
+    const signature = JSON.stringify([rootId(), terms, sessionId]);
     query.set(text);
     if (!retry && signature === wanted?.signature) return;
     cancel();
     wanted = terms
-      ? { id: ++sequence, terms, sessionId, signature, stream: null, closing: null, reading: false }
+      ? {
+          id: ++sequence,
+          rootId: rootId(),
+          terms,
+          sessionId,
+          signature,
+          stream: null,
+          closing: null,
+          reading: false,
+        }
       : null;
     batch(() => {
       state.set(wanted ? { kind: 'loading', request: wanted } : { kind: 'empty' });
@@ -306,7 +336,18 @@ export function RecallSearch(props: {
       openError.set('');
     });
     try {
-      const opened = await props.open(origin, target);
+      const session = result.kind === 'title' ? result.session : result.passage.session;
+      const opened =
+        current.request.rootId === host.rootId
+          ? await props.open(origin, target)
+          : await fleet!.recall!.open(
+              {
+                rootId: current.request.rootId,
+                sessionId: session.id,
+                kind: session.kind,
+              },
+              target.anchor,
+            );
       if (alive && opened !== false) props.close();
     } catch (reason) {
       if (alive) openError.set(errorText(reason, 'Could not open the conversation.'));
@@ -336,8 +377,25 @@ export function RecallSearch(props: {
   };
   return (
     <ModalDialog size="form" launcher onCancel={close} style={{ maxWidth: 640, flex: 1, gap: 12 }}>
+      <If when={Boolean(fleet?.recall) && (computers().length > 1 || rootId() !== host.rootId)}>
+        <Select
+          accessibilityLabel={tr('Computers')}
+          value={rootId()}
+          items={computers()}
+          disabled={opening()}
+          onChange={({ value }) => {
+            if (value === null || value === rootId() || opening()) return;
+            batch(() => {
+              rootId.set(value);
+              within.set(false);
+              search(query());
+            });
+            input?.focus();
+          }}
+        />
+      </If>
       <If
-        when={origin !== null}
+        when={origin !== null && rootId() === host.rootId}
         else={
           <Text style={{ ...captionTextStyle, color: C.muted }}>
             {tr('Search every conversation you can read, including archived conversations.')}
@@ -572,7 +630,10 @@ export function RecallSearch(props: {
       </If>
       <If
         when={
-          Boolean(props.onImport) && !within() && (state().kind === 'empty' || rows().length === 0)
+          Boolean(props.onImport) &&
+          rootId() === host.rootId &&
+          !within() &&
+          (state().kind === 'empty' || rows().length === 0)
         }
       >
         <View

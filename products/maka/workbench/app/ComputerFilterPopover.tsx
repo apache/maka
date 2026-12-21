@@ -24,6 +24,7 @@ import { wslStateCaption } from './ComputerModals';
 import { Popover } from './Workbench';
 import { Icon } from './Icon';
 import { tr } from './locale';
+import type { RecallAnchor } from './RecallSearch';
 import type { RootCatalog } from './rootCatalog';
 import type { FleetMarkReadTarget } from './sidebarMultiComputer';
 import type {
@@ -76,6 +77,11 @@ export type WorkspaceBrowserFleet = {
   activatingAutomationsWsl?(): string | null;
   automationsActive?(): boolean;
   openOfflineMirror(root: RootInfo): void;
+  recall?: {
+    search(): void;
+    open(ref: ScopedSessionRef, anchor?: RecallAnchor): Promise<boolean>;
+    takeAnchor(rootId: string, sessionId: string): RecallAnchor | undefined;
+  };
   searchAcrossComputers?(): void;
   confirmRemoteSessionRemoval?(ref: ScopedSessionRef, current: () => boolean): Promise<boolean>;
   onRemoteSessionRemoved?(ref: ScopedSessionRef): void;

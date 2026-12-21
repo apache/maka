@@ -3509,9 +3509,9 @@ export function createConversationUi(
       if (shell() && !reloading()) open({ kind: 'settings', sessionId });
     },
     search: () => {
-      void ensureLocalSurface().then((ready) => {
-        if (ready && alive) invokeCommand({ id: 'sessions', sessionId: selected() });
-      });
+      const recall = effectiveFleet()?.recall;
+      if (recall) recall.search();
+      else invokeOwn('sessions');
     },
     canOpenBeside: () => !!shell()?.openBeside,
     beside: () => shell()?.besideSessionIds?.() ?? [],
@@ -3726,6 +3726,7 @@ export function createConversationUi(
   };
   let leaveGeneration = 0;
   const sessionHandle: ConversationSessionHandle = {
+    searchConversations: () => invokeOwn('sessions'),
     title: () =>
       automationsOpen()
         ? tr('Automations')
@@ -4734,6 +4735,12 @@ export function createConversationUi(
                     restartBot={restartBot}
                     attach={(next) => {
                       handle.set(next);
+                      const anchor =
+                        !side && effectiveFleet()?.recall?.takeAnchor(host.rootId, next.sessionId);
+                      if (anchor) {
+                        void next.reveal(anchor, () => alive && handle() === next).catch(report);
+                        return;
+                      }
                       const request = pendingReveal;
                       if (request !== null && request.sessionId === next.sessionId) {
                         pendingReveal = null;
@@ -5152,6 +5159,7 @@ export function createConversationUi(
                 if (current.kind === 'search')
                   return (
                     <RecallSearch
+                      fleet={effectiveFleet()}
                       origin={current.sessionId}
                       within={current.within}
                       open={(origin, target) => openRecalled(current.instance, origin, target)}
