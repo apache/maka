@@ -21,14 +21,9 @@ import { nativeComponent, platform, token } from 'nsh';
 import { Icon } from './Icon';
 
 const SymbolView = nativeComponent<{
-  symbol:
-    | 'doc.on.doc'
-    | 'checkmark'
-    | 'arrow.down.circle'
-    | 'checkmark.circle'
-    | 'chevron.forward'
-    | 'chevron.down';
-}>('MakaSymbol', { props: ['symbol'] });
+  symbol: 'copy' | 'copied' | 'collapsed' | 'expanded';
+  tint: string;
+}>('MakaSymbol', { props: ['symbol', 'tint'] });
 
 export function CopySymbol(props: { copied: boolean }) {
   if (platform.os !== 'ios')
@@ -36,7 +31,8 @@ export function CopySymbol(props: { copied: boolean }) {
   return (
     <SymbolView
       accessibilityElementsHidden
-      symbol={props.copied ? 'checkmark' : 'doc.on.doc'}
+      symbol={props.copied ? 'copied' : 'copy'}
+      tint={token('glass-foreground')}
       style={{ width: 20, height: 20, pointerEvents: 'none' }}
     />
   );
@@ -54,18 +50,9 @@ export function DisclosureSymbol(props: { expanded: boolean }) {
   return (
     <SymbolView
       accessibilityElementsHidden
-      symbol={props.expanded ? 'chevron.down' : 'chevron.forward'}
+      symbol={props.expanded ? 'expanded' : 'collapsed'}
+      tint={token('tertiary-foreground')}
       style={{ width: 13, height: 13, pointerEvents: 'none' }}
-    />
-  );
-}
-
-export function DownloadSymbol(props: { ready: boolean }) {
-  return (
-    <SymbolView
-      accessibilityElementsHidden
-      symbol={props.ready ? 'checkmark.circle' : 'arrow.down.circle'}
-      style={{ width: 14, height: 14, pointerEvents: 'none' }}
     />
   );
 }
