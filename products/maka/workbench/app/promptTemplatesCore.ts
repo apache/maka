@@ -556,13 +556,13 @@ export function promptTemplateEdit(
   token: { start: number; end: number } | null,
   content: string,
 ): { start: number; end: number; text: string } {
-  const range = token ?? selection;
-  if (!validSelection(text, selection) || !validSelection(text, range)) {
+  if (!token) return insertPromptTemplateEdit(text, selection, content);
+  if (!validSelection(text, selection) || !validSelection(text, token)) {
     throw new RangeError('Invalid UTF-16 completion range.');
   }
   return {
-    start: range.start,
-    end: range.end,
+    start: token.start,
+    end: token.end,
     text: content,
   };
 }

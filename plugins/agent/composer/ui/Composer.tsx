@@ -338,6 +338,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       editorSelection(),
     );
     const unbind: (() => void)[] = [];
+    if (entries.length && platform.os !== 'web')
+      unbind.push(current.node.bindKey('ctrl+r', () => completion.openHistory(owner)));
     if (dirs.up) unbind.push(current.node.bindKey('up', () => stepHistory(-1), { repeat: true }));
     if (dirs.down)
       unbind.push(current.node.bindKey('down', () => stepHistory(1), { repeat: true }));

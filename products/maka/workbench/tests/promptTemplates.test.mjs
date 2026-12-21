@@ -276,6 +276,19 @@ test('promptTemplateEdit validates UTF-16 boundaries via composerCompletionSynta
   );
   assert.deepEqual(tokenEdit, { start: 7, end: 11, text: 'review the diff' });
 
+  for (const [start, end, expected] of [
+    [0, 0, 'x\n'],
+    [1, 1, '\nx\n'],
+    [2, 2, '\nx'],
+    [0, 1, 'x'],
+  ]) {
+    assert.deepEqual(promptTemplateEdit('ab', { start, end }, null, 'x'), {
+      start,
+      end,
+      text: expected,
+    });
+  }
+
   const emoji = '😀';
   assert.throws(() => promptTemplateEdit(emoji, { start: 1, end: 1 }, null, 'x'), RangeError);
   assert.throws(() => promptTemplateEdit('hi', { start: 0, end: 5 }, null, 'x'), RangeError);
