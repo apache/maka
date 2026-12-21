@@ -4541,7 +4541,7 @@ impl Cx {
             };
             let wrapper = match flow {
                 ImageFlow::Block(width) => wrapper.w(move || width.get()),
-                ImageFlow::Inline(_) => wrapper,
+                ImageFlow::Inline(_) => wrapper.max_w(relative(1.0)),
             };
             return wrapper
                 .on_press(press)

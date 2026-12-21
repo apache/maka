@@ -3217,6 +3217,197 @@ fn attachments_are_laid_out_in_their_texts_width() {
 }
 
 #[test]
+fn max_width_inline_attachment_constrains_percentage_capped_descendants() {
+    let mut c = core();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let push_capped = |ops: &mut Vec<Op>,
+                       outer: u32,
+                       mid: u32,
+                       inner: u32,
+                       outer_style: &[(&str, StyleValue)],
+                       mid_width: f32| {
+        ops.extend([
+            Op::Create {
+                id: outer,
+                tag: Tag::View,
+            },
+            style_op(outer, outer_style),
+            Op::Create {
+                id: mid,
+                tag: Tag::View,
+            },
+            style_op(
+                mid,
+                &[
+                    ("width", StyleValue::Number(mid_width)),
+                    ("maxWidth", StyleValue::Str("100%")),
+                ],
+            ),
+            Op::Create {
+                id: inner,
+                tag: Tag::View,
+            },
+            style_op(
+                inner,
+                &[
+                    ("width", StyleValue::Str("100%")),
+                    ("aspectRatio", StyleValue::Number(2.0)),
+                ],
+            ),
+            insert(mid, inner),
+            insert(outer, mid),
+            insert(2, outer),
+        ]);
+    };
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Text,
+        },
+        Op::CreateText {
+            id: 3,
+            text: "x".into(),
+        },
+        insert(2, 3),
+        style_op(2, &[("padding", StyleValue::Number(10.0))]),
+    ];
+    // Wide 100%-capped, narrow 100%-capped (shrink-to-fit), fixed 150px-capped,
+    // and padded 150px-capped (130px content box with 135px child).
+    push_capped(
+        &mut ops,
+        4,
+        5,
+        10,
+        &[("maxWidth", StyleValue::Str("100%"))],
+        1200.0,
+    );
+    push_capped(
+        &mut ops,
+        6,
+        7,
+        11,
+        &[("maxWidth", StyleValue::Str("100%"))],
+        80.0,
+    );
+    push_capped(
+        &mut ops,
+        8,
+        9,
+        12,
+        &[("maxWidth", StyleValue::Number(150.0))],
+        600.0,
+    );
+    push_capped(
+        &mut ops,
+        13,
+        14,
+        15,
+        &[
+            ("maxWidth", StyleValue::Number(150.0)),
+            ("padding", StyleValue::Number(10.0)),
+        ],
+        135.0,
+    );
+    ops.push(insert(ROOT_ID, 2));
+    apply(&mut c, ops);
+
+    let commit_sizes = |c: &mut Core<FakeEngine>| {
+        let batch = c.commit().unwrap();
+        let text = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Text { id: 2, text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("text built");
+        let sizes: Vec<_> = text
+            .attachments
+            .iter()
+            .map(|a| (a.width.0, a.height.0))
+            .collect();
+        (batch, sizes)
+    };
+    let frame_size =
+        |batch: &MountBatch, id| frame_of(batch, id).map(|f| (f.size.width.0, f.size.height.0));
+
+    // 320pt wide, 300pt content width.
+    let (batch, sizes) = commit_sizes(&mut c);
+    assert_eq!(
+        sizes,
+        vec![(300.0, 150.0), (80.0, 40.0), (150.0, 75.0), (150.0, 85.0)]
+    );
+    assert_eq!(frame_size(&batch, 5), Some((300.0, 150.0)));
+    assert_eq!(frame_size(&batch, 7), Some((80.0, 40.0)));
+    assert_eq!(frame_size(&batch, 9), Some((150.0, 75.0)));
+    assert_eq!(frame_size(&batch, 14), Some((130.0, 65.0)));
+
+    // 200pt wide, 180pt content width: re-caps the wide attachment only.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("padding", StyleValue::Number(10.0)),
+            ],
+        )],
+    );
+    let (_, sizes) = commit_sizes(&mut c);
+    assert_eq!(
+        sizes,
+        vec![(180.0, 90.0), (80.0, 40.0), (150.0, 75.0), (150.0, 85.0)]
+    );
+
+    // 120pt wide, 100pt content width: narrows fixed max-width attachments to
+    // the text's content width without hitting a stale synthetic-width cache.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(120.0)),
+                ("padding", StyleValue::Number(10.0)),
+            ],
+        )],
+    );
+    let (batch, sizes) = commit_sizes(&mut c);
+    assert_eq!(
+        sizes,
+        vec![(100.0, 50.0), (80.0, 40.0), (100.0, 50.0), (100.0, 60.0)]
+    );
+    assert_eq!(frame_size(&batch, 9), Some((100.0, 50.0)));
+    assert_eq!(frame_size(&batch, 14), Some((80.0, 40.0)));
+
+    // Widening back restores the 150pt cap and leaves no dirty attachments.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(320.0)),
+                ("padding", StyleValue::Number(10.0)),
+            ],
+        )],
+    );
+    let (batch, sizes) = commit_sizes(&mut c);
+    assert_eq!(
+        sizes,
+        vec![(300.0, 150.0), (80.0, 40.0), (150.0, 75.0), (150.0, 85.0)]
+    );
+    assert_eq!(frame_size(&batch, 9), Some((150.0, 75.0)));
+    assert_eq!(frame_size(&batch, 14), Some((130.0, 65.0)));
+    assert!(
+        c.commit().is_none(),
+        "capped attachments must not stay dirty across idle commits"
+    );
+}
+
+#[test]
 fn revealing_an_inline_attachment_first_lays_out_its_culled_text() {
     for nested in [false, true] {
         let mut c = core();

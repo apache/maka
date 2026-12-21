@@ -1053,11 +1053,46 @@ impl<M: TextEngine> Core<M> {
     /// `width`, else `width` (its content wraps). A layout root with an auto
     /// width would otherwise fill all of `width`.
     pub(super) fn layout_attachment(&mut self, layout: LayoutId, width: Option<f32>) {
-        if let Some(width) = width
-            && self.layout.style(layout).size.width.is_auto()
-        {
+        use taffy::{MaybeResolve, ResolveOrZero};
+
+        let style = self.layout.style(layout);
+        let max_w = style
+            .max_size
+            .width
+            .maybe_resolve(width, |_, _| 0.0)
+            .map(|w| w.max(0.0));
+        if style.size.width.is_auto() && (width.is_some() || max_w.is_some()) {
             self.layout_root(layout, attachment_space(None));
-            if self.layout.unrounded_layout(layout).size.width <= width {
+            let laid_width = self.layout.unrounded_layout(layout).size.width;
+            let style = self.layout.style(layout);
+            let available_w = width.map(|w| {
+                let margin_x = style
+                    .margin
+                    .resolve_or_zero(width, |_, _| 0.0)
+                    .horizontal_axis_sum();
+                (w - margin_x).max(0.0)
+            });
+            if let Some(max_w) = max_w {
+                let content_inset = if style.box_sizing == taffy::BoxSizing::ContentBox {
+                    (style.padding.resolve_or_zero(width, |_, _| 0.0)
+                        + style.border.resolve_or_zero(width, |_, _| 0.0))
+                    .horizontal_axis_sum()
+                } else {
+                    0.0
+                };
+                let min_w = style
+                    .min_size
+                    .width
+                    .maybe_resolve(width, |_, _| 0.0)
+                    .map(|w| w.max(0.0));
+                let upper = available_w.map_or(max_w, |w| max_w.min((w - content_inset).max(0.0)));
+                let cap = min_w.map_or(upper, |min| upper.max(min));
+                if laid_width >= cap + content_inset {
+                    self.layout_root_with_width(layout, cap, attachment_space(width));
+                    return;
+                }
+            }
+            if available_w.is_none_or(|w| laid_width <= w) {
                 return;
             }
         }
