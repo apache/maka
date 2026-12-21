@@ -456,7 +456,7 @@ export function ComposerPendingDock(props: {
                               }
                             >
                               <DockAction
-                                icon="arrowDown"
+                                icon="chevronDown"
                                 flipped
                                 label={tr('Move {name} up', {
                                   name: entry().preview || tr('Queued turn'),
@@ -472,7 +472,7 @@ export function ComposerPendingDock(props: {
                                 })}
                               />
                               <DockAction
-                                icon="arrowDown"
+                                icon="chevronDown"
                                 label={tr('Move {name} down', {
                                   name: entry().preview || tr('Queued turn'),
                                 })}
