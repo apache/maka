@@ -1500,7 +1500,7 @@ async fn desktop_resumes_live_activity_when_scrolling_back_to_latest() {
     fixture.finish().await;
 }
 
-async fn desktop_edits_a_message_in_place_and_forks_only_when_sent() {
+async fn desktop_sends_a_quoted_correction_in_the_same_conversation() {
     let mut fixture = Fixture::open().await;
     let desktop = Desktop::open(&fixture, &fixture.address).await;
     desktop.new_draft().await;
@@ -1522,9 +1522,8 @@ async fn desktop_edits_a_message_in_place_and_forks_only_when_sent() {
         .to_owned();
     fixture.idle(&desktop.client, &session).await;
 
-    // Editing stays in this conversation until the user sends the fork.
     let composer = desktop.platform.text_input_target();
-    desktop.press("Edit and resend in a fork").await;
+    desktop.press("Edit message").await;
     // Don't let copy_input refocus the composer while the inline editor loads.
     desktop.target_after(composer).await;
     desktop.expect_text("ORIGINAL_EDIT_MESSAGE").await;
@@ -1532,22 +1531,29 @@ async fn desktop_edits_a_message_in_place_and_forks_only_when_sent() {
     assert_eq!(desktop.sessions().await.len(), 2);
     desktop.type_text("EDITED_IN_PLACE_MESSAGE").await;
     assert_eq!(desktop.sessions().await.len(), 2);
-    desktop.press("Send edited message in a fork").await;
+    desktop.press("Send correction").await;
     let edited = desktop.request(&mut fixture).await;
-    let body = edited.body.to_string();
-    assert!(body.contains("EDITED_IN_PLACE_MESSAGE"), "{body}");
-    assert!(!body.contains("ORIGINAL_EDIT_MESSAGE"), "{body}");
+    let messages = edited.body["messages"].as_array().unwrap();
+    let last = messages.last().unwrap();
+    assert_eq!(last["role"], "user");
+    let content = last["content"].as_str().unwrap();
+    assert!(content.contains("EDITED_IN_PLACE_MESSAGE"), "{content}");
+    assert!(
+        content.contains("<quoted_excerpt label=\"Correction to my earlier message\">\nORIGINAL_EDIT_MESSAGE\n</quoted_excerpt>"),
+        "{content}"
+    );
+    assert!(messages.iter().any(|message| {
+        message["role"] == "assistant"
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("ORIGINAL_EDIT_REPLY"))
+    }));
     edited.finish().await;
+    fixture.idle(&desktop.client, &session).await;
     let sessions = desktop.sessions().await;
-    assert_eq!(sessions.len(), 3);
-    let fork = sessions
-        .iter()
-        .find(|item| item["id"] != fixture.session && item["id"] != session.as_str())
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    fixture.idle(&desktop.client, &fork).await;
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().any(|item| item["id"] == session.as_str()));
+    desktop.artifact("message-correction");
     assert_eq!(fixture.request_count(), 2);
     desktop.close().await;
     fixture.finish().await;
@@ -4370,7 +4376,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_resumes_live_activity_when_scrolling_back_to_latest",
     #[cfg(target_os = "macos")]
     "desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom",
-    "desktop_edits_a_message_in_place_and_forks_only_when_sent",
+    "desktop_sends_a_quoted_correction_in_the_same_conversation",
     "desktop_asks_a_side_question_beside_a_reply",
     "desktop_asks_a_side_question_beside_a_bot_reply",
     "desktop_quotes_a_message_into_the_current_session",
@@ -4435,8 +4441,8 @@ pub(crate) fn run(name: &str) {
         #[cfg(target_os = "macos")]
         "desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom" => runtime
             .block_on(desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom()),
-        "desktop_edits_a_message_in_place_and_forks_only_when_sent" => {
-            runtime.block_on(desktop_edits_a_message_in_place_and_forks_only_when_sent())
+        "desktop_sends_a_quoted_correction_in_the_same_conversation" => {
+            runtime.block_on(desktop_sends_a_quoted_correction_in_the_same_conversation())
         }
         "desktop_asks_a_side_question_beside_a_reply" => {
             runtime.block_on(desktop_asks_a_side_question_beside_a_reply())

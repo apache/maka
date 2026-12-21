@@ -97,8 +97,12 @@ type ActionProps = EditProps & {
   menuOnly?: boolean;
 };
 
-export function MessageEdit(props: ActionProps & { inline: Signal<InlineEdit | null> }) {
-  const target = editTarget(props);
+export function MessageEdit(
+  props: ActionProps & { inline: Signal<InlineEdit | null>; archived(): boolean },
+) {
+  const originalTarget = editTarget(props);
+  const target = () =>
+    props.archived() || props.row()?.totalBytes === 0 ? null : originalTarget();
   const edit = (original: Target | null) => {
     if (original && sameTarget(target(), original) && !props.inline())
       props.inline.set({ text: null, notice: '' });
@@ -194,7 +198,7 @@ export function RegenerateInFork(
 export function MessageEditor(
   props: EditProps & {
     state: Signal<InlineEdit | null>;
-    correct(text: string, quote: QuoteRef): boolean;
+    correct(text: string, quote: QuoteRef): UiText | null;
   },
 ) {
   const host = useHost();
@@ -240,7 +244,7 @@ export function MessageEditor(
       current !== null &&
       current.text !== null &&
       current.text.trim() !== '' &&
-      current.text !== current.original &&
+      current.text.trim() !== current.original.trim() &&
       !composing() &&
       target() !== null
     );
@@ -260,14 +264,14 @@ export function MessageEditor(
       return;
     const excerpt = current.original.trim().match(/^.{1,160}/su)?.[0];
     if (!excerpt) return;
-    const accepted = props.correct(current.text, {
+    const failure = props.correct(current.text, {
       text: excerpt,
       label: tr('Correction to my earlier message'),
       sourceMessageId: row.messageId,
       sourceTurnId: row.turnId,
     });
-    if (accepted) props.state.set(null);
-    else props.state.set({ ...current, notice: uiMessage('Could not send the message.') });
+    if (failure === null) props.state.set(null);
+    else props.state.set({ ...current, notice: failure });
   };
   const focused = signal(false);
   effect(() => {
@@ -348,11 +352,11 @@ export function MessageEditor(
             >
               {current().notice !== ''
                 ? renderText(current().notice)
-                : props.row() && canRegenerateFromText(props.row()!)
-                  ? tr('Sends a correction here. The original stays in the conversation.')
-                  : tr(
+                : props.row()?.attachments?.length || props.row()?.hasReferences
+                  ? tr(
                       'Only the text is corrected. Attachments and references stay on the original.',
-                    )}
+                    )
+                  : tr('Sends a correction here. The original stays in the conversation.')}
             </Text>
             <Button
               accessibilityLabel={tr('Cancel')}
