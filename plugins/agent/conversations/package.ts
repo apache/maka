@@ -19,6 +19,7 @@
 
 import { contracts } from '../../../packages/plugin-sdk/src/index.js';
 import { one, localizePackage, localizedTitle } from '../../shared/package.js';
+import { managementCommands } from './managementCommands.js';
 import { navigationTriggers } from './navigationTriggers.js';
 
 const target = {
@@ -153,34 +154,7 @@ export default localizePackage({
           order: 50,
           trigger: 'settings',
         },
-        memory: {
-          kind: 'command',
-          title: localizedTitle('Memory'),
-          order: 51,
-          trigger: 'memory',
-          hint: '/memory',
-        },
-        skills: {
-          kind: 'command',
-          title: localizedTitle('Skills'),
-          order: 52,
-          trigger: 'skills',
-          hint: '/skills',
-        },
-        mcp: {
-          kind: 'command',
-          title: localizedTitle('MCP servers'),
-          order: 53,
-          trigger: 'mcp',
-          hint: '/mcp',
-        },
-        roles: {
-          kind: 'command',
-          title: localizedTitle('Roles'),
-          order: 54,
-          trigger: 'agents',
-          hint: '/agents',
-        },
+        ...managementCommands,
         files: {
           kind: 'command',
           title: localizedTitle('Files'),
