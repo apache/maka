@@ -1582,8 +1582,6 @@ export function createConversationUi(
       );
     clearSessionReadingPosition(sessionId);
   };
-  // Text a fork made to edit a message or regenerate a reply puts in its draft (and sends),
-  // taken once by its Conversation.
   const prefills = new Map<
     string,
     {
@@ -4599,12 +4597,10 @@ export function createConversationUi(
                     sessionActionBusy={() => switching() || isRevisionControlActive(id())}
                     openBeside={shell()?.openBeside}
                     besideSessionIds={() => shell()?.besideSessionIds?.() ?? []}
-                    // A fork made to edit or regenerate opens in the window: a side
-                    // question's card would lose it, so it offers neither.
-                    edit={
+                    regenerate={
                       input.compact?.side !== undefined
                         ? undefined
-                        : (action, text, send) => changeBrowsedSession(action, id(), { text, send })
+                        : (action, text) => changeBrowsedSession(action, id(), { text, send: true })
                     }
                     firstMessage={() => {
                       const prefill = prefills.get(id());

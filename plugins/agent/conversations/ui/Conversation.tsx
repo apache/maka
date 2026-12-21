@@ -357,6 +357,7 @@ import { SideNotes } from '../../../../products/maka/workbench/app/SideQuestionC
 import {
   MessageEdit,
   MessageEditor,
+  RegenerateInFork,
   TurnRetry,
   type InlineEdit,
 } from '../../../../products/maka/workbench/app/MessageEdit';
@@ -569,22 +570,13 @@ type ConversationProps = {
   /** Real split-pane opener (never a replace-in-place fallback). */
   openBeside?(sessionId: string): void;
   besideSessionIds?(): readonly string[];
-  /**
-   * Edit and resend a user message, or regenerate a reply (desktop): fork before
-   * the turn with its text, which the fork sends when `send` is set.
-   */
-  edit?(
-    action: Extract<SessionAction, { kind: 'fork' }>,
-    text: string,
-    send: boolean,
-  ): Promise<boolean>;
+  regenerate?(action: Extract<SessionAction, { kind: 'fork' }>, text: string): Promise<boolean>;
   /** The message this conversation was opened to send, before `takePrefill` takes it. */
   firstMessage?(): {
     text: string;
     quotes?: readonly QuoteRef[];
     files?: readonly { name: string; bytes: number; image?: boolean }[];
   } | null;
-  /** Text for an empty draft once it loads, taken once (a fork made to edit or regenerate). */
   takePrefill?(available: boolean): {
     text: string;
     send: boolean;
@@ -704,15 +696,6 @@ export function Conversation(props: ConversationProps) {
         return openingUserMessage(turn, turnId, null);
     }
     return openingUserMessage(turn, turnId, historyWindow()?.before);
-  };
-  const opensTurn = (row: Row) => {
-    const first = loadedOpening(historyTurnKey(row));
-    return (
-      first !== null &&
-      first.position !== undefined &&
-      row.position !== undefined &&
-      sameHistoryRow(first.position, row.position)
-    );
   };
   const overlay = new TranscriptOverlay();
   const transient = signal(overlay.snapshot());
@@ -8703,16 +8686,14 @@ export function Conversation(props: ConversationProps) {
                   comment={commentDraft}
                   side={sideActions}
                   extra={
-                    platform.idiom !== 'terminal' && props.edit ? (
-                      <MessageEdit
-                        regenerate
+                    platform.idiom !== 'terminal' && props.regenerate ? (
+                      <RegenerateInFork
                         menuOnly={props.compact}
                         row={() => loadedOpening(historyTurnKey(row()))}
                         sessionId={sessionId}
                         through={() => latestKnown}
                         menu={menu}
-                        opensTurn={() => true}
-                        edit={props.edit!}
+                        regenerate={props.regenerate!}
                       />
                     ) : undefined
                   }
@@ -8739,7 +8720,7 @@ export function Conversation(props: ConversationProps) {
                     )
               }
               editMessage={
-                platform.idiom !== 'terminal' && props.edit
+                platform.idiom !== 'terminal' && !props.side
                   ? (row, ownerKey, menu) => (
                       <MessageEdit
                         menuOnly={props.compact}
@@ -8748,23 +8729,23 @@ export function Conversation(props: ConversationProps) {
                         sessionId={sessionId}
                         through={() => latestKnown}
                         menu={menu}
-                        opensTurn={() => opensTurn(row())}
-                        edit={props.edit!}
-                        inline={rowState(initial.rowId).edit}
+                        inline={rowState(initial.rowId).edit!}
                       />
                     )
                   : undefined
               }
               messageEditor={
-                platform.idiom !== 'terminal' && props.edit
+                platform.idiom !== 'terminal' && !props.side
                   ? (row, ownerKey) => (
                       <MessageEditor
                         row={row}
                         ownerKey={ownerKey}
                         sessionId={sessionId}
                         through={() => latestKnown}
-                        opensTurn={() => opensTurn(row())}
-                        edit={props.edit!}
+                        correct={(text, quote) =>
+                          props.visible() &&
+                          sendExternalPrompt({ text, quotes: [quote] }) === 'sent'
+                        }
                         state={rowState(initial.rowId).edit!}
                       />
                     )
