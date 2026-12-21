@@ -17,8 +17,13 @@
  * under the License.
  */
 
-use maka_capabilities::filesystem::ReadRoot;
-use maka_session_import::catalog::{self, Format, Query};
+use futures_util::future::BoxFuture;
+use maka_capabilities::filesystem::{ReadDirectory, ReadRoot, database};
+use maka_session_import::{
+    Error,
+    access::ReadSource,
+    catalog::{self, Format, Query},
+};
 use serde_json::json;
 use std::{
     collections::BTreeSet,
@@ -350,5 +355,209 @@ async fn catalog_titles_follow_import_filtering_without_hiding_user_tag_mentions
         assert_eq!(result.entries.len(), 1);
         assert_eq!(result.entries[0].title, request);
     }
+    owner.finish().await.unwrap();
+}
+
+struct MockCodexDbSource {
+    view: ReadDirectory,
+    rows: Vec<Vec<database::Cell>>,
+}
+
+impl ReadSource for MockCodexDbSource {
+    fn open_file(
+        &self,
+        _path: String,
+    ) -> BoxFuture<'_, Result<maka_capabilities::filesystem::PinnedFile, Error>> {
+        Box::pin(async { Err(Error::Invalid("unexpected file read")) })
+    }
+    fn directory(&self, _path: String) -> BoxFuture<'_, Result<ReadDirectory, Error>> {
+        Box::pin(async { Ok(self.view.clone()) })
+    }
+    fn query_database(
+        &self,
+        input: database::Read,
+    ) -> BoxFuture<'_, Result<Vec<database::Table>, database::Error>> {
+        let rows = self.rows.clone();
+        Box::pin(async move {
+            let sql = input
+                .queries
+                .first()
+                .map(|q| q.sql.as_str())
+                .unwrap_or_default();
+            if sql.starts_with("PRAGMA table_info(threads)") {
+                let cols = [
+                    "id",
+                    "rollout_path",
+                    "cwd",
+                    "title",
+                    "updated_at",
+                    "archived",
+                    "source",
+                ];
+                return Ok(vec![database::Table {
+                    columns: vec!["name".into()],
+                    rows: cols
+                        .into_iter()
+                        .map(|name| vec![database::Cell::Text(name.into())])
+                        .collect(),
+                }]);
+            }
+            Ok(vec![database::Table {
+                columns: vec![
+                    "id".into(),
+                    "rollout_path".into(),
+                    "cwd".into(),
+                    "name".into(),
+                    "title".into(),
+                    "preview".into(),
+                    "first_user_message".into(),
+                    "created_at_ms".into(),
+                    "created_at".into(),
+                    "updated_at_ms".into(),
+                    "updated_at".into(),
+                    "archived".into(),
+                    "source".into(),
+                ],
+                rows,
+            }])
+        })
+    }
+}
+
+#[tokio::test]
+async fn codex_catalog_discovers_zst_rollouts_via_sqlite_and_filesystem() {
+    let directory = tempfile::tempdir().unwrap();
+    let root_path = directory.path().canonicalize().unwrap();
+
+    // Write dummy state_5.sqlite marker so catalog::codex chooses database path.
+    write(directory.path(), "state_5.sqlite", b"sqlite", 5_000);
+
+    let zst_a = zstd::bulk::compress(&rollout("aaa", Some("/work/a"), "Compressed A"), 3).unwrap();
+    let zst_b = zstd::bulk::compress(&rollout("bbb", Some("/work/b"), "Compressed B"), 3).unwrap();
+    write(
+        directory.path(),
+        "sessions/2026/12/rollout-2026-12-01-aaa.jsonl.zst",
+        &zst_a,
+        10_000,
+    );
+    write(
+        directory.path(),
+        "sessions/2026/12/rollout-2026-12-02-bbb.jsonl.zst",
+        &zst_b,
+        20_000,
+    );
+    // Corrupt .jsonl.zst and non-zstd-magic .jsonl.zst should be skipped cleanly during filesystem scan.
+    write(
+        directory.path(),
+        "sessions/2026/12/rollout-2026-12-03-bad.jsonl.zst",
+        b"\x28\xb5\x2f\xfdcorrupt",
+        30_000,
+    );
+    write(
+        directory.path(),
+        "sessions/2026/12/rollout-2026-12-04-plain.jsonl.zst",
+        &rollout("plain", Some("/work/plain"), "Plain masquerading as zst"),
+        31_000,
+    );
+    // Large > 512 KiB compressed `.jsonl.zst` exercises bounded partial-window decompression in summary::read.
+    let mut big_raw = rollout("ccc", Some("/work/c"), "Large compressed C");
+    let mut seed = 0xfeed_face_cafe_beefu64;
+    let mut filler = String::with_capacity(900 * 1024);
+    for _ in 0..(900 * 1024) {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let ch = b'!' + ((seed >> 56) as u8 % 93);
+        let ch = if ch == b'"' || ch == b'\\' { b'x' } else { ch };
+        filler.push(ch as char);
+    }
+    big_raw.extend_from_slice(
+        format!(
+            "{}\n",
+            json!({"type":"event_msg","payload":{"type":"agent_message","message":filler}})
+        )
+        .as_bytes(),
+    );
+    let zst_c = zstd::bulk::compress(&big_raw, 1).unwrap();
+    assert!(
+        zst_c.len() > 512 * 1024,
+        "fixture must exceed 512 KiB summary window"
+    );
+    write(
+        directory.path(),
+        "sessions/2026/12/rollout-2026-12-05-ccc.jsonl.zst",
+        &zst_c,
+        25_000,
+    );
+
+    let owner = owner();
+    let root = ReadRoot::open(directory.path()).await.unwrap();
+    let view = root.bind_scope(&owner);
+
+    // 1. Filesystem fallback discovers `.jsonl.zst` (including >512 KiB partial window) and skips corrupt/non-zstd files.
+    let fs_page = catalog::list(&view, Format::Codex, query()).await.unwrap();
+    assert_eq!(fs_page.entries.len(), 3);
+    assert_eq!(fs_page.entries[0].id, "ccc");
+    assert_eq!(fs_page.entries[0].title, "Large compressed C");
+    assert_eq!(fs_page.entries[1].id, "bbb");
+    assert_eq!(fs_page.entries[1].title, "Compressed B");
+    assert_eq!(
+        fs_page.entries[1].path,
+        "sessions/2026/12/rollout-2026-12-02-bbb.jsonl.zst"
+    );
+    assert_eq!(fs_page.entries[2].id, "aaa");
+    assert_eq!(fs_page.entries[2].title, "Compressed A");
+
+    // 2. Database-backed catalog resolves `.jsonl` DB paths to `.jsonl.zst` on disk
+    // and accepts `.jsonl.zst` DB paths directly.
+    let db_path_a = root_path
+        .join("sessions/2026/12/rollout-2026-12-01-aaa.jsonl")
+        .to_string_lossy()
+        .into_owned();
+    let db_path_b = root_path
+        .join("sessions/2026/12/rollout-2026-12-02-bbb.jsonl.zst")
+        .to_string_lossy()
+        .into_owned();
+    let row = |id: &str, rollout_path: String, title: &str, updated_at: i64| {
+        vec![
+            database::Cell::Text(id.into()),
+            database::Cell::Text(rollout_path),
+            database::Cell::Text("/work".into()),
+            database::Cell::Null,
+            database::Cell::Text(title.into()),
+            database::Cell::Null,
+            database::Cell::Null,
+            database::Cell::Null,
+            database::Cell::Null,
+            database::Cell::Null,
+            database::Cell::Integer(updated_at),
+            database::Cell::Integer(0),
+            database::Cell::Text("vscode".into()),
+        ]
+    };
+    let db_source = MockCodexDbSource {
+        view: view.clone(),
+        rows: vec![
+            row("aaa", db_path_a, "Compressed A", 1_790_000_001),
+            row("bbb", db_path_b, "Compressed B", 1_790_000_002),
+        ],
+    };
+    let db_page = catalog::codex(
+        &db_source,
+        root_path.to_string_lossy().into_owned(),
+        query(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(db_page.entries.len(), 2);
+    assert_eq!(db_page.entries[0].id, "bbb");
+    assert_eq!(
+        db_page.entries[0].path,
+        "sessions/2026/12/rollout-2026-12-02-bbb.jsonl.zst"
+    );
+    assert_eq!(db_page.entries[1].id, "aaa");
+    assert_eq!(
+        db_page.entries[1].path,
+        "sessions/2026/12/rollout-2026-12-01-aaa.jsonl.zst"
+    );
+
     owner.finish().await.unwrap();
 }
