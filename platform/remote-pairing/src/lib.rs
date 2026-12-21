@@ -19,9 +19,14 @@
 
 pub mod directory;
 mod identity;
+pub mod relay_grant;
 pub mod room_invite;
 
 pub use identity::{DeviceIdentity, DevicePublicKey, parse_peer_id};
+pub use relay_grant::{
+    MAX_RELAY_GRANT_BYTES, RELAY_GRANT_PREFIX, RelayGrantError, RelayGrantScope, RelaySecret,
+    VerifiedRelayGrant, mint_relay_grant, verify_relay_grant,
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
