@@ -548,6 +548,8 @@ export interface SettingsPageNavigation<Element = unknown> {
   ownsError?(): boolean;
   /** The page's one command, drawn beside its title. */
   action?(): SettingsPageAction | null;
+  /** Optional quiet secondary command drawn beside `action`. */
+  secondaryAction?(): SettingsPageAction | null;
 }
 
 export interface SettingsPageInput<Element = unknown> {
