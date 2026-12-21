@@ -863,3 +863,5 @@ fn passage(
 }
 mod material;
 mod preview;
+#[cfg(test)]
+mod tests;
