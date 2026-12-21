@@ -95,6 +95,8 @@
   "title.Compact conversation": "壓縮對話上下文",
   "title.Configure MCP servers": "設定 MCP 伺服器",
   "title.Connections & models": "連線與模型",
+  "title.Copy reply": "複製回覆",
+  "title.Copy the latest reply or use /copy N to count back": "複製最新回覆，或用 /copy N 複製倒數第 N 則回覆",
   "title.Current diff": "目前差異",
   "title.Dictation": "語音聽寫",
   "title.Discord": "Discord",

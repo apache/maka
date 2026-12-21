@@ -95,6 +95,8 @@
   "title.Compact conversation": "Compact conversation",
   "title.Configure MCP servers": "Configure MCP servers",
   "title.Connections & models": "Connections & models",
+  "title.Copy reply": "Copy reply",
+  "title.Copy the latest reply or use /copy N to count back": "Copy the latest reply or use /copy N to count back",
   "title.Current diff": "Current diff",
   "title.Dictation": "Dictation",
   "title.Discord": "Discord",

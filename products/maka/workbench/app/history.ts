@@ -157,6 +157,21 @@ export function isReplyWithActions(
   );
 }
 
+export function recentReplyTarget(ordinal: number) {
+  let lastKey: string | undefined;
+  return (chunks: readonly AgentHistoryChunk[]) => {
+    for (let i = chunks.length - 1; i >= 0; i--) {
+      const chunk = chunks[i]!;
+      if (!isReplyWithActions(chunk) || !chunk.totalBytes) continue;
+      const key = historyRowKey(chunk.position);
+      if (key === lastKey) continue;
+      lastKey = key;
+      if (--ordinal === 0) return chunk.position;
+    }
+    return null;
+  };
+}
+
 export function modelPartRowId({ stepId, attemptId, ordinal }: NonNullable<Row['modelPart']>) {
   return `model/${stepId}/${attemptId}/${ordinal}`;
 }

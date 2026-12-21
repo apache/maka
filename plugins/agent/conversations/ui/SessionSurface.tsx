@@ -5359,6 +5359,7 @@ export function createConversationUi(
       }
       if (id === 'bot') return true;
       if (id === 'goal') return handle()?.goal.view()?.enabled ?? pendingWorkspace() !== null;
+      if (id === 'copy') return !!handle()?.connected();
       if (['compact', 'latest', 'history-focus', 'activity-focus'].includes(id))
         return handle() !== null;
       if (id === 'stop') return !!handle()?.connected() && handle()?.run() != null;
@@ -5414,6 +5415,9 @@ export function createConversationUi(
           return commandGoal(source, argument);
         case 'compact':
           return commandCompact(source, argument);
+        case 'copy':
+          if (closeCommand(source)) return handle()?.copyReply(argument);
+          return false;
         case 'latest':
           return commandLatest({
             ...source,

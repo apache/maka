@@ -95,6 +95,8 @@
   "title.Compact conversation": "会話を圧縮",
   "title.Configure MCP servers": "MCP サーバーを設定",
   "title.Connections & models": "接続とモデル",
+  "title.Copy reply": "返信をコピー",
+  "title.Copy the latest reply or use /copy N to count back": "最新の返信をコピーします。/copy N で新しい順に N 番目の返信をコピーします",
   "title.Current diff": "現在の差分",
   "title.Dictation": "音声入力",
   "title.Discord": "Discord",

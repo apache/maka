@@ -1507,6 +1507,7 @@ const commandIcons: Partial<Record<string, IconName>> = {
   files: 'file',
   goal: 'goal',
   compact: 'compaction',
+  copy: 'copy',
   latest: 'latest',
   history: 'up',
   activity: 'activity',

@@ -274,6 +274,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       'files',
       'compact',
       'goal',
+      'copy',
       'latest',
       'history-focus',
       'activity-focus',

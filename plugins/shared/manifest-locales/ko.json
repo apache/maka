@@ -95,6 +95,8 @@
   "title.Compact conversation": "대화 압축",
   "title.Configure MCP servers": "MCP 서버 구성",
   "title.Connections & models": "연결 및 모델",
+  "title.Copy reply": "답변 복사",
+  "title.Copy the latest reply or use /copy N to count back": "최근 답변을 복사합니다. /copy N을 입력하면 최신순으로 N번째 답변을 복사합니다",
   "title.Current diff": "현재 Diff",
   "title.Dictation": "받아쓰기",
   "title.Discord": "Discord",

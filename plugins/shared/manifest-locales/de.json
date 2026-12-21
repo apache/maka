@@ -95,6 +95,8 @@
   "title.Compact conversation": "Unterhaltung komprimieren",
   "title.Configure MCP servers": "MCP-Server konfigurieren",
   "title.Connections & models": "Verbindungen & Modelle",
+  "title.Copy reply": "Antwort kopieren",
+  "title.Copy the latest reply or use /copy N to count back": "Letzte Antwort kopieren oder mit /copy N rückwärts zählen",
   "title.Current diff": "Aktueller Diff",
   "title.Dictation": "Diktat",
   "title.Discord": "Discord",
