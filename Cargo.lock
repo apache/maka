@@ -8169,6 +8169,7 @@ dependencies = [
  "maka-host-runtime",
  "maka-packages",
  "maka-remote-pairing",
+ "n0-error",
  "netdev",
  "rcgen",
  "reqwest",
