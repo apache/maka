@@ -38,6 +38,7 @@
   "Access denied.": "Access denied.",
   "ACP agent": "ACP agent",
   "Active calls: {count}": "Active calls: {count}",
+  "Agent display name": "Agent display name",
   "Allow access to this computer": "Allow access to this computer",
   "Allow access to this computer for {device}": "Allow access to this computer for {device}",
   "API key": "API key",

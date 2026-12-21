@@ -35,8 +35,10 @@ import {
 } from 'nsh';
 import { Input, NavPage } from 'nsh/base';
 import {
+  formatGuestAgentName,
   formatRoomLatency,
   isOwnRoomMessage,
+  resolveGuestAgentOwner,
   roomAuthorMember,
   type RoomLink,
 } from '../../../../workbench/app/roomMessage';
@@ -182,7 +184,15 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
     if (!message) return tr('Reply');
     if (isOwnRoomMessage(message, membershipId)) return tr('You');
     const author = message.author;
-    if (author.kind === 'guest_agent' || author.kind === 'guest_human') return author.displayName;
+    if (author.kind === 'guest_human') return author.displayName;
+    if (author.kind === 'guest_agent') {
+      const owner = resolveGuestAgentOwner(
+        author.membershipId,
+        { ownerName: author.ownerName },
+        members(),
+      );
+      return formatGuestAgentName(author.displayName, owner, tr('Guest agent'));
+    }
     const id = roomAuthorMember(message, true) ?? 'human';
     if (id === 'human') return tr('Room owner');
     return members().get(id)?.title ?? tr('Unknown');

@@ -21,8 +21,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildPdfQuote } from '../app/stageFileQuote.ts';
 import {
+  buildRoomMentionChoices,
   extractInlineMentionIds,
   extractInlineRoleMentions,
+  formatGuestAgentName,
+  formatGuestMemberLabel,
   formatRoomLatency,
   formatInlineMention,
   formatInlineRoleMention,
@@ -166,4 +169,105 @@ test('formatRoomLatency formats sub-millisecond and rounded millisecond RTTs cle
   assert.equal(formatRoomLatency(0.4), '<1 ms');
   assert.equal(formatRoomLatency(0.6), '1 ms');
   assert.equal(formatRoomLatency(42), '42 ms');
+});
+
+test('formatGuestAgentName and formatGuestMemberLabel disambiguate duplicate guest Bakas by owner', () => {
+  assert.equal(formatGuestAgentName('Baka', 'Alice', 'Guest agent'), 'Baka · Alice');
+  assert.equal(formatGuestAgentName('Baka', '  ', 'Guest agent'), 'Baka · Guest agent');
+  assert.equal(formatGuestAgentName('Baka', undefined, 'Guest agent'), 'Baka · Guest agent');
+  // Avoid "Alice · Alice" self-duplication (with or without fallback label).
+  assert.equal(formatGuestAgentName('Alice', 'Alice', 'Guest agent'), 'Alice · Guest agent');
+  assert.equal(formatGuestAgentName('Alice', 'alice', 'Guest agent'), 'Alice · Guest agent');
+  assert.equal(formatGuestAgentName('Alice', 'alice'), 'Alice');
+  assert.equal(formatGuestAgentName('Baka', undefined), 'Baka');
+
+  const membersById = new Map([
+    ['guest_human_m1', { title: 'Alice' }],
+    ['guest_agent_m1', { title: 'Baka', ownerName: 'Alice' }],
+    ['guest_human_m2', { title: 'Bob' }],
+    // Simulate legacy Home response omitting ownerName on guest_agent: falls back to paired guest_human.
+    ['guest_agent_m2', { title: 'Baka' }],
+    ['guest_agent_m3', { title: 'Baka' }],
+  ]);
+  const labels = { guest: 'Guest', guestAgent: 'Guest agent' };
+  assert.equal(formatGuestMemberLabel('guest_agent_m1', membersById, labels), 'Baka · Alice');
+  assert.equal(formatGuestMemberLabel('guest_agent_m2', membersById, labels), 'Baka · Bob');
+  assert.equal(formatGuestMemberLabel('guest_agent_m3', membersById, labels), 'Baka · Guest agent');
+  assert.equal(formatGuestMemberLabel('guest_human_m1', membersById, labels), 'Alice · Guest');
+});
+
+test('buildRoomMentionChoices filters duplicate guest Bakas by owner name', () => {
+  const members = [
+    {
+      sessionId: 'guest_human_m1',
+      title: 'Alice',
+      workspacePath: '',
+      activity: 'idle',
+      pendingInteractions: 0,
+      archived: false,
+      unavailable: false,
+    },
+    {
+      sessionId: 'guest_agent_m1',
+      title: 'Baka',
+      ownerName: 'Alice',
+      workspacePath: '',
+      activity: 'idle',
+      pendingInteractions: 0,
+      archived: false,
+      unavailable: false,
+    },
+    {
+      sessionId: 'guest_human_m2',
+      title: 'Bob',
+      workspacePath: '',
+      activity: 'idle',
+      pendingInteractions: 0,
+      archived: false,
+      unavailable: false,
+    },
+    {
+      sessionId: 'guest_agent_m2',
+      title: 'Baka',
+      ownerName: 'Bob',
+      workspacePath: '',
+      activity: 'idle',
+      pendingInteractions: 0,
+      archived: false,
+      unavailable: false,
+    },
+  ];
+  const byOwner = buildRoomMentionChoices({
+    roomId: 's_room',
+    members,
+    sessions: [],
+    alreadyMentioned: new Set(),
+    query: 'bob',
+    allLabel: 'All room members',
+    allKeywords: ['all'],
+  });
+  assert.deepEqual(
+    byOwner.map((entry) => [entry.id, entry.title]),
+    [
+      ['guest_human_m2', 'Bob'],
+      ['guest_agent_m2', 'Baka · Bob'],
+    ],
+  );
+
+  const byBot = buildRoomMentionChoices({
+    roomId: 's_room',
+    members,
+    sessions: [],
+    alreadyMentioned: new Set(),
+    query: 'baka',
+    allLabel: 'All room members',
+    allKeywords: ['all'],
+  });
+  assert.deepEqual(
+    byBot.map((entry) => [entry.id, entry.title]),
+    [
+      ['guest_agent_m1', 'Baka · Alice'],
+      ['guest_agent_m2', 'Baka · Bob'],
+    ],
+  );
 });

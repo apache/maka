@@ -49,6 +49,7 @@ import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './Compac
 import { replyDetails, replyMetrics } from './replyDetails';
 import { SkillMessage, userMessagePresentation } from './SkillMessage';
 import { isInvitationOnly } from './RoomInviteCard';
+import { formatGuestAgentName } from './roomMessage';
 import { UserMessageBody } from './UserMessageBody';
 import {
   durations,
@@ -409,11 +410,17 @@ export function MessageRow({
                 return tr('From room human', { room: roomName });
               }
               const sender =
-                rawOrigin.author.kind === 'guest_human' || rawOrigin.author.kind === 'guest_agent'
+                rawOrigin.author.kind === 'guest_human'
                   ? rawOrigin.author.displayName
-                  : rawOrigin.author.kind === 'remote'
-                    ? remoteLabel(rawOrigin.author.rootId, rawOrigin.author.sessionId)
-                    : sessionTitle(rawOrigin.author.execution.sessionId, senders);
+                  : rawOrigin.author.kind === 'guest_agent'
+                    ? formatGuestAgentName(
+                        rawOrigin.author.displayName,
+                        rawOrigin.author.ownerName,
+                        tr('Guest agent'),
+                      )
+                    : rawOrigin.author.kind === 'remote'
+                      ? remoteLabel(rawOrigin.author.rootId, rawOrigin.author.sessionId)
+                      : sessionTitle(rawOrigin.author.execution.sessionId, senders);
               return tr('From room agent', {
                 room: roomName,
                 sender,

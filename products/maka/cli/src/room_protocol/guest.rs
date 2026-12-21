@@ -405,8 +405,20 @@ impl GuestRooms {
         name: &str,
         local_session_id: Option<String>,
     ) -> Result<String> {
+        self.join_with_agent_name(uri, name, local_session_id, None)
+            .await
+    }
+
+    pub async fn join_with_agent_name(
+        &self,
+        uri: &str,
+        name: &str,
+        local_session_id: Option<String>,
+        agent_display_name: Option<String>,
+    ) -> Result<String> {
         let invite = RoomInvite::parse(uri, now_ms())?;
-        self.join_invite(invite, uri, name, local_session_id).await
+        self.join_invite(invite, uri, name, local_session_id, agent_display_name)
+            .await
     }
 
     async fn join_invite(
@@ -415,7 +427,26 @@ impl GuestRooms {
         uri: &str,
         name: &str,
         local_session_id: Option<String>,
+        agent_display_name: Option<String>,
     ) -> Result<String> {
+        let local_session_id = local_session_id
+            .as_deref()
+            .map(validate_pairing_name)
+            .transpose()?
+            .map(str::to_owned);
+        let custom_agent_title = match agent_display_name.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                if local_session_id.is_none() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Agent display name requires a bound Agent session",
+                    )
+                    .into());
+                }
+                Some(validate_pairing_name(raw)?.to_owned())
+            }
+            _ => None,
+        };
         let home = Home {
             peer_id: invite.home_peer_id,
             root_id: invite.home_root_id,
@@ -423,7 +454,7 @@ impl GuestRooms {
         // Never persist short-lived RoomInvite grants to SQLite; Redeem returns the
         // durable peer-bound RoomMember routes persisted on activation.
         let pending_routes = invite.routes.stripped_grants();
-        let join = self
+        let mut join = self
             .guest
             .data
             .write(BeginJoin {
@@ -434,15 +465,14 @@ impl GuestRooms {
                 home_name: invite.host_name,
                 mode: invite.mode.as_str().into(),
                 routes_json: serde_json::to_string(&pending_routes)?,
-                local_session_id: local_session_id
-                    .as_deref()
-                    .map(validate_pairing_name)
-                    .transpose()?
-                    .map(str::to_owned),
+                local_session_id,
                 human_display_name: validate_pairing_name(name)?.to_owned(),
                 at: now_ms() as i64,
             })
             .await?;
+        if let (Some(agent), Some(custom_title)) = (&mut join.agent, custom_agent_title) {
+            agent.title = custom_title;
+        }
         let id = if let Some(id) = join.membership_id {
             let existing = self.joined(&id).await?;
             let current_routes = existing
@@ -1149,6 +1179,7 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         uri: &'a str,
         name: &'a str,
         session: Option<String>,
+        agent_display_name: Option<String>,
         source: RoomJoinSource,
     ) -> BoxFuture<'a, StdResult<RoomJoined, String>> {
         Box::pin(async move {
@@ -1161,7 +1192,7 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
             }
             let session_id = room_uri(&invite.home_root_id, &invite.room_id);
             let membership_id = self
-                .join_invite(invite, uri, name, session)
+                .join_invite(invite, uri, name, session, agent_display_name)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(RoomJoined {

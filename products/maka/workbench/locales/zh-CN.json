@@ -38,6 +38,7 @@
   "Access denied.": "访问被拒绝。",
   "ACP agent": "ACP 智能体",
   "Active calls: {count}": "活跃调用：{count}",
+  "Agent display name": "Agent 显示名",
   "Allow access to this computer": "允许访问此电脑",
   "Allow access to this computer for {device}": "允许 {device} 访问此电脑",
   "API key": "API 密钥",

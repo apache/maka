@@ -881,6 +881,7 @@ export type AgentDeliverRootOperationInput_AgentRoomAuthor =
       kind: 'guest_agent';
       membershipId: string;
       displayName: string;
+      ownerName?: string | null;
     };
 export type AgentDeliverRootOperationInput_CompletionDestination =
   | {
@@ -2564,6 +2565,12 @@ export type AgentRoomManageInput_AgentRoomManageAction =
   | {
       kind: 'delete_message';
       messageId: string;
+    }
+  | {
+      kind: 'rename_guest_member';
+      membershipId: string;
+      humanDisplayName?: string | null;
+      agentTitle?: string | null;
     };
 export type AgentRoomSearchOutput_AgentRoomAuthor =
   | {
@@ -2591,6 +2598,7 @@ export type AgentRoomSearchOutput_AgentRoomAuthor =
       kind: 'guest_agent';
       membershipId: string;
       displayName: string;
+      ownerName?: string | null;
     };
 export type AgentRoomSearchOutput_RunId = string;
 export type AgentRoomSearchOutput_AttachmentKind =
@@ -3081,6 +3089,7 @@ export type AgentSessionManageInput_AgentSessionManageAction =
       kind: 'join_room';
       uri: string;
       name: string;
+      agentDisplayName?: string | null;
     }
   | {
       kind: 'update';
@@ -3432,6 +3441,12 @@ export type AgentSessionManageOutput_AgentRoomManageResult =
   | {
       kind: 'message_updated';
       message: AgentSessionManageOutput_AgentRoomMessage;
+    }
+  | {
+      kind: 'guest_member_renamed';
+      membershipId: string;
+      humanDisplayName: string;
+      agentTitle?: string | null;
     };
 export type AgentSessionManageOutput_AgentRoomAuthor =
   | {
@@ -3459,6 +3474,7 @@ export type AgentSessionManageOutput_AgentRoomAuthor =
       kind: 'guest_agent';
       membershipId: string;
       displayName: string;
+      ownerName?: string | null;
     };
 export type AgentSessionManageOutput_AttachmentKind =
   | 'image'
@@ -3980,6 +3996,7 @@ export type AgentSessionReadOutput_AgentRoomAuthor =
       kind: 'guest_agent';
       membershipId: string;
       displayName: string;
+      ownerName?: string | null;
     };
 export type AgentSessionReadOutput_RoomDelivery =
   | {
@@ -5823,6 +5840,7 @@ export interface ServiceMethods {
         uri: string;
         name: string;
         sessionId?: string | null;
+        agentDisplayName?: string | null;
       };
       output: {
         sessionId: string;
@@ -6851,6 +6869,12 @@ export interface ServiceMethods {
         | {
             kind: 'message_updated';
             message: Runtime.AgentRoomMessage;
+          }
+        | {
+            kind: 'guest_member_renamed';
+            membershipId: string;
+            humanDisplayName: string;
+            agentTitle?: string | null;
           };
     };
     roomPost: {
@@ -11839,6 +11863,7 @@ export interface AgentSessionReadOutput_AgentRoomMember {
   rootName?: string | null;
   sessionId: string;
   title: string;
+  ownerName?: string | null;
   roleName?: string | null;
   roleSlug?: string | null;
   workspacePath: string;

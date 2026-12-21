@@ -1737,7 +1737,12 @@ impl Owner {
         operation: &RecoveryRef,
         scope: &Scope,
     ) -> Result<NativeMutation<SessionManageOutput>, String> {
-        if let SessionManageAction::JoinRoom { uri, name } = input.action {
+        if let SessionManageAction::JoinRoom {
+            uri,
+            name,
+            agent_display_name,
+        } = input.action
+        {
             let RoomJoined {
                 session_id,
                 membership_id,
@@ -1747,6 +1752,7 @@ impl Owner {
                         uri,
                         name,
                         session_id: input.session_id,
+                        agent_display_name,
                     },
                     joined_rooms::RoomJoinSource::SessionManage,
                     scope,
@@ -2096,10 +2102,12 @@ fn participant_name_map(members: &[RoomMember]) -> std::collections::HashMap<Str
     members
         .iter()
         .map(|m| {
+            let base =
+                maka_agent_facts::room::format_guest_agent_label(&m.title, m.owner_name.as_deref());
             let label = if m.unavailable {
-                format!("{} (deleted)", m.title)
+                format!("{base} (deleted)")
             } else {
-                m.title.clone()
+                base
             };
             (m.session_id.clone(), label)
         })
@@ -2111,8 +2119,15 @@ fn fact_to_room_post_entry(
     names: &std::collections::HashMap<String, String>,
 ) -> RoomPostEntry {
     let author_name = match &m.author {
-        RoomAuthor::GuestHuman { display_name, .. }
-        | RoomAuthor::GuestAgent { display_name, .. } => Some(display_name.clone()),
+        RoomAuthor::GuestHuman { display_name, .. } => Some(display_name.clone()),
+        RoomAuthor::GuestAgent {
+            display_name,
+            owner_name,
+            ..
+        } => Some(maka_agent_facts::room::format_guest_agent_label(
+            display_name,
+            owner_name.as_deref(),
+        )),
         RoomAuthor::Session { execution } => names
             .get(&execution.session_id)
             .cloned()
@@ -2273,12 +2288,14 @@ fn format_room_post_markdown(
                     .iter()
                     .map(|a| match a {
                         RoomActor::Human => "Human".to_owned(),
-                        RoomActor::GuestHuman { membership_id } => {
-                            format!("Guest human ({membership_id})")
-                        }
-                        RoomActor::GuestAgent { membership_id } => {
-                            format!("Guest agent ({membership_id})")
-                        }
+                        RoomActor::GuestHuman { membership_id } => names
+                            .get(&format!("guest_human_{membership_id}"))
+                            .cloned()
+                            .unwrap_or_else(|| format!("Guest human ({membership_id})")),
+                        RoomActor::GuestAgent { membership_id } => names
+                            .get(&format!("guest_agent_{membership_id}"))
+                            .cloned()
+                            .unwrap_or_else(|| format!("Guest agent ({membership_id})")),
                         RoomActor::Session { session_id } => names
                             .get(session_id)
                             .cloned()

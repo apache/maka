@@ -38,6 +38,7 @@
   "Access denied.": "アクセスが拒否されました。",
   "ACP agent": "ACP エージェント",
   "Active calls: {count}": "実行中の呼び出し：{count}",
+  "Agent display name": "エージェントの表示名",
   "Allow access to this computer": "このコンピュータへのアクセスを許可",
   "Allow access to this computer for {device}": "{device} にこのコンピュータへのアクセスを許可",
   "API key": "API キー",

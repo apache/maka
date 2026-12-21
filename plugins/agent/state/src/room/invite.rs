@@ -46,6 +46,34 @@ pub struct AgentHint {
     pub title: String,
 }
 
+const MAX_DISPLAY_NAME_BYTES: usize = 128;
+
+pub fn validate_display_name(raw: &str) -> Result<&str, StoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(invalid("Display name must not be empty"));
+    }
+    if trimmed.len() > MAX_DISPLAY_NAME_BYTES {
+        return Err(invalid("Display name must be 128 UTF-8 bytes or fewer"));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(invalid("Display name must not contain control characters"));
+    }
+    Ok(trimmed)
+}
+
+pub(super) fn non_empty_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenamedGuestMember {
+    pub membership_id: String,
+    pub human_display_name: String,
+    pub agent_title: Option<String>,
+}
+
 pub struct Redemption {
     pub peer: String,
     pub join_id: String,
@@ -393,6 +421,37 @@ impl RoomStore {
             .await
     }
 
+    pub fn rename_guest_member_statement(
+        &self,
+        room: String,
+        membership_id: String,
+        human_display_name: Option<String>,
+        agent_title: Option<String>,
+    ) -> impl Statement<Value = RenamedGuestMember, Output = RenamedGuestMember> + 'static {
+        let owner = self.owner.clone();
+        Write(move |db: &Connection| {
+            let owner = serde_json::to_string(&owner)?;
+            super::ensure_room_writable(db, &owner, &room)?;
+            let (renamed, changed) = rename_guest_membership_tx(
+                db,
+                &owner,
+                &room,
+                &membership_id,
+                human_display_name.as_deref(),
+                agent_title.as_deref(),
+            )?;
+            if changed {
+                Ok(change(renamed, Some(room.clone())))
+            } else {
+                Ok(Prepared {
+                    value: renamed,
+                    changed: false,
+                    notification: Notification::NONE,
+                })
+            }
+        })
+    }
+
     pub async fn membership(&self, peer: &str, id: &str) -> Result<Membership, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         let peer = peer.to_owned();
@@ -438,6 +497,59 @@ pub(super) fn revoke_active(
     Ok(true)
 }
 
+pub(super) fn rename_guest_membership_tx(
+    db: &Connection,
+    owner: &str,
+    room: &str,
+    membership_id: &str,
+    human_display_name: Option<&str>,
+    agent_title: Option<&str>,
+) -> Result<(RenamedGuestMember, bool), StoreError> {
+    if human_display_name.is_none() && agent_title.is_none() {
+        return Err(invalid("At least one display name must be provided"));
+    }
+    let next_human = human_display_name.map(validate_display_name).transpose()?;
+    let next_agent = agent_title.map(validate_display_name).transpose()?;
+    let (current_human, current_agent, mode): (String, Option<String>, String) = db
+        .query_row(
+            "SELECT human_display_name,agent_title,mode FROM agent_room_memberships
+             WHERE owner=? AND room=? AND membership_id=? AND status='active'",
+            params![owner, room, membership_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or(StoreError::SessionNotFound)?;
+    if next_agent.is_some() && (mode != "collaborate" || current_agent.is_none()) {
+        return Err(invalid("Guest membership has no bound agent"));
+    }
+    let resolved_human = next_human.unwrap_or(&current_human).to_owned();
+    let resolved_agent = match next_agent {
+        Some(title) => Some(title.to_owned()),
+        None => current_agent.clone(),
+    };
+    let changed = resolved_human != current_human || resolved_agent != current_agent;
+    if changed {
+        db.execute(
+            "UPDATE agent_room_memberships SET human_display_name=?,agent_title=?
+             WHERE owner=? AND room=? AND membership_id=? AND status='active'",
+            params![resolved_human, resolved_agent, owner, room, membership_id],
+        )?;
+        bump(db, owner, room)?;
+    }
+    Ok((
+        RenamedGuestMember {
+            membership_id: membership_id.to_owned(),
+            human_display_name: resolved_human,
+            agent_title: if mode == "collaborate" {
+                resolved_agent
+            } else {
+                None
+            },
+        },
+        changed,
+    ))
+}
+
 fn bump(db: &Connection, owner: &str, room: &str) -> Result<(), StoreError> {
     db.execute(
         "UPDATE agent_rooms SET revision=revision+1 WHERE owner=? AND session=?",
@@ -478,7 +590,7 @@ impl Membership {
             let members = super::projection::roster(db, &self.owner, &self.room)?;
             if !mentions
                 .iter()
-                .all(|id| members.iter().any(|(member, _)| member == id))
+                .all(|id| members.iter().any(|member| member.address == *id))
             {
                 return Err(invalid("Mention target left the room"));
             }

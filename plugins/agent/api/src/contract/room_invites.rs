@@ -112,6 +112,8 @@ pub struct JoinRoom {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_display_name: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]

@@ -2164,6 +2164,13 @@ pub enum RoomManageAction {
     DeleteMessage {
         message_id: String,
     },
+    RenameGuestMember {
+        membership_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        human_display_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_title: Option<String>,
+    },
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -2204,6 +2211,12 @@ pub enum RoomManageResult {
     },
     MessageUpdated {
         message: Box<RoomMessage>,
+    },
+    GuestMemberRenamed {
+        membership_id: String,
+        human_display_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_title: Option<String>,
     },
 }
 

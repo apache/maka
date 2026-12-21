@@ -389,6 +389,10 @@ impl Statement for PostStatement {
             pinned: false,
             delivery_states: Vec::new(),
         };
+        let saved_owner_name = match &mut message.author {
+            RoomAuthor::GuestAgent { owner_name, .. } => owner_name.take(),
+            _ => None,
+        };
         let existing = get_raw(c, &owner, &session, &message.id)?;
         for target in &message.mentions {
             let Some(member) = target.strip_prefix("guest_agent_") else {
@@ -435,11 +439,14 @@ impl Statement for PostStatement {
                 }
             });
         }
-        if let Some(existing) = existing {
+        if let Some(mut existing) = existing {
             message.sequence = existing.sequence;
             message.at = existing.at;
             if message != existing {
                 return Err(StoreError::EventConflict);
+            }
+            if let RoomAuthor::GuestAgent { owner_name, .. } = &mut existing.author {
+                *owner_name = saved_owner_name;
             }
             return Ok(Prepared {
                 value: existing,
@@ -494,6 +501,9 @@ impl Statement for PostStatement {
                    AND NOT EXISTS(SELECT 1 FROM agent_rooms r WHERE r.owner=?1 AND r.session=?3)",
                 params![owner, session, member, at.0],
             )?;
+        }
+        if let RoomAuthor::GuestAgent { owner_name, .. } = &mut message.author {
+            *owner_name = saved_owner_name;
         }
         Ok(Prepared {
             value: message,
@@ -1014,7 +1024,11 @@ fn can_mutate_message(author: &RoomAuthor, actor: &RoomActor) -> bool {
     }
 }
 
-fn ensure_room_writable(c: &Connection, owner: &str, session: &str) -> Result<(), StoreError> {
+pub(super) fn ensure_room_writable(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<(), StoreError> {
     let available: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_rooms r JOIN session_control s ON s.id=r.session WHERE r.owner=? AND r.session=? AND s.archived=0 AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1))",
         params![owner, session],
@@ -1250,7 +1264,9 @@ impl Query for ContextSnapshotQuery {
             .collect::<Result<Vec<_>, _>>()?;
         recent.reverse();
         let has_earlier = recent.first().is_some_and(|m| m.sequence > 1);
-        let pinned = load_pinned_messages(c, &owner, &self.session, Some(5))?;
+        let mut pinned = load_pinned_messages(c, &owner, &self.session, Some(5))?;
+        resolve_guest_authors(c, &owner, &self.session, &mut recent)?;
+        resolve_guest_authors(c, &owner, &self.session, &mut pinned)?;
 
         let mut member_ids = BTreeSet::new();
         for id in &self.extra_session_ids {
@@ -1552,6 +1568,7 @@ fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMe
             title: title
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or_else(|| id.clone()),
+            owner_name: None,
             session_id: id,
             role_name: None,
             role_slug: None,
@@ -1571,18 +1588,19 @@ fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMe
     let mut rows = guests.query(params![owner, session])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
+        let human_name: String = row.get(1)?;
         let at = Some(unsigned(row.get(3)?)?);
+        let owner_name = invite::non_empty_name(&human_name);
         members.push(RoomMember::projected(
             format!("guest_human_{id}"),
-            row.get(1)?,
+            human_name,
             at,
         ));
         if let Some(title) = row.get(2)? {
-            members.push(RoomMember::projected(
-                format!("guest_agent_{id}"),
-                title,
-                at,
-            ));
+            members.push(
+                RoomMember::projected(format!("guest_agent_{id}"), title, at)
+                    .with_owner_name(owner_name),
+            );
         }
     }
     Ok(members)
@@ -1657,6 +1675,7 @@ fn resolve_participants(
                 root_name: None,
                 session_id: id.clone(),
                 title,
+                owner_name: None,
                 role_name,
                 role_slug,
                 workspace_path,
@@ -1672,6 +1691,7 @@ fn resolve_participants(
                 root_name: None,
                 session_id: id.clone(),
                 title: short_session_label(id),
+                owner_name: None,
                 role_name: None,
                 role_slug: None,
                 workspace_path: String::new(),
@@ -1725,6 +1745,69 @@ fn load_pinned_messages(
     Ok(items)
 }
 
+fn resolve_guest_authors(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+    messages: &mut [RoomMessage],
+) -> Result<(), StoreError> {
+    let mut membership_ids = HashSet::new();
+    for msg in messages.iter() {
+        match &msg.author {
+            RoomAuthor::GuestHuman { membership_id, .. }
+            | RoomAuthor::GuestAgent { membership_id, .. } => {
+                membership_ids.insert(membership_id.as_str());
+            }
+            _ => {}
+        }
+    }
+    if membership_ids.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = c.prepare_cached(
+        "SELECT human_display_name, agent_title
+         FROM agent_room_memberships WHERE membership_id=? AND owner=? AND room=?",
+    )?;
+    let mut guest_names: HashMap<String, (String, Option<String>)> =
+        HashMap::with_capacity(membership_ids.len());
+    for membership_id in membership_ids {
+        if let Some(names) = stmt
+            .query_row(params![membership_id, owner, session], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .optional()?
+        {
+            guest_names.insert(membership_id.to_owned(), names);
+        }
+    }
+    for msg in messages.iter_mut() {
+        match &mut msg.author {
+            RoomAuthor::GuestHuman {
+                membership_id,
+                display_name,
+            } => {
+                if let Some((human_name, _)) = guest_names.get(membership_id) {
+                    *display_name = human_name.clone();
+                }
+            }
+            RoomAuthor::GuestAgent {
+                membership_id,
+                display_name,
+                owner_name,
+            } => {
+                if let Some((human_name, agent_title)) = guest_names.get(membership_id) {
+                    if let Some(title) = agent_title {
+                        *display_name = title.clone();
+                    }
+                    *owner_name = invite::non_empty_name(human_name);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn enrich_messages(
     c: &Connection,
     owner: &str,
@@ -1734,6 +1817,7 @@ fn enrich_messages(
     if messages.is_empty() {
         return Ok(());
     }
+    resolve_guest_authors(c, owner, session, messages)?;
     // Load pins for this room.
     let mut pinned_set = HashSet::new();
     {

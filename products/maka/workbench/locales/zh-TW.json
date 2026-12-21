@@ -38,6 +38,7 @@
   "Access denied.": "存取遭拒。",
   "ACP agent": "ACP 代理",
   "Active calls: {count}": "進行中的呼叫：{count}",
+  "Agent display name": "Agent 顯示名稱",
   "Allow access to this computer": "允許存取此電腦",
   "Allow access to this computer for {device}": "允許 {device} 存取此電腦",
   "API key": "API 金鑰",

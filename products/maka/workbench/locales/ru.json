@@ -38,6 +38,7 @@
   "Access denied.": "Доступ запрещён.",
   "ACP agent": "Агент ACP",
   "Active calls: {count}": "Активные вызовы: {count}",
+  "Agent display name": "Отображаемое имя агента",
   "Allow access to this computer": "Разрешить доступ к этому компьютеру",
   "Allow access to this computer for {device}": "Разрешить {device} доступ к этому компьютеру",
   "API key": "API-ключ",
