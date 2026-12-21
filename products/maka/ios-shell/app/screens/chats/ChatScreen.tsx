@@ -3544,6 +3544,7 @@ export function ChatScreen(
           keyExtractor={(item) => item.key}
           estimatedItemSize={100}
           style={{ flex: 1 }}
+          keyboardDismissMode="interactive"
           keyboardShouldPersistTaps="handled"
           maintainVisibleContentPosition={
             !selection.active() && followLatest() ? { autoscrollToBottomThreshold: 64 } : {}
