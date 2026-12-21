@@ -35,6 +35,7 @@ import { sameRoute } from '../../../../products/maka/workbench/app/modelSelectio
 import { matchComposerCommand } from '../../../../products/maka/workbench/app/composerCommands';
 import {
   completionToken,
+  decodeFilePath,
   fileInvocation,
   isWindowsWorkspacePath,
   noteInvocation,
@@ -446,10 +447,6 @@ export function createComposerCompletion(options: Options) {
     const stream = await files(read.query, read.directory);
     const active: FileRead = { close: () => stream.close(), closing: null };
     fileRead = active;
-    const decoder = new TextDecoder('utf-8', {
-      fatal: true,
-      ignoreBOM: true,
-    });
     const seen = new Set<string>();
     try {
       while (current === read && owns(read)) {
@@ -463,20 +460,9 @@ export function createComposerCompletion(options: Options) {
             return true;
           })
           .map((entry) => {
-            let insert: string | null = null;
-            let path: string | null = null;
-            let title: string;
-            try {
-              const bytes = Uint8Array.from(atob(entry.path.bytesBase64), (value) =>
-                value.charCodeAt(0),
-              );
-              path = decoder.decode(bytes);
-              insert = fileInvocation(path);
-              title = path.replace(/\p{Cc}/gu, '�');
-            } catch {
-              // Opaque bytes stay authoritative; display labels are never decoded back into paths.
-              title = owner.completion.pathLabel(entry.path);
-            }
+            const path = decodeFilePath(entry.path);
+            const insert = path === null ? null : fileInvocation(path);
+            const title = path?.replace(/\p{Cc}/gu, '�') ?? owner.completion.pathLabel(entry.path);
             const common = {
               id: `file:${entry.path.bytesBase64}`,
               get heading() {

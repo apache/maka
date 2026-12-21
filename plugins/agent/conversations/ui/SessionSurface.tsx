@@ -62,6 +62,8 @@ import {
   SideReactions,
 } from '../../../../products/maka/workbench/app/SideQuestionCard';
 import {
+  decodeFilePath,
+  fileInvocation,
   interleavePeerGroups,
   matchesBotMentionQuery,
   sessionInvocation,
@@ -113,6 +115,7 @@ import {
   workspaceViewContract,
   settingsViewContract,
   type WorkspaceViewHandle,
+  type WorkspaceFileDropTarget,
   type ConversationShell,
   type ConversationNavigationInput,
   type ConversationSessionInput,
@@ -414,6 +417,7 @@ type Submission =
   | { kind: 'finishing'; attempt: SubmissionAttempt };
 export type ConversationWindow = {
   workspace: Signal<WorkspaceViewHandle | null>;
+  fileDropTarget(sessionId: string): WorkspaceFileDropTarget | null;
   sessions(): readonly string[];
   sideViewing(id: string): boolean;
   selectionAskMode?(id: string): SelectionAskMode;
@@ -2165,11 +2169,40 @@ export function createConversationUi(
     });
   };
   let measureComposerCard: (() => Promise<ComposerDropBounds | null>) | null = null;
-  const draggedWorkerLabel = signal<string | null>(null);
+  const draggedReferenceLabel = signal<string | null>(null);
   effect(() => {
     selected();
-    draggedWorkerLabel.set(null);
+    draggedReferenceLabel.set(null);
   });
+  const referenceTarget: WorkspaceFileDropTarget = {
+    async measure() {
+      try {
+        return (await measureComposerCard?.()) ?? null;
+      } catch (reason) {
+        report(reason);
+        return null;
+      }
+    },
+    highlight: (label) => draggedReferenceLabel.set(label),
+    insert(path) {
+      const name = decodeFilePath(path);
+      if (name === null) {
+        error.set(tr('This file name cannot be inserted as text.'));
+        return;
+      }
+      void editor?.insertReference?.(fileInvocation(name)).catch(report);
+    },
+  };
+  const fileDropTarget = () =>
+    paneVisible() &&
+    !hasOpenModalSurface() &&
+    !reloading() &&
+    !automationsOpen() &&
+    composerSession()?.editable() &&
+    editor?.insertReference &&
+    measureComposerCard
+      ? referenceTarget
+      : null;
   const openBotWorker = (workerId: string) => {
     const beside = shell()?.openBeside;
     if (beside) {
@@ -4029,6 +4062,7 @@ export function createConversationUi(
   return {
     sessionId: selected,
     viewing,
+    fileDropTarget,
     selectionAskMode,
     deliverPrompt,
     focused: paneFocused,
@@ -4060,6 +4094,7 @@ export function createConversationUi(
         workspaceViewContract,
         {
           sessions: window.sessions,
+          fileDropTarget: window.fileDropTarget,
           directory: (id) => {
             const found = browsing.sessions().find((session) => session.id === id);
             return found?.workspace.worktree?.directory ?? found?.workspace.path;
@@ -4795,7 +4830,7 @@ export function createConversationUi(
                     measureComposerCard = measure;
                   }}
                   dropHighlight={() => {
-                    const label = draggedWorkerLabel();
+                    const label = draggedReferenceLabel();
                     if (!label) return null;
                     return {
                       active: true,
@@ -4814,10 +4849,8 @@ export function createConversationUi(
                         open={openBotWorker}
                         reference={referenceBotWorker}
                         canReference={() => Boolean(handle()?.editable())}
-                        measureDropTarget={() =>
-                          measureComposerCard ? measureComposerCard() : Promise.resolve(null)
-                        }
-                        onDragOverTarget={(label) => draggedWorkerLabel.set(label)}
+                        measureDropTarget={referenceTarget.measure}
+                        onDragOverTarget={referenceTarget.highlight}
                       />
                       <BotChoiceViewportStrip
                         openChoices={activeBotOpenChoices}

@@ -17,8 +17,8 @@
  * under the License.
  */
 
-import { Text, View } from 'nsh';
-import { Input } from 'nsh/base';
+import { Text, type TouchProps, View } from 'nsh';
+import { Input, type TreeEntry } from 'nsh/base';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { NativeFileTree } from './NativeFileTree';
 import { Icon } from './Icon';
@@ -26,7 +26,10 @@ import { Button, C, captionTextStyle, quietFocusStyle, quietHoverStyle } from '.
 import { tr } from './locale';
 import type { WorkspaceFilesModel } from './workspaceFileState';
 
-export function WorkspaceFiles(props: { model: WorkspaceFilesModel }) {
+export function WorkspaceFiles(props: {
+  model: WorkspaceFilesModel;
+  dragFile?(entry: TreeEntry): TouchProps;
+}) {
   const model = props.model;
   const status = () =>
     model.error() ||
@@ -97,6 +100,7 @@ export function WorkspaceFiles(props: { model: WorkspaceFilesModel }) {
               expanded={model.expanded()}
               setExpanded={model.setExpanded}
               open={model.open}
+              dragFile={props.dragFile}
               actions={model.actions}
               demand={model.demand}
               detail={(id) => (

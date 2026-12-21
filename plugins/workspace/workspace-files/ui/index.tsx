@@ -106,7 +106,13 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
                   of={resources.shown() && resources.scope() !== null ? [resources.instance()] : []}
                   key={(instance) => instance}
                 >
-                  {() => <ResourcePane resources={resources} docked={next.docked} />}
+                  {() => (
+                    <ResourcePane
+                      resources={resources}
+                      docked={next.docked}
+                      fileDropTarget={next.fileDropTarget}
+                    />
+                  )}
                 </Each>
               </HostProvider>
             );
