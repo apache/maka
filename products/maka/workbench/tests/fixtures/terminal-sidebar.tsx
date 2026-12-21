@@ -325,7 +325,7 @@ const host = {
             if (failedStartReceipt) {
               failedStartReceipt = false;
               const startingShell = makeShell(
-                'exec "$SHELL" -l',
+                '"/bin/zsh" -l',
                 'user',
                 'starting',
                 shells.length + 1,
@@ -349,7 +349,7 @@ const host = {
               value = failedShell;
               break;
             }
-            const shell = makeShell('exec "$SHELL" -l', 'user', 'running', shells.length + 1);
+            const shell = makeShell('"/bin/zsh" -l', 'user', 'running', shells.length + 1);
             shell.result.ref = 'shell-' + ++nextShell;
             if (delayed === 'ready') {
               const index = shells.length;
