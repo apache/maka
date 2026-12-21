@@ -336,6 +336,27 @@ test('keeps the header delimiter when the sampling budget cuts inside a quoted d
   assert.equal(tabParsed.rows[0][2], '98');
 });
 
+test('keeps the header delimiter when a quoted first data field passes the tail allowance', () => {
+  const value = 'x'.repeat(300 * 1024);
+  for (const delimiter of [';', '\t']) {
+    const csv = `note${delimiter}id${delimiter}score\n"${value}"${delimiter}1${delimiter}98\nok${delimiter}2${delimiter}95\n`;
+    const parsed = parseCsvText(csv, { fileName: 'scores.csv' });
+    assert.equal(parsed.delimiter, delimiter);
+    assert.deepEqual(parsed.headers, ['note', 'id', 'score']);
+    assert.equal(parsed.columnCount, 3);
+    assert.equal(parsed.rows[0][2], '98');
+    assert.equal(parsed.rows[1][1], '2');
+  }
+
+  const multiline = Array.from({ length: 4000 }, () => 'y'.repeat(100)).join('\n');
+  const parsedMultiline = parseCsvText(`note;id;score\n"${multiline}";1;98\nok;2;95\n`, {
+    fileName: 'scores.csv',
+  });
+  assert.equal(parsedMultiline.delimiter, ';');
+  assert.deepEqual(parsedMultiline.headers, ['note', 'id', 'score']);
+  assert.equal(parsedMultiline.rows[0][2], '98');
+});
+
 test('stops sampling at the line window when no record is unfinished', () => {
   const prefix = `id;score\n1;98\n${'\n'.repeat(22)}`;
   for (const tail of ['2\n3\n4\n', '\n'.repeat(10000)]) {

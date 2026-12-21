@@ -75,6 +75,7 @@ const DETECT_MAX_LINES = 24;
 const DETECT_MAX_RECORDS = 10;
 const DETECT_MAX_BYTES = 32 * 1024;
 const DETECT_MAX_TAIL_BYTES = 256 * 1024;
+const DETECT_MAX_QUOTED_SCAN = DEFAULT_CSV_MAX_BYTES;
 
 const CODE_TAB = 9;
 const CODE_LF = 10;
@@ -165,6 +166,8 @@ function countSampleRecords(
   let text = '';
   let i = 0;
   let pastWindow = false;
+  let resolvingQuoted = false;
+  let quotedScanChars = 0;
 
   const recordInProgress = () => state !== 'field_start' || fieldCount > 0 || recordHasContent;
 
@@ -186,13 +189,38 @@ function countSampleRecords(
       if (text.length === 0) continue;
     }
 
+    // A quoted field cut by the tail allowance still has an unknown field count until its closing
+    // quote. Skip its content with indexOf instead of scanning it character by character, and cap
+    // the skipped text so an unclosed quote stays bounded.
+    if (resolvingQuoted && state === 'quoted') {
+      const close = text.indexOf('"', i);
+      const stop = close === -1 ? text.length : close;
+      quotedScanChars += stop - i;
+      if (quotedScanChars > DETECT_MAX_QUOTED_SCAN) {
+        cutMidRecord = true;
+        break;
+      }
+      i = stop;
+      if (close === -1) continue;
+    }
+
     const code = text.charCodeAt(i);
     i += 1;
     bytes += code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code >= 0xd800 && code <= 0xdfff ? 2 : 3;
     const pastBudget = bytes > DETECT_MAX_BYTES;
     if (pastBudget && bytes > DETECT_MAX_BYTES + DETECT_MAX_TAIL_BYTES) {
-      cutMidRecord = true;
-      break;
+      if (!resolvingQuoted && state === 'quoted') {
+        resolvingQuoted = true;
+      } else if (!resolvingQuoted) {
+        cutMidRecord = true;
+        break;
+      } else {
+        quotedScanChars += 1;
+        if (quotedScanChars > DETECT_MAX_QUOTED_SCAN) {
+          cutMidRecord = true;
+          break;
+        }
+      }
     }
 
     if (pendingCr) {
