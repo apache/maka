@@ -260,9 +260,12 @@ pub(super) struct ServerUp {
     /// HTTPS relay listener.
     #[arg(long)]
     https: Option<SocketAddr>,
-    /// UDP listener for QUIC address discovery.
+    /// UDP listener for QUIC address discovery (defaults to port 7842 on the --https bind IP when --https is set, or an ephemeral port when --https uses :0).
     #[arg(long, requires = "https")]
     quic: Option<SocketAddr>,
+    /// Disable default QUIC address discovery when --https is enabled.
+    #[arg(long, conflicts_with = "quic")]
+    no_quic: bool,
     /// Loopback HTTP control API listener. Defaults to the next port for HTTP-only.
     #[arg(long)]
     api_http: Option<SocketAddr>,
@@ -866,6 +869,10 @@ impl ServerCommand {
 }
 
 impl ServerUp {
+    fn effective_quic(&self) -> Option<SocketAddr> {
+        crate::relay::resolve_quic_addr(self.https, self.quic, self.no_quic)
+    }
+
     async fn run(mut self) -> Result<(), HostError> {
         if self.http.is_none() && self.https.is_none() {
             self.http = Some(([127, 0, 0, 1], 3340).into());
@@ -885,6 +892,7 @@ impl ServerUp {
                 self.api_http = Some(api);
             }
         }
+        self.quic = self.effective_quic();
 
         let cancel = CancellationToken::new();
         let _signals = crate::signals::watch(cancel.clone())?;
@@ -1164,7 +1172,125 @@ pub(super) async fn read_join_token() -> Result<String, HostError> {
 
 #[cfg(test)]
 mod tests {
+    use super::ServerUp;
     use clap::{Parser, error::ErrorKind};
+    use std::net::SocketAddr;
+
+    #[derive(Parser)]
+    struct TestServerUp {
+        #[command(flatten)]
+        up: ServerUp,
+    }
+
+    fn parse_server_up_quic(args: &[&str]) -> Result<Option<SocketAddr>, ErrorKind> {
+        let base = ["--state-dir", "state"];
+        let cli_result = crate::args::Cli::try_parse_from(
+            ["maka", "server", "up"]
+                .into_iter()
+                .chain(base)
+                .chain(args.iter().copied()),
+        );
+        let parsed = TestServerUp::try_parse_from(
+            ["up"].into_iter().chain(base).chain(args.iter().copied()),
+        );
+        match (cli_result, parsed) {
+            (Ok(_), Ok(test)) => Ok(test.up.effective_quic()),
+            (Err(cli_err), Err(test_err)) => {
+                assert_eq!(cli_err.kind(), test_err.kind());
+                Err(cli_err.kind())
+            }
+            (cli, test) => panic!(
+                "Cli and TestServerUp parse results diverged: cli={:?}, test={:?}",
+                cli.err(),
+                test.err()
+            ),
+        }
+    }
+
+    #[test]
+    fn server_up_quic_defaults_and_overrides() {
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "0.0.0.0:443",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Ok(Some("0.0.0.0:7842".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "[::]:443",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Ok(Some("[::]:7842".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "[fe80::1%3]:443",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Ok(Some("[fe80::1%3]:7842".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "127.0.0.1:0",
+                "--self-signed",
+                "--tls-san",
+                "127.0.0.1"
+            ]),
+            Ok(Some("127.0.0.1:0".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "0.0.0.0:443",
+                "--no-quic",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "0.0.0.0:443",
+                "--quic",
+                "0.0.0.0:8443",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Ok(Some("0.0.0.0:8443".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_server_up_quic(&[
+                "--https",
+                "0.0.0.0:443",
+                "--quic",
+                "0.0.0.0:8443",
+                "--no-quic",
+                "--self-signed",
+                "--tls-san",
+                "server.example"
+            ]),
+            Err(ErrorKind::ArgumentConflict)
+        );
+        assert_eq!(
+            parse_server_up_quic(&["--http", "127.0.0.1:3340"]),
+            Ok(None)
+        );
+        assert_eq!(parse_server_up_quic(&[]), Ok(None));
+    }
 
     #[test]
     fn host_join_requires_exactly_one_token_source() {
