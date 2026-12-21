@@ -60,6 +60,11 @@ export const IMPORT_TOOLS: readonly ImportToolSpec[] = [
     defaultSegments: ['.local', 'share', 'opencode'],
     defaultDatabase: 'opencode.db',
   },
+  {
+    kind: 'antigravity',
+    label: 'Antigravity',
+    defaultSegments: ['.gemini', 'antigravity'],
+  },
 ];
 
 export function importToolSpec(kind: ImportToolKind): ImportToolSpec {

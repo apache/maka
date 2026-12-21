@@ -25803,6 +25803,21 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'path', 'database'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'antigravity',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
                 ],
               },
               QuickTurn: {
@@ -26180,6 +26195,21 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'path', 'database'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'antigravity',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
                   },
                 ],
               },
@@ -27356,6 +27386,21 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'path', 'database'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'antigravity',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
                   },
                 ],
               },

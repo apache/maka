@@ -3615,6 +3615,10 @@ export type AgentImportLocation =
       kind: 'open_code';
       path: string;
       database: string;
+    }
+  | {
+      kind: 'antigravity';
+      path: string;
     };
 export type AgentImportRecordKind = 'user' | 'assistant' | 'tool_call' | 'tool_result' | 'note';
 export type AgentImportChange =

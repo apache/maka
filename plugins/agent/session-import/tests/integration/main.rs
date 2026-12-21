@@ -17,6 +17,7 @@
  * under the License.
  */
 
+mod antigravity;
 mod catalog;
 
 mod claude;

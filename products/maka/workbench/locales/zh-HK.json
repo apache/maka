@@ -607,7 +607,7 @@
   "Add folder": "新增檔案夾",
   "Add {tool} folder…": "新增 {tool} 檔案夾…",
   "All folders": "全部檔案夾",
-  "Choose a Claude Code, Codex, or OpenCode folder to browse and import conversations.": "選擇 Claude Code、Codex 或 OpenCode 檔案夾以瀏覽並匯入對話。",
+  "Choose a Claude Code, Codex, OpenCode, or Antigravity folder to browse and import conversations.": "選擇 Claude Code、Codex、OpenCode 或 Antigravity 檔案夾以瀏覽並匯入對話。",
   "Could not add this folder.": "無法新增此檔案夾。",
   "Could not add this folder. Check that the path is accessible.": "無法新增此檔案夾，請確認路徑可存取。",
   "Filter by folder path": "按檔案夾路徑篩選",

@@ -40,12 +40,19 @@ pub enum ImportLocation {
         #[schemars(length(min = 1))]
         database: String,
     },
+    Antigravity {
+        #[schemars(length(min = 1))]
+        path: String,
+    },
 }
 impl ImportLocation {
     /// The directory the source is read from, as the caller named it.
     pub fn path(&self) -> &str {
         match self {
-            Self::Codex { path } | Self::ClaudeCode { path } | Self::OpenCode { path, .. } => path,
+            Self::Codex { path }
+            | Self::ClaudeCode { path }
+            | Self::OpenCode { path, .. }
+            | Self::Antigravity { path } => path,
         }
     }
 }
