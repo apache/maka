@@ -182,12 +182,16 @@ export async function markHostBotRead(target: {
   ]);
 }
 
-export async function openHostBot(rootId: string, hostName: string): Promise<ScopedSession> {
+export async function openHostBot(
+  rootId: string,
+  hostName: string,
+  generation = activeHostInfo(rootId)?.generation,
+): Promise<ScopedSession> {
   const result = await hostMutate<ServiceMethods['agent']['openBot']['output']>(
     'agent',
     'openBot',
     {},
-    { rootId },
+    { rootId, generation },
   );
   if (result.kind !== 'opened')
     throw new Error(tr('Could not open the conversation.'), { cause: result.reason });
@@ -196,9 +200,43 @@ export async function openHostBot(rootId: string, hostName: string): Promise<Sco
     'observe',
     { sessionId: result.sessionId },
     rootId,
+    generation,
   );
   await refreshHostSessions(rootId, hostName, 'mutation');
   return { key: rootId + '::' + result.sessionId, rootId, hostName, session: observed.session };
+}
+
+export async function restartHostBot(
+  target: {
+    rootId: string;
+    hostName: string;
+    generation: number;
+    sessionId: string;
+    expectedRevision: AgentSession['revision'];
+  },
+  stillCurrent: () => boolean,
+): Promise<ScopedSession> {
+  const { rootId, hostName, generation, sessionId, expectedRevision } = target;
+  // Only an unscoped head identifies the session openBot would reuse.
+  const head = await hostQuery<BotOutbox>('agent', 'botOutbox', { limit: 0 }, rootId, generation);
+  if (!stillCurrent() || head.activeSessionId !== sessionId)
+    throw new Error(tr('Refresh and try again.'));
+  const result = await submitSessionChange(rootId, generation, {
+    sessionId,
+    expectedRevision,
+    action: 'archive',
+  });
+  if (result.kind === 'rejected') throw new Error(changeRejection(result.reason, false));
+  if (result.kind !== 'changed' || result.session.id !== sessionId || !result.session.archived)
+    throw new Error(tr('Refresh and try again.'));
+  try {
+    const next = await openHostBot(rootId, hostName, generation);
+    if (next.session.id === sessionId || next.session.archived)
+      throw new Error(tr('Could not open the conversation.'));
+    return next;
+  } catch (cause) {
+    throw new Error(tr('Conversation archived') + ' · ' + errorMessage(cause), { cause });
+  }
 }
 
 const searchQuery = signal('');
