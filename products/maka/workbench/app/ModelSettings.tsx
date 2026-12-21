@@ -155,7 +155,9 @@ export function ModelSettings(props: {
           !quickTool(item) &&
           !isChannelSettingsContribution(item) &&
           (localTarget ||
-            (item.id !== 'remote-access' && item.id !== 'system-permissions') ||
+            (item.id !== 'remote-access' &&
+              item.id !== 'system-permissions' &&
+              item.id !== 'dictation') ||
             !sameValue(item.instance.instance, props.context.instance)) &&
           (item.id !== 'dictation' ||
             !sameValue(item.instance.instance, props.context.instance) ||
