@@ -4366,6 +4366,19 @@ export type SettingsChannelSaveInput_SettingsChannelCredentialAction =
   | 'keep'
   | 'replace'
   | 'delete';
+export type SettingsConnectModelShareOutput_ModelShareSourceStatus =
+  | 'pending'
+  | 'active'
+  | 'revoked'
+  | 'expired';
+export type SettingsConnectModelShareOutput_ModelShareConnectionStatus =
+  | 'connecting'
+  | 'online'
+  | 'offline'
+  | 'routeExpired'
+  | 'revoked'
+  | 'expired';
+export type SettingsConnectModelShareOutput_ModelShareScopeMode = 'none' | 'all' | 'selected';
 export type SettingsConnectionUsageLimitsOutput_UsageLimit =
   | {
       kind: 'window';
@@ -4405,6 +4418,58 @@ export type SettingsConnectionUsageLimitsOutput_UsagePeriod =
   | {
       kind: 'monthly';
     };
+export type SettingsCreateModelShareInviteInput_ModelShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      connectionIds?: string[];
+      models?: SettingsCreateModelShareInviteInput_ScopedModelRef[];
+    };
+export type SettingsCreateModelShareInviteInput_ExternalAgentShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      runtimes?: string[];
+    };
+export type SettingsCreateModelShareInviteOutput_ModelShareStatus =
+  | 'pending'
+  | 'active'
+  | 'revoked'
+  | 'expired';
+export type SettingsCreateModelShareInviteOutput_ModelShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      connectionIds: string[];
+      models: SettingsCreateModelShareInviteOutput_ScopedModelRef[];
+    };
+export type SettingsCreateModelShareInviteOutput_ExternalAgentShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      runtimes: string[];
+    };
+export type SettingsCreateModelShareInviteOutput_ModelShareScopeMode = 'none' | 'all' | 'selected';
 export type SettingsDictationStatusOutput_DictationTarget = {
   kind: 'connection';
   connectionId: string;
@@ -4417,6 +4482,77 @@ export type SettingsDictationStatusOutput_DictationProtocol =
 export type SettingsDictationStatusOutput_DictationAudioDestination =
   | 'host_loopback'
   | 'remote_endpoint';
+export type SettingsListModelSharesOutput_ModelShareStatus =
+  | 'pending'
+  | 'active'
+  | 'revoked'
+  | 'expired';
+export type SettingsListModelSharesOutput_ModelShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      connectionIds: string[];
+      models: SettingsListModelSharesOutput_ScopedModelRef[];
+    };
+export type SettingsListModelSharesOutput_ExternalAgentShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      runtimes: string[];
+    };
+export type SettingsListModelSharesOutput_ModelShareScopeMode = 'none' | 'all' | 'selected';
+export type SettingsListModelSharesOutput_ModelShareSourceStatus =
+  | 'pending'
+  | 'active'
+  | 'revoked'
+  | 'expired';
+export type SettingsListModelSharesOutput_ModelShareConnectionStatus =
+  | 'connecting'
+  | 'online'
+  | 'offline'
+  | 'routeExpired'
+  | 'revoked'
+  | 'expired';
+export type SettingsPreviewModelShareOutput_ModelShareScopeMode = 'none' | 'all' | 'selected';
+export type SettingsReissueModelShareInviteOutput_ModelShareStatus =
+  | 'pending'
+  | 'active'
+  | 'revoked'
+  | 'expired';
+export type SettingsReissueModelShareInviteOutput_ModelShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      connectionIds: string[];
+      models: SettingsReissueModelShareInviteOutput_ScopedModelRef[];
+    };
+export type SettingsReissueModelShareInviteOutput_ExternalAgentShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      runtimes: string[];
+    };
+export type SettingsReissueModelShareInviteOutput_ModelShareScopeMode = 'none' | 'all' | 'selected';
 export type SettingsResolveModelInput_ModelOverride = Runtime.ModelOverride;
 export type SettingsStorageCleanupInput_SettingsStorageCleanupAction =
   | {
@@ -4495,6 +4631,58 @@ export type SettingsUpdateInput_ApiProtocol =
   | 'anthropic-messages';
 export type SettingsUpdateInput_ModelModality = 'text' | 'image' | 'audio' | 'pdf' | 'video';
 export type SettingsUpdateInput_RelayServiceTier = 'fast';
+export type SettingsUpdateModelShareInput_ModelShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      connectionIds?: string[];
+      models?: SettingsUpdateModelShareInput_ScopedModelRef[];
+    };
+export type SettingsUpdateModelShareInput_ExternalAgentShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      runtimes?: string[];
+    };
+export type SettingsUpdateModelShareOutput_ModelShareStatus =
+  | 'pending'
+  | 'active'
+  | 'revoked'
+  | 'expired';
+export type SettingsUpdateModelShareOutput_ModelShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      connectionIds: string[];
+      models: SettingsUpdateModelShareOutput_ScopedModelRef[];
+    };
+export type SettingsUpdateModelShareOutput_ExternalAgentShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      runtimes: string[];
+    };
+export type SettingsUpdateModelShareOutput_ModelShareScopeMode = 'none' | 'all' | 'selected';
 export type SettingsUsageOutput_UsageActivity =
   | {
       kind: 'model';
@@ -4721,6 +4909,47 @@ export type SettingsWatchAssistantPreferencesOutput_DictationTarget = {
 export type SettingsWatchAssistantPreferencesOutput_DictationProtocol =
   | 'deepseek_tools_asr'
   | 'openai_audio_transcriptions';
+export type SettingsWatchModelSharesOutput_ModelShareStatus =
+  | 'pending'
+  | 'active'
+  | 'revoked'
+  | 'expired';
+export type SettingsWatchModelSharesOutput_ModelShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      connectionIds: string[];
+      models: SettingsWatchModelSharesOutput_ScopedModelRef[];
+    };
+export type SettingsWatchModelSharesOutput_ExternalAgentShareScope =
+  | {
+      mode: 'none';
+    }
+  | {
+      mode: 'all';
+    }
+  | {
+      mode: 'selected';
+      runtimes: string[];
+    };
+export type SettingsWatchModelSharesOutput_ModelShareScopeMode = 'none' | 'all' | 'selected';
+export type SettingsWatchModelSharesOutput_ModelShareSourceStatus =
+  | 'pending'
+  | 'active'
+  | 'revoked'
+  | 'expired';
+export type SettingsWatchModelSharesOutput_ModelShareConnectionStatus =
+  | 'connecting'
+  | 'online'
+  | 'offline'
+  | 'routeExpired'
+  | 'revoked'
+  | 'expired';
 export type ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentKind =
   | 'image'
   | 'audio'
@@ -8037,6 +8266,32 @@ export interface ServiceMethods {
             [k: string]: unknown | undefined;
           };
     };
+    connectModelShare: {
+      mode: 'mutation';
+      /**
+       * Ticket URI is delivered via the transient "ticket" resource attachment, never in durable JSON input.
+       */
+      input: {
+        expectedShareId?: string | null;
+      };
+      output: {
+        sourceId: string;
+        shareId: string;
+        providerRootId: string;
+        providerPeerId: string;
+        providerName: string;
+        note: string;
+        state: SettingsConnectModelShareOutput_ModelShareSourceStatus;
+        connectionStatus: SettingsConnectModelShareOutput_ModelShareConnectionStatus;
+        needsReconnectTicket: boolean;
+        alsoInSameServer: boolean;
+        scopeSummary: SettingsConnectModelShareOutput_ModelShareScopeSummary;
+        expiresAtMs?: number | null;
+        createdAtMs: number;
+        updatedAtMs: number;
+        lastConnectedAtMs?: number | null;
+      };
+    };
     connection: {
       mode: 'query';
       input: {
@@ -8083,6 +8338,32 @@ export interface ServiceMethods {
       input: Runtime.CreateCatalogConnectionInput;
       output: Runtime.CatalogMutationResult;
     };
+    createModelShareInvite: {
+      mode: 'mutation';
+      input: {
+        scope: SettingsCreateModelShareInviteInput_ShareScope;
+        note?: string | null;
+        inviteTtlSecs?: number | null;
+        grantExpiresAtMs?: number | null;
+      };
+      output: {
+        shareId: string;
+        status: SettingsCreateModelShareInviteOutput_ModelShareStatus;
+        scope: SettingsCreateModelShareInviteOutput_ShareScope;
+        scopeSummary: SettingsCreateModelShareInviteOutput_ModelShareScopeSummary;
+        note: string;
+        inviteExpiresAtMs: number;
+        grantExpiresAtMs?: number | null;
+        createdAtMs: number;
+        updatedAtMs: number;
+        redeemedAtMs?: number | null;
+        consumerPeerId?: string | null;
+        consumerName: string;
+        lastSeenAtMs?: number | null;
+        revokedAtMs?: number | null;
+        connected: boolean;
+      };
+    };
     credentialStatus: {
       mode: 'query';
       input: Runtime.CredentialVaultQueryInput;
@@ -8108,6 +8389,14 @@ export interface ServiceMethods {
         resolved: SettingsDictationStatusOutput_SettingsDictationResolved | null;
       };
     };
+    listModelShares: {
+      mode: 'query';
+      input: {};
+      output: {
+        shares: SettingsListModelSharesOutput_ModelShareSummary[];
+        sources: SettingsListModelSharesOutput_ModelShareSourceSummary[];
+      };
+    };
     models: {
       mode: 'query';
       input: Runtime.SettingsModelsRead;
@@ -8117,6 +8406,26 @@ export interface ServiceMethods {
       mode: 'query';
       input: {};
       output: Runtime.SettingsNetworkSnapshot;
+    };
+    previewModelShare: {
+      mode: 'query';
+      input: {
+        uri: string;
+      };
+      output: {
+        shareId: string;
+        providerName: string;
+        providerRootId: string;
+        providerPeerId: string;
+        note?: string | null;
+        scopeSummary: SettingsPreviewModelShareOutput_ModelShareScopeSummary;
+        inviteExpiresAtMs: number;
+        grantExpiresAtMs?: number | null;
+        expired: boolean;
+        isSelf: boolean;
+        existingSourceId?: string | null;
+        alsoInSameServer: boolean;
+      };
     };
     prices: {
       mode: 'query';
@@ -8140,10 +8449,43 @@ export interface ServiceMethods {
       input: Runtime.SettingsProvidersRead;
       output: Runtime.SettingsProvidersPage;
     };
+    reissueModelShareInvite: {
+      mode: 'mutation';
+      input: {
+        shareId: string;
+        inviteTtlSecs?: number | null;
+      };
+      output: {
+        shareId: string;
+        status: SettingsReissueModelShareInviteOutput_ModelShareStatus;
+        scope: SettingsReissueModelShareInviteOutput_ShareScope;
+        scopeSummary: SettingsReissueModelShareInviteOutput_ModelShareScopeSummary;
+        note: string;
+        inviteExpiresAtMs: number;
+        grantExpiresAtMs?: number | null;
+        createdAtMs: number;
+        updatedAtMs: number;
+        redeemedAtMs?: number | null;
+        consumerPeerId?: string | null;
+        consumerName: string;
+        lastSeenAtMs?: number | null;
+        revokedAtMs?: number | null;
+        connected: boolean;
+      };
+    };
     remove: {
       mode: 'mutation';
       input: Runtime.RemoveCatalogConnectionInput;
       output: Runtime.CatalogMutationResult;
+    };
+    removeModelShareSource: {
+      mode: 'mutation';
+      input: {
+        sourceId: string;
+      };
+      output: {
+        removed: boolean;
+      };
     };
     resolveModel: {
       mode: 'query';
@@ -8153,6 +8495,15 @@ export interface ServiceMethods {
         overrides?: SettingsResolveModelInput_ModelOverride;
       };
       output: Runtime.SettingsDefaultModel;
+    };
+    revokeModelShare: {
+      mode: 'mutation';
+      input: {
+        shareId: string;
+      };
+      output: {
+        revoked: boolean;
+      };
     };
     saveCredential: {
       mode: 'mutation';
@@ -8269,6 +8620,35 @@ export interface ServiceMethods {
       input: Runtime.SettingsUpdateModelSettings;
       output: Runtime.CatalogMutationResult;
     };
+    updateModelShare: {
+      mode: 'mutation';
+      input: {
+        shareId: string;
+        scope?: SettingsUpdateModelShareInput_ShareScope | null;
+        note?: string | null;
+        /**
+         * Present with null clears expiry; omitted leaves expiry unchanged.
+         */
+        grantExpiresAtMs?: number | null;
+      };
+      output: {
+        shareId: string;
+        status: SettingsUpdateModelShareOutput_ModelShareStatus;
+        scope: SettingsUpdateModelShareOutput_ShareScope;
+        scopeSummary: SettingsUpdateModelShareOutput_ModelShareScopeSummary;
+        note: string;
+        inviteExpiresAtMs: number;
+        grantExpiresAtMs?: number | null;
+        createdAtMs: number;
+        updatedAtMs: number;
+        redeemedAtMs?: number | null;
+        consumerPeerId?: string | null;
+        consumerName: string;
+        lastSeenAtMs?: number | null;
+        revokedAtMs?: number | null;
+        connected: boolean;
+      };
+    };
     updateNetwork: {
       mode: 'mutation';
       input: Runtime.SettingsNetworkUpdate;
@@ -8326,6 +8706,14 @@ export interface ServiceMethods {
         storageLifecycle: SettingsWatchAssistantPreferencesOutput_StorageLifecyclePolicy;
         remoteModelSharing: SettingsWatchAssistantPreferencesOutput_RemoteModelSharingPolicy;
         dictation: SettingsWatchAssistantPreferencesOutput_DictationPolicy;
+      };
+    };
+    watchModelShares: {
+      mode: 'subscription';
+      input: {};
+      output: {
+        shares: SettingsWatchModelSharesOutput_ModelShareSummary[];
+        sources: SettingsWatchModelSharesOutput_ModelShareSourceSummary[];
       };
     };
   };
@@ -12269,10 +12657,40 @@ export interface SettingsChannelQueryOutput_SettingsChannelInstallation {
   id: SettingsChannelQueryOutput_InstanceId;
   name: string;
 }
+export interface SettingsConnectModelShareOutput_ModelShareScopeSummary {
+  modelsMode: SettingsConnectModelShareOutput_ModelShareScopeMode;
+  connectionCount: number;
+  modelCount: number;
+  externalMode: SettingsConnectModelShareOutput_ModelShareScopeMode;
+  externalCount: number;
+}
 export interface SettingsConnectionUsageLimitsOutput_UsageQuantity {
   used: number;
   limit: number;
   unit?: string | null;
+}
+export interface SettingsCreateModelShareInviteInput_ShareScope {
+  models: SettingsCreateModelShareInviteInput_ModelShareScope;
+  externalAgents?: SettingsCreateModelShareInviteInput_ExternalAgentShareScope;
+}
+export interface SettingsCreateModelShareInviteInput_ScopedModelRef {
+  connectionId: string;
+  modelId: string;
+}
+export interface SettingsCreateModelShareInviteOutput_ShareScope {
+  models: SettingsCreateModelShareInviteOutput_ModelShareScope;
+  externalAgents: SettingsCreateModelShareInviteOutput_ExternalAgentShareScope;
+}
+export interface SettingsCreateModelShareInviteOutput_ScopedModelRef {
+  connectionId: string;
+  modelId: string;
+}
+export interface SettingsCreateModelShareInviteOutput_ModelShareScopeSummary {
+  modelsMode: SettingsCreateModelShareInviteOutput_ModelShareScopeMode;
+  connectionCount: number;
+  modelCount: number;
+  externalMode: SettingsCreateModelShareInviteOutput_ModelShareScopeMode;
+  externalCount: number;
 }
 export interface SettingsDictationConnectionsOutput_DictationConnection {
   basis: SettingsDictationConnectionsOutput_ConnectionVersionBasis;
@@ -12318,6 +12736,77 @@ export interface SettingsDictationStatusOutput_SettingsDictationResolved {
   endpointHost: string | null;
   ready: boolean;
   blockedReason: string | null;
+}
+export interface SettingsListModelSharesOutput_ModelShareSummary {
+  shareId: string;
+  status: SettingsListModelSharesOutput_ModelShareStatus;
+  scope: SettingsListModelSharesOutput_ShareScope;
+  scopeSummary: SettingsListModelSharesOutput_ModelShareScopeSummary;
+  note: string;
+  inviteExpiresAtMs: number;
+  grantExpiresAtMs?: number | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  redeemedAtMs?: number | null;
+  consumerPeerId?: string | null;
+  consumerName: string;
+  lastSeenAtMs?: number | null;
+  revokedAtMs?: number | null;
+  connected: boolean;
+}
+export interface SettingsListModelSharesOutput_ShareScope {
+  models: SettingsListModelSharesOutput_ModelShareScope;
+  externalAgents: SettingsListModelSharesOutput_ExternalAgentShareScope;
+}
+export interface SettingsListModelSharesOutput_ScopedModelRef {
+  connectionId: string;
+  modelId: string;
+}
+export interface SettingsListModelSharesOutput_ModelShareScopeSummary {
+  modelsMode: SettingsListModelSharesOutput_ModelShareScopeMode;
+  connectionCount: number;
+  modelCount: number;
+  externalMode: SettingsListModelSharesOutput_ModelShareScopeMode;
+  externalCount: number;
+}
+export interface SettingsListModelSharesOutput_ModelShareSourceSummary {
+  sourceId: string;
+  shareId: string;
+  providerRootId: string;
+  providerPeerId: string;
+  providerName: string;
+  note: string;
+  state: SettingsListModelSharesOutput_ModelShareSourceStatus;
+  connectionStatus: SettingsListModelSharesOutput_ModelShareConnectionStatus;
+  needsReconnectTicket: boolean;
+  alsoInSameServer: boolean;
+  scopeSummary: SettingsListModelSharesOutput_ModelShareScopeSummary;
+  expiresAtMs?: number | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  lastConnectedAtMs?: number | null;
+}
+export interface SettingsPreviewModelShareOutput_ModelShareScopeSummary {
+  modelsMode: SettingsPreviewModelShareOutput_ModelShareScopeMode;
+  connectionCount: number;
+  modelCount: number;
+  externalMode: SettingsPreviewModelShareOutput_ModelShareScopeMode;
+  externalCount: number;
+}
+export interface SettingsReissueModelShareInviteOutput_ShareScope {
+  models: SettingsReissueModelShareInviteOutput_ModelShareScope;
+  externalAgents: SettingsReissueModelShareInviteOutput_ExternalAgentShareScope;
+}
+export interface SettingsReissueModelShareInviteOutput_ScopedModelRef {
+  connectionId: string;
+  modelId: string;
+}
+export interface SettingsReissueModelShareInviteOutput_ModelShareScopeSummary {
+  modelsMode: SettingsReissueModelShareInviteOutput_ModelShareScopeMode;
+  connectionCount: number;
+  modelCount: number;
+  externalMode: SettingsReissueModelShareInviteOutput_ModelShareScopeMode;
+  externalCount: number;
 }
 export interface SettingsStorageArchivedSessionsOutput_SettingsStorageArchivedSessionRef {
   sessionId: string;
@@ -12517,6 +13006,29 @@ export interface SettingsUpdateInput_ModelOverrideCapabilities {
 export interface SettingsUpdateInput_ModelModalities {
   input: SettingsUpdateInput_ModelModality[];
   output: SettingsUpdateInput_ModelModality[];
+}
+export interface SettingsUpdateModelShareInput_ShareScope {
+  models: SettingsUpdateModelShareInput_ModelShareScope;
+  externalAgents?: SettingsUpdateModelShareInput_ExternalAgentShareScope;
+}
+export interface SettingsUpdateModelShareInput_ScopedModelRef {
+  connectionId: string;
+  modelId: string;
+}
+export interface SettingsUpdateModelShareOutput_ShareScope {
+  models: SettingsUpdateModelShareOutput_ModelShareScope;
+  externalAgents: SettingsUpdateModelShareOutput_ExternalAgentShareScope;
+}
+export interface SettingsUpdateModelShareOutput_ScopedModelRef {
+  connectionId: string;
+  modelId: string;
+}
+export interface SettingsUpdateModelShareOutput_ModelShareScopeSummary {
+  modelsMode: SettingsUpdateModelShareOutput_ModelShareScopeMode;
+  connectionCount: number;
+  modelCount: number;
+  externalMode: SettingsUpdateModelShareOutput_ModelShareScopeMode;
+  externalCount: number;
 }
 export interface SettingsUsageOutput_UsageFence {
   schemaVersion: number;
@@ -12779,6 +13291,55 @@ export interface SettingsWatchAssistantPreferencesOutput_DictationPolicy {
   allowLoopback?: boolean;
   language?: string | null;
   prompt?: string | null;
+}
+export interface SettingsWatchModelSharesOutput_ModelShareSummary {
+  shareId: string;
+  status: SettingsWatchModelSharesOutput_ModelShareStatus;
+  scope: SettingsWatchModelSharesOutput_ShareScope;
+  scopeSummary: SettingsWatchModelSharesOutput_ModelShareScopeSummary;
+  note: string;
+  inviteExpiresAtMs: number;
+  grantExpiresAtMs?: number | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  redeemedAtMs?: number | null;
+  consumerPeerId?: string | null;
+  consumerName: string;
+  lastSeenAtMs?: number | null;
+  revokedAtMs?: number | null;
+  connected: boolean;
+}
+export interface SettingsWatchModelSharesOutput_ShareScope {
+  models: SettingsWatchModelSharesOutput_ModelShareScope;
+  externalAgents: SettingsWatchModelSharesOutput_ExternalAgentShareScope;
+}
+export interface SettingsWatchModelSharesOutput_ScopedModelRef {
+  connectionId: string;
+  modelId: string;
+}
+export interface SettingsWatchModelSharesOutput_ModelShareScopeSummary {
+  modelsMode: SettingsWatchModelSharesOutput_ModelShareScopeMode;
+  connectionCount: number;
+  modelCount: number;
+  externalMode: SettingsWatchModelSharesOutput_ModelShareScopeMode;
+  externalCount: number;
+}
+export interface SettingsWatchModelSharesOutput_ModelShareSourceSummary {
+  sourceId: string;
+  shareId: string;
+  providerRootId: string;
+  providerPeerId: string;
+  providerName: string;
+  note: string;
+  state: SettingsWatchModelSharesOutput_ModelShareSourceStatus;
+  connectionStatus: SettingsWatchModelSharesOutput_ModelShareConnectionStatus;
+  needsReconnectTicket: boolean;
+  alsoInSameServer: boolean;
+  scopeSummary: SettingsWatchModelSharesOutput_ModelShareScopeSummary;
+  expiresAtMs?: number | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  lastConnectedAtMs?: number | null;
 }
 export interface ChannelRuntimeChannelInboundSubmitInput_ChannelAttachmentRef {
   mediaId: string;

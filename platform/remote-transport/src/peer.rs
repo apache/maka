@@ -335,7 +335,7 @@ impl PeerEndpoint {
         false
     }
 
-    pub async fn connect_room_alpn(
+    pub async fn connect_routes_alpn(
         &self,
         peer_id: &str,
         routes: &RoomRoutes,
@@ -360,12 +360,15 @@ impl PeerEndpoint {
     }
 
     pub async fn connect_room(&self, peer_id: &str, routes: &RoomRoutes) -> Result<Connection> {
-        match self.connect_room_alpn(peer_id, routes, ROOM_ALPN_V2).await {
+        match self
+            .connect_routes_alpn(peer_id, routes, ROOM_ALPN_V2)
+            .await
+        {
             Ok(conn) => Ok(conn),
             Err(error)
                 if !self.has_relay_auth_denied() && Self::is_alpn_rejected(error.as_ref()) =>
             {
-                self.connect_room_alpn(peer_id, routes, ROOM_ALPN).await
+                self.connect_routes_alpn(peer_id, routes, ROOM_ALPN).await
             }
             Err(error) => Err(error),
         }

@@ -148,6 +148,260 @@ async fn save_compat_relay(
     );
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelShareCapsule {
+    share_id: String,
+    consumer_peer_id: String,
+    source_id: String,
+    source_share_id: String,
+    source_key_file: String,
+}
+
+async fn seed_model_shares_compat(settings: &ConfigurationStore) -> ModelShareCapsule {
+    use maka_agent_facts::configuration::policy::{
+        ExternalAgentShareScope, ModelShareScope, ShareScope,
+    };
+    use maka_config::model_shares::{
+        BeginConnectModelShareSource, ModelShareSourceState, NewModelShare, RedeemOutcome,
+        summarize_scope,
+    };
+    use maka_remote_pairing::{DeviceIdentity, room_invite::RoomRoutes};
+
+    let share_id = "0123456789abcdef0123456789abcdef".to_owned();
+    let secret_hash = [0x42u8; 32];
+    let scope = ShareScope {
+        models: ModelShareScope::All,
+        external_agents: ExternalAgentShareScope::None,
+    };
+    settings
+        .create_model_share(NewModelShare {
+            share_id: share_id.clone(),
+            secret_hash,
+            scope: scope.clone(),
+            note: "compat-capsule-share".into(),
+            invite_expires_at_ms: i64::MAX as u64,
+            grant_expires_at_ms: None,
+            created_at_ms: 1_000,
+        })
+        .await
+        .unwrap();
+    let consumer_peer_id = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let redeemed = settings
+        .redeem_model_share(
+            share_id.clone(),
+            secret_hash,
+            consumer_peer_id.clone(),
+            "CompatConsumer".into(),
+            2_000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(redeemed, RedeemOutcome::Redeemed(_)));
+
+    let provider_peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let source_share_id = "fedcba9876543210fedcba9876543210".to_owned();
+    let pending = settings
+        .begin_connect_model_share_source(BeginConnectModelShareSource {
+            provider_peer_id: provider_peer,
+            share_id: source_share_id.clone(),
+            provider_root_id: "aa".repeat(32),
+            provider_name: "CompatProvider".into(),
+            note: "compat-capsule-source".into(),
+            routes: RoomRoutes {
+                relays: Vec::new(),
+                direct_addrs: vec!["127.0.0.1:4242".parse().unwrap()],
+            },
+            scope_summary: summarize_scope(&scope),
+            expires_at_ms: None,
+            now_ms: 2_000,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pending.state, ModelShareSourceState::Pending);
+
+    ModelShareCapsule {
+        share_id,
+        consumer_peer_id,
+        source_id: pending.source_id,
+        source_share_id,
+        source_key_file: pending.key_file,
+    }
+}
+
+async fn verify_model_shares_compat(
+    settings: &ConfigurationStore,
+    capsule: Option<&ModelShareCapsule>,
+    has_v16_migration: bool,
+) {
+    use maka_agent_facts::configuration::policy::{
+        ExternalAgentShareScope, ModelShareScope, ShareScope,
+    };
+    use maka_config::model_shares::{
+        BeginConnectModelShareSource, ModelShareSourceState, NewModelShare, RedeemOutcome,
+        summarize_scope,
+    };
+    use maka_remote_pairing::{DeviceIdentity, room_invite::RoomRoutes};
+
+    let scope = ShareScope {
+        models: ModelShareScope::All,
+        external_agents: ExternalAgentShareScope::None,
+    };
+    if has_v16_migration {
+        assert!(
+            capsule.is_some(),
+            "capsule with configuration-rust.sqlite migration 16 must record model_share manifest"
+        );
+    }
+    if let Some(cap) = capsule {
+        // New capsules must retain their pre-upgrade redeemed share and pending source intact.
+        let share = settings
+            .get_model_share(cap.share_id.clone())
+            .await
+            .unwrap()
+            .expect("pre-upgrade redeemed model share missing after upgrade");
+        assert_eq!(
+            share.consumer_peer_id.as_deref(),
+            Some(cap.consumer_peer_id.as_str())
+        );
+        assert_eq!(share.note, "compat-capsule-share");
+        assert!(share.redeemed_at_ms.is_some());
+        assert!(share.revoked_at_ms.is_none());
+
+        let other_peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+        let replay = settings
+            .redeem_model_share(
+                cap.share_id.clone(),
+                [0x42u8; 32],
+                other_peer,
+                "Other".into(),
+                3_000,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(replay, RedeemOutcome::Denied(_)));
+
+        let updated = settings
+            .update_model_share(
+                cap.share_id.clone(),
+                Some(ShareScope {
+                    models: ModelShareScope::Selected {
+                        connection_ids: vec!["compat-conn".into()],
+                        models: Vec::new(),
+                    },
+                    external_agents: ExternalAgentShareScope::None,
+                }),
+                Some("compat-updated".into()),
+                None,
+                3_100,
+            )
+            .await
+            .unwrap()
+            .expect("share missing during update");
+        assert_eq!(updated.note, "compat-updated");
+        assert!(
+            settings
+                .revoke_model_share(cap.share_id.clone(), 3_200)
+                .await
+                .unwrap()
+        );
+
+        let src = settings
+            .get_model_share_source(cap.source_id.clone())
+            .await
+            .unwrap()
+            .expect("pre-upgrade pending model share source missing after upgrade");
+        assert_eq!(src.share_id, cap.source_share_id);
+        assert_eq!(src.key_file, cap.source_key_file);
+        assert_eq!(src.state, ModelShareSourceState::Pending);
+        assert_eq!(src.provider_root_id, "aa".repeat(32));
+        assert_eq!(src.provider_name, "CompatProvider");
+        assert_eq!(src.note, "compat-capsule-source");
+        assert!(src.routes.relays.is_empty());
+        assert_eq!(
+            src.routes.direct_addrs,
+            vec!["127.0.0.1:4242".parse().unwrap()]
+        );
+        assert_eq!(src.scope_summary, summarize_scope(&scope));
+        assert_eq!(src.expires_at_ms, None);
+        let activated = settings
+            .activate_model_share_source(
+                cap.source_id.clone(),
+                "CompatProvider".into(),
+                "compat-capsule-source".into(),
+                RoomRoutes {
+                    relays: Vec::new(),
+                    direct_addrs: vec!["127.0.0.1:4242".parse().unwrap()],
+                },
+                summarize_scope(&scope),
+                None,
+                3_300,
+            )
+            .await
+            .unwrap()
+            .expect("pending source missing on activate");
+        assert_eq!(activated.state, ModelShareSourceState::Active);
+        assert_eq!(
+            settings
+                .remove_model_share_source(cap.source_id.clone())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(cap.source_key_file.as_str())
+        );
+        return;
+    }
+
+    // Historical capsules sealed before migration 0016 verify forward migration and table usability.
+    let share_id = "0123456789abcdef0123456789abcdef".to_owned();
+    let secret_hash = [0x42u8; 32];
+    let created = settings
+        .create_model_share(NewModelShare {
+            share_id: share_id.clone(),
+            secret_hash,
+            scope: scope.clone(),
+            note: "compat-share".into(),
+            invite_expires_at_ms: i64::MAX as u64,
+            grant_expires_at_ms: None,
+            created_at_ms: 1_000,
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.share_id, share_id);
+    let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let redeemed = settings
+        .redeem_model_share(share_id.clone(), secret_hash, peer, "Compat".into(), 2_000)
+        .await
+        .unwrap();
+    assert!(matches!(redeemed, RedeemOutcome::Redeemed(_)));
+    let provider_peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let src = settings
+        .begin_connect_model_share_source(BeginConnectModelShareSource {
+            provider_peer_id: provider_peer,
+            share_id: "fedcba9876543210fedcba9876543210".into(),
+            provider_root_id: "aa".repeat(32),
+            provider_name: "CompatProvider".into(),
+            note: "compat-source".into(),
+            routes: RoomRoutes {
+                relays: Vec::new(),
+                direct_addrs: vec!["127.0.0.1:4242".parse().unwrap()],
+            },
+            scope_summary: summarize_scope(&scope),
+            expires_at_ms: None,
+            now_ms: 2_000,
+        })
+        .await
+        .unwrap();
+    assert!(settings.revoke_model_share(share_id, 2_200).await.unwrap());
+    assert!(
+        settings
+            .remove_model_share_source(src.source_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
 async fn seed_pairing_invite(settings: &ConfigurationStore) {
     settings
         .create_host_peer_pairing_invite(
@@ -403,6 +657,8 @@ struct CapsuleManifest {
     session_group_id: Option<String>,
     #[serde(default)]
     session_group_name: Option<String>,
+    #[serde(default)]
+    model_share: Option<Box<ModelShareCapsule>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3294,6 +3550,7 @@ async fn produce_capsule(
         )
         .await;
         seed_pairing_invite(&settings).await;
+        let model_share = Some(Box::new(Box::pin(seed_model_shares_compat(&settings)).await));
         settings
             .trust_project_mcp(
                 COMPAT_MCP_OWNER.into(),
@@ -3350,6 +3607,7 @@ async fn produce_capsule(
             maka_server,
             session_group_id: Some(session_group_id),
             session_group_name: Some(session_group_name),
+            model_share,
         }
     })
     .catch_unwind()
@@ -5771,6 +6029,16 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert!(!device.created_at.is_empty());
         assert_eq!(device.last_active_at.as_deref(), Some(device.created_at.as_str()));
         assert!(settings.revoke_host_peer_access(peer).await.unwrap());
+        let has_v16_migration = manifest
+            .migrations
+            .get("configuration-rust.sqlite")
+            .is_some_and(|versions| versions.contains(&16));
+        Box::pin(verify_model_shares_compat(
+            &settings,
+            manifest.model_share.as_deref(),
+            has_v16_migration,
+        ))
+        .await;
         if manifest.project_mcp_trusted {
             assert_eq!(
                 settings

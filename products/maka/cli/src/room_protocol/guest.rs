@@ -213,6 +213,7 @@ struct Guest {
     host: OnceLock<Weak<Host>>,
     grants: RoomGrantSource,
     direct: OnceCell<(RoomRoutes, AbortOnDropHandle<Result<()>>)>,
+    direct_listener: OnceLock<Weak<crate::direct_listener::DirectAlpnListener>>,
     stop: tokio_util::sync::CancellationToken,
     data: DataWriter,
     root: PathBuf,
@@ -223,6 +224,24 @@ struct Guest {
 impl Drop for Guest {
     fn drop(&mut self) {
         self.stop.cancel();
+    }
+}
+
+impl Guest {
+    fn home(&self) -> Result<RoomHome> {
+        let host = self
+            .host
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or("Room Host unavailable")?;
+        let receiver = self.receiver()?;
+        Ok(RoomHome {
+            host,
+            owner: receiver.run_owner()?,
+            data: self.data.clone(),
+            receiver: Some(self.receiver.clone()),
+            grants: self.grants.clone(),
+        })
     }
 }
 
@@ -240,6 +259,7 @@ impl GuestRooms {
                 host: Default::default(),
                 grants: RoomGrantSource::default(),
                 direct: Default::default(),
+                direct_listener: OnceLock::new(),
                 stop: tokio_util::sync::CancellationToken::new(),
                 data,
                 root,
@@ -255,6 +275,32 @@ impl GuestRooms {
             .host
             .set(Arc::downgrade(host))
             .expect("Host bound once");
+    }
+
+    pub fn set_direct_listener(&self, listener: &Arc<crate::direct_listener::DirectAlpnListener>) {
+        let _ = self.guest.direct_listener.set(Arc::downgrade(listener));
+        let guest_v2 = Arc::downgrade(&self.guest);
+        let guest_v1 = Arc::downgrade(&self.guest);
+        listener.register(maka_remote_transport::ROOM_ALPN_V2, move |conn| {
+            let guest_weak = guest_v2.clone();
+            async move {
+                let Some(guest) = guest_weak.upgrade() else {
+                    conn.close(0u32.into(), b"shutting down");
+                    return Ok(());
+                };
+                guest.home()?.serve(conn).await
+            }
+        });
+        listener.register(maka_remote_transport::ROOM_ALPN, move |conn| {
+            let guest_weak = guest_v1.clone();
+            async move {
+                let Some(guest) = guest_weak.upgrade() else {
+                    conn.close(0u32.into(), b"shutting down");
+                    return Ok(());
+                };
+                guest.home()?.serve(conn).await
+            }
+        });
     }
 
     pub fn set_local_relay_secrets(&self, relays: &[Relay]) {
@@ -304,20 +350,7 @@ impl GuestRooms {
     }
 
     pub fn home(&self) -> Result<RoomHome> {
-        let guest = &self.guest;
-        let host = guest
-            .host
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or("Room Host unavailable")?;
-        let receiver = guest.receiver()?;
-        Ok(RoomHome {
-            host,
-            owner: receiver.run_owner()?,
-            data: guest.data.clone(),
-            receiver: Some(guest.receiver.clone()),
-            grants: guest.grants.clone(),
-        })
+        self.guest.home()
     }
 
     pub async fn joined(&self, id: &str) -> Result<Option<JoinedRoom>> {
@@ -1188,17 +1221,24 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
             let home = self.home().map_err(|e| e.to_string())?;
             let relays = home.effective_room_relays();
             let routes = if relays.is_empty() {
-                let (routes, _) = self
-                    .guest
-                    .direct
-                    .get_or_try_init(|| async {
-                        let (routes, handle) =
-                            home.bind_direct(self.guest.stop.child_token()).await?;
-                        Result::Ok((routes, AbortOnDropHandle::new(handle)))
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                routes.clone()
+                if let Some(shared) = self.guest.direct_listener.get().and_then(Weak::upgrade) {
+                    shared
+                        .ensure_routes(&home.host)
+                        .await
+                        .map_err(|e| e.to_string())?
+                } else {
+                    let (routes, _) = self
+                        .guest
+                        .direct
+                        .get_or_try_init(|| async {
+                            let (routes, handle) =
+                                home.bind_direct(self.guest.stop.child_token()).await?;
+                            Result::Ok((routes, AbortOnDropHandle::new(handle)))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    routes.clone()
+                }
             } else {
                 home.grants
                     .mint_invite_routes(relays, Vec::new(), expires)

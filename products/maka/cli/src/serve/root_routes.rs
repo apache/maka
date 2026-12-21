@@ -385,6 +385,7 @@ impl RootRouter for DirectoryRouter {
                 root_id: root_id.clone(),
                 name: route.name.clone(),
                 online: route.online,
+                underlying_root_id: None,
             })
             .collect()
     }
@@ -503,7 +504,6 @@ impl RootRouter for DirectoryRouter {
 mod tests {
     use super::*;
     use maka_remote_pairing::DeviceIdentity;
-    use maka_remote_pairing::RelayEndpoint;
     use maka_remote_pairing::directory::RegisteredRootId;
 
     #[tokio::test]
