@@ -40,10 +40,6 @@ declare module 'maka/host' {
   }
   export const iosAttachments: {
     pickMedia(camera: boolean, limit: number): Promise<MediaPick[]>;
-    playback(
-      blobUrl: string,
-      mimeType: string,
-    ): Promise<{ readonly path: string; dispose(): void }>;
     documentPreview(
       mimeType: string,
       name: string,

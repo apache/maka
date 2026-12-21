@@ -386,11 +386,41 @@ function sessionLink(url: string, sourceRoot?: string): SessionLink | undefined 
     };
 }
 
-export function openChatLink(url: string, rootId?: string) {
-  const link = rootId && sessionLink(url, rootId);
-  if (link) deepLinkRequest.set(link);
-  else if (url.startsWith('maka://room-invite/')) handleIncomingUrl(url);
-  else if (!/^maka:/i.test(url)) void openUrl(url);
+export function openChatLink(
+  url: string,
+  ...workspace: [] | [rootId: string, preview: (path: string) => void]
+) {
+  if (url.startsWith('maka://room-invite/')) return handleIncomingUrl(url);
+  if (!workspace.length) {
+    if (!/^maka:/i.test(url)) void openUrl(url);
+    return;
+  }
+  const [rootId, preview] = workspace;
+  const link = sessionLink(url, rootId);
+  if (link) return deepLinkRequest.set(link);
+  if (/^maka:/i.test(url)) return;
+  if (/^(?:file:|[a-z]:[\\/])/i.test(url)) return showToast(tr('Invalid file'));
+  const raw = url.split(/[?#]/, 1)[0]!;
+  if (!raw) return;
+  // Match Workbench: Cargo.toml:15 and Makefile:9 are files, tel:12345 is a URI.
+  const target = raw.replace(/:0*[1-9]\d*(?::0*[1-9]\d*)?$/, '');
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw)?.[1];
+  if (scheme && (target !== scheme || !(scheme.includes('.') || /^[A-Z]/.test(scheme))))
+    return void openUrl(url);
+  let path: string;
+  try {
+    path = decodeURIComponent(target).replace(/^(?:\.\/)+/, '');
+  } catch (cause) {
+    if (!(cause instanceof URIError)) throw cause;
+    return showToast(tr('Invalid file'));
+  }
+  if (
+    !path ||
+    /[\\\0]/.test(path) ||
+    path.split('/').some((part) => !part || part === '..' || part === '.')
+  )
+    return showToast(tr('Invalid file'));
+  preview(path);
 }
 
 export function handleIncomingUrl(url: string) {

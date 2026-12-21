@@ -43,7 +43,7 @@ import {
 import { watchHost, type AgentHistoryPage, type HistoryPosition } from '../../bridge';
 import { tr } from '../../locale';
 import { getDraft, setDraft } from '../../state/chat';
-import { activeHostInfo, showToast } from '../../state/hostPool';
+import { activeHostInfo, openChatLink, showToast } from '../../state/hostPool';
 import { refreshRoomWindow, roomReply, type RoomReply } from '../../state/roomDraft';
 import type { JoinedRoom } from '../../state/sessions';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
@@ -319,7 +319,7 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
             const target = () => original(message().replyTo);
             return (
               <RoomTranscriptItem
-                rootId={rootId}
+                onLink={(url) => openChatLink(url)}
                 membershipId={membershipId}
                 message={message()}
                 members={members()}

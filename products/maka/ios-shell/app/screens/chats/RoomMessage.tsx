@@ -31,7 +31,6 @@ import {
 import type { AgentRoomMessage } from '../../bridge';
 import { tr } from '../../locale';
 import { createTextCopy } from '../../copyText';
-import { openChatLink } from '../../state/hostPool';
 import { roomDeliveryNotices, roomReply, roomText, type RoomReply } from '../../state/roomDraft';
 import type { RoomMember, RoomAction } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
@@ -237,7 +236,7 @@ export function RoomTranscriptItem(
         onPreview: OnAttachmentPreview;
       }
   ) & {
-    rootId: string;
+    onLink: (url: string) => void;
     message: AgentRoomMessage;
     members: ReadonlyMap<string, RoomMember>;
     pinned: boolean;
@@ -420,9 +419,7 @@ export function RoomTranscriptItem(
                           selectable
                           markdown={props.message.content.text}
                           styles={{ paragraph: { ...type.body, color: token('foreground') } }}
-                          onLinkPress={({ url }) =>
-                            openChatLink(url, props.membershipId ? undefined : props.rootId)
-                          }
+                          onLinkPress={({ url }) => props.onLink(url)}
                         />
                       }
                     >

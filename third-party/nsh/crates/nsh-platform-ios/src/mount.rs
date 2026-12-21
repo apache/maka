@@ -6362,12 +6362,22 @@ impl Mounter {
     fn set_native_props(&mut self, id: NodeId, props: nsh_core::NativeProps) {
         use nsh_core::NativeProps as P;
         let mut poster = None;
+        let shared = Arc::downgrade(&self.shared);
         {
             let Some(s) = self.slot_mut(id) else { return };
             match (&mut s.native, props) {
                 (Native::Web(v), P::WebView(p)) => v.configure(*p),
                 (Native::Video(v), P::Video(p)) => {
-                    v.configure(*p);
+                    v.configure(*p, move |result| {
+                        let mtm = MainThreadMarker::new().expect("main queue");
+                        if let Some(shared) = shared.upgrade()
+                            && let Some(m) = shared.get(mtm).borrow_mut().as_mut()
+                            && let Some(slot) = m.slot_mut(id)
+                            && let Native::Video(video) = &mut slot.native
+                        {
+                            video.blob_ready(result);
+                        }
+                    });
                     poster = v.take_poster_request();
                 }
                 _ => {}

@@ -54,7 +54,7 @@ import {
   type HistoryRow,
   type SideAnchor,
 } from '../../state/chat';
-import { openChatLink, showToast } from '../../state/hostPool';
+import { showToast } from '../../state/hostPool';
 import { createTextCopy } from '../../copyText';
 import { motion, spacing, type } from '../../theme/tokens';
 import { Button, glassContentPressStyle, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
@@ -194,7 +194,7 @@ export type ReplyOutline = {
 
 export function MessageBody(props: {
   publishOutline?: (outline: ReplyOutline) => () => void;
-  rootId: string;
+  onLink: (url: string) => void;
   row: HistoryRow;
   inlineImage?: ReplyImages['inlineImage'];
   onPreviewImage?: ReplyImages['onPreviewImage'];
@@ -317,7 +317,7 @@ export function MessageBody(props: {
               styles={{
                 paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
               }}
-              onLinkPress={({ url }) => openChatLink(url, props.rootId)}
+              onLinkPress={({ url }) => props.onLink(url)}
             />
           }
         >

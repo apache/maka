@@ -301,7 +301,7 @@ function PreviewBody(
                     </View>
                   }
                 >
-                  <Movie url={file()} mime={info()!.mimeType} name={info()!.name} />
+                  <Movie url={file()} name={info()!.name} />
                 </If>
               }
             >
@@ -507,50 +507,27 @@ function PreviewAction(props: {
   );
 }
 
-function Movie(props: { url: string; mime: string; name: string }) {
-  const path = signal<string | null>(null);
+function Movie(props: { url: string; name: string }) {
   const failed = signal(false);
-  effect(() => {
-    let active = true;
-    let file: Awaited<ReturnType<typeof iosAttachments.playback>> | undefined;
-    cleanup(() => {
-      active = false;
-      file?.dispose();
-    });
-    void iosAttachments.playback(props.url, props.mime).then(
-      (staged) => {
-        if (!active) return staged.dispose();
-        file = staged;
-        path.set(staged.path);
-      },
-      (cause) => {
-        if (!active) return;
-        console.warn('Could not stage video', cause);
-        failed.set(true);
-      },
-    );
-  });
   return (
     <If
-      when={failed() ? null : path()}
+      when={!failed()}
       else={
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
           <Text style={{ ...type.body, color: token('image-viewer-foreground') }}>
-            {failed() ? tr('Could not play video') : tr('Loading…')}
+            {tr('Could not play video')}
           </Text>
         </View>
       }
     >
-      {(src) => (
-        <Video
-          src={src()}
-          controls
-          audioSession="playback"
-          accessibilityLabel={props.name}
-          style={{ flex: 1, objectFit: 'contain' }}
-          onError={() => failed.set(true)}
-        />
-      )}
+      <Video
+        src={props.url}
+        controls
+        audioSession="playback"
+        accessibilityLabel={props.name}
+        style={{ flex: 1, objectFit: 'contain' }}
+        onError={() => failed.set(true)}
+      />
     </If>
   );
 }
