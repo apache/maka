@@ -624,3 +624,17 @@ export function matchPendingTemplateInsert<TOwner, TEditor>(
     sameSelection(context.selection, pending.afterSelection);
   return textMatches && selectionMatches ? 'transit' : 'none';
 }
+
+export function promptHistorySearch(entries: readonly string[]) {
+  const key = (value: string) => value.normalize('NFC').toLowerCase();
+  const prompts = [...new Set(entries.toReversed())].map((content, index) => ({
+    index,
+    content,
+    title: promptTemplatePreview(content),
+    key: key(content),
+  }));
+  return (query: string) => {
+    const needle = key(query.trim());
+    return needle ? prompts.filter((prompt) => prompt.key.includes(needle)) : prompts;
+  };
+}

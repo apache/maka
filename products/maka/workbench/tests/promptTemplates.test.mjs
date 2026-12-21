@@ -30,6 +30,7 @@ import {
   isValidPromptTemplateName,
   matchPendingTemplateInsert,
   matchPromptTemplates,
+  promptHistorySearch,
   matchSlashCommands,
   normalizePromptTemplateName,
   pinnedPromptPillState,
@@ -859,4 +860,20 @@ test('pinnedPromptPillState reflects sendBlock for send and insert pills and hid
       actionHint: 'insert_or_send',
     },
   );
+});
+
+test('history search returns newest exact texts once and preserves their spelling and identity', () => {
+  const prompts = ['Café', 'tea', 'line 1\nCAFE\u0301', 'tea', 'Café'];
+  const search = promptHistorySearch(prompts);
+  const all = search('');
+  assert.deepEqual(
+    all.map((row) => row.content),
+    ['Café', 'tea', 'line 1\nCAFE\u0301'],
+  );
+  assert.deepEqual(search('  '), all);
+  for (const query of ['café', ' CAFE\u0301 ']) {
+    assert.deepEqual(search(query), [all[0], all[2]]);
+  }
+  assert.deepEqual(search('coffee'), []);
+  assert.deepEqual(promptHistorySearch([])(''), []);
 });

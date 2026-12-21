@@ -70,7 +70,7 @@ import {
   matchPromptTemplates,
   matchSlashCommands,
   promptTemplateDetail,
-  promptTemplatePreview,
+  promptHistorySearch,
   resolveSlashCompletionItems,
   type PendingTemplateInsert,
   type PromptTemplate,
@@ -87,7 +87,6 @@ type Source =
   | 'slash';
 type Pending = NonNullable<ReturnType<NonNullable<ComposerViewInput['pending']>>>;
 type Owner = ComposerSession | Pending;
-const searchKey = (value: string) => value.normalize('NFC').toLowerCase();
 const isSession = (owner: Owner): owner is ComposerSession => 'sessionId' in owner;
 const editable = (owner: Owner) => (isSession(owner) ? owner.editable() : !owner.sending());
 const sessionId = (owner: Owner) => (isSession(owner) ? owner.sessionId : null);
@@ -160,7 +159,7 @@ export function createComposerCompletion(options: Options) {
   const composing = () => !!editor()?.node.composing();
   const explicit = signal<
     | Exclude<Source, 'history'>
-    | { owner: ComposerSession; prompts: { content: string; title: string; key: string }[] }
+    | { owner: ComposerSession; search: ReturnType<typeof promptHistorySearch> }
     | null
   >(null);
   const query = signal('');
@@ -295,15 +294,11 @@ export function createComposerCompletion(options: Options) {
   const openHistory = (session: ComposerSession) => {
     if (!alive || !options.active() || owner() !== session || !session.editable() || composing())
       return;
-    const prompts = [...new Set(session.promptHistory?.().toReversed())].map((content) => ({
-      content,
-      title: promptTemplatePreview(content),
-      key: searchKey(content),
-    }));
-    if (!prompts.length) return;
+    const entries = session.promptHistory?.();
+    if (!entries?.length) return;
     dismissed = null;
     query.set('');
-    explicit.set({ owner: session, prompts });
+    explicit.set({ owner: session, search: promptHistorySearch(entries) });
   };
   const localRows = (read: Read): Row[] => {
     if (read.source === 'add')
@@ -358,7 +353,9 @@ export function createComposerCompletion(options: Options) {
                 id: 'add:history',
                 kind: 'source',
                 source: 'history',
-                title: tr('Prompt history'),
+                get title() {
+                  return tr('Prompt history');
+                },
                 shortcut: platform.os === 'web' ? undefined : keymap.label('ctrl+r'),
                 icon: 'search',
               }),
@@ -391,19 +388,14 @@ export function createComposerCompletion(options: Options) {
     if (read.source === 'history') {
       const snapshot = explicit();
       if (!snapshot || typeof snapshot === 'string' || snapshot.owner !== read.owner) return [];
-      const needle = searchKey(read.query.trim());
-      return snapshot.prompts.flatMap(({ content, title, key }, index) =>
-        key.includes(needle)
-          ? [
-              row(read, {
-                id: 'history:' + index,
-                kind: 'template',
-                content,
-                title,
-                icon: 'up',
-              }),
-            ]
-          : [],
+      return snapshot.search(read.query).map(({ content, title, index }) =>
+        row(read, {
+          id: 'history:' + index,
+          kind: 'template',
+          content,
+          title,
+          icon: 'up',
+        }),
       );
     }
     if (read.source === 'commands') return commandRows(read);
@@ -700,6 +692,8 @@ export function createComposerCompletion(options: Options) {
       binding.sessionId !== sessionId(currentOwner) ||
       composing()
     ) {
+      const request = explicit();
+      if (request && typeof request !== 'string') explicit.set(null);
       hide();
       return;
     }
@@ -1413,7 +1407,12 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                   <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', gap: 8 }}>
                     <Text
                       style={[
-                        { ...captionTextStyle, color: C.text, flexShrink: 0, maxWidth: '70%' },
+                        {
+                          ...captionTextStyle,
+                          color: C.text,
+                          flexShrink: 0,
+                          maxWidth: row().detail ? '70%' : '100%',
+                        },
                         { numberOfLines: 1 },
                       ]}
                     >
