@@ -1307,92 +1307,48 @@ async fn sync_directory(
     let mut delay = HEARTBEAT;
     let initial_public = public.borrow_and_update().clone();
     let mut transport: Option<Running> = None;
-    let builtin_control_relays = std::mem::take(&mut membership.builtin_control_relays);
-    let builtin_public = |base: &PublicRelay| -> Arc<PublicRelay> {
-        Arc::new(PublicRelay {
-            relays: builtin_control_relays.clone(),
-            relay_only: base.relay_only,
-            output: base.output.clone(),
-            force_relay_only: base.force_relay_only,
-        })
+    let ephemeral = membership.ephemeral;
+    let builtin_public_relays = std::mem::take(&mut membership.builtin_public_relays);
+    let effective_public = |base: &Arc<PublicRelay>| -> Arc<PublicRelay> {
+        if ephemeral {
+            Arc::new(PublicRelay {
+                relays: builtin_public_relays.clone(),
+                relay_only: base.relay_only,
+                output: base.output.clone(),
+                force_relay_only: base.force_relay_only,
+            })
+        } else {
+            base.clone()
+        }
     };
-    let mut manual: Option<Running> = if membership.ephemeral {
-        if !builtin_control_relays.is_empty() {
-            host.stop_remote_path(PathSource::ServerDefault);
-            transport = start_public(
+    let mut manual: Option<Running> = start_public(
+        rooms,
+        host,
+        &ingress,
+        stop,
+        &router,
+        effective_public(&initial_public),
+        initial.take(),
+        &membership.relay_urls,
+    );
+    loop {
+        if matches!(public.has_changed(), Ok(true)) {
+            let next = public.borrow_and_update().clone();
+            if let Some(previous) = manual.take()
+                && let Err(error) = previous.stop().await
+            {
+                host.remote_path_error(PathSource::ManualPublic, error.to_string());
+            }
+            manual = start_public(
                 rooms,
                 host,
                 &ingress,
                 stop,
                 &router,
-                builtin_public(&initial_public),
-                initial.take(),
-                &[],
+                effective_public(&next),
+                None,
+                &membership.relay_urls,
             );
-        } else {
-            host.set_shared_pairing_relays(Vec::new());
-            host.stop_remote_path(PathSource::ManualPublic);
-        }
-        None
-    } else {
-        start_public(
-            rooms,
-            host,
-            &ingress,
-            stop,
-            &router,
-            initial_public,
-            initial.take(),
-            &membership.relay_urls,
-        )
-    };
-    loop {
-        if matches!(public.has_changed(), Ok(true)) {
-            let next = public.borrow_and_update().clone();
-            if membership.ephemeral {
-                if let Some(previous) = manual.take()
-                    && let Err(error) = previous.stop().await
-                {
-                    host.remote_path_error(PathSource::ManualPublic, error.to_string());
-                }
-                if !builtin_control_relays.is_empty() {
-                    if let Some(previous) = transport.take()
-                        && let Err(error) = previous.stop().await
-                    {
-                        host.remote_path_error(PathSource::ManualPublic, error.to_string());
-                    }
-                    host.stop_remote_path(PathSource::ServerDefault);
-                    transport = start_public(
-                        rooms,
-                        host,
-                        &ingress,
-                        stop,
-                        &router,
-                        builtin_public(&next),
-                        None,
-                        &[],
-                    );
-                } else {
-                    host.set_shared_pairing_relays(Vec::new());
-                    host.stop_remote_path(PathSource::ManualPublic);
-                }
-            } else {
-                if let Some(previous) = manual.take()
-                    && let Err(error) = previous.stop().await
-                {
-                    host.remote_path_error(PathSource::ManualPublic, error.to_string());
-                }
-                manual = start_public(
-                    rooms,
-                    host,
-                    &ingress,
-                    stop,
-                    &router,
-                    next,
-                    None,
-                    &membership.relay_urls,
-                );
-            }
         }
         request.relay_urls = host.native_relays();
         let update = tokio::select! {
@@ -1498,27 +1454,7 @@ async fn sync_directory(
             let _ = membership
                 .refresh_server_urls(host.root_owner().clone(), update.server_urls)
                 .await?;
-            if membership.ephemeral && !builtin_control_relays.is_empty() {
-                if transport.is_none() {
-                    host.stop_remote_path(PathSource::ServerDefault);
-                    transport = start_public(
-                        rooms,
-                        host,
-                        &ingress,
-                        stop,
-                        &router,
-                        builtin_public(&public.borrow()),
-                        initial.take(),
-                        &[],
-                    );
-                }
-                return Ok(Some(revision));
-            }
-            let effective_public = if membership.ephemeral {
-                builtin_public(&public.borrow())
-            } else {
-                public.borrow().clone()
-            };
+            let effective_public = effective_public(&public.borrow());
             let reconcile_public = membership.relay_urls != update.relay_urls
                 && effective_public.relays.iter().any(|relay| {
                     membership.relay_urls.iter().any(|d| relay.matches_url(d))
@@ -1556,15 +1492,18 @@ async fn sync_directory(
             }
             if transport.is_none() {
                 let relays = membership.relays()?;
+                let relay_only = effective_public.force_relay_only
+                    || (effective_public.relay_only
+                        && effective_public
+                            .relays
+                            .iter()
+                            .any(|r| membership.relay_urls.iter().any(|d| r.matches_url(d))));
                 transport = Some(start_joined(
                     rooms,
                     host,
                     relays,
-                    effective_public.relay_only
-                        && effective_public
-                            .relays
-                            .iter()
-                            .any(|r| membership.relay_urls.iter().any(|d| r.matches_url(d))),
+                    relay_only,
+                    effective_public.output.clone(),
                     ingress.clone(),
                     stop,
                     router.clone(),
@@ -1709,6 +1648,7 @@ fn start_joined(
     host: &Arc<Host>,
     relays: Vec<Relay>,
     relay_only: bool,
+    output: Option<std::sync::mpsc::SyncSender<String>>,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
     stop: &CancellationToken,
     router: Arc<DirectoryRouter>,
@@ -1721,27 +1661,47 @@ fn start_joined(
         let host = host.clone();
         let cancel = cancel.clone();
         async move {
+            let bind = async {
+                let transport = HostPeerTransport::bind(&host, &relays, relay_only)
+                    .await?
+                    .require_directory_grant(client, host_token)?;
+                if !relays.is_empty() {
+                    tokio::time::timeout(Duration::from_secs(30), transport.wait_for_relay())
+                        .await
+                        .map_err(|_| "timed out waiting for a relay connection")??;
+                }
+                Ok::<_, HostError>(transport)
+            };
             let transport = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Ok(()),
-                result = HostPeerTransport::bind(&host, &relays, relay_only) => {
-                    result.and_then(|transport| transport.require_directory_grant(client, host_token))
-                },
+                result = bind => result,
             };
             let result = match transport.and_then(|transport| rooms.attach(transport)) {
                 Ok(transport) => {
                     router.set_dialer(PathSource::ServerDefault, Some(transport.dialer()));
-                    let result = transport.serve(ingress, cancel, |_, _| {}).await;
+                    let result = transport
+                        .serve(ingress, cancel, |peer, sas| {
+                            if let Some(output) = &output {
+                                let event = serde_json::json!({
+                                    "kind": "peerSas",
+                                    "peerId": peer.as_str(),
+                                    "sas": sas,
+                                });
+                                let _ = output.try_send(format!(
+                                    "{event}
+"
+                                ));
+                            }
+                        })
+                        .await;
                     router.set_dialer(PathSource::ServerDefault, None);
                     result
                 }
                 Err(error) => Err(error),
             };
             if let Err(error) = result {
-                host.remote_path_error(
-                    PathSource::ServerDefault,
-                    "could not run the Maka Server peer transport".into(),
-                );
+                host.remote_path_error(PathSource::ServerDefault, error.to_string());
                 log::warn!("Maka Server peer transport stopped: {error}");
             }
             Ok(())
