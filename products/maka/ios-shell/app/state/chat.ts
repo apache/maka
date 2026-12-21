@@ -3279,6 +3279,7 @@ export function createConversationController(
     readQueuedMessage,
     canMoveQueuedMessage: (id: string, direction: -1 | 1) => order().canMove(id, direction),
     moveQueuedMessage: (request: QueueMove) => {
+      if (disposed || queueBusy()) return;
       const edit = order().move(request);
       if (edit) void changeQueue(edit, request.revision);
       else {

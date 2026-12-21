@@ -384,28 +384,30 @@ export function createMessagesDock(
                   const number = () =>
                     items().findIndex((item) => item.messageId === row().messageId) + 1;
                   const moveButton = (direction: -1 | 1) => (
-                    <If when={order().canMove(row().messageId, direction)}>
-                      <Button
-                        accessibilityLabel={
-                          direction < 0
-                            ? tr('Move {name} up', { name: row().preview || number() })
-                            : tr('Move {name} down', { name: row().preview || number() })
-                        }
-                        tooltip={textTooltip(() =>
-                          direction < 0 ? tr('Move up') : tr('Move down'),
-                        )}
-                        disabled={!connected() || busy() !== null || editing() !== null}
-                        onPress={inputAction(move, {
-                          messageId: row().messageId,
-                          direction,
-                          revision: revision(),
-                        })}
-                        style={actionStyle()}
-                        focusStyle={quietFocusStyle()}
-                      >
-                        <Icon name={direction < 0 ? 'up' : 'down'} color={C.muted} />
-                      </Button>
-                    </If>
+                    <Button
+                      accessibilityLabel={
+                        direction < 0
+                          ? tr('Move {name} up', { name: row().preview || number() })
+                          : tr('Move {name} down', { name: row().preview || number() })
+                      }
+                      tooltip={textTooltip(() => (direction < 0 ? tr('Move up') : tr('Move down')))}
+                      disabled={
+                        !connected() ||
+                        busy() !== null ||
+                        editing() !== null ||
+                        !order().canMove(row().messageId, direction)
+                      }
+                      disabledStyle={{ opacity: 0.4 }}
+                      onPress={inputAction(move, {
+                        messageId: row().messageId,
+                        direction,
+                        revision: revision(),
+                      })}
+                      style={actionStyle()}
+                      focusStyle={quietFocusStyle()}
+                    >
+                      <Icon name={direction < 0 ? 'up' : 'down'} color={C.muted} />
+                    </Button>
                   );
                   const request = (kind: RowAction['kind']): RowAction => ({
                     sessionId: queue.sessionId,
@@ -432,8 +434,15 @@ export function createMessagesDock(
                       >
                         {row().preview}
                       </Text>
-                      {moveButton(-1)}
-                      {moveButton(1)}
+                      <If
+                        when={
+                          order().canMove(row().messageId, -1) ||
+                          order().canMove(row().messageId, 1)
+                        }
+                      >
+                        {moveButton(-1)}
+                        {moveButton(1)}
+                      </If>
                       <Button
                         accessibilityLabel={tr('Edit queued message {number}', {
                           number: number(),
