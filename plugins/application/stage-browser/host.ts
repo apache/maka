@@ -17,18 +17,65 @@
  * under the License.
  */
 
-import { STAGE_BROWSER_TOOL_PROVIDER_CONTRACT } from './contract.ts';
-import { createStageBrowserHostController } from './hostService.ts';
+import {
+  type BrowserPollInput,
+  STAGE_BROWSER_CONTROL_CONTRACT,
+  STAGE_BROWSER_TOOL_PROVIDER_CONTRACT,
+} from './contract.ts';
+import { type CallToolInput, createStageBrowserHostController } from './hostService.ts';
 
-let activeController: ReturnType<typeof createStageBrowserHostController> | null = null;
+type StageBrowserHostController = ReturnType<typeof createStageBrowserHostController>;
+
+let activeController: StageBrowserHostController | null = null;
+
+function requireActiveController(): StageBrowserHostController {
+  if (!activeController) {
+    throw new Error('stage_browser_not_active');
+  }
+  return activeController;
+}
 
 export async function activate() {
-  activeController?.close();
-  activeController = createStageBrowserHostController(STAGE_BROWSER_TOOL_PROVIDER_CONTRACT);
-  return activeController.exports;
+  const previous = activeController;
+  activeController = null;
+  previous?.close();
+  activeController = createStageBrowserHostController();
+  return {
+    tools: {
+      contract: STAGE_BROWSER_TOOL_PROVIDER_CONTRACT,
+      service: ['toolsService'],
+    },
+    control: {
+      contract: STAGE_BROWSER_CONTROL_CONTRACT,
+      service: ['controlService'],
+    },
+  };
 }
 
-export async function close() {
-  activeController?.close();
+export async function deactivate(): Promise<void> {
+  const current = activeController;
   activeController = null;
+  current?.close();
 }
+
+export async function close(): Promise<void> {
+  await deactivate();
+}
+
+export const toolsService = {
+  listTools() {
+    return requireActiveController().toolsService.listTools();
+  },
+  callTool(input: CallToolInput) {
+    return requireActiveController().toolsService.callTool(input);
+  },
+};
+
+export const controlService = {
+  snapshot() {
+    return requireActiveController().controlService.snapshot();
+  },
+  pollOpenRequests(input: BrowserPollInput) {
+    return requireActiveController().controlService.pollOpenRequests(input);
+  },
+};

@@ -17,11 +17,9 @@
  * under the License.
  */
 
-import type { Contract } from '../../../packages/plugin-sdk/src/index.js';
 import {
   type BrowserOpenToolArgs,
   type BrowserPollInput,
-  STAGE_BROWSER_CONTROL_CONTRACT,
   STAGE_BROWSER_OPEN_PRESENTATION,
   STAGE_BROWSER_OPEN_TOOL_NAME,
 } from './contract.ts';
@@ -58,92 +56,81 @@ export const BROWSER_OPEN_INPUT_SCHEMA = {
   additionalProperties: false,
 };
 
-export function createStageBrowserHostController(
-  toolProviderContract: Contract,
-  options?: { readonly bootId?: string },
-) {
+export function createStageBrowserHostController(options?: { readonly bootId?: string }) {
   const queue = new BrowserOpenQueue(options);
 
   return {
-    exports: {
-      tools: {
-        contract: toolProviderContract,
-        service: {
-          async listTools() {
-            return {
-              tools: [
-                {
-                  name: STAGE_BROWSER_OPEN_TOOL_NAME,
-                  description:
-                    "Open an http:// or https:// webpage (such as a local dev server or documentation page) in Maka's built-in Stage Browser pane.",
-                  inputSchema: BROWSER_OPEN_INPUT_SCHEMA,
-                  nestable: true,
-                  parallel: false,
-                  presentation: STAGE_BROWSER_OPEN_PRESENTATION,
-                },
-              ],
-            };
-          },
-          async callTool(input: CallToolInput) {
-            if (input.name !== STAGE_BROWSER_OPEN_TOOL_NAME) {
-              return {
-                content: {
-                  ok: false,
-                  error: `Unknown tool: ${input.name}`,
-                },
-                isError: true,
-              };
-            }
-
-            const args =
-              input.arguments && typeof input.arguments === 'object'
-                ? (input.arguments as Partial<BrowserOpenToolArgs>)
-                : {};
-            const rawUrl = typeof args.url === 'string' ? args.url : '';
-            const result = queue.enqueue({
-              url: rawUrl,
-              title: typeof args.title === 'string' ? args.title : undefined,
-              newTab: Boolean(args.newTab),
-              sessionId: sanitizeSessionId(input.sessionId),
-            });
-
-            if (!result.ok) {
-              return {
-                content: {
-                  ok: false,
-                  reason: result.reason,
-                  error:
-                    'Only explicit http:// or https:// URLs without embedded credentials or control characters are allowed.',
-                },
-                isError: true,
-              };
-            }
-
-            return {
-              content: {
-                ok: true,
-                seq: result.request.seq,
-                url: result.request.url,
-                ...(result.request.title ? { title: result.request.title } : {}),
-                newTab: result.request.newTab,
-                openedInStage: result.deliveredToActiveUi,
-                ...(!result.deliveredToActiveUi ? { queued: true } : {}),
-              },
-              isError: false,
-            };
-          },
-        },
+    toolsService: {
+      async listTools() {
+        return {
+          tools: [
+            {
+              name: STAGE_BROWSER_OPEN_TOOL_NAME,
+              description:
+                "Open an http:// or https:// webpage (such as a local dev server or documentation page) in Maka's built-in Stage Browser pane.",
+              inputSchema: BROWSER_OPEN_INPUT_SCHEMA,
+              nestable: true,
+              parallel: false,
+              presentation: STAGE_BROWSER_OPEN_PRESENTATION,
+            },
+          ],
+        };
       },
-      control: {
-        contract: STAGE_BROWSER_CONTROL_CONTRACT,
-        service: {
-          async snapshot() {
-            return queue.snapshot();
+      async callTool(input: CallToolInput) {
+        if (input.name !== STAGE_BROWSER_OPEN_TOOL_NAME) {
+          return {
+            content: {
+              ok: false,
+              error: `Unknown tool: ${input.name}`,
+            },
+            isError: true,
+          };
+        }
+
+        const args =
+          input.arguments && typeof input.arguments === 'object'
+            ? (input.arguments as Partial<BrowserOpenToolArgs>)
+            : {};
+        const rawUrl = typeof args.url === 'string' ? args.url : '';
+        const result = queue.enqueue({
+          url: rawUrl,
+          title: typeof args.title === 'string' ? args.title : undefined,
+          newTab: Boolean(args.newTab),
+          sessionId: sanitizeSessionId(input.sessionId),
+        });
+
+        if (!result.ok) {
+          return {
+            content: {
+              ok: false,
+              reason: result.reason,
+              error:
+                'Only explicit http:// or https:// URLs without embedded credentials or control characters are allowed.',
+            },
+            isError: true,
+          };
+        }
+
+        return {
+          content: {
+            ok: true,
+            seq: result.request.seq,
+            url: result.request.url,
+            ...(result.request.title ? { title: result.request.title } : {}),
+            newTab: result.request.newTab,
+            openedInStage: result.deliveredToActiveUi,
+            ...(!result.deliveredToActiveUi ? { queued: true } : {}),
           },
-          async pollOpenRequests(input: BrowserPollInput) {
-            return queue.poll(input.afterSeq, input.timeoutMs, input.bootId);
-          },
-        },
+          isError: false,
+        };
+      },
+    },
+    controlService: {
+      async snapshot() {
+        return queue.snapshot();
+      },
+      async pollOpenRequests(input: BrowserPollInput) {
+        return queue.poll(input.afterSeq, input.timeoutMs, input.bootId);
       },
     },
     close() {
