@@ -32,7 +32,7 @@ use crate::{
 use maka_agent_facts::import::{Content, Record, Source};
 use maka_capabilities::filesystem::PinnedFile;
 use std::collections::{BTreeMap, VecDeque};
-use wire::{Kind, Row};
+use wire::{Header, Kind, Row};
 
 #[derive(Default)]
 struct StepIndex {
@@ -41,11 +41,11 @@ struct StepIndex {
 }
 
 impl StepIndex {
-    fn accept(&mut self, row: &Row, line: u64) {
-        if let Some(step) = row.step_index {
+    fn accept(&mut self, header: &Header, line: u64) {
+        if let Some(step) = header.step_index {
             self.latest.insert(step, line);
         }
-        if row.kind == Kind::UserInput && row.source.as_deref() != Some("SYSTEM") {
+        if header.kind == Kind::UserInput && header.source.as_deref() != Some("SYSTEM") {
             self.has_user_input = true;
         }
     }
@@ -74,8 +74,8 @@ pub async fn read(file: &PinnedFile, expected_session_id: &str) -> Result<Transc
             Ok((|| {
                 let mut index = StepIndex::default();
                 let fingerprint = jsonl::scan(reader, length, |line| {
-                    let row: Row = line.decode()?;
-                    index.accept(&row, line.number);
+                    let header: Header = line.decode()?;
+                    index.accept(&header, line.number);
                     Ok(())
                 })?;
                 if !index.has_user_input {
@@ -97,10 +97,11 @@ pub async fn read(file: &PinnedFile, expected_session_id: &str) -> Result<Transc
                 let mut turn: Option<String> = None;
                 let mut first_title: Option<String> = None;
                 let observed = jsonl::scan(reader, length, |line| {
-                    let row: Row = line.decode()?;
-                    if !index.keep(row.step_index, line.number) {
+                    let header: Header = line.decode()?;
+                    if !index.keep(header.step_index, line.number) {
                         return Ok(());
                     }
+                    let row: Row = line.decode()?;
                     let timestamp = row.created_at.as_ref().and_then(|time| time.millis());
                     let source = row
                         .step_index

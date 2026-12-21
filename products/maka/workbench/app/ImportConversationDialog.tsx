@@ -1981,6 +1981,7 @@ export function ImportConversationDialog(props: ImportConversationDialogProps) {
                   <View
                     style={{
                       flexDirection: 'row',
+                      flexWrap: 'wrap',
                       alignItems: 'center',
                       gap: 2,
                       padding: 2,

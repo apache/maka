@@ -498,16 +498,18 @@ async fn antigravity_exact_and_legacy_readers_dedup_steps_pair_tools_and_handle_
     owner.finish().await.unwrap();
 }
 
-struct RetiringMediaSource {
+struct FailingMediaSource {
     dir: DirSource,
+    error_kind: fn() -> Error,
 }
 
-impl ReadSource for RetiringMediaSource {
+impl ReadSource for FailingMediaSource {
     fn open_file(
         &self,
         _path: String,
     ) -> BoxFuture<'_, Result<maka_capabilities::filesystem::PinnedFile, Error>> {
-        Box::pin(async { Err(ReadError::Retired.into()) })
+        let error = (self.error_kind)();
+        Box::pin(async move { Err(error) })
     }
     fn directory(&self, path: String) -> BoxFuture<'_, Result<ReadDirectory, Error>> {
         self.dir.directory(path)
@@ -764,12 +766,13 @@ async fn antigravity_enforces_path_binding_handles_edge_cases_and_large_catalog_
         Err(Error::Invalid(_))
     ));
 
-    // ReadError::Retired propagates out of open_media instead of falling back to text
-    let retiring = RetiringMediaSource {
+    // ReadError::Retired and open-file capacity exhaustion propagate instead of degrading to placeholder text.
+    let retiring = FailingMediaSource {
         dir: DirSource {
             root_path: canonical_root.clone(),
             view: view.clone(),
         },
+        error_kind: || ReadError::Retired.into(),
     };
     let valid_sel = Selection {
         source_id: source.id,
@@ -783,6 +786,22 @@ async fn antigravity_enforces_path_binding_handles_edge_cases_and_large_catalog_
             .read_exact(&retiring, &valid_sel, &mut retired_sink)
             .await,
         Err(Error::Read(ReadError::Retired))
+    ));
+    let exhausted = FailingMediaSource {
+        dir: DirSource {
+            root_path: canonical_root.clone(),
+            view: view.clone(),
+        },
+        error_kind: || {
+            ReadError::Invalid("open-file capacity exceeded; close unused files".into()).into()
+        },
+    };
+    let mut exhausted_sink = MemorySink::default();
+    assert!(matches!(
+        source
+            .read_exact(&exhausted, &valid_sel, &mut exhausted_sink)
+            .await,
+        Err(Error::Read(ReadError::Invalid(_)))
     ));
 
     // Full exact read verifies sniffing, FIFO reset, error flags, metadata stripping

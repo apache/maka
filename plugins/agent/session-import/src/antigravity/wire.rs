@@ -48,6 +48,14 @@ pub(super) enum Kind {
 }
 
 #[derive(Deserialize)]
+pub(super) struct Header {
+    #[serde(rename = "type")]
+    pub kind: Kind,
+    pub step_index: Option<u64>,
+    pub source: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub(super) struct Row {
     #[serde(rename = "type")]
     pub kind: Kind,
