@@ -1500,7 +1500,7 @@ impl<C> LayoutTree<C> {
         style.size.width = taffy::Dimension::length(width);
         let reads = std::mem::replace(&mut n.reads_parent, reads_parent(&style));
         let own = std::mem::replace(&mut n.style, Rc::new(style));
-        n.cache = LayoutCache::new();
+        n.clear_cache();
         let mut view = View {
             tree: self,
             measure,
@@ -1510,6 +1510,12 @@ impl<C> LayoutTree<C> {
         let n = &mut self.nodes[key(root)];
         n.reads_parent = reads;
         n.style = own;
+        // Keep `cache.laid_out` so `dirty(root)` stays false, while dropping
+        // the synthetic-width answers so later passes under `own` cannot hit
+        // them.
+        n.last = None;
+        n.measured = None;
+        n.cache.clear_measures();
     }
 }
 

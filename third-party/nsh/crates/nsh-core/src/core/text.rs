@@ -1063,31 +1063,42 @@ impl<M: TextEngine> Core<M> {
             .is_some();
         if style.size.width.is_auto() && (width.is_some() || has_fixed_max) {
             self.layout_root(layout, attachment_space(None));
-            let laid = *self.layout.unrounded_layout(layout);
+            let laid_width = self.layout.unrounded_layout(layout).size.width;
             let style = self.layout.style(layout);
-            let min_w = style.min_size.width.maybe_resolve(width, |_, _| 0.0);
-            let max_w = style.max_size.width.maybe_resolve(width, |_, _| 0.0);
-            let cap = max_w.map(|m| min_w.map_or(m, |min| m.max(min)));
-            let border_box_cap = cap.map(|c| {
-                if style.box_sizing == taffy::BoxSizing::ContentBox {
-                    let padding = style
-                        .padding
-                        .resolve_or_zero(width, |_, _| 0.0)
-                        .horizontal_axis_sum();
-                    let border = style
+            let content_inset = if style.box_sizing == taffy::BoxSizing::ContentBox {
+                style
+                    .padding
+                    .resolve_or_zero(width, |_, _| 0.0)
+                    .horizontal_axis_sum()
+                    + style
                         .border
                         .resolve_or_zero(width, |_, _| 0.0)
-                        .horizontal_axis_sum();
-                    c + padding + border
-                } else {
-                    c
-                }
+                        .horizontal_axis_sum()
+            } else {
+                0.0
+            };
+            let margin_x = style
+                .margin
+                .resolve_or_zero(width, |_, _| 0.0)
+                .horizontal_axis_sum();
+            let available_w = width.map(|w| (w - margin_x).max(0.0));
+            let min_w = style
+                .min_size
+                .width
+                .maybe_resolve(width, |_, _| 0.0)
+                .map(|w| w.max(0.0));
+            let max_w = style
+                .max_size
+                .width
+                .maybe_resolve(width, |_, _| 0.0)
+                .map(|w| w.max(0.0));
+            let cap = max_w.map(|m| {
+                let upper = available_w.map_or(m, |w| m.min((w - content_inset).max(0.0)));
+                min_w.map_or(upper, |min| upper.max(min))
             });
-            let overflow_width = laid.border.left + laid.scrollable_overflow_rect.right();
-            let capped = border_box_cap.is_some_and(|c| {
-                laid.size.width > c || (laid.size.width >= c && overflow_width > laid.size.width)
-            });
-            if !capped && width.is_none_or(|w| laid.size.width <= w) {
+            let border_box_cap = cap.map(|c| c + content_inset);
+            let capped = border_box_cap.is_some_and(|c| laid_width >= c);
+            if !capped && available_w.is_none_or(|w| laid_width <= w) {
                 return;
             }
             if let Some(cap) = cap

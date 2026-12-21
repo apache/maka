@@ -3389,6 +3389,163 @@ fn max_width_inline_attachment_constrains_percentage_capped_descendants() {
         .map(|a| (a.width.0, a.height.0))
         .collect();
     assert_eq!(sizes, vec![(180.0, 90.0), (80.0, 40.0), (150.0, 75.0)]);
+
+    // Narrowing below the fixed max-width (150px) re-caps it to the text's
+    // content width (100px) rather than hitting a stale synthetic-width cache
+    // or overflowing past the text block.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(120.0)),
+                ("padding", StyleValue::Number(10.0)),
+            ],
+        )],
+    );
+    let batch = c.commit().unwrap();
+    let text = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Text { id: 2, text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("text rebuilt for narrower width");
+    let sizes: Vec<_> = text
+        .attachments
+        .iter()
+        .map(|a| (a.width.0, a.height.0))
+        .collect();
+    assert_eq!(sizes, vec![(100.0, 50.0), (80.0, 40.0), (100.0, 50.0)]);
+    assert_eq!(
+        frame_of(&batch, 9).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((100.0, 50.0))
+    );
+
+    // Widening back above 150px restores the fixed max-width cap without
+    // leaving attachments dirty on an idle commit.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(320.0)),
+                ("padding", StyleValue::Number(10.0)),
+            ],
+        )],
+    );
+    let batch = c.commit().unwrap();
+    let text = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Text { id: 2, text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("text rebuilt for wider width");
+    let sizes: Vec<_> = text
+        .attachments
+        .iter()
+        .map(|a| (a.width.0, a.height.0))
+        .collect();
+    assert_eq!(sizes, vec![(300.0, 150.0), (80.0, 40.0), (150.0, 75.0)]);
+    assert_eq!(
+        frame_of(&batch, 9).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((150.0, 75.0))
+    );
+    assert!(
+        c.commit().is_none(),
+        "capped attachments must not stay dirty across idle commits"
+    );
+}
+
+#[test]
+fn padded_fixed_max_width_attachment_constrains_descendants_inside_content_box() {
+    let mut c = core();
+    let raw = |id, text: &str| Op::CreateText {
+        id,
+        text: text.into(),
+    };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            raw(3, "x"),
+            // Border-box 150px with 10px padding -> 130px content box.
+            // A 135px child does not overflow the 150px border box, yet must
+            // still clamp to the 130px content box.
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(
+                4,
+                &[
+                    ("maxWidth", StyleValue::Number(150.0)),
+                    ("padding", StyleValue::Number(10.0)),
+                ],
+            ),
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            style_op(
+                5,
+                &[
+                    ("width", StyleValue::Number(135.0)),
+                    ("maxWidth", StyleValue::Str("100%")),
+                ],
+            ),
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(
+                6,
+                &[
+                    ("width", StyleValue::Str("100%")),
+                    ("aspectRatio", StyleValue::Number(2.0)),
+                ],
+            ),
+            insert(5, 6),
+            insert(4, 5),
+            insert(2, 3),
+            insert(2, 4),
+            insert(ROOT_ID, 2),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let text = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Text { id: 2, text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("text built");
+    let sizes: Vec<_> = text
+        .attachments
+        .iter()
+        .map(|a| (a.width.0, a.height.0))
+        .collect();
+    assert_eq!(sizes, vec![(150.0, 85.0)]);
+    assert_eq!(
+        frame_of(&batch, 5).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((130.0, 65.0))
+    );
+    assert_eq!(
+        frame_of(&batch, 6).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((130.0, 65.0))
+    );
 }
 
 #[test]
