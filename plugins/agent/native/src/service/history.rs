@@ -159,10 +159,36 @@ pub(crate) async fn read(
         return Ok(ui::HistoryPage::Room { page: page.into() });
     }
     let history = state.session_history(owner.run_owner(), input.session_id.clone());
-    let bot_history =
-        input.view == wire::HistoryView::Chat && owner.has_bot_history(&input.session_id).await?;
+    let (bot_history, transcript_filter) = if input.view == wire::HistoryView::Chat {
+        let bot_history = owner.has_bot_history(&input.session_id).await?;
+        let filter = match owner
+            .bot_chat_send_user_turns(&input.session_id, &scope.cancellation)
+            .await?
+        {
+            Some(send_user_turns) => {
+                maka_agent_state::session_history::source_tree::TranscriptFilter::BotChat {
+                    send_user_turns,
+                }
+            }
+            None => maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
+        };
+        (bot_history, filter)
+    } else {
+        (
+            false,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::All,
+        )
+    };
     let cut = cut(&history, input.through).await?;
-    let page = window(scope, &history, &cut, &input, bot_history).await?;
+    let page = window(
+        scope,
+        &history,
+        &cut,
+        &input,
+        bot_history,
+        transcript_filter,
+    )
+    .await?;
     check_cancelled(scope)?;
     Ok(page.into())
 }
@@ -340,6 +366,7 @@ async fn window(
     cut: &HistoryCut,
     input: &ui::History,
     bot_history: bool,
+    transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
 ) -> Result<wire::Page, String> {
     let tree = maka_agent_state::session_history::source_tree::SourceTree::live(history, cut)
         .await
@@ -353,6 +380,7 @@ async fn window(
         input.include_thinking,
         input.view,
         bot_history,
+        transcript_filter,
         &scope.cancellation,
     )
     .await
@@ -509,6 +537,11 @@ async fn tree_window(
     view: wire::HistoryView,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<wire::Page, String> {
+    let transcript_filter = if view == wire::HistoryView::Chat {
+        maka_agent_state::session_history::source_tree::TranscriptFilter::Chat
+    } else {
+        maka_agent_state::session_history::source_tree::TranscriptFilter::All
+    };
     tree_window_inner(
         tree,
         through,
@@ -518,479 +551,491 @@ async fn tree_window(
         include_thinking,
         view,
         false,
+        transcript_filter,
         stop,
     )
     .await
 }
 #[expect(
     clippy::too_many_arguments,
-    reason = "History window reading carries cut fence, position, chat continuation hints, view, bot metadata flag, and cancellation"
+    reason = "History window reading carries cut fence, position, chat continuation hints, view, bot metadata flag, transcript filter, and cancellation"
 )]
-async fn tree_window_inner(
-    tree: &maka_agent_state::session_history::source_tree::SourceTree,
+fn tree_window_inner<'a>(
+    tree: &'a maka_agent_state::session_history::source_tree::SourceTree,
     through: Option<u64>,
     position: wire::Position,
-    thought: Option<&wire::Cursor>,
+    thought: Option<&'a wire::Cursor>,
     work_through: Option<u64>,
     include_thinking: bool,
     view: wire::HistoryView,
     bot_history: bool,
-    stop: &tokio_util::sync::CancellationToken,
-) -> Result<wire::Page, String> {
-    use maka_agent_state::session_history::source_tree::RunRows;
-    use wire::{Position, SourcePosition};
-    let after_event = matches!(position, Position::AfterEvent { .. });
-    if matches!(
-        position,
-        Position::Message { .. } | Position::BeforeMessage { .. } | Position::AfterMessage { .. }
-    ) || (after_event
-        && !matches!(
-            view,
-            wire::HistoryView::Text | wire::HistoryView::Conversation
-        ))
-    {
-        return Err("agent_cursor_invalid".into());
-    }
-    let page_chunks = if view == wire::HistoryView::Steps {
-        64
-    } else {
-        8
-    };
-    let mut reverse = matches!(
-        &position,
-        Position::Tail | Position::Before { .. } | Position::RowEnd { .. }
-    );
-    let mut anchor = match &position {
-        Position::Row { position, field } | Position::RowEnd { position, field } => {
-            Some(wire::Cursor {
-                position: position.clone(),
-                field: *field,
-                offset: 0,
-            })
-        }
-        Position::After { cursor } | Position::Before { cursor } => Some(cursor.clone()),
-        Position::Event { sequence } | Position::AfterEvent { sequence } => {
-            let row = if after_event {
-                tree.position_after_event(*sequence, include_thinking).await
-            } else {
-                tree.event_position(*sequence, include_thinking).await
-            }
-            .map_err(|error| error.to_string())?;
-            let Some(row) = row else {
-                return Ok(wire::Page::Ready {
-                    through,
-                    chunks: Vec::new(),
-                    before: None,
-                    after: None,
-                    tail_thought: None,
-                    resolved_anchor: None,
-                });
-            };
-            Some(wire::Cursor {
-                position: row.address,
-                field: wire::HistoryField::Body,
-                offset: 0,
-            })
-        }
-        _ => None,
-    };
-    let mut cache = source::Cache::new(
-        view == wire::HistoryView::Chat,
-        bot_history,
-        include_thinking,
-    );
-    let mut turn = None;
-    if matches!(view, wire::HistoryView::Turn | wire::HistoryView::Steps) && anchor.is_none() {
-        return Err("agent_history_turn_requires_anchor".into());
-    }
-    let mut shape = match view {
-        wire::HistoryView::Chat | wire::HistoryView::Turn => source::Shape::Groups {
-            cursor: matches!(position, Position::Before { .. } | Position::After { .. }),
-        },
-        wire::HistoryView::Steps => source::Shape::Steps,
-        wire::HistoryView::Text | wire::HistoryView::Conversation => source::Shape::Rows,
-    };
-    let probe = if shape == source::Shape::Steps {
-        shape
-    } else {
-        source::Shape::Rows
-    };
-    let mut tail_thought_candidate = None;
-    let mut resolved_anchor = None;
-    if !after_event && let Some(anchor) = &mut anchor {
-        let selected =
-            source::unpaired_without_media(tree, &anchor.position, None, &mut cache, stop).await?;
-        if view == wire::HistoryView::Turn {
-            use maka_agent_state::session_history::source_tree::SourceItem;
-            let (wire::HistoryRowAddress::Live { .. }, SourceItem::Canonical(item)) =
-                (&anchor.position, &selected.item)
-            else {
-                return Err("agent_history_turn_requires_live_run".into());
-            };
-            turn = Some((item.recorded.run, item.admission_sequence));
-        }
-        if !matches!(&position, Position::Event { .. })
-            && (selected.row.chunk.field != anchor.field
-                || (!include_thinking && anchor.field == wire::HistoryField::Thinking))
+    transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
+    stop: &'a tokio_util::sync::CancellationToken,
+) -> futures_util::future::BoxFuture<'a, Result<wire::Page, String>> {
+    Box::pin(async move {
+        use maka_agent_state::session_history::source_tree::RunRows;
+        use wire::{Position, SourcePosition};
+        let after_event = matches!(position, Position::AfterEvent { .. });
+        if matches!(
+            position,
+            Position::Message { .. }
+                | Position::BeforeMessage { .. }
+                | Position::AfterMessage { .. }
+        ) || (after_event
+            && !matches!(
+                view,
+                wire::HistoryView::Text | wire::HistoryView::Conversation
+            ))
         {
             return Err("agent_cursor_invalid".into());
         }
-        match &position {
-            Position::Row { .. } => {
-                use maka_agent_facts::executor::Output;
+        let page_chunks = if view == wire::HistoryView::Steps {
+            64
+        } else {
+            8
+        };
+        let mut reverse = matches!(
+            &position,
+            Position::Tail | Position::Before { .. } | Position::RowEnd { .. }
+        );
+        let mut anchor = match &position {
+            Position::Row { position, field } | Position::RowEnd { position, field } => {
+                Some(wire::Cursor {
+                    position: position.clone(),
+                    field: *field,
+                    offset: 0,
+                })
+            }
+            Position::After { cursor } | Position::Before { cursor } => Some(cursor.clone()),
+            Position::Event { sequence } | Position::AfterEvent { sequence } => {
+                let row = if after_event {
+                    tree.position_after_event(*sequence, include_thinking).await
+                } else {
+                    tree.event_position(*sequence, include_thinking).await
+                }
+                .map_err(|error| error.to_string())?;
+                let Some(row) = row else {
+                    return Ok(wire::Page::Ready {
+                        through,
+                        chunks: Vec::new(),
+                        before: None,
+                        after: None,
+                        tail_thought: None,
+                        resolved_anchor: None,
+                    });
+                };
+                Some(wire::Cursor {
+                    position: row.address,
+                    field: wire::HistoryField::Body,
+                    offset: 0,
+                })
+            }
+            _ => None,
+        };
+        let mut cache = source::Cache::new(
+            view == wire::HistoryView::Chat,
+            bot_history,
+            include_thinking,
+            transcript_filter,
+        );
+        let mut turn = None;
+        if matches!(view, wire::HistoryView::Turn | wire::HistoryView::Steps) && anchor.is_none() {
+            return Err("agent_history_turn_requires_anchor".into());
+        }
+        let mut shape = match view {
+            wire::HistoryView::Chat | wire::HistoryView::Turn => source::Shape::Groups {
+                cursor: matches!(position, Position::Before { .. } | Position::After { .. }),
+            },
+            wire::HistoryView::Steps => source::Shape::Steps,
+            wire::HistoryView::Text | wire::HistoryView::Conversation => source::Shape::Rows,
+        };
+        let probe = if shape == source::Shape::Steps {
+            shape
+        } else {
+            source::Shape::Rows
+        };
+        let mut tail_thought_candidate = None;
+        let mut resolved_anchor = None;
+        if !after_event && let Some(anchor) = &mut anchor {
+            let selected =
+                source::unpaired_without_media(tree, &anchor.position, None, &mut cache, stop)
+                    .await?;
+            if view == wire::HistoryView::Turn {
                 use maka_agent_state::session_history::source_tree::SourceItem;
-                if let Some(first) = selected.row.continuation.clone() {
-                    anchor.position = first.clone();
-                    resolved_anchor = Some(first);
-                } else if !selected.row.visible {
-                    reverse = true;
-                } else if let Some(superseded) =
-                    source::resolve_superseded_anchor(tree, &selected, &mut cache, stop).await?
-                {
-                    if shape == source::Shape::Rows
-                        || source::same_work_group(
-                            tree,
-                            &selected,
-                            &superseded.winner,
-                            include_thinking,
-                            &mut cache,
-                            stop,
-                        )
-                        .await?
+                let (wire::HistoryRowAddress::Live { .. }, SourceItem::Canonical(item)) =
+                    (&anchor.position, &selected.item)
+                else {
+                    return Err("agent_history_turn_requires_live_run".into());
+                };
+                turn = Some((item.recorded.run, item.admission_sequence));
+            }
+            if !matches!(&position, Position::Event { .. })
+                && (selected.row.chunk.field != anchor.field
+                    || (!include_thinking && anchor.field == wire::HistoryField::Thinking))
+            {
+                return Err("agent_cursor_invalid".into());
+            }
+            match &position {
+                Position::Row { .. } => {
+                    use maka_agent_facts::executor::Output;
+                    use maka_agent_state::session_history::source_tree::SourceItem;
+                    if let Some(first) = selected.row.continuation.clone() {
+                        anchor.position = first.clone();
+                        resolved_anchor = Some(first);
+                    } else if !selected.row.visible {
+                        reverse = true;
+                    } else if let Some(superseded) =
+                        source::resolve_superseded_anchor(tree, &selected, &mut cache, stop).await?
                     {
-                        anchor.position = superseded.winner.0.clone();
-                        resolved_anchor = Some(superseded.winner.0);
-                    } else if let Some(call) = superseded.call
-                        && source::same_work_group(
-                            tree,
-                            &selected,
-                            &call,
-                            include_thinking,
-                            &mut cache,
-                            stop,
-                        )
-                        .await?
+                        if shape == source::Shape::Rows
+                            || source::same_work_group(
+                                tree,
+                                &selected,
+                                &superseded.winner,
+                                include_thinking,
+                                &mut cache,
+                                stop,
+                            )
+                            .await?
+                        {
+                            anchor.position = superseded.winner.0.clone();
+                            resolved_anchor = Some(superseded.winner.0);
+                        } else if let Some(call) = superseded.call
+                            && source::same_work_group(
+                                tree,
+                                &selected,
+                                &call,
+                                include_thinking,
+                                &mut cache,
+                                stop,
+                            )
+                            .await?
+                        {
+                            anchor.position = call.0.clone();
+                            resolved_anchor = Some(call.0);
+                        } else {
+                            reverse = true;
+                        }
+                    } else if matches!(
+                        &selected.item,
+                        SourceItem::Canonical(item)
+                            if matches!(
+                                item.recorded.fact,
+                                Fact::ExternalTaskObserved {
+                                    output: Output::OutputDelta { .. },
+                                    ..
+                                }
+                            )
+                    ) {
+                        resolved_anchor = Some(selected.row.chunk.position.clone());
+                    }
+                }
+                Position::Event { .. } => {
+                    if !selected.row.visible
+                        || source::resolve_superseded_anchor(tree, &selected, &mut cache, stop)
+                            .await?
+                            .is_some()
                     {
-                        anchor.position = call.0.clone();
-                        resolved_anchor = Some(call.0);
-                    } else {
                         reverse = true;
                     }
-                } else if matches!(
-                    &selected.item,
-                    SourceItem::Canonical(item)
-                        if matches!(
-                            item.recorded.fact,
-                            Fact::ExternalTaskObserved {
-                                output: Output::OutputDelta { .. },
-                                ..
-                            }
-                        )
-                ) {
-                    resolved_anchor = Some(selected.row.chunk.position.clone());
                 }
+                _ => {}
             }
-            Position::Event { .. } => {
-                if !selected.row.visible
-                    || source::resolve_superseded_anchor(tree, &selected, &mut cache, stop)
-                        .await?
-                        .is_some()
-                {
-                    reverse = true;
-                }
-            }
-            _ => {}
-        }
-        if view == wire::HistoryView::Chat
-            && matches!(&position, Position::After { .. })
-            && let wire::HistoryRowAddress::Live {
-                sequence: anchor_sequence,
-                ..
-            } = selected.row.chunk.position
-            && selected
-                .row
-                .chunk
-                .timing
-                .as_ref()
-                .is_some_and(|timing| timing.finished.is_none())
-        {
-            let mut resummarize = false;
-            if let Some(work_through) = work_through
-                && let Some(cut_sequence) = through
-                && work_through < cut_sequence
-                && let maka_agent_state::session_history::source_tree::SourceItem::Canonical(item) =
-                    &selected.item
-                && !cache.is_executor_run(item.recorded.run)
-                && tree
-                    .has_run_tool_update(item.recorded.run, work_through, cut_sequence)
-                    .await
-                    .map_err(|error| error.to_string())?
+            if view == wire::HistoryView::Chat
+                && matches!(&position, Position::After { .. })
+                && let wire::HistoryRowAddress::Live {
+                    sequence: anchor_sequence,
+                    ..
+                } = selected.row.chunk.position
+                && selected
+                    .row
+                    .chunk
+                    .timing
+                    .as_ref()
+                    .is_some_and(|timing| timing.finished.is_none())
             {
-                // Tool metadata or admission updated in (work_through, cut_sequence] without adding
-                // a visible row after `work.end`; re-summarize the unfinished tail WorkGroup.
-                shape = source::Shape::Groups { cursor: false };
-                resummarize = true;
-            } else if selected.row.chunk.tool.is_none()
-                && selected.row.chunk.field == wire::HistoryField::Thinking
-                && let projection::Body::Text(body) = &selected.row.body
-            {
-                let total = body.len_bytes() as u64;
-                if total > anchor.offset
-                    && source::thought_tail(body).is_some()
-                    && usize::try_from(anchor.offset)
-                        .ok()
-                        .and_then(|end| body.slice(0..end))
-                        .is_some_and(|prefix| prefix.chunks().all(|chunk| chunk.trim().is_empty()))
+                let mut resummarize = false;
+                if let Some(work_through) = work_through
+                    && let Some(cut_sequence) = through
+                    && work_through < cut_sequence
+                    && let maka_agent_state::session_history::source_tree::SourceItem::Canonical(
+                        item,
+                    ) = &selected.item
+                    && !cache.is_executor_run(item.recorded.run)
+                    && tree
+                        .has_run_tool_update(item.recorded.run, work_through, cut_sequence)
+                        .await
+                        .map_err(|error| error.to_string())?
                 {
-                    // Thought crossed from empty/whitespace into visible text; re-summarize the
-                    // group once so `work.last` and `work.thoughts` include it too.
+                    // Tool metadata or admission updated in (work_through, cut_sequence] without adding
+                    // a visible row after `work.end`; re-summarize the unfinished tail WorkGroup.
                     shape = source::Shape::Groups { cursor: false };
                     resummarize = true;
-                }
-            }
-            if !resummarize {
-                let target = thought.filter(|cursor| {
-                    matches!(
-                        cursor.position,
-                        wire::HistoryRowAddress::Live { sequence, .. }
-                            if sequence <= anchor_sequence
-                    )
-                });
-                let candidate = if let Some(target) = target {
-                    let body = if target.position == selected.row.chunk.position {
-                        match &selected.row.body {
-                            projection::Body::Text(body) => Some(body),
-                            _ => None,
-                        }
-                    } else {
-                        cache.executor_thinking(&target.position)
-                    };
-                    body.map(|body| (target.position.clone(), target.offset, body))
                 } else if selected.row.chunk.tool.is_none()
                     && selected.row.chunk.field == wire::HistoryField::Thinking
                     && let projection::Body::Text(body) = &selected.row.body
                 {
-                    Some((selected.row.chunk.position.clone(), anchor.offset, body))
-                } else {
-                    None
-                };
-                if let Some((position, offset, body)) = candidate {
                     let total = body.len_bytes() as u64;
-                    if total > offset
-                        && let Some(text) = source::thought_tail(body)
+                    if total > anchor.offset
+                        && source::thought_tail(body).is_some()
+                        && usize::try_from(anchor.offset)
+                            .ok()
+                            .and_then(|end| body.slice(0..end))
+                            .is_some_and(|prefix| {
+                                prefix.chunks().all(|chunk| chunk.trim().is_empty())
+                            })
                     {
-                        tail_thought_candidate = Some(Box::new(wire::WorkThought {
-                            position,
-                            offset: total,
-                            text,
-                        }));
+                        // Thought crossed from empty/whitespace into visible text; re-summarize the
+                        // group once so `work.last` and `work.thoughts` include it too.
+                        shape = source::Shape::Groups { cursor: false };
+                        resummarize = true;
+                    }
+                }
+                if !resummarize {
+                    let target = thought.filter(|cursor| {
+                        matches!(
+                            cursor.position,
+                            wire::HistoryRowAddress::Live { sequence, .. }
+                                if sequence <= anchor_sequence
+                        )
+                    });
+                    let candidate = if let Some(target) = target {
+                        let body = if target.position == selected.row.chunk.position {
+                            match &selected.row.body {
+                                projection::Body::Text(body) => Some(body),
+                                _ => None,
+                            }
+                        } else {
+                            cache.executor_thinking(&target.position)
+                        };
+                        body.map(|body| (target.position.clone(), target.offset, body))
+                    } else if selected.row.chunk.tool.is_none()
+                        && selected.row.chunk.field == wire::HistoryField::Thinking
+                        && let projection::Body::Text(body) = &selected.row.body
+                    {
+                        Some((selected.row.chunk.position.clone(), anchor.offset, body))
+                    } else {
+                        None
+                    };
+                    if let Some((position, offset, body)) = candidate {
+                        let total = body.len_bytes() as u64;
+                        if total > offset
+                            && let Some(text) = source::thought_tail(body)
+                        {
+                            tail_thought_candidate = Some(Box::new(wire::WorkThought {
+                                position,
+                                offset: total,
+                                text,
+                            }));
+                        }
                     }
                 }
             }
         }
-    }
-    let scoped = turn.map(|(run, _)| RunRows::Only { run, start: None });
-    let rows = source::window(
-        tree,
-        anchor.as_ref().map(|cursor| cursor.position.clone()),
-        reverse,
-        include_thinking,
-        // One additional source row covers the inclusive boundary cursor.
-        page_chunks + 1,
-        &mut cache,
-        turn.map(|(run, admission)| RunRows::Only {
-            run,
-            start: matches!(position, Position::Row { .. }).then_some(admission),
-        }),
-        shape,
-        stop,
-    )
-    .await?;
-    let mut chunks = Vec::new();
-    let mut remaining = 32 * 1024;
-    'rows: for entry in rows {
-        if stop.is_cancelled() {
-            return Err("agent_observation_cancelled".into());
-        }
-        let mut selected = match entry {
-            source::WindowRow::Work(chunk) => {
-                if page_bytes(through, &chunks, &chunk, reverse)? > 60 * 1024 {
-                    if chunks.is_empty() {
-                        return Err("agent_history_metadata_exceeds_page".into());
-                    }
-                    break;
-                }
-                chunks.push(chunk);
-                if chunks.len() == page_chunks {
-                    break;
-                }
-                continue;
+        let scoped = turn.map(|(run, _)| RunRows::Only { run, start: None });
+        let rows = source::window(
+            tree,
+            anchor.as_ref().map(|cursor| cursor.position.clone()),
+            reverse,
+            include_thinking,
+            // One additional source row covers the inclusive boundary cursor.
+            page_chunks + 1,
+            &mut cache,
+            turn.map(|(run, admission)| RunRows::Only {
+                run,
+                start: matches!(position, Position::Row { .. }).then_some(admission),
+            }),
+            shape,
+            stop,
+        )
+        .await?;
+        let mut chunks = Vec::new();
+        let mut remaining = 32 * 1024;
+        'rows: for entry in rows {
+            if stop.is_cancelled() {
+                return Err("agent_observation_cancelled".into());
             }
-            source::WindowRow::Selected(selected) => {
-                if selected.row.chunk.work.is_some() {
-                    if page_bytes(through, &chunks, &selected.row.chunk, reverse)? > 60 * 1024 {
+            let mut selected = match entry {
+                source::WindowRow::Work(chunk) => {
+                    if page_bytes(through, &chunks, &chunk, reverse)? > 60 * 1024 {
                         if chunks.is_empty() {
                             return Err("agent_history_metadata_exceeds_page".into());
                         }
                         break;
                     }
-                    chunks.push(selected.row.chunk);
+                    chunks.push(chunk);
                     if chunks.len() == page_chunks {
                         break;
                     }
                     continue;
                 }
-                selected
-            }
-        };
-        let anchored = anchor
-            .as_ref()
-            .filter(|cursor| cursor.position == selected.row.chunk.position);
-        let source_position = match (&position, anchored) {
-            (Position::Before { .. }, Some(cursor)) => {
-                if cursor.offset == 0 {
-                    continue;
+                source::WindowRow::Selected(selected) => {
+                    if selected.row.chunk.work.is_some() {
+                        if page_bytes(through, &chunks, &selected.row.chunk, reverse)? > 60 * 1024 {
+                            if chunks.is_empty() {
+                                return Err("agent_history_metadata_exceeds_page".into());
+                            }
+                            break;
+                        }
+                        chunks.push(selected.row.chunk);
+                        if chunks.len() == page_chunks {
+                            break;
+                        }
+                        continue;
+                    }
+                    selected
                 }
-                SourcePosition::Before {
+            };
+            let anchored = anchor
+                .as_ref()
+                .filter(|cursor| cursor.position == selected.row.chunk.position);
+            let source_position = match (&position, anchored) {
+                (Position::Before { .. }, Some(cursor)) => {
+                    if cursor.offset == 0 {
+                        continue;
+                    }
+                    SourcePosition::Before {
+                        offset: cursor.offset,
+                    }
+                }
+                (Position::After { .. }, Some(cursor)) => SourcePosition::After {
                     offset: cursor.offset,
-                }
+                },
+                _ if reverse => SourcePosition::Tail,
+                _ => SourcePosition::Start,
+            };
+            source::pair(tree, &mut selected, &mut cache, stop).await?;
+            let source::RenderedExcerpt {
+                offset,
+                total,
+                text,
+                ..
+            } = source::display(&selected, view, source_position, remaining, stop).await?;
+            if matches!(&position, Position::After { .. }) && anchored.is_some() && offset == total
+            {
+                continue;
             }
-            (Position::After { .. }, Some(cursor)) => SourcePosition::After {
-                offset: cursor.offset,
-            },
-            _ if reverse => SourcePosition::Tail,
-            _ => SourcePosition::Start,
-        };
-        source::pair(tree, &mut selected, &mut cache, stop).await?;
-        let source::RenderedExcerpt {
-            offset,
-            total,
-            text,
-            ..
-        } = source::display(&selected, view, source_position, remaining, stop).await?;
-        if matches!(&position, Position::After { .. }) && anchored.is_some() && offset == total {
-            continue;
-        }
-        if total > 0 && text.is_empty() {
-            break;
-        }
-        let mut chunk = selected.row.chunk;
-        chunk.offset = offset;
-        chunk.total_bytes = total;
-        chunk.text = text;
-        fragment_metadata(&mut chunk);
-        loop {
-            if page_bytes(through, &chunks, &chunk, reverse)? <= 60 * 1024 {
+            if total > 0 && text.is_empty() {
                 break;
             }
-            if chunk.text.is_empty() {
-                if chunks.is_empty() {
-                    return Err("agent_history_metadata_exceeds_page".into());
-                }
-                break 'rows;
-            }
-            let take = chunk.text.len() / 2;
-            if reverse {
-                let mut remove = chunk.text.len() - take;
-                while !chunk.text.is_char_boundary(remove) {
-                    remove += 1;
-                }
-                chunk.offset += remove as u64;
-                chunk.text = chunk.text.split_off(remove);
-            } else {
-                let mut end = take;
-                while !chunk.text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                chunk.text.truncate(end);
-            }
+            let mut chunk = selected.row.chunk;
+            chunk.offset = offset;
+            chunk.total_bytes = total;
+            chunk.text = text;
             fragment_metadata(&mut chunk);
-            if total > 0 && chunk.text.is_empty() {
-                if chunks.is_empty() {
-                    return Err("agent_history_metadata_exceeds_page".into());
+            loop {
+                if page_bytes(through, &chunks, &chunk, reverse)? <= 60 * 1024 {
+                    break;
                 }
-                break 'rows;
+                if chunk.text.is_empty() {
+                    if chunks.is_empty() {
+                        return Err("agent_history_metadata_exceeds_page".into());
+                    }
+                    break 'rows;
+                }
+                let take = chunk.text.len() / 2;
+                if reverse {
+                    let mut remove = chunk.text.len() - take;
+                    while !chunk.text.is_char_boundary(remove) {
+                        remove += 1;
+                    }
+                    chunk.offset += remove as u64;
+                    chunk.text = chunk.text.split_off(remove);
+                } else {
+                    let mut end = take;
+                    while !chunk.text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    chunk.text.truncate(end);
+                }
+                fragment_metadata(&mut chunk);
+                if total > 0 && chunk.text.is_empty() {
+                    if chunks.is_empty() {
+                        return Err("agent_history_metadata_exceeds_page".into());
+                    }
+                    break 'rows;
+                }
+            }
+            remaining -= chunk.text.len();
+            let partial = if reverse {
+                chunk.offset > 0
+            } else {
+                chunk.offset + (chunk.text.len() as u64) < chunk.total_bytes
+            };
+            chunks.push(chunk);
+            if remaining == 0 || chunks.len() == page_chunks || partial {
+                break;
             }
         }
-        remaining -= chunk.text.len();
-        let partial = if reverse {
-            chunk.offset > 0
-        } else {
-            chunk.offset + (chunk.text.len() as u64) < chunk.total_bytes
-        };
-        chunks.push(chunk);
-        if remaining == 0 || chunks.len() == page_chunks || partial {
-            break;
+        if reverse {
+            chunks.reverse();
         }
-    }
-    if reverse {
-        chunks.reverse();
-    }
-    let mut before = chunks.first().map(|chunk| wire::Cursor {
-        position: chunk.position.clone(),
-        field: chunk.field,
-        offset: chunk.offset,
-    });
-    let mut after = chunks.last().map(|chunk| match &chunk.work {
-        Some(work) => work.end.clone(),
-        None => wire::Cursor {
+        let mut before = chunks.first().map(|chunk| wire::Cursor {
             position: chunk.position.clone(),
             field: chunk.field,
-            offset: chunk.offset + chunk.text.len() as u64,
-        },
-    });
-    if let Some(first) = chunks.first()
-        && first.offset == 0
-        && !source::window(
-            tree,
-            Some(first.position.clone()),
-            true,
-            include_thinking,
-            2,
-            &mut cache,
-            scoped,
-            probe,
-            stop,
-        )
-        .await?
-        .iter()
-        .any(|row| row.position() != &first.position)
-    {
-        before = None;
-    }
-    if let Some(last) = &after
-        && chunks.last().is_some_and(|chunk| {
-            chunk.work.is_some() || chunk.offset + chunk.text.len() as u64 == chunk.total_bytes
+            offset: chunk.offset,
+        });
+        let mut after = chunks.last().map(|chunk| match &chunk.work {
+            Some(work) => work.end.clone(),
+            None => wire::Cursor {
+                position: chunk.position.clone(),
+                field: chunk.field,
+                offset: chunk.offset + chunk.text.len() as u64,
+            },
+        });
+        if let Some(first) = chunks.first()
+            && first.offset == 0
+            && !source::window(
+                tree,
+                Some(first.position.clone()),
+                true,
+                include_thinking,
+                2,
+                &mut cache,
+                scoped,
+                probe,
+                stop,
+            )
+            .await?
+            .iter()
+            .any(|row| row.position() != &first.position)
+        {
+            before = None;
+        }
+        if let Some(last) = &after
+            && chunks.last().is_some_and(|chunk| {
+                chunk.work.is_some() || chunk.offset + chunk.text.len() as u64 == chunk.total_bytes
+            })
+            && !source::window(
+                tree,
+                Some(last.position.clone()),
+                false,
+                include_thinking,
+                2,
+                &mut cache,
+                scoped,
+                probe,
+                stop,
+            )
+            .await?
+            .iter()
+            .any(|row| row.position() != &last.position)
+        {
+            after = None;
+        }
+        let tail_thought = if chunks.is_empty() {
+            tail_thought_candidate
+        } else {
+            None
+        };
+        Ok(wire::Page::Ready {
+            through,
+            chunks,
+            before,
+            after,
+            tail_thought,
+            resolved_anchor,
         })
-        && !source::window(
-            tree,
-            Some(last.position.clone()),
-            false,
-            include_thinking,
-            2,
-            &mut cache,
-            scoped,
-            probe,
-            stop,
-        )
-        .await?
-        .iter()
-        .any(|row| row.position() != &last.position)
-    {
-        after = None;
-    }
-    let tail_thought = if chunks.is_empty() {
-        tail_thought_candidate
-    } else {
-        None
-    };
-    Ok(wire::Page::Ready {
-        through,
-        chunks,
-        before,
-        after,
-        tail_thought,
-        resolved_anchor,
     })
 }
 fn fragment_metadata(chunk: &mut wire::Chunk) {
@@ -3787,6 +3832,7 @@ mod readable_context_tail_tests {
             true,
             wire::HistoryView::Chat,
             true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
             &stop,
         ))
         .await
@@ -3841,6 +3887,7 @@ mod readable_context_tail_tests {
             true,
             wire::HistoryView::Conversation,
             true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::All,
             &stop,
         ))
         .await
@@ -3881,6 +3928,7 @@ mod readable_context_tail_tests {
             true,
             wire::HistoryView::Chat,
             true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
             &stop,
         ))
         .await
@@ -3906,6 +3954,7 @@ mod readable_context_tail_tests {
             true,
             wire::HistoryView::Chat,
             true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
             &stop,
         ))
         .await
@@ -3932,6 +3981,7 @@ mod readable_context_tail_tests {
             true,
             wire::HistoryView::Chat,
             true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
             &stop,
         ))
         .await
@@ -5185,7 +5235,12 @@ mod readable_context_tail_tests {
         let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
 
         // Check turns 1–4 via source::window to assert lightweight zero-BLOB folding on all 4.
-        let mut cache = source::Cache::new(true, true, true);
+        let mut cache = source::Cache::new(
+            true,
+            true,
+            true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
+        );
         let rows = source::window(
             &tree,
             None,
@@ -5260,6 +5315,7 @@ mod readable_context_tail_tests {
             true,
             wire::HistoryView::Conversation,
             true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::All,
             &stop,
         )
         .await
@@ -5300,6 +5356,7 @@ mod readable_context_tail_tests {
             true,
             wire::HistoryView::Chat,
             true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
             &stop,
         )
         .await
@@ -5316,6 +5373,7 @@ mod readable_context_tail_tests {
             true,
             wire::HistoryView::Chat,
             true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
             &stop,
         )
         .await
@@ -5332,6 +5390,7 @@ mod readable_context_tail_tests {
             true,
             wire::HistoryView::Chat,
             true,
+            maka_agent_state::session_history::source_tree::TranscriptFilter::Chat,
             &stop,
         )
         .await

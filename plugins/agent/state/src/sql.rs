@@ -3846,6 +3846,54 @@ mod external_steering_index {
                 || d.starts_with("SCAN h")),
             "bot assistant commentary check must be a single-pass indexed join without correlated subqueries: {phase_plan:?}"
         );
+        for (name, predicate, turns_json) in [
+            (
+                "LIVE_POSITIONS_CHAT_SQL",
+                crate::session_history::source_tree::LIVE_POSITIONS_CHAT_SQL,
+                None::<&str>,
+            ),
+            (
+                "LIVE_POSITIONS_BOT_CHAT_WITH_TURNS_SQL",
+                crate::session_history::source_tree::LIVE_POSITIONS_BOT_CHAT_WITH_TURNS_SQL,
+                Some(r#"["t1"]"#),
+            ),
+        ] {
+            let plan = explain(
+                &format!(
+                    "SELECT d.run,d.sequence,h.admission_sequence,h.fact_id,d.ordinal,d.internal
+                     FROM agent_recall_messages d
+                     JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
+                     WHERE d.namespace_id=?1 AND d.sequence<=?2 AND h.admission_sequence>?3
+                       AND (d.sequence,d.ordinal)<=(?4,?5) AND d.internal=0{}{predicate}
+                       AND ?7 IS NULL AND ?8 IS NULL AND ?9 IS NULL AND ?10 IS NULL
+                     ORDER BY d.sequence DESC,d.ordinal DESC LIMIT ?6",
+                    crate::session_history::source_tree::TRANSCRIPT_CELL_SQL
+                ),
+                params![
+                    1i64,
+                    100i64,
+                    0i64,
+                    100i64,
+                    0i64,
+                    32i64,
+                    None::<&str>,
+                    None::<&str>,
+                    None::<i64>,
+                    None::<i64>,
+                    turns_json
+                ],
+            );
+            assert!(
+                !plan.iter().any(|d| d.contains("SCAN agent_recall_messages")
+                    || d.contains("SCAN rm")
+                    || d.contains("SCAN nu")
+                    || d.contains("SCAN agent_session_history")
+                    || d.contains("SCAN h")
+                    || d.contains("agent_facts")
+                    || d.contains("contents")),
+                "{name} must stay indexed without table scans or BLOB reads: {plan:?}"
+            );
+        }
 
         // Verify PRAGMA foreign_keys = ON DELETE FROM agent_run_specs checks
         // agent_session_history(run) via index rather than scanning the table.

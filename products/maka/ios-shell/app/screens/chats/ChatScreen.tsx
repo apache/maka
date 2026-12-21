@@ -436,6 +436,19 @@ function groupHistoryTurns(chunks: readonly AgentHistoryChunk[]): DisplayTurn[] 
               : undefined,
         });
       }
+      if (ch.foldedWork) {
+        turns.push({
+          kind: 'agent',
+          key: `${row.key}/folded`,
+          role: 'assistant',
+          activityKey: `${row.key}/folded`,
+          activity: [],
+          bodies: [],
+          groups: [],
+          folded: ch,
+        });
+        lastTurn = historyTurnKey(ch);
+      }
       continue;
     }
 

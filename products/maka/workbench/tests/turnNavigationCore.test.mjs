@@ -737,3 +737,83 @@ test('landmark refresh allows same-through refetch on Bot eligibility change and
   assert.deepEqual(retryTicket, { generation: 1, eligibility: 'ordinary', through: 210 });
   assert.equal(applyLandmarkResponse(state, retryTicket), true);
 });
+
+test('buildTurnNavigationItems omits Room-only roomReply landmarks in Bot Chat while preserving SendUser and Trajectory jumps', () => {
+  const roomOnlyLandmark = {
+    turnId: 't-room-only',
+    importedTurn: null,
+    order: { path: [10], itemIndex: 0 },
+    position: livePos(10),
+    lastPosition: livePos(12),
+    label: 'Replied in Team Room',
+    origin: { kind: 'room', sessionId: 'room-1', messageId: 'rm-1', author: { kind: 'human' } },
+    roomReply: { sessionId: 'room-1', messageId: 'rm-reply-1' },
+  };
+  const roomWithSendUserLandmark = {
+    turnId: 't-room-escalated',
+    importedTurn: null,
+    order: { path: [20], itemIndex: 0 },
+    position: livePos(20),
+    lastPosition: livePos(24),
+    label: 'Escalated in Team Room',
+    origin: { kind: 'room', sessionId: 'room-1', messageId: 'rm-2', author: { kind: 'human' } },
+    roomReply: { sessionId: 'room-1', messageId: 'rm-reply-2' },
+  };
+  const directLandmark = {
+    turnId: 't-direct',
+    importedTurn: null,
+    order: { path: [30], itemIndex: 0 },
+    position: livePos(30),
+    lastPosition: livePos(32),
+    label: 'Direct prompt',
+    origin: null,
+  };
+  const botMessages = new Map([
+    [
+      't-room-escalated',
+      [
+        {
+          sequence: 1,
+          messageId: 'b1',
+          index: 0,
+          text: 'Personal alert',
+          at: 1,
+          turnId: 't-room-escalated',
+        },
+      ],
+    ],
+  ]);
+
+  const chatItems = buildTurnNavigationItems({
+    landmarks: {
+      through: 40,
+      items: [roomOnlyLandmark, roomWithSendUserLandmark, directLandmark],
+    },
+    userRows: [],
+    reading: 'chat',
+    botView: 'bot',
+    botMessagesForTurn: (turnKey) => botMessages.get(turnKey) ?? [],
+  });
+  assert.deepEqual(
+    chatItems.map((item) => ({ turnKey: item.turnKey, label: item.label })),
+    [
+      { turnKey: 't-room-escalated', label: 'Personal alert' },
+      { turnKey: 't-direct', label: 'Direct prompt' },
+    ],
+  );
+
+  const trajectoryItems = buildTurnNavigationItems({
+    landmarks: {
+      through: 40,
+      items: [roomOnlyLandmark, roomWithSendUserLandmark, directLandmark],
+    },
+    userRows: [],
+    reading: 'trajectory',
+    botView: 'bot',
+    botMessagesForTurn: (turnKey) => botMessages.get(turnKey) ?? [],
+  });
+  assert.deepEqual(
+    trajectoryItems.map((item) => item.turnKey),
+    ['t-room-only', 't-room-escalated', 't-direct'],
+  );
+});

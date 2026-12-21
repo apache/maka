@@ -109,6 +109,7 @@ export function quoteBotMessage(
  */
 /** Whether this Session is the Bot is `unknown` until the Host has said so. */
 export type BotIdentity = 'unknown' | 'bot' | 'ordinary';
+export type BotOutboxStatus = 'loading' | 'ready' | 'failed';
 const RETRY_MS = [500, 1500, 4000, 10000];
 
 function isTailPagingUnsupportedError(reason: unknown): boolean {
@@ -145,6 +146,7 @@ export function createBotTranscriptCore(
   let linkRevision = 0;
   let choiceResolutionRevision = 0;
   let latest: BotTranscriptMessage | null = null;
+  let outboxStatus: BotOutboxStatus = 'loading';
   let initialSynced = false;
   let resolveInitialSynced: () => void = () => {};
   const whenInitialSynced = new Promise<void>((resolve) => {
@@ -499,18 +501,19 @@ export function createBotTranscriptCore(
   };
 
   // The Host only emits changed heads, so a failed read may never get another wake-up.
-  const syncWithRetry = async () => {
+  const syncWithRetry = async (): Promise<boolean> => {
     for (let attempt = 0; alive; attempt++) {
       try {
         await sync();
-        return;
+        return true;
       } catch (reason) {
         if (isObservationCancelled(reason)) throw reason;
         const delay = RETRY_MS[attempt];
-        if (!alive || delay === undefined) return;
+        if (!alive || delay === undefined) return false;
         await wait(delay);
       }
     }
+    return false;
   };
 
   let ready: () => void = () => {};
@@ -558,10 +561,17 @@ export function createBotTranscriptCore(
   const run = async () => {
     running = true;
     try {
-      if (!(await identify())) return;
+      if (!(await identify())) {
+        if (identity === 'ordinary') {
+          outboxStatus = 'ready';
+          if (alive) changed();
+        }
+        return;
+      }
       identified = true;
       if (!current) {
-        await syncWithRetry();
+        if (await syncWithRetry()) outboxStatus = 'ready';
+        else if (outboxStatus === 'loading') outboxStatus = 'failed';
         markInitialSynced();
         if (alive) changed();
         return;
@@ -577,8 +587,10 @@ export function createBotTranscriptCore(
           }
           stream = opened;
           ready();
-          await syncWithRetry();
+          if (await syncWithRetry()) outboxStatus = 'ready';
+          else if (outboxStatus === 'loading') outboxStatus = 'failed';
           markInitialSynced();
+          if (alive) changed();
           while (alive) {
             const latest = await opened.next();
             if (!alive) return;
@@ -616,6 +628,10 @@ export function createBotTranscriptCore(
       // The watch ended; what was read stays.
     } finally {
       running = false;
+      if (outboxStatus === 'loading') {
+        outboxStatus = 'failed';
+        if (alive) changed();
+      }
       markInitialSynced();
       ready();
     }
@@ -639,6 +655,7 @@ export function createBotTranscriptCore(
       resume();
       return fromKnown() === 'bot';
     },
+    outboxStatus: (): BotOutboxStatus => outboxStatus,
     forTurn: (turnId: string): BotTranscriptMessage[] => byTurn.get(turnId) ?? [],
     turns: () => byTurn,
     latest: () => latest,

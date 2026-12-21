@@ -35,11 +35,13 @@ use maka_agent_facts::{
 #[cfg(test)]
 pub(crate) use queries::{
     BOT_RUN_SLEPT_INDEXED_SQL, BOT_RUN_SLEPT_LEGACY_SQL, BOT_TURN_ASSISTANT_PHASE_SQL,
-    COMPLETED_WORK_AGGREGATE_SQL, FINAL_ATTEMPT_AT_SQL, TERMINATED_AT_SQL, TRANSCRIPT_CELL_SQL,
+    COMPLETED_WORK_AGGREGATE_SQL, FINAL_ATTEMPT_AT_SQL, LIVE_POSITIONS_BOT_CHAT_WITH_TURNS_SQL,
+    LIVE_POSITIONS_CHAT_SQL, TERMINATED_AT_SQL, TRANSCRIPT_CELL_SQL,
 };
 use queries::{HasRunToolUpdate, Latest, LivePositions, LiveToolPositions, RequestAt};
 use rusqlite::{OptionalExtension, params};
 use snapshot::{Snapshot, SnapshotSources, Source};
+use std::sync::Arc;
 
 /// Real scoped read capabilities. Addresses and original IDs never construct one.
 #[derive(Clone)]
@@ -62,16 +64,35 @@ pub enum RunRows {
         anchor_step: Option<(u64, u64)>,
     },
 }
-#[derive(Clone, Copy)]
+/// Transcript-level filter applied to live positions in `view="chat"`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TranscriptFilter {
+    #[default]
+    All,
+    /// Ordinary Chat view: skips Room-only turns (turns whose user inputs all have `origin.kind = 'room'`).
+    Chat,
+    /// Bot Chat view: skips Room-only turns unless their turn ID is in `send_user_turns`.
+    BotChat { send_user_turns: Arc<[String]> },
+}
+#[derive(Clone)]
 enum PositionFilter {
     All,
-    Transcript(Option<RunRows>),
+    Transcript {
+        run: Option<RunRows>,
+        transcript: TranscriptFilter,
+    },
 }
 impl PositionFilter {
-    fn run(self) -> Option<RunRows> {
+    fn run(&self) -> Option<RunRows> {
         match self {
             Self::All => None,
-            Self::Transcript(run) => run,
+            Self::Transcript { run, .. } => *run,
+        }
+    }
+    fn transcript(&self) -> &TranscriptFilter {
+        match self {
+            Self::All => &TranscriptFilter::All,
+            Self::Transcript { transcript, .. } => transcript,
         }
     }
 }
@@ -592,7 +613,10 @@ impl SourceTree {
                 include_internal,
                 section.after_admission,
                 1,
-                PositionFilter::Transcript(None),
+                PositionFilter::Transcript {
+                    run: None,
+                    transcript: TranscriptFilter::All,
+                },
             )
             .await?;
         rows.first().map(|row| qualify(section, row)).transpose()
@@ -623,14 +647,18 @@ impl SourceTree {
         include_internal: bool,
         limit: u32,
         filter: Option<RunRows>,
+        transcript: TranscriptFilter,
     ) -> Result<Vec<QualifiedRow>, StoreError> {
-        self.positions_filtered(
+        Box::pin(self.positions_filtered(
             anchor,
             reverse,
             include_internal,
             limit,
-            PositionFilter::Transcript(filter),
-        )
+            PositionFilter::Transcript {
+                run: filter,
+                transcript,
+            },
+        ))
         .await
     }
     async fn positions_filtered(
@@ -679,11 +707,16 @@ impl SourceTree {
                         include_internal,
                         current.after_admission,
                         batch,
-                        match filter {
-                            PositionFilter::Transcript(_) if section != anchored_section => {
-                                PositionFilter::Transcript(None)
+                        match &filter {
+                            PositionFilter::Transcript { transcript, .. }
+                                if section != anchored_section =>
+                            {
+                                PositionFilter::Transcript {
+                                    run: None,
+                                    transcript: transcript.clone(),
+                                }
                             }
-                            _ => filter,
+                            _ => filter.clone(),
                         },
                     )
                     .await?;

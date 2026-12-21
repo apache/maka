@@ -21,7 +21,7 @@ import { signal } from 'nsh';
 import type { createHost } from './host';
 import { createBotTranscriptCore } from './botTranscriptCore';
 
-export type { BotTranscriptMessage } from './botTranscriptCore';
+export type { BotOutboxStatus, BotTranscriptMessage } from './botTranscriptCore';
 export {
   botChatHidesRow,
   botTurnEnding,
@@ -49,6 +49,7 @@ export function createBotTranscript(
     /** `unknown` until the Host answers; Chat must not treat unknown as ordinary. */
     identity: () => (version(), known(), core.identity()),
     whenIdentified: core.whenIdentified,
+    outboxStatus: () => (version(), core.outboxStatus()),
     forTurn: (turnId: string) => (version(), core.forTurn(turnId)),
     turns: () => (version(), core.turns()),
     latest: () => (version(), core.latest()),

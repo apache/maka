@@ -178,6 +178,23 @@ export function activityMessage(origin: MessageOrigin | null | undefined): boole
   return origin?.kind === 'automation' || senderSession(origin) !== null;
 }
 
+/** Turns initiated solely by Room traffic stay in the Room and Trajectory, not direct Chat. */
+export function roomOnlyTurns(
+  rows: Iterable<Pick<Row, 'role' | 'field' | 'origin' | 'turnId' | 'position'>>,
+): Set<string> {
+  const room = new Set<string>();
+  const nonRoom = new Set<string>();
+  for (const row of rows) {
+    if (row.role !== 'user' || row.field !== 'body') continue;
+    const key = historyTurnKey(row);
+    if (key === undefined) continue;
+    if (row.origin?.kind === 'room') room.add(key);
+    else nonRoom.add(key);
+  }
+  for (const key of nonRoom) room.delete(key);
+  return room;
+}
+
 /** Expanded rows can come from a newer read than the surrounding window. */
 export function historyRowThrough(
   row: Pick<Row, 'metadataThrough'>,
@@ -189,6 +206,7 @@ export function historyRowThrough(
 export function historyFollowTail(
   rows: readonly Row[],
   view: 'chat' | 'conversation' = 'chat',
+  botChat = false,
 ): Row | undefined {
   if (view === 'conversation') return rows.at(-1);
   return rows.findLast(
@@ -200,7 +218,7 @@ export function historyFollowTail(
         (row.role === 'assistant' ||
           row.role === 'failure' ||
           row.role === 'compaction' ||
-          (row.role === 'user' && !activityMessage(row.origin)))),
+          (row.role === 'user' && (botChat || !activityMessage(row.origin))))),
   );
 }
 
@@ -228,7 +246,14 @@ export function historyFollowPosition(
   };
   for (const row of live) if (!row.preview && row.closedAt != null) consider(row.startSequence);
   for (const sequence of closedStarts) consider(sequence);
-  if (start !== undefined) return { kind: 'event', sequence: start };
+  const tailSequence =
+    last?.work?.end.position.kind === 'live'
+      ? last.work.end.position.sequence
+      : last?.position?.kind === 'live'
+        ? last.position.sequence
+        : undefined;
+  if (last && start !== undefined && (tailSequence === undefined || start <= tailSequence))
+    return { kind: 'event', sequence: start };
   if (last?.work) return { kind: 'after', cursor: last.work.end };
   return last
     ? {
