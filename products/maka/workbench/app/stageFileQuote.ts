@@ -435,6 +435,29 @@ function tableRowReader(table: TableData, columns: readonly number[]) {
   };
 }
 
+function tableSourceLabel(file: string, encoder: TextEncoder): string {
+  const bytes = encoder.encode(file);
+  if (bytes.length <= 64) return file;
+
+  let hash = 0x811c9dc5;
+  for (const byte of bytes) hash = Math.imul(hash ^ byte, 0x01000193);
+  const tag = ' · ' + (hash >>> 0).toString(16).padStart(8, '0');
+  const budget = 64 - encoder.encode(tag).length;
+  const parts = file.split(/\/|\\\\/);
+  let tail = '';
+  for (let i = parts.length - 1; i > 0; i--) {
+    const next = '/' + parts[i]! + tail;
+    if (ELLIPSIS_UTF8_BYTES + encoder.encode(next).length > budget) break;
+    tail = next;
+  }
+  if (tail) return '…' + tail + tag;
+
+  const name = parts.at(-1)!;
+  const extension = name.match(/\.(?:xlsx|xlsm|xls|xlsb|ods|csv|tsv)$/i)?.[0] ?? '';
+  const stem = name.slice(0, name.length - extension.length);
+  return clampUtf8(stem, budget - extension.length) + extension + tag;
+}
+
 export function buildTableQuote(
   range: TableRange,
   table: TableData,
@@ -447,10 +470,9 @@ export function buildTableQuote(
   const tooLarge = { kind: 'tooLarge' } as const;
   if (height * (3 * columns.length + 4) > MAX_QUOTE_UTF8_BYTES) return tooLarge;
   const encoder = new TextEncoder();
-  const file = quoteString(source).slice(1, -1);
   const sheet = 'active' in table ? [quoteString(table.active.activeSheet).slice(1, -1)] : [];
   const separator = ' · ';
-  const header = [file, ...sheet, address, previewLabel].join(separator);
+  const header = [...sheet, address, previewLabel].join(separator);
   let remaining = MAX_QUOTE_UTF8_BYTES - encoder.encode(header).length;
   let warning = '';
   const lines = [header];
@@ -478,7 +500,7 @@ export function buildTableQuote(
   if ('headerRow' in table && firstRow > 0) {
     const headings = encodeRow(0, separator);
     if (typeof headings !== 'string') return headings;
-    lines[0] = [file, address + headings, previewLabel].join(separator);
+    lines[0] = [address + headings, previewLabel].join(separator);
   }
   for (let r = firstRow; r <= lastRow; r++) {
     const line = encodeRow(r, `\n${r + 1} `);
@@ -486,18 +508,13 @@ export function buildTableQuote(
     lines.push(line);
   }
   lines[0] += warning;
+  const file = quoteString(source).slice(1, -1);
   const label = [address, ...sheet, file].join(separator);
-  const compact = `${firstRow + 1}–${lastRow + 1} × ${columns.length}`;
   return {
     kind: 'ready',
     truncated: !!warning,
     quote: {
-      label:
-        encoder.encode(label).length <= 64
-          ? label
-          : encoder.encode(address).length <= 64
-            ? address
-            : compact,
+      label: encoder.encode(label).length <= 64 ? label : tableSourceLabel(file, encoder),
       text: lines.join(''),
     },
   };

@@ -232,13 +232,14 @@ function createDocxAsk(ask: SelectionAsk, view: () => DocxFileView, title: () =>
     cleanup(keymap.bind('escape', reset, { when: 'notEditing', forFocus: true }));
   });
   const label = () => tr('Ask about selected text in {source}', { source: ask.source });
+  const floatingBounds = () => (platform.idiom !== 'terminal' ? selected()?.pageBounds : null);
   const button = (floating: boolean) => (
     <View tooltip={textTooltip(label)}>
       <ActionButton
         accessibilityLabel={floating ? label() : tr('Ask about selection')}
-        label={tr('Ask') + (!floating && focused() ? ' ↵' : '')}
-        icon={floating || available() < 80 ? 'conversation' : undefined}
-        iconOnly={!floating && available() < 80}
+        label={floating ? tr('Ask') : tr('Ask about selection')}
+        icon={floating || available() < 150 ? 'conversation' : undefined}
+        iconOnly={!floating && available() < 150}
         tone="primary"
         onPressDown={() => {
           clearTimeout(clearTimer);
@@ -322,11 +323,11 @@ function createDocxAsk(ask: SelectionAsk, view: () => DocxFileView, title: () =>
         style={{ flex: 1, minWidth: ask.delivery ? 32 : 0, alignItems: 'flex-end' }}
         onLayout={({ bounds }) => available.set(bounds.size.width)}
       >
-        <If when={canOpen() && !!selected()}>{button(false)}</If>
+        <If when={canOpen() && !!selected() && !floatingBounds()}>{button(false)}</If>
       </View>
     ),
     floating: () => (
-      <If when={platform.idiom !== 'terminal' && canOpen() ? selected()?.pageBounds : null}>
+      <If when={canOpen() ? floatingBounds() : null}>
         {(bounds) => (
           <Overlay
             anchor={bounds()}
