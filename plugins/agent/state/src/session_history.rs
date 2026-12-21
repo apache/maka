@@ -61,6 +61,11 @@ pub(crate) use sql::{
     capture_at, captured_tool_call, check_bytes, source_content_at, sources_at, validate_cut,
     validate_cut_resolved,
 };
+pub(crate) use sql::{
+    chain, decode_prefix_digest_value, history_chain_corrupt, history_incomplete,
+    history_missing_tail, history_projection_corrupt, repair_history, repair_history_incomplete,
+    seed, session_has_facts,
+};
 
 pub use maka_agent_facts::history_snapshot::HistoryCut;
 pub use metrics::{
@@ -230,6 +235,20 @@ pub struct SessionHistory {
 struct HistoryNamespace {
     owner: RunOwner,
     session: String,
+}
+
+pub(crate) fn rebuild_history_owner(
+    c: &Connection,
+    owner_json: &str,
+    session: &str,
+) -> Result<(), StoreError> {
+    let owner: RunOwner = serde_json::from_str(owner_json)?;
+    let history = HistoryNamespace {
+        owner,
+        session: session.to_owned(),
+    };
+    sql::rebuild(c, &history)?;
+    Ok(())
 }
 
 pub struct LiveObservation {
@@ -450,10 +469,26 @@ impl SessionHistory {
         .await
     }
     pub async fn capture(&self) -> Result<HistoryCut, StoreError> {
+        crate::recall::ensure_session_caught_up_through(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+            None,
+            None,
+        )
+        .await?;
         self.data.query(Capture(self.clone(), None)).await
     }
     /// Current pending requests and the latest original Run share one read snapshot.
     pub async fn live_observation(&self) -> Result<LiveObservation, StoreError> {
+        crate::recall::ensure_session_caught_up_through(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+            None,
+            None,
+        )
+        .await?;
         self.query_hot(ReadLiveObservation(self.clone())).await
     }
     /// Ordinary next-message context ends before this Run's original admission,
@@ -477,6 +512,14 @@ impl SessionHistory {
         .await
     }
     pub async fn capture_at(&self, through: u64) -> Result<HistoryCut, StoreError> {
+        crate::recall::ensure_session_caught_up_through(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+            Some(through),
+            None,
+        )
+        .await?;
         self.query_hot(CaptureAt(self.clone(), through)).await
     }
     pub async fn fact_sequence(
@@ -579,6 +622,14 @@ impl SessionHistory {
             .await
     }
     pub async fn capture_before(&self, run: RunId) -> Result<HistoryCut, StoreError> {
+        crate::recall::ensure_session_caught_up_through(
+            &self.data,
+            &self.namespace.owner,
+            &self.namespace.session,
+            None,
+            None,
+        )
+        .await?;
         self.query_hot(Capture(self.clone(), Some(run))).await
     }
     pub async fn page(

@@ -30,7 +30,7 @@ use maka_event_log::{
     connection::Query,
     content,
     root_store::DataWriter,
-    writeback::{Prepared, Statement},
+    writeback::{Notification, Prepared, Statement},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,8 @@ pub struct LifecycleSweepReport {
     pub archived_compressed_bytes: u64,
     pub estimated_reclaimable_bytes: u64,
     pub skipped_busy: u64,
+    pub deferred_recall: u64,
+    pub deferred_recall_reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +70,9 @@ pub enum FreezeOutcome {
     AlreadyArchived,
     SkippedIneligible,
     SkippedBusy,
+    DeferredRecall {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -639,6 +644,39 @@ pub fn is_archived_sync(
     Ok(exists)
 }
 
+fn recall_head_matches_history_tail(
+    c: &Connection,
+    ns_id: i64,
+    owner_json: &str,
+    session: &str,
+    tail_sequence: i64,
+    tail_prefix_digest: &[u8; 32],
+) -> Result<bool, StoreError> {
+    let head: Option<(i64, String)> = c
+        .prepare_cached(
+            "SELECT sequence, digest FROM agent_recall_heads WHERE owner=?1 AND session=?2",
+        )?
+        .query_row(params![owner_json, session], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((sequence, digest)) = head else {
+        return Ok(false);
+    };
+    if sequence != tail_sequence {
+        return Ok(false);
+    }
+    let expected: Option<String> = c
+        .prepare_cached(
+            "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=?1 AND sequence=?2",
+        )?
+        .query_row(params![ns_id, sequence], |r| {
+            crate::session_history::read_prefix_digest(r, 0)
+        })
+        .optional()?;
+    let expected =
+        expected.unwrap_or_else(|| format!("sha256:{}", hex::encode(tail_prefix_digest)));
+    Ok(digest == expected)
+}
+
 fn session_is_eligible_for_freeze(
     c: &Connection,
     ns_id: i64,
@@ -654,10 +692,7 @@ fn session_is_eligible_for_freeze(
         return Ok(false);
     }
 
-    let has_facts: bool = c
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM agent_session_history WHERE namespace_id=?1)")?
-        .query_row([ns_id], |r| r.get(0))?;
-    if !has_facts {
+    if !crate::session_history::session_has_facts(c, owner_json, session)? {
         return Ok(false);
     }
 
@@ -1315,12 +1350,28 @@ fn commit_freeze_in_tx(
         return Ok(FreezeOutcome::SkippedBusy);
     }
 
-    crate::recall::index::catch_up_session(
+    if !recall_head_matches_history_tail(
         c,
-        &serde_json::from_str(owner_json)?,
+        ns_id,
         owner_json,
         session,
-    )?;
+        expected_tail_sequence,
+        tail_prefix_digest,
+    )? {
+        return Ok(FreezeOutcome::DeferredRecall {
+            reason: "Recall head does not match the history tail".into(),
+        });
+    }
+    if crate::session_history::history_incomplete(c, owner_json, session)? {
+        return Ok(FreezeOutcome::DeferredRecall {
+            reason: "session history projection is incomplete".into(),
+        });
+    }
+    if crate::session_history::history_chain_corrupt(c, owner_json, session)? {
+        return Ok(FreezeOutcome::DeferredRecall {
+            reason: "session history prefix chain is inconsistent".into(),
+        });
+    }
     denormalize_frozen_recall(c, ns_id)?;
 
     // Enqueue all content IDs referenced by these runs for deferred GC (shared blobs survive
@@ -1522,6 +1573,45 @@ pub fn backfill_archived_catalog_activity(c: &Connection) -> Result<(), StoreErr
     Ok(())
 }
 
+fn catch_up_session_atomically(
+    c: &Connection,
+    owner: &RunOwner,
+    owner_json: &str,
+    session: &str,
+) -> Result<bool, StoreError> {
+    // freeze_session_sync converts catch-up errors into Ok(DeferredRecall); a nested
+    // savepoint keeps partial history/Recall writes out of the committed statement.
+    c.execute_batch("SAVEPOINT freeze_recall_catch_up")?;
+    let result = (|| -> Result<bool, StoreError> {
+        let mut changed = false;
+        if crate::session_history::history_chain_corrupt(c, owner_json, session)? {
+            crate::session_history::rebuild_history_owner(c, owner_json, session)?;
+            crate::recall::index::rebuild_owner_session_repaired(c, owner_json, session)?;
+            crate::recall::index::reconcile_orphaned_catalog(c, owner_json, session)?;
+            changed = true;
+        }
+        let catch_up = crate::recall::index::catch_up_session(c, owner, owner_json, session)?;
+        Ok(changed || catch_up)
+    })();
+    match result {
+        Ok(changed) => {
+            c.execute_batch("RELEASE freeze_recall_catch_up")?;
+            Ok(changed)
+        }
+        Err(error) => {
+            if let Err(cleanup) = c
+                .execute_batch("ROLLBACK TO freeze_recall_catch_up; RELEASE freeze_recall_catch_up")
+            {
+                return Err(StoreError::RollbackFailed {
+                    cause: std::sync::Arc::new(error),
+                    cleanup,
+                });
+            }
+            Err(error)
+        }
+    }
+}
+
 pub fn freeze_session_sync(
     c: &Connection,
     owner_json: &str,
@@ -1531,7 +1621,18 @@ pub fn freeze_session_sync(
     if is_archived_sync(c, owner_json, session)? {
         return Ok(FreezeOutcome::AlreadyArchived);
     }
-    let Some(snap) = capture_freeze_snapshot(c, owner_json, session)? else {
+    let Some(ns_id) = crate::namespace::find_id(c, owner_json, session)? else {
+        return Ok(FreezeOutcome::SkippedIneligible);
+    };
+    if !session_is_eligible_for_freeze(c, ns_id.as_i64(), owner_json, session)? {
+        return Ok(FreezeOutcome::SkippedIneligible);
+    }
+    let owner: RunOwner = serde_json::from_str(owner_json)?;
+    let canonical_owner = serde_json::to_string(&owner)?;
+    if let Err(error) = catch_up_session_atomically(c, &owner, &canonical_owner, session) {
+        return defer_catch_up_error(error);
+    }
+    let Some(snap) = capture_freeze_snapshot(c, &canonical_owner, session)? else {
         return Ok(FreezeOutcome::SkippedIneligible);
     };
     let Some(encoded) = encode_archive(&snap.archive)? else {
@@ -1660,6 +1761,83 @@ fn restore_recall_inputs(
     Ok(())
 }
 
+fn restore_history_rebuild_inputs(
+    c: &Connection,
+    m: &SessionArchiveMeta,
+    map_cid: impl Fn(u32) -> Result<i64, StoreError>,
+) -> Result<(), StoreError> {
+    for x in &m.cells {
+        let enc = content::encode(x.body.as_bytes())?;
+        c.prepare_cached(
+            "INSERT INTO agent_cells(cell, session, run, pending, owner_attempt, owner_call, body, body_encoding)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        )?
+        .execute(params![
+            x.cell,
+            x.session,
+            x.run,
+            x.pending,
+            x.owner_attempt,
+            x.owner_call,
+            enc.payload.as_ref(),
+            enc.encoding,
+        ])?;
+    }
+    for x in &m.request_specs {
+        c.prepare_cached(
+            "INSERT INTO agent_request_specs(step, run, content_id) VALUES(?1,?2,?3)",
+        )?
+        .execute(params![x.step, x.run, map_cid(x.blob)?])?;
+    }
+    for x in &m.attempt_ids {
+        c.prepare_cached("INSERT INTO agent_attempt_ids(attempt, run, step) VALUES(?1,?2,?3)")?
+            .execute(params![x.attempt, x.run, x.step])?;
+    }
+    for x in &m.artifact_run_bindings {
+        let artifact_exists: bool = c
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM agent_artifacts WHERE session=?1 AND artifact=?2)",
+            )?
+            .query_row(params![x.session, x.artifact], |r| r.get(0))?;
+        if artifact_exists {
+            c.prepare_cached(
+                "INSERT INTO agent_artifact_run_bindings(
+                     run, session, artifact, fact, revision, origin, tool_json, cell_json,
+                     source_digest, source_bytes
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            )?
+            .execute(params![
+                x.run,
+                x.session,
+                x.artifact,
+                x.fact,
+                x.revision,
+                x.origin,
+                x.tool_json,
+                x.cell_json,
+                x.source_digest,
+                x.source_bytes,
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_history_rebuild_inputs(c: &Connection, runs: &[String]) -> Result<(), StoreError> {
+    for run in runs {
+        for sql in [
+            "DELETE FROM agent_cells WHERE run=?1",
+            "DELETE FROM agent_attempt_ids WHERE run=?1",
+            "DELETE FROM agent_request_specs WHERE run=?1",
+            "DELETE FROM agent_artifact_run_bindings WHERE run=?1",
+            "DELETE FROM agent_continuation_successors WHERE run=?1 OR source_run=?1",
+        ] {
+            c.prepare_cached(sql)?.execute([run])?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn rebuild_frozen_recall(
     c: &Connection,
     ns_id: i64,
@@ -1677,6 +1855,7 @@ pub(crate) fn rebuild_frozen_recall(
         .map(|row| row.body_blob)
         .chain(m.history_content_refs.iter().map(|row| row.blob))
         .chain(m.content_pins.iter().map(|row| row.blob))
+        .chain(m.request_specs.iter().map(|row| row.blob))
         .chain(m.external_steering.iter().map(|row| row.descriptor_blob))
     {
         let slot = content_ids
@@ -1713,8 +1892,21 @@ pub(crate) fn rebuild_frozen_recall(
     restore_recall_inputs(c, ns_id, m, |local| {
         content_ids[local as usize].ok_or_else(|| invalid("missing cold archive Recall content"))
     })?;
+    let history_repaired = crate::session_history::history_incomplete(c, owner, session)?
+        || crate::session_history::history_chain_corrupt(c, owner, session)?;
+    if history_repaired {
+        restore_history_rebuild_inputs(c, m, |local| {
+            content_ids[local as usize]
+                .ok_or_else(|| invalid("missing cold archive Recall content"))
+        })?;
+        crate::session_history::rebuild_history_owner(c, owner, session)?;
+    }
     crate::recall::index::rebuild_deferred_session(c, ns_id, owner, session, true)?;
     denormalize_frozen_recall(c, ns_id)?;
+    if history_repaired {
+        crate::recall::index::reconcile_orphaned_catalog(c, owner, session)?;
+        cleanup_history_rebuild_inputs(c, &m.runs)?;
+    }
 
     c.prepare_cached("DELETE FROM agent_session_history WHERE namespace_id=?")?
         .execute([ns_id])?;
@@ -2011,11 +2203,19 @@ fn restore_decoded_in_tx(
 
     c.prepare_cached("DELETE FROM agent_session_archives WHERE namespace_id=?1")?
         .execute([ns_id])?;
-    if recall_slimmed {
+    let history_repaired = crate::session_history::history_incomplete(c, &owner, &session)?
+        || crate::session_history::history_chain_corrupt(c, &owner, &session)?;
+    if history_repaired {
+        crate::session_history::rebuild_history_owner(c, &owner, &session)?;
+    }
+    if recall_slimmed || history_repaired {
         crate::recall::index::rebuild_deferred_session(c, ns_id, &owner, &session, false)?;
     }
+    if history_repaired {
+        crate::recall::index::reconcile_orphaned_catalog(c, &owner, &session)?;
+    }
     crate::session_catalog::refresh_activity_at(c, &owner, &session)?;
-    Ok(recall_slimmed)
+    Ok(recall_slimmed || history_repaired)
 }
 
 /// Synchronously thaws a cold-archived session inside an active write transaction.
@@ -2443,7 +2643,7 @@ struct CheckFreeze {
 }
 
 impl Query for CheckFreeze {
-    type Output = Option<bool>;
+    type Output = Option<(bool, bool)>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let Some(ns) = crate::namespace::find_id(c, &self.owner_json, &self.session)? else {
             return Ok(None);
@@ -2451,12 +2651,50 @@ impl Query for CheckFreeze {
         if !session_is_eligible_for_freeze(c, ns.as_i64(), &self.owner_json, &self.session)? {
             return Ok(None);
         }
-        Ok(Some(crate::recall::index::needs_catch_up_session(
-            c,
-            &self.owner_json,
-            &self.session,
-            None,
-        )?))
+        let lagging =
+            crate::recall::index::needs_catch_up_session(c, &self.owner_json, &self.session, None)?
+                || crate::session_history::history_incomplete(c, &self.owner_json, &self.session)?;
+        let chain_corrupt =
+            crate::session_history::history_chain_corrupt(c, &self.owner_json, &self.session)?;
+        Ok(Some((lagging, chain_corrupt)))
+    }
+}
+
+struct RepairHistoryChain {
+    owner_json: String,
+    session: String,
+}
+
+impl Statement for RepairHistoryChain {
+    type Value = bool;
+    type Output = bool;
+    fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
+        let corrupt =
+            crate::session_history::history_chain_corrupt(c, &self.owner_json, &self.session)?;
+        if !corrupt {
+            return Ok(Prepared {
+                value: false,
+                changed: false,
+                notification: Default::default(),
+            });
+        }
+        crate::session_history::rebuild_history_owner(c, &self.owner_json, &self.session)?;
+        crate::recall::index::rebuild_owner_session_repaired(c, &self.owner_json, &self.session)?;
+        crate::recall::index::reconcile_orphaned_catalog(c, &self.owner_json, &self.session)?;
+        Ok(Prepared {
+            value: true,
+            changed: true,
+            notification: Notification::METADATA.with_sessions([self.session.clone()]),
+        })
+    }
+    fn committed(changed: bool) -> bool {
+        changed
+    }
+    fn isolated_rejection(e: &StoreError) -> bool {
+        matches!(
+            e,
+            StoreError::InvalidTransition(_) | StoreError::EventConflict | StoreError::Json(_)
+        )
     }
 }
 
@@ -2519,6 +2757,26 @@ impl Statement for CommitFreeze {
     }
 }
 
+fn defer_catch_up_error(error: StoreError) -> Result<FreezeOutcome, StoreError> {
+    fn deferred(error: &StoreError) -> bool {
+        match error {
+            StoreError::Shared(inner) => deferred(inner),
+            StoreError::InvalidTransition(_)
+            | StoreError::EventConflict
+            | StoreError::Json(_)
+            | StoreError::SessionNotFound => true,
+            StoreError::StatementRejected { cause, .. } => deferred(cause),
+            _ => false,
+        }
+    }
+    if deferred(&error) {
+        return Ok(FreezeOutcome::DeferredRecall {
+            reason: error.to_string(),
+        });
+    }
+    Err(error)
+}
+
 /// Async off-lock freeze: reads snapshot on reader pool, compresses zstd-9 on blocking lane,
 /// then commits atomically with an optimistic concurrency guard on the writer lane.
 pub async fn freeze_session(
@@ -2527,7 +2785,7 @@ pub async fn freeze_session(
     session: String,
     now_ms: u64,
 ) -> Result<FreezeOutcome, StoreError> {
-    let Some(lagging) = data
+    let Some((lagging, chain_corrupt)) = data
         .query(CheckFreeze {
             owner_json: owner_json.clone(),
             session: session.clone(),
@@ -2536,15 +2794,29 @@ pub async fn freeze_session(
     else {
         return Ok(FreezeOutcome::SkippedIneligible);
     };
+    if chain_corrupt {
+        if let Err(error) = data
+            .write(RepairHistoryChain {
+                owner_json: owner_json.clone(),
+                session: session.clone(),
+            })
+            .await
+        {
+            return defer_catch_up_error(error);
+        }
+    }
     if lagging {
-        crate::recall::catch_up_session_batches(
+        let catch_up = crate::recall::catch_up_session_batches(
             data,
             &serde_json::from_str(&owner_json)?,
             &session,
             None,
             None,
         )
-        .await?;
+        .await;
+        if let Err(error) = catch_up {
+            return defer_catch_up_error(error);
+        }
     }
     let Some(snap) = data
         .query(ReadFreezeSnapshot {
@@ -2658,9 +2930,9 @@ impl Query for FindLifecycleCandidates {
             let mut stmt = c.prepare_cached(
                 "SELECT ns.id, ns.owner, ns.session, MAX(f.at) AS last_at, COUNT(*) AS fcnt,
                         COALESCE(sc.archived, 0) AS is_archived
-                 FROM agent_session_history h
-                 JOIN agent_facts f ON f.sequence = h.sequence
-                 JOIN agent_namespaces ns ON ns.id = h.namespace_id
+                 FROM agent_facts f
+                 JOIN agent_run_specs rs ON rs.run = f.run
+                 JOIN agent_namespaces ns ON ns.owner = rs.owner AND ns.session = rs.session
                  LEFT JOIN session_control sc ON sc.id = ns.session
                  WHERE NOT EXISTS(SELECT 1 FROM agent_session_archives a WHERE a.namespace_id = ns.id)
                  GROUP BY ns.id
@@ -2787,6 +3059,12 @@ pub async fn apply_storage_lifecycle(
             }
             FreezeOutcome::SkippedBusy => {
                 report.skipped_busy += 1;
+            }
+            FreezeOutcome::DeferredRecall { reason } => {
+                report.deferred_recall += 1;
+                report
+                    .deferred_recall_reasons
+                    .push(format!("{session}: {reason}"));
             }
             FreezeOutcome::AlreadyArchived | FreezeOutcome::SkippedIneligible => {}
         }

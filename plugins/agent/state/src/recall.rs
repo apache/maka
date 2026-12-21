@@ -66,6 +66,7 @@ fn check(stop: &CancellationToken) -> Result<(), StoreError> {
         Ok(())
     }
 }
+pub(crate) const HISTORY_PREFIX_DIGEST_SQL: &str = "CASE WHEN typeof(h.prefix_digest)='blob' THEN 'sha256:' || lower(hex(h.prefix_digest)) ELSE h.prefix_digest END";
 fn fold(s: &str) -> String {
     if s.is_ascii() {
         return s.to_ascii_lowercase();
@@ -244,6 +245,7 @@ impl RecallStore {
         through: Option<u64>,
     ) -> Result<HistoryCut, StoreError> {
         crate::cold_archive::ensure_thawed(&self.data, &self.owner, &session).await?;
+        ensure_session_caught_up_through(&self.data, &self.owner, &session, through, None).await?;
         self.data
             .query(Capture(self.clone(), session, through))
             .await
@@ -325,41 +327,91 @@ impl RecallStore {
     ) -> Result<Batch, StoreError> {
         query.normalize()?;
         check(&stop)?;
-        match crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
-            self.data.query(TrySearch(
-                self.clone(),
-                query.clone(),
-                before,
-                after,
-                stop.clone(),
-            ))
-        })
-        .await?
-        {
-            SearchAttempt::Ready(batch) => Ok(batch),
-            SearchAttempt::NeedsCatchUp(snapshot) => {
-                for (session, through) in &snapshot.lagging {
-                    crate::cold_archive::ensure_thawed(&self.data, &self.owner, session).await?;
-                    catch_up_session_batches(
-                        &self.data,
-                        &self.owner,
-                        session,
-                        Some(*through),
-                        Some(&stop),
-                    )
-                    .await?;
-                }
+        let mut repair_rounds = 0u32;
+        loop {
+            let attempt =
                 crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
-                    self.data.query(Search(
+                    self.data.query(TrySearch(
                         self.clone(),
                         query.clone(),
-                        snapshot.cuts.clone(),
                         before,
                         after,
                         stop.clone(),
                     ))
                 })
-                .await
+                .await?;
+            let attempt = match attempt {
+                SearchAttempt::NeedsCatchUp(mut snapshot) => {
+                    let mut history_repaired = Vec::new();
+                    for (session, through) in &snapshot.lagging {
+                        crate::cold_archive::ensure_thawed(&self.data, &self.owner, session)
+                            .await?;
+                        let progress = catch_up_session_batches(
+                            &self.data,
+                            &self.owner,
+                            session,
+                            Some(*through),
+                            Some(&stop),
+                        )
+                        .await?;
+                        if progress.history_repaired {
+                            history_repaired.push(session.clone());
+                        }
+                    }
+                    for session in history_repaired {
+                        check(&stop)?;
+                        let cut = self
+                            .data
+                            .query(Capture(self.clone(), session.clone(), None))
+                            .await?;
+                        catch_up_session_batches(
+                            &self.data,
+                            &self.owner,
+                            &session,
+                            Some(cut.through_sequence),
+                            Some(&stop),
+                        )
+                        .await?;
+                        snapshot.cuts.insert(session, cut);
+                    }
+                    crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
+                        self.data.query(Search(
+                            self.clone(),
+                            query.clone(),
+                            snapshot.cuts.clone(),
+                            before,
+                            after,
+                            stop.clone(),
+                        ))
+                    })
+                    .await?
+                }
+                other => other,
+            };
+            match attempt {
+                SearchAttempt::Ready(batch) => return Ok(batch),
+                SearchAttempt::NeedsHistoryRepair(sessions) => {
+                    repair_rounds += 1;
+                    if repair_rounds > 2 {
+                        return Err(invalid("Recall history chain remained corrupt"));
+                    }
+                    let mut repaired = false;
+                    for session in sessions {
+                        check(&stop)?;
+                        repaired |= self
+                            .data
+                            .write(RepairSessionHistory(self.owner.clone(), session))
+                            .await?;
+                    }
+                    if !repaired && repair_rounds > 1 {
+                        return Err(invalid("Recall history chain remained corrupt"));
+                    }
+                }
+                SearchAttempt::NeedsCatchUp(_) => {
+                    return Err(invalid(
+                        "Recall search cuts remained behind canonical history",
+                    ));
+                }
             }
         }
     }
@@ -375,25 +427,25 @@ impl RecallStore {
         check(&stop)?;
         self.session(&session)?;
         crate::cold_archive::ensure_thawed(&self.data, &self.owner, &session).await?;
-        let cut = match cut {
+        let through = match &cut {
             Some(cut) => {
                 if cut.session != session {
                     return Err(StoreError::EventConflict);
                 }
-                cut
+                Some(cut.through_sequence)
             }
-            None => self.capture(session.clone(), None).await?,
+            None => None,
         };
-        if cut.through_sequence > 0 {
-            ensure_session_caught_up_through(
-                &self.data,
-                &self.owner,
-                &session,
-                Some(cut.through_sequence),
-                Some(&stop),
-            )
+        ensure_session_caught_up_through(&self.data, &self.owner, &session, through, Some(&stop))
             .await?;
-        }
+        let cut = match cut {
+            Some(cut) => cut,
+            None => {
+                self.data
+                    .query(Capture(self.clone(), session.clone(), None))
+                    .await?
+            }
+        };
         crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
             self.data.query(ReadContext(
                 self.clone(),
@@ -484,6 +536,7 @@ pub(crate) struct SearchSnapshot {
 }
 pub(crate) enum SearchAttempt {
     Ready(Batch),
+    NeedsHistoryRepair(Vec<String>),
     NeedsCatchUp(SearchSnapshot),
 }
 struct TrySearch(RecallStore, SearchQuery, usize, usize, CancellationToken);
@@ -504,7 +557,7 @@ struct Search(
     CancellationToken,
 );
 impl Query for Search {
-    type Output = crate::session_history::snapshot::IndexedRead<Batch>;
+    type Output = crate::session_history::snapshot::IndexedRead<SearchAttempt>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         crate::session_history::snapshot::IndexedRead::from_result(query::search(c, self))
     }
@@ -532,26 +585,151 @@ impl Query for Exclusion {
         query::exclusion(c, &self.0, self.1)
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CatchUpProgress {
+    pub history_repaired: bool,
+}
+
+struct IsArchived(RunOwner, String);
+impl Query for IsArchived {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        let owner = serde_json::to_string(&self.0)?;
+        crate::cold_archive::is_archived_sync(c, &owner, &self.1)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatchUpAttempt {
+    Done { history_repaired: bool },
+    More { history_repaired: bool },
+    NeedsRebuild(index::CatchUpDivergence),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RebuildOutcome {
+    Rebuilt { history_repaired: bool },
+    SkippedArchived,
+    SkippedHealthy,
+    SkippedHistoryIncomplete,
+}
+
+struct CatchUpLoopResult {
+    history_repaired: bool,
+    divergence: Option<index::CatchUpDivergence>,
+}
+
 pub(crate) async fn catch_up_session_batches(
     data: &DataWriter,
     owner: &RunOwner,
     session: &str,
     through: Option<u64>,
     stop: Option<&CancellationToken>,
-) -> Result<(), StoreError> {
+) -> Result<CatchUpProgress, StoreError> {
+    if data
+        .query(IsArchived(owner.clone(), session.to_owned()))
+        .await?
+    {
+        return Ok(CatchUpProgress::default());
+    }
+    let mut history_repaired = false;
+    let mut rebuilt = false;
+    let mut healthy_retried = false;
+    let mut history_retried = false;
+    loop {
+        let status = catch_up_session_loop(data, owner, session, through, stop).await?;
+        history_repaired |= status.history_repaired;
+        let Some(divergence) = status.divergence else {
+            return Ok(CatchUpProgress { history_repaired });
+        };
+        if rebuilt {
+            return Err(invalid(format!(
+                "Recall index for session {session} remained divergent after rebuild: {}",
+                divergence.kind()
+            )));
+        }
+        if let Some(stop) = stop {
+            check(stop)?;
+        }
+        match data
+            .write(RebuildCatchUp(owner.clone(), session.to_owned()))
+            .await?
+        {
+            RebuildOutcome::Rebuilt {
+                history_repaired: repaired,
+            } => {
+                rebuilt = true;
+                history_repaired |= repaired;
+            }
+            RebuildOutcome::SkippedArchived => {
+                return Ok(CatchUpProgress { history_repaired });
+            }
+            RebuildOutcome::SkippedHistoryIncomplete => {
+                if history_retried {
+                    return Err(invalid(format!(
+                        "session history for {session} remained incomplete during Recall rebuild"
+                    )));
+                }
+                history_retried = true;
+                let repaired = data
+                    .write(RepairSessionHistory(owner.clone(), session.to_owned()))
+                    .await?;
+                history_repaired |= repaired;
+                if repaired {
+                    return Ok(CatchUpProgress { history_repaired });
+                }
+            }
+            RebuildOutcome::SkippedHealthy => {
+                if healthy_retried {
+                    return Err(invalid(format!(
+                        "Recall index for session {session} reported divergent state: {}",
+                        divergence.kind()
+                    )));
+                }
+                healthy_retried = true;
+            }
+        }
+    }
+}
+
+async fn catch_up_session_loop(
+    data: &DataWriter,
+    owner: &RunOwner,
+    session: &str,
+    through: Option<u64>,
+    stop: Option<&CancellationToken>,
+) -> Result<CatchUpLoopResult, StoreError> {
+    let mut history_repaired = false;
     loop {
         if let Some(stop) = stop {
             check(stop)?;
         }
-        let has_more = data
+        match data
             .write(CatchUpSession(owner.clone(), session.to_owned(), through))
-            .await?;
-        if !has_more {
-            break;
+            .await?
+        {
+            CatchUpAttempt::Done {
+                history_repaired: repaired,
+            } => {
+                return Ok(CatchUpLoopResult {
+                    history_repaired: history_repaired || repaired,
+                    divergence: None,
+                });
+            }
+            CatchUpAttempt::More {
+                history_repaired: repaired,
+            } => {
+                history_repaired |= repaired;
+                tokio::task::yield_now().await;
+            }
+            CatchUpAttempt::NeedsRebuild(divergence) => {
+                return Ok(CatchUpLoopResult {
+                    history_repaired,
+                    divergence: Some(divergence),
+                });
+            }
         }
-        tokio::task::yield_now().await;
     }
-    Ok(())
 }
 
 pub async fn ensure_session_caught_up_through(
@@ -564,6 +742,14 @@ pub async fn ensure_session_caught_up_through(
     if let Some(stop) = stop {
         check(stop)?;
     }
+    let repair = data
+        .query(NeedsHistoryRepair(owner.clone(), session.to_owned()))
+        .await?;
+    if repair {
+        data.write(RepairSessionHistory(owner.clone(), session.to_owned()))
+            .await?;
+        return Ok(());
+    }
     let needs = data
         .query(NeedsCatchUpSession(
             owner.clone(),
@@ -574,8 +760,8 @@ pub async fn ensure_session_caught_up_through(
     if !needs {
         return Ok(());
     }
-    crate::cold_archive::ensure_thawed(data, owner, session).await?;
-    catch_up_session_batches(data, owner, session, through, stop).await
+    catch_up_session_batches(data, owner, session, through, stop).await?;
+    Ok(())
 }
 
 async fn ensure_owner_caught_up_cancellable(
@@ -595,7 +781,7 @@ async fn ensure_owner_caught_up_cancellable(
             check(stop)?;
         }
         let has_more = data.write(CatchUpOwner(owner.clone())).await?;
-        if !has_more {
+        if !has_more && !data.query(NeedsCatchUpOwner(owner.clone())).await? {
             break;
         }
         tokio::task::yield_now().await;
@@ -631,6 +817,56 @@ impl Query for NeedsCatchUpSession {
     }
 }
 
+struct NeedsHistoryRepair(RunOwner, String);
+impl Query for NeedsHistoryRepair {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+        let owner = serde_json::to_string(&self.0)?;
+        index::needs_history_repair(c, &owner, &self.1)
+    }
+}
+
+struct RepairSessionHistory(RunOwner, String);
+impl Statement for RepairSessionHistory {
+    type Value = bool;
+    type Output = bool;
+    fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
+        let owner = serde_json::to_string(&self.0)?;
+        if crate::cold_archive::is_archived_sync(c, &owner, &self.1)? {
+            return Ok(Prepared {
+                value: false,
+                changed: false,
+                notification: Notification::NONE,
+            });
+        }
+        let repaired = crate::session_history::history_incomplete(c, &owner, &self.1)?
+            || crate::session_history::history_chain_corrupt(c, &owner, &self.1)?;
+        if repaired {
+            crate::session_history::rebuild_history_owner(c, &owner, &self.1)?;
+            index::rebuild_owner_session_repaired(c, &owner, &self.1)?;
+            index::reconcile_orphaned_catalog(c, &owner, &self.1)?;
+        }
+        Ok(Prepared {
+            value: repaired,
+            changed: repaired,
+            notification: if repaired {
+                Notification::METADATA.with_sessions([self.1.clone()])
+            } else {
+                Notification::NONE
+            },
+        })
+    }
+    fn committed(repaired: bool) -> bool {
+        repaired
+    }
+    fn isolated_rejection(e: &StoreError) -> bool {
+        matches!(
+            e,
+            StoreError::InvalidTransition(_) | StoreError::EventConflict | StoreError::Json(_)
+        )
+    }
+}
+
 struct NeedsCatchUpOwner(RunOwner);
 impl Query for NeedsCatchUpOwner {
     type Output = bool;
@@ -642,19 +878,66 @@ impl Query for NeedsCatchUpOwner {
 
 struct CatchUpSession(RunOwner, String, Option<u64>);
 impl Statement for CatchUpSession {
-    type Value = bool;
-    type Output = bool;
-    fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
+    type Value = CatchUpAttempt;
+    type Output = CatchUpAttempt;
+    fn execute(&self, c: &Connection) -> Result<Prepared<CatchUpAttempt>, StoreError> {
         let owner = serde_json::to_string(&self.0)?;
-        let step = index::catch_up_session_step(c, &self.0, &owner, &self.1, self.2)?;
-        Ok(Prepared {
-            value: step.has_more,
-            changed: step.changed,
-            notification: Notification::NONE,
-        })
+        c.execute_batch("SAVEPOINT recall_catch_up_step")?;
+        match index::catch_up_session_step(c, &self.0, &owner, &self.1, self.2) {
+            Ok(step) => {
+                if let Err(error) = c.execute_batch("RELEASE recall_catch_up_step") {
+                    let _ = c.execute_batch(
+                        "ROLLBACK TO recall_catch_up_step; RELEASE recall_catch_up_step",
+                    );
+                    return Err(error.into());
+                }
+                let history_repaired = step.history_repaired;
+                Ok(Prepared {
+                    value: if step.has_more {
+                        CatchUpAttempt::More { history_repaired }
+                    } else {
+                        CatchUpAttempt::Done { history_repaired }
+                    },
+                    changed: step.changed,
+                    notification: match step.changed_session {
+                        Some(session) => Notification::METADATA.with_sessions([session]),
+                        None => Notification::NONE,
+                    },
+                })
+            }
+            Err(index::CatchUpError::Diverged(divergence)) => {
+                if let Err(cleanup) = c
+                    .execute_batch("ROLLBACK TO recall_catch_up_step; RELEASE recall_catch_up_step")
+                {
+                    return Err(StoreError::RollbackFailed {
+                        cause: std::sync::Arc::new(StoreError::InvalidTransition(format!(
+                            "Recall catch-up diverged: {}",
+                            divergence.kind()
+                        ))),
+                        cleanup,
+                    });
+                }
+                Ok(Prepared {
+                    value: CatchUpAttempt::NeedsRebuild(divergence),
+                    changed: false,
+                    notification: Notification::NONE,
+                })
+            }
+            Err(index::CatchUpError::Store(error)) => {
+                if let Err(cleanup) = c
+                    .execute_batch("ROLLBACK TO recall_catch_up_step; RELEASE recall_catch_up_step")
+                {
+                    return Err(StoreError::RollbackFailed {
+                        cause: std::sync::Arc::new(error),
+                        cleanup,
+                    });
+                }
+                Err(error)
+            }
+        }
     }
-    fn committed(has_more: bool) -> bool {
-        has_more
+    fn committed(attempt: CatchUpAttempt) -> CatchUpAttempt {
+        attempt
     }
     fn isolated_rejection(e: &StoreError) -> bool {
         matches!(
@@ -670,10 +953,14 @@ impl Statement for CatchUpOwner {
     type Output = bool;
     fn execute(&self, c: &Connection) -> Result<Prepared<bool>, StoreError> {
         let step = index::catch_up_owner_step(c, &self.0)?;
+        let notification = match step.changed_session {
+            Some(session) => Notification::METADATA.with_sessions([session]),
+            None => Notification::NONE,
+        };
         Ok(Prepared {
             value: step.has_more,
             changed: step.changed,
-            notification: Notification::NONE,
+            notification,
         })
     }
     fn committed(has_more: bool) -> bool {
@@ -700,6 +987,70 @@ impl Statement for Rebuild {
         })
     }
     fn committed(_: ()) {}
+    fn isolated_rejection(e: &StoreError) -> bool {
+        matches!(
+            e,
+            StoreError::InvalidTransition(_) | StoreError::EventConflict | StoreError::Json(_)
+        )
+    }
+}
+
+struct RebuildCatchUp(RunOwner, String);
+impl Statement for RebuildCatchUp {
+    type Value = RebuildOutcome;
+    type Output = RebuildOutcome;
+    fn execute(&self, c: &Connection) -> Result<Prepared<RebuildOutcome>, StoreError> {
+        let owner = serde_json::to_string(&self.0)?;
+        if crate::cold_archive::is_archived_sync(c, &owner, &self.1)? {
+            return Ok(Prepared {
+                value: RebuildOutcome::SkippedArchived,
+                changed: false,
+                notification: Notification::NONE,
+            });
+        }
+        match index::session_state(c, &owner, &self.1)? {
+            index::SessionState::HistoryIncomplete => {
+                return Ok(Prepared {
+                    value: RebuildOutcome::SkippedHistoryIncomplete,
+                    changed: false,
+                    notification: Notification::NONE,
+                });
+            }
+            index::SessionState::Healthy | index::SessionState::Lagging => {
+                return Ok(Prepared {
+                    value: RebuildOutcome::SkippedHealthy,
+                    changed: false,
+                    notification: Notification::NONE,
+                });
+            }
+            index::SessionState::HistoryCorrupt => {
+                crate::session_history::rebuild_history_owner(c, &owner, &self.1)?;
+                index::rebuild_owner_session_repaired(c, &owner, &self.1)?;
+                index::reconcile_orphaned_catalog(c, &owner, &self.1)?;
+                return Ok(Prepared {
+                    value: RebuildOutcome::Rebuilt {
+                        history_repaired: true,
+                    },
+                    changed: true,
+                    notification: Notification::METADATA.with_sessions([self.1.clone()]),
+                });
+            }
+            index::SessionState::Diverged => {
+                index::rebuild_owner_session_repaired(c, &owner, &self.1)?;
+                index::reconcile_orphaned_catalog(c, &owner, &self.1)?;
+                return Ok(Prepared {
+                    value: RebuildOutcome::Rebuilt {
+                        history_repaired: false,
+                    },
+                    changed: true,
+                    notification: Notification::METADATA.with_sessions([self.1.clone()]),
+                });
+            }
+        }
+    }
+    fn committed(outcome: RebuildOutcome) -> RebuildOutcome {
+        outcome
+    }
     fn isolated_rejection(e: &StoreError) -> bool {
         matches!(
             e,

@@ -19,10 +19,122 @@
 use super::*;
 use rusqlite::{OptionalExtension, params};
 use std::cmp::Ordering;
+use std::sync::LazyLock;
 const ORIGINAL: &str = "CROSS JOIN agent_namespaces ns ON ns.id=d.namespace_id
  LEFT JOIN agent_session_history h ON h.sequence=d.sequence
  AND h.namespace_id=d.namespace_id AND h.run=d.run";
 const COLUMNS: &str = "d.message,d.sequence,d.ordinal,d.run,d.turn,d.at,d.role,maka_content_text(d.body,d.body_encoding),d.attachments,maka_content_text(d.references_json,d.references_encoding),maka_content_text(d.fields_json,d.fields_encoding),d.origin_json,COALESCE(h.fact_id,d.fact_id),d.body_ref_sequence,d.body_ref_start,d.body_ref_end,d.namespace_id,d.block_id,d.block_slot";
+const SEARCH_SESSION_SCOPE_SQL: &str = "FROM agent_namespaces ns
+ JOIN session_control s ON s.id=ns.session
+ JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+ LEFT JOIN agent_recall_heads rh ON rh.owner=ns.owner AND rh.session=ns.session
+ WHERE ns.owner=?1
+   AND ns.session>=?2 AND ns.session<?3 AND substr(ns.session,1,length(?4))=?5
+   AND (?6 IS NULL OR ns.session=?7)
+   AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1)";
+fn live_session_divergence_sql() -> String {
+    format!(
+        "(
+           COALESCE(rh.sequence, 0) <> COALESCE(
+             (SELECT MAX(h.sequence) FROM agent_session_history h WHERE h.namespace_id=ns.id),
+             0
+           )
+           OR (
+             rh.sequence IS NOT NULL
+             AND rh.digest IS NOT COALESCE(
+               (SELECT {HISTORY_PREFIX_DIGEST} FROM agent_session_history h
+                WHERE h.namespace_id=ns.id AND h.sequence=rh.sequence),
+               ''
+             )
+           )
+           OR (
+             NOT EXISTS(
+               SELECT 1 FROM agent_rooms room
+               WHERE room.owner=ns.owner AND room.session=ns.session
+             )
+             AND EXISTS(
+               SELECT 1 FROM agent_catalog_sessions c
+               WHERE c.owner=ns.owner AND c.session=ns.session
+                 AND (
+                   c.last_sequence <> COALESCE(
+                     (SELECT MAX(h.sequence) FROM agent_session_history h WHERE h.namespace_id=ns.id),
+                     0
+                   )
+                   OR (
+                     NOT EXISTS(SELECT 1 FROM agent_session_history h WHERE h.namespace_id=ns.id)
+                     AND c.terminal_sequence <> 0
+                   )
+                 )
+             )
+           )
+           OR {tail}
+           OR {missing_tail}
+           OR (
+             NOT EXISTS(SELECT 1 FROM agent_session_history h WHERE h.namespace_id=ns.id)
+             AND (
+               rh.sequence IS NOT NULL
+               OR EXISTS(SELECT 1 FROM agent_recall_messages m WHERE m.namespace_id=ns.id)
+               OR EXISTS(SELECT 1 FROM agent_recall_gaps g WHERE g.owner=ns.owner AND g.session=ns.session)
+               OR EXISTS(SELECT 1 FROM agent_recall_blocks b WHERE b.namespace_id=ns.id)
+               OR EXISTS(SELECT 1 FROM agent_recall_external_segments e WHERE e.namespace_id=ns.id)
+               OR EXISTS(
+                 SELECT 1 FROM agent_run_specs sp JOIN agent_facts f ON f.run=sp.run
+                 WHERE sp.owner=ns.owner AND sp.session=ns.session
+               )
+             )
+           )
+         )",
+        HISTORY_PREFIX_DIGEST = super::HISTORY_PREFIX_DIGEST_SQL,
+        tail = index::HISTORY_PROJECTION_DIVERGENCE_SQL,
+        missing_tail = index::HISTORY_MISSING_TAIL_SQL,
+    )
+}
+static SEARCH_LAG_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT ns.session {SEARCH_SESSION_SCOPE_SQL}
+           AND NOT EXISTS(SELECT 1 FROM agent_session_archives a WHERE a.namespace_id=ns.id)
+           AND {}
+         ORDER BY ns.session",
+        live_session_divergence_sql()
+    )
+});
+static ARCHIVED_GAP_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT ns.session
+         FROM agent_session_archives a
+         JOIN agent_namespaces ns ON ns.id=a.namespace_id
+         JOIN session_control s ON s.id=ns.session
+         JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+         LEFT JOIN agent_recall_heads rh ON rh.owner=ns.owner AND rh.session=ns.session
+         WHERE ns.owner=?1
+           AND ns.session>=?2 AND ns.session<?3 AND substr(ns.session,1,length(?4))=?5
+           AND (?6 IS NULL OR ns.session=?7)
+           AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1)
+           AND (
+             (
+               rh.sequence IS NULL
+               AND (
+                 EXISTS(SELECT 1 FROM agent_recall_messages m WHERE m.namespace_id=ns.id)
+                 OR a.tail_sequence>0
+                 OR EXISTS(SELECT 1 FROM agent_recall_blocks b WHERE b.namespace_id=ns.id)
+                 OR EXISTS(SELECT 1 FROM agent_recall_external_segments e WHERE e.namespace_id=ns.id)
+               )
+             )
+             OR (
+               rh.sequence IS NOT NULL
+               AND (
+                 rh.sequence <> a.tail_sequence
+                 OR rh.digest IS NOT COALESCE(
+                   (SELECT {HISTORY_PREFIX_DIGEST} FROM agent_session_history h WHERE h.namespace_id=ns.id AND h.sequence=rh.sequence),
+                   (SELECT 'sha256:' || lower(hex(a.tail_prefix_digest)) WHERE a.tail_sequence=rh.sequence),
+                   ''
+                 )
+               )
+             )
+           )",
+        HISTORY_PREFIX_DIGEST = super::HISTORY_PREFIX_DIGEST_SQL,
+    )
+});
 fn read_message(
     c: &Connection,
     row: &rusqlite::Row<'_>,
@@ -614,7 +726,7 @@ fn capture_search_cuts(
     let mut lagging = Vec::new();
     if let Some(session) = session_id {
         let cut = capture_cut_for_recall(c, &store.owner, session)?;
-        if cut.through_sequence > 0 && lagging_set.contains(session) {
+        if lagging_set.contains(session) {
             lagging.push((session.to_owned(), cut.through_sequence));
         }
         cuts.insert(session.to_owned(), cut);
@@ -633,7 +745,7 @@ fn capture_search_cuts(
            )
          ORDER BY ns.session",
     )?;
-    let sessions: Vec<String> = stmt
+    let mut sessions: Vec<String> = stmt
         .query_map(
             params![
                 owner,
@@ -645,10 +757,16 @@ fn capture_search_cuts(
             |r| r.get(0),
         )?
         .collect::<Result<_, _>>()?;
+    let mut listed: BTreeSet<String> = sessions.iter().cloned().collect();
+    for session in lagging_sessions {
+        if listed.insert(session.clone()) {
+            sessions.push(session.clone());
+        }
+    }
     for session in sessions {
         check(stop)?;
         let cut = capture_cut_for_recall(c, &store.owner, &session)?;
-        if cut.through_sequence > 0 && lagging_set.contains(session.as_str()) {
+        if lagging_set.contains(session.as_str()) {
             lagging.push((session.clone(), cut.through_sequence));
         }
         cuts.insert(session, cut);
@@ -667,23 +785,7 @@ pub(super) fn try_search_or_capture(
         record(c, &store, session)?;
     }
     let owner = store.key()?;
-    let mut lag_stmt = c.prepare_cached(
-        "SELECT ns.session
-         FROM agent_namespaces ns
-         JOIN session_control s ON s.id=ns.session
-         JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
-         LEFT JOIN agent_recall_heads rh ON rh.owner=ns.owner AND rh.session=ns.session
-         WHERE ns.owner=?1
-           AND ns.session>=?2 AND ns.session<?3 AND substr(ns.session,1,length(?4))=?5
-           AND (?6 IS NULL OR ns.session=?7)
-           AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1)
-           AND COALESCE(rh.sequence, 0) <> COALESCE(
-             (SELECT MAX(h.sequence) FROM agent_session_history h WHERE h.namespace_id=ns.id),
-             (SELECT a.tail_sequence FROM agent_session_archives a WHERE a.namespace_id=ns.id),
-             0
-           )
-         ORDER BY ns.session",
-    )?;
+    let mut lag_stmt = c.prepare_cached(SEARCH_LAG_SQL.as_str())?;
     let lagging_sessions: Vec<String> = lag_stmt
         .query_map(
             params![
@@ -709,6 +811,27 @@ pub(super) fn try_search_or_capture(
         return Ok(SearchAttempt::NeedsCatchUp(snapshot));
     }
     let batch = search_inner(c, store, query, None, before, after, stop)?;
+    finish_search_attempt(c, &owner, batch)
+}
+
+fn finish_search_attempt(
+    c: &Connection,
+    owner: &str,
+    batch: Batch,
+) -> Result<SearchAttempt, crate::session_history::snapshot::IndexedReadError> {
+    let mut corrupt = Vec::new();
+    let mut checked = BTreeSet::new();
+    for hit in &batch.hits {
+        let session = hit.cut.session.as_str();
+        if checked.insert(session)
+            && crate::session_history::history_chain_corrupt(c, owner, session)?
+        {
+            corrupt.push(session.to_owned());
+        }
+    }
+    if !corrupt.is_empty() {
+        return Ok(SearchAttempt::NeedsHistoryRepair(corrupt));
+    }
     Ok(SearchAttempt::Ready(batch))
 }
 
@@ -779,9 +902,11 @@ fn retain_candidate(
 pub(super) fn search(
     c: &Connection,
     input: Search,
-) -> Result<Batch, crate::session_history::snapshot::IndexedReadError> {
+) -> Result<SearchAttempt, crate::session_history::snapshot::IndexedReadError> {
     let Search(store, query, fixed_cuts, before, after, stop) = input;
-    search_inner(c, store, query, Some(fixed_cuts), before, after, stop)
+    let owner = store.key()?;
+    let batch = search_inner(c, store, query, Some(fixed_cuts), before, after, stop)?;
+    finish_search_attempt(c, &owner, batch)
 }
 
 fn search_inner(
@@ -833,23 +958,8 @@ fn search_inner(
     } else {
         // Single-snapshot hot path: every visible session's sequence already matches latest;
         // detect same-sequence digest divergence and recorded Recall gaps in two set queries.
-        let mut digest_failures = c.prepare_cached(
-            "SELECT ns.session
-             FROM agent_namespaces ns
-             JOIN session_control s ON s.id=ns.session
-             JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
-             JOIN agent_recall_heads rh ON rh.owner=ns.owner AND rh.session=ns.session
-             WHERE ns.owner=?1
-               AND ns.session>=?2 AND ns.session<?3 AND substr(ns.session,1,length(?4))=?5
-               AND (?6 IS NULL OR ns.session=?7)
-               AND NOT EXISTS(SELECT 1 FROM session_retirements retired WHERE retired.session_id=s.id AND retired.remove_session=1)
-               AND rh.digest <> COALESCE(
-                 (SELECT CASE WHEN typeof(h.prefix_digest)='blob' THEN 'sha256:' || lower(hex(h.prefix_digest)) ELSE h.prefix_digest END FROM agent_session_history h WHERE h.namespace_id=ns.id AND h.sequence=rh.sequence),
-                 (SELECT 'sha256:' || lower(hex(a.tail_prefix_digest)) FROM agent_session_archives a WHERE a.namespace_id=ns.id AND a.tail_sequence=rh.sequence),
-                 ''
-               )",
-        )?;
-        let mut failed = digest_failures.query(params![
+        let mut failed = c.prepare_cached(ARCHIVED_GAP_SQL.as_str())?;
+        let mut rows = failed.query(params![
             owner,
             store.prefix,
             format!("{}\u{10ffff}", store.prefix),
@@ -858,13 +968,14 @@ fn search_inner(
             query.session_id,
             query.session_id
         ])?;
-        while let Some(row) = failed.next()? {
+        while let Some(row) = rows.next()? {
             check(&stop)?;
             gaps.insert(
                 row.get::<_, String>(0)?,
                 "Recall index is incomplete; explicit rebuild required".into(),
             );
         }
+        drop(rows);
         let mut unreadable = c.prepare_cached(
             "SELECT DISTINCT g.session,g.sequence,g.reason
              FROM agent_recall_gaps g

@@ -116,7 +116,7 @@ pub(crate) fn encode_prefix_digest(digest: &str) -> Result<[u8; 32], StoreError>
     Ok(out)
 }
 
-pub fn decode_prefix_digest(value: rusqlite::types::ValueRef<'_>) -> rusqlite::Result<String> {
+pub(crate) fn decode_prefix_digest_value(value: rusqlite::types::ValueRef<'_>) -> Option<String> {
     match value {
         rusqlite::types::ValueRef::Blob(bytes) if bytes.len() == 32 => {
             const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -126,14 +126,16 @@ pub fn decode_prefix_digest(value: rusqlite::types::ValueRef<'_>) -> rusqlite::R
                 out.push(HEX[(b >> 4) as usize] as char);
                 out.push(HEX[(b & 0x0f) as usize] as char);
             }
-            Ok(out)
+            Some(out)
         }
-        other => Err(rusqlite::Error::InvalidColumnType(
-            0,
-            "prefix_digest".into(),
-            other.data_type(),
-        )),
+        _ => None,
     }
+}
+
+pub fn decode_prefix_digest(value: rusqlite::types::ValueRef<'_>) -> rusqlite::Result<String> {
+    let data_type = value.data_type();
+    decode_prefix_digest_value(value)
+        .ok_or_else(|| rusqlite::Error::InvalidColumnType(0, "prefix_digest".into(), data_type))
 }
 
 pub(crate) fn read_prefix_digest(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<String> {
@@ -1574,6 +1576,166 @@ pub(super) fn with_source<T>(
         row.ok_or_else(|| invalid("content is not retained by this original queue source"))?;
     read_blob(c, row, reference, consume)
 }
+pub(crate) fn session_has_facts(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(
+           SELECT 1 FROM agent_run_specs s
+           JOIN agent_facts f ON f.run=s.run
+           WHERE s.owner=?1 AND s.session=?2
+         )",
+    )?
+    .query_row(params![owner, session], |r| r.get(0))?)
+}
+
+pub(crate) fn history_missing_tail(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(
+           SELECT 1 FROM agent_facts f
+           JOIN agent_run_specs s ON s.run=f.run
+           WHERE s.owner=?1 AND s.session=?2
+             AND f.sequence > COALESCE(
+               (SELECT MAX(h.sequence) FROM agent_session_history h
+                JOIN agent_namespaces ns ON ns.id=h.namespace_id
+                WHERE ns.owner=?1 AND ns.session=?2),
+               0
+             )
+         )",
+    )?
+    .query_row(params![owner, session], |r| r.get(0))?)
+}
+
+pub(crate) fn history_incomplete(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(
+           SELECT 1 FROM agent_run_specs s
+           JOIN agent_facts f ON f.run=s.run
+           LEFT JOIN agent_session_history h ON h.sequence=f.sequence
+             AND h.namespace_id=(
+               SELECT ns.id FROM agent_namespaces ns
+               WHERE ns.owner=?1 AND ns.session=?2
+             )
+           WHERE s.owner=?1 AND s.session=?2 AND h.sequence IS NULL
+         )",
+    )?
+    .query_row(params![owner, session], |r| r.get(0))?)
+}
+
+pub(crate) fn history_chain_corrupt(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<bool, StoreError> {
+    let owner_value: RunOwner = serde_json::from_str(owner)?;
+    let mut previous = seed(&owner_value, session)?;
+    let mut statement = c.prepare_cached(
+        "SELECT h.sequence, h.prefix_digest, b.content_sha256,
+                h.fact_id, h.run, f.id, f.run, s.run
+         FROM agent_session_history h
+         JOIN agent_namespaces ns ON ns.id=h.namespace_id
+         LEFT JOIN agent_facts f ON f.sequence=h.sequence
+         LEFT JOIN contents b ON b.id=f.body_content_id
+         LEFT JOIN agent_run_specs s
+           ON s.run=h.run AND s.owner=ns.owner AND s.session=ns.session
+         WHERE ns.owner=?1 AND ns.session=?2
+         ORDER BY h.sequence",
+    )?;
+    let mut rows = statement.query(params![owner, session])?;
+    while let Some(row) = rows.next()? {
+        let sequence = read_u64(row, 0)?;
+        let Some(stored) = decode_prefix_digest_value(row.get_ref(1)?) else {
+            return Ok(true);
+        };
+        let Some(digest) = row.get::<_, Option<String>>(2)? else {
+            return Ok(true);
+        };
+        let stored_fact: Option<String> = row.get(3)?;
+        let stored_run: Option<String> = row.get(4)?;
+        let fact: Option<String> = row.get(5)?;
+        let fact_run: Option<String> = row.get(6)?;
+        let spec_run: Option<String> = row.get(7)?;
+        if stored_fact.is_none()
+            || fact != stored_fact
+            || fact_run != stored_run
+            || spec_run != stored_run
+        {
+            return Ok(true);
+        }
+        if chain(&previous, sequence, &digest)? != stored {
+            return Ok(true);
+        }
+        previous = stored;
+    }
+    Ok(false)
+}
+
+pub(crate) fn history_projection_corrupt(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<bool, StoreError> {
+    let (facts, rows): (i64, i64) = c
+        .prepare_cached(
+            "SELECT
+               (SELECT COUNT(*) FROM agent_run_specs s
+                JOIN agent_facts f ON f.run=s.run
+                WHERE s.owner=?1 AND s.session=?2),
+               (SELECT COUNT(*) FROM agent_session_history h
+                JOIN agent_namespaces ns ON ns.id=h.namespace_id
+                WHERE ns.owner=?1 AND ns.session=?2)",
+        )?
+        .query_row(params![owner, session], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if facts != rows {
+        return Ok(true);
+    }
+    history_chain_corrupt(c, owner, session)
+}
+
+pub(crate) fn repair_history(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+) -> Result<bool, StoreError> {
+    let history = HistoryNamespace {
+        owner: owner.clone(),
+        session: session.to_owned(),
+    };
+    let owner_json = scope_key(&history)?;
+    if !history_missing_tail(c, &owner_json, session)? {
+        return Ok(false);
+    }
+    rebuild(c, &history)?;
+    Ok(true)
+}
+
+pub(crate) fn repair_history_incomplete(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+) -> Result<bool, StoreError> {
+    let history = HistoryNamespace {
+        owner: owner.clone(),
+        session: session.to_owned(),
+    };
+    let owner_json = scope_key(&history)?;
+    if !history_incomplete(c, &owner_json, session)? {
+        return Ok(false);
+    }
+    rebuild(c, &history)?;
+    Ok(true)
+}
+
 pub(super) fn rebuild(
     c: &Connection,
     history: &HistoryNamespace,
