@@ -58,6 +58,7 @@ import { showToast } from '../../state/hostPool';
 import { createTextCopy } from '../../copyText';
 import { motion, spacing, type } from '../../theme/tokens';
 import { Button, glassContentPressStyle, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
+import { messageActions } from './messageActions';
 import { isFinalBody, type ReplyShare } from './replyShare';
 
 function isQuotable(row: HistoryRow) {
@@ -446,13 +447,19 @@ export function ReplyActions(props: {
     else if (id === 'fork' && props.fork && !props.fork.disabled) props.fork.onPress();
     else if (id === 'select-multiple') props.onSelectMessages?.();
   };
+  const voiceOver = messageActions(items, select);
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
       {/* Keep UIKit's context recognizer off the selectable text. */}
       <View style={{ flex: 1 }}>
         <ContextMenu
           trigger={
-            <View style={{ minHeight: spacing.rowMinHeight, justifyContent: 'center' }}>
+            <View
+              accessible
+              accessibilityActions={voiceOver.actions()}
+              onAccessibilityAction={voiceOver.perform}
+              style={{ minHeight: spacing.rowMinHeight, justifyContent: 'center' }}
+            >
               <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
             </View>
           }

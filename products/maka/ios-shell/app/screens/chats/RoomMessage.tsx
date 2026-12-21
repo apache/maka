@@ -40,6 +40,7 @@ import { spacing, type } from '../../theme/tokens';
 import { Button, Icon } from '../../ui';
 import { HistoryAttachments, type OnAttachmentPreview } from './AttachmentStrip';
 import type { MessageDetailsAction } from './ChatQuotes';
+import { messageActions } from './messageActions';
 import { UserMessageBody } from './UserMessageBody';
 
 const oneLine = { numberOfLines: 1, textOverflow: 'ellipsis' as const, minWidth: 0, flexShrink: 1 };
@@ -354,6 +355,7 @@ export function RoomTranscriptItem(
     else react(id);
   };
   const humanText = computed(() => (!sender() ? roomText(props.message.content.text) : ''));
+  const voiceOver = messageActions(menu, select);
   return (
     <View style={{ alignItems: sender() ? 'flex-start' : 'flex-end' }}>
       <If
@@ -384,9 +386,25 @@ export function RoomTranscriptItem(
           >
             <If when={sender()}>
               <RoomAvatar id={sender()!} name={name()} />
-              <Text style={{ ...type.bodyMedium, ...oneLine, color: token('foreground') }}>
-                {name()}
-              </Text>
+            </If>
+            <View
+              accessible
+              accessibilityLabel={name()}
+              accessibilityActions={voiceOver.actions()}
+              onAccessibilityAction={voiceOver.perform}
+              style={
+                sender()
+                  ? { minWidth: 0, flexShrink: 1 }
+                  : { ...target, position: 'absolute', pointerEvents: 'none' }
+              }
+            >
+              <If when={sender()}>
+                <Text style={{ ...type.bodyMedium, ...oneLine, color: token('foreground') }}>
+                  {name()}
+                </Text>
+              </If>
+            </View>
+            <If when={sender()}>
               <View
                 style={{
                   backgroundColor: token('inline-card'),
