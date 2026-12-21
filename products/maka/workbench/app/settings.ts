@@ -664,8 +664,7 @@ export function createModelSettings(
       });
     }
     if (detail.kind !== 'ready') throw rejection({ kind: 'connection_stale' });
-    if (!detail.editing)
-      throw new UiError('Editable connection facts are unavailable. Editing is disabled.');
+    if (!detail.editing) throw new UiError('Could not load this connection for editing.');
     return detail;
   };
   const readCredential = async (detail: Detail) => {
@@ -825,7 +824,7 @@ export function createModelSettings(
         page.set('connections');
         notice.set(
           message(
-            'The change was committed. Its editable snapshot could not be reopened; no further changes can be saved here.',
+            'Changes saved, but the connection could not be reloaded. Reopen it to make further changes.',
           ),
         );
       }
