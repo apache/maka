@@ -99,7 +99,8 @@
     "modality_video": "vídeo",
     "prompt_modality_partial": "Tu modelo actual admite {supported} de forma nativa, pero no {unsupported}.",
     "prompt_modality_text_only": "Tu modelo actual solo admite texto (sin imágenes, audio, vídeo ni PDF nativos).",
-    "worker_wake": "La última ejecución (invocación {invocation}) de la conversación delegada \"{title}\" ({worker}) {outcome, select, completed {finalizó} failed {falló} other {fue detenida}}. Su último mensaje y, si falló, el motivo se adjuntan a continuación cuando estén disponibles. Decide a partir de ellos si informar al usuario o asignar más trabajo; lee la conversación con las herramientas de lectura de conversaciones solo cuando necesites más contexto."
+    "worker_wake": "La última ejecución (invocación {invocation}) de la conversación delegada \"{title}\" ({worker}) {outcome, select, completed {finalizó} failed {falló} other {fue detenida}}. Su último mensaje y, si falló, el motivo se adjuntan a continuación cuando estén disponibles. Decide a partir de ellos si informar al usuario o asignar más trabajo; lee la conversación con las herramientas de lectura de conversaciones solo cuando necesites más contexto.",
+    "room_reply": "Si una Sala te activa, responde allí con SessionSend y el ID del mensaje en replyTo. SendUser va al usuario personal."
   },
   "discovery": {
     "investigation_focused": "Realiza una investigación autorizada centrada en esta dirección:",
@@ -145,6 +146,10 @@
     "pause_automation": "Pausar automatización",
     "resume_automation": "Reanudar automatización",
     "delete_automation": "Eliminar automatización",
+    "list_agent_roles": "Listar roles de agente",
+    "read_agent_role": "Leer rol de agente",
+    "save_agent_role": "Guardar rol de agente",
+    "delete_agent_role": "Eliminar rol de agente",
     "read_session": "Leer sesión",
     "read_file": "Leer archivo",
     "write_file": "Escribir archivo",

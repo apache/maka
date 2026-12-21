@@ -90,6 +90,7 @@ export interface StageViewProps<Params = unknown, Element = unknown> {
   readonly runtime: UiRuntime<Element>;
   readonly sessionId: string | null;
   readonly workspaceDirectory: () => string | undefined;
+  readonly workspaceAvailable?: () => boolean;
   readonly tabKey: string;
   readonly params: () => Params;
   readonly active: () => boolean;
@@ -101,6 +102,7 @@ export interface StageViewProps<Params = unknown, Element = unknown> {
 export interface StageSearchContext {
   readonly sessionId: string | null;
   readonly workspaceDirectory?: string;
+  readonly workspaceAvailable?: boolean;
 }
 
 export interface UiStageImplementation<Params = unknown, Element = unknown> {

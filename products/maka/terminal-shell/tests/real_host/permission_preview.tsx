@@ -44,6 +44,7 @@ const selectMode = (next: Mode) => {
 };
 const clientFor = (current: Mode): ComputerPermissionClient => {
   let cancelled = false;
+  let failOnce = current === 'local';
   const status = () => ({
     outcome: cancelled
       ? ({ kind: 'closure', reason: 'producer_cancelled', committedAt: 1 } as const)
@@ -61,6 +62,11 @@ const clientFor = (current: Mode): ComputerPermissionClient => {
         ? ['accessibility', 'screen_recording', 'reveal_application']
         : [],
     request: async (grant) => {
+      if (failOnce) {
+        failOnce = false;
+        result.set('Permission request failed');
+        throw new Error('The permission prompt could not open.');
+      }
       result.set('Prompted ' + grant);
       return status();
     },

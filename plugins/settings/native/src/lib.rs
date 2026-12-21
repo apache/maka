@@ -23,6 +23,7 @@ pub(crate) mod channels;
 mod connections;
 pub mod contract;
 mod credential;
+pub mod dictation;
 pub mod network;
 pub mod preferences;
 mod service;

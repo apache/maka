@@ -719,3 +719,114 @@ async fn peer_stream_reaches_ingress_while_activity_writer_is_locked() {
     .await
     .expect("locked-writer admission test timed out");
 }
+
+#[tokio::test]
+async fn relay_and_server_up_enable_quic_by_default_with_https_and_respect_no_quic() {
+    timeout(Duration::from_secs(60), async {
+        let sandbox = host::Sandbox::new().await.unwrap();
+        let executable = crate::maka_executable();
+        let command = || host::command_for(&executable, &sandbox.home, &sandbox.workspace);
+
+        let mut relay_default = command();
+        relay_default.args([
+            "relay",
+            "--https",
+            "127.0.0.1:0",
+            "--self-signed",
+            "--tls-san",
+            "127.0.0.1",
+        ]);
+        let (relay_default, ready_default) = spawn_ready(relay_default, Stdio::inherit()).await;
+        let quic_addr: std::net::SocketAddr = ready_default["quicAddr"]
+            .as_str()
+            .expect("maka relay --https must bind QUIC by default")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            quic_addr.ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
+        assert_ne!(quic_addr.port(), 0);
+        drop(relay_default);
+
+        let mut relay_disabled = command();
+        relay_disabled.args([
+            "relay",
+            "--https",
+            "127.0.0.1:0",
+            "--no-quic",
+            "--self-signed",
+            "--tls-san",
+            "127.0.0.1",
+        ]);
+        let (relay_disabled, ready_disabled) = spawn_ready(relay_disabled, Stdio::inherit()).await;
+        assert!(
+            ready_disabled["quicAddr"].is_null(),
+            "maka relay --no-quic must disable QUIC: {ready_disabled}"
+        );
+        drop(relay_disabled);
+
+        let mut server_default = command();
+        server_default
+            .args([
+                "server",
+                "up",
+                "--https",
+                "127.0.0.1:0",
+                "--api-https",
+                "127.0.0.1:0",
+                "--self-signed",
+                "--tls-san",
+                "127.0.0.1",
+                "--state-dir",
+            ])
+            .arg(sandbox.directory.path().join("server-default"));
+        let (server_default, ready_server_default) =
+            spawn_ready(server_default, Stdio::inherit()).await;
+        let server_quic_addr: std::net::SocketAddr = ready_server_default["quicAddr"]
+            .as_str()
+            .expect("maka server up --https must bind QUIC by default")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            server_quic_addr.ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
+        assert_ne!(server_quic_addr.port(), 0);
+        assert_eq!(
+            ready_server_default["relayUrls"][0]["quicPort"].as_u64(),
+            Some(u64::from(server_quic_addr.port()))
+        );
+        drop(server_default);
+
+        let mut server_disabled = command();
+        server_disabled
+            .args([
+                "server",
+                "up",
+                "--https",
+                "127.0.0.1:0",
+                "--api-https",
+                "127.0.0.1:0",
+                "--no-quic",
+                "--self-signed",
+                "--tls-san",
+                "127.0.0.1",
+                "--state-dir",
+            ])
+            .arg(sandbox.directory.path().join("server-disabled"));
+        let (server_disabled, ready_server_disabled) =
+            spawn_ready(server_disabled, Stdio::inherit()).await;
+        assert!(
+            ready_server_disabled["quicAddr"].is_null(),
+            "maka server up --no-quic must disable QUIC: {ready_server_disabled}"
+        );
+        assert!(
+            ready_server_disabled["relayUrls"][0]["quicPort"].is_null(),
+            "maka server up --no-quic must omit relayUrls[0].quicPort: {ready_server_disabled}"
+        );
+        drop(server_disabled);
+    })
+    .await
+    .expect("default QUIC CLI test timed out");
+}

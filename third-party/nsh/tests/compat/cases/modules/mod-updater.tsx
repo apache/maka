@@ -34,6 +34,11 @@ function App() {
   const prompt = signal("pending");
   const extension = signal("pending");
   const extensionDownload = signal("pending");
+  // The compat runtime has no updater feature. With no installable
+  // update, both install modes still report that they are unavailable.
+  function failure(error: Error & { code?: string }) {
+    return `${error.name} ${error.code}`;
+  }
   const running = runningPackage();
   const shell = shellInfo();
   checkForUpdate({ channel: "beta" }).then(
@@ -54,11 +59,11 @@ function App() {
   );
   restartToPackage().then(
     () => restart.set("resolved"),
-    () => restart.set("rejected"),
+    (error) => restart.set(failure(error)),
   );
   installOnQuit().then(
     () => onQuit.set("resolved"),
-    () => onQuit.set("rejected"),
+    (error) => onQuit.set(failure(error)),
   );
   downloadUpdate(() => {}).then(
     () => downloadApp.set("resolved"),
@@ -66,7 +71,7 @@ function App() {
   );
   installAndRestart().then(
     () => installApp.set("resolved"),
-    () => installApp.set("rejected"),
+    (error) => installApp.set(failure(error)),
   );
   checkForExtension("com.example.tools", { url: "https://updates.example/tools/latest.json" }).then(
     (found) => extension.set(found === null ? "null" : `build ${found.build}`),

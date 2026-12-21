@@ -14,8 +14,10 @@ mod details;
 mod edit_cost;
 mod extensions;
 mod layout_hits;
+mod link_clicks;
 mod marks_clipboard_history;
 mod node_view_presses;
+mod outer_scroll;
 mod selection;
 mod sizing;
 mod structure;
@@ -304,6 +306,10 @@ fn sink_text(app: &mut Headless, text: &str) {
             },
         );
     }
+    // Until the engine ran all of them: on a busy machine the events take
+    // longer than the wait below, and a step the test takes next from its
+    // own thread (`EditorSession::dispatch`) would land between them.
+    app.settle();
     app.wait(Duration::from_millis(50)).unwrap();
 }
 

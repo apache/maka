@@ -47,12 +47,22 @@ pub(super) fn native(
     state: maka_agent_state::Store,
     helper: PathBuf,
     router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
+    rooms: Arc<maka_cli::room_protocol::GuestRooms>,
 ) -> Result<NativeRegistry, HostError> {
     let mut native = NativeRegistry::default();
     if let Some(router) = router {
         native.set_root_router(router);
     }
-    maka_product_native::provide(&mut native, catalog, state, helper)?;
+    maka_product_native::provide_with_resources(
+        &mut native,
+        catalog,
+        state,
+        helper,
+        maka_agent_native::Resources {
+            rooms: Some(rooms),
+            ..Default::default()
+        },
+    )?;
     Ok(native)
 }
 pub(super) async fn run(args: Serve) -> Result<(), HostError> {
@@ -85,6 +95,10 @@ pub(super) async fn run(args: Serve) -> Result<(), HostError> {
             return Err(error);
         }
     };
+    let rooms = Arc::new(maka_cli::room_protocol::GuestRooms::new(
+        store.data_writer()?,
+        store.owned_root()?.canonical_path().into(),
+    ));
     let opened = async {
         let data = store.data_writer()?;
         let state =
@@ -98,6 +112,7 @@ pub(super) async fn run(args: Serve) -> Result<(), HostError> {
                     state,
                     std::env::current_exe()?,
                     Some(router.clone()),
+                    rooms.clone(),
                 )?,
                 Some(maka_host_js::factory(Default::default())),
                 Configuration::PublicHost {
@@ -115,7 +130,12 @@ pub(super) async fn run(args: Serve) -> Result<(), HostError> {
     }
     .await;
     let host = match opened {
-        Ok(host) => super::ProductHost::admitted(host, store, catalog),
+        Ok(host) => {
+            rooms.set_host(&host);
+            let mut product = super::ProductHost::admitted(host, store, catalog);
+            product.rooms = Some(rooms);
+            product
+        }
         Err(error) => {
             let cleanup = catalog.shutdown().await;
             store.drain().await;

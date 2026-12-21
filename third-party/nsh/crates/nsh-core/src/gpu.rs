@@ -46,3 +46,58 @@ impl fmt::Debug for GpuSource {
         f.write_str("GpuSource")
     }
 }
+
+/// The web backend's GPU views (`wasm32`): no render thread, so they run on
+/// the page's main thread through a runtime `nsh-gpu` installs
+/// ([`web::install`]) the first time the app makes a renderer source. An app
+/// without GPU renderers never installs one, so its module links no wgpu;
+/// the web backend then draws nothing of a GPU view's own, as before.
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+pub mod web {
+    use std::{cell::Cell, sync::Arc};
+
+    use super::GpuSource;
+    use crate::{JsonValue, NodeId};
+
+    /// Where a GPU view's events go: its `onNativeEvent` listeners.
+    pub type EventSink = Box<dyn Fn(NodeId, Arc<str>, JsonValue)>;
+
+    /// The GPU views of the page (runtime internal: `nsh-gpu` implements
+    /// it, the web backend feeds it what the core mounts).
+    pub trait WebGpuViews {
+        /// Drops the stopped app's views before another app reuses their ids.
+        fn clear(&self);
+        /// View `id`'s renderer (`None`: removed).
+        fn set(&self, id: NodeId, source: Option<GpuSource>);
+        /// Props set (`None`: removed) before its next frame.
+        fn set_props(&self, id: NodeId, props: &[(Arc<str>, Option<JsonValue>)]);
+        /// Prop `name`, bound to an animated value, moved to `value`.
+        fn set_animated(&self, id: NodeId, name: &str, value: crate::animation::AnimatedPropValue);
+        /// The page's canvas of view `id` is `width` × `height` device
+        /// pixels at `scale` pixels per point.
+        fn set_size(&self, id: NodeId, width: u32, height: u32, scale: f32);
+        /// Whether view `id` is out of sight (its frames wait).
+        fn set_hidden(&self, id: NodeId, hidden: bool);
+        /// Where the views' events go.
+        fn set_event_sink(&self, sink: EventSink);
+    }
+
+    crate::pooled_thread_local! {
+        static RUNTIME: Cell<Option<&'static dyn WebGpuViews>> = const { Cell::new(None) };
+    }
+
+    /// Installs the runtime (once; later calls are ignored).
+    pub fn install(runtime: &'static dyn WebGpuViews) {
+        RUNTIME.with(|r| {
+            if r.get().is_none() {
+                r.set(Some(runtime));
+            }
+        });
+    }
+
+    /// The runtime, when the app makes GPU renderers.
+    pub fn runtime() -> Option<&'static dyn WebGpuViews> {
+        RUNTIME.with(Cell::get)
+    }
+}

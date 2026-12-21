@@ -99,7 +99,8 @@
     "modality_video": "video",
     "prompt_modality_partial": "Your current model natively accepts {supported}, not {unsupported}.",
     "prompt_modality_text_only": "Your current model accepts text only (no native images, audio, video, or PDF).",
-    "worker_wake": "The conversation you delegated to, \"{title}\" ({worker}), {outcome, select, completed {finished} failed {failed} other {was stopped}} its latest run (invocation {invocation}). Its last message and, if it failed, the reason are attached below when present. Decide from them whether to tell the user or hand out more work; read the conversation with the conversation read tools only when you need more."
+    "worker_wake": "The conversation you delegated to, \"{title}\" ({worker}), {outcome, select, completed {finished} failed {failed} other {was stopped}} its latest run (invocation {invocation}). Its last message and, if it failed, the reason are attached below when present. Decide from them whether to tell the user or hand out more work; read the conversation with the conversation read tools only when you need more.",
+    "room_reply": "When a Room wakes you, reply directly to that Room using SessionSend with replyTo set to the triggering message ID. SendUser goes to your personal user."
   },
   "discovery": {
     "investigation_focused": "Perform one authorized investigation focused on this direction:",
@@ -145,6 +146,10 @@
     "pause_automation": "Pause automation",
     "resume_automation": "Resume automation",
     "delete_automation": "Delete automation",
+    "list_agent_roles": "List agent roles",
+    "read_agent_role": "Read agent role",
+    "save_agent_role": "Save agent role",
+    "delete_agent_role": "Delete agent role",
     "read_session": "Read session",
     "read_file": "Read file",
     "write_file": "Write file",

@@ -381,6 +381,7 @@ impl Handler for Settings {
                 }
                 "connection" => super::connections::detail(&store, input).await,
                 "dictationConnections" => super::connections::dictation_connections(&store).await,
+                "dictationStatus" => super::connections::dictation_status(&store, input).await,
                 "transcribeDictation" => {
                     let request = serde_json::from_value(input).map_err(|_| "Invalid recording")?;
                     tokio::select! {

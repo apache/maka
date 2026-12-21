@@ -19,6 +19,7 @@ base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+zstd.workspace = true
 
 # Signing keys are made by the CLI; WebAssembly only verifies packages.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

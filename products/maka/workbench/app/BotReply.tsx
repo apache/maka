@@ -28,6 +28,7 @@ import {
   untracked,
   View,
   type JSX,
+  type ViewRef,
 } from 'nsh';
 import { ContextMenu, MenuItem } from 'nsh/base';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
@@ -41,7 +42,12 @@ import {
   type BotChoiceDismissHandler,
   type BotChoiceSubmitHandler,
 } from './BotChoiceCard';
-import { formatBotMessagePlainText } from './botChoicesCore';
+import {
+  botChoiceItemKey,
+  formatBotMessagePlainText,
+  resolveBotChoiceNavPosition,
+  type BotOpenChoiceLike,
+} from './botChoicesCore';
 import { ThemeCard } from './ThemeCard';
 import { botPartPrefix } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
@@ -73,18 +79,27 @@ import type { SideMark } from './sideQuestions';
 import {
   Button,
   C,
+  DISCLOSURE_GAP,
+  DISCLOSURE_LEADING_SLOT,
   IconButton,
   captionTextStyle,
   chatBodyTextStyle,
+  controlStyle,
+  disclosureInset,
   durations,
   easeOut,
   floatingStyle,
+  interactiveTransition,
   isTouchIdiom,
   layered,
   menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
+  quietActiveStyle,
+  quietFocusStyle,
+  quietHoverStyle,
   radius,
+  singleLineText,
   textTooltip,
 } from './ui';
 
@@ -99,7 +114,11 @@ export function BotReply(props: {
   userScroll(): void;
   quote?(message: BotTranscriptMessage, text: string): boolean | void;
   comment?(message: BotTranscriptMessage, text: string): boolean | void;
-  askBeside?(message: BotTranscriptMessage, text: string | null): boolean | void;
+  askBeside?(
+    message: BotTranscriptMessage,
+    text: string | null,
+    anchorTop?: number,
+  ): boolean | void;
   sideMarks?(message: BotTranscriptMessage): readonly SideMark[];
   openSide?(sessionId: string): void;
   replyNotes?(marked: () => ReadonlySet<string>): JSX.Element;
@@ -114,6 +133,10 @@ export function BotReply(props: {
   openAttachment?(attachment: AttachmentFilePreview): void;
   onSubmitChoice?: BotChoiceSubmitHandler;
   onDismissChoice?: BotChoiceDismissHandler;
+  openChoices?: () => readonly BotOpenChoiceLike[];
+  highlightedChoiceKey?: () => string | null;
+  onNavigateChoice?: (target: BotOpenChoiceLike) => void;
+  registerChoiceCardRef?: (key: string, node: ViewRef | null, previous?: ViewRef | null) => void;
 }) {
   const marked = signal<ReadonlySet<string>>(new Set());
   const segmentMatches = new Map<string, readonly string[]>();
@@ -224,10 +247,14 @@ export function BotReply(props: {
             if (!props.comment || !selected?.trim()) return;
             if (props.comment(message(), selected) !== false) selection.clear();
           };
-          const runAskBeside = (selected: string | null) => {
+          const runAskBeside = (
+            selected: string | null,
+            pageBounds?: { origin: { y: number } },
+          ) => {
             if (!props.askBeside) return;
             const passage = selected?.trim() ? selected! : null;
-            if (props.askBeside(message(), passage) !== false) selection.clear();
+            if (props.askBeside(message(), passage, pageBounds?.origin.y) !== false)
+              selection.clear();
           };
           const quotePress = selection.bindPress(runQuote);
           const askPress = selection.bindPress(runAskBeside);
@@ -452,7 +479,9 @@ export function BotReply(props: {
                               <If when={!!props.askBeside}>
                                 <MenuItem
                                   accessibilityLabel={askLabel()}
-                                  onSelect={() => runAskBeside(selection.current())}
+                                  onSelect={() =>
+                                    runAskBeside(selection.current(), selection.currentPageBounds())
+                                  }
                                   style={{ ...menuRowStyle(), minWidth: 160 }}
                                   hoverStyle={menuRowHoverStyle()}
                                   focusStyle={menuRowHoverStyle()}
@@ -538,13 +567,41 @@ export function BotReply(props: {
                   />
                 </If>
                 <If when={Boolean(message().choices)}>
-                  <BotChoiceCard
-                    sessionId={props.sessionId}
-                    sequence={message().sequence}
-                    choices={() => message().choices!}
-                    onSubmit={props.onSubmitChoice}
-                    onDismiss={props.onDismissChoice}
-                  />
+                  {() => {
+                    const cardKey = () =>
+                      botChoiceItemKey(message().sequence, message().choices!.id);
+                    return (
+                      <BotChoiceCard
+                        sessionId={props.sessionId}
+                        sequence={message().sequence}
+                        choices={() => message().choices!}
+                        onSubmit={props.onSubmitChoice}
+                        onDismiss={props.onDismissChoice}
+                        navigation={
+                          props.openChoices
+                            ? () =>
+                                resolveBotChoiceNavPosition(
+                                  props.openChoices!(),
+                                  message().sequence,
+                                  message().choices!.id,
+                                )
+                            : undefined
+                        }
+                        onNavigateChoice={props.onNavigateChoice}
+                        highlighted={
+                          props.highlightedChoiceKey
+                            ? () => props.highlightedChoiceKey!() === cardKey()
+                            : undefined
+                        }
+                        cardRef={
+                          props.registerChoiceCardRef
+                            ? (node, previous) =>
+                                props.registerChoiceCardRef!(cardKey(), node, previous)
+                            : undefined
+                        }
+                      />
+                    );
+                  }}
                 </If>
                 <If when={!!message().discovery && !!props.openInvestigation}>
                   <Button
@@ -655,7 +712,9 @@ export function BotReply(props: {
                       : undefined
                   }
                   onAsk={
-                    props.askBeside ? (passage) => props.askBeside?.(message(), passage) : undefined
+                    props.askBeside
+                      ? (passage, anchorTop) => props.askBeside?.(message(), passage, anchorTop)
+                      : undefined
                   }
                 />
               </If>
@@ -690,27 +749,57 @@ export function BotReply(props: {
       </Each>
       <If when={props.replyNotes !== undefined && !props.metrics}>{props.replyNotes?.(marked)}</If>
       <If when={props.worker?.exists() && !props.messages().some((message) => !!message.discovery)}>
-        <Button
-          accessibilityLabel={recordLabel()}
+        <View
           style={{
             flexDirection: 'row',
             alignItems: 'center',
-            gap: 6,
-            alignSelf: 'flex-start',
-            maxWidth: '100%',
+            minWidth: 0,
+            marginHorizontal: platform.idiom === 'terminal' ? 0 : -8,
           }}
-          onPress={() => props.worker?.open()}
         >
-          <Icon name="split" color={C.accentText} />
-          <Text
-            style={[
-              { ...captionTextStyle, color: C.accentText, flexShrink: 1 },
-              { numberOfLines: 1 },
-            ]}
+          <Button
+            accessibilityLabel={recordLabel()}
+            style={{
+              ...controlStyle(),
+              ...interactiveTransition(),
+              paddingHorizontal: disclosureInset(0),
+              flex: 1,
+              minWidth: 0,
+              flexDirection: 'row',
+              justifyContent: 'flex-start',
+              alignItems: 'center',
+              gap: DISCLOSURE_GAP,
+            }}
+            hoverStyle={quietHoverStyle()}
+            activeStyle={quietActiveStyle()}
+            focusStyle={quietFocusStyle()}
+            onPress={() => props.worker?.open()}
           >
-            {recordLabel()}
-          </Text>
-        </Button>
+            <View
+              style={
+                platform.idiom === 'terminal'
+                  ? { flexShrink: 0 }
+                  : {
+                      width: DISCLOSURE_LEADING_SLOT,
+                      height: DISCLOSURE_LEADING_SLOT,
+                      flexShrink: 0,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }
+              }
+            >
+              <Icon name="split" color={C.accentText} />
+            </View>
+            <Text
+              style={[
+                { ...captionTextStyle, color: C.accentText, flex: 1, minWidth: 0 },
+                singleLineText,
+              ]}
+            >
+              {recordLabel()}
+            </Text>
+          </Button>
+        </View>
       </If>
     </View>
   );

@@ -41,6 +41,12 @@ pub(super) struct ProbeFingerprint {
     pub config_digest: String,
 }
 
+impl ProbeFingerprint {
+    pub(super) fn same_config(&self, other: &Self) -> bool {
+        self.runtime == other.runtime && self.config_digest == other.config_digest
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PersistedEntry {
@@ -122,7 +128,7 @@ impl ProbeCache {
             .file
             .catalog
             .iter()
-            .find(|entry| &entry.fingerprint == fingerprint)
+            .find(|entry| entry.fingerprint.same_config(fingerprint))
             .map(|entry| entry.snapshot.clone())
     }
 
@@ -287,10 +293,7 @@ async fn script_entrypoint_fingerprint(
 }
 
 fn upsert_entry(entries: &mut Vec<PersistedEntry>, entry: PersistedEntry) {
-    entries.retain(|existing| {
-        !(existing.fingerprint.runtime == entry.fingerprint.runtime
-            && existing.fingerprint.config_digest == entry.fingerprint.config_digest)
-    });
+    entries.retain(|existing| !existing.fingerprint.same_config(&entry.fingerprint));
     entries.push(entry);
 }
 
@@ -551,6 +554,15 @@ mod tests {
             same_root.get_catalog(&fp).await.unwrap()["models"]["models"][0]["id"],
             "m1"
         );
+
+        let mut upgraded = test_fingerprint("antigravity", 200);
+        upgraded.binary_size += 1;
+        assert_eq!(
+            same_root.get_catalog(&upgraded).await.unwrap()["models"]["models"][0]["id"],
+            "m1"
+        );
+        upgraded.config_digest = "b".repeat(64);
+        assert!(same_root.get_catalog(&upgraded).await.is_none());
 
         let other_root = ProbeCache::new(dir.path().to_path_buf(), "root-2".into());
         assert!(other_root.get_catalog(&fp).await.is_none());

@@ -88,6 +88,7 @@ fn standard(
                     )
                 },
             );
+            let directory = Path::new(id.configuration_directory()).join("skills");
             CapturedSource {
                 metadata: Source {
                     id: id.reference().replace(':', "-"),
@@ -96,10 +97,13 @@ fn standard(
                         if project.is_some() { "Project" } else { "User" },
                         id.directory()
                     ),
-                    path: path.join(id.directory()).to_string_lossy().into_owned(),
+                    path: display_path(path)
+                        .join(&directory)
+                        .to_string_lossy()
+                        .into_owned(),
                 },
                 root: root.clone(),
-                directory: id.directory().into(),
+                directory,
                 prefix,
                 location: Some(id),
                 handle: Some(handle.clone()),
@@ -217,7 +221,8 @@ impl Library {
                         .map_err(|_| "skills_workspace_unavailable")?,
                     )
                 } else {
-                    if path.starts_with(&library.private) || path.starts_with(&library.control) {
+                    if path_within(&path, &library.private) || path_within(&path, &library.control)
+                    {
                         return Err("skills_workspace_unavailable".into());
                     }
                     if library.home.as_ref().is_some_and(|(home_path, home_obs)| {

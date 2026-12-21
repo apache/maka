@@ -37,9 +37,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll, Waker},
 };
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+use tokio::io::{
+    AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf,
+};
 use uuid::Uuid;
 
 pub trait ChannelIo: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static {}
@@ -331,6 +335,25 @@ impl Client {
     }
     pub fn ui_imports(&self) -> Option<&BTreeMap<String, Vec<String>>> {
         self.connected.ui.as_ref().map(|ui| &ui.imports)
+    }
+    pub fn is_ready(&mut self) -> bool {
+        if self.phase != Phase::Ready {
+            return false;
+        }
+        // A healthy idle anchor never receives unsolicited bytes; buffered data,
+        // EOF, or I/O error means the Host closed or revoked this session.
+        if !self.anchor.inner.buffer().is_empty() {
+            self.phase = Phase::Lost;
+            return false;
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        match Pin::new(&mut self.anchor.inner).poll_fill_buf(&mut cx) {
+            Poll::Pending => true,
+            Poll::Ready(Ok(_)) | Poll::Ready(Err(_)) => {
+                self.phase = Phase::Lost;
+                false
+            }
+        }
     }
     /// Capture the declared services of one UI instance without changing this session.
     /// The original session owns the returned session's admission and cleanup.

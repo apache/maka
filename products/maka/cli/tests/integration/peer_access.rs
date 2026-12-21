@@ -27,6 +27,7 @@ use maka_event_log::{
     root::{ROOT_MARKER, RootNamespaces, RootOwner},
     root_store::RootStore,
 };
+use maka_host_runtime::application::host::remote_access::PathSource;
 use maka_host_runtime::{
     application::{
         host::{
@@ -96,6 +97,10 @@ pub(super) async fn open_host(sandbox: &fixture::Sandbox) -> Arc<Host> {
             .await
             .unwrap(),
     );
+    open_stored_host(store).await
+}
+
+pub(super) async fn open_stored_host(store: Arc<RootStore>) -> Arc<Host> {
     let package = |id: &str, host: Value| {
         Package::new(BTreeMap::from([(
             "maka.extension.json".into(),
@@ -244,7 +249,7 @@ async fn host_access_invite_redeems_over_the_running_hosts_advertised_relay() {
             ..route.clone()
         };
         assert!(
-            host.set_native_relays(vec![invalid])
+            host.set_native_relays(PathSource::ManualPublic, vec![invalid])
                 .unwrap_err()
                 .contains("requires https://")
         );
@@ -255,7 +260,8 @@ async fn host_access_invite_redeems_over_the_running_hosts_advertised_relay() {
             .await
             .unwrap();
         endpoint.online().await;
-        host.set_native_relays(vec![route]).unwrap();
+        host.set_native_relays(PathSource::ManualPublic, vec![route])
+            .unwrap();
 
         let now = u64::try_from(
             SystemTime::now()

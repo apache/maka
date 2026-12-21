@@ -160,8 +160,7 @@ pub(super) fn validate_control(
             })?;
             let surface: maka_agent_facts::composition::CompositionSurface =
                 owned(c, view.run, &request.composition.surface)?;
-            if transport.fallback
-                != maka_agent_facts::model::retry_transport::FallbackAvailability::WarmIdlePrimary
+            if !transport.fallback.can_fallback()
                 || transport.adapter.kind != SourceKind::ModelAdapter
                 || !surface
                     .sources
@@ -176,6 +175,7 @@ pub(super) fn validate_control(
             validate_transport_fallback_failure(
                 &failure.failure,
                 original.recovery.as_ref(),
+                transport.fallback,
                 view.retries,
                 view.spec.budget.retries,
             )?;
@@ -421,9 +421,13 @@ pub(super) fn validate_source_failure(
 fn validate_transport_fallback_failure(
     failure: &maka_agent_facts::model::error::ModelError,
     recovery: Option<&AttemptRecovery>,
+    fallback: maka_agent_facts::model::retry_transport::FallbackAvailability,
     retries: u32,
     budget_retries: u32,
 ) -> Result<(), StoreError> {
+    if !fallback.can_fallback() {
+        return Err(invalid("transport fallback is unavailable"));
+    }
     let maka_agent_facts::model::error::ModelError::Provider(provider) = failure else {
         return Err(invalid(
             "transport fallback lacks its original retryable provider failure",
@@ -434,9 +438,11 @@ fn validate_transport_fallback_failure(
             "transport fallback lacks its original retryable provider failure",
         ));
     }
-    if !provider.reason().is_immediate_transport_failure() && retries < budget_retries {
+    let immediate_allowed =
+        provider.reason().is_immediate_transport_failure() && fallback.allows_immediate_fallback();
+    if !immediate_allowed && retries < budget_retries {
         return Err(invalid(
-            "transport fallback requires exhausted original Primary retry budget for non-transport failures",
+            "transport fallback requires exhausted original Primary retry budget when immediate transport fallback is unavailable",
         ));
     }
     Ok(())
@@ -447,7 +453,10 @@ mod tests {
     use super::validate_transport_fallback_failure;
     use maka_agent_facts::{
         durable::{AttemptRecovery as Rec, ContentRef},
-        model::error::{ModelError, ProviderFailure, ProviderFailureReason as Reason},
+        model::{
+            error::{ModelError, ProviderFailure, ProviderFailureReason as Reason},
+            retry_transport::FallbackAvailability as FA,
+        },
     };
 
     fn err(reason: Reason, replay: bool, retained: bool) -> ModelError {
@@ -467,21 +476,58 @@ mod tests {
         };
         let frozen = Rec::FrozenRetrySafe { not_before: None };
         let hist = Rec::ContinueFromHistory { not_before: None };
-        let ok = |f: &ModelError, r: Option<&Rec>, n: u32| {
-            validate_transport_fallback_failure(f, r, n, 9).is_ok()
+        let ok = |f: &ModelError, r: Option<&Rec>, fa: FA, n: u32, budget: u32| {
+            validate_transport_fallback_failure(f, r, fa, n, budget).is_ok()
         };
 
         let trunc_ret = err(Reason::StreamTruncated, false, true);
         let trunc = err(Reason::StreamTruncated, false, false);
         let rl = err(Reason::RateLimit, true, false);
-        assert!(ok(&trunc_ret, Some(&pfx), 0));
-        assert!(!ok(&trunc, Some(&pfx), 0));
-        assert!(ok(&trunc, Some(&hist), 0));
-        assert!(ok(&err(Reason::TimedOut, true, false), Some(&frozen), 0));
-        assert!(!ok(&err(Reason::Network, false, false), Some(&frozen), 0));
-        assert!(!ok(&rl, Some(&frozen), 0));
-        assert!(ok(&rl, Some(&frozen), 9));
-        assert!(!ok(&trunc_ret, None, 0));
-        assert!(!ok(&ModelError::TimedOut, Some(&frozen), 9));
+        assert!(ok(&trunc_ret, Some(&pfx), FA::WarmIdlePrimary, 0, 9));
+        assert!(!ok(&trunc, Some(&pfx), FA::WarmIdlePrimary, 0, 9));
+        assert!(ok(&trunc, Some(&hist), FA::WarmIdlePrimary, 0, 9));
+        assert!(ok(
+            &err(Reason::TimedOut, true, false),
+            Some(&frozen),
+            FA::WarmIdlePrimary,
+            0,
+            9
+        ));
+        assert!(!ok(
+            &err(Reason::Network, false, false),
+            Some(&frozen),
+            FA::WarmIdlePrimary,
+            0,
+            9
+        ));
+        assert!(!ok(&rl, Some(&frozen), FA::WarmIdlePrimary, 0, 9));
+        assert!(ok(&rl, Some(&frozen), FA::WarmIdlePrimary, 9, 9));
+        assert!(!ok(&trunc_ret, None, FA::WarmIdlePrimary, 0, 9));
+        assert!(!ok(
+            &ModelError::TimedOut,
+            Some(&frozen),
+            FA::WarmIdlePrimary,
+            9,
+            9
+        ));
+
+        // DeferredImmediatePrimary blocks early fallback while budget remains,
+        // but permits fallback once Primary retries are exhausted (including budget == 0).
+        assert!(!ok(
+            &trunc_ret,
+            Some(&pfx),
+            FA::DeferredImmediatePrimary,
+            0,
+            9
+        ));
+        assert!(ok(
+            &trunc_ret,
+            Some(&pfx),
+            FA::DeferredImmediatePrimary,
+            0,
+            0
+        ));
+        assert!(ok(&rl, Some(&frozen), FA::DeferredImmediatePrimary, 9, 9));
+        assert!(!ok(&rl, Some(&frozen), FA::Unavailable, 9, 9));
     }
 }

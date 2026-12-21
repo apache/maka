@@ -201,29 +201,7 @@ impl Access {
             && matches!(floor, Sandbox::Disabled);
         let destination_copy = destination.clone();
         let allowed = tokio::task::spawn_blocking(move || {
-            let requested = std::path::PathBuf::from(&workspace.path);
-            let (path, _directory, identity) =
-                maka_fs_tools::directory::capture_directory(&requested)
-                    .map_err(|_| Error::Denied)?;
-            if maka_fs_tools::workspace::project::host_path(&path).map_err(|_| Error::Denied)?
-                != workspace.path
-            {
-                return Err(Error::Denied);
-            }
-            if let Some(binding) = &workspace.worktree
-                && binding.directory() != requested.as_path()
-            {
-                return Err(Error::Denied);
-            }
-            let (_, policy) =
-                maka_fs_tools::workspace::permissions::resolve(maka_sandbox::Mode::ReadOnly, &path)
-                    .map_err(|_| Error::Denied)?;
-            maka_fs_tools::directory::open(&path, &identity).map_err(|_| Error::Denied)?;
-            let metadata = match policy.intersect(&floor).map_err(|_| Error::Denied)? {
-                Sandbox::Managed { network, .. } | Sandbox::External { network } => network,
-                Sandbox::Disabled => Network::Allowed,
-            };
-            Ok::<_, Error>(ceiling.intersect(&metadata).allows(&destination_copy))
+            resolve_workspace_network(&workspace, &floor, &ceiling, &destination_copy)
         })
         .await
         .map_err(|_| Error::Denied)??;
@@ -518,9 +496,81 @@ impl Authority for CredentialCheck {
     }
 }
 
+fn resolve_workspace_network(
+    workspace: &maka_agent_api::contract::Workspace,
+    floor: &Sandbox,
+    ceiling: &Network,
+    destination: &Destination,
+) -> Result<bool, Error> {
+    let requested = std::path::PathBuf::from(&workspace.path);
+    let (path, _directory, identity) =
+        maka_fs_tools::directory::capture_directory(&requested).map_err(|_| Error::Denied)?;
+    if maka_fs_tools::workspace::project::host_path(&path).map_err(|_| Error::Denied)?
+        != workspace.path
+    {
+        return Err(Error::Denied);
+    }
+    if let Some(binding) = &workspace.worktree
+        && binding.directory() != requested.as_path()
+    {
+        return Err(Error::Denied);
+    }
+    // `capture_directory` returns a canonical path (`\\?\...` on Windows); project
+    // it to policy spelling before compiling sandbox rules, while keeping `path`
+    // for the identity-checked reopen below.
+    let policy_root = maka_sandbox::policy_path_from_resolved(&path).map_err(|_| Error::Denied)?;
+    let (_, policy) =
+        maka_fs_tools::workspace::permissions::resolve(maka_sandbox::Mode::ReadOnly, &policy_root)
+            .map_err(|_| Error::Denied)?;
+    maka_fs_tools::directory::open(&path, &identity).map_err(|_| Error::Denied)?;
+    let metadata = match policy.intersect(floor).map_err(|_| Error::Denied)? {
+        Sandbox::Managed { network, .. } | Sandbox::External { network } => network,
+        Sandbox::Disabled => Network::Allowed,
+    };
+    Ok(ceiling.intersect(&metadata).allows(destination))
+}
+
 fn floor_network(floor: &Sandbox) -> Network {
     match floor {
         Sandbox::Disabled => Network::Allowed,
         Sandbox::Managed { network, .. } | Sandbox::External { network } => network.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolve_workspace_network_accepts_canonical_host_workspace_path() {
+        let dir = std::env::temp_dir().join(format!("maka-web-net-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let guard = TempDir(dir.clone());
+        let (canonical, _, _) = maka_fs_tools::directory::capture_directory(&guard.0).unwrap();
+        let host_path = maka_fs_tools::workspace::project::host_path(&canonical).unwrap();
+        let workspace = maka_agent_api::contract::Workspace {
+            path: host_path.to_owned(),
+            worktree: None,
+            project_id: None,
+        };
+        let destination = Destination::new("example.com", 443).unwrap();
+        assert!(
+            resolve_workspace_network(
+                &workspace,
+                &Sandbox::Disabled,
+                &Network::Allowed,
+                &destination,
+            )
+            .unwrap()
+        );
     }
 }

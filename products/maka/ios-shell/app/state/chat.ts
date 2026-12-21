@@ -24,6 +24,7 @@ import {
   matchingOutcome,
   reconnectInteractions,
 } from '../approvalDeck';
+import { queueOrder, type QueueMove } from '../../../workbench/app/queueOrder';
 import { trimHostWhitespace } from '../hostText';
 import { batch, cleanup, computed, effect, signal, untracked } from 'nsh';
 import {
@@ -873,7 +874,7 @@ function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' }>, i
     case 'workspace_unavailable':
       return tr(
         isBot
-          ? 'Bot workspace is unavailable. Check your home folder or restart Bot, then retry.'
+          ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
           : 'Not sent. Choose a workspace, then retry.',
       );
     case 'model_unavailable':
@@ -1076,6 +1077,7 @@ export function createConversationController(
       ? snapshot.value
       : undefined;
   };
+  const order = computed(() => queueOrder(queue()));
   const queuedMessages = computed(
     () =>
       queue()?.entries.filter(
@@ -2822,10 +2824,7 @@ export function createConversationController(
   const reportQueueError = (generation: number, detail: string) => {
     if (isCurrent(generation)) queueNotice.set({ generation, detail });
   };
-  const changeQueue = async (
-    edit: Exclude<AgentQueueAction, { kind: 'reorder' }>,
-    expectedRevision = queue()?.revision,
-  ) => {
+  const changeQueue = async (edit: AgentQueueAction, expectedRevision = queue()?.revision) => {
     const generation = activeHostInfo(rootId)?.generation;
     if (disposed || generation === undefined || expectedRevision === undefined || queueBusy())
       return false;
@@ -3278,6 +3277,16 @@ export function createConversationController(
     continueRun,
     selectModel,
     readQueuedMessage,
+    canMoveQueuedMessage: (id: string, direction: -1 | 1) => order().canMove(id, direction),
+    moveQueuedMessage: (request: QueueMove) => {
+      if (disposed || queueBusy()) return;
+      const edit = order().move(request);
+      if (edit) void changeQueue(edit, request.revision);
+      else {
+        const generation = activeHostInfo(rootId)?.generation;
+        if (generation !== undefined) reportQueueError(generation, queueChanged());
+      }
+    },
     promoteQueuedMessage: (messageId: string) => changeQueue({ kind: 'promote', messageId }),
     updateQueuedMessage: (messageId: string, revision: number, message: string) =>
       changeQueue({ kind: 'update', messageId, message }, revision),

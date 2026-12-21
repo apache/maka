@@ -602,7 +602,6 @@ impl HostBridge {
         let dictation_path = support_dir.join("dictation.json");
         let paused_directory_path = support_dir.join("paused-directory-hosts.json");
         let server_path = support_dir.join("maka-server.json");
-        let server = ServerConnection::load(&server_path).await.map_err(error)?;
         let (identity, saved, paused_directory_hosts, grants) = tokio::task::spawn_blocking({
             let support_dir = support_dir.clone();
             let profile_path = profile_path.clone();
@@ -622,6 +621,9 @@ impl HostBridge {
         })
         .await
         .map_err(error)??;
+        let server = ServerConnection::load_with_identity(&server_path, Some(&identity))
+            .await
+            .map_err(error)?;
         let journal = PendingOperationJournal::open(support_dir.join("pending-operations.sqlite3"))
             .await
             .map_err(error)?;
@@ -687,9 +689,12 @@ impl HostBridge {
         }
     }
 
-    pub fn queue_onboarding_uri(&self, uri: String) {
-        if uri.starts_with("maka://pair/v1?payload=") || uri.starts_with("maka://server/v1?") {
-            *self.bridge.pending_uri.lock().expect("pairing URI lock") = Some(uri);
+    pub fn queue_launch_uri(&self, uri: String) {
+        if uri.starts_with("maka://pair/v1?payload=")
+            || uri.starts_with("maka://server/v1?")
+            || uri.starts_with("maka://room-invite/v1?")
+        {
+            *self.bridge.pending_uri.lock().expect("launch URI lock") = Some(uri);
         }
     }
 }
@@ -929,8 +934,8 @@ impl Bridge {
             "ios.takeSessionHead" => Ok(self.state.lock().await.take_session_head()),
             "ios.bootstrap" => {
                 let mut snapshot = self.snapshot(&*self.state.lock().await);
-                if let Some(uri) = self.pending_uri.lock().expect("pairing URI lock").take() {
-                    snapshot["pendingPairUri"] = Value::String(uri);
+                if let Some(uri) = self.pending_uri.lock().expect("launch URI lock").take() {
+                    snapshot["pendingUri"] = Value::String(uri);
                 }
                 Ok(snapshot)
             }
@@ -1473,13 +1478,18 @@ impl Bridge {
             let mut directory = match response {
                 Ok(directory) => directory,
                 Err(cause) => {
-                    if cause.is_auth_rejected() {
+                    let auth_rejected = cause.is_auth_rejected();
+                    if auth_rejected {
                         self.deny_server(&mut state, DirectorySync::AccessDenied);
                     } else if !state.server.as_ref().unwrap().sync.denied() {
                         let last = state.directory().cloned();
                         state.server.as_mut().unwrap().sync = DirectorySync::Unavailable(last);
                     }
                     let snapshot = self.snapshot(&state);
+                    drop(state);
+                    if auth_rejected {
+                        server.clear_relay_grants().await;
+                    }
                     self.emit("ios.hostState", snapshot.clone());
                     return if manual_root.is_some() {
                         Err(error(cause))
@@ -1510,6 +1520,8 @@ impl Bridge {
                     .collect();
                 self.deny_server(&mut state, DirectorySync::DeviceDenied(denial, roots));
                 let snapshot = self.snapshot(&state);
+                drop(state);
+                server.clear_relay_grants().await;
                 self.emit("ios.hostState", snapshot.clone());
                 return if manual_root.is_some() {
                     Err(error(denial))

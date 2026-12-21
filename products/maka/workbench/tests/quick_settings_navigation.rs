@@ -102,6 +102,55 @@ fn fixture_app(fixture: &str) -> nsh_testing::Headless {
     )
 }
 
+#[test]
+fn model_picker_uses_watch_page_until_search() {
+    let mut app = fixture_app("tests/fixtures/model-select.tsx");
+    app.wait_for("role:button[Choose model and effort]")
+        .unwrap();
+    app.press("role:button[Choose model and effort]").unwrap();
+    app.wait_for("role:button[Use Reasoning model · OpenAI]")
+        .unwrap();
+    app.wait_for("text:Searches:[]").unwrap();
+    app.type_text("label:Search models and sources", "k")
+        .unwrap();
+    app.wait_for(r#"text:Searches:["k"]"#).unwrap();
+    app.wait_for("role:button[Use Plain model · DeepSeek]")
+        .unwrap();
+    assert!(!app.shows("Reasoning model"));
+    app.send_host_event("fixture.publish", serde_json::json!({}))
+        .unwrap();
+    app.wait_for(r#"text:Searches:["k","k"]"#).unwrap();
+    app.press_key("backspace").unwrap();
+    app.wait_for("role:button[Use Reasoning model · OpenAI]")
+        .unwrap();
+    app.wait_for(r#"text:Searches:["k","k"]"#).unwrap();
+}
+
+#[test]
+fn model_picker_retry_queries_after_watch_failure() {
+    let mut app = fixture_app("tests/fixtures/model-select.tsx");
+    app.wait_for("role:button[Choose model and effort]")
+        .unwrap();
+    app.press("role:button[Choose model and effort]").unwrap();
+    app.wait_for("role:button[Use Reasoning model · OpenAI]")
+        .unwrap();
+    app.send_host_event(
+        "fixture.publish",
+        serde_json::json!({
+            "watchFailed": true,
+            "choices": [{
+                "label": "New model", "sourceName": "Cloud", "thinkingLevels": [],
+                "selection": {"kind": "model", "connectionId": "cloud", "modelId": "new"}
+            }]
+        }),
+    )
+    .unwrap();
+    app.wait_for("role:button[Retry model catalog]").unwrap();
+    app.press("role:button[Retry model catalog]").unwrap();
+    app.wait_for(r#"text:Searches:[""]"#).unwrap();
+    app.wait_for("role:button[Use New model · Cloud]").unwrap();
+}
+
 fn sidebar_hover_app(os: Os) -> nsh_testing::Headless {
     let mut app = fixture_app_with(
         "tests/fixtures/sidebar-hover-peek.tsx",
@@ -1699,4 +1748,103 @@ fn role_select_hover_does_not_shift_rows_or_leave_footer_gap() {
         short_footer.bounds.origin.y.0 >= 0.0,
         "short viewport pushed footer above viewport: {short_footer:?}"
     );
+}
+
+#[test]
+fn plugin_error_escape_hatches_render_and_trigger_by_root_scope() {
+    let mut app = fixture_app("tests/fixtures/plugin-error-escape-hatch.tsx");
+    app.wait_for("text:Could not load this panel. Remote plugin bundle failed to load")
+        .unwrap();
+
+    // Remote state shows Retry, Switch to this computer, and Open settings; each invokes its callback.
+    app.wait_for("role:button[Retry]").unwrap();
+    app.wait_for("role:button[Switch to this computer]")
+        .unwrap();
+    app.wait_for("role:button[Open settings]").unwrap();
+
+    app.press("role:button[Switch to this computer]").unwrap();
+    app.wait_for("text:counts:retry=0,local=1,settings=0")
+        .unwrap();
+
+    app.press("role:button[Open settings]").unwrap();
+    app.wait_for("text:counts:retry=0,local=1,settings=1")
+        .unwrap();
+
+    app.press("role:button[Retry]").unwrap();
+    app.wait_for("text:counts:retry=1,local=1,settings=1")
+        .unwrap();
+
+    // Narrow sidebar width wraps buttons cleanly within container bounds without clipping.
+    app.press("role:button[Narrow Width]").unwrap();
+    app.wait_until(
+        "narrow container resized to 220px",
+        Duration::from_secs(2),
+        |screen| {
+            screen
+                .layout("Error Panel Container")
+                .ok()
+                .flatten()
+                .is_some_and(|info| info.bounds.size.width.0 <= 221.0)
+        },
+    )
+    .unwrap();
+    let container = app
+        .screen()
+        .layout("Error Panel Container")
+        .unwrap()
+        .expect("container layout");
+    let container_left = container.bounds.origin.x.0;
+    let container_right = container_left + container.bounds.size.width.0;
+    for label in [
+        "role:button[Retry]",
+        "role:button[Switch to this computer]",
+        "role:button[Open settings]",
+    ] {
+        let btn = app.screen().layout(label).unwrap().expect(label);
+        let btn_left = btn.bounds.origin.x.0;
+        let btn_right = btn_left + btn.bounds.size.width.0;
+        assert!(
+            !btn.clipped && btn_left >= container_left - 0.5 && btn_right <= container_right + 0.5,
+            "narrow sidebar overflowed or clipped {label}: btn={btn:?}, container={container:?}"
+        );
+    }
+
+    // Local state hides Switch to this computer while keeping Retry and Open settings.
+    app.press("role:button[Set Local]").unwrap();
+    app.wait_until(
+        "local state hides Switch to this computer",
+        Duration::from_secs(2),
+        |screen| screen.matches("role:button[Switch to this computer]") == Ok(false),
+    )
+    .unwrap();
+    assert_eq!(app.screen().matches("role:button[Retry]"), Ok(true));
+    assert_eq!(app.screen().matches("role:button[Open settings]"), Ok(true));
+
+    // When settings are already open, Open settings is suppressed.
+    app.press("role:button[Set Remote]").unwrap();
+    app.press("role:button[Hide Settings]").unwrap();
+    app.wait_until(
+        "open settings hidden while settings overlay is open",
+        Duration::from_secs(2),
+        |screen| screen.matches("role:button[Open settings]") == Ok(false),
+    )
+    .unwrap();
+    assert_eq!(app.screen().matches("role:button[Retry]"), Ok(true));
+    assert_eq!(
+        app.screen().matches("role:button[Switch to this computer]"),
+        Ok(true)
+    );
+
+    // Without shell recovery registered, only Retry remains.
+    app.press("role:button[Clear Recovery]").unwrap();
+    app.wait_until(
+        "cleared recovery leaves only Retry",
+        Duration::from_secs(2),
+        |screen| {
+            screen.matches("role:button[Switch to this computer]") == Ok(false)
+                && screen.matches("role:button[Open settings]") == Ok(false)
+        },
+    )
+    .unwrap();
+    assert_eq!(app.screen().matches("role:button[Retry]"), Ok(true));
 }

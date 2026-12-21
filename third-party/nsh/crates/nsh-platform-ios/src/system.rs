@@ -52,11 +52,17 @@ thread_local! {
     /// The image caches of the surfaces made on this thread (the main
     /// thread's), as [`observe_memory`] registered them.
     static SURFACE_IMAGES: RefCell<Vec<Weak<RefCell<Option<ImageCaches>>>>> = const { RefCell::new(Vec::new()) };
+    /// The mounters of the apps running on this thread, whose shaders the
+    /// background trims ([`observe_shaders`]).
+    static SURFACE_MOUNTERS: RefCell<Vec<std::sync::Weak<crate::mount::MounterCell>>> = const { RefCell::new(Vec::new()) };
     /// The status bar the app asked for (one per process, like the bar).
     static STATUS_BAR: Cell<StatusBarConfig> = Cell::new(StatusBarConfig::default());
     /// The appearance the app asked for last (`setColorScheme`), for what
     /// is not a subview of a surface: the standalone window, status bar, alerts and modals.
     static APPEARANCE: Cell<UIUserInterfaceStyle> = const { Cell::new(UIUserInterfaceStyle::Unspecified) };
+    /// The embedding app's appearance (`AppView::set_appearance`), which
+    /// stands in for the system's under [`APPEARANCE`]'s `Unspecified`.
+    static HOST_APPEARANCE: Cell<UIUserInterfaceStyle> = const { Cell::new(UIUserInterfaceStyle::Unspecified) };
     /// The orientations the page shown asked for (`supportedOrientations`;
     /// empty: the app's), one per process like the status bar.
     static ORIENTATIONS: Cell<UIInterfaceOrientationMask> = const { Cell::new(UIInterfaceOrientationMask(0)) };
@@ -117,12 +123,16 @@ pub(crate) fn observe_memory(images: &SurfaceImages) {
 }
 
 /// Lets go of what is kept only to draw faster once the app is in the
-/// background: each surface's decoded images, cached canvas shadows, then
-/// the decoded images and drawings no view holds (L4). Clearing the budget
+/// background: each surface's decoded images and shader picture canvases,
+/// cached canvas shadows, then the decoded images and drawings no view
+/// holds (L4). Clearing the budget
 /// last hands the freed memory back to the system (`Budget::clear`) with
 /// the surfaces' included.
 fn trim_background_caches() {
     trim_surface_images(Trim::Background);
+    if let Some(mtm) = MainThreadMarker::new() {
+        trim_shaders(mtm);
+    }
     nsh_platform_apple::canvas_shadow::trim();
     nsh_core::image::budget().clear();
 }
@@ -138,6 +148,38 @@ fn trim_on_memory_pressure() {
     nsh_core::image::loader::loader().clear();
     nsh_platform_apple::canvas_shadow::trim();
     nsh_core::image::budget().clear();
+}
+
+/// Registers the mounter of an app that starts, whose shaders let go of
+/// their picture canvases when the app goes to the background
+/// ([`trim_background_caches`]).
+pub(crate) fn observe_shaders(mounter: &crate::mount::SharedMounter) {
+    SURFACE_MOUNTERS.with(|mounters| {
+        let mut mounters = mounters.borrow_mut();
+        mounters.retain(|m| m.strong_count() > 0);
+        mounters.push(std::sync::Arc::downgrade(mounter));
+    });
+}
+
+/// Lets the shaders of this thread's apps go of their picture canvases. A
+/// mounter that is borrowed (mounting while UIKit posts) keeps them this
+/// time.
+pub(crate) fn trim_shaders(mtm: MainThreadMarker) {
+    let mounters: Vec<_> = SURFACE_MOUNTERS.with(|mounters| {
+        let mut mounters = mounters.borrow_mut();
+        mounters.retain(|m| m.strong_count() > 0);
+        mounters
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect()
+    });
+    for mounter in mounters {
+        if let Ok(mut mounter) = mounter.get(mtm).try_borrow_mut()
+            && let Some(mounter) = mounter.as_mut()
+        {
+            mounter.trim_shaders();
+        }
+    }
 }
 
 /// Trims the image caches of this thread's surfaces: UIKit posts the
@@ -187,25 +229,39 @@ pub(crate) fn alert_tint_color(
     (!filled || color.contrast_ratio(nsh_core::color::white()) >= 3.0).then_some(color)
 }
 
-/// The appearance the app asked for (`Unspecified`: the system's).
+/// The appearance the app asked for, else the embedding app's
+/// (`Unspecified`: the system's).
 pub(crate) fn appearance() -> UIUserInterfaceStyle {
-    APPEARANCE.get()
+    match APPEARANCE.get() {
+        UIUserInterfaceStyle::Unspecified => HOST_APPEARANCE.get(),
+        style => style,
+    }
 }
 
-/// Applies the app's appearance to the surface `root` and to what is
-/// shown outside of it (the standalone window, status bar, alerts and modals).
-pub(crate) fn set_appearance(appearance: Appearance, root: &UIView) {
-    let style = match appearance {
+/// The style UIKit is given for `appearance`.
+fn style_of(appearance: Appearance) -> UIUserInterfaceStyle {
+    match appearance {
         Appearance::System => UIUserInterfaceStyle::Unspecified,
         Appearance::Light => UIUserInterfaceStyle::Light,
         Appearance::Dark => UIUserInterfaceStyle::Dark,
-    };
-    APPEARANCE.set(style);
-    root.setOverrideUserInterfaceStyle(style);
-    if let Some((standalone, window)) = crate::app::RootController::for_surface(root) {
-        standalone.apply_appearance(&window, style);
     }
-    if let Some(owner) = crate::navigation::controller_of(root) {
+}
+
+/// The embedding app's appearance (`AppView::set_appearance`): its
+/// `container` (whose style the surfaces in it inherit, unless the app set
+/// its own) and, when the app follows the system, the modals it shows.
+pub(crate) fn set_host_appearance(appearance: Appearance, container: &UIView) {
+    let style = style_of(appearance);
+    HOST_APPEARANCE.set(style);
+    container.setOverrideUserInterfaceStyle(style);
+    if APPEARANCE.get() == UIUserInterfaceStyle::Unspecified {
+        style_presented_by(container, style);
+    }
+}
+
+/// Gives the modals shown over `view`'s controller `style`.
+fn style_presented_by(view: &UIView, style: UIUserInterfaceStyle) {
+    if let Some(owner) = crate::navigation::controller_of(view) {
         owner.setNeedsStatusBarAppearanceUpdate();
         let mut presented = owner.presentedViewController();
         while let Some(c) = presented {
@@ -214,6 +270,19 @@ pub(crate) fn set_appearance(appearance: Appearance, root: &UIView) {
             presented = c.presentedViewController();
         }
     }
+}
+
+/// Applies the app's appearance to the surface `root` and to what is
+/// shown outside of it (the standalone window, status bar, alerts and modals).
+pub(crate) fn set_appearance(appearance: Appearance, root: &UIView) {
+    let style = style_of(appearance);
+    APPEARANCE.set(style);
+    // The root inherits the embedding app's style when the app has none.
+    root.setOverrideUserInterfaceStyle(style);
+    if let Some((standalone, window)) = crate::app::RootController::for_surface(root) {
+        standalone.apply_appearance(&window, style);
+    }
+    style_presented_by(root, self::appearance());
 }
 
 /// Gives a modal the app's appearance, and its presentation's container

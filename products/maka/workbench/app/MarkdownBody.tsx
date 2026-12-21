@@ -26,6 +26,7 @@ import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockL
 import { MermaidView } from './MermaidView';
 import { MarkdownImageView } from './MarkdownImage';
 import { SpecView, markdownExtensions } from './SpecView';
+import { RoomInviteCard, withRoomInvitations } from './RoomInviteCard';
 import { ThemeCard } from './ThemeCard';
 import { SourceText } from './SourceText';
 import { MessageTextView } from './LinkContextMenu';
@@ -120,11 +121,13 @@ export function MarkdownBody(props: {
     for (const ids of segmentMatches.values()) for (const id of ids) matched.add(id);
     props.onMarksMatch?.(matched);
   };
-  const segments = computed(() => {
+  const segments = computed<ReturnType<typeof withRoomInvitations>>(() => {
     const text = rawMarkdown();
-    return props.interactiveBlocks === false
-      ? [{ kind: 'markdown' as const, key: 'markdown', text, start: 0 }]
-      : splitSpecMarkdown(text);
+    const parts =
+      props.interactiveBlocks === false
+        ? [{ kind: 'markdown' as const, key: 'markdown', text, start: 0 }]
+        : splitSpecMarkdown(text);
+    return text.includes('maka://room-invite/v1?') ? withRoomInvitations(parts) : parts;
   });
   const markers = computed(() => {
     const citations = props.citations?.();
@@ -209,6 +212,16 @@ export function MarkdownBody(props: {
               });
               const atSegment = () => segmentMarkers().get(seg().key);
               const initialSeg = seg();
+              if (initialSeg.kind === 'invitation') {
+                return (
+                  <RoomInviteCard
+                    uri={(() => {
+                      const s = seg();
+                      return s.kind === 'invitation' ? s.uri : '';
+                    })()}
+                  />
+                );
+              }
               const toc =
                 initialSeg.kind === 'markdown'
                   ? props.bindToc?.(initialSeg.key, initialSeg.start)

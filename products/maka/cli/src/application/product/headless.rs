@@ -87,6 +87,7 @@ pub(crate) struct OpenHostTimings {
 /// Product resources retain their Root until public I/O has been cancelled
 /// and joined, even when generic Host shutdown has already drained its store.
 pub(crate) struct ProductHost {
+    pub rooms: Option<Arc<maka_cli::room_protocol::GuestRooms>>,
     pub host: Arc<Host>,
     pub store: Arc<RootStore>,
     pub startup_timings: OpenHostTimings,
@@ -103,6 +104,7 @@ impl ProductHost {
         Self {
             host,
             store,
+            rooms: None,
             startup_timings: OpenHostTimings::default(),
             catalog,
             _configuration_owner: None,
@@ -249,6 +251,10 @@ pub(crate) async fn open_host(
             return Err(error);
         }
     };
+    let rooms = Arc::new(maka_cli::room_protocol::GuestRooms::new(
+        store.data_writer()?,
+        store.owned_root()?.canonical_path().into(),
+    ));
     let host_open_started = tokio::time::Instant::now();
     let result = async {
         let (loaded, selection) = prepare_res?;
@@ -264,6 +270,7 @@ pub(crate) async fn open_host(
                     state,
                     std::env::current_exe()?,
                     router,
+                    rooms.clone(),
                 )?,
                 Some(maka_host_js::factory(Default::default())),
                 selection,
@@ -279,7 +286,9 @@ pub(crate) async fn open_host(
     let host_open_elapsed = host_open_started.elapsed();
     match result {
         Ok(host) => {
+            rooms.set_host(&host);
             let mut product = ProductHost::admitted(host, store, catalog);
+            product.rooms = Some(rooms);
             product.startup_timings = OpenHostTimings {
                 open_store: open_store_elapsed,
                 catalog: catalog_elapsed,

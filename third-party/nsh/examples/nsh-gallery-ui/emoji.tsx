@@ -10,6 +10,7 @@ import { EmojiPicker, Tab, Tabs, type EmojiEntry, type EmojiGroup, type EmojiGro
 import { desktop } from "./demo";
 import { Icon, type IconName } from "./icons";
 import { colors, terminal } from "./theme";
+import { Tip } from "./tip";
 
 /**
  * The groups, their names and their tabs' icons; in the terminal, which draws no icons, an emoji of the group (two
@@ -77,7 +78,7 @@ export function EmojiTabs(props: { group: string; groups: typeof emojiGroups; on
           selected={props.group === g.id}
           onPress={() => props.onPress(g.id)}
           accessibilityLabel={g.label}
-          tooltip={desktop ? g.label : undefined}
+          tooltip={desktop ? <Tip label={g.label} /> : undefined}
           class={`items-center justify-center rounded-md hover:bg-raised focus-visible:outline-2 focus-visible:outline-ring ${desktop ? "h-8 w-8" : "h-11 flex-1"}`}
         >
           {terminal ? <Text>{g.emoji}</Text> : <Icon name={g.icon} size={desktop ? 17 : 21} tint={props.group === g.id ? colors.text : colors.faint} />}

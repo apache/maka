@@ -15,6 +15,10 @@
 //! (`rust_eh_personality`), the standard library's and QuickJS' (`JS_*`)
 //! become local, so apps that link another Rust static library (or QuickJS)
 //! link NativeShell without duplicate symbols.
+//!
+//! With `--runtime <crate>` the Rust part is an embedding app's own crate
+//! (`runtime.rs`): `nsh-platform-ios` with the app's UI sets (`ui_sets!`),
+//! packed the same way, into that crate's target directory.
 
 use std::{
     fs,
@@ -22,11 +26,12 @@ use std::{
     process::Command,
 };
 
-use anyhow::Context as _;
+use anyhow::{Context as _, ensure};
 
 use crate::{
     android,
     dist::{cargo, copy},
+    runtime::RuntimeCrate,
     term::{self, run},
 };
 
@@ -34,7 +39,7 @@ use crate::{
 const MIN_IOS: &str = "15.0";
 
 /// What `cargo xtask ios-embed` builds.
-#[derive(clap::Args, Clone, Copy, Debug, Default)]
+#[derive(clap::Args, Clone, Debug, Default)]
 pub(crate) struct Options {
     /// Also build the x86_64 simulator slice (apps whose simulator builds run
     /// under Rosetta, Intel Macs); needs `rustup target add x86_64-apple-ios`.
@@ -53,6 +58,15 @@ pub(crate) struct Options {
     /// room for NSH's).
     #[arg(long)]
     pub(crate) dynamic: bool,
+    /// Build this crate (its directory or `Cargo.toml`) as the Rust part
+    /// instead of `nsh-platform-ios`: an embedding app's runtime with UI sets
+    /// of its own. It depends on this checkout's `nsh-platform-ios` (a path,
+    /// or a git dependency on its commit) and calls
+    /// `nsh_platform_ios::ui_sets!` with `nsh/base` and its sets; the task
+    /// enables the feature that serves them (`app-ui-sets`). The frameworks
+    /// go to `<its target directory>/nsh/embed/ios`.
+    #[arg(long, value_name = "CRATE")]
+    pub(crate) runtime: Option<PathBuf>,
 }
 
 /// One architecture of a platform.
@@ -81,7 +95,7 @@ struct Platform {
     versioned: bool,
 }
 
-fn platforms(options: Options) -> Vec<Platform> {
+fn platforms(options: &Options) -> Vec<Platform> {
     let mut simulator = vec![Arch {
         rust: "aarch64-apple-ios-sim",
         swift: ("arm64-apple-ios", "-simulator"),
@@ -121,8 +135,14 @@ fn platforms(options: Options) -> Vec<Platform> {
 }
 
 /// Builds `NativeShell.xcframework` and `NativeShellDev.xcframework` into
-/// `out`; intermediate files go to `work`.
-pub(crate) fn xcframeworks(out: &Path, work: &Path, options: Options) -> anyhow::Result<()> {
+/// `out`; intermediate files go to `work`. The Rust part is
+/// `nsh-platform-ios`, or `runtime`.
+pub(crate) fn xcframeworks(
+    out: &Path,
+    work: &Path,
+    options: &Options,
+    runtime: Option<&RuntimeCrate>,
+) -> anyhow::Result<()> {
     let root = android::root();
     let crate_dir = root.join("crates/nsh-platform-ios");
     let platforms = platforms(options);
@@ -149,37 +169,22 @@ pub(crate) fn xcframeworks(out: &Path, work: &Path, options: Options) -> anyhow:
         for platform in &platforms {
             let mut binaries = Vec::new();
             for arch in &platform.archs {
-                let features = if dev { "embed,dev" } else { "embed" };
-                cargo(
-                    &[
-                        "rustc",
-                        "--release",
-                        "-p",
-                        "nsh-platform-ios",
-                        "--target",
-                        arch.rust,
-                        "--features",
-                        features,
-                        "--crate-type",
-                        "staticlib",
-                    ],
-                    &format!("the runtime of {name} for {}", arch.rust),
-                )?;
-                let rust_lib = crate::cargo::target_dir()?
-                    .join(arch.rust)
-                    .join("release/libnsh_platform_ios.a");
+                let features: &[&str] = if dev { &["embed", "dev"] } else { &["embed"] };
+                let rust_lib = rust_runtime(runtime, arch, features, name)?;
                 let dir = work.join(name).join(arch.rust);
                 fs::create_dir_all(&dir)?;
-                let runtime = dir.join("nsh-runtime.o");
-                hide_symbols(platform, arch, &rust_lib, &runtime)?;
+                let object = dir.join("nsh-runtime.o");
+                hide_symbols(platform, arch, &rust_lib, &object)?;
+                check_exports(&object, &crate_dir.join("include/nsh.h"), runtime.is_some())
+                    .with_context(|| format!("the runtime of {name} for {}", arch.rust))?;
                 let binary = dir.join("NativeShell");
                 if options.dynamic {
-                    link_dynamic(platform, arch, &crate_dir, &runtime, &binary)?;
+                    link_dynamic(platform, arch, &crate_dir, &object, &binary)?;
                 } else {
                     run(Command::new("xcrun")
                         .args(["libtool", "-static", "-no_warning_for_no_symbols", "-o"])
                         .arg(&binary)
-                        .arg(&runtime)
+                        .arg(&object)
                         .arg(
                             work.join("swift")
                                 .join(arch.rust)
@@ -214,6 +219,166 @@ pub(crate) fn xcframeworks(out: &Path, work: &Path, options: Options) -> anyhow:
     Ok(())
 }
 
+/// Builds the Rust part of a framework for `arch` with the platform crate's
+/// `features`: `nsh-platform-ios`, or `runtime` (with them and
+/// `app-ui-sets`, which serves its `ui_sets!`, enabled on its
+/// `nsh-platform-ios`), as a static library. Returns the library.
+fn rust_runtime(
+    runtime: Option<&RuntimeCrate>,
+    arch: &Arch,
+    features: &[&str],
+    name: &str,
+) -> anyhow::Result<PathBuf> {
+    let what = format!("the runtime of {name} for {}", arch.rust);
+    let Some(runtime) = runtime else {
+        cargo(
+            &[
+                "rustc",
+                "--release",
+                "-p",
+                "nsh-platform-ios",
+                "--target",
+                arch.rust,
+                "--features",
+                &features.join(","),
+                "--crate-type",
+                "staticlib",
+            ],
+            &what,
+        )?;
+        return Ok(crate::cargo::target_dir()?
+            .join(arch.rust)
+            .join("release/libnsh_platform_ios.a"));
+    };
+    let mut cmd = crate::cargo::command("rustc");
+    runtime.apply(&mut cmd);
+    cmd.args(["--lib", "--release", "--target", arch.rust])
+        .arg("--features")
+        .arg(runtime.features(&[features, &["app-ui-sets"]].concat()))
+        .args(["--crate-type", "staticlib"]);
+    term::cargo(&mut cmd, &what)?;
+    Ok(runtime
+        .target_dir
+        .join(arch.rust)
+        .join("release")
+        .join(format!("lib{}.a", runtime.lib)))
+}
+
+/// Checks the runtime `object` ([`hide_symbols`]) before it is packed:
+/// it defines every function of the C ABI the Swift module is compiled
+/// against (`header`), and needs no `nsh_*` symbol from elsewhere, which only
+/// the app's link would report (a runtime crate, built with `app-ui-sets`,
+/// that never calls `ui_sets!`). A runtime crate's (`app_sets`) defines its
+/// sets.
+fn check_exports(object: &Path, header: &Path, app_sets: bool) -> anyhow::Result<()> {
+    let output = Command::new("xcrun")
+        .args(["nm", "-g"])
+        .arg(object)
+        .output()
+        .context("run nm")?;
+    ensure!(
+        output.status.success(),
+        "nm {}: {}",
+        object.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let (defined, undefined) = global_symbols(&String::from_utf8_lossy(&output.stdout));
+    let header =
+        fs::read_to_string(header).with_context(|| format!("read {}", header.display()))?;
+    let mut needed = c_functions(&header);
+    if app_sets {
+        needed.push("nsh_app_ui_sets".to_owned());
+    }
+    let missing: Vec<_> = needed
+        .iter()
+        .filter(|name| !defined.contains(&format!("_{name}")))
+        .collect();
+    // rustc links no dependency the crate never names: a runtime crate
+    // without `ui_sets!` that uses nothing else of nsh-platform-ios has none
+    // of it.
+    ensure!(
+        !app_sets || missing.len() < needed.len(),
+        "it has none of nsh-platform-ios: the crate must call `nsh_platform_ios::ui_sets!`"
+    );
+    ensure!(
+        missing.is_empty(),
+        "it does not define {}{}",
+        missing
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        if missing.iter().any(|name| *name == "nsh_app_ui_sets") {
+            " (a runtime crate calls `nsh_platform_ios::ui_sets!`)"
+        } else {
+            ""
+        }
+    );
+    let unresolved: Vec<_> = undefined
+        .iter()
+        .filter(|name| name.starts_with("_nsh_"))
+        .collect();
+    ensure!(
+        unresolved.is_empty(),
+        "it needs {} from elsewhere{}",
+        unresolved
+            .iter()
+            .map(|name| format!("`{}`", &name[1..]))
+            .collect::<Vec<_>>()
+            .join(", "),
+        if unresolved.iter().any(|name| *name == "_nsh_app_ui_sets") {
+            ": the runtime crate does not call `nsh_platform_ios::ui_sets!`"
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
+
+/// The global symbols `nm -g` lists: those `nm_output` defines, and those it
+/// needs (`U`).
+fn global_symbols(nm_output: &str) -> (Vec<String>, Vec<String>) {
+    let mut defined = Vec::new();
+    let mut undefined = Vec::new();
+    for line in nm_output.lines() {
+        let mut fields = line.split_whitespace().rev();
+        let (Some(name), Some(kind)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        match kind {
+            "U" => undefined.push(name.to_owned()),
+            _ => defined.push(name.to_owned()),
+        }
+    }
+    (defined, undefined)
+}
+
+/// The functions a C header declares (`nsh_app *nsh_app_create(...);`):
+/// each `nsh_*` name a `(` follows.
+fn c_functions(header: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = header;
+    while let Some(start) = rest.find("nsh_") {
+        let preceded = rest[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let tail = &rest[start..];
+        let len = tail
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(tail.len());
+        let name = &tail[..len];
+        if !preceded
+            && tail[len..].trim_start().starts_with('(')
+            && !names.iter().any(|n| n == name)
+        {
+            names.push(name.to_owned());
+        }
+        rest = &tail[len..];
+    }
+    names
+}
+
 /// The Rust static library as one relocatable object (`ld -r`) that exports
 /// only the C ABI: every other global symbol (Rust's runtime and standard
 /// library, QuickJS, the crates' C code) becomes local, so the app's other
@@ -226,6 +391,9 @@ fn hide_symbols(
     out: &Path,
 ) -> anyhow::Result<()> {
     let exports = out.with_extension("exports");
+    // The C ABI. A runtime crate's `nsh_app_ui_sets` (Rust ABI) matches too
+    // and stays global on purpose: nothing outside the runtime calls it, and
+    // `check_exports` finds it among the globals.
     fs::write(&exports, "_nsh_*\n")?;
     let sdk = sdk_path(platform.sdk)?;
     run(Command::new("xcrun")
@@ -422,12 +590,79 @@ fn info_plist(platform: &Platform) -> String {
 }
 
 /// `cargo xtask ios-embed`: only the XCFrameworks, into
-/// `dist/nsh/embed/ios`.
+/// `dist/nsh/embed/ios`, or a runtime crate's into
+/// `<its target directory>/nsh/embed/ios`.
 pub(crate) fn build(options: Options) -> anyhow::Result<PathBuf> {
     let root = android::root();
-    let out = root.join("dist/nsh/embed/ios");
-    // Its own intermediate files, not a cargo build's: in the checkout.
-    let work = root.join("target/ios-embed");
-    xcframeworks(&out, &work, options)?;
+    let runtime = match &options.runtime {
+        Some(path) => Some(RuntimeCrate::resolve(
+            path,
+            "nsh-platform-ios",
+            platforms(&options)[0].archs[0].rust,
+            &[
+                "crates/nsh-platform-ios/swift",
+                "crates/nsh-platform-ios/include",
+            ],
+        )?),
+        None => None,
+    };
+    let (out, work) = match &runtime {
+        Some(runtime) => {
+            let dir = runtime.target_dir.join("nsh");
+            (dir.join("embed/ios"), dir.join("ios-embed"))
+        }
+        // Its own intermediate files, not a cargo build's: in the checkout.
+        None => (
+            root.join("dist/nsh/embed/ios"),
+            root.join("target/ios-embed"),
+        ),
+    };
+    xcframeworks(&out, &work, &options, runtime.as_ref())?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{c_functions, global_symbols};
+
+    #[test]
+    fn the_c_functions_of_a_header() {
+        let header = "typedef struct nsh_app nsh_app;
+            typedef void (*nsh_handler)(void *context, const char *message);
+            nsh_app *nsh_app_create(void);
+            void nsh_app_free(nsh_app *app);
+            char *nsh_app_load (nsh_app *app, nsh_handler handler);
+            void nsh_app_free(nsh_app *app);
+";
+        assert_eq!(
+            c_functions(header),
+            ["nsh_app_create", "nsh_app_free", "nsh_app_load"]
+        );
+    }
+
+    #[test]
+    fn the_sdk_header_declares_the_c_abi() {
+        let header = std::fs::read_to_string(
+            crate::android::root().join("crates/nsh-platform-ios/include/nsh.h"),
+        )
+        .unwrap();
+        let functions = c_functions(&header);
+        assert!(functions.len() > 40, "{functions:?}");
+        assert!(functions.iter().any(|f| f == "nsh_app_create"));
+        assert!(functions.iter().all(|f| f.starts_with("nsh_")));
+    }
+
+    #[test]
+    fn global_symbols_are_defined_or_needed() {
+        let nm = "
+/tmp/nsh-runtime.o:
+            0000000000001000 T _nsh_app_create
+            0000000000002000 S _nsh_data
+                             U _nsh_app_ui_sets
+                             U _malloc
+";
+        let (defined, undefined) = global_symbols(nm);
+        assert_eq!(defined, ["_nsh_app_create", "_nsh_data"]);
+        assert_eq!(undefined, ["_nsh_app_ui_sets", "_malloc"]);
+    }
 }

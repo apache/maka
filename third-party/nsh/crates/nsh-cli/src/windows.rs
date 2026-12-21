@@ -267,7 +267,7 @@ pub(crate) fn package(
         ui::path(dir),
         ui::path(archive)
     ));
-    installer(options.out, name, id, version, &paths)?;
+    installer(options.out, config, name, id, version, &paths)?;
     if options.format == crate::android::Format::Msix {
         let msix = &paths.msix;
         let step = ui::Step::start(format!("packaging {}", ui::path(msix)));
@@ -315,9 +315,12 @@ pub(crate) fn package(
 /// The uninstaller removes the app's login item (`Application.setLoginItem`:
 /// the value of the user's `Run` key named by the app's id) when it starts
 /// this installation's executable, and the app's notification registration
-/// (its AppUserModelID and toast activator keys).
+/// (its AppUserModelID and toast activator keys), and what `nsh.json`
+/// `windows.removeOnUninstall` names of the app's data directory
+/// ([`uninstall_removes`]).
 fn installer(
     out: &Path,
+    config: &AppConfig,
     name: &str,
     id: &str,
     version: &str,
@@ -328,6 +331,7 @@ fn installer(
     let exe_name = exe_file_name(&paths.exe);
     let icon = paths.dir.join("nsh").join("icon.ico");
     let icon_rel = Path::new(stem.as_str()).join("nsh").join("icon.ico");
+    let arch = crate::msix::arch(&paths.exe).unwrap_or("x64");
     let script = inno_script(&InnoApp {
         name,
         id,
@@ -341,6 +345,8 @@ fn installer(
         icon: icon
             .is_file()
             .then(|| icon_rel.to_string_lossy().replace('/', "\\")),
+        arch,
+        removes: uninstall_removes(config, id),
     });
     fs::write(script_path, script).with_context(|| format!("write {}", script_path.display()))?;
     let Some(iscc) = find_iscc() else {
@@ -396,6 +402,61 @@ fn find_iscc() -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// The paths `nsh.json` `windows.removeOnUninstall` names in the app's data
+/// directory, as the uninstaller finds them: in `{userappdata}\<id>` (the
+/// runner's `%APPDATA%\<id>`), or in `"dataDir"` (`${homeDir}` is
+/// `{%USERPROFILE}`, as the runner reads it). Each is a relative path of
+/// names; one that could reach outside the data directory, or that Inno
+/// Setup would read as a wildcard, is left out with a warning, as a value
+/// of `nsh.json` that cannot be read is (docs/dev/compatibility.md).
+fn uninstall_removes(config: &AppConfig, id: &str) -> Vec<String> {
+    let entries = &config.windows.remove_on_uninstall;
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    // `read_config` has dropped a `"dataDir"` the runner would refuse, so
+    // the runner then keeps its data where this default puts it too.
+    let base = match &config.data_dir {
+        None => format!(
+            "{{userappdata}}\\{}",
+            esc(nsh_engine::app_dir_name(Some(id)))
+        ),
+        Some(dir) => match dir.strip_prefix("${homeDir}") {
+            Some(rest) => format!(
+                "{{%USERPROFILE}}{}",
+                esc(&rest.replace('/', "\\")).trim_end_matches('\\')
+            ),
+            None => esc(&dir.replace('/', "\\"))
+                .trim_end_matches('\\')
+                .to_owned(),
+        },
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let names: Vec<&str> = entry.split(['/', '\\']).collect();
+            let inside = names.iter().all(|n| {
+                !n.is_empty()
+                    && !n.ends_with(['.', ' '])
+                    && !n.contains([':', '*', '?', '\0'])
+            });
+            if !inside {
+                ui::warn(format!(
+                    "nsh.json windows.removeOnUninstall: left out `{entry}`, which is not a path of names inside the app's data directory (no `..`, `.`, empty names, names ending in `.` or a space, drives, `*` or `?`)"
+                ));
+                return None;
+            }
+            Some(format!("{base}\\{}", esc(&names.join("\\"))))
+        })
+        .collect()
+}
+
+/// `value` in an Inno Setup directive value or section parameter, where
+/// `{` starts a constant and `"` ends a quoted string.
+fn esc(value: &str) -> String {
+    value.replace('{', "{{").replace('"', "\"\"")
+}
+
 /// What the installer script is made of.
 struct InnoApp<'a> {
     name: &'a str,
@@ -409,15 +470,15 @@ struct InnoApp<'a> {
     setup: &'a str,
     /// The app's `.ico`, the installer's icon too.
     icon: Option<String>,
+    /// Target architecture (`"x64"` or `"arm64"`).
+    arch: &'a str,
+    /// What the uninstaller deletes besides the installation, as Inno
+    /// Setup names it ([`uninstall_removes`]): written as is.
+    removes: Vec<String>,
 }
 
 /// The Inno Setup script of `app`.
 fn inno_script(app: &InnoApp<'_>) -> String {
-    // In directive values and section parameters, `{` starts a constant and
-    // `"` ends a quoted string.
-    fn esc(value: &str) -> String {
-        value.replace('{', "{{").replace('"', "\"\"")
-    }
     let name = esc(app.name);
     let dir_name = esc(&crate::package::output_stem(app.name));
     let id = esc(app.id);
@@ -434,8 +495,12 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     s.push_str("DisableProgramGroupPage=yes\n");
     s.push_str("DisableDirPage=auto\n");
     s.push_str("PrivilegesRequired=lowest\n");
-    s.push_str("ArchitecturesAllowed=x64compatible\n");
-    s.push_str("ArchitecturesInstallIn64BitMode=x64compatible\n");
+    let inno_arch = match app.arch {
+        "arm64" => "arm64",
+        _ => "x64compatible",
+    };
+    s.push_str(&format!("ArchitecturesAllowed={inno_arch}\n"));
+    s.push_str(&format!("ArchitecturesInstallIn64BitMode={inno_arch}\n"));
     s.push_str("MinVersion=10.0.17763\n");
     s.push_str(&format!("OutputBaseFilename={}\n", esc(app.setup)));
     s.push_str("Compression=lzma2\nSolidCompression=yes\nWizardStyle=modern\n");
@@ -463,6 +528,12 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     s.push_str(&format!(
         "Name: \"{{autodesktop}}\\{dir_name}\"; Filename: \"{{app}}\\{exe}\"; AppUserModelID: \"{id}\"; Tasks: desktopicon\n"
     ));
+    if !app.removes.is_empty() {
+        s.push_str("\n[UninstallDelete]\n");
+        for path in &app.removes {
+            s.push_str(&format!("Type: filesandordirs; Name: \"{path}\"\n"));
+        }
+    }
     s.push_str("\n[Run]\n");
     s.push_str(&format!(
         "Filename: \"{{app}}\\{exe}\"; Description: \"{{cm:LaunchProgram,{}}}\"; Flags: nowait postinstall skipifsilent\n",
@@ -566,14 +637,35 @@ pub(crate) fn host_args(entry: &Path, work: &Path) -> anyhow::Result<Vec<OsStrin
     let config = crate::package::read_config_or_default_on_parse_error(entry)?;
     let (name, _) = crate::package::name_and_id(entry, &config);
     let mut args = vec!["--name".into(), name.into()];
-    if let Some(icon) = config.icon(crate::package::PackageTarget::Windows) {
-        let ico = work.join("windows").join("icon.ico");
-        match host_icon(icon, &ico) {
-            Ok(()) => args.extend(["--icon".into(), ico.into_os_string()]),
-            Err(err) => ui::warn(format!("the app's icon: {err:#}")),
+    let icon = config.icon_file(crate::package::PackageTarget::Windows, work);
+    match icon {
+        Err(err) => ui::warn(format!("the app's icon: {err:#}")),
+        Ok(None) => {}
+        Ok(Some(icon)) => {
+            let ico = work.join("windows").join("icon.ico");
+            match host_icon(&icon, &ico) {
+                Ok(()) => args.extend(["--icon".into(), ico.into_os_string()]),
+                Err(err) => ui::warn(format!("the app's icon: {err:#}")),
+            }
         }
     }
     Ok(args)
+}
+
+/// Writes the app's icon (`nsh.json` `"icon"`) as `icon.ico` in a Rust
+/// app's run bundle `dir`, which the runner reads as a package's
+/// `nsh\icon.ico`. A broken icon warns and leaves the runner's.
+/// An SVG icon is drawn as a PNG in `work` (`.nsh`) first.
+pub(crate) fn write_run_icon(config: &crate::package::AppConfig, dir: &Path, work: &Path) {
+    let result = config
+        .icon_file(crate::package::PackageTarget::Windows, work)
+        .and_then(|icon| match icon {
+            Some(icon) => host_icon(&icon, &dir.join("icon.ico")),
+            None => Ok(()),
+        });
+    if let Err(err) = result {
+        ui::warn(format!("the app's icon: {err:#}"));
+    }
 }
 
 /// Writes the currently selected `icon` as the `.ico` file `ico`.
@@ -975,6 +1067,35 @@ fn update_platform() -> String {
 mod tests {
     use super::*;
 
+    /// `nsh run` / `nsh test --target windows` give the host an SVG icon
+    /// as an `.ico`, drawn from the PNG rasterized into `.nsh`.
+    #[test]
+    fn the_host_gets_an_svg_icon() {
+        let dir = std::env::temp_dir().join(format!("nsh-windows-svg-icon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, "").unwrap();
+        std::fs::write(
+            dir.join("logo.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("nsh.json"), r#"{ "icon": "logo.svg" }"#).unwrap();
+        let work = dir.join(".nsh");
+        let args = host_args(&entry, &work).unwrap();
+        let ico = work.join("windows").join("icon.ico");
+        assert_eq!(args[2..], [OsString::from("--icon"), ico.clone().into()]);
+        assert_eq!(&std::fs::read(&ico).unwrap()[..4], [0, 0, 1, 0]);
+        // A second run overwrites the rasterized PNG instead of failing on it.
+        assert!(
+            host_args(&entry, &work)
+                .unwrap()
+                .contains(&OsString::from("--icon"))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn invalid_json_syntax_gives_the_host_default_arguments() {
         let dir = std::env::temp_dir().join(format!("nsh-windows-config-{}", std::process::id()));
@@ -989,6 +1110,43 @@ mod tests {
         let error = host_args(&entry, &dir.join(".nsh")).unwrap_err();
         assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rust_run_bundle_gets_the_apps_icon() {
+        let dir = std::env::temp_dir().join(format!("nsh-run-icon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 0, 0, 255]))
+            .save(dir.join("icon.png"))
+            .unwrap();
+        let entry = dir.join("App.tsx");
+        fs::write(&entry, "").unwrap();
+        let bundle = dir.join(".nsh").join("rust").join("run").join("nsh");
+        for nsh_json in [
+            r#"{ "icon": "icon.png" }"#,
+            r#"{ "icon": { "windows": "icon.png" } }"#,
+        ] {
+            fs::write(dir.join("nsh.json"), nsh_json).unwrap();
+            let _ = fs::remove_dir_all(&bundle);
+            fs::create_dir_all(&bundle).unwrap();
+            let config = crate::package::read_config(&entry).unwrap();
+            write_run_icon(&config, &bundle, &dir.join(".nsh"));
+            let ico = fs::read(bundle.join("icon.ico")).unwrap();
+            // An ICONDIR: reserved 0, type 1 (icon).
+            assert_eq!(&ico[..4], &[0, 0, 1, 0], "{nsh_json}");
+        }
+        // No icon: no file, the runner keeps its own.
+        fs::write(dir.join("nsh.json"), "{}").unwrap();
+        fs::remove_dir_all(&bundle).unwrap();
+        fs::create_dir_all(&bundle).unwrap();
+        write_run_icon(
+            &crate::package::read_config(&entry).unwrap(),
+            &bundle,
+            &dir.join(".nsh"),
+        );
+        assert!(!bundle.join("icon.ico").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A minimal PE32+ image with one `.rsrc` section whose root directory
@@ -1097,6 +1255,8 @@ mod tests {
             exe: "Hopper {Lab}.exe",
             setup: "Hopper {Lab}-setup",
             icon: None,
+            arch: "x64",
+            removes: Vec::new(),
         });
         assert!(script.contains("AppId=com.example.hopper\n"));
         assert!(script.contains("AppName=Hopper {{Lab}\n"));
@@ -1106,7 +1266,26 @@ mod tests {
         assert!(script.contains(r#"AppUserModelID: "com.example.hopper""#));
         assert!(script.contains(r#"Type: filesandordirs; Name: "{app}\nsh""#));
         assert!(script.contains("{cm:LaunchProgram,Hopper %7bLab%7d}"));
+        assert!(script.contains("ArchitecturesAllowed=x64compatible\n"));
         assert!(!script.contains("SetupIconFile"));
+    }
+
+    #[test]
+    fn installer_scripts_emit_arm64_for_arm64_executables() {
+        let script = inno_script(&InnoApp {
+            name: "Hopper",
+            id: "com.example.hopper",
+            version: "1.0.0",
+            source: "Hopper",
+            exe: "Hopper.exe",
+            setup: "Hopper-arm64-setup",
+            icon: None,
+            arch: "arm64",
+            removes: Vec::new(),
+        });
+        assert!(script.contains("ArchitecturesAllowed=arm64\n"));
+        assert!(script.contains("ArchitecturesInstallIn64BitMode=arm64\n"));
+        assert!(script.contains("MinVersion=10.0.17763\n"));
     }
 
     #[test]
@@ -1119,6 +1298,8 @@ mod tests {
             exe: "MyApp.exe",
             setup: "MyApp-setup",
             icon: None,
+            arch: "x64",
+            removes: Vec::new(),
         });
         assert!(script.contains("AppName=My?App\n"));
         assert!(script.contains("UninstallDisplayName=My?App\n"));
@@ -1126,6 +1307,73 @@ mod tests {
         assert!(script.contains(r"DefaultDirName={autopf}\MyApp"));
         assert!(script.contains(r#"Source: "MyApp\*""#));
         assert!(script.contains("OutputBaseFilename=MyApp-setup\n"));
+    }
+
+    fn removes(config: serde_json::Value) -> Vec<String> {
+        let config: AppConfig = serde_json::from_value(config).unwrap();
+        uninstall_removes(&config, "com.example.{hopper}")
+    }
+
+    #[test]
+    fn uninstalling_removes_what_the_app_names_in_its_data_directory() {
+        assert!(removes(serde_json::json!({})).is_empty());
+        assert_eq!(
+            removes(
+                serde_json::json!({ "windows": { "removeOnUninstall": ["engine", "cache/pages"] } })
+            ),
+            [
+                r"{userappdata}\com.example.{{hopper}\engine",
+                r"{userappdata}\com.example.{{hopper}\cache\pages",
+            ]
+        );
+        assert_eq!(
+            removes(
+                serde_json::json!({ "dataDir": "${homeDir}/.hopper/", "windows": { "removeOnUninstall": ["engine"] } })
+            ),
+            [r"{%USERPROFILE}\.hopper\engine"]
+        );
+        assert_eq!(
+            removes(
+                serde_json::json!({ "dataDir": "D:/Hopper data", "windows": { "removeOnUninstall": ["engine"] } })
+            ),
+            [r"D:\Hopper data\engine"]
+        );
+        for entry in [
+            "",
+            "..",
+            "a/../b",
+            "./a",
+            "a//b",
+            "/a",
+            "C:a",
+            "*",
+            "a?",
+            "\\server\\share",
+            "...",
+            "a.",
+            "a ",
+            " ",
+            "engine/. ",
+        ] {
+            assert!(
+                removes(
+                    serde_json::json!({ "windows": { "removeOnUninstall": [entry, "cache"] } })
+                ) == [r"{userappdata}\com.example.{{hopper}\cache"],
+                "{entry}"
+            );
+        }
+        let script = inno_script(&InnoApp {
+            name: "Hopper",
+            id: "com.example.hopper",
+            version: "1.0.0",
+            source: "Hopper",
+            exe: "Hopper.exe",
+            setup: "Hopper-setup",
+            icon: None,
+            arch: "x64",
+            removes: vec![r"{userappdata}\com.example.hopper\engine".into()],
+        });
+        assert!(script.contains("\n[UninstallDelete]\nType: filesandordirs; Name: \"{userappdata}\\com.example.hopper\\engine\"\n"), "{script}");
     }
 
     #[test]
@@ -1138,6 +1386,8 @@ mod tests {
             exe: "Hopper.exe",
             setup: "Hopper-setup",
             icon: None,
+            arch: "x64",
+            removes: Vec::new(),
         });
         let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];
         let class = nsh_core::notifications::windows_registry::class_key("com.example.o'hare");
@@ -1164,6 +1414,8 @@ mod tests {
             exe: "O'Hare {Lab}.exe",
             setup: "O'Hare {Lab}-setup",
             icon: None,
+            arch: "x64",
+            removes: Vec::new(),
         });
         let code = &script[script.find("\n[Code]\n").expect("a [Code] section")..];
         let run = r"Software\Microsoft\Windows\CurrentVersion\Run";

@@ -109,10 +109,10 @@ fn name_field() -> impl IntoElement {
 |---|---|---|---|
 | `placeholderColor` | `.placeholder_color(..)` | `placeholder:text-*` | 提示文字的颜色。 |
 | `caretColor` | `.caret_color(..)` | `caret-*` | 光标的颜色。 |
-| `selectionColor` | `.selection_color(..)` | `selection:text-*` | 选区高亮的颜色。 |
+| `selectionColor` | `.selection_color(..)` | `selection:bg-*` | 选区高亮的颜色：不透明的颜色是着色，按系统自身高亮的不透明度绘制；半透明的颜色按原样作为高亮。Windows 上高亮会先与输入框背后的颜色（它自己的背景，或外层最近的背景）混合；iOS 上由 UIKit 把这个颜色作为输入框的 tint 来绘制高亮。 |
 
 ```tsx tabs
-<Input placeholder="搜索" class="text-zinc-900 placeholder:text-zinc-400 selection:text-blue-600" />
+<Input placeholder="搜索" class="text-zinc-900 placeholder:text-zinc-400 selection:bg-blue-600" />
 <Input placeholder="搜索" style={{ placeholderColor: "#9ca3af", caretColor: "#2563eb", selectionColor: "#93c5fd" }} />
 ```
 

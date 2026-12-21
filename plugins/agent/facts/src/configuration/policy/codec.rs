@@ -104,6 +104,7 @@ fn normalize_policy(policy: &mut RuntimePolicy) -> Result<(), String> {
     external_agents(&policy.external_agents)?;
     prompt_templates(&mut policy.prompt_templates)?;
     image_generation(&policy.image_generation)?;
+    dictation(&mut policy.dictation)?;
     policy.storage_lifecycle.validate()?;
     Ok(())
 }
@@ -115,6 +116,7 @@ fn normalize_operation(operation: &mut RuntimePolicyMutation) -> Result<(), Stri
         RuntimePolicyMutation::SetExternalAgents { value } => external_agents(value),
         RuntimePolicyMutation::SetPromptTemplates { value } => prompt_templates(value),
         RuntimePolicyMutation::SetImageGeneration { value } => image_generation(value),
+        RuntimePolicyMutation::SetDictation { value } => dictation(value),
         RuntimePolicyMutation::SetStorageLifecycle { value } => value.validate(),
         RuntimePolicyMutation::SetRemoteModelSharing { .. }
         | RuntimePolicyMutation::SetPersonalization { .. }
@@ -150,6 +152,72 @@ fn image_generation(value: &ImageGenerationPolicy) -> Result<(), String> {
             return Err("imageGeneration target requires non-empty trimmed identifiers".into());
         }
     }
+    Ok(())
+}
+
+pub fn normalize_dictation_optional_value(
+    field: &str,
+    value: Option<String>,
+    max_chars: usize,
+) -> Result<Option<String>, String> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    if controls(&raw) {
+        return Err(format!("dictation.{field} contains control characters"));
+    }
+    let trimmed = trim(&raw);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(format!("dictation.{field} exceeds {max_chars} characters"));
+    }
+    if trimmed == raw {
+        Ok(Some(raw))
+    } else {
+        Ok(Some(trimmed.to_owned()))
+    }
+}
+
+fn normalize_dictation_optional(
+    field: &str,
+    value: &mut Option<String>,
+    max_chars: usize,
+) -> Result<(), String> {
+    let normalized = normalize_dictation_optional_value(field, value.take(), max_chars)?;
+    *value = normalized;
+    Ok(())
+}
+
+fn dictation(value: &mut DictationPolicy) -> Result<(), String> {
+    if let Some(DictationTarget::Connection {
+        connection_id,
+        protocol,
+        model,
+    }) = &mut value.target
+    {
+        if controls(connection_id) {
+            return Err("dictation.target.connectionId contains control characters".into());
+        }
+        let trimmed_id = trim(connection_id);
+        if trimmed_id.is_empty() {
+            return Err("dictation.target.connectionId requires a non-empty identifier".into());
+        }
+        if trimmed_id != connection_id {
+            *connection_id = trimmed_id.to_owned();
+        }
+        normalize_dictation_optional("target.model", model, MAX_DICTATION_MODEL_CHARS)?;
+        if *protocol == DictationProtocol::DeepseekToolsAsr {
+            *model = None;
+        }
+    }
+    normalize_dictation_optional(
+        "language",
+        &mut value.language,
+        MAX_DICTATION_LANGUAGE_CHARS,
+    )?;
+    normalize_dictation_optional("prompt", &mut value.prompt, MAX_DICTATION_PROMPT_CHARS)?;
     Ok(())
 }
 
@@ -449,5 +517,85 @@ mod tests {
             }
         }));
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn dictation_policy_legacy_decode_normalizes_and_validates() {
+        let mut snapshot = RuntimePolicySnapshot {
+            revision: 4,
+            policy: RuntimePolicy::default(),
+        };
+        let encoded = serde_json::to_value(&snapshot).unwrap();
+        assert!(encoded["policy"].get("dictation").is_none());
+        let decoded = decode_canonical_snapshot(encoded).unwrap();
+        assert_eq!(decoded.policy.dictation, DictationPolicy::default());
+
+        let normalized = normalize_mutation(json!({
+            "expectedRevision": 4,
+            "operation": {
+                "kind": "set_dictation",
+                "value": {
+                    "target": {
+                        "kind": "connection",
+                        "connectionId": "  conn-1  ",
+                        "protocol": "deepseek_tools_asr",
+                        "model": "ignored-for-deepseek"
+                    },
+                    "allowLoopback": true,
+                    "language": "  zh  ",
+                    "prompt": "  Maka  "
+                }
+            }
+        }))
+        .unwrap();
+        let RuntimePolicyMutation::SetDictation { value } = normalized.operation else {
+            panic!("expected set_dictation");
+        };
+        assert_eq!(
+            value,
+            DictationPolicy {
+                target: Some(DictationTarget::Connection {
+                    connection_id: "conn-1".into(),
+                    protocol: DictationProtocol::DeepseekToolsAsr,
+                    model: None,
+                }),
+                allow_loopback: true,
+                language: Some("zh".into()),
+                prompt: Some("Maka".into()),
+            }
+        );
+
+        snapshot.policy.dictation = value;
+        let roundtrip = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(decode_canonical_snapshot(roundtrip).unwrap(), snapshot);
+
+        assert!(
+            normalize_mutation(json!({
+                "expectedRevision": 4,
+                "operation": {
+                    "kind": "set_dictation",
+                    "value": {
+                        "target": {
+                            "kind": "connection",
+                            "connectionId": "   ",
+                            "protocol": "openai_audio_transcriptions"
+                        }
+                    }
+                }
+            }))
+            .is_err()
+        );
+        assert!(
+            normalize_mutation(json!({
+                "expectedRevision": 4,
+                "operation": {
+                    "kind": "set_dictation",
+                    "value": {
+                        "language": "en\u{0007}"
+                    }
+                }
+            }))
+            .is_err()
+        );
     }
 }

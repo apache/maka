@@ -22,12 +22,17 @@ use iroh_relay::server::{
     Access, AccessControl, CertConfig, ClientRequest, QuicConfig, RelayConfig, RelayService,
     Server, ServerConfig, TlsConfig, http_server::TlsConfig as HttpTlsConfig,
 };
+use maka_remote_pairing::{DevicePublicKey, RELAY_GRANT_PREFIX, RelaySecret};
 use rustls::{
     ServerConfig as RustlsConfig,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject},
 };
 use sha2::{Digest, Sha256};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, task::JoinSet};
 
@@ -509,13 +514,44 @@ impl RelayTls {
 }
 
 #[derive(Debug)]
-struct BearerDigest([u8; 32]);
+struct QuicBindError {
+    addr: SocketAddr,
+    source: iroh_relay::server::SpawnError,
+}
 
-impl AccessControl for BearerDigest {
+impl std::fmt::Display for QuicBindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "failed to bind QUIC UDP listener on {}", self.addr)?;
+        let mut cursor = std::error::Error::source(&self.source);
+        while let Some(cause) = cursor {
+            write!(f, ": {cause}")?;
+            cursor = cause.source();
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for QuicBindError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[derive(Debug)]
+struct RelayAccessControl(RelaySecret);
+
+impl AccessControl for RelayAccessControl {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         if let Some(token) = request.auth_token() {
             let actual: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-            if bool::from(self.0.ct_eq(&actual)) {
+            if bool::from(self.0.root_digest().ct_eq(&actual)) {
+                return Access::Allow;
+            }
+            if token.starts_with(RELAY_GRANT_PREFIX)
+                && let Ok(peer) = DevicePublicKey::from_bytes(request.endpoint_id().as_bytes())
+                && let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH)
+                && self.0.verify_grant(&token, &peer, now.as_secs()).is_ok()
+            {
                 return Access::Allow;
             }
         }
@@ -570,7 +606,8 @@ impl RelayServer {
         });
         if let Some(token) = auth_token {
             validate_bearer(token)?;
-            relay.access = Arc::new(BearerDigest(Sha256::digest(token.as_bytes()).into()));
+            let secret = RelaySecret::new(token)?;
+            relay.access = Arc::new(RelayAccessControl(secret));
         }
         let mut companion_tls_config = None;
         if let Some(addr) = https {
@@ -594,7 +631,18 @@ impl RelayServer {
             );
             config.quic = Some(qad);
         }
-        let server = Server::spawn(config).await?;
+        let server = Server::spawn(config).await.map_err(|error| {
+            if let Some(addr) = quic
+                && matches!(error, iroh_relay::server::SpawnError::QuicSpawn { .. })
+            {
+                Box::new(QuicBindError {
+                    addr,
+                    source: error,
+                }) as Box<dyn std::error::Error + Send + Sync>
+            } else {
+                Box::new(error)
+            }
+        })?;
         let mut plain_listener = JoinSet::new();
         let service = server
             .relay_service()

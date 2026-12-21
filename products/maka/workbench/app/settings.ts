@@ -23,6 +23,7 @@ import { invalidateUsageLimits } from './usageLimitsReading';
 import { message, UiError } from './text';
 import { sameValue } from '../../../../plugins/shared/value';
 import { providerVendorMode, requiresSubscriptionRiskAck } from './providerCatalog';
+import { isLoopbackBaseUrl } from './dictationSettingsCore';
 import { providerLabel } from './settingsLabels';
 import type {
   CatalogModelReference,
@@ -226,7 +227,7 @@ export function createModelSettings(
   active: () => boolean,
   initialModel?: ModelSelection,
   restored?: ModelSettingsSnapshot,
-  connectionSaved?: (id: string) => void,
+  connectionSaved?: (id: string) => boolean | void,
   enableDictation?: (id: string) => Promise<void>,
 ) {
   const { busy, error, notice, pending, pendingKnown, report, mutate, run } = operations;
@@ -664,8 +665,7 @@ export function createModelSettings(
       });
     }
     if (detail.kind !== 'ready') throw rejection({ kind: 'connection_stale' });
-    if (!detail.editing)
-      throw new UiError('Editable connection facts are unavailable. Editing is disabled.');
+    if (!detail.editing) throw new UiError('Could not load this connection for editing.');
     return detail;
   };
   const readCredential = async (detail: Detail) => {
@@ -825,7 +825,7 @@ export function createModelSettings(
         page.set('connections');
         notice.set(
           message(
-            'The change was committed. Its editable snapshot could not be reopened; no further changes can be saved here.',
+            'Changes saved, but the connection could not be reloaded. Reopen it to make further changes.',
           ),
         );
       }
@@ -848,9 +848,13 @@ export function createModelSettings(
       const form = editor();
       if (!form) return;
       const apiKey = hasKey(form) ? form.apiKey : '';
+      const credentialSatisfied = (f: ConnectionEditor) =>
+        Boolean(credential()?.configured) ||
+        Boolean(f.provider.descriptor.anonymous) ||
+        isLoopbackBaseUrl(f.baseUrl);
       const useForDictation = offersDictation() && form.useForDictation;
-      if (useForDictation && !apiKey.trim() && !credential()?.configured)
-        throw new UiError('Enter a DeepSeek API key to enable dictation.');
+      if (useForDictation && !apiKey.trim() && !credentialSatisfied(form))
+        throw new UiError('Enter an API key to enable dictation.');
       if (!form.name.trim()) throw new UiError('Enter a connection name.');
       const body = overlay(form.overlay);
       const config = configuration(form);
@@ -954,14 +958,18 @@ export function createModelSettings(
         if (!(await adopt(basis(detail), form.instance, 'committed'))) return;
         notice.set(message('Connection and API key saved.'));
       } else if (alive && !result) notice.set(message('No connection changes.'));
-      if (useForDictation && enableDictation && detail && credential()?.configured) {
+      if (useForDictation && enableDictation && detail && credentialSatisfied(form)) {
         await enableDictation(detail.target.connectionId);
         if (!alive || editor()?.instance !== form.instance) return;
         editor.set({ ...editor()!, useForDictation: false });
         notice.set(message('Connection saved and dictation enabled.'));
       }
-      if (connectionSaved && detail && credential()?.configured) {
-        connectionSaved(detail.target.connectionId);
+      if (
+        connectionSaved &&
+        detail &&
+        credentialSatisfied(form) &&
+        connectionSaved(detail.target.connectionId) !== false
+      ) {
         return;
       }
       await loadConnections();

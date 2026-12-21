@@ -12,6 +12,9 @@ function App() {
     <View style={{ flex: 1, paddingTop: 64 }}>
       <View testID="none" style={{ pointerEvents: "none", height: 20 }} />
       <View testID="box-none" style={{ pointerEvents: "box-none", height: 20 }} />
+      <View testID="class-box-none" class="pointer-events-box-none h-5">
+        <View testID="class-box-none-child" class="h-2" />
+      </View>
       <View testID="slop" hitSlop={10} onPress={() => {}} style={{ height: 20 }} />
       <View
         testID="slop-sides"

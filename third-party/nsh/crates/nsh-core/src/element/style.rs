@@ -859,6 +859,7 @@ crate::static_reactive!(Length: Length, Points, Rems, AbsoluteLength, DefiniteLe
 crate::static_reactive!(DefiniteLength: Points, Rems, AbsoluteLength, DefiniteLength, Percentage);
 crate::static_reactive!(AbsoluteLength: Points, Rems, AbsoluteLength);
 crate::static_reactive!(Points: Points);
+crate::static_reactive!(Option<Points>: Points);
 crate::static_reactive!(LineHeight: LineHeight, Points, Rems, AbsoluteLength);
 crate::static_reactive!(Radians: Radians);
 crate::static_reactive!(Percentage: Percentage);
@@ -1883,6 +1884,12 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Shrinks when the container runs short of space (`shrink`).
+    fn flex_shrink_1(mut self) -> Self {
+        self.style().number(StyleKey::FlexShrink, 1.0);
+        self
+    }
+
     /// Children at the cross axis' start.
     fn items_start(mut self) -> Self {
         self.style().value(
@@ -2094,6 +2101,16 @@ pub trait Styled: Sized {
     /// The parent's full size.
     fn size_full(self) -> Self {
         self.size(relative(1.0))
+    }
+
+    /// At most the parent's full width (`max-w-full`).
+    fn max_w_full(self) -> Self {
+        self.max_w(relative(1.0))
+    }
+
+    /// At most the parent's full height (`max-h-full`).
+    fn max_h_full(self) -> Self {
+        self.max_h(relative(1.0))
     }
 
     /// Width over height.
@@ -3207,9 +3224,10 @@ pub trait Styled: Sized {
     }
 
     /// Apple's Liquid Glass behind the element (`glassEffect`; iOS 26 and
-    /// macOS 26), its `backdropFilter` elsewhere. Pass
+    /// macOS 26, a matching material on Android 13), its `backdropFilter`
+    /// elsewhere. Pass
     /// `GlassEffect::Regular.interactive()` for glass that reacts to presses
-    /// on iOS 26 and macOS 27 and later (`"regular interactive"`).
+    /// on iOS 26, macOS 27 and Android 13 and later (`"regular interactive"`).
     fn glass_effect(mut self, glass: impl Into<crate::Glass>) -> Self {
         self.style().value(
             StyleKey::GlassEffect,
@@ -5397,6 +5415,10 @@ mod tests {
         same(s().col_span(2).row_span(2), "col-span-2 row-span-2");
         same(s().col_start(2).col_end(-1), "col-start-2 col-end-[-1]");
         same(s().flex_grow(2.0).flex_shrink(0.0), "grow-2 shrink-0");
+        same(
+            s().max_w_full().max_h_full().flex_shrink_1(),
+            "max-w-full max-h-full shrink",
+        );
         same(
             s().grid_rows(2).grid_flow_col(),
             "grid-rows-2 grid-flow-col",

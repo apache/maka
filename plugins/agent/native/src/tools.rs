@@ -684,8 +684,9 @@ pub(crate) fn catalog(
                         Group::History,
                         Some(AutomationOperation::SessionRead),
                     ),
+                    "agentRole" => (Some(Kind::AgentRole), Group::Sessions, None),
                     "sessionManage" | "respond" | "sessionStop" | "roles" | "role"
-                    | "saveRole" | "deleteRole" | "agentRole" => (None, Group::Sessions, None),
+                    | "saveRole" | "deleteRole" => (None, Group::Sessions, None),
                     _ => (None, Group::Other, None),
                 }
             } else if contract == &process_contract {

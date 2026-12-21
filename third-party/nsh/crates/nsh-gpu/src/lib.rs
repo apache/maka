@@ -56,6 +56,9 @@ use nsh_core::{
 };
 pub use wgpu;
 
+#[cfg(target_arch = "wasm32")]
+mod web;
+
 /// What a GPU view draws: the app's own wgpu code, run on the surface's
 /// render thread.
 pub trait GpuRenderer: Send + 'static {
@@ -387,6 +390,10 @@ type Make = Arc<dyn Fn() -> Box<dyn GpuRenderer> + Send + Sync>;
 
 /// The source of renderers `make` makes: a view mounted with it makes one.
 pub fn renderer_source<R: GpuRenderer>(make: impl Fn() -> R + Send + Sync + 'static) -> GpuSource {
+    // The web runs renderers on the page's main thread, through a runtime
+    // only apps that make renderers link.
+    #[cfg(target_arch = "wasm32")]
+    web::install();
     let make: Make = Arc::new(move || Box::new(make()));
     GpuSource::new(make)
 }

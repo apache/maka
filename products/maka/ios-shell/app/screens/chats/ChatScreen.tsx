@@ -436,6 +436,19 @@ function groupHistoryTurns(chunks: readonly AgentHistoryChunk[]): DisplayTurn[] 
               : undefined,
         });
       }
+      if (ch.foldedWork) {
+        turns.push({
+          kind: 'agent',
+          key: `${row.key}/folded`,
+          role: 'assistant',
+          activityKey: `${row.key}/folded`,
+          activity: [],
+          bodies: [],
+          groups: [],
+          folded: ch,
+        });
+        lastTurn = historyTurnKey(ch);
+      }
       continue;
     }
 
@@ -804,9 +817,11 @@ export function ChatScreen(
         ? tr('Side Question · {title}', { title: source.preview })
         : tr('Side Question');
     }
+    const rawTitle = session().title;
+    const resolvedTitle = isBot() && !rawTitle ? 'Baka' : rawTitle;
     return side() && !showContext()
-      ? tr('Side Question · {title}', { title: session().title })
-      : session().title;
+      ? tr('Side Question · {title}', { title: resolvedTitle })
+      : resolvedTitle;
   };
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
   const isBot = computed(
@@ -925,6 +940,8 @@ export function ChatScreen(
     return roomReply(target);
   };
   const replyName = (reply?: RoomReply) => {
+    const author = reply && byId().get(reply.id)?.author;
+    if (author?.kind === 'guest_human' || author?.kind === 'guest_agent') return author.displayName;
     if (!reply || (!reply.sender && byId().get(reply.id)?.author.kind !== 'human'))
       return tr('Reply');
     const member = reply.sender && transcriptMembers().get(reply.sender);

@@ -120,13 +120,15 @@ fn run_deferred(
     let (active, foreground) = watch::channel(false);
     let (shell, requests) = Shell::new(foreground);
     let (quit_tx, mut quit_rx) = watch::channel(false);
-    let (startup_config, startup_host, view_ready_rx) =
+    let (mut startup_config, startup_host, view_ready_rx) =
         crate::startup_progress::build_startup_config(
             &root_path,
             started,
             runtime.handle().clone(),
             shell.exit_sender(),
         );
+    crate::shell::enable_links(&mut startup_config);
+    let startup_links = maka_workbench::bindings::StartupLinks::capture(&mut startup_config);
     let options = window_options(&shell, property);
     carry_out(requests, &runtime);
     let updater_slot: Arc<std::sync::Mutex<Option<Arc<crate::updater::Controller>>>> =
@@ -182,7 +184,8 @@ fn run_deferred(
             .get::<UiReload>()
             .expect("the admitted workbench owns its UI reload channel")
             .take_requests();
-        let attached = shell.attach(config);
+        let mut attached = shell.attach(config);
+        attached.context = attached.context.with(startup_links);
         let reload_config = attached.clone();
         with_running_view(move |view| {
             view.load_with_config(attached);
@@ -530,6 +533,7 @@ fn window_options(shell: &Shell, property: nsh_platform_windows::PreclaimedInsta
         // Passing a `.png` here relies on `windows.rc` embedding resource ID 1
         // so `has_own_icon()` stays true and `set_startup_icon` is skipped.
         icon,
+        schemes: vec!["maka".into()],
         preclaimed_instance: Some(property),
         single_instance: true,
         title: TITLE.into(),

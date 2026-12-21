@@ -28,12 +28,19 @@ struct Node {
     /// A scroll view's content container, once `contentStyle` /
     /// `contentClass` made it: its children are inserted into it.
     content: Option<NodeId>,
+    /// The reactive owner that created this node has been disposed.
+    disposed: bool,
+    /// This node was explicitly removed from a parent via `remove_child`.
+    removed: bool,
 }
 pub(super) struct Dom {
     bindings: Rc<Bindings>,
     /// Live nodes by `id >> 1` (root `1` at slot `0`, even host IDs `2, 4, …`
     /// at `1, 2, …`), matching `nsh-js`'s `Dom`.
     nodes: RefCell<IdTable<Node>>,
+    /// Detached, disposed nodes queued to emit `Op::Release` once the active
+    /// browser call unwinds (after sibling cleanups and removals finish).
+    pending_releases: RefCell<Vec<NodeId>>,
     next: Cell<u32>,
     warnings: RefCell<protocol::Warnings>,
 }
@@ -62,11 +69,14 @@ impl Dom {
                 prev_sibling: None,
                 next_sibling: None,
                 content: None,
+                disposed: false,
+                removed: false,
             },
         );
         Self {
             bindings,
             nodes: RefCell::new(nodes),
+            pending_releases: RefCell::default(),
             next: Cell::new(2),
             warnings: RefCell::default(),
         }
@@ -95,6 +105,8 @@ impl Dom {
                     prev_sibling: None,
                     next_sibling: None,
                     content: None,
+                    disposed: false,
+                    removed: false,
                 },
             );
         }
@@ -190,6 +202,7 @@ impl Dom {
         child_node.prev_sibling = prev;
         child_node.next_sibling = before;
         child_node.mounted = Some(child);
+        child_node.removed = false;
     }
     /// The content container of scroll view `id`, made on first use: a view
     /// its children move into, which `contentStyle` / `contentClass` style.
@@ -391,7 +404,7 @@ impl Dom {
     }
     fn remove_child(&self, parent: NodeId, child: NodeId) -> Result<(), PropError> {
         let parent = self.content_of(parent, child);
-        let old = {
+        let (old, queue_release) = {
             let child_slot = Self::slot(child).ok_or_else(|| PropError("released node".into()))?;
             let mut nodes = self.nodes.borrow_mut();
             let node = nodes
@@ -400,14 +413,158 @@ impl Dom {
             if node.parent != Some(parent) {
                 return Ok(());
             }
-            Self::unlink_child(&mut nodes, parent, child_slot)
+            let old = Self::unlink_child(&mut nodes, parent, child_slot);
+            let queue_release = if let Some(node) = nodes.get_mut(child_slot) {
+                node.removed = true;
+                node.disposed
+            } else {
+                false
+            };
+            (old, queue_release)
         };
+        if queue_release {
+            self.pending_releases.borrow_mut().push(child);
+        }
         self.bindings
             .ops
             .borrow_mut()
             .push(Op::Remove { parent, child });
         drop(old);
         Ok(())
+    }
+    /// Marks nodes created under a disposed reactive owner and queues any that
+    /// were already detached via `remove_child` for synchronous release.
+    fn mark_disposed(&self, ids: &Value) -> Result<(), PropError> {
+        let length = ids.length()?.unwrap_or(0);
+        let mut raw_ids = Vec::with_capacity(length);
+        for index in 0..length {
+            if let Some(id) = ids.index(index)?.as_number() {
+                raw_ids.push(id as u32);
+            }
+        }
+        let mut nodes = self.nodes.borrow_mut();
+        let mut pending = self.pending_releases.borrow_mut();
+        for id in raw_ids {
+            let Some(slot) = Self::slot(id).filter(|&s| s > 0) else {
+                continue;
+            };
+            let Some(node) = nodes.get_mut(slot) else {
+                continue;
+            };
+            node.disposed = true;
+            if node.removed && node.parent.is_none() {
+                pending.push(id);
+            }
+        }
+        Ok(())
+    }
+    /// Removes `stack` roots and any disposed descendants (plus internal scroll
+    /// content containers) from `nodes`, returning released node IDs and
+    /// unlinked `mounted` values for dropping outside the borrow.
+    fn release_subtree(
+        nodes: &mut IdTable<Node>,
+        mut stack: Vec<NodeId>,
+    ) -> (Vec<NodeId>, Vec<Value>) {
+        let mut released = Vec::new();
+        let mut detached = Vec::new();
+        while let Some(id) = stack.pop() {
+            let Some(slot) = Self::slot(id).filter(|&s| s > 0) else {
+                continue;
+            };
+            let Some(node) = nodes.remove(slot) else {
+                continue;
+            };
+            if let Some(parent_id) = node.parent {
+                let prev = node.prev_sibling;
+                let next = node.next_sibling;
+                let parent_slot = Self::slot(parent_id);
+                if let Some(prev_id) = prev {
+                    if let Some(prev_slot) = Self::slot(prev_id)
+                        && let Some(prev_node) = nodes.get_mut(prev_slot)
+                    {
+                        prev_node.next_sibling = next;
+                    }
+                } else if let Some(pslot) = parent_slot
+                    && let Some(parent_node) = nodes.get_mut(pslot)
+                {
+                    parent_node.first_child = next;
+                }
+                if let Some(next_id) = next {
+                    if let Some(next_slot) = Self::slot(next_id)
+                        && let Some(next_node) = nodes.get_mut(next_slot)
+                    {
+                        next_node.prev_sibling = prev;
+                    }
+                } else if let Some(pslot) = parent_slot
+                    && let Some(parent_node) = nodes.get_mut(pslot)
+                {
+                    parent_node.last_child = prev;
+                }
+            }
+            if let Some(val) = node.mounted {
+                detached.push(val);
+            }
+            released.push(id);
+            let content = node.content;
+            let mut cur = node.first_child;
+            while let Some(child_id) = cur {
+                let Some(child_slot) = Self::slot(child_id) else {
+                    break;
+                };
+                let Some(child) = nodes.get_mut(child_slot) else {
+                    break;
+                };
+                cur = child.next_sibling.take();
+                child.prev_sibling = None;
+                child.parent = None;
+                if let Some(val) = child.mounted.take() {
+                    detached.push(val);
+                }
+                if child.disposed || content == Some(child_id) {
+                    stack.push(child_id);
+                }
+            }
+        }
+        (released, detached)
+    }
+    /// Emits `Op::Release` for detached, disposed subtrees queued during the
+    /// outermost browser call and notifies JS to drop their weak table entries.
+    /// Once flushed, a detached node whose creating owner/computation disposed
+    /// cannot be re-inserted in a later batch (same-batch re-insertion and
+    /// externally owned nodes remain valid).
+    pub(super) fn flush_releases(&self) {
+        let candidates = std::mem::take(&mut *self.pending_releases.borrow_mut());
+        if candidates.is_empty() {
+            return;
+        }
+        let (released, detached) = {
+            let mut nodes = self.nodes.borrow_mut();
+            let mut roots = Vec::new();
+            for id in candidates {
+                let Some(slot) = Self::slot(id).filter(|&s| s > 0) else {
+                    continue;
+                };
+                let Some(node) = nodes.get(slot) else {
+                    continue;
+                };
+                if node.disposed && node.removed && node.parent.is_none() {
+                    roots.push(id);
+                }
+            }
+            Self::release_subtree(&mut nodes, roots)
+        };
+        if !released.is_empty() {
+            {
+                let mut ops = self.bindings.ops.borrow_mut();
+                for &id in &released {
+                    ops.push(Op::Release { id });
+                }
+            }
+            for id in released {
+                invoke(55, id, 0, 0, 0.0);
+            }
+        }
+        drop(detached);
     }
     fn is_in_place(&self, parent: NodeId, id: NodeId, before: Option<NodeId>) -> bool {
         let Some(slot) = Self::slot(id) else {
@@ -418,6 +575,10 @@ impl Dom {
             .get(slot)
             .is_some_and(|n| n.parent == Some(parent) && n.next_sibling == before)
     }
+    /// Reports child JS handles solely held by non-root parent nodes.
+    /// Invariant: Rust must clone (`retain`) a traced `Value` before moving it
+    /// into untraced storage outside its owner node so `Values::retain`
+    /// promotes its slot.
     pub(super) fn trace_edges(&self, edges: &mut Vec<(u32, u32, u32, u32)>) {
         for (_, node) in self.nodes.borrow().iter() {
             if let (Some(parent), Some(value)) = (node.parent, &node.mounted)
@@ -441,6 +602,18 @@ impl Dom {
                     .ops
                     .borrow_mut()
                     .push(Op::Command { id, command });
+                Ok(Value(0))
+            }
+            317 => {
+                self.mark_disposed(&args.index(0)?)?;
+                Ok(Value(0))
+            }
+            316 => {
+                let host = Self::id(&args.index(0)?)?;
+                self.bindings.ops.borrow_mut().push(Op::SetListened {
+                    host,
+                    listened: args.index(1)?.truthy(),
+                });
                 Ok(Value(0))
             }
             313 => {
@@ -657,62 +830,24 @@ impl Dom {
             }
             307 => {
                 let id = args.index(0)?.as_number().unwrap_or(0.0) as u32;
-                let Some(slot) = Self::slot(id).filter(|&s| s > 0) else {
-                    return Ok(Value(0));
-                };
-                let (node, detached) = {
+                let (released, detached) = {
                     let mut nodes = self.nodes.borrow_mut();
-                    let Some(node) = nodes.remove(slot) else {
-                        return Ok(Value(0));
-                    };
-                    if let Some(parent_id) = node.parent {
-                        let prev = node.prev_sibling;
-                        let next = node.next_sibling;
-                        let parent_slot = Self::slot(parent_id);
-                        if let Some(prev_id) = prev {
-                            if let Some(prev_slot) = Self::slot(prev_id)
-                                && let Some(prev_node) = nodes.get_mut(prev_slot)
-                            {
-                                prev_node.next_sibling = next;
-                            }
-                        } else if let Some(pslot) = parent_slot
-                            && let Some(parent_node) = nodes.get_mut(pslot)
-                        {
-                            parent_node.first_child = next;
-                        }
-                        if let Some(next_id) = next {
-                            if let Some(next_slot) = Self::slot(next_id)
-                                && let Some(next_node) = nodes.get_mut(next_slot)
-                            {
-                                next_node.prev_sibling = prev;
-                            }
-                        } else if let Some(pslot) = parent_slot
-                            && let Some(parent_node) = nodes.get_mut(pslot)
-                        {
-                            parent_node.last_child = prev;
-                        }
-                    }
-                    let mut detached = Vec::new();
-                    let mut cur = node.first_child;
-                    while let Some(child_id) = cur {
-                        let Some(child_slot) = Self::slot(child_id) else {
-                            break;
-                        };
-                        let Some(child) = nodes.get_mut(child_slot) else {
-                            break;
-                        };
-                        cur = child.next_sibling.take();
-                        child.prev_sibling = None;
-                        child.parent = None;
-                        if let Some(val) = child.mounted.take() {
-                            detached.push(val);
-                        }
-                    }
-                    (node, detached)
+                    Self::release_subtree(&mut nodes, vec![id])
                 };
-                self.bindings.ops.borrow_mut().push(Op::Release { id });
+                if !released.is_empty() {
+                    {
+                        let mut ops = self.bindings.ops.borrow_mut();
+                        for &rid in &released {
+                            ops.push(Op::Release { id: rid });
+                        }
+                    }
+                    for &rid in &released {
+                        if rid != id {
+                            invoke(55, rid, 0, 0, 0.0);
+                        }
+                    }
+                }
                 drop(detached);
-                drop(node);
                 Ok(Value(0))
             }
             _ => Err(PropError("unknown DOM operation".into())),

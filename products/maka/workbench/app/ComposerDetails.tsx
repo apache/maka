@@ -23,23 +23,16 @@ import {
   effect,
   inputAction,
   platform,
-  Scroll,
   signal,
   Text,
-  untracked,
   View,
   windowSize,
 } from 'nsh';
 import {
-  BotChoiceCard,
-  type BotChoiceDismissHandler,
-  type BotChoiceSubmitHandler,
-} from './BotChoiceCard';
-import {
-  deriveBotActionQueue,
-  hasNewBotActionQueueItems,
+  deriveBotChoiceViewportStrip,
+  resolveBotChoiceStripStepTarget,
+  type BotChoiceVisibilitySnapshot,
   type BotOpenChoiceLike,
-  type WaitingBotWorkerLike,
 } from './botChoicesCore';
 import type {
   ComposerSession,
@@ -59,8 +52,11 @@ import {
   captionTextStyle,
   controlStyle,
   fontWeights,
+  isTouchIdiom,
   lineWidth,
+  quietActiveStyle,
   quietFocusStyle,
+  quietHoverStyle,
   radius,
   stateLayer,
   textTooltip,
@@ -408,203 +404,172 @@ export function ComposerDetails(props: {
   );
 }
 
-export function BotActionQueueShelf<W extends WaitingBotWorkerLike>(props: {
-  sessionId(): string | null;
+export function BotChoiceViewportStrip(props: {
   openChoices(): readonly BotOpenChoiceLike[];
-  waitingWorkers(): readonly W[];
-  onSubmitChoice?: BotChoiceSubmitHandler;
-  onDismissChoice?: BotChoiceDismissHandler;
-  onOpenWorker?(worker: W): void;
+  visibility(): BotChoiceVisibilitySnapshot | null;
+  lastFocusedKey?(): string | null;
+  onJumpChoice(choice: BotOpenChoiceLike): void;
 }) {
-  const queue = computed(() => deriveBotActionQueue(props.openChoices(), props.waitingWorkers()));
-  const expanded = signal(true);
-  let knownKeys = new Set<string>();
-
-  effect(() => {
-    const current = queue();
-    if (current.isEmpty) {
-      knownKeys = new Set();
-      return;
+  const strip = computed(() => {
+    const snapshot = props.visibility();
+    if (!snapshot) {
+      return deriveBotChoiceViewportStrip([], {
+        inChatView: true,
+        loadedEntryKeys: new Set(),
+        visibleRowKeys: new Set(),
+      });
     }
-    if (hasNewBotActionQueueItems(knownKeys, current.itemKeys)) {
-      expanded.set(true);
-    }
-    knownKeys = new Set(current.itemKeys);
+    return deriveBotChoiceViewportStrip(
+      props.openChoices(),
+      snapshot,
+      props.lastFocusedKey?.() ?? null,
+    );
   });
 
-  const toggleExpanded = () => {
-    expanded.set(!untracked(expanded));
+  const isTerminal = () => platform.idiom === 'terminal';
+  const isTouch = () => !isTerminal() && isTouchIdiom();
+  const arrowButtonSize = () => (isTerminal() ? 18 : isTouch() ? 36 : 22);
+  const countLabel = () => tr('botChoice.pendingCount', { count: strip().openCount });
+  const jumpActive = () => {
+    const target = strip().activeChoice;
+    if (target) props.onJumpChoice(target);
   };
-  const drawerMaxHeight = () => Math.max(120, Math.min(320, Math.floor(windowSize().height * 0.4)));
-  const countLabel = () => tr('{count} waiting on you', { count: queue().totalCount });
-  const chevronName = () => (expanded() ? 'down' : platform.idiom === 'terminal' ? 'right' : 'up');
-
-  const body = () => (
-    <If when={expanded()}>
-      <Scroll
-        accessibilityLabel={tr('Waiting on you')}
-        style={{
-          maxHeight: drawerMaxHeight(),
-          minHeight: 0,
-          flexShrink: 1,
-          flexGrow: 0,
-          borderBottomWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
-          borderTopWidth: platform.idiom === 'terminal' ? lineWidth() : 0,
-          borderColor: C.line,
-        }}
-      >
-        <View
-          style={{
-            paddingHorizontal: platform.idiom === 'terminal' ? 8 : 12,
-            paddingVertical: platform.idiom === 'terminal' ? 6 : 10,
-            gap: 8,
-          }}
-        >
-          <Each of={queue().openChoices} key={(item) => `${item.sequence}:${item.choices.id}`}>
-            {(item) => (
-              <BotChoiceCard
-                compact
-                sessionId={props.sessionId() ?? undefined}
-                sequence={item().sequence}
-                choices={() => item().choices}
-                onSubmit={props.onSubmitChoice}
-                onDismiss={props.onDismissChoice}
-              />
-            )}
-          </Each>
-          <Each of={queue().waitingWorkers} key={(worker) => worker.id}>
-            {(worker) => (
-              <Button
-                accessibilityLabel={tr('Open waiting task {title}', { title: worker().title })}
-                onPress={() => props.onOpenWorker?.(worker())}
-                style={{
-                  alignSelf: 'stretch',
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 8,
-                  paddingHorizontal: platform.idiom === 'terminal' ? 6 : 10,
-                  paddingVertical: platform.idiom === 'terminal' ? 4 : 8,
-                  borderRadius: radius(6),
-                  borderWidth: lineWidth(),
-                  borderColor: C.line,
-                  backgroundColor: C.card,
-                }}
-                hoverStyle={{ backgroundColor: stateLayer('hover') }}
-                activeStyle={{ backgroundColor: stateLayer('press') }}
-                focusStyle={quietFocusStyle()}
-              >
-                <Icon name="pause" color={C.warning} />
-                <Text
-                  style={[
-                    {
-                      ...captionTextStyle,
-                      color: C.text,
-                      fontWeight: fontWeights.medium,
-                      flex: 1,
-                      minWidth: 0,
-                    },
-                    { numberOfLines: 1 },
-                  ]}
-                >
-                  {worker().title}
-                </Text>
-                <Icon name="right" color={C.muted} />
-              </Button>
-            )}
-          </Each>
-        </View>
-      </Scroll>
-    </If>
-  );
-
-  const header = () => (
-    <Button
-      accessibilityLabel={countLabel()}
-      accessibilityState={{ expanded: expanded() }}
-      onPress={toggleExpanded}
-      style={{
-        alignSelf: 'stretch',
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 8,
-        paddingHorizontal: platform.idiom === 'terminal' ? 8 : 12,
-        paddingVertical: platform.idiom === 'terminal' ? 4 : 7,
-      }}
-      hoverStyle={{ backgroundColor: stateLayer('hover') }}
-      activeStyle={{ backgroundColor: stateLayer('press') }}
-      focusStyle={quietFocusStyle()}
-    >
-      <View
-        style={{
-          minWidth: 18,
-          height: 18,
-          paddingHorizontal: 5,
-          borderRadius: 9,
-          backgroundColor: C.warning,
-          alignItems: 'center',
-          justifyContent: 'center',
-          flexShrink: 0,
-        }}
-      >
-        <Text
-          style={{
-            color: C.onAction,
-            fontSize: 11,
-            fontWeight: fontWeights.semibold,
-            lineHeight: 14,
-          }}
-        >
-          {String(queue().totalCount)}
-        </Text>
-      </View>
-      <Text
-        style={{
-          ...captionTextStyle,
-          color: C.text,
-          fontWeight: fontWeights.semibold,
-          flexShrink: 0,
-        }}
-      >
-        {countLabel()}
-      </Text>
-      <If when={!expanded() && queue().firstSummary.length > 0}>
-        <Text
-          style={[
-            { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
-            { numberOfLines: 1 },
-          ]}
-        >
-          {`· ${queue().firstSummary}`}
-        </Text>
-      </If>
-      <If when={expanded() || queue().firstSummary.length === 0}>
-        <View style={{ flex: 1 }} />
-      </If>
-      <Icon name={chevronName()} color={C.muted} />
-    </Button>
-  );
+  const stepChoice = (direction: -1 | 1) => {
+    const target = resolveBotChoiceStripStepTarget(
+      strip(),
+      props.openChoices(),
+      props.lastFocusedKey?.() ?? null,
+      direction,
+    );
+    if (target) props.onJumpChoice(target);
+  };
 
   return (
-    <If when={!queue().isEmpty}>
-      <ComposerShelf
-        inset={composerCorner}
-        accessibilityLabel={tr('Waiting on you')}
-        style={
-          platform.idiom === 'terminal'
-            ? undefined
-            : {
-                backgroundColor: C.sheet,
-                borderWidth: lineWidth(),
-                borderColor: C.line,
-                borderRadius: radius(12),
-                marginBottom: 8,
-              }
-        }
+    <If when={strip().visible}>
+      <View
+        accessibilityLabel={tr('Jump to pending choice')}
+        style={{
+          alignSelf: 'stretch',
+          height: isTerminal() || isTouch() ? undefined : 28,
+          minHeight: isTerminal() ? 24 : isTouch() ? 36 : 28,
+          flexDirection: 'row',
+          alignItems: 'center',
+          backgroundColor: isTerminal() ? C.card : C.sheet,
+          borderWidth: lineWidth(),
+          borderColor: isTerminal() ? C.line : C.lineSoft,
+          borderRadius: radius(isTerminal() ? 6 : 8),
+          marginBottom: isTerminal() ? 4 : 6,
+          overflow: 'hidden',
+        }}
       >
-        {platform.idiom === 'terminal' ? null : body()}
-        {header()}
-        {platform.idiom === 'terminal' ? body() : null}
-      </ComposerShelf>
+        <Button
+          accessibilityLabel={
+            strip().summary ? `${countLabel()} · ${strip().summary}` : countLabel()
+          }
+          tooltip={
+            isTerminal()
+              ? undefined
+              : textTooltip(() =>
+                  strip().summary ? `${countLabel()} · ${strip().summary}` : countLabel(),
+                )
+          }
+          onPress={jumpActive}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            alignSelf: 'stretch',
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+            paddingLeft: isTerminal() ? 8 : 10,
+            paddingRight: 6,
+          }}
+          hoverStyle={quietHoverStyle()}
+          activeStyle={quietActiveStyle()}
+          focusStyle={quietFocusStyle()}
+        >
+          <Icon name="unread" size={14} color={C.warning} />
+          <Text
+            style={{
+              ...captionTextStyle,
+              color: C.text,
+              fontWeight: fontWeights.medium,
+              flexShrink: 0,
+            }}
+          >
+            {countLabel()}
+          </Text>
+          <If when={strip().summary.length > 0}>
+            <Text
+              style={[
+                {
+                  ...captionTextStyle,
+                  color: C.secondary,
+                  flex: 1,
+                  minWidth: 0,
+                },
+                { numberOfLines: 1 },
+              ]}
+            >
+              {`· ${strip().summary}`}
+            </Text>
+          </If>
+        </Button>
+        <If when={!isTerminal()}>
+          <View
+            style={{
+              width: lineWidth(),
+              height: 14,
+              backgroundColor: C.lineSoft,
+              flexShrink: 0,
+            }}
+          />
+        </If>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 2,
+            paddingHorizontal: isTerminal() ? 4 : 3,
+            flexShrink: 0,
+          }}
+        >
+          <Button
+            accessibilityLabel={tr('Previous pending choice')}
+            tooltip={isTerminal() ? undefined : textTooltip(() => tr('Previous pending choice'))}
+            onPress={() => stepChoice(-1)}
+            style={{
+              width: arrowButtonSize(),
+              height: arrowButtonSize(),
+              borderRadius: radius(5),
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+            hoverStyle={quietHoverStyle()}
+            activeStyle={quietActiveStyle()}
+            focusStyle={quietFocusStyle()}
+          >
+            <Icon name="send" size={12} color={C.secondary} />
+          </Button>
+          <Button
+            accessibilityLabel={tr('Next pending choice')}
+            tooltip={isTerminal() ? undefined : textTooltip(() => tr('Next pending choice'))}
+            onPress={() => stepChoice(1)}
+            style={{
+              width: arrowButtonSize(),
+              height: arrowButtonSize(),
+              borderRadius: radius(5),
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+            hoverStyle={quietHoverStyle()}
+            activeStyle={quietActiveStyle()}
+            focusStyle={quietFocusStyle()}
+          >
+            <Icon name="latest" size={12} color={C.secondary} />
+          </Button>
+        </View>
+      </View>
     </If>
   );
 }

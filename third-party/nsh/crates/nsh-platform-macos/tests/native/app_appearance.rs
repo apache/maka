@@ -10,7 +10,11 @@
 //!   title bar and sheets), not only on its views, and follows its changes;
 //!   a detached `PopupPanel` overlay takes the root view's explicit
 //!   appearance when forced, falls back to its owner window's under
-//!   `"system"`, and updates live when the scheme changes.
+//!   `"system"`, and updates live when the scheme changes;
+//! - an embedded `AppView` under `"system"` follows the embedding app's
+//!   appearance (`AppView::set_appearance`) over its host window's, in its
+//!   views and its environment (`dark()`), until the app sets its own, and
+//!   follows the host window again once the embedding app gives `System`.
 //!
 //! Each case runs in a process of its own, so the application starts with
 //! no appearance of its own whatever other checks set:
@@ -77,6 +81,17 @@ fn Content() -> impl IntoElement {
                 .h(px(28.0))
                 .child(text("App appearance check")),
         )
+        // The environment's scheme, as the app reads it.
+        .child(dynamic(|| {
+            view()
+                .test_id(if nsh_core::element::dark() {
+                    "scheme-dark"
+                } else {
+                    "scheme-light"
+                })
+                .w(px(20.0))
+                .h(px(20.0))
+        }))
         .child(dynamic(move || {
             show_popup.get().then(move || {
                 overlay()
@@ -322,6 +337,69 @@ fn embedded() {
     window.close();
 }
 
+/// The content's effective appearance and the environment's scheme, as
+/// `dark/dark`, after the run loop ran the change through.
+fn scheme(app: &NSApplication) -> String {
+    let soon = NSDate::dateWithTimeIntervalSinceNow(0.2);
+    NSRunLoop::currentRunLoop().runUntilDate(&soon);
+    let view = content_view(app).expect("the content view");
+    let effective = dark(Some(&view.effectiveAppearance())).unwrap();
+    let env = if find(&view, "scheme-dark").is_some() {
+        true
+    } else {
+        assert!(find(&view, "scheme-light").is_some(), "the scheme probe");
+        false
+    };
+    format!("{effective}/{env}")
+}
+
+/// An embedded `AppView` following the system in a light host window: the
+/// embedding app's dark appearance stands in for the window's, the app's
+/// own light one wins over it, `"system"` gives the embedding app's back,
+/// and the embedding app's `System` the host window's.
+fn host() {
+    let mtm = MainThreadMarker::new().expect("the main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 300.0));
+    // SAFETY: a plain titled window, released by the check's end.
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            frame,
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    // SAFETY: an immutable AppKit constant.
+    let light = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua });
+    window.setAppearance(light.as_deref());
+    let options = platform::AppOptions {
+        size: (400, 300),
+        ..Default::default()
+    };
+    let view = platform::AppView::new(mtm, options);
+    window.setContentView(Some(&view.view()));
+    window.orderFrontRegardless();
+    view.load(platform::Root::of::<Content>().into());
+    until("the first mount", || content_view(&app).is_some());
+    let launch = scheme(&app);
+    view.set_appearance(Appearance::Dark);
+    let host_dark = scheme(&app);
+    let _ = after(&app, 2);
+    let app_light = scheme(&app);
+    let _ = after(&app, 1);
+    let app_system = scheme(&app);
+    view.set_appearance(Appearance::System);
+    let system = scheme(&app);
+    println!(
+        "host launch {launch} dark {host_dark} app-light {app_light} app-system {app_system} system {system}"
+    );
+    view.stop();
+    window.close();
+}
+
 pub(super) fn run_case() {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(20));
@@ -334,12 +412,13 @@ pub(super) fn run_case() {
     match case().as_str() {
         "standalone" => standalone(),
         "embedded" => embedded(),
+        "host" => host(),
         other => panic!("no app appearance case {other}"),
     }
 }
 
 pub(super) fn run() {
-    let cases: [(&str, &[&str]); 2] = [
+    let cases: [(&str, &[&str]); 3] = [
         // The application is dark from launch, unset under "system" (the
         // content then follows the system's), light in light.
         (
@@ -363,6 +442,15 @@ pub(super) fn run() {
                 // appearance at launch, falls back to the light host window's
                 // appearance under "system", and updates live back to dark.
                 "popup launch Some(true) true system Some(false) false dark Some(true) true",
+            ],
+        ),
+        (
+            "host",
+            // Light from the host window, dark from the embedding app, light
+            // from the app's own, dark again under "system", light again
+            // from the host window once the embedding app gives `System`.
+            &[
+                "host launch false/false dark true/true app-light false/false app-system true/true system false/false",
             ],
         ),
     ];
