@@ -19,7 +19,7 @@
 
 import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import type { BrowserProject } from './browsing';
-import type { ConversationGroup } from './conversationGroups';
+import type { ConversationGroup, CustomGroupItem } from './conversationGroups';
 import type {
   CatalogSession,
   LogicalProjectGroup,
@@ -422,11 +422,9 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
     const localCustomSidebarGroups = localGroups.filter(
       (g) => !g.pinned && g.key !== 'ungrouped' && g.customGroup !== null,
     );
-    const resolvedLocalCustomGroups: readonly SessionGroup[] =
+    const resolvedLocalCustomGroups =
       localCustomGroups ??
-      localCustomSidebarGroups
-        .map((g) => g.customGroup)
-        .filter((g): g is SessionGroup => g !== null);
+      localCustomSidebarGroups.map((g) => g.customGroup).filter((g) => g !== null);
 
     const groupedRemoteKeys = new Set<string>();
 
@@ -537,7 +535,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
       type LogicalBucket = {
         norm: string;
         name: string;
-        representative: SessionGroup;
+        representative: CustomGroupItem;
         backing: SessionGroupBacking[];
         hasLocalBacking: boolean;
         localOrdered: string[];
@@ -551,7 +549,7 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
 
       const registerGroup = (
         rId: string,
-        cg: SessionGroup,
+        cg: CustomGroupItem,
         isLocalRoot: boolean,
       ): LogicalBucket => {
         const norm = normalizeSessionGroupName(cg.name);

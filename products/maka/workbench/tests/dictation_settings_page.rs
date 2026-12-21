@@ -541,7 +541,7 @@ fn cloud_only_dictation_hides_loopback_toggle_and_protocol_row() {
     let mut app = dictation_settings_app(Arc::clone(&state));
     app.wait_for("text:Enable dictation").unwrap();
 
-    // Entering Settings -> Dictation must issue exactly one settings.dictationStatus query.
+    app.wait_for("text:dictation-revision:1").unwrap();
     let initial_status_queries = state
         .lock()
         .unwrap()

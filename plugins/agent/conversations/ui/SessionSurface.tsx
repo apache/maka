@@ -449,17 +449,6 @@ export function createConversationUi(
     if (shell() !== next) shell.set(next);
   };
   const browsing = side?.browsing ?? createBrowsing(host, 'agent', { sessionGroups: true });
-  if (!side) {
-    effect(() => {
-      browsing.setGroupedSessionsActive(
-        platform.idiom !== 'terminal' &&
-          browsing.filter() === 'all' &&
-          browsing.scope().kind === 'all' &&
-          sidebarPreferences.sortMode() === 'group',
-      );
-    });
-    cleanup(() => browsing.setGroupedSessionsActive(false));
-  }
   const foreground = createWindowForeground();
   const selected = () => shell()?.sessionId() ?? null;
   const overlay = signal<Overlay | null>(null);
@@ -2279,17 +2268,24 @@ export function createConversationUi(
     }
     return ids;
   });
-  const visibleWorkspaceSessions = computed(() => {
-    const loaded = browsing.sessions();
-    const sortByGroup =
+  const sortByGroup = computed(
+    () =>
       platform.idiom !== 'terminal' &&
       browsing.filter() === 'all' &&
       browsing.scope().kind === 'all' &&
-      sidebarPreferences.sortMode() === 'group';
+      sidebarPreferences.sortMode() === 'group',
+  );
+  if (!side) {
+    effect(() => {
+      if (sortByGroup()) return untracked(browsing.acquireGroupedSessions);
+    });
+  }
+  const visibleWorkspaceSessions = computed(() => {
+    const loaded = browsing.sessions();
     const merged =
       browsing.filter() === 'all' && browsing.scope().kind === 'all'
         ? mergeUnreadSessions(
-            sortByGroup ? mergeGroupedSessions(loaded, browsing.groupedSessions()) : loaded,
+            sortByGroup() ? mergeGroupedSessions(loaded, browsing.groupedSessions()) : loaded,
             rootUnreadSessions(),
           )
         : loaded;
