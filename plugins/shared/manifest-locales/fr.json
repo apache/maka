@@ -94,6 +94,8 @@
   "title.Commands": "Commandes",
   "title.Compact conversation": "Compacter la conversation",
   "title.Connections & models": "Connexions et modèles",
+  "title.Copy reply": "Copier la réponse",
+  "title.Copy the latest reply or use /copy N to count back": "Copiez la dernière réponse ou remontez de N réponses avec /copy N",
   "title.Current diff": "Diff actuel",
   "title.Dictation": "Dictée vocale",
   "title.Discord": "Discord",

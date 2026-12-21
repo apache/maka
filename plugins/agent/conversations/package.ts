@@ -178,6 +178,14 @@ export default localizePackage({
           trigger: 'compact',
           takesArgument: true,
         },
+        copy: {
+          kind: 'command',
+          title: localizedTitle('Copy reply'),
+          description: localizedTitle('Copy the latest reply or use /copy N to count back'),
+          order: 75,
+          trigger: 'copy',
+          takesArgument: true,
+        },
         latest: {
           kind: 'command',
           title: localizedTitle('Jump to latest'),

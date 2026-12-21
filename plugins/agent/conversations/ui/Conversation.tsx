@@ -191,6 +191,7 @@ import {
   groupStepsFollowCursor,
   senderSession,
   isReplyWithActions,
+  recentReplyTarget,
   stableRowId,
   replaceHistoryMetadata,
   pruneConversationWindowStates,
@@ -356,6 +357,10 @@ import { compactTranscriptSize } from '../../../../products/maka/workbench/app/Q
 import { FinalActions } from '../../../../products/maka/workbench/app/FinalActions';
 import { SideNotes } from '../../../../products/maka/workbench/app/SideQuestionCard';
 import {
+  readOriginal,
+  writeClipboardText,
+} from '../../../../products/maka/workbench/app/MessageCopy';
+import {
   MessageEdit,
   MessageEditor,
   RegenerateInFork,
@@ -520,6 +525,7 @@ export type ConversationHandle = Omit<
   captureScrollPosition(): Promise<void>;
   focus(): void;
   /** A null target follows the current live turn; `reload` reads the tail again. */
+  copyReply(argument?: string): Promise<boolean>;
   jumpLatest(turnId: string | null, reload?: boolean): void;
   navigateAdjacentTurn(direction: -1 | 1): void;
   refresh(): Promise<any>;
@@ -7379,6 +7385,10 @@ export function Conversation(props: ConversationProps) {
     }
     return dedupePromptHistory(texts);
   });
+  let copyRequest = 0;
+  effect(() => {
+    if (!props.visible()) copyRequest++;
+  });
   const ownHandle: ConversationHandle = {
     navigateAdjacentTurn,
     botChoiceVisibility,
@@ -7551,6 +7561,43 @@ export function Conversation(props: ConversationProps) {
         state.requestFocus = false;
         state.list.focus();
       } else list?.focus();
+    },
+    async copyReply(argument) {
+      const request = ++copyRequest;
+      const current = () => alive && props.visible() && request === copyRequest;
+      const ordinal = argument ? Number(argument) : 1;
+      if (argument && (!/^[1-9]\d*$/.test(argument) || !Number.isSafeInteger(ordinal)))
+        throw new UiError('Use /copy or /copy followed by a positive integer.');
+      const find = recentReplyTarget(ordinal);
+      let position: HistoryPosition = { kind: 'tail' };
+      let fence: number | null = null;
+      for (let i = 0; i < 24 && current(); i++) {
+        const page = await history(fence, position, 'chat');
+        if (!current()) return false;
+        fence = page.through;
+        const target = find(page.chunks);
+        if (target) {
+          const text = await readOriginal(
+            host,
+            {
+              sessionId,
+              through: fence,
+              role: 'assistant',
+              position: target,
+              key: historyRowKey(target),
+            },
+            current,
+          );
+          if (!current() || text === null) return false;
+          await writeClipboardText(text);
+          if (current()) toast.show({ id: 'message.copy', tone: 'info', message: tr('Copied') });
+          return true;
+        }
+        if (!page.before) break;
+        position = { kind: 'before', cursor: page.before };
+      }
+      if (!current()) return false;
+      throw new UiError('No matching reply found in recent messages.');
     },
     jumpLatest(turnId, reload = false) {
       if (!alive) return;

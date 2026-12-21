@@ -94,6 +94,8 @@
   "title.Commands": "Команды",
   "title.Compact conversation": "Сжать диалог",
   "title.Connections & models": "Подключения и модели",
+  "title.Copy reply": "Копировать ответ",
+  "title.Copy the latest reply or use /copy N to count back": "Копировать последний ответ или ввести /copy N для отсчёта с конца",
   "title.Current diff": "Текущий diff",
   "title.Dictation": "Диктовка",
   "title.Discord": "Discord",

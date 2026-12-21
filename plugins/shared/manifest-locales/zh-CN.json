@@ -94,6 +94,8 @@
   "title.Commands": "命令",
   "title.Compact conversation": "压缩对话上下文",
   "title.Connections & models": "连接与模型",
+  "title.Copy reply": "复制回复",
+  "title.Copy the latest reply or use /copy N to count back": "复制最新回复，或用 /copy N 复制倒数第 N 条回复",
   "title.Current diff": "当前差异",
   "title.Dictation": "语音听写",
   "title.Discord": "Discord",
