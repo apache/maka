@@ -309,7 +309,11 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     )
       return;
     const entries = owner.promptHistory?.() ?? [];
-    const next = stepPromptHistory(entries, historyCursor(), owner.draft(), direction);
+    const recovered = direction === -1 ? completion.clearedDraft(owner) : null;
+    const next =
+      recovered === null
+        ? stepPromptHistory(entries, historyCursor(), owner.draft(), direction)
+        : { text: recovered, cursor: null };
     if (!next) return;
     completion.suppress(owner, next.text);
     owner.changeDraft(next.text);
@@ -331,12 +335,10 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     )
       return;
     const entries = owner.promptHistory?.() ?? [];
-    const dirs = promptHistoryDirections(
-      entries,
-      historyCursor(),
-      owner.draft(),
-      editorSelection(),
-    );
+    const dirs =
+      completion.clearedDraft(owner) !== null
+        ? { up: true, down: false }
+        : promptHistoryDirections(entries, historyCursor(), owner.draft(), editorSelection());
     const unbind: (() => void)[] = [];
     if (dirs.up) unbind.push(current.node.bindKey('up', () => stepHistory(-1), { repeat: true }));
     if (dirs.down)

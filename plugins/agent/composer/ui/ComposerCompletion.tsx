@@ -171,6 +171,19 @@ export function createComposerCompletion(options: Options) {
   let fileRead: FileRead | null = null;
   let directoryHint: { prefix: string; path: WorkspacePath } | null = null;
   let textVersion = 0;
+  const clearedDraft = signal<{ owner: ComposerSession; text: string; version: number } | null>(
+    null,
+  );
+  effect(() => {
+    const cleared = clearedDraft();
+    if (!cleared) return;
+    const draft = cleared.owner.draft();
+    if (
+      options.session() !== cleared.owner ||
+      (draft !== '' && (draft !== cleared.text || cleared.version !== textVersion))
+    )
+      clearedDraft.set(null);
+  });
   let pendingCommand: {
     owner: Owner;
     text: string;
@@ -999,7 +1012,11 @@ export function createComposerCompletion(options: Options) {
     drop: paste.drop,
     pasteFocus: paste.focus,
     pasteBlur: paste.blur,
-    clearDraft() {
+    clearedDraft(session: ComposerSession) {
+      const cleared = clearedDraft();
+      return cleared?.owner === session && session.draft() === '' ? cleared.text : null;
+    },
+    async clearDraft() {
       const owner = options.session();
       const target = editor();
       if (
@@ -1009,12 +1026,14 @@ export function createComposerCompletion(options: Options) {
         target.sessionId !== owner.sessionId ||
         !options.active() ||
         !owner.editable() ||
+        owner.run() !== null ||
         composing()
       )
         return;
       const text = owner.draft();
       if (!text) return;
-      target.node.replaceRange({
+      const version = textVersion;
+      const applied = target.node.replaceRange({
         start: 0,
         end: text.length,
         text: '',
@@ -1022,6 +1041,19 @@ export function createComposerCompletion(options: Options) {
         expectedSelection: selection(),
       });
       close();
+      try {
+        if (
+          (await applied) &&
+          alive &&
+          options.session() === owner &&
+          editor() === target &&
+          textVersion <= version + 1
+        )
+          clearedDraft.set({ owner, text, version });
+      } catch (reason) {
+        if (alive && options.session() === owner && editor() === target)
+          owner.attachments.reportError(reason);
+      }
     },
     anchor: () =>
       opened()?.explicit
@@ -1035,6 +1067,7 @@ export function createComposerCompletion(options: Options) {
     attach(sessionId: string | null, node: ComposerEditor) {
       directoryHint = null;
       pendingInsert = null;
+      clearedDraft.set(null);
       editor.set({ sessionId, node });
       selection.set({ start: 0, end: 0 });
       caret.set(null);
