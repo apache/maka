@@ -21,7 +21,7 @@ use maka_event_log::root::RootOwner;
 use maka_host_runtime::{
     HostError,
     application::host::remote_access::{
-        ExternalServerStatus, JoinServer, JoinedServer, ServerTrust,
+        ExternalServerStatus, JoinServer, JoinedServer, LeftServer, ServerTrust,
     },
 };
 use maka_remote_pairing::{DeviceIdentity, HOST_IDENTITY_FILE, RelayEndpoint, default_host_name};
@@ -193,11 +193,25 @@ impl Membership {
         ExternalServerStatus {
             server_url: match &self.server_profile {
                 Some(profile) => format!("maka://{}/", profile.control_peer_id),
-                None => self.server_url.clone(),
+                None => display_server_url(&self.server_url),
             },
             mirror_enabled: !self.no_mirror,
             config_sync_enabled: !self.no_config_sync,
             cert_sha256,
+        }
+    }
+
+    pub(crate) async fn inspect_file(root: PathBuf) -> io::Result<MembershipFile> {
+        let data = match tokio::fs::read(root.join(FILE)).await {
+            Ok(data) => data,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(MembershipFile::Absent);
+            }
+            Err(error) => return Err(error),
+        };
+        match serde_json::from_slice::<Self>(&data) {
+            Ok(membership) => Ok(MembershipFile::Valid(Box::new(membership))),
+            Err(_) => Ok(MembershipFile::Corrupt),
         }
     }
 
@@ -475,6 +489,33 @@ pub(crate) struct CompanionReceipt {
     pub(crate) server_url: String,
 }
 
+pub(crate) enum MembershipFile {
+    Absent,
+    Valid(Box<Membership>),
+    Corrupt,
+}
+
+/// Redact embedded profile relay grants or URL credentials/queries for operator display.
+pub(super) fn display_server_url(raw: &str) -> String {
+    if let Ok(Some(profile)) = ServerProfile::from_url(raw) {
+        return format!("maka://{}/", profile.control_peer_id);
+    }
+    if let Ok(mut url) = reqwest::Url::parse(raw) {
+        if url.scheme() == "maka" {
+            if let Some(host) = url.host_str() {
+                return format!("maka://{host}/");
+            }
+        } else {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            return url.into();
+        }
+    }
+    raw.to_owned()
+}
+
 pub(super) async fn join(owner: RootOwner, request: JoinServer) -> Result<JoinedServer, HostError> {
     crate::serve::remote_access::require_builtin_disabled(owner.canonical_path()).await?;
     let identity = identity(&owner).await?;
@@ -482,6 +523,27 @@ pub(super) async fn join(owner: RootOwner, request: JoinServer) -> Result<Joined
     membership.persist(owner).await?;
     membership.disable_mirror_if_requested(&identity).await?;
     Ok(membership.receipt_with_companion(companion))
+}
+
+pub(super) async fn leave(owner: RootOwner) -> Result<LeftServer, HostError> {
+    crate::serve::remote_access::require_builtin_disabled_for_leave(owner.canonical_path()).await?;
+    let server_url = match Membership::inspect_file(owner.canonical_path().to_owned()).await? {
+        MembershipFile::Absent => {
+            return Ok(LeftServer {
+                left: false,
+                server_url: None,
+            });
+        }
+        MembershipFile::Valid(membership) => Some(membership.external_status().server_url),
+        MembershipFile::Corrupt => None,
+    };
+    let owner = Arc::new(owner);
+    crate::serve::remote_access::clear_adopted_config(&owner).await?;
+    Membership::remove(owner).await?;
+    Ok(LeftServer {
+        left: true,
+        server_url,
+    })
 }
 
 pub(crate) async fn enroll(

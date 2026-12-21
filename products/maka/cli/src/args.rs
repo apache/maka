@@ -19,7 +19,7 @@
 
 use clap::{Args, Parser, Subcommand};
 use maka_host_runtime::HostError;
-use std::{future::Future, path::PathBuf, pin::Pin, process::ExitCode};
+use std::{future::Future, io::IsTerminal, path::PathBuf, pin::Pin, process::ExitCode};
 
 use crate::{candidate, code, serve};
 
@@ -33,6 +33,8 @@ pub(super) struct Cli {
     timeout_ms: Option<u64>,
     #[arg(long, hide = true)]
     operation_worker: bool,
+    #[arg(long, hide = true)]
+    operation_stdout_tty: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -95,6 +97,11 @@ enum HostCommand {
     Init(crate::initialize::Init),
     /// Enroll a State Root with a self-hosted Maka Server.
     Join(crate::server::HostJoin),
+    /// Disconnect a State Root from its joined external Maka Server.
+    Leave(crate::server::HostLeave),
+    /// Show, set, or clear persistent Public Relay settings for remote access.
+    #[command(subcommand)]
+    Relay(crate::host_relay::HostRelay),
     /// Install this native executable as the root's managed Host.
     Install(crate::deployment::Install),
     /// Install or reuse native code, activate it, and optionally prepare Desktop pairing.
@@ -149,6 +156,57 @@ enum HostCommand {
 pub(super) struct Root {
     #[arg(long, value_name = "DIRECTORY")]
     pub(super) root: PathBuf,
+}
+
+#[derive(Args)]
+pub(super) struct OptionalRoot {
+    /// Native State Root (defaults to this account's Maka runtime-host-rust directory).
+    #[arg(long, value_name = "DIRECTORY")]
+    pub(super) root: Option<PathBuf>,
+}
+
+impl OptionalRoot {
+    pub(super) async fn resolve(&self) -> Result<PathBuf, HostError> {
+        match &self.root {
+            Some(root) => Ok(root.clone()),
+            None => tokio::task::spawn_blocking(default_root_dir).await?,
+        }
+    }
+}
+
+pub(super) fn shell_quote_arg(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+pub(super) fn root_flag_suffix(explicit_root: Option<&std::path::Path>) -> String {
+    match explicit_root {
+        Some(root) => format!(" --root {}", shell_quote_arg(&root.display().to_string())),
+        None => String::new(),
+    }
+}
+
+pub(super) fn default_root_dir() -> Result<PathBuf, HostError> {
+    Ok(maka_event_log::root::RootNamespaces::for_current_account()?
+        .ownership
+        .parent()
+        .ok_or("missing account data directory")?
+        .join("runtime-host-rust"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutputMode {
+    Json,
+    Human,
+}
+
+impl OutputMode {
+    pub(super) fn resolve(json: bool, stdout_tty: bool) -> Self {
+        if json || !stdout_tty {
+            Self::Json
+        } else {
+            Self::Human
+        }
+    }
 }
 
 #[derive(Args)]
@@ -217,7 +275,11 @@ impl Cli {
             && !matches!(command, HostCommand::Logs(logs) if logs.follow));
         if finite {
             let default = match &self.command {
-                Some(Command::Host(HostCommand::Status(_) | HostCommand::Logs(_))) => 15_000,
+                Some(Command::Host(
+                    HostCommand::Status(_)
+                    | HostCommand::Logs(_)
+                    | HostCommand::Relay(crate::host_relay::HostRelay::Show(_)),
+                )) => 15_000,
                 Some(Command::Host(HostCommand::AutoUpdate(_))) => 900_000,
                 _ => 180_000,
             };
@@ -261,6 +323,7 @@ impl Cli {
 
     // Keep dispatch out of the poll stack shared with the selected command.
     fn execute(self) -> CommandFuture {
+        let stdout_tty = self.operation_stdout_tty || std::io::stdout().is_terminal();
         let Some(command) = self.command else {
             return command_exit(async move {
                 self.terminal
@@ -280,14 +343,14 @@ impl Cli {
             Command::Activation(args) => Box::pin(args.run()),
             Command::Application(args) => command_exit(args.run()),
             Command::Relay(args) => command_exit(args.run()),
-            Command::Server(args) => command_exit(args.run()),
+            Command::Server(args) => command_exit(args.run(stdout_tty)),
             Command::Sandbox(args) => Box::pin(args.run(self.timeout_ms)),
             Command::Host(HostCommand::Fetch(args)) => command_exit(args.run()),
-            Command::Host(HostCommand::Access(args)) => command_exit(args.run()),
+            Command::Host(HostCommand::Access(args)) => command_exit(args.run(stdout_tty)),
             Command::Host(HostCommand::Candidate(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Ensure(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Install(args)) => command_exit(args.run()),
-            Command::Host(HostCommand::Setup(args)) => command_exit(args.run()),
+            Command::Host(HostCommand::Setup(args)) => command_exit(args.run(stdout_tty)),
             Command::Host(HostCommand::Activate(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Connect(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Update(args)) => command_exit(args.run()),
@@ -305,7 +368,9 @@ impl Cli {
                 command_exit(args.run(crate::deployment::ControlAction::Uninstall))
             }
             Command::Host(HostCommand::Init(args)) => command_exit(args.run()),
-            Command::Host(HostCommand::Join(args)) => command_exit(args.run()),
+            Command::Host(HostCommand::Join(args)) => command_exit(args.run(stdout_tty)),
+            Command::Host(HostCommand::Leave(args)) => command_exit(args.run(stdout_tty)),
+            Command::Host(HostCommand::Relay(args)) => command_exit(args.run(stdout_tty)),
             Command::Host(HostCommand::Serve(args)) => command_exit(args.run()),
             Command::Host(HostCommand::ServiceRun(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Status(args)) => command_exit(args.run()),
@@ -521,5 +586,123 @@ impl crate::terminal_args::Args {
             &[("--no-pixels", self.no_pixels)],
         )
         .map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_mode_preserves_json_when_non_tty_or_explicit_flag() {
+        assert_eq!(OutputMode::resolve(false, false), OutputMode::Json);
+        assert_eq!(OutputMode::resolve(true, false), OutputMode::Json);
+        assert_eq!(OutputMode::resolve(true, true), OutputMode::Json);
+        assert_eq!(OutputMode::resolve(false, true), OutputMode::Human);
+    }
+
+    #[tokio::test]
+    async fn optional_root_defaults_to_account_runtime_host_rust_dir() {
+        let default_dir = default_root_dir().unwrap();
+        assert_eq!(
+            default_dir.file_name().and_then(|n| n.to_str()),
+            Some("runtime-host-rust")
+        );
+        let omitted = OptionalRoot { root: None };
+        assert_eq!(omitted.resolve().await.unwrap(), default_dir);
+
+        let explicit = OptionalRoot {
+            root: Some(PathBuf::from("/tmp/custom-maka-root")),
+        };
+        assert_eq!(
+            explicit.resolve().await.unwrap(),
+            PathBuf::from("/tmp/custom-maka-root")
+        );
+    }
+
+    #[test]
+    fn remote_host_commands_accept_omitted_and_explicit_root() {
+        for args in [
+            &["maka", "host", "serve"][..],
+            &["maka", "host", "serve", "--root", "/tmp/r"][..],
+            &[
+                "maka",
+                "host",
+                "join",
+                "--invite-link",
+                "maka://server/v1?url=https://a&invite=t",
+            ][..],
+            &[
+                "maka",
+                "host",
+                "join",
+                "--invite-link",
+                "maka://server/v1?url=https://a&invite=t",
+                "--root",
+                "/tmp/r",
+            ][..],
+            &["maka", "host", "leave"][..],
+            &["maka", "host", "leave", "--root", "/tmp/r", "--json"][..],
+            &["maka", "host", "relay", "show"][..],
+            &[
+                "maka", "host", "relay", "show", "--root", "/tmp/r", "--json",
+            ][..],
+            &[
+                "maka",
+                "host",
+                "relay",
+                "set",
+                "https://relay.example.com",
+                "--relay-only",
+            ][..],
+            &[
+                "maka",
+                "host",
+                "relay",
+                "set",
+                "https://relay.example.com",
+                "--root",
+                "/tmp/r",
+                "--quic-port",
+                "7842",
+            ][..],
+            &["maka", "host", "relay", "clear"][..],
+            &["maka", "host", "relay", "clear", "--root", "/tmp/r"][..],
+            &["maka", "host", "access", "invite"][..],
+            &[
+                "maka", "host", "access", "invite", "--root", "/tmp/r", "--json",
+            ][..],
+            &["maka", "host", "access", "peers"][..],
+            &[
+                "maka", "host", "access", "peers", "--root", "/tmp/r", "--json",
+            ][..],
+            &["maka", "host", "access", "revoke", "--peer-id", "abc"][..],
+            &[
+                "maka",
+                "host",
+                "access",
+                "revoke",
+                "--peer-id",
+                "abc",
+                "--root",
+                "/tmp/r",
+            ][..],
+            &["maka", "host", "access", "prepare", "--principal", "alice"][..],
+            &[
+                "maka",
+                "host",
+                "access",
+                "prepare",
+                "--principal",
+                "alice",
+                "--root",
+                "/tmp/r",
+            ][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(args).is_ok(),
+                "expected CLI args to parse: {args:?}"
+            );
+        }
     }
 }

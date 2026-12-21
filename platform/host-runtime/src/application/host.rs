@@ -982,9 +982,19 @@ impl Host {
             }
             Request::UpdateRemoteAccess(update) => {
                 authority.local()?;
+                let result = self
+                    .request_remote_access_update(update)
+                    .await
+                    .map(|receipt| receipt.config);
+                wire::write(&mut output, &Response::RemoteAccessUpdated(result)).await
+            }
+            Request::UpdateRemoteAccessWithReceipt(update) => {
+                authority.local()?;
                 wire::write(
                     &mut output,
-                    &Response::RemoteAccessUpdated(self.request_remote_access_update(update).await),
+                    &Response::RemoteAccessUpdatedReceipt(
+                        self.request_remote_access_update(update).await,
+                    ),
                 )
                 .await
             }
@@ -995,8 +1005,13 @@ impl Host {
             }
             Request::LeaveServer => {
                 authority.local()?;
-                let result = self.request_server_leave().await;
+                let result = self.request_server_leave().await.map(|_| ());
                 wire::write(&mut output, &Response::ServerLeft(result)).await
+            }
+            Request::LeaveServerWithReceipt => {
+                authority.local()?;
+                let result = self.request_server_leave().await;
+                wire::write(&mut output, &Response::ServerLeftReceipt(result)).await
             }
             Request::BuiltinServerStatus => {
                 authority.local()?;
