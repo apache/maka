@@ -1437,9 +1437,12 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connection: {
                         description:
-                          'Connection slug (preferred for portability) or connection ID.',
+                          'Connection slug (preferred for local portability) or connection ID.',
                         type: 'string',
                       },
                       modelId: {
@@ -1736,9 +1739,12 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connection: {
                         description:
-                          'Connection slug (preferred for portability) or connection ID.',
+                          'Connection slug (preferred for local portability) or connection ID.',
                         type: 'string',
                       },
                       modelId: {
@@ -1836,6 +1842,9 @@ export const contracts: {
                   },
                   sourceName: {
                     type: 'string',
+                  },
+                  hostName: {
+                    type: ['string', 'null'],
                   },
                   thinkingLevel: {
                     type: ['string', 'null'],
@@ -3066,7 +3075,12 @@ export const contracts: {
                 type: 'boolean',
               },
               sessionId: {
-                description: 'The current Bot Session, whatever `sessionId` was asked for.',
+                description:
+                  'The registered Bot Session, including while archived or awaiting replacement.',
+                type: ['string', 'null'],
+              },
+              activeSessionId: {
+                description: 'On the unscoped outbox, the Session that openBot would reuse.',
                 type: ['string', 'null'],
               },
               isBot: {
@@ -12225,9 +12239,12 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connection: {
                         description:
-                          'Connection slug (preferred for portability) or connection ID.',
+                          'Connection slug (preferred for local portability) or connection ID.',
                         type: 'string',
                       },
                       modelId: {
@@ -12325,6 +12342,9 @@ export const contracts: {
                   },
                   sourceName: {
                     type: 'string',
+                  },
+                  hostName: {
+                    type: ['string', 'null'],
                   },
                   thinkingLevel: {
                     type: ['string', 'null'],
@@ -27113,6 +27133,10 @@ export const contracts: {
                   text: {
                     type: 'string',
                   },
+                  cwd: {
+                    type: ['string', 'null'],
+                    default: null,
+                  },
                   includeArchived: {
                     type: 'boolean',
                   },
@@ -27375,9 +27399,20 @@ export const contracts: {
                   archived: {
                     type: 'boolean',
                   },
+                  importedSessionId: {
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
-                required: ['id', 'path', 'title', 'cwd', 'updatedAt', 'archived'],
+                required: [
+                  'id',
+                  'path',
+                  'title',
+                  'cwd',
+                  'updatedAt',
+                  'archived',
+                  'importedSessionId',
+                ],
               },
               AgentImportPreview: {
                 type: 'object',
@@ -36096,7 +36131,12 @@ export const contracts: {
                 type: 'boolean',
               },
               sessionId: {
-                description: 'The current Bot Session, whatever `sessionId` was asked for.',
+                description:
+                  'The registered Bot Session, including while archived or awaiting replacement.',
+                type: ['string', 'null'],
+              },
+              activeSessionId: {
+                description: 'On the unscoped outbox, the Session that openBot would reuse.',
                 type: ['string', 'null'],
               },
               isBot: {
@@ -50974,9 +51014,12 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connection: {
                         description:
-                          'Connection slug (preferred for portability) or connection ID.',
+                          'Connection slug (preferred for local portability) or connection ID.',
                         type: 'string',
                       },
                       modelId: {
@@ -51074,6 +51117,9 @@ export const contracts: {
                   },
                   sourceName: {
                     type: 'string',
+                  },
+                  hostName: {
+                    type: ['string', 'null'],
                   },
                   thinkingLevel: {
                     type: ['string', 'null'],
@@ -51482,9 +51528,12 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connection: {
                         description:
-                          'Connection slug (preferred for portability) or connection ID.',
+                          'Connection slug (preferred for local portability) or connection ID.',
                         type: 'string',
                       },
                       modelId: {
@@ -51582,6 +51631,9 @@ export const contracts: {
                   },
                   sourceName: {
                     type: 'string',
+                  },
+                  hostName: {
+                    type: ['string', 'null'],
                   },
                   thinkingLevel: {
                     type: ['string', 'null'],
@@ -54865,9 +54917,12 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connection: {
                         description:
-                          'Connection slug (preferred for portability) or connection ID.',
+                          'Connection slug (preferred for local portability) or connection ID.',
                         type: 'string',
                       },
                       modelId: {
@@ -55247,9 +55302,12 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connection: {
                         description:
-                          'Connection slug (preferred for portability) or connection ID.',
+                          'Connection slug (preferred for local portability) or connection ID.',
                         type: 'string',
                       },
                       modelId: {
@@ -55347,6 +55405,9 @@ export const contracts: {
                   },
                   sourceName: {
                     type: 'string',
+                  },
+                  hostName: {
+                    type: ['string', 'null'],
                   },
                   thinkingLevel: {
                     type: ['string', 'null'],
@@ -73973,7 +74034,12 @@ export const contracts: {
                 type: 'boolean',
               },
               sessionId: {
-                description: 'The current Bot Session, whatever `sessionId` was asked for.',
+                description:
+                  'The registered Bot Session, including while archived or awaiting replacement.',
+                type: ['string', 'null'],
+              },
+              activeSessionId: {
+                description: 'On the unscoped outbox, the Session that openBot would reuse.',
                 type: ['string', 'null'],
               },
               isBot: {
@@ -75271,9 +75337,12 @@ export const contracts: {
                         type: 'string',
                         const: 'model',
                       },
+                      hostRootId: {
+                        type: ['string', 'null'],
+                      },
                       connection: {
                         description:
-                          'Connection slug (preferred for portability) or connection ID.',
+                          'Connection slug (preferred for local portability) or connection ID.',
                         type: 'string',
                       },
                       modelId: {
@@ -75371,6 +75440,9 @@ export const contracts: {
                   },
                   sourceName: {
                     type: 'string',
+                  },
+                  hostName: {
+                    type: ['string', 'null'],
                   },
                   thinkingLevel: {
                     type: ['string', 'null'],
@@ -86763,6 +86835,9 @@ export const contracts: {
                     type: 'null',
                   },
                 ],
+              },
+              cwd: {
+                type: ['string', 'null'],
               },
             },
             required: ['sessionId'],

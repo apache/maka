@@ -26,6 +26,25 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) const BLOCK_MAX_MESSAGES: usize = 128;
 pub(crate) const BLOCK_TARGET_RAW_BYTES: usize = 512 * 1024;
+macro_rules! dialog_roles_sql {
+    () => {
+        r#"'"user"','"assistant"','"failure"'"#
+    };
+}
+
+pub(crate) const DIALOG_ROLES_SQL: &str = dialog_roles_sql!();
+pub(crate) const DIALOG_PREDICATE_SQL: &str =
+    concat!("internal=0 AND role IN (", dialog_roles_sql!(), ")");
+pub(crate) const DIALOG_PREDICATE_D_SQL: &str =
+    concat!("d.internal=0 AND d.role IN (", dialog_roles_sql!(), ")");
+
+pub(crate) fn is_dialog_message(role: super::Role, internal: bool) -> bool {
+    !internal
+        && matches!(
+            role,
+            super::Role::User | super::Role::Assistant | super::Role::Failure
+        )
+}
 const BLOCK_ZSTD_LEVEL: i32 = 9;
 const CACHE_MAX_BLOCKS: usize = 4;
 const CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -35,6 +54,12 @@ pub(crate) struct BlockSlot {
     pub(crate) body: String,
     pub(crate) fields_json: String,
     pub(crate) references_json: String,
+}
+
+impl BlockSlot {
+    pub(super) fn raw_bytes(&self) -> usize {
+        self.body.len() + self.fields_json.len() + self.references_json.len()
+    }
 }
 
 struct DecodedBlock {
@@ -215,6 +240,17 @@ impl BlockReader {
         self.get(c, id, slot).cloned()
     }
 
+    pub(super) fn block_slot_count(
+        &mut self,
+        c: &Connection,
+        id: i64,
+    ) -> Result<usize, StoreError> {
+        if self.current.as_ref().is_none_or(|(key, _)| *key != id) {
+            self.current = Some((id, load_block(c, id)?));
+        }
+        Ok(self.current.as_ref().expect("loaded block").1.slots.len())
+    }
+
     pub(super) fn get(
         &mut self,
         c: &Connection,
@@ -298,6 +334,27 @@ pub(crate) fn write_block(
     Ok(block_id)
 }
 
+pub(super) fn write_block_pointers(
+    c: &Connection,
+    namespace_id: i64,
+    run: &str,
+    row_ids: &[i64],
+    slots: &[BlockSlot],
+) -> Result<i64, StoreError> {
+    let block_id = insert_block(c, namespace_id, run, slots)?;
+    {
+        let mut update = c.prepare_cached(
+            "UPDATE agent_recall_messages
+             SET block_id = ?1, block_slot = ?2
+             WHERE id = ?3",
+        )?;
+        for (slot_idx, &row_id) in row_ids.iter().enumerate() {
+            update.execute(params![block_id, slot_idx as i64, row_id])?;
+        }
+    }
+    Ok(block_id)
+}
+
 pub(crate) fn pack_terminated_run(
     c: &Connection,
     namespace_id: i64,
@@ -306,16 +363,17 @@ pub(crate) fn pack_terminated_run(
     let mut packs = [Pack::default(), Pack::default()];
     let mut cursor = 0;
     let mut count = 0;
+    let sql = format!(
+        "SELECT id, {DIALOG_PREDICATE_SQL},
+                maka_content_text(body,body_encoding),
+                maka_content_text(fields_json,fields_encoding),
+                maka_content_text(references_json,references_encoding)
+         FROM agent_recall_messages
+         WHERE namespace_id=?1 AND run=?2 AND block_id IS NULL AND id>?3
+         ORDER BY id LIMIT 64"
+    );
     loop {
-        let mut stmt = c.prepare_cached(
-            r#"SELECT id,internal=0 AND role IN ('"user"','"assistant"','"failure"'),
-                      maka_content_text(body,body_encoding),
-                      maka_content_text(fields_json,fields_encoding),
-                      maka_content_text(references_json,references_encoding)
-               FROM agent_recall_messages
-               WHERE namespace_id=?1 AND run=?2 AND block_id IS NULL AND id>?3
-               ORDER BY id LIMIT 64"#,
-        )?;
+        let mut stmt = c.prepare_cached(&sql)?;
         let mut rows = stmt.query(params![namespace_id, run, cursor])?;
         let before = cursor;
         while let Some(row) = rows.next()? {
@@ -326,44 +384,127 @@ pub(crate) fn pack_terminated_run(
                 fields_json: row.get(3)?,
                 references_json: row.get(4)?,
             };
-            let size = slot.body.len() + slot.fields_json.len() + slot.references_json.len();
-            if pack.ids.len() >= BLOCK_MAX_MESSAGES || pack.bytes + size > BLOCK_TARGET_RAW_BYTES {
-                count += pack.flush(c, namespace_id, run)?;
+            if pack.full(&slot) {
+                count += pack.flush(c, namespace_id)?;
             }
-            pack.ids.push(cursor);
-            pack.slots.push(slot);
-            pack.bytes += size;
+            pack.push(cursor, run, slot);
         }
         if cursor == before {
             break;
         }
     }
     for pack in &mut packs {
-        count += pack.flush(c, namespace_id, run)?;
+        count += pack.flush(c, namespace_id)?;
     }
     Ok(count)
 }
 
+pub(super) fn pack_replayed_session(
+    c: &Connection,
+    namespace: i64,
+    preserve_dialog_through: i64,
+) -> Result<(), StoreError> {
+    let sql = format!(
+        "WITH ordered AS MATERIALIZED (
+             SELECT d.id, d.run, ({DIALOG_PREDICATE_D_SQL}) AS dialog
+             FROM agent_recall_messages d JOIN agent_runs r ON r.run=d.run
+             WHERE d.namespace_id=?1 AND d.block_id IS NULL AND r.terminal IS NOT NULL
+               AND (d.id>?2 OR NOT ({DIALOG_PREDICATE_D_SQL}))
+             ORDER BY dialog DESC, d.run, d.id
+         )
+         SELECT o.id, o.run, o.dialog, maka_content_text(d.body,d.body_encoding),
+                maka_content_text(d.fields_json,d.fields_encoding),
+                maka_content_text(d.references_json,d.references_encoding)
+         FROM ordered o CROSS JOIN agent_recall_messages d ON d.id=o.id"
+    );
+    let mut read = c.prepare_cached(&sql)?;
+    let mut rows = read.query(params![namespace, preserve_dialog_through])?;
+    let mut pack = Pack::default();
+    let mut previous_dialog = true;
+    while let Some(row) = rows.next()? {
+        let id = row.get(0)?;
+        let run: String = row.get(1)?;
+        let dialog: bool = row.get(2)?;
+        let slot = BlockSlot {
+            body: row.get(3)?,
+            fields_json: row.get(4)?,
+            references_json: row.get(5)?,
+        };
+        if dialog != previous_dialog || (!dialog && run != pack.run) || pack.full(&slot) {
+            pack.flush(c, namespace)?;
+        }
+        pack.push(id, &run, slot);
+        previous_dialog = dialog;
+    }
+    pack.flush(c, namespace)?;
+    Ok(())
+}
+
 #[derive(Default)]
-struct Pack {
-    ids: Vec<i64>,
-    slots: Vec<BlockSlot>,
+pub(super) struct Pack<T> {
+    pub(super) run: String,
+    pub(super) ids: Vec<T>,
+    pub(super) slots: Vec<BlockSlot>,
     bytes: usize,
 }
 
-impl Pack {
-    fn flush(&mut self, c: &Connection, namespace_id: i64, run: &str) -> Result<usize, StoreError> {
+impl<T> Pack<T> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub(super) fn full(&self, slot: &BlockSlot) -> bool {
+        !self.ids.is_empty()
+            && (self.ids.len() == BLOCK_MAX_MESSAGES
+                || self.bytes + slot.raw_bytes() > BLOCK_TARGET_RAW_BYTES)
+    }
+
+    pub(super) fn push(&mut self, id: T, run: &str, slot: BlockSlot) {
+        // Retirement releases runs in ascending order. A shared block's FK must outlive all its rows.
+        if run > self.run.as_str() {
+            self.run.clear();
+            self.run.push_str(run);
+        }
+        self.bytes += slot.raw_bytes();
+        self.ids.push(id);
+        self.slots.push(slot);
+    }
+
+    pub(super) fn pop(&mut self) -> Option<(T, BlockSlot)> {
+        let id = self.ids.pop()?;
+        let slot = self.slots.pop()?;
+        self.bytes = self.bytes.saturating_sub(slot.raw_bytes());
+        if self.ids.is_empty() {
+            self.run.clear();
+        }
+        Some((id, slot))
+    }
+}
+
+impl Pack<i64> {
+    fn flush(&mut self, c: &Connection, namespace_id: i64) -> Result<usize, StoreError> {
         if self.ids.is_empty() {
             return Ok(0);
         }
         if backfill::pending(c)? {
             backfill::index_missing(c, &self.ids, &self.slots)?;
         }
-        write_block(c, namespace_id, run, &self.ids, &self.slots)?;
-        self.ids.clear();
-        self.slots.clear();
-        self.bytes = 0;
+        write_block(c, namespace_id, &self.run, &self.ids, &self.slots)?;
+        *self = Self::default();
         Ok(1)
+    }
+
+    pub(super) fn flush_pointers(
+        &mut self,
+        c: &Connection,
+        namespace_id: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        if self.ids.is_empty() {
+            return Ok(None);
+        }
+        let block_id = write_block_pointers(c, namespace_id, &self.run, &self.ids, &self.slots)?;
+        *self = Self::default();
+        Ok(Some(block_id))
     }
 }
 

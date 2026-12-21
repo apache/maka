@@ -1383,7 +1383,11 @@ export function RoomMembersModal(props: {
                     const reason = unavailable();
                     if (reason) return `${role().name} · ${reason}`;
                     const parts = [
-                      role().backendDisplay?.label ?? tr('Follow default'),
+                      role().backendDisplay
+                        ? [role().backendDisplay!.label, role().backendDisplay!.hostName]
+                            .filter(Boolean)
+                            .join(' · ')
+                        : tr('Follow default'),
                       role().permissions === 'read_only'
                         ? tr('Read-only')
                         : role().permissions === 'workspace_write'

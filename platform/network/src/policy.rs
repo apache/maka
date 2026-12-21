@@ -207,8 +207,11 @@ impl Policy {
             .no_proxy()
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(15))
-            .http2_keep_alive_interval(Duration::from_secs(30))
-            .http2_keep_alive_timeout(Duration::from_secs(15))
+            // Keepalives run during uploads too (see ConnectionTasks::client_builder);
+            // 45s/30s avoids killing congested large-body uploads via TCP HoL blocking
+            // while still detecting silent half-open stalls well before 300s idle timeouts.
+            .http2_keep_alive_interval(Duration::from_secs(45))
+            .http2_keep_alive_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::custom(
                 |attempt| match redirect_allowed(
                     attempt.previous().first().unwrap_or(attempt.url()),

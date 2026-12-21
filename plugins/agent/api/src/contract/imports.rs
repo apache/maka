@@ -91,6 +91,8 @@ pub struct ImportSelection {
 #[schemars(rename = "AgentImportQuery")]
 pub struct ImportQuery {
     pub text: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
     pub include_archived: bool,
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
     pub cursor: Option<String>,
@@ -107,6 +109,8 @@ pub struct ImportEntry {
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<u64>")]
     pub updated_at: Option<u64>,
     pub archived: bool,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
+    pub imported_session_id: Option<String>,
 }
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

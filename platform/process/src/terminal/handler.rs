@@ -26,6 +26,7 @@ use alacritty_terminal::{
 use unicode_width::UnicodeWidthChar;
 
 const MAX_REPLIES: usize = 1024 * 1024;
+const MAX_HYPERLINK_URI_BYTES: usize = 4096;
 
 #[derive(Default)]
 pub(super) struct ReplyBuffer {
@@ -162,6 +163,16 @@ impl Handler for State {
         set_color(index: usize, color: Rgb);
         reset_color(index: usize);
         decaln();
+    }
+
+    fn set_hyperlink(&mut self, hyperlink: Option<Hyperlink>) {
+        let bounded = hyperlink.filter(|h| {
+            h.id.as_deref()
+                .map_or(0, str::len)
+                .saturating_add(h.uri.len())
+                <= MAX_HYPERLINK_URI_BYTES
+        });
+        self.term.set_hyperlink(bounded);
     }
 
     fn input(&mut self, c: char) {

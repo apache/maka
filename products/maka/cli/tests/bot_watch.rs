@@ -23,7 +23,10 @@
 use crate::host_support as host;
 use host::{Host, Sandbox};
 use maka_capabilities::call::Attachments;
-use maka_host_runtime::application::{host::Client, transport::Reply};
+use maka_host_runtime::application::{
+    host::{Client, LocalCall},
+    transport::Reply,
+};
 use maka_mock_ai::{
     ControlPlaneConfig, FinishReason, MockAiBuilder, MockAiServer, ModelEntry, NormalizedRequest,
     NormalizedRole, Protocol, TurnContext, TurnPlan, Usage,
@@ -326,6 +329,78 @@ pub(super) async fn save_connection(client: &Client, base: &str) -> Value {
     .await;
     assert_eq!(saved["kind"], "saved");
     connection
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_head_tracks_only_the_live_registered_session() {
+    async fn next_head(watch: &mut LocalCall) -> Value {
+        let reply = tokio::time::timeout(Duration::from_secs(10), watch.pull())
+            .await
+            .expect("Bot lifecycle change did not reach watchBotOutbox")
+            .unwrap();
+        let Reply::Item { value } = reply else {
+            panic!("unexpected Bot subscription reply: {reply:?}");
+        };
+        value
+    }
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let mut watch = client
+        .call(
+            "agent",
+            "watchBotOutbox".into(),
+            json!({"limit": 0}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    watch.start().await.unwrap();
+    assert!(matches!(watch.receive().await.unwrap(), Reply::Subscribed));
+    assert_eq!(next_head(&mut watch).await["activeSessionId"], Value::Null);
+
+    let agent = |method, input| call(&client, "agent", method, input, Attachments::new());
+    let mut previous = Value::Null;
+    for action in ["archive", "remove"] {
+        let opened = agent("openBot", json!({})).await;
+        assert_eq!(opened["created"], true, "{opened}");
+        let id = &opened["sessionId"];
+        assert_ne!(id, &previous);
+        let head = next_head(&mut watch).await;
+        assert_eq!(head["sessionId"], *id);
+        assert_eq!(head["activeSessionId"], *id);
+        let existing = agent("openBot", json!({})).await;
+        assert_eq!(existing["sessionId"], *id);
+        assert_eq!(existing["created"], false);
+
+        let observed = agent("sessionRead", json!({"sessionId": id})).await;
+        let changed = agent("changeSession", json!({
+            "sessionId": id, "action": action, "expectedRevision": observed["session"]["revision"]
+        })).await;
+        assert_eq!(
+            changed["kind"],
+            if action == "archive" {
+                "changed"
+            } else {
+                "removed"
+            },
+            "{changed}"
+        );
+        let head = next_head(&mut watch).await;
+        assert_eq!(head["sessionId"], *id);
+        assert_eq!(head["activeSessionId"], Value::Null);
+        previous = id.clone();
+    }
+    let replacement = agent("openBot", json!({})).await;
+    assert_eq!(replacement["created"], true, "{replacement}");
+    assert_ne!(replacement["sessionId"], previous);
+    assert_eq!(
+        next_head(&mut watch).await["activeSessionId"],
+        replacement["sessionId"]
+    );
+    watch.close().await.unwrap();
+    host.cleanup().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

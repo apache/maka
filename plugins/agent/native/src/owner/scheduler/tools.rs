@@ -1304,7 +1304,7 @@ mod tests {
                                         "delivery": "followup",
                                         "schedule": {
                                             "kind": "once",
-                                            "runAt": now_ms() + 300
+                                            "runAt": now_ms() + 1_200
                                         }
                                     }
                                 }),

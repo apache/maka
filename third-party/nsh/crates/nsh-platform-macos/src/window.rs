@@ -1472,6 +1472,94 @@ fn apply_waiting(surface: &Rc<Surface>) {
     }
 }
 
+/// Computes the resized frame for `WindowRequest::SetContentSize`.
+///
+/// Only axes explicitly requested (`Some`) are resized and clamped. When height
+/// is requested, the height is clamped to `[min_h, max_h]` and to the screen's
+/// `visibleFrame` height (without violating `min_h` on very short screens). The
+/// top-left corner stays anchored whenever the resized window fits above
+/// `visible.origin.y`; otherwise `origin.y` shifts upward smoothly into
+/// `[visible.origin.y, (visible_top - height).max(visible.origin.y)]` so the
+/// bottom of the window (such as QuickFooter) stays visible above the Dock.
+fn clamp_content_resize_frame(
+    current: NSRect,
+    requested_width: Option<f64>,
+    requested_height: Option<f64>,
+    min_size: NSSize,
+    max_size: NSSize,
+    visible: Option<NSRect>,
+) -> NSRect {
+    let min_w = if min_size.width.is_finite() && min_size.width > 0.0 {
+        min_size.width
+    } else {
+        0.0
+    };
+    let min_h = if min_size.height.is_finite() && min_size.height > 0.0 {
+        min_size.height
+    } else {
+        0.0
+    };
+    let max_w = if max_size.width.is_finite() && max_size.width > 0.0 {
+        max_size.width.max(min_w)
+    } else {
+        f64::INFINITY
+    };
+    let max_h = if max_size.height.is_finite() && max_size.height > 0.0 {
+        max_size.height.max(min_h)
+    } else {
+        f64::INFINITY
+    };
+
+    let width = match requested_width {
+        Some(req_w) => {
+            let safe_w = if req_w.is_finite() && req_w >= 0.0 {
+                req_w
+            } else {
+                current.size.width.max(0.0)
+            };
+            safe_w.clamp(min_w, max_w)
+        }
+        None => current.size.width,
+    };
+
+    let (height, origin_y) = match requested_height {
+        Some(req_h) => {
+            let safe_h = if req_h.is_finite() && req_h >= 0.0 {
+                req_h
+            } else {
+                current.size.height.max(0.0)
+            };
+            let mut height = safe_h.clamp(min_h, max_h);
+            let top = current.origin.y + current.size.height;
+            let origin_y = if let Some(visible) = visible
+                && visible.origin.y.is_finite()
+                && visible.size.height.is_finite()
+                && visible.size.height > 0.0
+            {
+                if visible.size.height >= min_h {
+                    height = height.min(visible.size.height);
+                } else {
+                    height = min_h;
+                }
+                let visible_top = visible.origin.y + visible.size.height;
+                let desired_y = top - height;
+                let max_y = (visible_top - height).max(visible.origin.y);
+                desired_y.clamp(visible.origin.y, max_y)
+            } else {
+                // Cocoa's origin is the bottom left corner: the top left stays anchored.
+                top - height
+            };
+            (height, origin_y)
+        }
+        None => (current.size.height, current.origin.y),
+    };
+
+    NSRect::new(
+        NSPoint::new(current.origin.x, origin_y),
+        NSSize::new(width, height),
+    )
+}
+
 /// Carries out `request` to window `id`.
 fn apply_request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
     let Some(window) = window_of(surface, id) else {
@@ -1508,13 +1596,39 @@ fn apply_request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
             if let Some(height) = height {
                 content.size.height = f64::from(height.0);
             }
-            let size = window.frameRectForContentRect(content).size;
-            // Cocoa's origin is the bottom left corner: the top left stays.
-            let origin = NSPoint::new(
-                frame.origin.x,
-                frame.origin.y + frame.size.height - size.height,
+            let requested = window.frameRectForContentRect(content).size;
+            let frame_limit = |size: NSSize| {
+                window
+                    .frameRectForContentRect(NSRect::new(NSPoint::new(0.0, 0.0), size))
+                    .size
+            };
+            let min_size = frame_limit(window.contentMinSize());
+            let max_content = window.contentMaxSize();
+            let max_width =
+                if max_content.width.is_finite() && max_content.width < f64::from(f32::MAX) {
+                    frame_limit(NSSize::new(max_content.width, 0.0)).width
+                } else {
+                    f64::INFINITY
+                };
+            let max_height =
+                if max_content.height.is_finite() && max_content.height < f64::from(f32::MAX) {
+                    frame_limit(NSSize::new(0.0, max_content.height)).height
+                } else {
+                    f64::INFINITY
+                };
+            let visible = window
+                .screen()
+                .or_else(|| NSScreen::mainScreen(mtm))
+                .map(|screen| screen.visibleFrame());
+            let target = clamp_content_resize_frame(
+                frame,
+                width.map(|_| requested.width),
+                height.map(|_| requested.height),
+                min_size,
+                NSSize::new(max_width, max_height),
+                visible,
             );
-            window.setFrame_display(NSRect::new(origin, size), true);
+            window.setFrame_display(target, true);
         }
         WindowRequest::SetPlacement(placement) => {
             with_target_watch(surface, id, |watch| {
@@ -3728,5 +3842,142 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_leaves_unrequested_axes_untouched() {
+        let visible = NSRect::new(NSPoint::new(0.0, 40.0), NSSize::new(1440.0, 835.0));
+        // Even if the window currently extends below visible.origin.y, a width-only
+        // resize (height = None) must never alter height or origin.y.
+        let current = NSRect::new(NSPoint::new(380.0, 10.0), NSSize::new(680.0, 400.0));
+        let width_only = clamp_content_resize_frame(
+            current,
+            Some(520.0),
+            None,
+            NSSize::new(200.0, 100.0),
+            NSSize::new(680.0, 560.0),
+            Some(visible),
+        );
+        assert_eq!(width_only.origin.x, 380.0);
+        assert_eq!(width_only.origin.y, 10.0);
+        assert_eq!(width_only.size.width, 520.0);
+        assert_eq!(width_only.size.height, 400.0);
+
+        // Height-only resize (width = None) must preserve current width.
+        let height_only = clamp_content_resize_frame(
+            NSRect::new(NSPoint::new(380.0, 400.0), NSSize::new(720.0, 300.0)),
+            None,
+            Some(420.0),
+            NSSize::new(200.0, 100.0),
+            NSSize::new(680.0, 560.0),
+            Some(visible),
+        );
+        assert_eq!(height_only.size.width, 720.0);
+        assert_eq!(height_only.size.height, 420.0);
+        assert_eq!(height_only.origin.y, 280.0);
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_keeps_top_anchored_when_space_is_ample() {
+        let visible = NSRect::new(NSPoint::new(0.0, 40.0), NSSize::new(1440.0, 835.0));
+        let current = NSRect::new(NSPoint::new(380.0, 400.0), NSSize::new(680.0, 300.0));
+        // top = 700, visible = [40, 875] -> 480 fits cleanly below top.
+        let result = clamp_content_resize_frame(
+            current,
+            Some(680.0),
+            Some(480.0),
+            NSSize::new(200.0, 100.0),
+            NSSize::new(680.0, 560.0),
+            Some(visible),
+        );
+        assert_eq!(result.origin.x, 380.0);
+        assert_eq!(result.size.width, 680.0);
+        assert_eq!(result.size.height, 480.0);
+        assert_eq!(result.origin.y + result.size.height, 700.0);
+        assert_eq!(result.origin.y, 220.0);
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_shifts_up_smoothly_at_bottom_to_preserve_full_height() {
+        let visible = NSRect::new(NSPoint::new(0.0, 48.0), NSSize::new(1440.0, 820.0));
+        let current = NSRect::new(NSPoint::new(380.0, 240.0), NSSize::new(680.0, 260.0));
+        // top = 500, requested height = 560 -> keeping top would put bottom at -60 (< 48).
+        // Shifting origin.y up to visible.origin.y (48) preserves the full 560pt height
+        // (so QuickFooter is not clipped) while staying inside visible_top (868).
+        let result = clamp_content_resize_frame(
+            current,
+            Some(680.0),
+            Some(560.0),
+            NSSize::new(0.0, 100.0),
+            NSSize::new(680.0, 560.0),
+            Some(visible),
+        );
+        assert_eq!(result.size.height, 560.0);
+        assert_eq!(result.origin.y, 48.0);
+        assert!(result.origin.y + result.size.height <= visible.origin.y + visible.size.height);
+
+        // When requested height exceeds the entire visible screen height, clamp to visible height.
+        let capped = clamp_content_resize_frame(
+            current,
+            None,
+            Some(1400.0),
+            NSSize::new(0.0, 100.0),
+            NSSize::new(f64::INFINITY, f64::INFINITY),
+            Some(visible),
+        );
+        assert_eq!(capped.size.height, 820.0);
+        assert_eq!(capped.origin.y, 48.0);
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_preserves_min_height_on_screen_shorter_than_min() {
+        // Screen visible height (150) is smaller than min_h (220): must keep min_h
+        // without jumping or collapsing below min_h, and never panic on clamp bounds.
+        let short_visible = NSRect::new(NSPoint::new(0.0, 40.0), NSSize::new(1280.0, 150.0));
+        let current = NSRect::new(NSPoint::new(300.0, 50.0), NSSize::new(680.0, 140.0));
+        let result = clamp_content_resize_frame(
+            current,
+            Some(680.0),
+            Some(400.0),
+            NSSize::new(200.0, 220.0),
+            NSSize::new(680.0, 560.0),
+            Some(short_visible),
+        );
+        assert_eq!(result.size.height, 220.0);
+        assert_eq!(result.origin.y, 40.0);
+
+        // NaN / negative inputs must remain finite and respect min_h.
+        let safe = clamp_content_resize_frame(
+            current,
+            Some(f64::NAN),
+            Some(-50.0),
+            NSSize::new(200.0, 220.0),
+            NSSize::new(680.0, 560.0),
+            Some(short_visible),
+        );
+        assert!(safe.size.width.is_finite() && safe.size.width >= 200.0);
+        assert_eq!(safe.size.height, 220.0);
+        assert!(safe.origin.y.is_finite());
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_supports_negative_secondary_display_coordinates() {
+        // Secondary display positioned below/left of primary display in Cocoa coordinates.
+        let secondary = NSRect::new(NSPoint::new(-1440.0, -900.0), NSSize::new(1440.0, 860.0));
+        let current = NSRect::new(NSPoint::new(-1060.0, -650.0), NSSize::new(680.0, 250.0));
+        // top = -400, requested height = 560 -> desired_y = -960 (< -900), shifts up to -900.
+        let result = clamp_content_resize_frame(
+            current,
+            Some(680.0),
+            Some(560.0),
+            NSSize::new(200.0, 100.0),
+            NSSize::new(680.0, 560.0),
+            Some(secondary),
+        );
+        assert_eq!(result.origin.x, -1060.0);
+        assert_eq!(result.size.height, 560.0);
+        assert_eq!(result.origin.y, -900.0);
+        assert_eq!(result.origin.y + result.size.height, -340.0);
+        assert!(result.origin.y + result.size.height <= secondary.origin.y + secondary.size.height);
     }
 }

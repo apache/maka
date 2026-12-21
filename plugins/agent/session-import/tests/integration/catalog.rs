@@ -31,7 +31,9 @@ fn write(root: &Path, path: &str, bytes: &[u8], mtime: u64) {
     let path = root.join(path);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, bytes).unwrap();
-    std::fs::File::open(path)
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
         .unwrap()
         .set_times(
             std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_millis(mtime)),

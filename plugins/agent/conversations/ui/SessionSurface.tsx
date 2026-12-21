@@ -167,6 +167,7 @@ import {
   draftPermissionChange,
 } from './draftPermissions';
 import { createSessionSwitchCoordinator } from './sessionSwitchCoordinator';
+import { ImportConversationDialog } from '../../../../products/maka/workbench/app/ImportConversationDialog';
 import {
   RecallSearch,
   type RecallAnchor,
@@ -321,6 +322,12 @@ type OverlayTarget = {
     }
   // `within`: the search starts in the open conversation only.
   | { kind: 'search'; within?: boolean }
+  | {
+      kind: 'import';
+      initialCwd?: string;
+      initialWorkspacePath?: string;
+      initialRootId?: string;
+    }
   | { kind: 'models'; focusOnClose?: 'composer' }
   | { kind: 'settings'; model?: ModelSelection; page?: string }
   | {
@@ -3477,6 +3484,15 @@ export function createConversationUi(
     newConversation: (sessionId) => {
       invokeCommand({ id: 'new', sessionId });
     },
+    importConversation: (options) => {
+      openLocalOverlay(() => ({
+        kind: 'import',
+        sessionId: selected(),
+        initialCwd: options?.cwd,
+        initialWorkspacePath: options?.workspacePath,
+        initialRootId: options?.rootId,
+      }));
+    },
     addProject: projectRegistration.addProject,
     addingProject: projectRegistration.adding,
     renameProject: openRenameProject,
@@ -3836,6 +3852,7 @@ export function createConversationUi(
       if (meta) return meta.kind;
       return (await host.query('agent', 'observe', { sessionId })).session.kind;
     },
+    activeBotSessionId: () => notificationBotHead()?.activeSessionId ?? null,
     async openBot() {
       const result = await control('openBot', {});
       if (result.kind !== 'opened')
@@ -4045,6 +4062,7 @@ export function createConversationUi(
             const found = browsing.sessions().find((session) => session.id === id);
             return found?.workspace.worktree?.directory ?? found?.workspace.path;
           },
+          hideWorkspaceTools: (id) => Boolean(botSession()) && id === botSession(),
           selectionAskMode: window.selectionAskMode,
           prompt: (id, action) => window.prompt?.(id, action) ?? false,
           blocked: () => reloading() || !(shell()?.visible() ?? false),
@@ -5141,7 +5159,49 @@ export function createConversationUi(
                       origin={current.sessionId}
                       within={current.within}
                       open={(origin, target) => openRecalled(current.instance, origin, target)}
+                      onImport={() => {
+                        closeOverlay(current.instance);
+                        openLocalOverlay(() => ({
+                          kind: 'import',
+                          sessionId: selected(),
+                        }));
+                      }}
                       close={() => closeOverlay(current.instance)}
+                    />
+                  );
+                if (current.kind === 'import')
+                  return (
+                    <ImportConversationDialog
+                      initialCwd={current.initialCwd}
+                      initialWorkspacePath={current.initialWorkspacePath}
+                      initialRootId={current.initialRootId}
+                      projects={browsing
+                        .projects()
+                        .filter((project) => !project.archived && Boolean(project.path))
+                        .map((project) => ({
+                          id: project.reference.id,
+                          name: project.name,
+                          path: project.path!,
+                        }))}
+                      fleet={effectiveFleet()}
+                      close={() => closeOverlay(current.instance)}
+                      onOpenSession={(sessionId, targetRootId, shouldFocus) => {
+                        const fleet = effectiveFleet();
+                        if (targetRootId && targetRootId !== host.rootId) {
+                          if (fleet) {
+                            void fleet.catalog.refresh();
+                            fleet.openSession({ rootId: targetRootId, sessionId, kind: 'agent' });
+                          }
+                          return;
+                        }
+                        closeAutomations();
+                        void browsing.refresh();
+                        void selectBrowsed(sessionId, selected()).then((opened) => {
+                          if (opened === true && alive && shouldFocus) {
+                            focusComposer();
+                          }
+                        });
+                      }}
                     />
                   );
                 if (current.kind === 'sessions')

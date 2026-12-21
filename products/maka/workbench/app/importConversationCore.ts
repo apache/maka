@@ -1,0 +1,462 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import type {
+  AgentDirectories,
+  AgentDirectoryPage,
+  AgentImportChange,
+  AgentImportEntry,
+  AgentImportLocation,
+  AgentImportResult,
+  AgentImportSource,
+  AgentImportsPage,
+  AgentImportsRead,
+} from '../../../../packages/plugin-sdk/src/index.js';
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export type ImportToolKind = AgentImportLocation['kind'];
+
+export type ImportToolFilter = 'all' | ImportToolKind;
+
+export type ImportTimeBucket = 'today' | 'yesterday' | 'this_week' | 'earlier';
+
+export interface ImportToolSpec {
+  readonly kind: ImportToolKind;
+  readonly label: string;
+  readonly defaultSegments: readonly string[];
+  readonly defaultDatabase?: string;
+}
+
+export const IMPORT_TOOLS: readonly ImportToolSpec[] = [
+  {
+    kind: 'claude_code',
+    label: 'Claude Code',
+    defaultSegments: ['.claude'],
+  },
+  {
+    kind: 'codex',
+    label: 'Codex',
+    defaultSegments: ['.codex'],
+  },
+  {
+    kind: 'open_code',
+    label: 'OpenCode',
+    defaultSegments: ['.local', 'share', 'opencode'],
+    defaultDatabase: 'opencode.db',
+  },
+];
+
+export function importToolSpec(kind: ImportToolKind): ImportToolSpec {
+  return IMPORT_TOOLS.find((tool) => tool.kind === kind) ?? IMPORT_TOOLS[0]!;
+}
+
+export function buildImportLocation(
+  kind: ImportToolKind,
+  path: string,
+  database = 'opencode.db',
+): AgentImportLocation {
+  if (kind === 'open_code') {
+    return { kind: 'open_code', path, database };
+  }
+  return { kind, path };
+}
+
+export function joinImportPath(rootPath: string, segments: readonly string[]): string {
+  const isWindows = rootPath.includes('\\') || /^[a-zA-Z]:/.test(rootPath);
+  const sep = isWindows ? '\\' : '/';
+  let base = rootPath;
+  while (base.length > 1 && (base.endsWith('/') || base.endsWith('\\'))) {
+    if (isWindows && base.length === 3 && base[1] === ':') break;
+    base = base.slice(0, -1);
+  }
+  if (!segments.length) return base;
+  const suffix = segments.join(sep);
+  if (base === '/' || base === '\\' || (isWindows && base.length === 3 && base[1] === ':')) {
+    return `${base}${suffix}`;
+  }
+  return `${base}${sep}${suffix}`;
+}
+
+export function importEntryKey(
+  sourceId: string,
+  entry: Pick<AgentImportEntry, 'id' | 'path'>,
+): string {
+  return `${sourceId}:${entry.id}:${entry.path}`;
+}
+
+export interface ImportCatalogItem {
+  readonly key: string;
+  readonly source: AgentImportSource;
+  readonly tool: ImportToolKind;
+  readonly entry: AgentImportEntry;
+}
+
+export interface ImportEntryGroup {
+  readonly bucket: ImportTimeBucket;
+  readonly items: readonly ImportCatalogItem[];
+}
+
+export function mergeCatalogItems(items: readonly ImportCatalogItem[]): ImportCatalogItem[] {
+  const seen = new Map<string, ImportCatalogItem>();
+  for (const item of items) {
+    seen.set(item.key, item);
+  }
+  return [...seen.values()].sort((a, b) => {
+    const timeDiff = (b.entry.updatedAt ?? 0) - (a.entry.updatedAt ?? 0);
+    if (timeDiff !== 0) return timeDiff;
+    const sourceDiff = a.source.id.localeCompare(b.source.id);
+    if (sourceDiff !== 0) return sourceDiff;
+    return a.entry.id.localeCompare(b.entry.id);
+  });
+}
+
+export function importTimeBucket(updatedAt: number | null, now = Date.now()): ImportTimeBucket {
+  if (updatedAt === null || !Number.isFinite(updatedAt) || updatedAt <= 0) {
+    return 'earlier';
+  }
+  const todayStart = new Date(now);
+  todayStart.setHours(0, 0, 0, 0);
+  const todayMs = todayStart.getTime();
+  if (updatedAt >= todayMs) return 'today';
+  if (updatedAt >= todayMs - DAY_MS) return 'yesterday';
+  if (updatedAt >= todayMs - 6 * DAY_MS) return 'this_week';
+  return 'earlier';
+}
+
+const BUCKET_ORDER: readonly ImportTimeBucket[] = ['today', 'yesterday', 'this_week', 'earlier'];
+
+export function groupImportEntries(
+  items: readonly ImportCatalogItem[],
+  now = Date.now(),
+): ImportEntryGroup[] {
+  const buckets = new Map<ImportTimeBucket, ImportCatalogItem[]>();
+  for (const item of items) {
+    const bucket = importTimeBucket(item.entry.updatedAt, now);
+    const list = buckets.get(bucket);
+    if (list) list.push(item);
+    else buckets.set(bucket, [item]);
+  }
+  const groups: ImportEntryGroup[] = [];
+  for (const bucket of BUCKET_ORDER) {
+    const list = buckets.get(bucket);
+    if (list && list.length > 0) {
+      groups.push({ bucket, items: list });
+    }
+  }
+  return groups;
+}
+
+export function formatImportBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export interface ImportToolPreviewDisplay {
+  readonly name?: string;
+  readonly snippet: string;
+  readonly body: string;
+}
+
+function compactPreviewLine(value: string, maxLength = 96): string {
+  const compact = value.replace(/\s+/g, ' ').trim();
+  return compact.length > maxLength ? compact.slice(0, maxLength) + '…' : compact;
+}
+
+function unwrapSerdeEnvelope(raw: string): { compact: string; formatted: string } {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) {
+    return { compact: compactPreviewLine(raw), formatted: raw };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { compact: compactPreviewLine(raw), formatted: raw };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { compact: compactPreviewLine(raw), formatted: raw };
+  }
+  const obj = parsed as Record<string, unknown>;
+  const keys = Object.keys(obj);
+
+  if (
+    keys.length === 2 &&
+    typeof obj.kind === 'string' &&
+    (obj.kind === 'json' || obj.kind === 'raw' || obj.kind === 'text') &&
+    'data' in obj
+  ) {
+    const inner = obj.data;
+    if (typeof inner === 'string') {
+      return { compact: compactPreviewLine(inner), formatted: inner };
+    }
+    return {
+      compact: compactPreviewLine(JSON.stringify(inner)),
+      formatted: JSON.stringify(inner, null, 2),
+    };
+  }
+
+  if (keys.length === 2 && typeof obj.format === 'string' && 'value' in obj) {
+    const format = obj.format;
+    const inner = obj.value;
+    if (
+      (format === 'text' || format === 'errorText' || format === 'error_text') &&
+      typeof inner === 'string'
+    ) {
+      return { compact: compactPreviewLine(inner), formatted: inner };
+    }
+    if (format === 'json' || format === 'errorJson' || format === 'error_json') {
+      if (typeof inner === 'string') {
+        return { compact: compactPreviewLine(inner), formatted: inner };
+      }
+      return {
+        compact: compactPreviewLine(JSON.stringify(inner)),
+        formatted: JSON.stringify(inner, null, 2),
+      };
+    }
+    if (format === 'content' && Array.isArray(inner)) {
+      const texts = inner
+        .map((part) => {
+          if (!part || typeof part !== 'object') return null;
+          const record = part as Record<string, unknown>;
+          if (typeof record.text === 'string') return record.text;
+          if (typeof record.value === 'string') return record.value;
+          return null;
+        })
+        .filter((part): part is string => part !== null);
+      if (texts.length > 0 && texts.length === inner.length) {
+        const joined = texts.join('\n');
+        return { compact: compactPreviewLine(joined), formatted: joined };
+      }
+      return {
+        compact: compactPreviewLine(JSON.stringify(inner)),
+        formatted: JSON.stringify(inner, null, 2),
+      };
+    }
+  }
+
+  return { compact: compactPreviewLine(raw), formatted: raw };
+}
+
+export function formatImportToolPreview(
+  kind: 'tool_call' | 'tool_result',
+  raw: string,
+): ImportToolPreviewDisplay {
+  if (kind === 'tool_call') {
+    const newline = raw.indexOf('\n');
+    if (newline > 0) {
+      const name = raw.slice(0, newline).trim();
+      const rest = raw.slice(newline + 1);
+      if (name && !name.startsWith('{') && !name.startsWith('[')) {
+        const unwrapped = unwrapSerdeEnvelope(rest);
+        const body = unwrapped.formatted ? name + '\n' + unwrapped.formatted : name;
+        const snippet = unwrapped.compact ? name + ' · ' + unwrapped.compact : name;
+        return { name, snippet: compactPreviewLine(snippet), body };
+      }
+    }
+  }
+  const unwrapped = unwrapSerdeEnvelope(raw);
+  return { snippet: unwrapped.compact, body: unwrapped.formatted };
+}
+
+export interface ImportBackendClient {
+  importDirectories(input: AgentDirectories): Promise<AgentDirectoryPage>;
+  imports(input: AgentImportsRead): Promise<AgentImportsPage>;
+  mutate(
+    input: AgentImportChange,
+    options?: { readonly operationId?: string },
+  ): Promise<AgentImportResult>;
+}
+
+export interface ImportSourcesSnapshot {
+  readonly revision: number;
+  readonly sources: readonly AgentImportSource[];
+}
+
+function sameSourceLocation(source: AgentImportSource, location: AgentImportLocation): boolean {
+  if (source.location.kind !== location.kind || source.location.path !== location.path) {
+    return false;
+  }
+  if (source.location.kind === 'open_code' && location.kind === 'open_code') {
+    return source.location.database === location.database;
+  }
+  return true;
+}
+
+async function rollbackAddedSource(
+  client: ImportBackendClient,
+  sourceId: string,
+  revision: number,
+  sources: AgentImportSource[],
+): Promise<ImportSourcesSnapshot> {
+  let currentRev = revision;
+  let currentSources = sources;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const removed = await client.mutate({
+        kind: 'remove_source',
+        revision: currentRev,
+        id: sourceId,
+      });
+      if (removed.kind === 'sources') {
+        return { revision: removed.revision, sources: [...removed.sources] };
+      }
+      if (removed.kind !== 'changed' || attempt > 0) {
+        return { revision: currentRev, sources: currentSources };
+      }
+      const latest = await client.imports({ kind: 'sources' });
+      if (latest.kind !== 'sources') {
+        return { revision: currentRev, sources: currentSources };
+      }
+      currentRev = latest.revision;
+      currentSources = [...latest.sources];
+      if (!currentSources.some((source) => source.id === sourceId)) {
+        return { revision: currentRev, sources: currentSources };
+      }
+    } catch {
+      return { revision: currentRev, sources: currentSources };
+    }
+  }
+  return { revision: currentRev, sources: currentSources };
+}
+
+export async function probeDefaultImportSources(
+  client: ImportBackendClient,
+  initialRevision: number,
+  isCurrent: () => boolean,
+): Promise<ImportSourcesSnapshot> {
+  let revision = initialRevision;
+  let sources: AgentImportSource[] = [];
+
+  let rootsPage: AgentDirectoryPage;
+  try {
+    rootsPage = await client.importDirectories({ kind: 'roots' });
+  } catch {
+    return { revision, sources };
+  }
+  if (!isCurrent() || rootsPage.kind !== 'roots' || rootsPage.roots.length === 0) {
+    return { revision, sources };
+  }
+
+  const foundTools = new Set<ImportToolKind>();
+  for (const root of rootsPage.roots) {
+    for (const tool of IMPORT_TOOLS) {
+      if (!isCurrent()) return { revision, sources };
+      if (foundTools.has(tool.kind)) continue;
+      const candidatePath = joinImportPath(root.path, tool.defaultSegments);
+      let dirPage: AgentDirectoryPage;
+      try {
+        dirPage = await client.importDirectories({
+          kind: 'children',
+          path: candidatePath,
+          after: null,
+        });
+      } catch {
+        continue;
+      }
+      if (!isCurrent() || dirPage.kind !== 'children') continue;
+
+      const resolvedPath = dirPage.directory.path;
+      const location = buildImportLocation(tool.kind, resolvedPath, tool.defaultDatabase);
+
+      let added: AgentImportSource | undefined;
+      let alreadyPresent = false;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const previousIds = new Set(sources.map((source) => source.id));
+        let saved: AgentImportResult;
+        try {
+          saved = await client.mutate({
+            kind: 'save_source',
+            revision,
+            id: null,
+            name: tool.label,
+            location,
+          });
+        } catch {
+          break;
+        }
+        if (saved.kind === 'sources') {
+          added = saved.sources.find((source) => !previousIds.has(source.id));
+          revision = saved.revision;
+          sources = [...saved.sources];
+          break;
+        }
+        if (saved.kind !== 'changed' || attempt > 0) {
+          break;
+        }
+        let latest: AgentImportsPage;
+        try {
+          latest = await client.imports({ kind: 'sources' });
+        } catch {
+          break;
+        }
+        if (latest.kind !== 'sources') {
+          break;
+        }
+        revision = latest.revision;
+        sources = [...latest.sources];
+        if (sources.some((source) => sameSourceLocation(source, location))) {
+          alreadyPresent = true;
+          break;
+        }
+        if (!isCurrent()) {
+          return { revision, sources };
+        }
+      }
+
+      if (alreadyPresent) {
+        foundTools.add(tool.kind);
+        continue;
+      }
+      if (!added) {
+        if (!isCurrent()) return { revision, sources };
+        continue;
+      }
+
+      if (tool.kind === 'open_code') {
+        // Always verify and roll back an unreadable auto-registered OpenCode source
+        // even if the caller closed the dialog or switched computers mid-probe.
+        let verified = false;
+        try {
+          const check = await client.imports({
+            kind: 'catalog',
+            source: { id: added.id, revision },
+            query: { text: '', cwd: null, includeArchived: true, cursor: null },
+          });
+          verified = check.kind === 'catalog';
+        } catch {
+          verified = false;
+        }
+        if (!verified) {
+          const rolledBack = await rollbackAddedSource(client, added.id, revision, sources);
+          revision = rolledBack.revision;
+          sources = [...rolledBack.sources];
+          if (!isCurrent()) return { revision, sources };
+          continue;
+        }
+      }
+
+      if (!isCurrent()) return { revision, sources };
+      foundTools.add(tool.kind);
+    }
+  }
+
+  return { revision, sources };
+}

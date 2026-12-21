@@ -739,32 +739,25 @@ impl ToolResultReader {
         reply: &maka_agent_facts::operation::RecordedOperationReply,
         budget: Arc<dyn SourceBudget>,
     ) -> io::Result<JsonSource> {
-        use maka_agent_facts::operation::RecordedOperationResult;
-        use maka_plugin_core::operation::{OperationOutcome, Receipt};
+        use maka_agent_facts::operation::{
+            OperationDisplay, RecordedOperationResult, display_outcome,
+        };
         fn inline_json(value: &impl serde::Serialize) -> io::Result<JsonSource> {
             Ok(JsonSource::new(SourceBytes::Inline(
                 serde_json::to_vec(value).map_err(io::Error::other)?.into(),
             )))
         }
-        match &reply.receipt {
-            Receipt::NotRecorded => Ok(JsonSource::new(literal(NOT_RECORDED_JSON))),
-            Receipt::Unavailable { diagnostic } => inline_json(diagnostic),
-            Receipt::Recorded { outcome, .. } => match outcome {
-                OperationOutcome::Unresolved => Ok(JsonSource::new(literal(UNRESOLVED_JSON))),
-                OperationOutcome::NotExecuted { .. } => {
-                    Ok(JsonSource::new(literal(NOT_EXECUTED_JSON)))
+        match display_outcome(reply) {
+            OperationDisplay::Diagnostic(diagnostic) => inline_json(&diagnostic),
+            OperationDisplay::Result(result) => match result {
+                RecordedOperationResult::Success { value } => inline_json(value),
+                RecordedOperationResult::Failure { diagnostic } => inline_json(diagnostic),
+                RecordedOperationResult::Referenced { content, is_error } => {
+                    let original = self
+                        .load_referenced_operation_result(content, *is_error, 8 * 1024, &budget)
+                        .await?;
+                    unwrap_operation_result(&original, budget).await
                 }
-                OperationOutcome::Unknown { diagnostic } => inline_json(diagnostic),
-                OperationOutcome::Returned { result } => match result {
-                    RecordedOperationResult::Success { value } => inline_json(value),
-                    RecordedOperationResult::Failure { diagnostic } => inline_json(diagnostic),
-                    RecordedOperationResult::Referenced { content, is_error } => {
-                        let original = self
-                            .load_referenced_operation_result(content, *is_error, 8 * 1024, &budget)
-                            .await?;
-                        unwrap_operation_result(&original, budget).await
-                    }
-                },
             },
         }
     }
@@ -1296,6 +1289,31 @@ async fn checked_hash(
 const NOT_EXECUTED_JSON: &[u8] = b"\"Operation was not executed before start.\"";
 const UNRESOLVED_JSON: &[u8] = b"\"Operation outcome is unresolved.\"";
 const NOT_RECORDED_JSON: &[u8] = b"\"No operation receipt was recorded.\"";
+
+const _: () = {
+    use maka_agent_facts::operation::{
+        NOT_EXECUTED_DIAGNOSTIC, NOT_RECORDED_DIAGNOSTIC, UNRESOLVED_DIAGNOSTIC,
+    };
+    let diagnostics = [
+        (NOT_EXECUTED_JSON, NOT_EXECUTED_DIAGNOSTIC),
+        (NOT_RECORDED_JSON, NOT_RECORDED_DIAGNOSTIC),
+        (UNRESOLVED_JSON, UNRESOLVED_DIAGNOSTIC),
+    ];
+    let mut i = 0;
+    while i < diagnostics.len() {
+        let (json, text) = diagnostics[i];
+        let (body, end) = json.split_at(json.len() - 1);
+        let (start, body) = body.split_at(1);
+        assert!(start[0] == b'"' && end[0] == b'"' && body.len() == text.len());
+        let mut byte = 0;
+        while byte < body.len() {
+            assert!(body[byte] == text.as_bytes()[byte]);
+            byte += 1;
+        }
+        i += 1;
+    }
+};
+
 const MAX_OPERATION_REFERENCE_BYTES: usize = 16 * 1024;
 
 async fn unwrap_operation_receipt_opt(

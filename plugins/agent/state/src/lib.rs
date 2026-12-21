@@ -663,6 +663,16 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         include_str!("../migrations/0106_recall_message_index.sql"),
     )
     .with_data(recall::backfill::initialize),
+    maka_event_log::migration::Migration::sql(
+        107,
+        "project Recall tool results and cut-consistent stage intervals",
+        include_str!("../migrations/0107_recall_tool_stages.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        108,
+        "schedule non-blocking repack of sparse Recall blocks",
+        include_str!("../migrations/0108_recall_repack_zombie_blocks.sql"),
+    ),
 ];
 
 fn v87_session_is_quiescent(

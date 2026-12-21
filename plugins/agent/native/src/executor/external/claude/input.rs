@@ -51,7 +51,14 @@ enum Escape {
     #[default]
     Text,
     Start,
-    Csi(Option<u16>),
+    Csi {
+        first: Option<u16>,
+        second: Option<u16>,
+        sep_count: u8,
+        /// Sequence has private markers (`0x3c..=0x3f`), colon subparameters (`:`),
+        /// or intermediate bytes (`0x20..=0x2f`) and must be consumed silently.
+        ignored: bool,
+    },
     Osc,
     OscEnd,
 }
@@ -62,6 +69,9 @@ pub(super) struct Decoder {
     /// up either to erase and redraw its last rows, or to add to a row it drew
     /// earlier and come back; the observation is linear and keeps only the redraw.
     above: u16,
+    /// Last explicit 1-based terminal row observed from cursor-positioning CSI
+    /// sequences (emitted by Windows ConPTY instead of raw `\n` between rows).
+    row: Option<u16>,
 }
 impl Decoder {
     pub fn push(&mut self, screen: &mut Screen, bytes: &[u8]) {
@@ -70,42 +80,163 @@ impl Decoder {
                 Escape::Text => match byte {
                     27 => self.escape = Escape::Start,
                     b'\r' => {}
-                    b'\n' if self.above > 0 => self.above -= 1,
-                    b'\n' | b'\t' | 32..=255 if self.above == 0 => screen.push_byte(byte),
+                    b'\n' => {
+                        if let Some(r) = self.row {
+                            self.row = Some(r.saturating_add(1));
+                        }
+                        if self.above > 0 {
+                            self.above -= 1;
+                        } else {
+                            screen.push_byte(b'\n');
+                        }
+                    }
+                    b'\t' | 32..=255 if self.above == 0 => screen.push_byte(byte),
                     _ => {}
                 },
                 Escape::Start => {
                     self.escape = match byte {
-                        b'[' => Escape::Csi(None),
+                        b'[' => Escape::Csi {
+                            first: None,
+                            second: None,
+                            sep_count: 0,
+                            ignored: false,
+                        },
                         b']' => Escape::Osc,
                         _ => Escape::Text,
                     }
                 }
-                Escape::Csi(count) => {
+                Escape::Csi {
+                    mut first,
+                    mut second,
+                    mut sep_count,
+                    mut ignored,
+                } => {
                     if byte.is_ascii_digit() {
-                        let digit = u16::from(byte - b'0');
-                        self.escape = Escape::Csi(Some(
-                            count.unwrap_or(0).saturating_mul(10).saturating_add(digit),
-                        ));
+                        if !ignored {
+                            let digit = u16::from(byte - b'0');
+                            match sep_count {
+                                0 => {
+                                    first = Some(
+                                        first.unwrap_or(0).saturating_mul(10).saturating_add(digit),
+                                    );
+                                }
+                                1 => {
+                                    second = Some(
+                                        second
+                                            .unwrap_or(0)
+                                            .saturating_mul(10)
+                                            .saturating_add(digit),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.escape = Escape::Csi {
+                            first,
+                            second,
+                            sep_count,
+                            ignored,
+                        };
+                    } else if byte == b';' {
+                        sep_count = sep_count.saturating_add(1);
+                        self.escape = Escape::Csi {
+                            first,
+                            second,
+                            sep_count,
+                            ignored,
+                        };
+                    } else if byte == b':'
+                        || (0x3c..=0x3f).contains(&byte)
+                        || (0x20..=0x2f).contains(&byte)
+                    {
+                        // Private parameter markers, ECMA-48 colon subparameters (e.g.
+                        // `CSI 38:2::r:g:b m`), and intermediate bytes (e.g. `CSI 2 q` /
+                        // `CSI 1 A`) must be consumed through the final byte without
+                        // invoking standard cursor/erase handlers.
+                        ignored = true;
+                        self.escape = Escape::Csi {
+                            first,
+                            second,
+                            sep_count,
+                            ignored,
+                        };
                     } else if (0x40..=0x7e).contains(&byte) {
-                        match (byte, count) {
-                            (b'A', _) => {
-                                self.above = self.above.saturating_add(count.unwrap_or(1).max(1));
+                        if !ignored {
+                            match (byte, first, second, sep_count) {
+                                (b'A', count, _, 0) => {
+                                    let n = count.unwrap_or(1).max(1);
+                                    self.above = self.above.saturating_add(n);
+                                    if let Some(r) = self.row {
+                                        self.row = Some(r.saturating_sub(n).max(1));
+                                    }
+                                }
+                                (b'B', count, _, 0) => {
+                                    let n = count.unwrap_or(1).max(1);
+                                    if n > self.above {
+                                        screen.end_line();
+                                    }
+                                    self.above = self.above.saturating_sub(n);
+                                    if let Some(r) = self.row {
+                                        self.row = Some(r.saturating_add(n));
+                                    }
+                                }
+                                (b'E', count, _, 0) => {
+                                    let n = count.unwrap_or(1).max(1);
+                                    self.above = self.above.saturating_sub(n);
+                                    if self.above == 0 {
+                                        screen.end_line();
+                                    }
+                                    if let Some(r) = self.row {
+                                        self.row = Some(r.saturating_add(n));
+                                    }
+                                }
+                                (b'F', count, _, 0) => {
+                                    let n = count.unwrap_or(1).max(1);
+                                    self.above = self.above.saturating_add(n);
+                                    if let Some(r) = self.row {
+                                        self.row = Some(r.saturating_sub(n).max(1));
+                                    }
+                                }
+                                // ConPTY also uses `CSI G` / `CSI 1G` (CHA) to restart the current
+                                // row from column 1 during redraws.
+                                (b'G', col_param, _, 0) => {
+                                    if self.above == 0 && col_param.unwrap_or(1).max(1) == 1 {
+                                        screen.end_line();
+                                    }
+                                }
+                                // Windows ConPTY positions rows with CUP/HVP (`CSI row;col H`/`f`)
+                                // rather than emitting raw `\n` bytes between rows. Break the line
+                                // when changing rows or restarting the same row at column 1, while
+                                // preserving same-row inline cursor updates (`col > 1`).
+                                (b'H' | b'f', row_param, col_param, 0 | 1) => {
+                                    let row = row_param.unwrap_or(1).max(1);
+                                    let col = col_param.unwrap_or(1).max(1);
+                                    self.above = 0;
+                                    if self.row != Some(row) || col == 1 {
+                                        screen.end_line();
+                                    }
+                                    self.row = Some(row);
+                                }
+                                (b'd', row_param, _, 0) => {
+                                    let row = row_param.unwrap_or(1).max(1);
+                                    self.above = 0;
+                                    if self.row != Some(row) {
+                                        screen.end_line();
+                                    }
+                                    self.row = Some(row);
+                                }
+                                // Full-line (2K) and forward/full-screen (J/0J/2J/3J) erases start a
+                                // redraw; partial in-place erases (K/0K/1K/1J) leave rows below intact.
+                                (b'K', Some(2), _, 0) | (b'J', None | Some(0 | 2 | 3), _, 0) => {
+                                    self.above = 0;
+                                    screen.end_line();
+                                }
+                                _ => {}
                             }
-                            (b'B', _) => {
-                                self.above = self.above.saturating_sub(count.unwrap_or(1).max(1));
-                            }
-                            // Full-line (2K) and forward/full-screen (J/0J/2J/3J) erases start a
-                            // redraw; partial in-place erases (K/0K/1K/1J) leave rows below intact.
-                            (b'K', Some(2)) | (b'J', None | Some(0 | 2 | 3)) => {
-                                self.above = 0;
-                                screen.end_line();
-                            }
-                            _ => {}
                         }
                         self.escape = Escape::Text;
                     } else {
-                        self.escape = Escape::Csi(None);
+                        self.escape = Escape::Text;
                     }
                 }
                 Escape::Osc => match byte {
@@ -185,7 +316,7 @@ fn startup<'a>(text: &str, cwd: &str) -> Result<Startup<'a>, Error> {
             .nth(1)
             .and_then(|s| s.lines().find(|line| !line.trim().is_empty()))
             .map(str::trim);
-        if path != Some(cwd) {
+        if !path.is_some_and(|shown| same_workspace_path(shown, cwd)) {
             return Err(Error::Invalid(
                 "Claude requested trust outside this invocation's workspace".into(),
             ));
@@ -338,6 +469,155 @@ fn image_marker(text: &str) -> Option<String> {
     }
     Some(format!("[Image #{number}]"))
 }
+fn same_workspace_path(shown: &str, cwd: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let a = normalize_windows_workspace_path(shown);
+        let b = normalize_windows_workspace_path(cwd);
+        maka_sandbox::compare_paths(std::path::Path::new(&a), std::path::Path::new(&b)).is_eq()
+    }
+    #[cfg(not(windows))]
+    {
+        shown == cwd
+    }
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_workspace_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        let valid_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+            && !rest.contains('/');
+        if valid_drive {
+            return strip_windows_trailing_separators(rest.to_owned());
+        }
+        if bytes
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+        {
+            let tail = &rest[4..];
+            if !tail.contains('/')
+                && let Some((server, share_rest)) = tail.split_once('\\')
+                && !server.is_empty()
+                && !share_rest.is_empty()
+                && !share_rest.starts_with('\\')
+            {
+                return strip_windows_trailing_separators(format!(r"\\{tail}"));
+            }
+        }
+        // Keep malformed/device verbatim paths intact so they never alias a real workspace.
+        return trimmed.to_owned();
+    }
+    strip_windows_trailing_separators(trimmed.replace('/', "\\"))
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_trailing_separators(mut path: String) -> String {
+    while path.len() > 3 && path.ends_with('\\') {
+        path.pop();
+    }
+    path
+}
+
 fn composer(text: &str) -> &str {
     text.rsplit_once("\n$").map_or(text, |(_, latest)| latest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoder_handles_conpty_cup_vpa_cnl_cud_cha_and_ignores_colon_sgr_and_intermediates() {
+        let mut decoder = Decoder::default();
+        let mut screen = Screen::default();
+        decoder.push(
+            &mut screen,
+            concat!(
+                "\x1b[2J\x1b[1;1H\x1b[38:2::255:128:0mWelcome\x1b[4:3m\x1b[1 A\x1b[0m",
+                "\x1b[3;1HPermission Required: Accessing workspace:",
+                "\x1b[4;1HC:\\Users\\Alice\\Repo",
+                "\x1b[6;1H\x1b[32mYes, I trust\x1b[6;13H this folder\x1b[0m",
+                "\x1b[7dEnter y/n:",
+            )
+            .as_bytes(),
+        );
+        let text = screen.after(0);
+        assert_eq!(
+            text,
+            "Welcome\nPermission Required: Accessing workspace:\nC:\\Users\\Alice\\Repo\nYes, I trust this folder\nEnter y/n:"
+        );
+
+        #[cfg(windows)]
+        assert!(matches!(
+            startup(&text, r"c:\users\alice\repo").unwrap(),
+            Startup::Answer(b"y\r")
+        ));
+        assert!(startup(&text, r"C:\Users\Alice\Other").is_err());
+
+        // ConPTY downward CUD (`CSI B`) past current row and CHA (`CSI 1G`) start fresh lines.
+        let mark = screen.end;
+        decoder.push(&mut screen, b"\x1b[9;1Hstatus\r\x1b[B$");
+        assert!(matches!(
+            startup(&screen.after(mark), r"C:\Users\Alice\Repo").unwrap(),
+            Startup::Ready
+        ));
+
+        let prompt_mark = screen.end;
+        decoder.push(&mut screen, b"\x1b[1G$ [Image #1] hello world");
+        let obs = screen.after(prompt_mark);
+        assert_eq!(image_marker(&obs).as_deref(), Some("[Image #1]"));
+        assert!(shows(composer(&obs), "hello world"));
+
+        // Unix CUU -> CUD return (`n <= above`) keeps skipping edited rows above without breaking lines.
+        let mut unix_dec = Decoder::default();
+        let mut unix_scr = Screen::default();
+        unix_dec.push(&mut unix_scr, b"line1\nline2\x1b[1Aignored\x1b[1B tail");
+        assert_eq!(unix_scr.after(0), "line1\nline2 tail");
+    }
+
+    #[test]
+    fn windows_workspace_path_normalization_preserves_security_and_handles_valid_verbatim() {
+        assert_eq!(
+            normalize_windows_workspace_path(r"\\?\C:\Users\Alice\Repo\"),
+            r"C:\Users\Alice\Repo"
+        );
+        assert_eq!(
+            normalize_windows_workspace_path("C:/Users/Alice/Repo/"),
+            r"C:\Users\Alice\Repo"
+        );
+        assert_eq!(
+            normalize_windows_workspace_path(r"\\?\UNC\Server\Share\Repo\"),
+            r"\\Server\Share\Repo"
+        );
+        // Malformed verbatim paths must not be stripped into valid workspace aliases.
+        assert_eq!(
+            normalize_windows_workspace_path(r"\\?\C:/Users/Alice/Repo"),
+            r"\\?\C:/Users/Alice/Repo"
+        );
+        assert_eq!(
+            normalize_windows_workspace_path(r"\\?\\\Server\Share\Repo"),
+            r"\\?\\\Server\Share\Repo"
+        );
+        #[cfg(windows)]
+        {
+            assert!(same_workspace_path(
+                r"\\?\C:\Users\Alice\Repo\",
+                "c:/users/alice/repo"
+            ));
+            assert!(!same_workspace_path(
+                r"\\?\C:/Users/Alice/Repo",
+                r"C:\Users\Alice\Repo"
+            ));
+            // NTFS ordinal folding keeps Turkish dotted I distinct from i + combining dot.
+            assert!(!same_workspace_path(
+                "C:\\Users\\\u{0130}",
+                "C:\\Users\\i\u{0307}"
+            ));
+        }
+    }
 }

@@ -160,9 +160,23 @@ struct Configuration {
     request_compression: RequestCompression,
 }
 impl Configuration {
-    fn read(value: &serde_json::Value) -> Result<Self, Error> {
+    fn read(
+        value: &serde_json::Value,
+        default_compression: RequestCompression,
+    ) -> Result<Self, Error> {
+        let mut raw = value.clone();
+        if default_compression != RequestCompression::None
+            && let Some(object) = raw.as_object_mut()
+            && !object.contains_key("requestCompression")
+        {
+            object.insert(
+                "requestCompression".into(),
+                serde_json::to_value(default_compression)
+                    .map_err(|_| Error::InvalidConfiguration)?,
+            );
+        }
         let mut configuration: Self =
-            serde_json::from_value(value.clone()).map_err(|_| Error::InvalidConfiguration)?;
+            serde_json::from_value(raw).map_err(|_| Error::InvalidConfiguration)?;
         configuration.base_url = maka_agent_facts::configuration::validation::normalize_base_url(
             &configuration.base_url,
         )
@@ -181,6 +195,29 @@ struct Selection<'a> {
 }
 
 impl ApiProvider {
+    fn default_request_compression(&self) -> RequestCompression {
+        if self.id == "magpie" {
+            RequestCompression::Zstd
+        } else {
+            RequestCompression::None
+        }
+    }
+
+    pub(super) fn configuration(&self, value: &serde_json::Value) -> Result<Configuration, Error> {
+        Configuration::read(value, self.default_request_compression())
+    }
+
+    fn configuration_defaults(&self) -> serde_json::Value {
+        let mut defaults = serde_json::Map::new();
+        if !self.facts.base_url.is_empty() {
+            defaults.insert("baseUrl".into(), json!(self.facts.base_url));
+        }
+        if let Some(encoding) = self.default_request_compression().header_value() {
+            defaults.insert("requestCompression".into(), json!(encoding));
+        }
+        serde_json::Value::Object(defaults)
+    }
+
     fn definition(&self) -> Result<Definition, String> {
         let policy = self
             .facts
@@ -202,11 +239,7 @@ impl ApiProvider {
             },
             custom_endpoint: self.facts.base_url.is_empty(),
             configuration_schema: self.configuration_schema()?,
-            configuration_defaults: if self.facts.base_url.is_empty() {
-                json!({})
-            } else {
-                json!({"baseUrl":self.facts.base_url})
-            },
+            configuration_defaults: self.configuration_defaults(),
             authentication,
             anonymous: matches!(
                 self.facts.auth_kind,
@@ -258,7 +291,7 @@ impl ApiProvider {
     }
 
     fn prepare(&self, request: Resolve) -> Result<Model, Error> {
-        let configuration = Configuration::read(&request.connection.configuration)?;
+        let configuration = self.configuration(&request.connection.configuration)?;
         let ModelMetadata {
             mut info,
             thinking_levels,
@@ -377,7 +410,7 @@ impl ApiProvider {
 
 impl Provider for ApiProvider {
     fn validate_configuration(&self, configuration: &serde_json::Value) -> Result<(), Error> {
-        Configuration::read(configuration).map(|_| ())
+        self.configuration(configuration).map(|_| ())
     }
 
     fn resolve(&self, request: Resolve) -> BoxFuture<'_, Result<Model, Error>> {
@@ -391,7 +424,7 @@ impl Provider for ApiProvider {
         session_id: String,
     ) -> BoxFuture<'_, Result<maka_agent_ports::model::Credentials, Error>> {
         Box::pin(async move {
-            Configuration::read(&connection.configuration)?;
+            self.configuration(&connection.configuration)?;
             if self.id == "commandcode" {
                 return authentication::authorize_commandcode(
                     self.facts.auth_kind,
@@ -409,7 +442,7 @@ impl Provider for ApiProvider {
         _: maka_agent_ports::provider::Context,
     ) -> BoxFuture<'_, Result<maka_agent_facts::provider::Credential, Error>> {
         Box::pin(async move {
-            Configuration::read(&request.connection.configuration)?;
+            self.configuration(&request.connection.configuration)?;
             authentication::authenticate(request)
         })
     }
@@ -743,6 +776,124 @@ mod tests {
         assert_eq!(
             header(&requests[4], "commandcode-session-id"),
             Some("pass-through")
+        );
+    }
+
+    #[tokio::test]
+    async fn magpie_defaults_to_zstd_request_compression_and_allows_opt_out() {
+        let magpie = definition("magpie");
+        assert_eq!(
+            magpie.descriptor().configuration_defaults["requestCompression"],
+            json!("zstd")
+        );
+        assert_eq!(
+            magpie.configure(json!({})).unwrap()["requestCompression"],
+            json!("zstd")
+        );
+
+        let omitted_conn = Connection {
+            id: "magpie-omitted".into(),
+            revision: 1,
+            configuration: json!({"baseUrl": "http://127.0.0.1:3425/v1"}),
+        };
+        let resolved = magpie
+            .prepare(Resolve {
+                service_tier: None,
+                connection: omitted_conn.clone(),
+                model: ModelInfo::new("gpt-5.4"),
+                overrides: None,
+                thinking_level: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(resolved.request_compression, RequestCompression::Zstd);
+
+        let transport = Arc::new(CaptureTransport {
+            requests: Mutex::new(Vec::new()),
+        });
+        magpie
+            .verify(
+                Verification {
+                    connection: omitted_conn,
+                    credential: None,
+                    request_headers: BTreeMap::new(),
+                    model: ModelInfo::new("gpt-5.4"),
+                    overrides: None,
+                    request_body_overlay: None,
+                },
+                Context {
+                    transport: transport.clone(),
+                    cancellation: CancellationToken::new(),
+                    interaction: None,
+                },
+            )
+            .await
+            .unwrap();
+        {
+            let requests = transport.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(
+                requests[0]
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k == "content-encoding" && v == "zstd"),
+                "magpie verify should send content-encoding: zstd by default"
+            );
+        }
+
+        let opted_out = magpie
+            .prepare(Resolve {
+                service_tier: None,
+                connection: Connection {
+                    id: "magpie-none".into(),
+                    revision: 1,
+                    configuration: json!({
+                        "baseUrl": "http://127.0.0.1:3425/v1",
+                        "requestCompression": "none",
+                    }),
+                },
+                model: ModelInfo::new("gpt-5.4"),
+                overrides: None,
+                thinking_level: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(opted_out.request_compression, RequestCompression::None);
+
+        assert!(
+            magpie
+                .validate_configuration(&json!({
+                    "baseUrl": "http://127.0.0.1:3425/v1",
+                    "requestCompression": null,
+                }))
+                .is_err()
+        );
+
+        let openai = definition("openai");
+        assert!(
+            openai
+                .descriptor()
+                .configuration_defaults
+                .get("requestCompression")
+                .is_none()
+        );
+        let openai_resolved = openai
+            .prepare(Resolve {
+                service_tier: None,
+                connection: Connection {
+                    id: "openai-default".into(),
+                    revision: 1,
+                    configuration: json!({"baseUrl": "https://api.openai.com/v1"}),
+                },
+                model: ModelInfo::new("gpt-5.2"),
+                overrides: None,
+                thinking_level: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            openai_resolved.request_compression,
+            RequestCompression::None
         );
     }
 }

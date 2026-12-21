@@ -248,6 +248,29 @@ fn record(
         .pop()
         .ok_or_else(|| StoreError::SessionNotFound.into())
 }
+fn effective_cut(through: u64, exclude: Option<&ExcludedTail>, session: &str, turn: &str) -> u64 {
+    exclude
+        .filter(|x| x.session_id == session && x.turn_id == turn)
+        .map_or(through, |x| through.min(x.covered_through))
+}
+
+fn public_message(mut message: Message) -> Result<Message, StoreError> {
+    if let Some((body, fields)) = document::public_fields(&message.body, &message.fields)? {
+        message.body = body;
+        message.fields = fields;
+    }
+    Ok(message)
+}
+
+pub(super) const STAGES: &str = stages::JOIN;
+
+pub(super) fn row_visible_at(cut: &str) -> String {
+    let stage_visible = stages::visible_at(cut);
+    format!(
+        "d.sequence<={cut} AND {stage_visible} AND (d.body_ref_sequence IS NULL OR d.body_ref_sequence>{cut})"
+    )
+}
+
 pub(super) fn context(
     c: &Connection,
     input: ReadContext,
@@ -267,21 +290,26 @@ pub(super) fn context(
     let Some(ns_id) = crate::namespace::find_id(c, &owner, &session)? else {
         return Err(invalid("Recall anchor not visible in this exact cut").into());
     };
-    let mut statement=c.prepare_cached(&format!("SELECT {COLUMNS} FROM agent_recall_messages d {ORIGINAL} WHERE d.namespace_id=? AND d.message=? AND d.sequence<=? AND NOT(ns.session=COALESCE(?,'') AND d.turn=COALESCE(?,'') AND d.sequence>COALESCE(?,0))"))?;
+    let excluded_turn = exclude.as_ref().filter(|x| x.session_id == session);
+    let effective = "CASE WHEN d.turn=?4 THEN MIN(?3,?5) ELSE ?3 END";
+    let visible = row_visible_at(effective);
+    let mut statement = c.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM agent_recall_messages d {ORIGINAL} {STAGES}
+         WHERE d.namespace_id=?1 AND d.message=?2 AND d.internal=0
+           AND {visible}"
+    ))?;
     let mut rows = statement.query(params![
         ns_id,
         anchor,
         number(cut.through_sequence)?,
-        exclude.as_ref().map(|x| x.session_id.as_str()),
-        exclude.as_ref().map(|x| x.turn_id.as_str()),
-        exclude
-            .as_ref()
+        excluded_turn.map(|x| x.turn_id.as_str()),
+        excluded_turn
             .map(|x| number(x.covered_through))
-            .transpose()?
+            .transpose()?,
     ])?;
     let mut blocks = blocks::BlockReader::default();
     let anchor = match rows.next()? {
-        Some(row) => read_message(c, row, &mut blocks)?,
+        Some(row) => public_message(read_message(c, row, &mut blocks)?)?,
         None => {
             let found = visible_unsealed_segments(
                 c,
@@ -291,7 +319,7 @@ pub(super) fn context(
                 exclude.as_ref(),
             )?
             .into_iter()
-            .find(|seg| seg.fact.to_string() == anchor)
+            .find(|seg| !seg.is_thinking && seg.fact.to_string() == anchor)
             .ok_or_else(|| invalid("Recall anchor not visible in this exact cut"))?;
             unsealed_message_from_header(c, ns_id, &found, None, None)?
                 .ok_or_else(|| invalid("Recall anchor not visible in this exact cut"))?
@@ -304,6 +332,7 @@ pub(super) fn context(
         &anchor,
         ContextWindow { before, after },
         exclude.as_ref(),
+        false,
         &stop,
     )?;
     Ok(Context {
@@ -315,6 +344,10 @@ pub(super) fn context(
         has_more_after,
     })
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "context selection shares cut, visibility and window with its caller"
+)]
 fn neighbors(
     c: &Connection,
     store: &RecallStore,
@@ -322,6 +355,7 @@ fn neighbors(
     anchor: &Message,
     window: ContextWindow,
     exclude: Option<&ExcludedTail>,
+    include_internal: bool,
     stop: &CancellationToken,
 ) -> Result<(Vec<Message>, bool, bool), StoreError> {
     let owner = store.key()?;
@@ -336,15 +370,27 @@ fn neighbors(
     let unsealed_in_turn: Vec<index::ExternalSegmentHeader> =
         visible_unsealed_segments(c, ns_id, &cut.session, cut.through_sequence, exclude)?
             .into_iter()
-            .filter(|seg| seg.turn_id == anchor.turn_id)
+            .filter(|seg| seg.turn_id == anchor.turn_id && (include_internal || !seg.is_thinking))
             .collect();
+    let through = number(effective_cut(
+        cut.through_sequence,
+        exclude,
+        &cut.session,
+        &anchor.turn_id,
+    ))?;
+    let visible = row_visible_at("?3");
     for (side, size) in [window.before, window.after].into_iter().enumerate() {
         let (comparison, order) = if side == 0 {
             ("<", "DESC")
         } else {
             (">", "ASC")
         };
-        let mut statement=c.prepare_cached(&format!("SELECT {COLUMNS} FROM agent_recall_messages d {ORIGINAL} WHERE d.namespace_id=? AND d.turn=? AND d.sequence<=? AND (d.sequence,d.ordinal){comparison}(?,?) AND NOT(ns.session=COALESCE(?,'') AND d.turn=COALESCE(?,'') AND d.sequence>COALESCE(?,0)) ORDER BY d.sequence {order},d.ordinal {order} LIMIT ?"))?;
+        let mut statement = c.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM agent_recall_messages d {ORIGINAL} {STAGES}
+             WHERE d.namespace_id=?1 AND d.turn=?2 AND {visible}
+               AND (d.sequence,d.ordinal){comparison}(?4,?5) AND (d.internal=0 OR ?6)
+             ORDER BY d.sequence {order},d.ordinal {order} LIMIT ?7"
+        ))?;
         let cap = size
             .checked_add(1)
             .ok_or_else(|| invalid("Recall context limit overflow"))?;
@@ -353,12 +399,10 @@ fn neighbors(
         let mut rows = statement.query(params![
             ns_id,
             anchor.turn_id,
-            number(cut.through_sequence)?,
+            through,
             seq,
             ordinal,
-            exclude.map(|x| x.session_id.as_str()),
-            exclude.map(|x| x.turn_id.as_str()),
-            exclude.map(|x| number(x.covered_through)).transpose()?,
+            include_internal,
             cap
         ])?;
         while let Some(row) = rows.next()? {
@@ -401,10 +445,17 @@ fn neighbors(
             sides[1].truncate(window.after);
         }
     }
-    sides[0].reverse();
-    let mut messages = std::mem::take(&mut sides[0]);
-    messages.push(anchor.clone());
-    messages.append(&mut sides[1]);
+    let [before, after] = sides;
+    let messages = before
+        .into_iter()
+        .rev()
+        .chain([anchor.clone()])
+        .chain(after);
+    let messages = if include_internal {
+        messages.collect()
+    } else {
+        messages.map(public_message).collect::<Result<_, _>>()?
+    };
     Ok((messages, more[0], more[1]))
 }
 struct Candidate {
@@ -668,6 +719,7 @@ fn consider_candidate(
     ranked: &mut BTreeMap<(String, String), Candidate>,
     stop: &CancellationToken,
 ) -> Result<(), StoreError> {
+    let message = public_message(message)?;
     let factor = match message.role {
         Role::ToolCall => 0.5,
         Role::ToolResult => 0.25,
@@ -863,141 +915,147 @@ fn search_inner(
     ))?;
     let mut blocks = blocks::BlockReader::default();
     let mut best_by_turn = std::collections::HashMap::new();
-    let next_tool_before = scan::visit(c, &store, &query, &stop, |page, scope, words| {
-        for entry in page {
-            check(&stop)?;
-            let session = &scope[&entry.ns];
-            let factor = match entry.flags & 3 {
-                1 => 0.5,
-                2 => 0.25,
-                _ => 1.0,
-            };
-            let turn = entry.turn_seq.map(|s| (entry.ns, s));
-            let previous = turn.and_then(|key| best_by_turn.get(&key)).copied();
-            if factor < 1.0
-                && (previous.is_some_and(|score| score >= factor * (K1 + 1.0))
-                    || (query.limit == Some(ranked.len())
-                        && ranked.values().all(|old| {
-                            old.matched.len() == query.terms.len()
-                                && old.score >= factor * (K1 + 1.0)
-                        })))
-            {
-                continue;
-            }
-            let verify = |i: usize, text: &str, at: usize| -> Result<bool, StoreError> {
-                let Some(Some(expr)) = words.get(i) else {
-                    return Ok(true);
+    let fixed_through = is_fixed
+        .then(|| {
+            cuts.iter()
+                .map(|(session, cut)| Ok((session.clone(), number(cut.through_sequence)?)))
+                .collect::<Result<std::collections::HashMap<_, _>, StoreError>>()
+        })
+        .transpose()?;
+    let next_tool_before = scan::visit(
+        c,
+        &store,
+        &query,
+        fixed_through.as_ref(),
+        &stop,
+        |page, scope, words| {
+            for entry in page {
+                check(&stop)?;
+                let session = scope[&entry.ns].0;
+                let factor = match entry.flags & 3 {
+                    1 => 0.5,
+                    2 => 0.25,
+                    _ => 1.0,
                 };
-                if !terms::inside_identifier(text, at, &query.terms[i]) {
-                    return Ok(true);
+                let turn = entry.turn_seq.map(|s| (entry.ns, s));
+                let previous = turn.and_then(|key| best_by_turn.get(&key)).copied();
+                if factor < 1.0
+                    && (previous.is_some_and(|score| score >= factor * (K1 + 1.0))
+                        || (query.limit == Some(ranked.len())
+                            && ranked.values().all(|old| {
+                                old.matched.len() == query.terms.len()
+                                    && old.score >= factor * (K1 + 1.0)
+                            })))
+                {
+                    continue;
                 }
-                // FTS5 detail=none doesn't identify which branch of an OR matched.
-                Ok(c.prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM agent_recall_word_terms
+                let verify = |i: usize, text: &str, at: usize| -> Result<bool, StoreError> {
+                    let Some(Some(expr)) = words.get(i) else {
+                        return Ok(true);
+                    };
+                    if !terms::inside_identifier(text, at, &query.terms[i]) {
+                        return Ok(true);
+                    }
+                    // FTS5 detail=none doesn't identify which branch of an OR matched.
+                    Ok(c.prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM agent_recall_word_terms
                      WHERE rowid=? AND agent_recall_word_terms MATCH ?)",
-                )?
-                .query_row(params![entry.id, expr], |r| r.get(0))?)
-            };
-            let precomputed =
-                if !has_time_window && let (Some(id), Some(slot)) = (entry.block, entry.slot) {
-                    let slot = blocks.get(c, id, slot)?;
-                    let result = relevance(
-                        &slot.body,
-                        factor,
-                        entry.flags & 8 != 0,
-                        verify,
-                        &query,
-                        &stop,
-                    )?;
-                    if previous.is_some_and(|score| score > result.score) {
-                        continue;
-                    }
-                    if result.matched.is_empty() {
-                        continue;
-                    }
-                    if query.limit == Some(ranked.len())
-                        && ranked.values().all(|old| {
-                            old.matched.len() > result.matched.len()
-                                || (old.matched.len() == result.matched.len()
-                                    && old.score > result.score)
-                        })
-                    {
-                        continue;
-                    }
-                    Some(result)
-                } else {
-                    None
-                };
-            if !is_fixed && !ensure_live_session_cut(c, &store, session, &mut cuts, &mut gaps)? {
-                continue;
-            }
-            let Some(cut) = cuts.get(session) else {
-                continue;
-            };
-            let mut rows = hydrate.query(params![entry.id, until])?;
-            let Some(row) = rows.next()? else { continue };
-            let sequence = unsigned(row.get(1)?)?;
-            if sequence > cut.through_sequence
-                || query.exclude.is_some()
-                    && is_excluded(
-                        query.exclude.as_ref(),
-                        session,
-                        &row.get::<_, String>(4)?,
-                        sequence,
-                    )
-            {
-                continue;
-            }
-            let ns_id = row.get(16)?;
-            let mut message = read_message(c, row, &mut blocks)?;
-            if has_time_window && let Some(task_str) = row.get::<_, Option<String>>(20)? {
-                let start_at = unsigned(row.get::<_, i64>(25)?)?;
-                let straddles = query.since.is_some_and(|s| start_at < s)
-                    || query.until.is_some_and(|u| message.timestamp > u);
-                if straddles {
-                    let span = index::SealedSegmentSpan {
-                        run: message.run,
-                        task: crate::sql::identity(task_str)?,
-                        message_id: row.get::<_, String>(21)?,
-                        is_thinking: row.get::<_, bool>(22)?,
-                        tail_start_sequence: unsigned(row.get::<_, i64>(23)?)?,
-                        tail_end_sequence: unsigned(row.get::<_, i64>(24)?)?,
-                    };
-                    let Some((sliced_body, sliced_ts)) = index::slice_sealed_external_segment(
-                        c,
-                        ns_id,
-                        &span,
-                        query.since,
-                        query.until,
                     )?
-                    else {
-                        continue;
+                    .query_row(params![entry.id, expr], |r| r.get(0))?)
+                };
+                let precomputed =
+                    if !has_time_window && let (Some(id), Some(slot)) = (entry.block, entry.slot) {
+                        let slot = blocks.get(c, id, slot)?;
+                        let projected = if entry.flags & 3 != 0 {
+                            document::public_fields(
+                                &slot.body,
+                                &serde_json::from_str::<Vec<FieldSpan>>(&slot.fields_json)?,
+                            )?
+                        } else {
+                            None
+                        };
+                        let body = projected
+                            .as_ref()
+                            .map_or(slot.body.as_str(), |(body, _)| body);
+                        let result =
+                            relevance(body, factor, entry.flags & 8 != 0, verify, &query, &stop)?;
+                        if previous.is_some_and(|score| score > result.score) {
+                            continue;
+                        }
+                        if result.matched.is_empty() {
+                            continue;
+                        }
+                        if query.limit == Some(ranked.len())
+                            && ranked.values().all(|old| {
+                                old.matched.len() > result.matched.len()
+                                    || (old.matched.len() == result.matched.len()
+                                        && old.score > result.score)
+                            })
+                        {
+                            continue;
+                        }
+                        Some(result)
+                    } else {
+                        None
                     };
-                    let sliced_len = sliced_body.len();
-                    message.body = sliced_body;
-                    message.timestamp = sliced_ts;
-                    if let Some(first) = message.fields.first_mut() {
-                        first.start = 0;
-                        first.end = sliced_len;
+                if !is_fixed && !ensure_live_session_cut(c, &store, session, &mut cuts, &mut gaps)?
+                {
+                    continue;
+                }
+                let mut rows = hydrate.query(params![entry.id, until])?;
+                let Some(row) = rows.next()? else { continue };
+                let ns_id = row.get(16)?;
+                let mut message = read_message(c, row, &mut blocks)?;
+                if has_time_window && let Some(task_str) = row.get::<_, Option<String>>(20)? {
+                    let start_at = unsigned(row.get::<_, i64>(25)?)?;
+                    let straddles = query.since.is_some_and(|s| start_at < s)
+                        || query.until.is_some_and(|u| message.timestamp > u);
+                    if straddles {
+                        let span = index::SealedSegmentSpan {
+                            run: message.run,
+                            task: crate::sql::identity(task_str)?,
+                            message_id: row.get::<_, String>(21)?,
+                            is_thinking: row.get::<_, bool>(22)?,
+                            tail_start_sequence: unsigned(row.get::<_, i64>(23)?)?,
+                            tail_end_sequence: unsigned(row.get::<_, i64>(24)?)?,
+                        };
+                        let Some((sliced_body, sliced_ts)) = index::slice_sealed_external_segment(
+                            c,
+                            ns_id,
+                            &span,
+                            query.since,
+                            query.until,
+                        )?
+                        else {
+                            continue;
+                        };
+                        let sliced_len = sliced_body.len();
+                        message.body = sliced_body;
+                        message.timestamp = sliced_ts;
+                        if let Some(first) = message.fields.first_mut() {
+                            first.start = 0;
+                            first.end = sliced_len;
+                        }
                     }
                 }
+                message = public_message(message)?;
+                let result = match precomputed {
+                    Some(result) => result,
+                    None => relevance(&message.body, factor, false, verify, &query, &stop)?,
+                };
+                if let Some(key) = turn
+                    && result.matched.len() == query.terms.len()
+                {
+                    best_by_turn.insert(key, result.score);
+                }
+                retain_candidate(session.to_owned(), message, result, &query, &mut ranked);
             }
-            let result = match precomputed {
-                Some(result) => result,
-                None => relevance(&message.body, factor, false, verify, &query, &stop)?,
-            };
-            if let Some(key) = turn
-                && result.matched.len() == query.terms.len()
-            {
-                best_by_turn.insert(key, result.score);
-            }
-            retain_candidate(session.clone(), message, result, &query, &mut ranked);
-        }
-        Ok(query.limit == Some(ranked.len())
-            && ranked
-                .values()
-                .all(|v| v.matched.len() == query.terms.len()))
-    })?;
+            Ok(query.limit == Some(ranked.len())
+                && ranked
+                    .values()
+                    .all(|v| v.matched.len() == query.terms.len()))
+        },
+    )?;
     // Supplement 1: when `exclude` cuts between a superseded row (`LocalToolReturned` or
     // `CellEvent::Completed`) and its explicit `body_ref_sequence` target, or strictly inside
     // a streaming external delta segment, hydrate the visible pre-cut rows for that turn.
@@ -1031,13 +1089,18 @@ fn search_inner(
             {
                 let since = query.since.map(number).transpose()?;
                 let until = query.until.map(number).transpose()?;
-                let covered_i64 = number(excl.covered_through)?;
+                let through = cuts[&excl.session_id]
+                    .through_sequence
+                    .min(excl.covered_through);
+                let covered_i64 = number(through)?;
+                let stage_visible = stages::visible_at("?3");
                 let mut stmt = c.prepare_cached(&format!(
                     "SELECT {COLUMNS}
-                     FROM agent_recall_messages d {ORIGINAL}
+                     FROM agent_recall_messages d {ORIGINAL} {STAGES}
                      WHERE d.namespace_id=?1 AND d.turn=?2
-                       AND d.sequence<=?3 AND d.internal=0 AND d.body_ref_sequence>?3
-                       AND (?4 IS NULL OR d.at>=?5) AND (?6 IS NULL OR d.at<=?7){transcript_filter}"
+                       AND d.sequence<=?3 AND d.body_ref_sequence>?3 AND {stage_visible}
+                       AND (?4 IS NULL OR d.at>=?5) AND (?6 IS NULL OR d.at<=?7)
+                       AND d.internal=0{transcript_filter}"
                 ))?;
                 let mut rows = stmt.query(params![
                     excl_ns_id,
@@ -1046,7 +1109,7 @@ fn search_inner(
                     since,
                     since,
                     until,
-                    until
+                    until,
                 ])?;
                 while let Some(row) = rows.next()? {
                     check(&stop)?;
@@ -1059,12 +1122,7 @@ fn search_inner(
                         &stop,
                     )?;
                 }
-                for seg in index::unsealed_external_segment_headers(
-                    c,
-                    excl_ns_id,
-                    excl.covered_through,
-                    0,
-                )? {
+                for seg in index::unsealed_external_segment_headers(c, excl_ns_id, through, 0)? {
                     check(&stop)?;
                     if seg.turn_id != excl.turn_id || seg.is_thinking {
                         continue;
@@ -1090,13 +1148,15 @@ fn search_inner(
     if query.tool_before.is_none() && !advanced_sessions.is_empty() {
         let since = query.since.map(number).transpose()?;
         let until = query.until.map(number).transpose()?;
+        let effective = "CASE WHEN ns.session=?7 AND d.turn=?8 THEN MIN(?2,?9) ELSE ?2 END";
+        let stage_visible = stages::visible_at(effective);
         let mut sup_stmt = c.prepare_cached(&format!(
             "SELECT {COLUMNS}
-             FROM agent_recall_messages d {ORIGINAL}
+             FROM agent_recall_messages d {ORIGINAL} {STAGES}
              WHERE d.namespace_id=?1
-               AND d.sequence<=?2 AND d.internal=0 AND d.body_ref_sequence>?2
+               AND d.sequence<={effective} AND d.body_ref_sequence>{effective} AND {stage_visible}
                AND (?3 IS NULL OR d.at>=?4) AND (?5 IS NULL OR d.at<=?6)
-               AND NOT(ns.session=COALESCE(?7,'') AND d.turn=COALESCE(?8,'') AND d.sequence>COALESCE(?9,0)){transcript_filter}"
+               AND d.internal=0{transcript_filter}"
         ))?;
         for (session, through) in &advanced_sessions {
             check(&stop)?;
@@ -1268,6 +1328,7 @@ fn search_inner(
                     &candidate.message,
                     ContextWindow { before, after },
                     query.exclude.as_ref(),
+                    false,
                     &stop,
                 )?
             };

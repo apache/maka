@@ -38,6 +38,11 @@ mod os;
 #[path = "windows.rs"]
 mod os;
 
+#[cfg(windows)]
+pub(super) fn enable_process_dpi_awareness() {
+    os::enable_process_dpi_awareness();
+}
+
 type Point = [i32; 2];
 #[derive(Clone, Copy, PartialEq)]
 struct Geometry {
@@ -177,16 +182,20 @@ impl Identity {
     fn check(&self) -> Result<()> {
         Ok(())
     }
-    fn geometry(&self) -> Result<Geometry> {
-        if self.id == 0 {
-            return os::screen();
-        }
+    fn check_generation(&self) -> Result<()> {
         if let Some(generation) = self.generation {
             ensure!(
                 os::process_instance_id(self.pid) == Some(generation),
                 "Window owner changed"
             );
         }
+        Ok(())
+    }
+    fn geometry(&self) -> Result<Geometry> {
+        if self.id == 0 {
+            return os::screen();
+        }
+        self.check_generation()?;
         os::geometry(self)
     }
     fn capture(&self, rect: Option<[u32; 4]>) -> Result<(Vec<u8>, Geometry, u32, u32)> {
@@ -235,10 +244,14 @@ impl preview::Capture for Identity {
         let id = self.clone();
         Box::pin(async move {
             a.authorize(PreviewSubject::Native, stop.clone()).await?;
-            let (jpeg, ..) = tokio::task::spawn_blocking(move || id.capture(None))
-                .await
-                .map_err(failed)?
-                .map_err(failed)?;
+            let (jpeg, ..) = tokio::task::spawn_blocking(move || {
+                #[cfg(windows)]
+                let _dpi = os::DpiAwarenessGuard::enter();
+                id.capture(None)
+            })
+            .await
+            .map_err(failed)?
+            .map_err(failed)?;
             a.authorize(PreviewSubject::Native, stop).await?;
             preview::normalize(jpeg).await
         })
@@ -253,12 +266,28 @@ impl preview::Capture for Identity {
         Box::pin(async move {
             a.authorize(PreviewSubject::Native, stop.clone()).await?;
             tokio::task::spawn_blocking(move || {
-                id.geometry().map_err(failed)?;
-                if stop.is_cancelled() {
-                    return Err(failed("Presentation cancelled"));
+                #[cfg(windows)]
+                let _dpi = os::DpiAwarenessGuard::enter();
+                #[cfg(windows)]
+                {
+                    if stop.is_cancelled() {
+                        return Err(failed("Presentation cancelled"));
+                    }
+                    if id.id != 0 {
+                        id.check_generation().map_err(failed)?;
+                        os::activate(&id).map_err(failed)?;
+                    }
+                    id.geometry().map_err(failed)?;
                 }
-                if id.id != 0 {
-                    os::activate(&id).map_err(failed)?
+                #[cfg(not(windows))]
+                {
+                    id.geometry().map_err(failed)?;
+                    if stop.is_cancelled() {
+                        return Err(failed("Presentation cancelled"));
+                    }
+                    if id.id != 0 {
+                        os::activate(&id).map_err(failed)?
+                    }
                 }
                 Ok(preview::PresentationResult::Requested {
                     details: json!({"pid":id.pid}),
@@ -737,6 +766,8 @@ impl Desktop {
         epoch: NativeEpochId,
         cursor: &crate::cursor::Spec,
     ) -> Result<Value, ToolError> {
+        #[cfg(windows)]
+        let _dpi = os::DpiAwarenessGuard::enter();
         let rt = Handle::current();
         let cancel = cancel.child_token();
         let mut results = vec![];

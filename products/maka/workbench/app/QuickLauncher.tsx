@@ -337,6 +337,9 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
       style={{
         flex: 1,
         minWidth: 0,
+        height: '100%',
+        minHeight: 0,
+        overflow: 'hidden',
         padding: 16,
         gap: 12,
         backgroundColor: C.chrome,
@@ -366,8 +369,16 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
             </View>
           </If>
           <If when={props.value?.text}>
-            <Scroll style={{ maxHeight: props.value?.image ? 48 : '100%' }}>
-              <Text style={{ ...bodyTextStyle, color: C.text, userSelect: 'text' }}>
+            <Scroll
+              testID="quick-preview-scroll"
+              style={
+                props.value?.image ? { maxHeight: 48, flexShrink: 0 } : { flex: 1, minHeight: 0 }
+              }
+            >
+              <Text
+                testID="quick-preview-text"
+                style={{ ...bodyTextStyle, color: C.text, userSelect: 'text' }}
+              >
                 {props.value?.text}
               </Text>
             </Scroll>
@@ -375,7 +386,9 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
         </View>
         <If when={(props.value?.fields?.length ?? 0) > 0}>
           <View
+            testID="quick-preview-fields"
             style={{
+              flexShrink: 0,
               gap: 4,
               paddingTop: 12,
               borderTopWidth: lineWidth(),
@@ -1176,7 +1189,7 @@ export function Launcher(props: {
     props.page.set(null);
   };
   return (
-    <View style={frameStyle()}>
+    <View testID="quick-launcher-frame" style={[frameStyle(), { maxHeight: MAX_HEIGHT }]}>
       <If
         when={props.page() === null}
         else={<QuickSettings quick={quick} tool={props.page()!} back={closeSettings} />}
@@ -1386,22 +1399,37 @@ export function Launcher(props: {
           </If>
         </View>
         <View
+          testID="quick-launcher-split"
           style={{
-            // A content-sized launcher must also fit the overlay above its footer.
-            minHeight: menuOpen()
-              ? Math.min(
-                  MAX_LIST_HEIGHT,
-                  Math.max(1, visibleActions().length) * menuRowStyle().minHeight +
-                    64 +
-                    visibleActions().filter(({ action }) => action.startsGroup).length * 9,
-                )
-              : 0,
+            // A content-sized launcher must also fit the overlay above its footer; in
+            // split-view mode allow shrinking below MAX_LIST_HEIGHT so problem/confirm
+            // banners never clip QuickFooter.
+            ...(previewer()
+              ? {
+                  flexDirection: 'row' as const,
+                  height: MAX_LIST_HEIGHT,
+                  flexShrink: 1,
+                  minHeight: 0,
+                  overflow: 'hidden' as const,
+                }
+              : {
+                  flexDirection: 'column' as const,
+                  minHeight: menuOpen()
+                    ? Math.min(
+                        MAX_LIST_HEIGHT,
+                        Math.max(1, visibleActions().length) * menuRowStyle().minHeight +
+                          64 +
+                          visibleActions().filter(({ action }) => action.startsGroup).length * 9,
+                      )
+                    : 0,
+                }),
             borderTopWidth: lineWidth(),
             borderTopColor: C.lineSoft,
-            flexDirection: previewer() ? 'row' : 'column',
           }}
         >
-          <View style={{ width: previewer() ? 264 : '100%' }}>
+          <View
+            style={previewer() ? { width: 264, height: '100%', minHeight: 0 } : { width: '100%' }}
+          >
             <Scroll
               ref={(node) => {
                 list = node;
@@ -1409,7 +1437,7 @@ export function Launcher(props: {
               onScroll={({ offset }) => {
                 scrolled = offset.y;
               }}
-              style={{ height: previewer() ? MAX_LIST_HEIGHT : listHeight() }}
+              style={previewer() ? { flex: 1, minHeight: 0 } : { height: listHeight() }}
               contentStyle={{
                 paddingHorizontal: 8,
                 paddingVertical: sections().length ? LIST_PADDING_Y : 0,
@@ -2265,6 +2293,7 @@ export function QuickLauncher(
         transparent
         defaultPosition="center"
         defaultSize={{ width: 680, height: 400 }}
+        maxSize={{ width: 680, height: MAX_HEIGHT }}
         sizeToContent="height"
         // Escape stops a running reply, and every way out has to save the draft first. In a tool's
         // settings Escape goes back, and a picker the page opens must not close it.

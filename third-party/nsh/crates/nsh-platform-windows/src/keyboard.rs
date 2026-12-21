@@ -933,22 +933,35 @@ fn key_name(event: &KeyEvent) -> SharedString {
 /// then the key without them is used (`a`), with Shift and Caps Lock kept
 /// (a shortcut reports the character it is on). A dead key has none (it
 /// composes with the next key), and neither has a key that types nothing.
+fn logical_char_from_translations(
+    actual: Translation,
+    logical: impl FnOnce() -> Translation,
+    mapped: impl FnOnce() -> Option<char>,
+) -> Option<char> {
+    match actual {
+        Translation::Char(c) => return Some(c),
+        Translation::Dead => return None,
+        Translation::None => {}
+    }
+    match logical() {
+        Translation::Char(c) => Some(c),
+        Translation::Dead => None,
+        Translation::None => mapped().filter(|c| !c.is_control()),
+    }
+}
+
 fn logical_char(event: &KeyEvent) -> Option<char> {
-    if dead_key(event.vk) {
-        return None;
-    }
-    // The source's own translation first: AltGr's `@`, Shift's `?` and
-    // Caps Lock's `A` are the character the key is, even though the
-    // modifiers held are Control and Alt. A Control/Alt combination that
-    // makes a control character (`Ctrl+A`'s 0x01) is not a key name: then
-    // the key without them (`a`), which is what a shortcut is on.
-    if let Some(c) = translated(event, &actual_state()) {
-        return Some(c);
-    }
-    translated(event, &logical_state()).or_else(|| {
-        // A virtual key with no character (an arrow, a function key).
-        mapped_char(event.vk).filter(|c| !c.is_control())
-    })
+    // The source's own translation first: AltGr's `@` (including on a key
+    // whose unshifted base is a dead key), Shift's `°`/`?`, and Caps Lock's `A`
+    // are the character the key is, even though the modifiers held are Control
+    // and Alt. A dead key on the active layer produces no character (`None`),
+    // while a Control/Alt combination that only makes a control character
+    // (`Ctrl+A`'s 0x01) falls back to the base key without Ctrl/Alt (`a`).
+    logical_char_from_translations(
+        translation(event, &actual_state()),
+        || translation(event, &logical_state()),
+        || mapped_char(event.vk),
+    )
 }
 
 /// Whether `event` is a shortcut, which does not show the focus
@@ -959,23 +972,36 @@ pub(crate) fn holds_shortcut(event: &KeyEvent) -> bool {
     (m.ctrl || m.alt || m.meta) && !alt_graph(event)
 }
 
-/// Whether `event` types its character from the layout's AltGr level, as
-/// the DOM's `getModifierState("AltGraph")` reports: Windows sends AltGr
-/// as Left Control plus Right Alt, without the Windows key, and the
-/// key translates to a character with those modifiers held. A
-/// Ctrl+Alt shortcut (left Alt, or a key with no AltGr character) is not.
+fn is_alt_graph_translation(
+    modifiers: crate::input::Modifiers,
+    rmenu_down: bool,
+    actual: Translation,
+) -> bool {
+    modifiers.ctrl
+        && modifiers.alt
+        && !modifiers.meta
+        && rmenu_down
+        && matches!(actual, Translation::Char(_) | Translation::Dead)
+}
+
+/// Whether `event` types its character (or composes a dead key) from the
+/// layout's AltGr level, as DOM's `getModifierState("AltGraph")` reports:
+/// Windows sends AltGr as Left Control plus Right Alt, without the Windows
+/// key, and the key translates to a character or dead key with those modifiers
+/// held. A Ctrl+Alt shortcut (left Alt, or a key with no AltGr output) is not.
 pub(crate) fn alt_graph(event: &KeyEvent) -> bool {
     let m = event.modifiers;
-    if !(m.ctrl && m.alt && !m.meta) || dead_key(event.vk) {
+    if !(m.ctrl && m.alt && !m.meta) {
         return false;
     }
     let state = actual_state();
     // VK_RMENU: the high bit is set while the key is down.
-    state[0xA5] & 0x80 != 0 && translated(event, &state).is_some()
+    is_alt_graph_translation(m, state[0xA5] & 0x80 != 0, translation(event, &state))
 }
 
 /// What `ToUnicodeEx` produced for a key without changing the thread's
 /// keyboard state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Translation {
     None,
     Char(char),
@@ -1013,8 +1039,8 @@ fn translation(event: &KeyEvent, state: &[u8; 256]) -> Translation {
 }
 
 /// `event`'s key translated with `state` (`ToUnicodeEx`): the first
-/// character, when the source writes one and it is printable. A dead key
-/// is never translated (`dead_key`) and written nothing.
+/// character, when the source writes one and it is printable.
+#[cfg(test)]
 fn translated(event: &KeyEvent, state: &[u8; 256]) -> Option<char> {
     match translation(event, state) {
         Translation::Char(c) => Some(c),
@@ -1145,9 +1171,8 @@ fn logical_state() -> [u8; 256] {
     state
 }
 
-/// Whether `vk` is a dead key (it composes with the next key on the
-/// current layout). `ToUnicodeEx` would then change the layout's pending
-/// dead key, so its callers do not ask it.
+/// Whether `vk` is a dead key on the unshifted layer of the current layout.
+#[cfg(test)]
 fn dead_key(vk: u16) -> bool {
     let value = unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_CHAR, Some(layout())) };
     value & 0x8000_0000 != 0
@@ -2055,7 +2080,10 @@ mod tests {
         state[0xA5] = 0x80; // Right Alt
         set(&state);
         let right = crate::keymap::keystroke(&event).unwrap();
-        let types_text = translated(&event, &state).is_some() && !dead_key(event.vk);
+        let types_text = matches!(
+            translation(&event, &state),
+            Translation::Char(_) | Translation::Dead
+        );
         state[0xA5] = 0;
         state[0xA4] = 0x80; // Left Alt
         set(&state);
@@ -4055,5 +4083,70 @@ mod tests {
 
         // SAFETY: destroying the test window.
         unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    #[test]
+    fn alt_graph_and_logical_char_handle_dead_keys_and_dead_base_layers() {
+        let altgr = crate::input::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        // AltGr on a dead-base key (e.g. Spanish AltGr+VK_OEM_1 -> `[`) and
+        // Shift on a dead-base key (e.g. German Shift+^ -> `°`) both report their char.
+        assert_eq!(
+            logical_char_from_translations(Translation::Char('['), || Translation::Dead, || None),
+            Some('[')
+        );
+        assert_eq!(
+            logical_char_from_translations(Translation::Char('°'), || Translation::Dead, || None),
+            Some('°')
+        );
+        // Active dead key (plain or AltGr dead `~` / `` ` ``) reports None (never falls back to base).
+        assert_eq!(
+            logical_char_from_translations(
+                Translation::Dead,
+                || Translation::Char('2'),
+                || Some('2')
+            ),
+            None
+        );
+        assert_eq!(
+            logical_char_from_translations(Translation::Dead, || Translation::Dead, || Some('^')),
+            None
+        );
+        // Plain Ctrl+A (control char -> Translation::None) still falls back to logical base `'a'`.
+        assert_eq!(
+            logical_char_from_translations(
+                Translation::None,
+                || Translation::Char('a'),
+                || Some('A')
+            ),
+            Some('a')
+        );
+
+        // AltGr recognizes both printed chars and AltGr dead keys (preventing ctrl+alt+* misfires).
+        assert!(is_alt_graph_translation(
+            altgr,
+            true,
+            Translation::Char('[')
+        ));
+        assert!(is_alt_graph_translation(altgr, true, Translation::Dead));
+        assert!(!is_alt_graph_translation(altgr, true, Translation::None));
+        // Left Alt (rmenu_down = false) or Meta held is never AltGr.
+        assert!(!is_alt_graph_translation(
+            altgr,
+            false,
+            Translation::Char('[')
+        ));
+        assert!(!is_alt_graph_translation(altgr, false, Translation::Dead));
+        assert!(!is_alt_graph_translation(
+            crate::input::Modifiers {
+                meta: true,
+                ..altgr
+            },
+            true,
+            Translation::Char('['),
+        ));
     }
 }

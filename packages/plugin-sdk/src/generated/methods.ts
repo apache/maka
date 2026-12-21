@@ -40,8 +40,9 @@ export type AgentAgentRoleInput_RoleLocation =
 export type AgentAgentRoleInput_RoleBackend =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       /**
-       * Connection slug (preferred for portability) or connection ID.
+       * Connection slug (preferred for local portability) or connection ID.
        */
       connection: string;
       modelId: string;
@@ -94,8 +95,9 @@ export type AgentAgentRoleOutput_RoleScope = 'project' | 'user';
 export type AgentAgentRoleOutput_RoleBackend =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       /**
-       * Connection slug (preferred for portability) or connection ID.
+       * Connection slug (preferred for local portability) or connection ID.
        */
       connection: string;
       modelId: string;
@@ -685,8 +687,9 @@ export type AgentDeleteRoleOutput_RoleScope = 'project' | 'user';
 export type AgentDeleteRoleOutput_RoleBackend =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       /**
-       * Connection slug (preferred for portability) or connection ID.
+       * Connection slug (preferred for local portability) or connection ID.
        */
       connection: string;
       modelId: string;
@@ -2352,8 +2355,9 @@ export type AgentRoleOutput_RoleScope = 'project' | 'user';
 export type AgentRoleOutput_RoleBackend =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       /**
-       * Connection slug (preferred for portability) or connection ID.
+       * Connection slug (preferred for local portability) or connection ID.
        */
       connection: string;
       modelId: string;
@@ -2440,8 +2444,9 @@ export type AgentRolesOutput_RoleScope = 'project' | 'user';
 export type AgentRolesOutput_RoleBackend =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       /**
-       * Connection slug (preferred for portability) or connection ID.
+       * Connection slug (preferred for local portability) or connection ID.
        */
       connection: string;
       modelId: string;
@@ -2730,8 +2735,9 @@ export type AgentSaveRoleInput_AgentWorkspaceSelection =
 export type AgentSaveRoleInput_RoleBackend =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       /**
-       * Connection slug (preferred for portability) or connection ID.
+       * Connection slug (preferred for local portability) or connection ID.
        */
       connection: string;
       modelId: string;
@@ -2784,8 +2790,9 @@ export type AgentSaveRoleOutput_RoleScope = 'project' | 'user';
 export type AgentSaveRoleOutput_RoleBackend =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       /**
-       * Connection slug (preferred for portability) or connection ID.
+       * Connection slug (preferred for local portability) or connection ID.
        */
       connection: string;
       modelId: string;
@@ -4226,8 +4233,9 @@ export type AgentWatchRolesOutput_RoleScope = 'project' | 'user';
 export type AgentWatchRolesOutput_RoleBackend =
   | {
       kind: 'model';
+      hostRootId?: string | null;
       /**
-       * Connection slug (preferred for portability) or connection ID.
+       * Connection slug (preferred for local portability) or connection ID.
        */
       connection: string;
       modelId: string;
@@ -4933,9 +4941,13 @@ export interface ServiceMethods {
       output: {
         enabled: boolean;
         /**
-         * The current Bot Session, whatever `sessionId` was asked for.
+         * The registered Bot Session, including while archived or awaiting replacement.
          */
         sessionId?: string | null;
+        /**
+         * On the unscoped outbox, the Session that openBot would reuse.
+         */
+        activeSessionId?: string | null;
         /**
          * Whether the Session that was read is, or once was, a Bot Session.
          */
@@ -5999,9 +6011,13 @@ export interface ServiceMethods {
       output: {
         enabled: boolean;
         /**
-         * The current Bot Session, whatever `sessionId` was asked for.
+         * The registered Bot Session, including while archived or awaiting replacement.
          */
         sessionId?: string | null;
+        /**
+         * On the unscoped outbox, the Session that openBot would reuse.
+         */
+        activeSessionId?: string | null;
         /**
          * Whether the Session that was read is, or once was, a Bot Session.
          */
@@ -7484,9 +7500,13 @@ export interface ServiceMethods {
       output: {
         enabled: boolean;
         /**
-         * The current Bot Session, whatever `sessionId` was asked for.
+         * The registered Bot Session, including while archived or awaiting replacement.
          */
         sessionId?: string | null;
+        /**
+         * On the unscoped outbox, the Session that openBot would reuse.
+         */
+        activeSessionId?: string | null;
         /**
          * Whether the Session that was read is, or once was, a Bot Session.
          */
@@ -9392,6 +9412,7 @@ export interface AgentAgentRoleOutput_ExecutorSettings {
 export interface AgentAgentRoleOutput_RoleBackendDisplay {
   label: string;
   sourceName: string;
+  hostName?: string | null;
   thinkingLevel?: string | null;
   serviceTier?: string | null;
   backend?: AgentAgentRoleOutput_AgentBackendPreference | null;
@@ -9854,6 +9875,7 @@ export interface AgentDeleteRoleOutput_ExecutorSettings {
 export interface AgentDeleteRoleOutput_RoleBackendDisplay {
   label: string;
   sourceName: string;
+  hostName?: string | null;
   thinkingLevel?: string | null;
   serviceTier?: string | null;
   backend?: AgentDeleteRoleOutput_AgentBackendPreference | null;
@@ -11060,6 +11082,7 @@ export interface AgentRoleOutput_ExecutorSettings {
 export interface AgentRoleOutput_RoleBackendDisplay {
   label: string;
   sourceName: string;
+  hostName?: string | null;
   thinkingLevel?: string | null;
   serviceTier?: string | null;
   backend?: AgentRoleOutput_AgentBackendPreference | null;
@@ -11104,6 +11127,7 @@ export interface AgentRolesOutput_ExecutorSettings {
 export interface AgentRolesOutput_RoleBackendDisplay {
   label: string;
   sourceName: string;
+  hostName?: string | null;
   thinkingLevel?: string | null;
   serviceTier?: string | null;
   backend?: AgentRolesOutput_AgentBackendPreference | null;
@@ -11249,6 +11273,7 @@ export interface AgentSaveRoleOutput_ExecutorSettings {
 export interface AgentSaveRoleOutput_RoleBackendDisplay {
   label: string;
   sourceName: string;
+  hostName?: string | null;
   thinkingLevel?: string | null;
   serviceTier?: string | null;
   backend?: AgentSaveRoleOutput_AgentBackendPreference | null;
@@ -12072,6 +12097,7 @@ export interface AgentWatchRolesOutput_ExecutorSettings {
 export interface AgentWatchRolesOutput_RoleBackendDisplay {
   label: string;
   sourceName: string;
+  hostName?: string | null;
   thinkingLevel?: string | null;
   serviceTier?: string | null;
   backend?: AgentWatchRolesOutput_AgentBackendPreference | null;

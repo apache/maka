@@ -606,7 +606,7 @@ impl<M: TextEngine> Core<M> {
             && list.follow_end.is_some()
             && !list.inverted
             && !list.pinned()
-            && list.content_len() < old_len
+            && (grew || list.content_len() < old_len)
             && !list.user_owns_scroll()
         {
             let clamped = list.offset.min(list.end_offset());
@@ -616,13 +616,33 @@ impl<M: TextEngine> Core<M> {
         // A row growing under its own layout animation (a reveal) moves
         // the end while its frames slide: a scroll to the new end would
         // land at once, ahead of them, so the list keeps its place.
-        let revealing = !self.scoped_layout.is_empty() && {
-            let scoped = &self.scoped_layout;
-            scoped.iter().any(|&(scope, ..)| {
-                self.key(scope)
-                    .is_ok_and(|k| k != key && self.is_within(k, key))
-            })
+        let previous_main = |key: Key| {
+            let size = self.nodes[key as usize].frame.size;
+            if horizontal {
+                size.width.0
+            } else {
+                size.height.0
+            }
         };
+        let revealing = self.scoped_layout.iter().any(|&(id, _, own_frame)| {
+            let Ok(scope) = self.key(id) else {
+                return false;
+            };
+            let Some(CellSlot::Item(slot)) = self.outer_list_slot(key, scope) else {
+                return false;
+            };
+            let Some(Some(row)) = ready.get(slot as usize) else {
+                return false;
+            };
+            if own_frame || main_of(row.size) <= previous_main(row.cell) {
+                return false;
+            }
+            let opens = previous_main(scope) == 0.0
+                && self.nodes[scope as usize]
+                    .layout
+                    .is_some_and(|layout| main_of(self.rounded_layout(layout).size) > 0.0);
+            scope == row.cell || opens
+        });
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         list.revealing = revealing;
         // Inverted lists keep their distance from the end instead;

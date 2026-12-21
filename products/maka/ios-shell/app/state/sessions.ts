@@ -1050,16 +1050,24 @@ export async function listHostProjects(rootId: string, current: () => boolean) {
 
 export async function listHostModels(rootId: string, current: () => boolean) {
   type Page = ServiceMethods['agent']['models']['output'];
-  let input: ServiceMethods['agent']['models']['input'] = { kind: 'start', query: '' };
-  const choices: Extract<Page, { kind: 'ready' }>['choices'] = [];
-  for (;;) {
-    const page: Page = await hostQuery<Page>('agent', 'models', input, rootId);
-    if (!current()) return [];
-    if (page.kind !== 'ready') throw new Error(tr('Could not load models.'), { cause: page.kind });
-    choices.push(...page.choices);
-    if (page.next == null) return choices;
-    input = { kind: 'continue', revision: page.revision, cursor: page.next };
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    let input: ServiceMethods['agent']['models']['input'] = { kind: 'start', query: '' };
+    const choices: Extract<Page, { kind: 'ready' }>['choices'] = [];
+    let changed = false;
+    for (;;) {
+      const page: Page = await hostQuery<Page>('agent', 'models', input, rootId);
+      if (!current()) return [];
+      if (page.kind === 'changed') {
+        changed = true;
+        break;
+      }
+      choices.push(...page.choices);
+      if (page.next == null) return choices;
+      input = { kind: 'continue', revision: page.revision, cursor: page.next };
+    }
+    if (!changed) break;
   }
+  throw new Error(tr('Could not load models.'));
 }
 
 export async function listHostDirectoryRoots(

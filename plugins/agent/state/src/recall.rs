@@ -48,6 +48,7 @@ pub(crate) mod migrate_v89;
 pub(crate) mod query;
 mod scan;
 pub(crate) use query::{checked_source_cut, checked_source_range};
+mod stages;
 pub(crate) mod terms;
 pub use find::{Find, FindPage, Found, Landmark};
 pub(crate) use index::migrate_external_effect_observations;
@@ -102,6 +103,11 @@ pub struct FieldSpan {
     pub start: usize,
     pub end: usize,
     pub internal: bool,
+}
+impl FieldSpan {
+    pub(crate) fn is_public(&self) -> bool {
+        !self.internal && self.field != Field::Receipt
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
@@ -333,6 +339,7 @@ impl RecallStore {
             SearchAttempt::Ready(batch) => Ok(batch),
             SearchAttempt::NeedsCatchUp(snapshot) => {
                 for (session, through) in &snapshot.lagging {
+                    crate::cold_archive::ensure_thawed(&self.data, &self.owner, session).await?;
                     catch_up_session_batches(
                         &self.data,
                         &self.owner,
@@ -402,7 +409,12 @@ impl RecallStore {
         .await
     }
     pub async fn rebuild(&self, session: String) -> Result<(), StoreError> {
-        crate::cold_archive::ensure_thawed(&self.data, &self.owner, &session).await?;
+        self.session(&session)?;
+        if crate::cold_archive::thaw_rebuilding_pruned_recall(&self.data, &self.owner, &session)
+            .await?
+        {
+            return Ok(());
+        }
         self.data.write(Rebuild(self.clone(), session)).await
     }
     pub async fn exclusion(&self, run: RunId) -> Result<ExcludedTail, StoreError> {
@@ -520,14 +532,13 @@ impl Query for Exclusion {
         query::exclusion(c, &self.0, self.1)
     }
 }
-async fn catch_up_session_batches(
+pub(crate) async fn catch_up_session_batches(
     data: &DataWriter,
     owner: &RunOwner,
     session: &str,
     through: Option<u64>,
     stop: Option<&CancellationToken>,
 ) -> Result<(), StoreError> {
-    crate::cold_archive::ensure_thawed(data, owner, session).await?;
     loop {
         if let Some(stop) = stop {
             check(stop)?;
@@ -563,6 +574,7 @@ pub async fn ensure_session_caught_up_through(
     if !needs {
         return Ok(());
     }
+    crate::cold_archive::ensure_thawed(data, owner, session).await?;
     catch_up_session_batches(data, owner, session, through, stop).await
 }
 

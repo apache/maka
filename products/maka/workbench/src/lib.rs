@@ -40,6 +40,13 @@ use tokio::sync::watch;
 #[derive(Clone)]
 pub struct Foreground(pub watch::Receiver<bool>);
 
+/// Enables shell-quoted file path recognition on plain-text pastes.
+/// Only terminal shells install this in the engine context because terminal
+/// emulators deliver dragged files as bracketed-paste text rather than native
+/// OS file drops.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TerminalPastePaths;
+
 /// Reads and previews interface scale from the shell's pixel renderer.
 /// The shell puts it in the engine context.
 pub struct UiScale {

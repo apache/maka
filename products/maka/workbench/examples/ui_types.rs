@@ -61,6 +61,7 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/tests/fixtures/connection-models.tsx",
     "products/maka/workbench/tests/fixtures/channels-settings-hub.tsx",
     "products/maka/workbench/tests/fixtures/quick-fallbacks.tsx",
+    "products/maka/workbench/tests/fixtures/quick-launcher-split-layout.tsx",
     "products/maka/workbench/tests/fixtures/quick-settings.tsx",
     "products/maka/workbench/tests/fixtures/quick-tool-registry.tsx",
     "products/maka/workbench/tests/fixtures/settings-journal.tsx",
@@ -104,6 +105,7 @@ const SOURCES: &[&str] = &[
     "plugins/application/symbols/ui.tsx",
     "plugins/workspace/workspace-files/ui/index.tsx",
     "skills/maka-plugin-authoring/assets/starter/ui.tsx",
+    "plugins/application/stage-browser/ui/index.tsx",
     "skills/maka-plugin-authoring/assets/composer-ui/index.tsx",
 ];
 

@@ -57,4 +57,33 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn embedded_assets_include_shared_workbench_icons() {
+        let logo = ASSETS
+            .iter()
+            .find(|asset| {
+                asset
+                    .path
+                    .starts_with("/assets/products/maka/workbench/app/assets/maka.")
+                    && asset.path.ends_with(".png")
+            })
+            .expect("expected embedded workbench maka.png asset");
+        assert_eq!(logo.content_type, "image/png");
+        assert!(!logo.gzipped, "PNG asset should not prefer gzip sidecar");
+        assert_eq!(
+            logo.bytes,
+            include_bytes!("../../workbench/app/assets/maka.png")
+        );
+
+        for name in ["tray-bold", "tray-line", "tray-tile"] {
+            let prefix = format!("/assets/products/maka/workbench/app/assets/{name}.");
+            let icon = ASSETS
+                .iter()
+                .find(|asset| asset.path.starts_with(&prefix) && asset.path.ends_with(".svg"))
+                .unwrap_or_else(|| panic!("expected embedded workbench {name}.svg asset"));
+            assert_eq!(icon.content_type, "image/svg+xml");
+            assert!(!icon.bytes.is_empty());
+        }
+    }
 }

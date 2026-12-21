@@ -968,3 +968,70 @@ export function computeIncomingDiffHighlights(
     highlights,
   };
 }
+
+const WINDOWS_DRIVE_PATH_RE = /^[a-zA-Z]:[\\/]/;
+const WINDOWS_UNC_PATH_RE = /^\\\\[^\\/?:.\s][^\\/:\s]*[\\/][^\\/]+/;
+
+function unwrapWindowsVerbatimPath(path: string): string {
+  if (/^\\\\\?\\UNC\\/i.test(path)) {
+    return `\\\\${path.slice(8)}`;
+  }
+  if (/^\\\\\?\\[a-zA-Z]:[\\/]/.test(path)) {
+    return path.slice(4);
+  }
+  return path;
+}
+
+function encodeLocalFileUrlSegments(slashPath: string, preserveLeadingDrive: boolean): string {
+  return slashPath
+    .split('/')
+    .map((segment, index) => {
+      if (preserveLeadingDrive && index === 0 && /^[a-zA-Z]:$/.test(segment)) {
+        return segment;
+      }
+      return encodeURIComponent(segment);
+    })
+    .join('/');
+}
+
+function isLocalFilesystemPath(path: string): boolean {
+  const unwrapped = unwrapWindowsVerbatimPath(path);
+  return (
+    (unwrapped.startsWith('/') && !unwrapped.startsWith('//')) ||
+    WINDOWS_DRIVE_PATH_RE.test(unwrapped) ||
+    WINDOWS_UNC_PATH_RE.test(unwrapped)
+  );
+}
+
+/**
+ * Normalize a user-entered video source (URL or local POSIX/Windows/UNC path)
+ * into a URL suitable for `<Video src={...}>` and Markdown storage.
+ */
+export function normalizeVideoSrcInput(raw: string): string {
+  let trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    const inner = trimmed.slice(1, -1).trim();
+    if (isLocalFilesystemPath(inner)) {
+      trimmed = inner;
+    }
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) || /^(?:data|blob):/i.test(trimmed)) {
+    return trimmed;
+  }
+  const unwrapped = unwrapWindowsVerbatimPath(trimmed);
+  if (WINDOWS_DRIVE_PATH_RE.test(unwrapped)) {
+    return `file:///${encodeLocalFileUrlSegments(unwrapped.replaceAll('\\', '/'), true)}`;
+  }
+  if (WINDOWS_UNC_PATH_RE.test(unwrapped)) {
+    return `file://${encodeLocalFileUrlSegments(unwrapped.slice(2).replaceAll('\\', '/'), false)}`;
+  }
+  if (unwrapped.startsWith('/') && !unwrapped.startsWith('//')) {
+    return `file://${encodeLocalFileUrlSegments(unwrapped, false)}`;
+  }
+  return trimmed;
+}

@@ -175,18 +175,69 @@ pub(crate) fn cell_text(content: Vec<maka_agent_facts::cells::CellOutput>) -> St
         .join("\n")
 }
 pub(crate) fn field(message: &mut Message, field: Field, text: &str, internal: bool) {
-    if !message.body.is_empty() {
-        message.body.push('\n');
+    append_field(
+        &mut message.body,
+        &mut message.fields,
+        field,
+        text,
+        internal,
+    );
+}
+
+fn append_field(
+    body: &mut String,
+    fields: &mut Vec<FieldSpan>,
+    field: Field,
+    text: &str,
+    internal: bool,
+) {
+    if !body.is_empty() {
+        body.push('\n');
     }
-    let start = message.body.len();
-    message.body.push_str(text);
-    message.fields.push(FieldSpan {
+    let start = body.len();
+    body.push_str(text);
+    fields.push(FieldSpan {
         field,
         start,
-        end: message.body.len(),
+        end: body.len(),
         internal,
     });
 }
+
+pub(super) fn public_fields(
+    body: &str,
+    fields: &[FieldSpan],
+) -> Result<Option<(String, Vec<FieldSpan>)>, StoreError> {
+    if fields.iter().all(FieldSpan::is_public) {
+        return Ok(None);
+    }
+    let mut public_body = String::new();
+    let mut public_fields = Vec::new();
+    for span in fields.iter().filter(|span| span.is_public()) {
+        let text = body.get(span.start..span.end).ok_or_else(|| {
+            invalid("Recall source field span corrupt; explicit rebuild required")
+        })?;
+        append_field(
+            &mut public_body,
+            &mut public_fields,
+            span.field,
+            text,
+            false,
+        );
+    }
+    Ok(Some((public_body, public_fields)))
+}
+
+pub(super) fn operation_search_text(reply: &maka_plugin_core::operation::OperationReply) -> String {
+    use maka_agent_facts::operation::{OperationDisplay, display_outcome};
+    use maka_plugin_core::operation::OperationResult;
+    match display_outcome(reply) {
+        OperationDisplay::Result(OperationResult::Success { value }) => json_text(value),
+        OperationDisplay::Result(OperationResult::Failure { diagnostic }) => diagnostic.clone(),
+        OperationDisplay::Diagnostic(diagnostic) => diagnostic.to_owned(),
+    }
+}
+
 pub(crate) fn projection(value: DurableToolProjection) -> String {
     match value {
         DurableToolProjection::Text { text } => text,

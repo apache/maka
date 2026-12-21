@@ -19,7 +19,10 @@ use nsh_core::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, ERROR_CANCELLED, ERROR_FILENAME_EXCED_RANGE, HWND, MAX_PATH},
+        Foundation::{
+            E_FAIL, E_INVALIDARG, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
+            ERROR_FILENAME_EXCED_RANGE, ERROR_SUCCESS, HWND, MAX_PATH, SetLastError,
+        },
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
             CoTaskMemFree, CoUninitialize,
@@ -472,9 +475,18 @@ fn reveal(path: &Path) -> windows::core::Result<()> {
     // call that reads it; with no items, the shell selects the item the
     // list names.
     unsafe {
+        SetLastError(ERROR_SUCCESS);
         let list = ILCreateFromPathW(&target);
         if list.is_null() {
-            return Err(windows::core::Error::from_thread());
+            let err = windows::core::Error::from_thread();
+            if err.code().is_err() {
+                return Err(err);
+            }
+            return Err(if !path.exists() {
+                windows::core::Error::from_hresult(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0))
+            } else {
+                windows::core::Error::new(E_FAIL, "cannot resolve path for File Explorer")
+            });
         }
         let shown = SHOpenFolderAndSelectItems(list, None, 0);
         ILFree(Some(list));
@@ -612,5 +624,14 @@ mod tests {
             }
         })
         .unwrap();
+
+        let missing = std::env::temp_dir().join("nsh-reveal-missing-file-192837465.txt");
+        let _ = std::fs::remove_file(&missing);
+        let missing_err = with_com(|| reveal(&missing)).unwrap().unwrap_err();
+        assert_eq!(
+            missing_err.code(),
+            HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0),
+            "missing reveal must fail with ERROR_FILE_NOT_FOUND, got {missing_err:?}"
+        );
     }
 }

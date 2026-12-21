@@ -372,19 +372,14 @@ impl Owner {
             self.retire_caller_completions(&input.session_id).await?;
         }
         let writer = guard.data_writer().clone();
-        let cleanup = matches!(input.action, SessionAction::Remove).then(|| {
-            (
-                self.clone(),
-                input.session_id.clone(),
-                tokio::runtime::Handle::current(),
-            )
-        });
         let statement = SessionLifecycle {
+            owner: self.clone(),
             guard,
             additional_guards,
             ordered,
             producer: cascade_descendants.then(|| producer.clone()).flatten(),
-            cleanup,
+            cleanup: matches!(input.action, SessionAction::Remove)
+                .then(tokio::runtime::Handle::current),
             cascade_root: cascade_descendants
                 .then(|| (self.prefix.clone(), input.session_id.clone())),
         };
@@ -731,11 +726,12 @@ struct SessionLifecycle {
     additional_guards: Vec<SessionQuiescenceGuard>,
     ordered: Vec<Arc<runs::Ordered>>,
     producer: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
-    cleanup: Option<(Arc<Owner>, String, tokio::runtime::Handle)>,
+    owner: Arc<Owner>,
+    cleanup: Option<tokio::runtime::Handle>,
     cascade_root: Option<(String, String)>,
 }
 impl Statement for SessionLifecycle {
-    type Value = Option<(Arc<Owner>, String, tokio::runtime::Handle)>;
+    type Value = (Arc<Owner>, String, Option<tokio::runtime::Handle>);
     type Output = ();
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         let mut retained: Vec<Arc<dyn std::marker::Send + Sync>> = self
@@ -753,12 +749,12 @@ impl Statement for SessionLifecycle {
         &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
-        let (changed, notification) = if let Some((owner, _, _)) = &self.cleanup {
-            let released = owner.durable.artifacts().retire_session_in_transaction(
-                connection,
-                &self.guard,
-                &owner.store,
-            )?;
+        let (changed, notification) = if self.cleanup.is_some() {
+            let released = self
+                .owner
+                .durable
+                .artifacts()
+                .retire_session_in_transaction(connection, &self.guard, &self.owner.store)?;
             (released.changed, released.notification)
         } else {
             self.guard.validate(connection)?;
@@ -773,13 +769,18 @@ impl Statement for SessionLifecycle {
             (false, Notification::NONE)
         };
         Ok(Prepared {
-            value: self.cleanup.clone(),
+            value: (
+                self.owner.clone(),
+                self.guard.session().to_owned(),
+                self.cleanup.clone(),
+            ),
             changed,
             notification: notification.with_topic(maka_event_log::CommitTopic::Queue),
         })
     }
-    fn committed(cleanup: Self::Value) {
-        if let Some((owner, session, runtime)) = cleanup {
+    fn committed((owner, session, cleanup): Self::Value) {
+        owner.bot.session_changed(&session);
+        if let Some(runtime) = cleanup {
             owner.finish_removed_session(session, &runtime);
         }
     }
