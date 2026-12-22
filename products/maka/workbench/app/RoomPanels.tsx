@@ -39,7 +39,7 @@ import {
 import { delayed } from './delayed';
 import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
 import { InteractionAction } from './InteractionComposer';
-import { ModalDialog, DialogHeader, DialogFooter } from './ModalDialog';
+import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
 import {
   formatGuestAgentName,
@@ -1459,7 +1459,10 @@ export function RoomMembersModal(props: {
         props.onClose();
       }}
     >
-      <DialogHeader title={tr('Room members')} />
+      <DialogHeader
+        title={tr('Room members')}
+        trailing={<DialogClose disabled={busy()} onPress={props.onClose} />}
+      />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
         <If when={props.guest && (props.hostName || props.link?.())}>
           <View
@@ -2195,9 +2198,6 @@ export function RoomMembersModal(props: {
       <If when={Boolean(error())}>
         <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
       </If>
-      <DialogFooter>
-        <InteractionAction label={tr('Close')} disabled={busy()} onPress={props.onClose} />
-      </DialogFooter>
     </ModalDialog>
   );
 }

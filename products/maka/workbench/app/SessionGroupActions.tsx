@@ -22,7 +22,7 @@ import { Input, MenuItem, MenuSeparator } from 'nsh/base';
 import { useHost } from './host';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import {
   assertUniqueGroupName,
   assignSessionToGroup,
@@ -371,7 +371,6 @@ export function SessionMoveToGroupDialog(props: {
   existingTargetHostGroups?(): readonly Pick<SessionGroup, 'id' | 'name'>[];
   onAssign?(groupId: string | null): Promise<void>;
   onCreateAndAssign?(name: string): Promise<void>;
-  groupsLoaded?(): boolean;
   groupsError?(): string;
   blocked?(): boolean;
   close(): void;
@@ -433,8 +432,16 @@ export function SessionMoveToGroupDialog(props: {
   };
 
   return (
-    <ModalDialog size="form" accessibilityLabel={tr('Move to group')} onCancel={cancel}>
-      <DialogHeader title={tr('Move to group')} />
+    <ModalDialog
+      size="form"
+      dismissOnBackdrop={!newName()}
+      accessibilityLabel={tr('Move to group')}
+      onCancel={cancel}
+    >
+      <DialogHeader
+        title={tr('Move to group')}
+        trailing={<DialogClose disabled={saving()} onPress={cancel} />}
+      />
       <View style={{ gap: 2 }}>
         <Each of={props.groups()} key={(group) => group.id}>
           {(group) => {
@@ -504,11 +511,7 @@ export function SessionMoveToGroupDialog(props: {
       </View>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
         <Input
-          autoFocus={
-            props.groups().length === 0 &&
-            (props.groupsLoaded?.() ?? true) &&
-            !(props.groupsError?.() ?? '')
-          }
+          autoFocus={props.groups().length === 0}
           accessibilityLabel={tr('New group')}
           value={newName()}
           readonly={saving()}
@@ -544,9 +547,6 @@ export function SessionMoveToGroupDialog(props: {
           {renderText(error()) || (props.groupsError?.() ?? '')}
         </Text>
       </If>
-      <DialogFooter>
-        <SettingsButton label={tr('Close')} tone="quiet" disabled={saving()} onPress={cancel} />
-      </DialogFooter>
     </ModalDialog>
   );
 }

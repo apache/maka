@@ -138,9 +138,8 @@ import {
 import { createHost, HostProvider, uiHost, type Output } from './host';
 import { resolveScopedCreateBackend } from './modelSelection';
 import { promptTemplates } from './promptTemplates';
-import { InteractionAction } from './InteractionComposer';
 import { registerDesktopLeaseSystemPermissionsOpener } from './desktopLeaseHost';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
 import { createPlugins } from './plugins/registry';
 import { RecallSearch, type RecallAnchor } from './RecallSearch';
 import { PluginInstances, registerPluginErrorRecovery } from './plugins/RuntimeView';
@@ -3785,7 +3784,10 @@ function App(
           dismissOnBackdrop
           onCancel={() => serverSearch.set(false)}
         >
-          <DialogHeader title={tr('Search across computers')} />
+          <DialogHeader
+            title={tr('Search across computers')}
+            trailing={<DialogClose onPress={() => serverSearch.set(false)} />}
+          />
           <MirrorBrowser
             search
             embedded
@@ -3796,9 +3798,6 @@ function App(
               void openScoped(ref);
             }}
           />
-          <DialogFooter>
-            <InteractionAction label={tr('Close')} onPress={() => serverSearch.set(false)} />
-          </DialogFooter>
         </ModalDialog>
       </If>
       <HostProvider value={appHost}>

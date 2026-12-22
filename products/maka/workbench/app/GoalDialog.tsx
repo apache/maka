@@ -29,7 +29,7 @@ import {
   platform,
 } from 'nsh';
 import type { ViewRef } from 'nsh';
-import { DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
 import type { ComposerGoal } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { AgentGoalDetail, GoalStatus } from '../../../../packages/plugin-sdk/src/index.js';
@@ -56,8 +56,8 @@ export const goalStatusLabel = (status: GoalStatus): MessageKey =>
 export function GoalDialog(props: { goal: ComposerGoal; objective?: string; close(): void }) {
   const content = createGoalContent(props);
   return (
-    <ModalDialog size="form" onCancel={props.close}>
-      {content()}
+    <ModalDialog size="form" dismissOnBackdrop={!content.cancellable()} onCancel={props.close}>
+      {content.render()}
     </ModalDialog>
   );
 }
@@ -158,11 +158,11 @@ export function createGoalContent(props: {
       onPress={() => void run()}
     />
   );
-  return () => {
+  // A snapshot of a running Goal arrives every second, and an Escape the
+  // platform matches to a binding just replaced is lost.
+  const cancellable = computed(() => creating() || form() !== null);
+  const render = () => {
     const focused = signal(false);
-    // A snapshot of a running Goal arrives every second, and an Escape the
-    // platform matches to a binding just replaced is lost.
-    const cancellable = computed(() => creating() || form() !== null);
     effect(() => {
       if (focused() && cancellable())
         return keymap.bind('escape', cancelEditing, { when: 'always' });
@@ -174,7 +174,14 @@ export function createGoalContent(props: {
         style={{ minHeight: 0, flexShrink: 1, gap: 16 }}
       >
         <If when={!!props.close}>
-          <DialogHeader title={tr(creating() ? 'New Goal' : editing() ? 'Edit Goal' : 'Goal')} />
+          <DialogHeader
+            title={tr(creating() ? 'New Goal' : editing() ? 'Edit Goal' : 'Goal')}
+            trailing={
+              <If when={!cancellable()}>
+                <DialogClose onPress={() => props.close!()} />
+              </If>
+            }
+          />
         </If>
         <Scroll style={{ flexShrink: 1, minHeight: 0 }}>
           <View style={{ gap: 16 }}>
@@ -364,15 +371,9 @@ export function createGoalContent(props: {
               </If>
             </If>
           </If>
-          <If when={!!props.close && !cancellable()}>
-            <SettingsButton
-              label={tr('Close')}
-              accessibilityLabel={tr('Close Goal')}
-              onPress={() => props.close!()}
-            />
-          </If>
         </View>
       </View>
     );
   };
+  return { cancellable, render };
 }

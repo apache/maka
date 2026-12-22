@@ -24,8 +24,7 @@ import type { AgentSession, AgentSessionPage } from '../../../../packages/plugin
 import { useHost } from './host';
 import { tr } from './locale';
 import { errorText, renderText, UiError, type UiText } from './text';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
-import { SettingsButton } from './SettingsPage';
+import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
 import { Icon } from './Icon';
 import { InlineSkeletonLine } from './Loading';
 import { sessionStatusCaption } from './sessionStatus';
@@ -205,7 +204,10 @@ export function SessionTree(props: {
         </Each>
       }
     >
-      <DialogHeader title={tr('Child conversations')} />
+      <DialogHeader
+        title={tr('Child conversations')}
+        trailing={<DialogClose disabled={!interactive()} onPress={close} />}
+      />
       <Scroll
         horizontal
         onLayout={({ bounds }) => viewportWidth.set(bounds.size.width)}
@@ -458,14 +460,6 @@ export function SessionTree(props: {
           )}
         </List>
       </Scroll>
-      <DialogFooter>
-        <SettingsButton
-          label={tr('Close')}
-          accessibilityLabel={tr('Close child conversations')}
-          disabled={!interactive()}
-          onPress={close}
-        />
-      </DialogFooter>
     </ModalDialog>
   );
 }

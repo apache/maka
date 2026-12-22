@@ -642,6 +642,8 @@ export function ResourcePane(props: {
                             alignItems: 'center',
                             justifyContent: 'center',
                           }}
+                          hoverStyle={quietHoverStyle()}
+                          activeStyle={quietActiveStyle()}
                           focusStyle={quietFocusStyle()}
                         >
                           <Icon name="close" size={12} color={C.muted} />
@@ -790,6 +792,8 @@ export function ResourcePane(props: {
                             alignItems: 'center',
                             justifyContent: 'center',
                           }}
+                          hoverStyle={quietHoverStyle()}
+                          activeStyle={quietActiveStyle()}
                           focusStyle={quietFocusStyle()}
                         >
                           <Icon name="close" size={12} color={C.muted} />
@@ -880,7 +884,11 @@ export function ResourcePane(props: {
                 activeStyle={quietActiveStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="close" size={14} color={C.muted} />
+                <Icon
+                  name={props.docked ? 'panelRightClose' : 'close'}
+                  size={props.docked ? 15 : 14}
+                  color={C.secondary}
+                />
               </Button>
             </View>
           }
