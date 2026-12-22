@@ -380,6 +380,8 @@ export interface ViewStyle extends LayoutStyle {
   visibility?: "visible" | "hidden" | "collapse";
   /** The pointer over the view (pointers and desktops). */
   cursor?: "auto" | "default" | "context-menu" | "alias" | "copy" | "cell" | "pointer" | "text" | "vertical-text" | "wait" | "progress" | "help" | "crosshair" | "move" | "all-scroll" | "grab" | "grabbing" | "not-allowed" | "no-drop" | "zoom-in" | "zoom-out" | "col-resize" | "e-resize" | "w-resize" | "ew-resize" | "row-resize" | "n-resize" | "s-resize" | "ns-resize" | "ne-resize" | "nw-resize" | "se-resize" | "sw-resize" | "nesw-resize" | "nwse-resize" | "none";
+  /** Comma-separated CSS transitions by property group, e.g. `opacity 150ms ease-out, transform 250ms cubic-bezier(0.22, 1, 0.36, 1) 20ms`. Last matching group wins. */
+  transition?: string;
   /** The properties that animate when they change (`"opacity, transform"`, `"all"`, `"colors"`, `"filter"`, `"clip-path"`, `"mask-image"`). */
   transitionProperty?: string;
   /** Milliseconds as a number, or `"150ms"` / `"0.2s"`. */

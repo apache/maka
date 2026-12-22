@@ -2018,6 +2018,58 @@ mod tests {
     }
 
     #[test]
+    fn stopping_a_bounce_restores_the_allocated_position() {
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+        use nsh_core::{KeyframeAnimation, Keyframes, MountItem, ROOT_ID, ViewStyle};
+
+        run(|| {
+            let surface = surface();
+            let window = show(&surface);
+            let style = |animation| MountItem::ViewStyle {
+                id: 2,
+                style: Box::new(ViewStyle {
+                    animation,
+                    continuous_corners: true,
+                    ..Default::default()
+                }),
+            };
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(10.0, 50.0, 40.0, 40.0),
+                    },
+                    style(Some(KeyframeAnimation::new(Keyframes::Bounce))),
+                ],
+            );
+            let child = view(&surface, 2);
+            let y = || {
+                child
+                    .compute_point(&surface.root, &gtk::graphene::Point::new(0.0, 0.0))
+                    .unwrap()
+                    .y()
+            };
+            assert!(wait_until(|| child.width() == 40 && y() < 48.0));
+            let mut env = surface.environment.get();
+            env.reduce_motion = true;
+            surface.environment.set(env);
+            apply(&surface, &[style(None)]);
+            assert!(wait_until(|| (y() - 50.0).abs() < 0.01));
+            window.destroy();
+        });
+    }
+
+    #[test]
     fn spin_and_pulse_keyframes_tick_without_parent_reallocation() {
         use nsh_core::{KeyframeAnimation, Keyframes, MountItem, ROOT_ID, ViewStyle};
 

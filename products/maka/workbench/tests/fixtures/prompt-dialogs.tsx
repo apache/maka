@@ -29,6 +29,7 @@ import { CompactDialog } from '../../app/CompactDialog';
 import { createHost, HostProvider } from '../../app/host';
 import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
+import { hasOpenModalSurface, WindowDialog } from '../../app/ModalDialog';
 import { SessionCompactionPrompt } from '../../app/SessionCompactionPrompt';
 import { SessionSystemPrompt } from '../../app/SessionSystemPrompt';
 import { Button } from '../../app/ui';
@@ -40,6 +41,8 @@ function Fixture() {
   currentLocale.set('en');
 
   const mode = signal<'idle' | 'compact' | 'compaction' | 'system' | 'snippets'>('idle');
+  const showing = signal(false);
+  const reason = signal('');
   const submitted = signal('');
   const savedItems = signal<readonly LibraryItem[]>([]);
 
@@ -112,6 +115,25 @@ function Fixture() {
             <Text>Open snippets</Text>
           </Button>
         </View>
+        <Button accessibilityLabel="Show modal" onPress={() => showing.set(true)}>
+          <Text>{hasOpenModalSurface() ? 'Modal mounted' : 'Modal gone'}</Text>
+        </Button>
+        <Text>{reason()}</Text>
+        <WindowDialog
+          open={showing()}
+          testID="controlled"
+          startingClass="opacity-0 scale-96"
+          endingClass="opacity-0 scale-96 duration-150"
+          closeOnSwipe
+          backdropTestID="scrim"
+          backdropClass="bg-black"
+          onOpenChange={(event) => {
+            reason.set(event.reason);
+            showing.set(event.open);
+          }}
+        >
+          <Text>Controlled modal</Text>
+        </WindowDialog>
         <Text testID="result">{submitted()}</Text>
         <If when={mode() === 'compact'}>
           <CompactDialog owner={owner} close={() => mode.set('idle')} />

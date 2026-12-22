@@ -386,9 +386,7 @@ const KEYFRAMES = `
   50% { transform: translateY(0); animation-timing-function: cubic-bezier(0,0,0.2,1); }
 }
 @keyframes nsh-spinner { to { transform: rotate(360deg); } }
-/* Reduced motion: style transitions and keyframes do not run, as on the
-   native backends; nor does the drawn scroll bar's fade (showBar). */
-.nsh-reduce .nsh-v, .nsh-reduce .nsh-bar > div { transition: none !important; animation: none !important; }
+.nsh-reduce .nsh-bar > div { transition: none !important; }
 /* Touches pan only scroll views (the page neither scrolls, zooms nor
    refreshes under the app, and pans and presses get no pointercancel);
    overflow is clipped, never hidden, so that the browser cannot scroll a

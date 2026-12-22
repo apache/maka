@@ -55,6 +55,10 @@ impl PromptDialogHost {
 }
 
 fn start_fixture(os: Os, idiom: Idiom) -> nsh_testing::Headless {
+    nsh_testing::Headless::start(fixture(os, idiom)).unwrap()
+}
+
+fn fixture(os: Os, idiom: Idiom) -> nsh_engine::EngineConfig {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(PromptDialogHost));
@@ -75,7 +79,7 @@ fn start_fixture(os: Os, idiom: Idiom) -> nsh_testing::Headless {
         ..Default::default()
     })
     .unwrap();
-    nsh_testing::Headless::start(nsh_engine::EngineConfig {
+    nsh_engine::EngineConfig {
         viewport: Size::new(px(900.0), px(700.0)),
         environment: Environment {
             os,
@@ -84,8 +88,7 @@ fn start_fixture(os: Os, idiom: Idiom) -> nsh_testing::Headless {
         },
         ui_sets: sets,
         ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
-    })
-    .unwrap()
+    }
 }
 
 fn selection_commands(app: &nsh_testing::Headless) -> Vec<(u32, u32)> {
@@ -97,6 +100,43 @@ fn selection_commands(app: &nsh_testing::Headless) -> Vec<(u32, u32)> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn controlled_dialog_keeps_its_modal_scope_through_exit() {
+    use std::time::{Duration, SystemTime};
+    let mut config = fixture(Os::MacOs, Idiom::Desktop);
+    config.clock = nsh_engine::Clock::manual(SystemTime::now());
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.wait_for("Modal gone").unwrap();
+    for reason in ["cancel", "backdropPress", "swipe"] {
+        app.press("role:button[Show modal]").unwrap();
+        app.wait_for("Controlled modal").unwrap();
+        app.run_for(Duration::from_millis(300)).unwrap();
+        match reason {
+            "cancel" => app.press_key("escape").unwrap(),
+            "backdropPress" => app.press("id:scrim").unwrap(),
+            _ => {
+                let id = app.screen().id("id:controlled").unwrap();
+                app.engine().control().dispatch_event(
+                    id,
+                    nsh_core::EventKind::RequestClose,
+                    nsh_core::EventPayload::Map(vec![(
+                        "reason",
+                        nsh_core::PayloadValue::Str("swipe".into()),
+                    )]),
+                );
+            }
+        }
+        app.run_for(Duration::from_millis(75)).unwrap();
+        assert!(app.shows("Controlled modal"));
+        assert!(app.screen().matches("id:scrim").unwrap());
+        app.run_for(Duration::from_millis(100)).unwrap();
+        assert!(app.shows("Modal gone"));
+        assert!(app.shows(reason));
+        assert!(!app.shows("Controlled modal"));
+        assert!(!app.screen().matches("id:scrim").unwrap());
+    }
 }
 
 #[test]
