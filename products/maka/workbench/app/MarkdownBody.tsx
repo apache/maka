@@ -180,7 +180,6 @@ export function MarkdownBody(props: {
   const body = (
     <View
       ref={ownsSelection ? (node) => props.selection?.bindArea('markdown', node) : undefined}
-      ios={{ detectSelectionData: true }}
       selectable={ownsSelection}
       onSelectionChange={
         ownsSelection

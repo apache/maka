@@ -3697,22 +3697,24 @@ export function ChatScreen(
                     }}
                   />
                   <If when={ctrl.livePreview().body.trim().length > 0}>
-                    <Markdown
-                      markdown={ctrl.livePreview().body}
-                      options={{
-                        streaming: true,
-                        preserveLineBreaks: true,
-                      }}
-                      streamReveal={{
-                        ...CHAT_STREAM_PRESET,
-                        active: isRunning(),
-                      }}
-                      selectable
-                      styles={{
-                        paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
-                      }}
-                      onLinkPress={({ url }) => onLink(url)}
-                    />
+                    <View selectable ios={{ detectSelectionData: true }}>
+                      <Markdown
+                        markdown={ctrl.livePreview().body}
+                        options={{
+                          streaming: true,
+                          preserveLineBreaks: true,
+                        }}
+                        streamReveal={{
+                          ...CHAT_STREAM_PRESET,
+                          active: isRunning(),
+                        }}
+                        selectable
+                        styles={{
+                          paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
+                        }}
+                        onLinkPress={({ url }) => onLink(url)}
+                      />
+                    </View>
                   </If>
                 </View>
               </If>
