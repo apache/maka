@@ -433,6 +433,10 @@
       "plugins/agent/state/migrations/0109_room_member_display_name.sql": {
         "version": 109,
         "sha384": "a567d17f885765e4caa83c26f7dc39058fe7a265324a21a5274e1b93a9d3ae8e28d22e033bb70069f4e76e11a2f88f32"
+      },
+      "plugins/agent/state/migrations/0110_room_member_avatars.sql": {
+        "version": 110,
+        "sha384": "76b80d5505b3bd07690bbfeee41dd8b4c1765800876ad271f95a39be4af8a7345896c7b2334aa33a9a711aab828a1175"
       }
     },
     "checkpoint-repository": {

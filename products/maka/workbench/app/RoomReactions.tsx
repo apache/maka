@@ -50,7 +50,7 @@ import type {
 import { Icon } from './Icon';
 import { ProfileAvatar } from './ProfileAvatar';
 import { tr } from './locale';
-import { roomAvatarColor, roomAvatarInitial } from './roomMessage';
+import { RoomAvatar } from './RoomAvatar';
 import { motionEnabled, popupMotionProps, ROOM_SPRING } from './roomMotion';
 import {
   Button,
@@ -701,6 +701,8 @@ function roomActorKey(actor: AgentRoomActor): string {
 
 function MiniActorAvatar(props: {
   actor: AgentRoomActor;
+  sessionId?: string;
+  avatarId?(id: string): string | undefined;
   name(id: string): string;
   size?: number;
   overlap?: boolean;
@@ -714,35 +716,25 @@ function MiniActorAvatar(props: {
         borderColor: C.surface,
       }
     : undefined;
-  if (props.actor.kind === 'human') {
-    return (
-      <View style={wrapStyle}>
-        <ProfileAvatar name={tr('You')} size={size} />
-      </View>
-    );
-  }
   const id = roomActorKey(props.actor);
+  const customAvatar = () => props.avatarId?.(id);
   return (
-    <View
-      style={{
-        ...wrapStyle,
-        width: size,
-        height: size,
-        borderRadius: size / 2,
-        backgroundColor: roomAvatarColor(id),
-        alignItems: 'center',
-        justifyContent: 'center',
-      }}
-    >
-      <Text
-        style={{
-          fontSize: Math.max(8, Math.round(size * 0.6)),
-          fontWeight: fontWeights.semibold,
-          color: '#FFFFFF',
-        }}
+    <View style={wrapStyle}>
+      <If
+        when={props.actor.kind === 'human' && !customAvatar()}
+        else={
+          <RoomAvatar
+            id={id}
+            name={() => props.name(id)}
+            size={size}
+            fontSize={Math.max(8, Math.round(size * 0.6))}
+            sessionId={props.sessionId}
+            avatarId={customAvatar}
+          />
+        }
       >
-        {roomAvatarInitial(props.name(id))}
-      </Text>
+        <ProfileAvatar name={props.name(id)} size={size} />
+      </If>
     </View>
   );
 }
@@ -755,6 +747,8 @@ function MiniActorAvatar(props: {
  * - HoverCard reveals full reactor list with direct Agent jump
  */
 function RoomReactionPill(props: {
+  sessionId?: string;
+  avatarId?(id: string): string | undefined;
   reaction(): AgentRoomReaction;
   burstTick(): number;
   onBurstDone?(): void;
@@ -895,7 +889,13 @@ function RoomReactionPill(props: {
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>
             <Each of={props.reaction().actors} key={roomActorKey}>
               {(actor, idx) => (
-                <MiniActorAvatar actor={actor()} name={props.name} overlap={idx() > 0} />
+                <MiniActorAvatar
+                  actor={actor()}
+                  sessionId={props.sessionId}
+                  avatarId={props.avatarId}
+                  name={props.name}
+                  overlap={idx() > 0}
+                />
               )}
             </Each>
           </View>
@@ -952,7 +952,13 @@ function RoomReactionPill(props: {
                   borderRadius: radius(6),
                 }}
               >
-                <MiniActorAvatar actor={actor()} name={props.name} size={16} />
+                <MiniActorAvatar
+                  actor={actor()}
+                  sessionId={props.sessionId}
+                  avatarId={props.avatarId}
+                  name={props.name}
+                  size={16}
+                />
                 <Text
                   style={[{ ...captionTextStyle, color: C.text, flex: 1 }, { numberOfLines: 1 }]}
                 >
@@ -969,7 +975,13 @@ function RoomReactionPill(props: {
                   paddingVertical: 2,
                 }}
               >
-                <MiniActorAvatar actor={actor()} name={props.name} size={16} />
+                <MiniActorAvatar
+                  actor={actor()}
+                  sessionId={props.sessionId}
+                  avatarId={props.avatarId}
+                  name={props.name}
+                  size={16}
+                />
                 <Text
                   style={[{ ...captionTextStyle, color: C.text, flex: 1 }, { numberOfLines: 1 }]}
                 >
@@ -986,6 +998,8 @@ function RoomReactionPill(props: {
 
 /** Row of reaction pills on a message, plus a quiet trailing '+' pill to add more. */
 export function RoomReactionStrip(props: {
+  sessionId?: string;
+  avatarId?(id: string): string | undefined;
   reactions(): readonly AgentRoomReaction[];
   burstFor(emoji: string): number;
   onBurstDone?(emoji: string): void;
@@ -1010,6 +1024,8 @@ export function RoomReactionStrip(props: {
         <Each of={props.reactions()} key={(r) => r.emoji}>
           {(reaction) => (
             <RoomReactionPill
+              sessionId={props.sessionId}
+              avatarId={props.avatarId}
               reaction={reaction}
               burstTick={() => props.burstFor(reaction().emoji)}
               onBurstDone={() => props.onBurstDone?.(reaction().emoji)}

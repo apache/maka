@@ -421,6 +421,24 @@ impl RoomStore {
             .await
     }
 
+    pub fn set_guest_avatar_statement(
+        &self,
+        peer: String,
+        membership_id: String,
+        agent: bool,
+        avatar_id: Option<String>,
+        upload: Option<crate::artifacts::PreparedUpload>,
+    ) -> SetGuestAvatarStatement {
+        SetGuestAvatarStatement {
+            owner: self.owner.clone(),
+            peer,
+            membership_id,
+            agent,
+            avatar_id,
+            upload,
+        }
+    }
+
     pub fn rename_guest_member_statement(
         &self,
         room: String,
@@ -550,6 +568,94 @@ pub(super) fn rename_guest_membership_tx(
     ))
 }
 
+pub struct SetGuestAvatarStatement {
+    owner: RunOwner,
+    peer: String,
+    membership_id: String,
+    agent: bool,
+    avatar_id: Option<String>,
+    upload: Option<crate::artifacts::PreparedUpload>,
+}
+
+impl Statement for SetGuestAvatarStatement {
+    type Value = Option<String>;
+    type Output = Option<String>;
+
+    fn retain(&self) -> Vec<std::sync::Arc<dyn Send + Sync>> {
+        self.upload.iter().flat_map(Statement::retain).collect()
+    }
+
+    fn execute(&self, db: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let member = authorize(db, &owner, &self.peer, &self.membership_id)?;
+        super::ensure_room_writable(db, &owner, &member.room)?;
+        if self.agent && (member.chat_only || member.agent.is_none()) {
+            return Err(invalid("Guest membership has no bound agent"));
+        }
+        if let Some(id) = &self.avatar_id {
+            if !maka_agent_facts::room::is_valid_room_avatar_id(id) {
+                return Err(invalid("Invalid Room avatar identifier"));
+            }
+        }
+        if self.avatar_id.is_some() != self.upload.is_some() {
+            return Err(invalid(
+                "Room avatar update requires matching artifact payload",
+            ));
+        }
+        let current: Option<String> = if self.agent {
+            db.query_row(
+                "SELECT agent_avatar_id FROM agent_room_memberships WHERE owner=? AND room=? AND membership_id=? AND status='active'",
+                params![owner, member.room, self.membership_id],
+                |r| r.get(0),
+            )?
+        } else {
+            db.query_row(
+                "SELECT human_avatar_id FROM agent_room_memberships WHERE owner=? AND room=? AND membership_id=? AND status='active'",
+                params![owner, member.room, self.membership_id],
+                |r| r.get(0),
+            )?
+        };
+        let mut upload_changed = false;
+        if let Some(upload) = &self.upload {
+            let uploaded = upload.execute(db)?;
+            upload_changed = uploaded.changed;
+        }
+        let column_changed = current != self.avatar_id;
+        if column_changed {
+            if self.agent {
+                db.execute(
+                    "UPDATE agent_room_memberships SET agent_avatar_id=?1 WHERE owner=?2 AND room=?3 AND membership_id=?4 AND status='active'",
+                    params![self.avatar_id, owner, member.room, self.membership_id],
+                )?;
+            } else {
+                db.execute(
+                    "UPDATE agent_room_memberships SET human_avatar_id=?1 WHERE owner=?2 AND room=?3 AND membership_id=?4 AND status='active'",
+                    params![self.avatar_id, owner, member.room, self.membership_id],
+                )?;
+            }
+            bump(db, &owner, &member.room)?;
+        }
+        let changed = column_changed || upload_changed;
+        Ok(Prepared {
+            value: self.avatar_id.clone(),
+            changed,
+            notification: if changed {
+                Notification::METADATA.with_sessions(Some(member.room))
+            } else {
+                Notification::NONE
+            },
+        })
+    }
+
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        isolated_rejection(error)
+    }
+}
+
 fn bump(db: &Connection, owner: &str, room: &str) -> Result<(), StoreError> {
     db.execute(
         "UPDATE agent_rooms SET revision=revision+1 WHERE owner=? AND session=?",
@@ -628,8 +734,18 @@ impl Membership {
             let attachment = attachment.to_owned();
             data.query(Read(move |db: &Connection| {
                 authorize(db, &m.owner, &m.peer, &m.id)?;
-                super::projection::visible_attachment(db, &m.owner, &m.room, &message, &attachment)
+                if message.is_empty() {
+                    Ok(())
+                } else {
+                    super::projection::visible_attachment(
+                        db,
+                        &m.owner,
+                        &m.room,
+                        &message,
+                        &attachment,
+                    )
                     .map(|_| ())
+                }
             }))
             .await?;
             changes.changed().await?;

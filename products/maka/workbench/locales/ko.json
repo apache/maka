@@ -4956,5 +4956,8 @@
   "Workspace tools come from the remote device, but external agents run without Maka system sandboxing and may access your local files, commands, and network with your OS user permissions. Only share with people you fully trust.": "워크스페이스 도구는 원격 기기에서 제공되지만, 외부 에이전트는 Maka 시스템 샌드박스 없이 실행되며 현재 OS 사용자 권한으로 로컬 파일, 명령 및 네트워크에 접근할 수 있습니다. 전적으로 신뢰하는 사람에게만 공유하세요.",
   "Share link unavailable": "공유 링크를 사용할 수 없음",
   "Your share was created, but the one-time link could not be delivered. Reissue a link to generate a fresh one.": "공유는 생성되었지만 일회용 링크를 전달받지 못했습니다. 새 링크를 재발급해 주세요.",
-  "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "이전 링크가 교체되었지만 새 일회용 링크를 전달받지 못했습니다. 새 링크를 다시 재발급해 주세요."
+  "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "이전 링크가 교체되었지만 새 일회용 링크를 전달받지 못했습니다. 새 링크를 다시 재발급해 주세요.",
+  "Remove avatar": "아바타 삭제",
+  "Room owner": "방 소유자",
+  "Avatar image must be 5 MiB or smaller.": "아바타 이미지는 5 MiB 이하여야 합니다."
 }

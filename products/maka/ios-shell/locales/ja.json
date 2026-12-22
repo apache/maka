@@ -992,5 +992,8 @@
   "Guest agent": "ゲストエージェント",
   "Guest": "ゲスト",
   "Direct": "直接接続",
-  "Relay": "リレー"
+  "Relay": "リレー",
+  "Change avatar": "アバターを変更",
+  "Remove avatar": "アバターを削除",
+  "Avatar image must be 5 MiB or smaller.": "アバター画像は 5 MiB 以下にしてください。"
 }

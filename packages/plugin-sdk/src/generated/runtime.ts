@@ -5616,6 +5616,10 @@ export type AgentAttachmentImageSource =
       attachmentIndex: number;
     }
   | {
+      kind: 'room_avatar';
+      avatarId: string;
+    }
+  | {
       kind: 'uploaded';
       id: string;
     }
@@ -10015,6 +10019,7 @@ export interface AgentRoomMember {
   archived?: boolean;
   unavailable?: boolean;
   addedAt?: number | null;
+  avatarId?: string | null;
 }
 export interface AgentHistorySearch {
   sessionId: string;

@@ -992,5 +992,8 @@
   "Guest agent": "Гостевой агент",
   "Guest": "Гость",
   "Direct": "Напрямую",
-  "Relay": "Ретранслятор"
+  "Relay": "Ретранслятор",
+  "Change avatar": "Сменить аватар",
+  "Remove avatar": "Удалить аватар",
+  "Avatar image must be 5 MiB or smaller.": "Размер изображения аватара не должен превышать 5 МиБ."
 }

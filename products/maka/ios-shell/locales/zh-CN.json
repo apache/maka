@@ -992,5 +992,8 @@
   "Guest agent": "访客助手",
   "Guest": "访客",
   "Direct": "直连",
-  "Relay": "中继"
+  "Relay": "中继",
+  "Change avatar": "更换头像",
+  "Remove avatar": "清除头像",
+  "Avatar image must be 5 MiB or smaller.": "头像图片不能超过 5 MiB。"
 }

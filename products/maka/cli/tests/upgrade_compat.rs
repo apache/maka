@@ -1054,6 +1054,82 @@ async fn continue_room_invite(
                 .unwrap();
         }
 
+        let compat_avatar_bytes = b"compat-room-avatar-bytes".to_vec();
+        let compat_avatar_id = maka_agent_facts::room::room_avatar_id(&compat_avatar_bytes);
+        let compat_artifact = maka_agent_facts::artifact::Artifact {
+            id: maka_agent_facts::artifact::upload_artifact_id(room, &compat_avatar_id),
+            session_id: room.to_owned(),
+            turn_id: format!("upload_{compat_avatar_id}"),
+            created_at: 1005,
+            name: format!("{compat_avatar_id}.jpg"),
+            kind: maka_agent_facts::artifact::ArtifactKind::Image,
+            size_bytes: compat_avatar_bytes.len() as u64,
+            mime_type: Some("image/jpeg".into()),
+            summary: Some(maka_agent_facts::artifact::content_digest(
+                &compat_avatar_bytes,
+            )),
+            source: maka_agent_facts::artifact::ArtifactSource::UserUpload,
+        };
+        let compat_upload = maka_agent_state::artifacts::Upload::new(
+            maka_agent_state::artifacts::SessionScope {
+                owner: owner.clone(),
+                session: room.to_owned(),
+            },
+            compat_avatar_id.clone(),
+            compat_avatar_id.clone(),
+            compat_artifact,
+            compat_avatar_bytes.clone(),
+        )
+        .prepare_statement()
+        .unwrap();
+        let saved_owner_avatar = data
+            .write(rooms.set_home_avatar_statement(
+                room.to_owned(),
+                maka_agent_state::room::HomeAvatarTarget::Owner,
+                Some(compat_avatar_id.clone()),
+                Some(compat_upload.clone()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            saved_owner_avatar.as_deref(),
+            Some(compat_avatar_id.as_str())
+        );
+        let saved_guest_avatar = data
+            .write(rooms.set_guest_avatar_statement(
+                "compat-peer".into(),
+                member.clone(),
+                false,
+                Some(compat_avatar_id.clone()),
+                Some(compat_upload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            saved_guest_avatar.as_deref(),
+            Some(compat_avatar_id.as_str())
+        );
+        let room_state = rooms.state(room).await.unwrap();
+        assert_eq!(
+            room_state.owner_avatar_id.as_deref(),
+            Some(compat_avatar_id.as_str())
+        );
+        assert!(room_state.members.iter().any(|m| {
+            m.session_id == format!("guest_human_{member}")
+                && m.avatar_id.as_deref() == Some(compat_avatar_id.as_str())
+        }));
+        let avatar_att = rooms
+            .project(
+                "compat-peer",
+                &member,
+                maka_agent_state::room::projection::RoomRequest::Attachment {
+                    message_id: String::new(),
+                    attachment_id: compat_avatar_id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(avatar_att.attachment.is_some());
         rooms.revoke_member(&member, None).await.unwrap();
         assert_eq!(
             membership.pending(&data).await.unwrap().unwrap().1,

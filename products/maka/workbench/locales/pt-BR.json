@@ -4956,5 +4956,8 @@
   "Workspace tools come from the remote device, but external agents run without Maka system sandboxing and may access your local files, commands, and network with your OS user permissions. Only share with people you fully trust.": "As ferramentas do workspace vêm do dispositivo remoto, mas agentes externos rodam sem o sandbox de sistema do Maka e podem acessar arquivos locais, comandos e rede com as permissões do seu usuário do sistema. Compartilhe apenas com pessoas em quem você confia totalmente.",
   "Share link unavailable": "Link de compartilhamento indisponível",
   "Your share was created, but the one-time link could not be delivered. Reissue a link to generate a fresh one.": "Seu compartilhamento foi criado, mas o link de uso único não pôde ser entregue. Reemita um link para gerar um novo.",
-  "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "O link anterior foi substituído, mas o novo link de uso único não pôde ser entregue. Reemita um link para gerar um novo."
+  "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "O link anterior foi substituído, mas o novo link de uso único não pôde ser entregue. Reemita um link para gerar um novo.",
+  "Remove avatar": "Remover avatar",
+  "Room owner": "Proprietário da sala",
+  "Avatar image must be 5 MiB or smaller.": "A imagem do avatar deve ter 5 MiB ou menos."
 }

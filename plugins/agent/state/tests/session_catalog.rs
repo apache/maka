@@ -2180,7 +2180,7 @@ async fn room_guest_member_disambiguation_and_renaming() {
     let dir = tempdir().unwrap();
     let (root, _store, owner) = open_test_root(dir.path()).await;
     let data = root.data_writer().unwrap();
-    let rooms = RoomStore::new(data.clone(), owner);
+    let rooms = RoomStore::new(data.clone(), owner.clone());
     create_session(&root, "s_room", "Design Room", 100, None).await;
     data.write(rooms.create_statement("s_room".into()))
         .await
@@ -2568,14 +2568,98 @@ async fn room_guest_member_disambiguation_and_renaming() {
         id: "guest_agent_m1".into(),
         name: "Baka".into(),
         owner_name: Some("Alice".into()),
+        avatar_id: None,
     })
     .unwrap();
     let decoded_old: LegacyProjectedMember = serde_json::from_value(wire).unwrap();
     assert_eq!(decoded_old.id, "guest_agent_m1");
     assert_eq!(decoded_old.name, "Baka");
 
-    // 7. Revoked member disappears from active Guest roster but historical ProjectedMessage keeps name + owner.
+    // 7. Revoked member disappears from active Guest roster, keeps historical ProjectedMessage name + owner,
+    // AND reaction-only exited guest still projects avatar_id in historical_members.
+    let bob_avatar_bytes = b"bob-reaction-avatar".to_vec();
+    let bob_avatar_id = maka_agent_facts::room::room_avatar_id(&bob_avatar_bytes);
+    let bob_upload = maka_agent_state::artifacts::Upload::new(
+        maka_agent_state::artifacts::SessionScope {
+            owner: owner.clone(),
+            session: "s_room".into(),
+        },
+        bob_avatar_id.clone(),
+        bob_avatar_id.clone(),
+        maka_agent_facts::artifact::Artifact {
+            id: maka_agent_facts::artifact::upload_artifact_id("s_room", &bob_avatar_id),
+            session_id: "s_room".into(),
+            turn_id: format!("upload_{bob_avatar_id}"),
+            created_at: 245,
+            name: format!("{bob_avatar_id}.jpg"),
+            kind: maka_agent_facts::artifact::ArtifactKind::Image,
+            size_bytes: bob_avatar_bytes.len() as u64,
+            mime_type: Some("image/jpeg".into()),
+            summary: Some(maka_agent_facts::artifact::content_digest(
+                &bob_avatar_bytes,
+            )),
+            source: maka_agent_facts::artifact::ArtifactSource::UserUpload,
+        },
+        bob_avatar_bytes,
+    )
+    .prepare_statement()
+    .unwrap();
+    data.write(rooms.set_guest_avatar_statement(
+        "peer_bob".into(),
+        bob_id.clone(),
+        false,
+        Some(bob_avatar_id.clone()),
+        Some(bob_upload),
+    ))
+    .await
+    .unwrap();
+    data.write(rooms.post_statement(Post {
+        session: "s_room".into(),
+        id: "m_react_only".into(),
+        at: UnixMillis(250),
+        author: RoomAuthor::Human,
+        content: serde_json::from_value(json!({"text": "react-only target"})).unwrap(),
+        reply_to: None,
+        mentions: vec![],
+        deliveries: vec![],
+        published_evidence: vec![],
+    }))
+    .await
+    .unwrap();
+    rooms
+        .project(
+            "peer_bob",
+            &bob_id,
+            RoomRequest::React {
+                message_id: "m_react_only".into(),
+                emoji: "👍".into(),
+                remove: false,
+            },
+        )
+        .await
+        .unwrap();
     rooms.revoke_member(&bob_id, None).await.unwrap();
+    let react_only_page = rooms
+        .project(
+            "peer_alice",
+            &alice_id,
+            RoomRequest::Page {
+                position: RoomPosition::Tail,
+                through: None,
+                limit: 1,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(react_only_page.items.len(), 1);
+    assert_eq!(react_only_page.items[0].id, "m_react_only");
+    assert!(
+        react_only_page.historical_members.iter().any(|m| {
+            m.id == format!("guest_human_{bob_id}")
+                && m.avatar_id.as_deref() == Some(bob_avatar_id.as_str())
+        }),
+        "reaction-only revoked guest must carry avatar_id in RoomProjection.historical_members"
+    );
     let after_revoke = rooms
         .project(
             "peer_alice",

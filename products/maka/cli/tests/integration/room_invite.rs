@@ -3089,3 +3089,711 @@ async fn foreground_watch_and_request_coalesce_with_background_follow_and_fail_i
         started.elapsed()
     );
 }
+
+async fn agent_try(
+    client: &maka_host_runtime::application::host::Client,
+    method: &str,
+    input: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use maka_host_runtime::application::transport::Reply;
+    use maka_plugin_core::operation::{
+        OperationCleanup, OperationOutcome, OperationResult, Receipt,
+    };
+
+    let mut call = client
+        .call("agent", method.into(), input, Default::default())
+        .await?;
+    if let Err(error) = call.start().await {
+        call.close().await.unwrap();
+        return Err(error);
+    }
+    let reply = match call.receive().await.unwrap() {
+        Reply::Prepared { .. } => call
+            .confirm(json!({"fixture":"room-avatars"}))
+            .await
+            .unwrap(),
+        reply => reply,
+    };
+    call.close().await.unwrap();
+    match reply {
+        Reply::Finished { result, cleanup } => {
+            cleanup.unwrap();
+            result
+        }
+        Reply::Mutation { reply, cleanup } => {
+            cleanup.unwrap();
+            match reply.receipt {
+                Receipt::Recorded {
+                    outcome: OperationOutcome::Returned { result },
+                    cleanup: OperationCleanup::Confirmed,
+                } => match result {
+                    OperationResult::Success { value } => Ok(value),
+                    OperationResult::Failure { diagnostic } => Err(diagnostic),
+                },
+                unexpected => panic!("unsettled agent.{method} mutation: {unexpected:?}"),
+            }
+        }
+        unexpected => panic!("unexpected agent.{method} reply: {unexpected:?}"),
+    }
+}
+
+#[tokio::test]
+async fn room_member_avatars_end_to_end_permissions_and_delivery() {
+    use crate::host_support::Host as Process;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba};
+    use std::io::Cursor;
+
+    let make_png_b64 = |w: u32, h: u32, r: u8, g: u8, b: u8, a: u8| -> String {
+        let img = ImageBuffer::from_fn(w, h, |x, y| {
+            Rgba([
+                r.wrapping_add((x % 16) as u8),
+                g.wrapping_add((y % 16) as u8),
+                b,
+                if a < 255 && y >= h / 2 { a } else { 255 },
+            ])
+        });
+        let mut buf = Vec::new();
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        STANDARD.encode(buf)
+    };
+
+    async fn fetch_avatar_bytes(
+        host: &maka_host_runtime::application::host::Client,
+        session_id: String,
+        avatar_id: String,
+    ) -> Result<(String, Vec<u8>), String> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let mut offset = 0u64;
+        let mut bytes = Vec::new();
+        let mut mime = String::new();
+        loop {
+            let page = agent_try(
+                host,
+                "attachmentImage",
+                json!({
+                    "sessionId": session_id,
+                    "source": { "kind": "room_avatar", "avatarId": avatar_id },
+                    "offset": offset,
+                }),
+            )
+            .await?;
+            assert_eq!(page["kind"], "ready");
+            if mime.is_empty() {
+                mime = page["mimeType"].as_str().unwrap().to_owned();
+            }
+            let total = page["totalBytes"].as_u64().unwrap();
+            let chunk = STANDARD.decode(page["data"].as_str().unwrap()).unwrap();
+            bytes.extend_from_slice(&chunk);
+            offset = bytes.len() as u64;
+            if offset >= total {
+                break;
+            }
+        }
+        Ok((mime, bytes))
+    }
+
+    let home_box = Sandbox::new().await.unwrap();
+    let alice_box = Sandbox::new().await.unwrap();
+    let bob_box = Sandbox::new().await.unwrap();
+    let mut home_proc = Process::spawn(&home_box).unwrap();
+    let mut alice_proc = Process::spawn(&alice_box).unwrap();
+    let mut bob_proc = Process::spawn(&bob_box).unwrap();
+    let (mut home, _) = home_proc.ready().await.unwrap();
+    let (mut alice, _) = alice_proc.ready().await.unwrap();
+    let (mut bob, _) = bob_proc.ready().await.unwrap();
+
+    let room_a = agent(
+        &home,
+        "create",
+        json!({
+            "kind": "room", "title": "Avatar Room A", "labels": [],
+            "workspace": {"kind": "directory", "path": home_box.workspace}
+        }),
+    )
+    .await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let room_b = agent(
+        &home,
+        "create",
+        json!({
+            "kind": "room", "title": "Avatar Room B", "labels": [],
+            "workspace": {"kind": "directory", "path": home_box.workspace}
+        }),
+    )
+    .await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let home_agent = agent(
+        &home,
+        "create",
+        json!({
+            "kind": "agent", "title": "Home Helper", "labels": [],
+            "workspace": {"kind": "directory", "path": home_box.workspace}
+        }),
+    )
+    .await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    agent(
+        &home,
+        "roomManage",
+        json!({
+            "sessionId": room_a,
+            "action": { "kind": "add_members", "memberSessionIds": [home_agent] }
+        }),
+    )
+    .await;
+
+    let alice_agent = agent(
+        &alice,
+        "create",
+        json!({
+            "kind": "agent", "title": "Alice Bot", "labels": [],
+            "workspace": {"kind": "directory", "path": alice_box.workspace}
+        }),
+    )
+    .await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let bob_agent = agent(
+        &bob,
+        "create",
+        json!({
+            "kind": "agent", "title": "Bob Bot", "labels": [],
+            "workspace": {"kind": "directory", "path": bob_box.workspace}
+        }),
+    )
+    .await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let expires = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 120_000;
+    let invite_a = agent(
+        &home,
+        "sessionManage",
+        json!({
+            "sessionId": room_a,
+            "action": {"kind": "create_room_invite", "mode": "collaborate", "maxUses": 3, "expiresAtMs": expires}
+        }),
+    )
+    .await["uri"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let invite_b = agent(
+        &home,
+        "sessionManage",
+        json!({
+            "sessionId": room_b,
+            "action": {"kind": "create_room_invite", "mode": "chat_only", "maxUses": 2, "expiresAtMs": expires}
+        }),
+    )
+    .await["uri"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let alice_joined = agent(
+        &alice,
+        "sessionManage",
+        json!({
+            "sessionId": alice_agent,
+            "action": {"kind": "join_room", "uri": invite_a, "name": "Alice"}
+        }),
+    )
+    .await;
+    let alice_room_uri = alice_joined["sessionId"].as_str().unwrap().to_owned();
+    let alice_membership = alice_joined["membershipId"].as_str().unwrap().to_owned();
+
+    let bob_joined = agent(
+        &bob,
+        "sessionManage",
+        json!({
+            "sessionId": bob_agent,
+            "action": {"kind": "join_room", "uri": invite_a, "name": "Bob"}
+        }),
+    )
+    .await;
+    let bob_room_uri = bob_joined["sessionId"].as_str().unwrap().to_owned();
+    let bob_membership = bob_joined["membershipId"].as_str().unwrap().to_owned();
+
+    let bob_joined_b = agent(
+        &bob,
+        "joinRoom",
+        json!({ "uri": invite_b, "name": "Bob In B" }),
+    )
+    .await;
+    let bob_room_b_uri = bob_joined_b["sessionId"].as_str().unwrap().to_owned();
+    let bob_membership_b = bob_joined_b["membershipId"].as_str().unwrap().to_owned();
+
+    // 1. Home sets Owner avatar (opaque -> 256x256 JPEG) and local Agent avatar (transparent -> 256x256 PNG).
+    let owner_png = make_png_b64(320, 200, 220, 60, 40, 255);
+    let agent_png = make_png_b64(200, 300, 40, 120, 220, 0);
+    let owner_res = agent(
+        &home,
+        "roomManage",
+        json!({
+            "sessionId": room_a,
+            "action": {
+                "kind": "set_member_avatar",
+                "target": { "kind": "owner" },
+                "dataBase64": owner_png
+            }
+        }),
+    )
+    .await;
+    let owner_avatar_id = owner_res["avatarId"].as_str().unwrap().to_owned();
+    assert!(maka_agent_facts::room::is_valid_room_avatar_id(
+        &owner_avatar_id
+    ));
+
+    let agent_res = agent(
+        &home,
+        "roomManage",
+        json!({
+            "sessionId": room_a,
+            "action": {
+                "kind": "set_member_avatar",
+                "target": { "kind": "member", "sessionId": home_agent },
+                "dataBase64": agent_png
+            }
+        }),
+    )
+    .await;
+    let home_agent_avatar_id = agent_res["avatarId"].as_str().unwrap().to_owned();
+    assert!(maka_agent_facts::room::is_valid_room_avatar_id(
+        &home_agent_avatar_id
+    ));
+
+    // Verify Home roomState + Guest roomState projections both reflect Owner & Agent avatars.
+    let home_state = agent(&home, "roomState", json!({ "sessionId": room_a })).await;
+    assert_eq!(
+        home_state["ownerAvatarId"].as_str(),
+        Some(owner_avatar_id.as_str())
+    );
+    assert!(home_state["members"].as_array().unwrap().iter().any(|m| {
+        m["sessionId"].as_str() == Some(home_agent.as_str())
+            && m["avatarId"].as_str() == Some(home_agent_avatar_id.as_str())
+    }));
+
+    let alice_state = agent(&alice, "roomState", json!({ "sessionId": alice_room_uri })).await;
+    assert_eq!(
+        alice_state["ownerAvatarId"].as_str(),
+        Some(owner_avatar_id.as_str())
+    );
+    assert!(alice_state["members"].as_array().unwrap().iter().any(|m| {
+        m["sessionId"].as_str() == Some("human")
+            && m["avatarId"].as_str() == Some(owner_avatar_id.as_str())
+    }));
+    assert!(
+        alice_state["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| { m["avatarId"].as_str() == Some(home_agent_avatar_id.as_str()) })
+    );
+
+    // Verify both Home and Guest can fetch Owner (JPEG 256x256) and Agent (PNG 256x256) avatars.
+    let (home_mime, home_bytes) =
+        fetch_avatar_bytes(&home, room_a.clone(), owner_avatar_id.clone())
+            .await
+            .unwrap();
+    assert_eq!(home_mime, "image/jpeg");
+    assert_eq!(
+        maka_agent_facts::room::room_avatar_id(&home_bytes),
+        owner_avatar_id
+    );
+    let decoded = image::load_from_memory(&home_bytes).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (256, 256));
+
+    let (guest_mime, guest_bytes) =
+        fetch_avatar_bytes(&alice, alice_room_uri.clone(), home_agent_avatar_id.clone())
+            .await
+            .unwrap();
+    assert_eq!(guest_mime, "image/png");
+    assert_eq!(
+        maka_agent_facts::room::room_avatar_id(&guest_bytes),
+        home_agent_avatar_id
+    );
+    let decoded_agent = image::load_from_memory(&guest_bytes).unwrap();
+    assert_eq!((decoded_agent.width(), decoded_agent.height()), (256, 256));
+
+    // 2. Home MUST be rejected when trying to modify or clear any Guest's avatar.
+    assert!(
+        agent_try(
+            &home,
+            "roomManage",
+            json!({
+                "sessionId": room_a,
+                "action": {
+                    "kind": "set_member_avatar",
+                    "target": { "kind": "guest_human", "membershipId": alice_membership },
+                    "dataBase64": owner_png
+                }
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        agent_try(
+            &home,
+            "roomManage",
+            json!({
+                "sessionId": room_a,
+                "action": {
+                    "kind": "clear_member_avatar",
+                    "target": { "kind": "guest_agent", "membershipId": alice_membership }
+                }
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 3. Guest (Alice) sets her own human & bound agent avatars -> Home and Bob both see and fetch them.
+    let alice_human_png = make_png_b64(180, 180, 30, 180, 90, 255);
+    let alice_agent_png = make_png_b64(160, 240, 180, 40, 200, 128);
+    let alice_human_avatar_id = agent(
+        &alice,
+        "roomManage",
+        json!({
+            "sessionId": alice_room_uri,
+            "action": {
+                "kind": "set_member_avatar",
+                "target": { "kind": "guest_human", "membershipId": alice_membership },
+                "dataBase64": alice_human_png
+            }
+        }),
+    )
+    .await["avatarId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let alice_agent_avatar_id = agent(
+        &alice,
+        "roomManage",
+        json!({
+            "sessionId": alice_room_uri,
+            "action": {
+                "kind": "set_member_avatar",
+                "target": { "kind": "guest_agent", "membershipId": alice_membership },
+                "dataBase64": alice_agent_png
+            }
+        }),
+    )
+    .await["avatarId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let bob_state = agent(&bob, "roomState", json!({ "sessionId": bob_room_uri })).await;
+    assert!(bob_state["members"].as_array().unwrap().iter().any(|m| {
+        m["sessionId"].as_str() == Some(format!("guest_human_{alice_membership}").as_str())
+            && m["avatarId"].as_str() == Some(alice_human_avatar_id.as_str())
+    }));
+    assert!(bob_state["members"].as_array().unwrap().iter().any(|m| {
+        m["sessionId"].as_str() == Some(format!("guest_agent_{alice_membership}").as_str())
+            && m["avatarId"].as_str() == Some(alice_agent_avatar_id.as_str())
+    }));
+    let (_, bob_fetched_alice) =
+        fetch_avatar_bytes(&bob, bob_room_uri.clone(), alice_human_avatar_id.clone())
+            .await
+            .unwrap();
+    assert_eq!(
+        maka_agent_facts::room::room_avatar_id(&bob_fetched_alice),
+        alice_human_avatar_id
+    );
+
+    // 4. Guest (Alice) MUST be rejected when trying to modify Owner, Home Agent, or Bob.
+    for forbidden_target in [
+        json!({ "kind": "owner" }),
+        json!({ "kind": "member", "sessionId": home_agent }),
+        json!({ "kind": "guest_human", "membershipId": bob_membership }),
+        json!({ "kind": "guest_agent", "membershipId": bob_membership }),
+    ] {
+        assert!(
+            agent_try(
+                &alice,
+                "roomManage",
+                json!({
+                    "sessionId": alice_room_uri,
+                    "action": {
+                        "kind": "set_member_avatar",
+                        "target": forbidden_target,
+                        "dataBase64": alice_human_png
+                    }
+                }),
+            )
+            .await
+            .is_err(),
+            "Guest must not set avatar for {forbidden_target}"
+        );
+        assert!(
+            agent_try(
+                &alice,
+                "roomManage",
+                json!({
+                    "sessionId": alice_room_uri,
+                    "action": {
+                        "kind": "clear_member_avatar",
+                        "target": forbidden_target
+                    }
+                }),
+            )
+            .await
+            .is_err(),
+            "Guest must not clear avatar for {forbidden_target}"
+        );
+    }
+
+    // Chat-only guest without bound agent cannot set guest_agent avatar.
+    assert!(
+        agent_try(
+            &bob,
+            "roomManage",
+            json!({
+                "sessionId": bob_room_b_uri,
+                "action": {
+                    "kind": "set_member_avatar",
+                    "target": { "kind": "guest_agent", "membershipId": bob_membership_b },
+                    "dataBase64": alice_human_png
+                }
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 5. Illegal payloads (non-image text, SVG, > 5 MiB) are rejected on both Home and Guest.
+    let bad_text_b64 = STANDARD.encode(b"definitely not an image");
+    let bad_svg_b64 = STANDARD.encode(b"<svg xmlns='http://www.w3.org/2000/svg'/>");
+    for bad in [&bad_text_b64, &bad_svg_b64] {
+        assert!(
+            agent_try(
+                &home,
+                "roomManage",
+                json!({
+                    "sessionId": room_a,
+                    "action": {
+                        "kind": "set_member_avatar",
+                        "target": { "kind": "owner" },
+                        "dataBase64": bad
+                    }
+                }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            agent_try(
+                &alice,
+                "roomManage",
+                json!({
+                    "sessionId": alice_room_uri,
+                    "action": {
+                        "kind": "set_member_avatar",
+                        "target": { "kind": "guest_human", "membershipId": alice_membership },
+                        "dataBase64": bad
+                    }
+                }),
+            )
+            .await
+            .is_err()
+        );
+    }
+    // Real PNG bytes padded past 5 MiB must fail specifically on the 5 MiB upload cap.
+    let mut oversized_png = STANDARD.decode(&owner_png).unwrap();
+    oversized_png.resize(5 * 1024 * 1024 + 1, 0);
+    let oversized_b64 = STANDARD.encode(&oversized_png);
+    let home_oversized_err = agent_try(
+        &home,
+        "roomManage",
+        json!({
+            "sessionId": room_a,
+            "action": {
+                "kind": "set_member_avatar",
+                "target": { "kind": "owner" },
+                "dataBase64": oversized_b64
+            }
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        home_oversized_err.contains("5 MiB"),
+        "expected Home 5 MiB size error, got: {home_oversized_err}"
+    );
+    let guest_oversized_err = agent_try(
+        &alice,
+        "roomManage",
+        json!({
+            "sessionId": alice_room_uri,
+            "action": {
+                "kind": "set_member_avatar",
+                "target": { "kind": "guest_human", "membershipId": alice_membership },
+                "dataBase64": oversized_b64
+            }
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        guest_oversized_err.contains("5 MiB"),
+        "expected Guest 5 MiB size error, got: {guest_oversized_err}"
+    );
+
+    // 6. Cross-room isolation: Bob in Room B MUST NOT fetch an avatar stored in Room A.
+    assert!(
+        fetch_avatar_bytes(&bob, bob_room_b_uri.clone(), owner_avatar_id.clone())
+            .await
+            .is_err()
+    );
+
+    // 7. Historical member: Alice updates to a fresh avatar (never cached by Bob), reacts to a Home
+    // message (without authoring any message on this page), then leaves.
+    // Bob must still receive Alice's historical participant + avatar in history and fetch the uncached
+    // avatar bytes across hosts.
+    let alice_fresh_png = make_png_b64(192, 192, 180, 90, 210, 255);
+    let alice_fresh_avatar_id = agent(
+        &alice,
+        "roomManage",
+        json!({
+            "sessionId": alice_room_uri,
+            "action": {
+                "kind": "set_member_avatar",
+                "target": { "kind": "guest_human", "membershipId": alice_membership },
+                "dataBase64": alice_fresh_png
+            }
+        }),
+    )
+    .await["avatarId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(alice_fresh_avatar_id, alice_human_avatar_id);
+    agent(
+        &home,
+        "send",
+        json!({
+            "sessionId": room_a,
+            "message": "Mentioning Alice before she leaves!",
+            "mentions": [format!("guest_human_{alice_membership}")]
+        }),
+    )
+    .await;
+    agent(&alice, "leaveRoom", json!({ "sessionId": alice_room_uri })).await;
+
+    // Cold cross-host fetch of Alice's never-cached historical avatar after she left.
+    let (_, still_readable) =
+        fetch_avatar_bytes(&bob, bob_room_uri.clone(), alice_fresh_avatar_id.clone())
+            .await
+            .unwrap();
+    assert_eq!(
+        maka_agent_facts::room::room_avatar_id(&still_readable),
+        alice_fresh_avatar_id
+    );
+    let bob_history = agent(
+        &bob,
+        "history",
+        json!({ "sessionId": bob_room_uri, "position": { "kind": "tail" } }),
+    )
+    .await;
+    assert!(
+        bob_history["page"]["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| {
+                m["sessionId"].as_str() == Some(format!("guest_human_{alice_membership}").as_str())
+                    && m["avatarId"].as_str() == Some(alice_fresh_avatar_id.as_str())
+            }),
+        "non-author exited guest avatar must be projected to Guest history participants"
+    );
+
+    // 8. Clear avatar works for Guest (own human + own agent), Owner, and Home Agent.
+    let bob_set_avatar = agent(
+        &bob,
+        "roomManage",
+        json!({
+            "sessionId": bob_room_uri,
+            "action": {
+                "kind": "set_member_avatar",
+                "target": { "kind": "guest_human", "membershipId": bob_membership },
+                "dataBase64": owner_png
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        bob_set_avatar["avatarId"].as_str(),
+        Some(owner_avatar_id.as_str())
+    );
+    let cleared_bob = agent(
+        &bob,
+        "roomManage",
+        json!({
+            "sessionId": bob_room_uri,
+            "action": {
+                "kind": "clear_member_avatar",
+                "target": { "kind": "guest_human", "membershipId": bob_membership }
+            }
+        }),
+    )
+    .await;
+    assert!(cleared_bob["avatarId"].is_null());
+    let cleared_owner = agent(
+        &home,
+        "roomManage",
+        json!({
+            "sessionId": room_a,
+            "action": { "kind": "clear_member_avatar", "target": { "kind": "owner" } }
+        }),
+    )
+    .await;
+    assert!(cleared_owner["avatarId"].is_null());
+    let cleared_agent = agent(
+        &home,
+        "roomManage",
+        json!({
+            "sessionId": room_a,
+            "action": {
+                "kind": "clear_member_avatar",
+                "target": { "kind": "member", "sessionId": home_agent }
+            }
+        }),
+    )
+    .await;
+    assert!(cleared_agent["avatarId"].is_null());
+
+    let final_state = agent(&bob, "roomState", json!({ "sessionId": bob_room_uri })).await;
+    assert!(final_state["ownerAvatarId"].is_null());
+    assert!(
+        final_state["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| { m["avatarId"].is_null() })
+    );
+
+    bob_proc.quit(&mut bob).await.unwrap();
+    alice_proc.quit(&mut alice).await.unwrap();
+    home_proc.quit(&mut home).await.unwrap();
+}

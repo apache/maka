@@ -396,6 +396,68 @@ impl Owner {
                     .map_err(|error| error.to_string())?;
                 Ok(NativeMutation::Computed { change })
             }
+            RoomManageAction::SetMemberAvatar {
+                target,
+                data_base64,
+            } => {
+                if scope.identity.agent().is_some() {
+                    return Err("Only humans can update Room member avatars".into());
+                }
+                let home_target = home_avatar_target(&target)?;
+                let run_owner = self.run_owner();
+                let room_session = input.session_id.clone();
+                let created_at = u64::try_from(at.0).map_err(|_| "invalid clock")?;
+                let (avatar_id, prepared) = tokio::task::spawn_blocking(move || {
+                    let raw = super::room_avatar::decode_avatar_base64(&data_base64)?;
+                    let normalized = super::room_avatar::normalize_room_avatar(&raw)?;
+                    super::room_avatar::prepare_avatar_upload(
+                        run_owner,
+                        room_session,
+                        normalized,
+                        created_at,
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                let target_out = target;
+                let statement = room.set_home_avatar_statement(
+                    input.session_id,
+                    home_target,
+                    Some(avatar_id),
+                    Some(prepared),
+                );
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(statement, move |avatar_id: Option<String>| {
+                            map(RoomManageResult::MemberAvatarUpdated {
+                                target: target_out.clone(),
+                                avatar_id,
+                            })
+                        }))
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
+            RoomManageAction::ClearMemberAvatar { target } => {
+                if scope.identity.agent().is_some() {
+                    return Err("Only humans can update Room member avatars".into());
+                }
+                let home_target = home_avatar_target(&target)?;
+                let target_out = target;
+                let statement =
+                    room.set_home_avatar_statement(input.session_id, home_target, None, None);
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(statement, move |avatar_id: Option<String>| {
+                            map(RoomManageResult::MemberAvatarUpdated {
+                                target: target_out.clone(),
+                                avatar_id,
+                            })
+                        }))
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
         }
     }
 
@@ -1761,5 +1823,28 @@ impl Statement for RoomTarget {
 
     fn isolated_rejection(error: &StoreError) -> bool {
         PreparedAgentSend::isolated_rejection(error)
+    }
+}
+
+fn home_avatar_target(
+    target: &RoomAvatarTarget,
+) -> Result<maka_agent_state::room::HomeAvatarTarget, String> {
+    match target {
+        RoomAvatarTarget::Owner => Ok(maka_agent_state::room::HomeAvatarTarget::Owner),
+        RoomAvatarTarget::Member { session_id } => {
+            Ok(maka_agent_state::room::HomeAvatarTarget::LocalMember {
+                session_id: session_id.clone(),
+            })
+        }
+        RoomAvatarTarget::RemoteMember {
+            root_id,
+            session_id,
+        } => Ok(maka_agent_state::room::HomeAvatarTarget::RemoteMember {
+            root_id: root_id.clone(),
+            session_id: session_id.clone(),
+        }),
+        RoomAvatarTarget::GuestHuman { .. } | RoomAvatarTarget::GuestAgent { .. } => {
+            Err("Room owners cannot modify guest avatars".into())
+        }
     }
 }

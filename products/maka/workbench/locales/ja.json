@@ -4956,5 +4956,8 @@
   "Workspace tools come from the remote device, but external agents run without Maka system sandboxing and may access your local files, commands, and network with your OS user permissions. Only share with people you fully trust.": "ワークスペースツールはリモートデバイスから提供されますが、外部エージェントには Maka のシステムレベルサンドボックスがなく、あなたの OS ユーザー権限でローカルファイル・コマンド・ネットワークにアクセスできる場合があります。完全に信頼できる相手とのみ共有してください。",
   "Share link unavailable": "共有リンクを取得できませんでした",
   "Your share was created, but the one-time link could not be delivered. Reissue a link to generate a fresh one.": "共有は作成されましたが、ワンタイムリンクを取得できませんでした。新しいリンクを再発行してください。",
-  "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "以前のリンクは無効になりましたが、新しいワンタイムリンクを取得できませんでした。再度リンクを再発行してください。"
+  "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "以前のリンクは無効になりましたが、新しいワンタイムリンクを取得できませんでした。再度リンクを再発行してください。",
+  "Remove avatar": "アバターを削除",
+  "Room owner": "ルームオーナー",
+  "Avatar image must be 5 MiB or smaller.": "アバター画像は 5 MiB 以下にしてください。"
 }

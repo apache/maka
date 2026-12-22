@@ -21,14 +21,14 @@ pub mod guest;
 pub mod invite;
 pub mod projection;
 
-use crate::store::invalid;
+use crate::{artifacts::PreparedUpload, store::invalid};
 use maka_agent_facts::{
     durable::{RunOwner, Terminal, UnixMillis},
     input::MessageInput,
     room::{
         PublishedEvidence, RoomActor, RoomAuthor, RoomDelivery, RoomDeliveryState, RoomMember,
         RoomMessage, RoomPage, RoomParticipantActivity, RoomPosition, RoomReaction,
-        RoomSearchMatch, RoomState,
+        RoomSearchMatch, RoomState, is_valid_room_avatar_id,
     },
 };
 use maka_event_log::{
@@ -38,12 +38,22 @@ use maka_event_log::{
     writeback::{Notification, Prepared, Statement},
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
+};
 
 #[derive(Clone)]
 pub struct RoomStore {
     data: DataWriter,
     owner: RunOwner,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HomeAvatarTarget {
+    Owner,
+    LocalMember { session_id: String },
+    RemoteMember { root_id: String, session_id: String },
 }
 
 #[derive(Clone, Debug)]
@@ -163,6 +173,22 @@ impl RoomStore {
             root_id,
             session_id,
             display_name,
+        }
+    }
+
+    pub fn set_home_avatar_statement(
+        &self,
+        session: String,
+        target: HomeAvatarTarget,
+        avatar_id: Option<String>,
+        upload: Option<PreparedUpload>,
+    ) -> SetHomeAvatarStatement {
+        SetHomeAvatarStatement {
+            owner: self.owner.clone(),
+            session,
+            target,
+            avatar_id,
+            upload,
         }
     }
 
@@ -1379,6 +1405,120 @@ struct StateQuery {
     session: String,
 }
 
+pub struct SetHomeAvatarStatement {
+    owner: RunOwner,
+    session: String,
+    target: HomeAvatarTarget,
+    avatar_id: Option<String>,
+    upload: Option<PreparedUpload>,
+}
+
+impl Statement for SetHomeAvatarStatement {
+    type Value = Option<String>;
+    type Output = Option<String>;
+
+    fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
+        self.upload.iter().flat_map(Statement::retain).collect()
+    }
+
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        ensure_room_writable(c, &owner, &self.session)?;
+        if let Some(id) = &self.avatar_id {
+            if !is_valid_room_avatar_id(id) {
+                return Err(invalid("Invalid Room avatar identifier"));
+            }
+        }
+        if self.avatar_id.is_some() != self.upload.is_some() {
+            return Err(invalid(
+                "Room avatar update requires matching artifact payload",
+            ));
+        }
+        let current: Option<String> = match &self.target {
+            HomeAvatarTarget::Owner => c
+                .query_row(
+                    "SELECT owner_avatar_id FROM agent_rooms WHERE owner=? AND session=?",
+                    params![owner, self.session],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(StoreError::SessionNotFound)?,
+            HomeAvatarTarget::LocalMember { session_id } => c
+                .query_row(
+                    "SELECT avatar_id FROM agent_room_members WHERE owner=? AND session=? AND member_session=?",
+                    params![owner, self.session, session_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| invalid("Room member was not found"))?,
+            HomeAvatarTarget::RemoteMember {
+                root_id,
+                session_id,
+            } => c
+                .query_row(
+                    "SELECT avatar_id FROM agent_room_remote_members WHERE owner=? AND session=? AND member_root=? AND member_session=?",
+                    params![owner, self.session, root_id, session_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| invalid("Room member was not found"))?,
+        };
+        let mut upload_changed = false;
+        if let Some(upload) = &self.upload {
+            let uploaded = upload.execute(c)?;
+            upload_changed = uploaded.changed;
+        }
+        let column_changed = current != self.avatar_id;
+        if column_changed {
+            match &self.target {
+                HomeAvatarTarget::Owner => {
+                    c.execute(
+                        "UPDATE agent_rooms SET owner_avatar_id=?1 WHERE owner=?2 AND session=?3",
+                        params![self.avatar_id, owner, self.session],
+                    )?;
+                }
+                HomeAvatarTarget::LocalMember { session_id } => {
+                    c.execute(
+                        "UPDATE agent_room_members SET avatar_id=?1 WHERE owner=?2 AND session=?3 AND member_session=?4",
+                        params![self.avatar_id, owner, self.session, session_id],
+                    )?;
+                }
+                HomeAvatarTarget::RemoteMember {
+                    root_id,
+                    session_id,
+                } => {
+                    c.execute(
+                        "UPDATE agent_room_remote_members SET avatar_id=?1 WHERE owner=?2 AND session=?3 AND member_root=?4 AND member_session=?5",
+                        params![self.avatar_id, owner, self.session, root_id, session_id],
+                    )?;
+                }
+            }
+            c.execute(
+                "UPDATE agent_rooms SET revision=revision+1 WHERE owner=? AND session=?",
+                params![owner, self.session],
+            )?;
+        }
+        let changed = column_changed || upload_changed;
+        Ok(Prepared {
+            value: self.avatar_id.clone(),
+            changed,
+            notification: if changed {
+                Notification::METADATA.with_sessions([self.session.clone()])
+            } else {
+                Notification::NONE
+            },
+        })
+    }
+
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        isolated_rejection(error)
+    }
+}
+
 impl Query for StateQuery {
     type Output = RoomState;
 
@@ -1387,13 +1527,14 @@ impl Query for StateQuery {
         if !exists(c, &owner, &self.session)? {
             return Err(StoreError::SessionNotFound);
         }
-        let (topic, owner_display_name): (String, Option<String>) = c.query_row(
-            "SELECT topic, owner_display_name FROM agent_rooms WHERE owner=? AND session=?",
+        let (topic, owner_display_name, owner_avatar_id): (String, Option<String>, Option<String>) = c.query_row(
+            "SELECT topic, owner_display_name, owner_avatar_id FROM agent_rooms WHERE owner=? AND session=?",
             params![owner, self.session],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         let owner_display_name =
             owner_display_name.and_then(|value| invite::non_empty_name(&value));
+        let owner_avatar_id = owner_avatar_id.filter(|id| is_valid_room_avatar_id(id));
         let members = load_members(c, &owner, &self.session)?;
         let mut pinned = load_pinned_messages(c, &owner, &self.session, None)?;
         enrich_messages(c, &owner, &self.session, &mut pinned)?;
@@ -1401,6 +1542,7 @@ impl Query for StateQuery {
             session_id: self.session,
             topic,
             owner_display_name,
+            owner_avatar_id,
             members,
             pinned,
         })
@@ -1629,15 +1771,27 @@ impl Query for Page {
         enrich_messages(c, &owner, &self.session, &mut items)?;
 
         let mut participant_ids = BTreeSet::new();
+        let mut guest_membership_ids = BTreeSet::new();
         for msg in &items {
             collect_message_sessions(msg, &mut participant_ids);
+            collect_message_guests(msg, &mut guest_membership_ids);
         }
         let roster_meta = load_roster_meta(c, &owner, &self.session)?;
         for id in roster_meta.keys() {
             participant_ids.insert(id.clone());
         }
-        let ids: Vec<String> = participant_ids.into_iter().collect();
-        let participants = resolve_participants(c, &owner, &ids, &roster_meta)?;
+        let ids: Vec<String> = participant_ids
+            .into_iter()
+            .filter(|id| !id.starts_with("guest_human_") && !id.starts_with("guest_agent_"))
+            .collect();
+        let mut participants = resolve_participants(c, &owner, &ids, &roster_meta)?;
+        participants.extend(load_remote_members(c, &owner, &self.session)?);
+        participants.extend(load_page_guests(
+            c,
+            &owner,
+            &self.session,
+            &guest_membership_ids,
+        )?);
 
         let before = items
             .first()
@@ -1695,6 +1849,36 @@ fn decode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoomMessage> {
 struct RosterMeta {
     added_at: u64,
     display_name: Option<String>,
+    avatar_id: Option<String>,
+}
+
+pub(crate) fn collect_message_guests(msg: &RoomMessage, ids: &mut BTreeSet<String>) {
+    match &msg.author {
+        RoomAuthor::GuestHuman { membership_id, .. }
+        | RoomAuthor::GuestAgent { membership_id, .. } => {
+            ids.insert(membership_id.clone());
+        }
+        _ => {}
+    }
+    for m in &msg.mentions {
+        if let Some(id) = m
+            .strip_prefix("guest_human_")
+            .or_else(|| m.strip_prefix("guest_agent_"))
+        {
+            ids.insert(id.to_owned());
+        }
+    }
+    for r in &msg.reactions {
+        for actor in &r.actors {
+            match actor {
+                RoomActor::GuestHuman { membership_id }
+                | RoomActor::GuestAgent { membership_id } => {
+                    ids.insert(membership_id.clone());
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn load_roster_meta(
@@ -1704,55 +1888,38 @@ fn load_roster_meta(
 ) -> Result<HashMap<String, RosterMeta>, StoreError> {
     let mut map = HashMap::new();
     let mut stmt = c.prepare_cached(
-        "SELECT member_session, added_at, display_name FROM agent_room_members WHERE owner=? AND session=? ORDER BY added_at ASC, member_session ASC",
+        "SELECT member_session, added_at, display_name, avatar_id FROM agent_room_members WHERE owner=? AND session=? ORDER BY added_at ASC, member_session ASC",
     )?;
     let rows = stmt.query_map(params![owner, session], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, i64>(1)?,
             row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
         ))
     })?;
     for row in rows {
-        let (id, at, display_name) = row?;
+        let (id, at, display_name, avatar_id) = row?;
         map.insert(
             id,
             RosterMeta {
                 added_at: unsigned(at)?,
                 display_name: display_name.and_then(|value| invite::non_empty_name(&value)),
+                avatar_id: avatar_id.filter(|v| is_valid_room_avatar_id(v)),
             },
         );
     }
     Ok(map)
 }
 
-fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMember>, StoreError> {
-    let mut ordered_ids = Vec::new();
-    let mut roster_meta = HashMap::new();
-    let mut stmt = c.prepare_cached(
-        "SELECT member_session, added_at, display_name FROM agent_room_members WHERE owner=? AND session=? ORDER BY added_at ASC, member_session ASC",
-    )?;
-    let rows = stmt.query_map(params![owner, session], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, Option<String>>(2)?,
-        ))
-    })?;
-    for row in rows {
-        let (id, at, display_name) = row?;
-        ordered_ids.push(id.clone());
-        roster_meta.insert(
-            id,
-            RosterMeta {
-                added_at: unsigned(at)?,
-                display_name: display_name.and_then(|value| invite::non_empty_name(&value)),
-            },
-        );
-    }
-    let mut members = resolve_participants(c, owner, &ordered_ids, &roster_meta)?;
+fn load_remote_members(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<Vec<RoomMember>, StoreError> {
+    let mut members = Vec::new();
     let mut statement = c.prepare_cached(
-        "SELECT member_root, member_session, added_at, display_name, member_title, root_name FROM agent_room_remote_members
+        "SELECT member_root, member_session, added_at, display_name, member_title, root_name, avatar_id FROM agent_room_remote_members
          WHERE owner=? AND session=? ORDER BY added_at, member_root, member_session",
     )?;
     let mut rows = statement.query(params![owner, session])?;
@@ -1762,6 +1929,7 @@ fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMe
         let display_name: Option<String> = row.get(3)?;
         let title: Option<String> = row.get(4)?;
         let root_name: Option<String> = row.get(5)?;
+        let avatar_id: Option<String> = row.get(6)?;
         members.push(RoomMember {
             root_id: Some(root_id),
             root_name: root_name.filter(|n| !n.trim().is_empty()),
@@ -1779,10 +1947,138 @@ fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMe
             archived: false,
             unavailable: false,
             added_at: Some(unsigned(row.get(2)?)?),
+            avatar_id: avatar_id.filter(|v| is_valid_room_avatar_id(v)),
         });
     }
+    Ok(members)
+}
+
+fn push_guest_membership_members(
+    members: &mut Vec<RoomMember>,
+    id: &str,
+    human_name: String,
+    agent_title: Option<String>,
+    at: Option<u64>,
+    human_avatar: Option<String>,
+    agent_avatar: Option<String>,
+    active: bool,
+) {
+    let owner_name = invite::non_empty_name(&human_name);
+    let mut human = RoomMember::projected(format!("guest_human_{id}"), human_name, at)
+        .with_avatar_id(human_avatar);
+    human.unavailable = !active;
+    members.push(human);
+    if let Some(title) = agent_title {
+        let mut agent = RoomMember::projected(format!("guest_agent_{id}"), title, at)
+            .with_owner_name(owner_name)
+            .with_avatar_id(agent_avatar);
+        agent.unavailable = !active;
+        members.push(agent);
+    }
+}
+
+fn load_page_guests(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+    referenced: &BTreeSet<String>,
+) -> Result<Vec<RoomMember>, StoreError> {
+    let mut members = Vec::new();
+    let mut active_ids = std::collections::HashSet::new();
+    let mut active_stmt = c.prepare_cached(
+        "SELECT membership_id,human_display_name,CASE WHEN mode='collaborate' THEN agent_title END,created_at,human_avatar_id,agent_avatar_id
+         FROM agent_room_memberships WHERE owner=? AND room=? AND status='active'
+         ORDER BY created_at,membership_id",
+    )?;
+    let mut rows = active_stmt.query(params![owner, session])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let human_name: String = row.get(1)?;
+        let agent_title: Option<String> = row.get(2)?;
+        let at = Some(unsigned(row.get(3)?)?);
+        let human_avatar: Option<String> = row.get(4)?;
+        let agent_avatar: Option<String> = row.get(5)?;
+        active_ids.insert(id.clone());
+        push_guest_membership_members(
+            &mut members,
+            &id,
+            human_name,
+            agent_title,
+            at,
+            human_avatar,
+            agent_avatar,
+            true,
+        );
+    }
+    let missing: Vec<&str> = referenced
+        .iter()
+        .filter(|id| !active_ids.contains(id.as_str()))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        let mut pk_stmt = c.prepare_cached(
+            "SELECT human_display_name,CASE WHEN mode='collaborate' THEN agent_title END,created_at,human_avatar_id,agent_avatar_id
+             FROM agent_room_memberships WHERE membership_id=?1 AND owner=?2 AND room=?3",
+        )?;
+        for id in missing {
+            if let Some((human_name, agent_title, at, human_avatar, agent_avatar)) = pk_stmt
+                .query_row(params![id, owner, session], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                })
+                .optional()?
+            {
+                push_guest_membership_members(
+                    &mut members,
+                    id,
+                    human_name,
+                    agent_title,
+                    Some(unsigned(at)?),
+                    human_avatar,
+                    agent_avatar,
+                    false,
+                );
+            }
+        }
+    }
+    Ok(members)
+}
+
+fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMember>, StoreError> {
+    let mut ordered_ids = Vec::new();
+    let mut roster_meta = HashMap::new();
+    let mut stmt = c.prepare_cached(
+        "SELECT member_session, added_at, display_name, avatar_id FROM agent_room_members WHERE owner=? AND session=? ORDER BY added_at ASC, member_session ASC",
+    )?;
+    let rows = stmt.query_map(params![owner, session], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, at, display_name, avatar_id) = row?;
+        ordered_ids.push(id.clone());
+        roster_meta.insert(
+            id,
+            RosterMeta {
+                added_at: unsigned(at)?,
+                display_name: display_name.and_then(|value| invite::non_empty_name(&value)),
+                avatar_id: avatar_id.filter(|v| is_valid_room_avatar_id(v)),
+            },
+        );
+    }
+    let mut members = resolve_participants(c, owner, &ordered_ids, &roster_meta)?;
+    members.extend(load_remote_members(c, owner, session)?);
     let mut guests = c.prepare_cached(
-        "SELECT membership_id,human_display_name,CASE WHEN mode='collaborate' THEN agent_title END,created_at
+        "SELECT membership_id,human_display_name,CASE WHEN mode='collaborate' THEN agent_title END,created_at,human_avatar_id,agent_avatar_id
          FROM agent_room_memberships WHERE owner=? AND room=? AND status='active'
          ORDER BY created_at,membership_id",
     )?;
@@ -1791,16 +2087,18 @@ fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMe
         let id: String = row.get(0)?;
         let human_name: String = row.get(1)?;
         let at = Some(unsigned(row.get(3)?)?);
+        let human_avatar: Option<String> = row.get(4)?;
+        let agent_avatar: Option<String> = row.get(5)?;
         let owner_name = invite::non_empty_name(&human_name);
-        members.push(RoomMember::projected(
-            format!("guest_human_{id}"),
-            human_name,
-            at,
-        ));
+        members.push(
+            RoomMember::projected(format!("guest_human_{id}"), human_name, at)
+                .with_avatar_id(human_avatar),
+        );
         if let Some(title) = row.get(2)? {
             members.push(
                 RoomMember::projected(format!("guest_agent_{id}"), title, at)
-                    .with_owner_name(owner_name),
+                    .with_owner_name(owner_name)
+                    .with_avatar_id(agent_avatar),
             );
         }
     }
@@ -1888,6 +2186,7 @@ fn resolve_participants(
                 archived,
                 unavailable: false,
                 added_at: meta.map(|entry| entry.added_at),
+                avatar_id: meta.and_then(|entry| entry.avatar_id.clone()),
             });
         } else {
             result.push(RoomMember {
@@ -1906,6 +2205,7 @@ fn resolve_participants(
                 archived: false,
                 unavailable: true,
                 added_at: meta.map(|entry| entry.added_at),
+                avatar_id: meta.and_then(|entry| entry.avatar_id.clone()),
             });
         }
     }

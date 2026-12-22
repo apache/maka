@@ -992,5 +992,8 @@
   "Guest agent": "게스트 에이전트",
   "Guest": "게스트",
   "Direct": "직접 연결",
-  "Relay": "릴레이"
+  "Relay": "릴레이",
+  "Change avatar": "아바타 변경",
+  "Remove avatar": "아바타 삭제",
+  "Avatar image must be 5 MiB or smaller.": "아바타 이미지는 5 MiB 이하여야 합니다."
 }

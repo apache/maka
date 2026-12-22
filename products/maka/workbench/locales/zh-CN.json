@@ -4956,5 +4956,8 @@
   "Workspace tools come from the remote device, but external agents run without Maka system sandboxing and may access your local files, commands, and network with your OS user permissions. Only share with people you fully trust.": "对方的工作区工具会通过远程连接提供，但外部 Agent 本身没有 Maka 系统级沙箱，可能以你的系统用户权限访问本机文件、命令和网络。请仅分享给完全信任的人。",
   "Share link unavailable": "未能获取分享链接",
   "Your share was created, but the one-time link could not be delivered. Reissue a link to generate a fresh one.": "分享记录已创建，但一次性链接未能送达。请重新签发以生成新的链接。",
-  "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "旧链接已作废，但新的一次性链接未能送达。请重新签发以生成新的链接。"
+  "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "旧链接已作废，但新的一次性链接未能送达。请重新签发以生成新的链接。",
+  "Remove avatar": "清除头像",
+  "Room owner": "房主",
+  "Avatar image must be 5 MiB or smaller.": "头像图片不能超过 5 MiB。"
 }
