@@ -1034,5 +1034,6 @@
   "Return": "戻る",
   "Return to {space}": "{space} に戻る",
   "Connection to room space closed.": "ルームスペースへの接続が切断されました。",
-  "Room space is disconnected.": "ルームスペースは切断されています。"
+  "Room space is disconnected.": "ルームスペースは切断されています。",
+  "Community plugin": "コミュニティプラグイン"
 }

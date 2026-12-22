@@ -342,6 +342,7 @@ impl UiScope {
             owner: self.services.owner.clone(),
             client: ApplicationClient::Ui(self.services.clone()),
             initial_session: self.initial_session.clone(),
+            web_mounts: maka_plugin_core::space_web::SpaceWebMountScope::global(),
         })
     }
 

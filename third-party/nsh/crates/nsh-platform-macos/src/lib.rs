@@ -58,6 +58,7 @@ mod net;
 mod panels;
 mod picker;
 mod plugin_surface;
+mod pointer_lock;
 mod popup;
 mod presenting;
 mod screen_color;

@@ -770,6 +770,7 @@ impl Surface {
 
     /// Stops the app and removes its views.
     pub(crate) fn stop(&self) {
+        crate::pointer_lock::unlock_surface(self);
         self.generation.set(self.generation.get().wrapping_add(1));
         self.blurring_for_pause.set(false);
         self.paused_focus.borrow_mut().take();
@@ -2079,6 +2080,7 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         let key = self.key;
+        crate::pointer_lock::unlock_surface_key(key);
         if let Some(link) = self.link.borrow_mut().take() {
             link.link.invalidate();
         }

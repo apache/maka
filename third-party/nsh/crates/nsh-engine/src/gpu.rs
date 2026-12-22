@@ -366,6 +366,7 @@ impl GpuViews {
         format: PixelFormat,
         vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>,
     ) -> Self {
+        nsh_gpu::register_builtin_gpu_canvas();
         Self {
             format,
             views: FxHashMap::default(),
@@ -1153,10 +1154,22 @@ fn render(
     ));
     renderer.render(&mut gpu_frame);
     let on_gpu_done = gpu_frame.take_on_gpu_done();
+    let submit_scope = device
+        .device
+        .push_error_scope(wgpu::ErrorFilter::Validation);
     view.shared
         .frames()
         .target
         .submit(&device.queue, destination, encoder);
+    if let Some(err) = pollster::block_on(submit_scope.pop()) {
+        events.push(nsh_gpu::GpuEvent::new(
+            "error",
+            serde_json::json!({
+                "command": "submitFrame",
+                "message": err.to_string(),
+            }),
+        ));
+    }
     // Shown from here once scheduled, not at the main thread's next tick.
     #[cfg(target_vendor = "apple")]
     let presented = view.presenter.as_ref().is_some_and(|presenter| {

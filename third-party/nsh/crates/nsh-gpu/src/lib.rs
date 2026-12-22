@@ -56,6 +56,12 @@ use nsh_core::{
 };
 pub use wgpu;
 
+#[allow(missing_docs)]
+pub mod canvas;
+pub use canvas::{
+    GPU_CANVAS_RENDERER, GpuCanvasError, GpuCanvasRenderer, GpuCommand, GpuCommandBatch,
+    gpu_canvas_source, register_builtin_gpu_canvas,
+};
 mod media;
 pub use media::{MediaFrame, media_renderer};
 
@@ -201,6 +207,16 @@ pub struct GpuEvent {
     pub data: JsonValue,
 }
 
+impl GpuEvent {
+    /// Constructs a GPU view event.
+    pub fn new(name: impl Into<Arc<str>>, data: JsonValue) -> Self {
+        Self {
+            name: name.into(),
+            data,
+        }
+    }
+}
+
 /// One frame of a GPU view, as its renderer encodes it.
 #[non_exhaustive]
 pub struct GpuFrame<'a> {
@@ -324,18 +340,18 @@ impl<'a> GpuFrame<'a> {
     }
 
     /// The device.
-    pub fn device(&self) -> &wgpu::Device {
+    pub fn device(&self) -> &'a wgpu::Device {
         self.device
     }
 
     /// The device's queue: buffer and texture writes made here land before
     /// the frame's commands.
-    pub fn queue(&self) -> &wgpu::Queue {
+    pub fn queue(&self) -> &'a wgpu::Queue {
         self.queue
     }
 
     /// Where the frame is drawn: clear it first.
-    pub fn target(&self) -> &wgpu::TextureView {
+    pub fn target(&self) -> &'a wgpu::TextureView {
         self.target
     }
 

@@ -1182,12 +1182,18 @@ export interface WebHostProps {
 
 /** The props of `<View>`. */
 export interface ViewHostProps {
+  /** Requests relative pointer lock on this view while `true`. Pressing Escape always releases lock immediately. */
+  pointerLock?: boolean;
   /** The texts in it share one selection, as a browser page's do (`crate::selection`); texts with `selectable={false}` stay out of it, a selectable view inside another is part of the outer one. */
   selectable?: boolean;
   /** The app's items of the system's selection menu (iOS's edit menu, Android's floating text actions, the desktops' secondary-click menu), after the system's own, which stay. Plain items and separators only: submenus, roles, shortcuts and check marks are left out. A chosen item is reported as the root's `EventKind::Menu` with its id, as a menu's; the web shows the browser's menu alone. Empty is unset. */
   selectionMenu?: import("nsh/desktop").MenuItem[];
   /** The selection across the texts of a `selectable` view changed: `text` is what a copy would give, empty once nothing is selected; `start` is where it starts in the view's whole text (UTF-16 units) when the platform knows it; `bounds` is the box around the selected text in the view and `pageBounds` in the root view it is in, as of the event (an `Overlay`'s `anchor`: a bar of actions on the selection), while something is selected and the platform knows them. `anchor` (where the selection started) and `focus` (where it goes now, before `anchor` when the user selected backward) name the `List` item each end is in by its key, with the offset in that item's text, while something is selected and the end is in a list item. `dragging` is `true` while a pointer or selection-handle drag is still extending the selection, then flips to `false` once the drag ends. Only the outermost selectable view of an area reports it. */
   onSelectionChange?: (e: { text: string; start?: number; bounds?: Bounds; pageBounds?: Bounds; anchor?: TextSelectionEndpoint; focus?: TextSelectionEndpoint; dragging: boolean }) => void;
+  /** Pointer lock was acquired or released on this view. Pressing Escape always releases pointer lock immediately. */
+  onPointerLockChange?: (e: { locked: boolean }) => void;
+  /** Relative mouse delta reported while pointer lock is active on this view. */
+  onPointerDelta?: (e: { deltaX: number; deltaY: number }) => void;
 }
 
 /** The props of `<Text>`. */
@@ -1835,6 +1841,10 @@ export interface ViewRef {
   reveal(options?: RevealOptions): void;
   /** Animates the frames this view's change moves in this turn, with `transition` (a phase of `LayoutAnimation.configureNext`: `type`, `duration`, `delay`, `springDamping`, a physical spring's `stiffness` / `damping` / `mass`, `bezier`; easing in and out over 300 ms without one): its own frame and its subtree's, its siblings' and its ancestors' siblings' that it pushes, and the content of those that it resizes. The rest of the turn (a list that updates, live data) changes at once, as it would without it, and a view that gains or loses children does not carry the change into them. Insertions and removals are not animated. A `LayoutAnimation.configureNext` in the same turn animates every frame instead. E.g. a header that collapses over a list that keeps updating. */
   animateLayout(transition?: LayoutAnimationAnimation): void;
+  /** Requests pointer lock on this view so relative mouse deltas are delivered to `onPointerDelta`. Escape always releases lock immediately. */
+  requestPointerLock(): void;
+  /** Releases pointer lock on this view. */
+  exitPointerLock(): void;
 }
 
 /** An `<Input>`'s ref. */

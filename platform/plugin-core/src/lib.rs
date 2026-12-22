@@ -34,6 +34,7 @@ mod schema;
 pub mod scope;
 pub mod shell_result;
 pub mod shell_run;
+pub mod space_web;
 pub mod storage;
 pub mod terminal;
 pub mod wire_schema;

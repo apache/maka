@@ -1034,5 +1034,6 @@
   "Return": "返回",
   "Return to {space}": "返回 {space}",
   "Connection to room space closed.": "与房间空间的连接已断开。",
-  "Room space is disconnected.": "房间空间已断开连接。"
+  "Room space is disconnected.": "房间空间已断开连接。",
+  "Community plugin": "社区插件"
 }

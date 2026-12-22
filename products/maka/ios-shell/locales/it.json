@@ -1034,5 +1034,6 @@
   "Return": "Torna",
   "Return to {space}": "Torna a {space}",
   "Connection to room space closed.": "Connessione allo spazio della stanza chiusa.",
-  "Room space is disconnected.": "Lo spazio della stanza è disconnesso."
+  "Room space is disconnected.": "Lo spazio della stanza è disconnesso.",
+  "Community plugin": "Plugin della community"
 }

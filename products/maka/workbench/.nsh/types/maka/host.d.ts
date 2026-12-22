@@ -521,6 +521,8 @@ export declare class ApplicationHost {
   leaveMakaServer(role: string): Promise<void>;
   communityPlugins(query: string, page: number, locale: string): Promise<Page>;
   communityRoomPlugins(query: string, page: number, locale: string): Promise<Page>;
+  registerSpaceWebAssets(spaceId: string, entryPath: string, files: unknown): string;
+  unregisterSpaceWebAssets(mountId: string): void;
   communityPlugin(repo: string, locale: string): Promise<Repository>;
   exchangeRates(): Promise<ExchangeRates>;
   installedApplications(): Promise<(InstalledApplication)[]>;

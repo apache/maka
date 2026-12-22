@@ -533,6 +533,10 @@ export type UiContribution =
     };
 export type SettingsSection = 'channels';
 export type DesktopCapability = 'keyMapping' | 'menuBarItems';
+/**
+ * UI runtime hosting a Room Space's client surface.
+ */
+export type RoomSpaceUiRuntime = 'nsh' | 'webview';
 export type RoomSpaceCapability = 'reliable' | 'datagram' | 'bulk' | 'media';
 /**
  * A fixed committed source for continuation; no runtime or permission claim.
@@ -6213,6 +6217,7 @@ export interface RoomSpaceSummary {
   id: string;
   displayName: string;
   description?: string;
+  uiRuntime?: RoomSpaceUiRuntime;
   defaultCompanionSpaces?: string[];
   capabilities?: RoomSpaceCapability[];
 }

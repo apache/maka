@@ -456,6 +456,7 @@ const NSH_SOURCES: &[&str] = &[
     "nsh/video",
     "nsh/rtc",
     "nsh/plugin_surface",
+    "nsh/gpu_canvas",
     "nsh/device",
     "nsh/accessibility",
     "nsh/native",
@@ -573,6 +574,13 @@ pub(crate) const MODULES: &[NativeModule] = &[
         also: &[],
         moved_to: Some("nsh"),
         types: decl!(platform_modules::PLUGIN_SURFACE_TYPES),
+    },
+    NativeModule {
+        name: "nsh/gpu_canvas",
+        exports: platform_modules::GPU_CANVAS_EXPORTS,
+        also: &[],
+        moved_to: Some("nsh"),
+        types: decl!(platform_modules::GPU_CANVAS_TYPES),
     },
     NativeModule {
         name: "nsh/native",

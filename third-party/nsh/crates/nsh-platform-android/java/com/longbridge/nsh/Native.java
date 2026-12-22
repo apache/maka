@@ -122,6 +122,8 @@ final class Native {
     static final int AUX_CLICK = 109;
     static final int MEDIA_SESSION = 110;
     static final int BINARY = 111;
+    static final int POINTER_LOCK_CHANGE = 112;
+    static final int POINTER_DELTA = 113;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long

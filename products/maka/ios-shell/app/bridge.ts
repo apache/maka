@@ -687,3 +687,19 @@ export const readMirror = (
   host.call('ios.readMirror', { generation, request }, { timeout: 0 }) as Promise<
     import('../../../../plugins/shared/makaServer').MirrorReply
   >;
+
+export const registerSpaceWebAssets = (
+  spaceId: string,
+  entryPath: string,
+  files: Record<string, string>,
+) =>
+  host.call(
+    'ios.registerSpaceWebAssets',
+    { spaceId, entryPath, files },
+    { timeout: 0 },
+  ) as Promise<{ ok: boolean; mountId: string }>;
+
+export const unregisterSpaceWebAssets = (mountId: string) =>
+  host.call('ios.unregisterSpaceWebAssets', { mountId }, { timeout: 0 }) as Promise<{
+    ok: boolean;
+  }>;

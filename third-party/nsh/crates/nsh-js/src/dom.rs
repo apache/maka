@@ -787,6 +787,20 @@ pub(crate) const NODE_METHODS: &[(&str, c_int, &str, &str)] = &[
             "`PluginSurface`: sends raw binary bytes to the plugin's `SpaceBridge.onBinary` listeners without JSON encoding."
         ),
     ),
+    (
+        "requestPointerLock",
+        0,
+        decl!("(): void"),
+        decl!(
+            "Requests pointer lock on this view so relative mouse deltas are delivered to `onPointerDelta`. Escape always releases lock immediately."
+        ),
+    ),
+    (
+        "exitPointerLock",
+        0,
+        decl!("(): void"),
+        decl!("Releases pointer lock on this view."),
+    ),
 ];
 
 /// A node method: `this` is the node, data the method's name.
@@ -814,6 +828,19 @@ unsafe extern "C" fn node_method(
     let Some(id) = node_id(cx, this) else {
         return throw_type(cx, "nsh: not a node");
     };
+    if name == "requestPointerLock" || name == "exitPointerLock" {
+        let locked = name == "requestPointerLock";
+        return dom(cx)
+            .push(
+                cx,
+                Op::Command {
+                    id,
+                    command: nsh_core::Command::SetPointerLock(locked),
+                },
+            )
+            .err()
+            .unwrap_or(UNDEFINED);
+    }
     if name == "postMessage" && node_tag(cx, this) == Some(Tag::PluginSurface) {
         let a0 = arg(argc, argv, 0);
         let json = unsafe {

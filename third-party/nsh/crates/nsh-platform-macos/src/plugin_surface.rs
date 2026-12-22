@@ -152,6 +152,7 @@ impl PluginSurfaceHost {
     /// retaining `self.props` so a later `Insert` cleanly restarts the plugin.
     pub(crate) fn detach(&mut self) {
         self.running = false;
+        crate::pointer_lock::unlock_surface(self.app_view.surface());
         self.app_view.stop();
     }
 

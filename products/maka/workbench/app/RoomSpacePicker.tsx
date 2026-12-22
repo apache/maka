@@ -29,7 +29,16 @@ import {
   View,
   type JSX,
   type PluginSurfaceRef,
+  type WebViewRef,
 } from 'nsh';
+import {
+  SpaceAssetAssembler,
+  buildSpaceWebUrl,
+  buildWebViewSpaceBridgeScript,
+  encodeHostToWebViewBinary,
+  encodeHostToWebViewMessage,
+  type SpaceUiRuntime,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import { Checkbox } from 'nsh/base';
 import { host as nativeHost } from 'maka/host';
 import type { SpaceMediaCommand } from '../../../../packages/plugin-sdk/src/rtc.js';
@@ -208,6 +217,9 @@ export function RoomSpaceStage(props: {
   onEscape(): void;
 }): JSX.Element {
   const uiSource = signal<string | null>(null);
+  const uiRuntime = signal<SpaceUiRuntime>('nsh');
+  const webUrl = signal<string | undefined>(undefined);
+  const webBridgeScript = signal<string | undefined>(undefined);
   const contentHash = signal<string | undefined>(undefined);
   const token = signal<string | null>(null);
   const dispatchRoomMedia = createRoomMediaDispatcher();
@@ -215,10 +227,12 @@ export function RoomSpaceStage(props: {
   const microphone = signal('');
   let mediaEnabled = false;
   const isGuest = signal(false);
+  const isCommunity = signal(false);
   const connectError = signal<string | null>(null);
   const retrySeq = signal(0);
   const surfaceReady = signal(false);
   let surfaceRef: PluginSurfaceRef | null = null;
+  let webViewRef: WebViewRef | null = null;
   let queuedMessages: unknown[] = [];
   let queuedBinaries: Uint8Array[] = [];
   let subscription: { close(): Promise<void> } | null = null;
@@ -245,26 +259,50 @@ export function RoomSpaceStage(props: {
     }
   };
 
+  const deliverMessage = (payload: unknown): boolean => {
+    if (!surfaceReady()) return false;
+    if (untracked(uiRuntime) === 'webview') {
+      if (!webViewRef) return false;
+      webViewRef.postMessage(encodeHostToWebViewMessage(payload));
+      return true;
+    }
+    if (!surfaceRef) return false;
+    surfaceRef.postMessage(payload);
+    return true;
+  };
+
+  const deliverBinary = (bytes: Uint8Array): boolean => {
+    if (!surfaceReady()) return false;
+    if (untracked(uiRuntime) === 'webview') {
+      if (!webViewRef) return false;
+      webViewRef.postMessage(encodeHostToWebViewBinary(bytes));
+      return true;
+    }
+    if (!surfaceRef) return false;
+    surfaceRef.postBinary(bytes);
+    return true;
+  };
+
   const flushQueued = () => {
-    const ref = surfaceRef;
-    if (!ref || !surfaceReady()) return;
+    if (!surfaceReady()) return;
+    if (untracked(uiRuntime) === 'webview' ? !webViewRef : !surfaceRef) return;
     const msgs = queuedMessages;
     queuedMessages = [];
     for (const payload of msgs) {
-      ref.postMessage(payload);
+      deliverMessage(payload);
     }
     const bins = queuedBinaries;
     queuedBinaries = [];
     for (const bytes of bins) {
-      ref.postBinary(bytes);
+      deliverBinary(bytes);
     }
   };
 
   // Push host locale initially and whenever the user switches workbench language.
   effect(() => {
     const locale = currentLocale();
-    if (!surfaceReady() || !surfaceRef) return;
-    surfaceRef.postMessage({ type: 'host_context', locale });
+    if (!surfaceReady()) return;
+    deliverMessage({ type: 'host_context', locale });
   });
 
   effect(() => {
@@ -272,10 +310,16 @@ export function RoomSpaceStage(props: {
     const spaceId = props.spaceId;
     void retrySeq();
     let active = true;
+    let registeredWebMountId: string | null = null;
+    const assetAssembler = new SpaceAssetAssembler();
     batch(() => {
       uiSource.set(null);
+      uiRuntime.set('nsh');
+      webUrl.set(undefined);
+      webBridgeScript.set(undefined);
       contentHash.set(undefined);
       token.set(null);
+      isCommunity.set(false);
       connectError.set(null);
       surfaceReady.set(false);
     });
@@ -301,28 +345,63 @@ export function RoomSpaceStage(props: {
             closedReason = tr('Connection to room space closed.');
             break;
           }
-          if (frame.kind === 'connected') {
+          if (frame.kind === 'asset') {
+            assetAssembler.push({
+              path: frame.path,
+              data: frame.data,
+              chunkIndex: frame.chunkIndex,
+              chunkCount: frame.chunkCount,
+            });
+          } else if (frame.kind === 'connected') {
             mediaEnabled = frame.capabilities.includes('media');
+            const runtime: SpaceUiRuntime = frame.uiRuntime === 'webview' ? 'webview' : 'nsh';
+            const community = Boolean(frame.isCommunity);
+            let nextWebUrl: string | undefined;
+            let nextBridgeScript: string | undefined;
+            if (runtime === 'webview') {
+              const entry = frame.uiEntry || 'index.html';
+              const stagedAssets = assetAssembler.finalize();
+              assetAssembler.clear();
+              if (!Object.hasOwn(stagedAssets, entry) && frame.uiSource) {
+                stagedAssets[entry] = encodeBase64Bytes(new TextEncoder().encode(frame.uiSource));
+              }
+              if (registeredWebMountId) {
+                nativeHost.unregisterSpaceWebAssets(registeredWebMountId);
+              }
+              const mountId = nativeHost.registerSpaceWebAssets(spaceId, entry, stagedAssets);
+              registeredWebMountId = mountId;
+              nextWebUrl = buildSpaceWebUrl(mountId, entry);
+              nextBridgeScript = buildWebViewSpaceBridgeScript({
+                locale: untracked(currentLocale),
+                spaceId,
+                roomId,
+                runtime: 'webview',
+                isCommunity: community,
+              });
+            } else if (registeredWebMountId) {
+              nativeHost.unregisterSpaceWebAssets(registeredWebMountId);
+              registeredWebMountId = null;
+            }
             batch(() => {
               token.set(frame.token);
+              uiRuntime.set(runtime);
+              webUrl.set(nextWebUrl);
+              webBridgeScript.set(nextBridgeScript);
               uiSource.set(frame.uiSource);
               contentHash.set(frame.contentHash);
               isGuest.set(Boolean(frame.isGuest));
+              isCommunity.set(community);
               connectError.set(null);
             });
           } else if (frame.kind === 'message') {
             const type = (frame.payload as { type?: unknown } | null)?.type;
             if (type === 'media_event' || type === 'media_result') continue;
-            if (surfaceRef && surfaceReady()) {
-              surfaceRef.postMessage(frame.payload);
-            } else {
+            if (!deliverMessage(frame.payload)) {
               queuedMessages.push(frame.payload);
             }
           } else if (frame.kind === 'binary') {
             const bytes = decodeBase64Bytes(frame.data);
-            if (surfaceRef && surfaceReady()) {
-              surfaceRef.postBinary(bytes);
-            } else {
+            if (!deliverBinary(bytes)) {
               queuedBinaries.push(bytes);
             }
           } else if (frame.kind === 'error') {
@@ -353,6 +432,10 @@ export function RoomSpaceStage(props: {
 
     cleanup(() => {
       active = false;
+      if (registeredWebMountId) {
+        nativeHost.unregisterSpaceWebAssets(registeredWebMountId);
+        registeredWebMountId = null;
+      }
       disconnect();
     });
   });
@@ -403,7 +486,7 @@ export function RoomSpaceStage(props: {
       (payload as { type?: unknown }).type === 'action'
     ) {
       const requestId = (payload as { requestId?: unknown }).requestId;
-      surfaceRef?.postMessage({
+      deliverMessage({
         type: 'action_result',
         ...(typeof requestId === 'string' ? { requestId } : {}),
         ok: false,
@@ -529,12 +612,21 @@ export function RoomSpaceStage(props: {
           mediaScope={token() ?? undefined}
           title={props.title}
           trustBadge={isGuest() ? tr('Guest CAS') : tr('Host')}
+          communityBadge={isCommunity() ? tr('Community plugin') : undefined}
+          uiRuntime={uiRuntime()}
           source={uiSource() ?? ''}
+          webUrl={webUrl()}
+          webBridgeScript={webBridgeScript()}
           contentHash={contentHash()}
           surfaceRef={(node) => {
             surfaceRef = node;
             flushQueued();
           }}
+          webViewRef={(node) => {
+            webViewRef = node;
+            flushQueued();
+          }}
+          onLoadStart={() => surfaceReady.set(false)}
           onReady={() => {
             surfaceReady.set(true);
             flushQueued();

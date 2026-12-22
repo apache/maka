@@ -5386,6 +5386,10 @@ export type SettingsAuthenticationProviderOutput_UsageAuthentication =
   | 'provider'
   | 'access_key'
   | 'team_access_key';
+/**
+ * UI runtime hosting a Room Space's client surface.
+ */
+export type DeploymentManagerRoomSpacesOutput_RoomSpaceUiRuntime = 'nsh' | 'webview';
 export type DeploymentManagerRoomSpacesOutput_RoomSpaceCapability =
   | 'reliable'
   | 'datagram'
@@ -7605,6 +7609,14 @@ export interface ServiceMethods {
       };
       output:
         | {
+            kind: 'asset';
+            path: string;
+            sha256: string;
+            data: string;
+            chunkIndex?: number;
+            chunkCount?: number;
+          }
+        | {
             kind: 'connected';
             token: string;
             roomId: string;
@@ -7614,6 +7626,9 @@ export interface ServiceMethods {
             capabilities: string[];
             isGuest: boolean;
             mediaSocket?: string | null;
+            uiRuntime?: Runtime.RoomSpaceUiRuntime;
+            uiEntry?: string | null;
+            isCommunity?: boolean;
           }
         | {
             kind: 'message';
@@ -14248,6 +14263,7 @@ export interface DeploymentManagerRoomSpacesOutput_RoomSpaceSummary {
   id: string;
   displayName: string;
   description?: string;
+  uiRuntime?: DeploymentManagerRoomSpacesOutput_RoomSpaceUiRuntime;
   defaultCompanionSpaces?: string[];
   capabilities?: DeploymentManagerRoomSpacesOutput_RoomSpaceCapability[];
 }

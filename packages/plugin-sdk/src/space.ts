@@ -27,6 +27,8 @@ import type {
 
 export type MemberRole = 'seat' | 'audience';
 
+export type SpaceUiRuntime = 'nsh' | 'webview';
+
 export type SpaceSeatKind = 'human' | 'agent';
 
 export interface SpaceSeat {
@@ -108,6 +110,8 @@ export interface SpaceDefinition<
   View = unknown,
 > {
   id?: string;
+  uiRuntime?: SpaceUiRuntime;
+  uiEntry?: string;
   initialState(config: Config): State;
   projectForSeat(state: State, seat: SpaceSeat): SpaceProjection<View>;
   actions: Record<string, SpaceActionHandler<State, any>>;

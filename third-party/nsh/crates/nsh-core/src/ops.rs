@@ -301,6 +301,8 @@ events! {
     AuxClick = "onAuxClick": "A non-primary mouse button was pressed and released within the press slop without an existing action taking either transition, bubbling from the nearest live shared ancestor after `onMouseUp` (payload: [`EventPayload::AuxClick`]; desktops, the terminal and the web).",
     MediaSession = "onMediaSession" as "": "The user pressed a system media control (root only; payload: `action`, [`crate::media_session::ACTION`]).",
     Binary = "onBinary": "A `<PluginSurface>` posted a raw binary frame (payload: [`EventPayload::Binary`], delivered as `Uint8Array`).",
+    PointerLockChange = "onPointerLockChange": "Pointer lock state changed on this view (payload: `{ locked: boolean }`). Escape always releases pointer lock immediately.",
+    PointerDelta = "onPointerDelta": "Relative pointer motion while pointer lock is active on this view (payload: `{ deltaX: number, deltaY: number }`).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -3282,6 +3284,8 @@ pub enum Command {
     PluginMessage(crate::JsonValue),
     /// Send raw bytes to a `<PluginSurface>` via `SpaceBridge.onBinary` without JSON encoding.
     PluginBinary(Vec<u8>),
+    /// Request or release pointer lock on this view. Pressing Escape always releases pointer lock immediately.
+    SetPointerLock(bool),
     /// Give a web view's page input as the user's own (trusted events).
     SendInput(WebInput),
     /// Load a page in a web view with headers on its request.
@@ -4549,6 +4553,9 @@ pub enum Prop {
     /// popover). Unset, the views that take presses are stops.
     #[prop(js = "focusable")]
     Focusable(Option<bool>),
+    /// `pointerLock`: requests relative pointer lock on this view while `true`. Pressing Escape always releases lock immediately.
+    #[prop(js = "pointerLock", on = VIEW)]
+    PointerLock(bool),
     /// `captureKeys`: the hardware keys this view or a focused descendant
     /// consumes before native defaults run: `"none"`, `"all"`, or the
     /// canonical keystrokes (`"mod+k"`, `"shift+tab"`) it takes. Decided

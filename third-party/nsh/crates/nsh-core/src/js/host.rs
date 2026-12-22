@@ -1216,6 +1216,18 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "The plugin surface called `SpaceBridge.postBinary(bytes)`.",
     ),
     (
+        EventKind::PointerLockChange,
+        on::VIEW,
+        "(e: { locked: boolean }) => void",
+        "Pointer lock was acquired or released on this view. Pressing Escape always releases pointer lock immediately.",
+    ),
+    (
+        EventKind::PointerDelta,
+        on::VIEW,
+        "(e: { deltaX: number; deltaY: number }) => void",
+        "Relative mouse delta reported while pointer lock is active on this view.",
+    ),
+    (
         EventKind::NavigationStateChange,
         on::WEBVIEW,
         "(e: WebViewNavigation) => void",

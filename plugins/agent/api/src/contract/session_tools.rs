@@ -832,6 +832,10 @@ pub struct RoomSpaceConnectInput {
     pub space_id: String,
 }
 
+fn default_asset_chunk_count() -> u32 {
+    1
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(
     tag = "kind",
@@ -841,6 +845,15 @@ pub struct RoomSpaceConnectInput {
 )]
 #[schemars(rename = "AgentRoomSpaceConnectFrame")]
 pub enum RoomSpaceConnectFrame {
+    Asset {
+        path: String,
+        sha256: String,
+        data: String,
+        #[serde(default)]
+        chunk_index: u32,
+        #[serde(default = "default_asset_chunk_count")]
+        chunk_count: u32,
+    },
     Connected {
         token: String,
         room_id: String,
@@ -851,6 +864,15 @@ pub enum RoomSpaceConnectFrame {
         is_guest: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         media_socket: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "maka_plugin_core::package::RoomSpaceUiRuntime::is_nsh"
+        )]
+        ui_runtime: maka_plugin_core::package::RoomSpaceUiRuntime,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ui_entry: Option<String>,
+        #[serde(default)]
+        is_community: bool,
     },
     Message {
         payload: serde_json::Value,
