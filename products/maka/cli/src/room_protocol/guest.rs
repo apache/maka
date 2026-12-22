@@ -630,17 +630,24 @@ impl GuestRooms {
                         if link.client.is_v2() {
                             match link.client.refresh_routes(&id).await {
                                 Ok(routes) if !routes.relays.is_empty() => {
-                                    routes.validate_member(&link.local_peer)?;
-                                    self.guest
-                                        .update(
-                                            &id,
-                                            Change::Routes(serde_json::to_string(&routes)?),
-                                        )
-                                        .await?;
-                                    if Guest::link_needs_rebind(&link, &routes) {
-                                        self.subscriptions.lock().unwrap().remove(&id);
+                                    if link.routes.would_downgrade_to_loopback(&routes) {
+                                        log::warn!(
+                                            "Ignoring loopback-only refreshed routes for remote room membership {id}"
+                                        );
+                                        !endpoints_differ && !missing_grants
+                                    } else {
+                                        routes.validate_member(&link.local_peer)?;
+                                        self.guest
+                                            .update(
+                                                &id,
+                                                Change::Routes(serde_json::to_string(&routes)?),
+                                            )
+                                            .await?;
+                                        if Guest::link_needs_rebind(&link, &routes) {
+                                            self.subscriptions.lock().unwrap().remove(&id);
+                                        }
+                                        true
                                     }
-                                    true
                                 }
                                 Err(error) if error.is::<super::Denied>() => return Err(error),
                                 _ => false,
@@ -675,13 +682,14 @@ impl GuestRooms {
                         }
                         .await;
                         bootstrap_ep.close().await;
-                        let next_routes = match refreshed? {
-                            Some(routes) if !routes.relays.is_empty() => {
-                                routes.validate_member(&local_pub)?;
-                                routes
-                            }
-                            _ => pending_routes,
-                        };
+                        let next_routes = resolve_bootstrap_refreshed_routes(
+                            &id,
+                            &local_pub,
+                            &invite.routes,
+                            current_routes.as_ref(),
+                            pending_routes,
+                            refreshed?,
+                        )?;
                         self.guest
                             .update(&id, Change::Routes(serde_json::to_string(&next_routes)?))
                             .await?;
@@ -691,11 +699,12 @@ impl GuestRooms {
             }
             id
         } else {
-            let (local_pub, result) = if let Some((link, _inflight)) =
+            let (local_pub, existing_link_routes, result) = if let Some((link, _inflight)) =
                 self.guest.live_link_in_flight(&join.key_file).await
             {
                 (
                     link.local_peer,
+                    Some(link.routes.clone()),
                     link.client
                         .redeem(uri, &join.join_id, &join.human_display_name, join.agent)
                         .await,
@@ -707,6 +716,7 @@ impl GuestRooms {
                 {
                     (
                         link.local_peer,
+                        Some(link.routes.clone()),
                         link.client
                             .redeem(uri, &join.join_id, &join.human_display_name, join.agent)
                             .await,
@@ -734,7 +744,7 @@ impl GuestRooms {
                     // the durable RoomMember grant so iroh-relay never sees two overlapping
                     // registrations for the same guest identity.
                     bootstrap_ep.close().await;
-                    (local_pub, result)
+                    (local_pub, None, result)
                 }
             };
             let response = match result {
@@ -747,13 +757,13 @@ impl GuestRooms {
                     return Err(error);
                 }
             };
-            let routes_json = match response.routes {
-                Some(routes) => {
-                    routes.validate_member(&local_pub)?;
-                    Some(serde_json::to_string(&routes)?)
-                }
-                None => None,
-            };
+            let routes_json = resolve_redeem_routes_json(
+                &response.membership_id,
+                &local_pub,
+                &invite.routes,
+                existing_link_routes.as_ref(),
+                response.routes,
+            )?;
             self.guest
                 .update(
                     &response.membership_id,
@@ -1708,13 +1718,20 @@ impl Guest {
                             events.ack().await?;
                         }
                         RoomMemberEvent::Routes(next_routes) => {
-                            next_routes.validate_member(&link.local_peer)?;
-                            self.update(id, Change::Routes(serde_json::to_string(&next_routes)?))
-                                .await?;
-                            events.ack().await?;
-                            latest_routes = next_routes;
-                            if Self::link_needs_rebind(link, &latest_routes) {
-                                return Ok(FollowOutcome::Reconnect);
+                            if handle_incoming_member_routes(
+                                id,
+                                &link.routes,
+                                &link.local_peer,
+                                &next_routes,
+                                &mut events,
+                                |routes_json| self.update(id, Change::Routes(routes_json)),
+                            )
+                            .await?
+                            {
+                                latest_routes = next_routes;
+                                if Self::link_needs_rebind(link, &latest_routes) {
+                                    return Ok(FollowOutcome::Reconnect);
+                                }
                             }
                         }
                         RoomMemberEvent::Revoked => {
@@ -2063,6 +2080,97 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
     }
 }
 
+fn resolve_bootstrap_refreshed_routes(
+    membership_id: &str,
+    local_pub: &DevicePublicKey,
+    invite_routes: &RoomRoutes,
+    current_routes: Option<&RoomRoutes>,
+    pending_routes: RoomRoutes,
+    refreshed: Option<RoomRoutes>,
+) -> Result<RoomRoutes> {
+    match refreshed {
+        Some(routes) if !routes.relays.is_empty() => {
+            // Only runs after bootstrap_ep connected to and verified home.peer_id over
+            // invite_routes: allow explicit loopback invites to migrate away from a prior
+            // LAN/remote route, while still rejecting loopback responses to remote invites.
+            if invite_routes.would_downgrade_to_loopback(&routes) {
+                log::warn!(
+                    "Ignoring loopback-only refreshed routes for remote room membership {membership_id}"
+                );
+                if let Some(cur) = current_routes.filter(|cur| !cur.is_loopback_only()) {
+                    Ok(cur.clone())
+                } else if invite_routes.has_grants() {
+                    Err("Room host returned loopback-only routes for an authenticated relay".into())
+                } else {
+                    Ok(pending_routes)
+                }
+            } else {
+                routes.validate_member(local_pub)?;
+                Ok(routes)
+            }
+        }
+        _ => Ok(pending_routes),
+    }
+}
+
+fn resolve_redeem_routes_json(
+    membership_id: &str,
+    local_pub: &DevicePublicKey,
+    invite_routes: &RoomRoutes,
+    existing_link_routes: Option<&RoomRoutes>,
+    response_routes: Option<RoomRoutes>,
+) -> Result<Option<String>> {
+    match response_routes {
+        Some(routes) => {
+            let downgrades_invite = invite_routes.would_downgrade_to_loopback(&routes);
+            let downgrades_existing =
+                existing_link_routes.is_some_and(|cur| cur.would_downgrade_to_loopback(&routes));
+            if downgrades_invite || downgrades_existing {
+                log::warn!(
+                    "Ignoring loopback-only member routes from redeem for remote room membership {membership_id}"
+                );
+                if let Some(cur) = existing_link_routes.filter(|cur| !cur.is_loopback_only()) {
+                    Ok(Some(serde_json::to_string(cur)?))
+                } else if invite_routes.has_grants() {
+                    Err("Room host returned loopback-only routes for an authenticated relay".into())
+                } else {
+                    Ok(None)
+                }
+            } else {
+                routes.validate_member(local_pub)?;
+                Ok(Some(serde_json::to_string(&routes)?))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+async fn handle_incoming_member_routes<IO, F, Fut>(
+    membership_id: &str,
+    link_routes: &RoomRoutes,
+    local_peer: &DevicePublicKey,
+    next_routes: &RoomRoutes,
+    events: &mut Events<IO>,
+    persist: F,
+) -> Result<bool>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>>>,
+{
+    next_routes.validate_member(local_peer)?;
+    if link_routes.would_downgrade_to_loopback(next_routes) {
+        log::warn!(
+            "Ignoring loopback-only route update for remote room membership {membership_id}"
+        );
+        events.ack().await?;
+        return Ok(false);
+    }
+    persist(serde_json::to_string(next_routes)?).await?;
+    events.ack().await?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2183,5 +2291,273 @@ mod tests {
         assert_eq!(public_recovery_title(Some("Public Bot")), "Public Bot");
         assert_eq!(public_recovery_title(Some("  ")), "Agent");
         assert_eq!(public_recovery_title(None), "Agent");
+    }
+
+    fn routes_with(url: &str, grant: Option<String>) -> RoomRoutes {
+        RoomRoutes {
+            relays: vec![maka_remote_pairing::room_invite::RoomRelayRoute {
+                endpoint: RelayEndpoint {
+                    url: url.to_owned(),
+                    quic_port: None,
+                    cert_sha256: None,
+                },
+                relay_grant: grant,
+            }],
+            direct_addrs: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn incoming_loopback_route_update_is_acked_and_ignored_for_remote_link() {
+        let local_peer = DeviceIdentity::generate().unwrap().public_key();
+        let remote_routes = routes_with("https://relay.example.com/", None);
+        let loopback_routes = routes_with("http://127.0.0.1:3340/", None);
+
+        let (mut host_io, guest_io) = tokio::io::duplex(256);
+        let mut events = Events::from_io(guest_io, true);
+
+        let persisted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let persisted_writer = persisted.clone();
+        let recv_task = tokio::spawn(async move {
+            let event = events.next().await.unwrap();
+            let RoomMemberEvent::Routes(next_routes) = event else {
+                panic!("expected Routes event");
+            };
+            handle_incoming_member_routes(
+                "m-remote",
+                &remote_routes,
+                &local_peer,
+                &next_routes,
+                &mut events,
+                move |json| {
+                    persisted_writer.lock().unwrap().push(json);
+                    async { Ok(None) }
+                },
+            )
+            .await
+            .unwrap()
+        });
+
+        room_send(&mut host_io, &RoomMemberEvent::Routes(loopback_routes))
+            .await
+            .unwrap();
+        let () = room_recv_limited(&mut host_io, 16).await.unwrap();
+        let applied = recv_task.await.unwrap();
+        assert!(!applied);
+        assert!(persisted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn incoming_loopback_route_update_applies_for_local_loopback_link() {
+        let local_peer = DeviceIdentity::generate().unwrap().public_key();
+        let local_routes = routes_with("http://127.0.0.1:3340/", None);
+        let next_local_routes = routes_with("https://127.0.0.1:4443/", None);
+
+        let (mut host_io, guest_io) = tokio::io::duplex(256);
+        let mut events = Events::from_io(guest_io, true);
+
+        let persisted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let persisted_writer = persisted.clone();
+        let recv_task = tokio::spawn(async move {
+            let event = events.next().await.unwrap();
+            let RoomMemberEvent::Routes(next_routes) = event else {
+                panic!("expected Routes event");
+            };
+            handle_incoming_member_routes(
+                "m-local",
+                &local_routes,
+                &local_peer,
+                &next_routes,
+                &mut events,
+                move |json| {
+                    persisted_writer.lock().unwrap().push(json);
+                    async { Ok(None) }
+                },
+            )
+            .await
+            .unwrap()
+        });
+
+        room_send(
+            &mut host_io,
+            &RoomMemberEvent::Routes(next_local_routes.clone()),
+        )
+        .await
+        .unwrap();
+        let () = room_recv_limited(&mut host_io, 16).await.unwrap();
+        let applied = recv_task.await.unwrap();
+        assert!(applied);
+        assert_eq!(
+            persisted.lock().unwrap().as_slice(),
+            &[serde_json::to_string(&next_local_routes).unwrap()]
+        );
+    }
+
+    #[test]
+    fn bootstrap_and_redeem_guards_preserve_non_loopback_grants_on_loopback_response() {
+        let secret = maka_remote_pairing::RelaySecret::new("test-secret-0123456789abcdef").unwrap();
+        let local_peer = DeviceIdentity::generate().unwrap().public_key();
+        let exp = now_ms() / 1000 + 3600;
+        let invite_grant = secret
+            .mint_grant(maka_remote_pairing::RelayGrantScope::RoomInvite, None, exp)
+            .unwrap();
+        let member_grant = secret
+            .mint_grant(
+                maka_remote_pairing::RelayGrantScope::RoomMember,
+                Some(local_peer),
+                exp,
+            )
+            .unwrap();
+
+        let auth_invite = routes_with("https://relay.example.com/", Some(invite_grant));
+        let valid_member = routes_with("https://relay.example.com/", Some(member_grant));
+        let loopback = routes_with("http://127.0.0.1:3340/", None);
+
+        // Bootstrap refresh with valid existing remote member grants must preserve them,
+        // never clobbering with grant-less pending_routes.
+        let kept = resolve_bootstrap_refreshed_routes(
+            "m-1",
+            &local_peer,
+            &auth_invite,
+            Some(&valid_member),
+            auth_invite.stripped_grants(),
+            Some(loopback.clone()),
+        )
+        .unwrap();
+        assert_eq!(kept, valid_member);
+
+        // Bootstrap refresh for an authenticated invite when existing routes were already
+        // loopback must fail rather than persisting unusable stripped-grant pending_routes.
+        assert!(
+            resolve_bootstrap_refreshed_routes(
+                "m-2",
+                &local_peer,
+                &auth_invite,
+                Some(&loopback),
+                auth_invite.stripped_grants(),
+                Some(loopback.clone()),
+            )
+            .is_err()
+        );
+
+        // Sibling redeem over an existing remote link must preserve existing_link_routes
+        // instead of overwriting sibling memberships with loopback or stripped grants.
+        let redeem_json = resolve_redeem_routes_json(
+            "m-3",
+            &local_peer,
+            &auth_invite,
+            Some(&valid_member),
+            Some(loopback),
+        )
+        .unwrap();
+        assert_eq!(
+            redeem_json.as_deref(),
+            Some(serde_json::to_string(&valid_member).unwrap().as_str())
+        );
+    }
+
+    #[test]
+    fn bootstrap_refresh_allows_explicit_loopback_invite_migration_from_lan_route() {
+        let secret = maka_remote_pairing::RelaySecret::new("test-secret-0123456789abcdef").unwrap();
+        let local_peer = DeviceIdentity::generate().unwrap().public_key();
+        let exp = now_ms() / 1000 + 3600;
+        let lan_member_grant = secret
+            .mint_grant(
+                maka_remote_pairing::RelayGrantScope::RoomMember,
+                Some(local_peer),
+                exp,
+            )
+            .unwrap();
+        let loopback_invite_grant = secret
+            .mint_grant(maka_remote_pairing::RelayGrantScope::RoomInvite, None, exp)
+            .unwrap();
+        let loopback_member_grant = secret
+            .mint_grant(
+                maka_remote_pairing::RelayGrantScope::RoomMember,
+                Some(local_peer),
+                exp,
+            )
+            .unwrap();
+
+        let lan_current = routes_with("http://192.168.1.50:3340/", Some(lan_member_grant));
+        let loopback_invite = routes_with("http://127.0.0.1:3340/", Some(loopback_invite_grant));
+        let loopback_member = routes_with("http://127.0.0.1:3340/", Some(loopback_member_grant));
+
+        // When the user explicitly provides a loopback invite and bootstrap dial already
+        // connected to and verified the target Home, migration from LAN -> loopback succeeds.
+        let migrated = resolve_bootstrap_refreshed_routes(
+            "m-lan-to-loopback",
+            &local_peer,
+            &loopback_invite,
+            Some(&lan_current),
+            loopback_invite.stripped_grants(),
+            Some(loopback_member.clone()),
+        )
+        .unwrap();
+        assert_eq!(migrated, loopback_member);
+    }
+
+    #[test]
+    fn initial_redeem_rejects_loopback_routes_for_authenticated_invite() {
+        let secret = maka_remote_pairing::RelaySecret::new("test-secret-0123456789abcdef").unwrap();
+        let local_peer = DeviceIdentity::generate().unwrap().public_key();
+        let exp = now_ms() / 1000 + 3600;
+        let invite_grant = secret
+            .mint_grant(maka_remote_pairing::RelayGrantScope::RoomInvite, None, exp)
+            .unwrap();
+        let member_grant = secret
+            .mint_grant(
+                maka_remote_pairing::RelayGrantScope::RoomMember,
+                Some(local_peer),
+                exp,
+            )
+            .unwrap();
+
+        let auth_invite = routes_with("https://relay.example.com/", Some(invite_grant));
+        let open_remote_invite = routes_with("https://relay.example.com/", None);
+        let loopback_invite = routes_with("http://127.0.0.1:3340/", None);
+        let loopback_member = routes_with("http://127.0.0.1:3340/", Some(member_grant));
+        let loopback_plain = routes_with("http://127.0.0.1:3340/", None);
+
+        // First-time join over an authenticated relay (existing_link_routes = None) must fail
+        // rather than returning Ok(None) and activating grant-less pending_routes via COALESCE.
+        assert!(
+            resolve_redeem_routes_json(
+                "m-initial-auth",
+                &local_peer,
+                &auth_invite,
+                None,
+                Some(loopback_plain.clone()),
+            )
+            .is_err()
+        );
+
+        // First-time join over an open (grant-less) remote relay may still fall back to None
+        // so Change::Activate keeps the reachable open pending_routes.
+        assert_eq!(
+            resolve_redeem_routes_json(
+                "m-initial-open",
+                &local_peer,
+                &open_remote_invite,
+                None,
+                Some(loopback_plain),
+            )
+            .unwrap(),
+            None
+        );
+
+        // First-time join using an explicit loopback invite accepts validated loopback member routes.
+        assert_eq!(
+            resolve_redeem_routes_json(
+                "m-initial-loopback",
+                &local_peer,
+                &loopback_invite,
+                None,
+                Some(loopback_member.clone()),
+            )
+            .unwrap()
+            .as_deref(),
+            Some(serde_json::to_string(&loopback_member).unwrap().as_str())
+        );
     }
 }

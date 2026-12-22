@@ -1237,10 +1237,10 @@ async fn start_unmanaged(
     stop: &CancellationToken,
     public: &mut Public,
 ) -> (Directory, Option<String>) {
+    host.stop_remote_path(PathSource::ServerDefault);
     public.rooms.set_joined_server(None);
     public.rooms.set_server_relays(&[]);
     public.rooms.set_server_room_relays(None, false);
-    host.stop_remote_path(PathSource::ServerDefault);
     if let Err(error) = clear_server_peers(host, router).await {
         public.rooms.set_local_relay_secrets(&[]);
         host.remote_path_error(PathSource::ManualPublic, format!(
@@ -2022,11 +2022,8 @@ async fn sync_directory(
         }
     }
     drop(public);
-    rooms.set_joined_server(None);
-    rooms.set_server_relays(&[]);
-    rooms.set_server_room_relays(None, false);
-    host.clear_server_devices().await;
-    router.clear_hosts();
+    // Stop active peer transports before clearing server room relay mappings so live
+    // room v2 streams are never woken to broadcast an unmapped loopback relay URL.
     tokio::join!(
         async {
             for running in [transport, manual].into_iter().flatten() {
@@ -2041,6 +2038,11 @@ async fn sync_directory(
             }
         },
     );
+    rooms.set_joined_server(None);
+    rooms.set_server_relays(&[]);
+    rooms.set_server_room_relays(None, false);
+    host.clear_server_devices().await;
+    router.clear_hosts();
 }
 
 async fn roam_host_endpoint(
