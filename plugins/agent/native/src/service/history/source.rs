@@ -1023,20 +1023,8 @@ async fn scan_window(
                     }
                     skip_turn = None;
                     if let Some((_, members, extend)) = pending.take() {
-                        rows.extend(
-                            group(
-                                tree,
-                                members,
-                                reverse,
-                                extend,
-                                include_thinking,
-                                cache,
-                                stop,
-                            )
-                            .await?
-                            .into_iter()
-                            .map(WindowRow::Selected),
-                        );
+                        append_group(tree, members, reverse, extend, cache, stop, &mut rows)
+                            .await?;
                         if rows.len() >= limit {
                             return Ok(rows);
                         }
@@ -1143,20 +1131,8 @@ async fn scan_window(
                         skip_turn = None;
                         if pending.as_ref().is_some_and(|(turn, ..)| *turn != key) {
                             let (_, members, extend) = pending.take().expect("pending group");
-                            rows.extend(
-                                group(
-                                    tree,
-                                    members,
-                                    reverse,
-                                    extend,
-                                    include_thinking,
-                                    cache,
-                                    stop,
-                                )
-                                .await?
-                                .into_iter()
-                                .map(WindowRow::Selected),
-                            );
+                            append_group(tree, members, reverse, extend, cache, stop, &mut rows)
+                                .await?;
                             if rows.len() >= limit {
                                 return Ok(rows);
                             }
@@ -1170,20 +1146,8 @@ async fn scan_window(
                     }
                     skip_turn = None;
                     if let Some((_, members, extend)) = pending.take() {
-                        rows.extend(
-                            group(
-                                tree,
-                                members,
-                                reverse,
-                                extend,
-                                include_thinking,
-                                cache,
-                                stop,
-                            )
-                            .await?
-                            .into_iter()
-                            .map(WindowRow::Selected),
-                        );
+                        append_group(tree, members, reverse, extend, cache, stop, &mut rows)
+                            .await?;
                         if rows.len() >= limit {
                             return Ok(rows);
                         }
@@ -1221,20 +1185,7 @@ async fn scan_window(
         }
         if !full {
             if let Some((_, members, extend)) = pending.take() {
-                rows.extend(
-                    group(
-                        tree,
-                        members,
-                        reverse,
-                        extend,
-                        include_thinking,
-                        cache,
-                        stop,
-                    )
-                    .await?
-                    .into_iter()
-                    .map(WindowRow::Selected),
-                );
+                append_group(tree, members, reverse, extend, cache, stop, &mut rows).await?;
             }
             return Ok(rows);
         }
@@ -1280,15 +1231,15 @@ fn step(chunk: &wire::Chunk) -> bool {
     }
 }
 /// A scan that began inside a group also reads the group's rows behind its origin.
-async fn group(
+async fn append_group(
     tree: &SourceTree,
     mut members: Vec<Selected>,
     reverse: bool,
     extend: bool,
-    include_thinking: bool,
     cache: &mut Cache,
     stop: &tokio_util::sync::CancellationToken,
-) -> Result<Option<Selected>, String> {
+    rows: &mut Vec<WindowRow>,
+) -> Result<(), String> {
     if extend {
         let from = members[0].row.chunk.position.clone();
         if reverse && members[0].tool_superseded {
@@ -1298,7 +1249,7 @@ async fn group(
             tree,
             Some(from.clone()),
             !reverse,
-            include_thinking,
+            cache.include_thinking,
             usize::MAX,
             cache,
             None,
@@ -1342,7 +1293,10 @@ async fn group(
         }
         let _ = is_empty_thinking(member, stop).await?;
     }
-    Ok(summarize(members))
+    if let Some(row) = summarize(members) {
+        rows.push(WindowRow::Selected(row));
+    }
+    Ok(())
 }
 pub(super) fn thought_tail(body: &TextBody) -> Option<String> {
     const LAST_THOUGHT_TAIL_BYTES: usize = 3072;

@@ -9538,6 +9538,7 @@ export function Conversation(props: ConversationProps) {
                 />
               ) : (
                 <TrajectoryInspector
+                  senders={senders}
                   row={() => currentRow(selected.rowId)!}
                   rowId={selected.rowId}
                   timing={() => trajectoryData()?.toolTiming.get(selected.rowId)}

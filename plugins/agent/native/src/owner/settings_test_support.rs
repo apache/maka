@@ -264,13 +264,18 @@ pub(crate) struct Boundary {
     pub(crate) connection_id: String,
     pub(crate) deployment: Uuid,
     pub(crate) ws_path: String,
-    _mock: MockAiServer,
+    mock: MockAiServer,
     _temp: tempfile::TempDir,
 }
 
 impl Boundary {
     pub(crate) async fn open(mock: MockAiServer, bot: bool) -> Self {
         Self::open_with(mock, bot, "danger_full_access", None).await
+    }
+
+    pub(super) async fn shutdown(self) {
+        self.host.shutdown().await.expect("shutdown test host");
+        self.mock.shutdown().await;
     }
 
     pub(crate) async fn open_with_recall(mock: MockAiServer) -> Self {
@@ -475,7 +480,7 @@ impl Boundary {
             connection_id: connection.connection_id,
             deployment,
             ws_path: ws_dir.to_string_lossy().into_owned(),
-            _mock: mock,
+            mock,
             _temp: temp,
         }
     }
