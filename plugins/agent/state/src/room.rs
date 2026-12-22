@@ -920,13 +920,19 @@ impl Statement for RemoveMembersStatement {
         }
         let changed = !removed.is_empty();
         Ok(Prepared {
-            value: removed,
             changed,
             notification: if changed {
-                Notification::METADATA.with_sessions([self.session.clone()])
+                Notification::METADATA
+                    .with_sessions([self.session.clone()])
+                    .with_sessions(
+                        removed
+                            .iter()
+                            .filter_map(|m| m.strip_prefix("guest_human_").map(core::member_route)),
+                    )
             } else {
                 Notification::NONE
             },
+            value: removed,
         })
     }
 

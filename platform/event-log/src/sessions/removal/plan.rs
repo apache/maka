@@ -135,7 +135,7 @@ impl EventLog {
                 tx.commit().map_err(StoreError::CommitUnknown)?;
                 commits
                     .for_sessions(plan.remove.iter().chain(&plan.archive).map(String::as_str))
-                    .metadata();
+                    .sessions_deactivated();
                 Ok(Some(RemoveFamilyResult::Accepted(plan)))
             })
             .await

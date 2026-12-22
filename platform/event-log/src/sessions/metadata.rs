@@ -263,7 +263,11 @@ impl EventLog {
                 let (outcome, changed) = apply_archived(&tx, &id, expected, archived, now)?;
                 if changed {
                     tx.commit().map_err(StoreError::CommitUnknown)?;
-                    commits.metadata();
+                    if archived {
+                        commits.sessions_deactivated();
+                    } else {
+                        commits.metadata();
+                    }
                 }
                 Ok(outcome)
             })

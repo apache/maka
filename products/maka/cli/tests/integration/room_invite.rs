@@ -17,6 +17,8 @@
  * under the License.
  */
 
+mod v3;
+
 use crate::{host_support::Sandbox, peer_access::open_stored_host};
 use maka_agent_facts::{
     artifact::{Artifact, ArtifactKind, ArtifactSource, content_digest, upload_artifact_id},

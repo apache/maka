@@ -89,17 +89,16 @@ impl RoomListener {
         transport: HostPeerTransport,
         share_gate: Option<Arc<maka_cli::model_share::TransportExecutionGate>>,
     ) -> Result<HostPeerTransport, HostError> {
-        let rooms_v2 = self.rooms.clone();
-        let rooms_v1 = self.rooms.clone();
-        let transport = transport
-            .with_alpn(maka_remote_transport::ROOM_ALPN_V2, move |connection| {
-                let rooms = rooms_v2.clone();
-                async move { rooms.home()?.serve(connection).await }
-            })?
-            .with_alpn(maka_remote_transport::ROOM_ALPN, move |connection| {
-                let rooms = rooms_v1.clone();
-                async move { rooms.home()?.serve(connection).await }
-            })?;
+        let transport = maka_cli::room_protocol::ROOM_ALPNS.into_iter().try_fold(
+            transport,
+            |transport, alpn| {
+                let rooms = self.rooms.clone();
+                transport.with_alpn(alpn, move |connection| {
+                    let rooms = rooms.clone();
+                    async move { rooms.home()?.serve(connection).await }
+                })
+            },
+        )?;
         match (&self.model_shares, share_gate) {
             (Some(shares), Some(gate)) => shares.attach_with_gate(transport, gate),
             (Some(shares), None) => shares.attach(transport),

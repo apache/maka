@@ -36,6 +36,7 @@ use maka_agent_state::room::{
     invite::validate_display_name,
 };
 use maka_remote_pairing::{DeviceIdentity, DevicePublicKey};
+use maka_remote_transport::mux::RoomMux;
 use std::result::Result as StdResult;
 use std::sync::{
     OnceLock, RwLock, Weak,
@@ -211,6 +212,7 @@ async fn pump_room_watch<R, P, F>(
 }
 
 struct Link {
+    mux: tokio::sync::Mutex<Option<RoomMux>>,
     routes: RoomRoutes,
     local_peer: DevicePublicKey,
     endpoint: PeerEndpoint,
@@ -277,6 +279,7 @@ impl Drop for RoomJoinGuard {
 }
 
 struct Guest {
+    plugins: plugins::Plugins,
     receiver: Arc<RwLock<Option<RoomReceiver>>>,
     host: OnceLock<Weak<Host>>,
     grants: RoomGrantSource,
@@ -308,6 +311,7 @@ impl Guest {
             .ok_or("Room Host unavailable")?;
         let receiver = self.receiver()?;
         Ok(RoomHome {
+            plugins: self.plugins.clone(),
             host,
             owner: receiver.run_owner()?,
             data: self.data.clone(),
@@ -327,6 +331,7 @@ impl GuestRooms {
     pub fn new(data: DataWriter, root: PathBuf) -> Self {
         Self {
             guest: Arc::new(Guest {
+                plugins: Default::default(),
                 receiver: Default::default(),
                 host: Default::default(),
                 grants: RoomGrantSource::default(),
@@ -355,28 +360,19 @@ impl GuestRooms {
 
     pub fn set_direct_listener(&self, listener: &Arc<crate::direct_listener::DirectAlpnListener>) {
         let _ = self.guest.direct_listener.set(Arc::downgrade(listener));
-        let guest_v2 = Arc::downgrade(&self.guest);
-        let guest_v1 = Arc::downgrade(&self.guest);
-        listener.register(maka_remote_transport::ROOM_ALPN_V2, move |conn| {
-            let guest_weak = guest_v2.clone();
-            async move {
-                let Some(guest) = guest_weak.upgrade() else {
-                    conn.close(0u32.into(), b"shutting down");
-                    return Ok(());
-                };
-                guest.home()?.serve(conn).await
-            }
-        });
-        listener.register(maka_remote_transport::ROOM_ALPN, move |conn| {
-            let guest_weak = guest_v1.clone();
-            async move {
-                let Some(guest) = guest_weak.upgrade() else {
-                    conn.close(0u32.into(), b"shutting down");
-                    return Ok(());
-                };
-                guest.home()?.serve(conn).await
-            }
-        });
+        for alpn in ROOM_ALPNS {
+            let guest = Arc::downgrade(&self.guest);
+            listener.register(alpn, move |conn| {
+                let guest = guest.clone();
+                async move {
+                    let Some(guest) = guest.upgrade() else {
+                        conn.close(0u32.into(), b"shutting down");
+                        return Ok(());
+                    };
+                    guest.home()?.serve(conn).await
+                }
+            });
+        }
     }
 
     pub fn set_local_relay_secrets(&self, relays: &[Relay]) {
@@ -801,6 +797,24 @@ impl GuestRooms {
         Ok((client, guard))
     }
 
+    pub async fn plugins(&self, id: &str) -> Result<PluginClient> {
+        let (link, _) = self.active_link(id).await?;
+        let mut cached = link.mux.lock().await;
+        let mux = match cached.as_ref() {
+            Some(mux) if !mux.is_closed() => mux.clone(),
+            _ => {
+                let peer = link.client.0.remote_id().to_string();
+                let mux = RoomMux::connect(&link.endpoint, &peer, &link.routes).await?;
+                cached.insert(mux).clone()
+            }
+        };
+        drop(cached);
+        Ok(PluginClient {
+            mux,
+            cache: self.guest.root.join("room-client-cas"),
+        })
+    }
+
     pub async fn connection(&self, id: &str) -> Result<RoomClient> {
         Ok(self.active_link(id).await?.1)
     }
@@ -1144,6 +1158,7 @@ impl Guest {
         };
         let client = RoomClient(connection);
         let link = Arc::new(Link {
+            mux: Default::default(),
             routes,
             local_peer,
             endpoint,

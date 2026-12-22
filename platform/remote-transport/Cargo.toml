@@ -35,6 +35,7 @@ relay-server = [
 ]
 
 [dependencies]
+log = "0.4.35"
 flate2 = { version = "1.1.11", optional = true }
 futures-util.workspace = true
 axum = { version = "=0.8.9", default-features = false, features = ["json"], optional = true }
@@ -54,6 +55,9 @@ iroh = { version = "=1.6.0", default-features = false, features = ["tls-aws-lc-r
 iroh-relay = { version = "=1.6.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier"] }
 maka-host-runtime = { workspace = true, optional = true }
 maka-remote-pairing.workspace = true
+maka-room-runtime.workspace = true
+bytes = "1.12.2"
+async-channel = "2.5.0"
 n0-error = "1.0.3"
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"], optional = true }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
@@ -75,7 +79,6 @@ x509-parser = { version = "0.18.1", default-features = false }
 iroh = { version = "=1.6.0", default-features = false, features = ["fast-apple-datapath"] }
 
 [dev-dependencies]
-log = "0.4.35"
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 maka-event-log.workspace = true
 maka-packages.workspace = true
