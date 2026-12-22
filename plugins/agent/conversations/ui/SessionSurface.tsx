@@ -3135,6 +3135,14 @@ export function createConversationUi(
   const navigationFleet = signal<WorkspaceBrowserProps['fleet']>(undefined);
   const effectiveFleet = () =>
     navigationFleet() ?? (shell()?.fleet as WorkspaceBrowserProps['fleet']);
+  if (!side)
+    effect(() => {
+      const owner = handle();
+      if (!owner) return;
+      const anchor = effectiveFleet()?.recall?.takeAnchor(host.rootId, owner.sessionId);
+      if (anchor)
+        untracked(() => void owner.reveal(anchor, () => alive && handle() === owner).catch(report));
+    });
   const rawBotOpenChoices = computed<readonly BotOpenChoiceLike[]>(() => {
     const fromHead = notificationBotHead()?.openChoices;
     return fromHead ?? effectiveFleet()?.catalog.botStates().get(host.rootId)?.openChoices ?? [];
@@ -3261,12 +3269,12 @@ export function createConversationUi(
     if (!alive || selected() !== origin) return false;
     if (instance !== null && overlay()?.instance !== instance) return false;
     const opened = await switchSession(
-      target.sessionId,
+      target.ref.sessionId,
       { sessionId: origin, instance },
       target.anchor,
       { preempt: true },
     );
-    if (!opened || !alive || selected() !== target.sessionId) return false;
+    if (!opened || !alive || selected() !== target.ref.sessionId) return false;
     closeAutomations();
     if (!target.anchor) handle()?.jumpLatest(null);
     browserFocus.set(false);
@@ -3518,9 +3526,9 @@ export function createConversationUi(
       if (shell() && !reloading()) open({ kind: 'settings', sessionId });
     },
     search: () => {
-      void ensureLocalSurface().then((ready) => {
-        if (ready && alive) invokeCommand({ id: 'sessions', sessionId: selected() });
-      });
+      const recall = effectiveFleet()?.recall;
+      if (recall) recall.search();
+      else invokeOwn('sessions');
     },
     canOpenBeside: () => !!shell()?.openBeside,
     beside: () => shell()?.besideSessionIds?.() ?? [],
@@ -3735,6 +3743,7 @@ export function createConversationUi(
   };
   let leaveGeneration = 0;
   const sessionHandle: ConversationSessionHandle = {
+    searchConversations: () => invokeOwn('sessions'),
     title: () =>
       automationsOpen()
         ? tr('Automations')
@@ -5159,9 +5168,14 @@ export function createConversationUi(
                 if (current.kind === 'search')
                   return (
                     <RecallSearch
+                      fleet={effectiveFleet()}
                       origin={current.sessionId}
                       within={current.within}
-                      open={(origin, target) => openRecalled(current.instance, origin, target)}
+                      open={(origin, target) =>
+                        target.ref.rootId === host.rootId
+                          ? openRecalled(current.instance, origin, target)
+                          : effectiveFleet()!.recall!.open(target.ref, target.anchor)
+                      }
                       onImport={() => {
                         closeOverlay(current.instance);
                         open({

@@ -29,16 +29,17 @@ import {
   Text,
   View,
 } from 'nsh';
-import { Input } from 'nsh/base';
+import { Input, Select } from 'nsh/base';
 import type { InputRef, ListRef } from 'nsh';
 import { keymap } from 'nsh';
 import type {
   AgentRecallPage,
   AgentRecallPassage,
-  AgentSession,
   HistoryRowAddress,
   RecallQuery,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import type { WorkspaceBrowserFleet } from './ComputerFilterPopover';
+import { recallDestination, type RecallResult as Result } from './sidebarMultiComputer';
 import { useHost } from './host';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -53,6 +54,9 @@ import {
   compact,
   controlHoverStyle,
   controlStyle,
+  floatingStyle,
+  menuRowStyle,
+  stateLayer,
   inputBorderRadius,
   layered,
   lineWidth,
@@ -64,11 +68,9 @@ import {
 } from './ui';
 
 export type RecallAnchor = { messageId: string; position: HistoryRowAddress; through: number };
-export type RecallTarget = {
-  sessionId: string;
-  anchor?: RecallAnchor;
-};
+export type RecallTarget = ReturnType<typeof recallDestination>;
 type Request = {
+  rootId: string;
   id: number;
   terms: RecallQuery['terms'];
   /** The one conversation searched, or null for all of them. */
@@ -84,9 +86,6 @@ type SearchState =
   | { kind: 'loading'; request: Request }
   | { kind: 'failed'; request: Request; error: UiText }
   | ({ kind: 'ready' } & Answer);
-type Result =
-  | { kind: 'title'; session: AgentSession }
-  | { kind: 'passage'; passage: AgentRecallPassage };
 type Row =
   | {
       id: string;
@@ -116,6 +115,8 @@ function excerptRuns(passage: AgentRecallPassage) {
 }
 
 export function RecallSearch(props: {
+  fleet?: WorkspaceBrowserFleet;
+  initialRootId?: string;
   origin: string | null;
   /** Start in the origin conversation only; the dialog can widen the search. */
   within?: boolean;
@@ -125,6 +126,21 @@ export function RecallSearch(props: {
 }) {
   const host = useHost();
   const origin = props.origin;
+  const fleet = props.fleet;
+  const rootId = signal(props.initialRootId ?? host.rootId);
+  const computers = computed(
+    () =>
+      fleet
+        ?.roots()
+        .filter(
+          (root) =>
+            root.rootId === rootId() || (root.connected && root.endpoints.includes('agent')),
+        )
+        .map((root) => ({
+          value: root.rootId,
+          title: root.rootId === fleet.localRootId ? tr('This computer') : root.name,
+        })) ?? [],
+  );
   const query = signal('');
   const within = signal(props.within === true && origin !== null);
   const state = signal<SearchState>({ kind: 'empty' });
@@ -197,10 +213,13 @@ export function RecallSearch(props: {
     if (request.reading || request.closing) return;
     request.reading = true;
     try {
-      request.stream ??= await host.subscribe('agent', 'recall', {
-        terms: request.terms,
-        session_id: request.sessionId,
-      });
+      const input = { terms: request.terms, session_id: request.sessionId };
+      if (!request.stream) {
+        const source =
+          request.rootId === host.rootId ? host : await fleet!.recall!.resolveHost(request.rootId);
+        if (!alive || wanted !== request) return;
+        request.stream = await source.subscribe('agent', 'recall', input);
+      }
       if (!alive || wanted !== request) return;
       const page = await request.stream.next();
       if (!alive || wanted !== request) return;
@@ -237,17 +256,26 @@ export function RecallSearch(props: {
     const current = answer();
     if (current && wanted === current.request) void read(current.request);
   };
-  const search = (text: string, retry = false) => {
+  const search = (text: string, immediate = false) => {
     if (!alive || opening()) return;
     const [first, ...rest] = text.trim().split(/\s+/);
     const terms: RecallQuery['terms'] | null = first ? [first, ...rest] : null;
     const sessionId = within() ? origin : null;
-    const signature = JSON.stringify([terms, sessionId]);
+    const signature = JSON.stringify([rootId(), terms, sessionId]);
     query.set(text);
-    if (!retry && signature === wanted?.signature) return;
+    if (!immediate && signature === wanted?.signature) return;
     cancel();
     wanted = terms
-      ? { id: ++sequence, terms, sessionId, signature, stream: null, closing: null, reading: false }
+      ? {
+          id: ++sequence,
+          rootId: rootId(),
+          terms,
+          sessionId,
+          signature,
+          stream: null,
+          closing: null,
+          reading: false,
+        }
       : null;
     batch(() => {
       state.set(wanted ? { kind: 'loading', request: wanted } : { kind: 'empty' });
@@ -261,7 +289,7 @@ export function RecallSearch(props: {
           timer = undefined;
           if (alive && wanted === request) void read(request);
         },
-        retry ? 0 : SEARCH_PAUSE_MS,
+        immediate ? 0 : SEARCH_PAUSE_MS,
       );
     }
   };
@@ -289,17 +317,7 @@ export function RecallSearch(props: {
       return;
     const result = results()[selection.index];
     if (!result) return;
-    const target: RecallTarget =
-      result.kind === 'title'
-        ? { sessionId: result.session.id }
-        : {
-            sessionId: result.passage.session.id,
-            anchor: {
-              messageId: result.passage.anchorMessageId,
-              position: result.passage.anchorPosition,
-              through: result.passage.through,
-            },
-          };
+    const target = recallDestination(current.request.rootId, result);
     batch(() => {
       selected.set(selection.index);
       opening.set(true);
@@ -336,8 +354,54 @@ export function RecallSearch(props: {
   };
   return (
     <ModalDialog size="form" launcher onCancel={close} style={{ maxWidth: 640, flex: 1, gap: 12 }}>
+      <If when={Boolean(fleet?.recall) && (computers().length > 1 || rootId() !== host.rootId)}>
+        <Select
+          accessibilityLabel={tr('Computers')}
+          value={rootId()}
+          items={computers()}
+          style={{ alignSelf: 'flex-start', maxWidth: '100%' }}
+          offset={4}
+          popupStyle={{ ...floatingStyle(), minWidth: 220, maxHeight: 280, padding: 4 }}
+          trigger={
+            <View
+              style={{ ...menuRowStyle(), backgroundColor: C.cardRaised }}
+              hoverStyle={controlHoverStyle()}
+              focusVisibleStyle={quietFocusStyle()}
+            >
+              <Icon
+                name={rootId() === fleet?.localRootId ? 'app' : 'globe'}
+                color={C.muted}
+                size={14}
+              />
+              <Text style={{ ...captionTextStyle, color: C.text, flexShrink: 1, numberOfLines: 1 }}>
+                {computers().find((item) => item.value === rootId())?.title ?? tr('Offline')}
+              </Text>
+              <Icon name="down" color={C.muted} size={14} />
+            </View>
+          }
+          itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
+          renderItem={(item) => (
+            <View style={menuRowStyle()}>
+              <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{item.title}</Text>
+              <If when={item.value === rootId()}>
+                <Icon name="check" color={C.accentText} size={14} />
+              </If>
+            </View>
+          )}
+          disabled={opening()}
+          onChange={({ value }) => {
+            if (value === null || value === rootId() || opening()) return;
+            batch(() => {
+              rootId.set(value);
+              within.set(false);
+              search(query(), true);
+            });
+            input?.focus();
+          }}
+        />
+      </If>
       <If
-        when={origin !== null}
+        when={origin !== null && rootId() === host.rootId}
         else={
           <Text style={{ ...captionTextStyle, color: C.muted }}>
             {tr('Search every conversation you can read, including archived conversations.')}
@@ -572,7 +636,10 @@ export function RecallSearch(props: {
       </If>
       <If
         when={
-          Boolean(props.onImport) && !within() && (state().kind === 'empty' || rows().length === 0)
+          Boolean(props.onImport) &&
+          rootId() === host.rootId &&
+          !within() &&
+          (state().kind === 'empty' || rows().length === 0)
         }
       >
         <View
