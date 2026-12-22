@@ -136,7 +136,7 @@ impl ServiceOwner {
         serde_json::json!({"kind":kind,"owner":self})
     }
 }
-const SETTINGS_METHODS: [&str; 12] = [
+const SETTINGS_METHODS: [&str; 18] = [
     "create",
     "update",
     "remove",
@@ -149,6 +149,12 @@ const SETTINGS_METHODS: [&str; 12] = [
     "updateNetwork",
     "channelSave",
     "storageCleanup",
+    "createModelShareInvite",
+    "reissueModelShareInvite",
+    "updateModelShare",
+    "revokeModelShare",
+    "connectModelShare",
+    "removeModelShareSource",
 ];
 fn settings_route(endpoint: &str, method: &str) -> bool {
     (endpoint == "settings" && SETTINGS_METHODS.contains(&method))
@@ -1007,6 +1013,23 @@ impl Client {
                     return Err("settings mutation does not accept resources".into());
                 }
                 _ => return Err(format!("settings {label} credential action is invalid")),
+            }
+        } else if endpoint == "settings" && method == "connectModelShare" {
+            if resources.len() != 1
+                || !resources.get("ticket").is_some_and(|ticket| {
+                    let bytes = ticket.bytes();
+                    ticket.resource_type() == text_resource_type()
+                        && ticket.encoding() == ResourceEncoding::Utf8
+                        && bytes > 0
+                        && ticket.read(0..bytes).is_ok_and(|value| {
+                            value.len() == bytes && std::str::from_utf8(&value).is_ok()
+                        })
+                })
+            {
+                return Err(
+                    "settings model share connect requires one nonempty UTF-8 ticket resource"
+                        .into(),
+                );
             }
         } else if endpoint == "decisions_api" && method == "credential" {
             match input.get("change").and_then(Value::as_str) {
@@ -2768,6 +2791,208 @@ mod tests {
             *sessions,
             vec![root_session, root_session, root_session, ui_session]
         );
+    }
+
+    #[tokio::test]
+    async fn settings_mutation_model_share_validates_ticket_attachment_and_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = dir.path().join("host.sock");
+        let mut listener = LocalListener::bind(&socket).unwrap();
+        let epoch = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        let deployment = Uuid::new_v4();
+        let provider: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let consumer: InstanceId = serde_json::from_value(json!([Uuid::new_v4()])).unwrap();
+        let source = DeploymentRef {
+            state_domain: "2".repeat(64),
+            deployment,
+            revision: 1,
+        };
+        let settings_contract: maka_plugin_core::contract::Contract =
+            serde_json::from_value(json!({
+                "name": "maka.settings.Settings",
+                "version": 1,
+                "transport": "remote",
+                "interface": {
+                    "kind": "service",
+                    "methods": {
+                        "createModelShareInvite": {
+                            "mode": "mutation",
+                            "input": { "type": "object" },
+                            "output": { "type": "object" },
+                            "progress": { "type": "object" },
+                            "resources": {}
+                        },
+                        "reissueModelShareInvite": {
+                            "mode": "mutation",
+                            "input": { "type": "object" },
+                            "output": { "type": "object" },
+                            "progress": { "type": "object" },
+                            "resources": {}
+                        },
+                        "updateModelShare": {
+                            "mode": "mutation",
+                            "input": { "type": "object" },
+                            "output": { "type": "object" },
+                            "resources": {}
+                        },
+                        "revokeModelShare": {
+                            "mode": "mutation",
+                            "input": { "type": "object" },
+                            "output": { "type": "object" },
+                            "resources": {}
+                        },
+                        "connectModelShare": {
+                            "mode": "mutation",
+                            "input": { "type": "object" },
+                            "output": { "type": "object" },
+                            "resources": {
+                                "ticket": {
+                                    "type": { "name": "maka.text.utf8", "version": 1 },
+                                    "optional": false
+                                }
+                            }
+                        },
+                        "removeModelShareSource": {
+                            "mode": "mutation",
+                            "input": { "type": "object" },
+                            "output": { "type": "object" },
+                            "resources": {}
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+        let catalogue: Catalogue = serde_json::from_value(json!({
+            "endpoints": {
+                "receipts": {
+                    "provider": provider,
+                    "export": "Receipts",
+                    "contract": receipt_reader_contract(),
+                    "registration_epoch": Uuid::new_v4(),
+                },
+                "settings": {
+                    "provider": provider,
+                    "export": "Settings",
+                    "contract": settings_contract,
+                    "registration_epoch": Uuid::new_v4(),
+                }
+            }
+        }))
+        .unwrap();
+        let connected = Connected {
+            version: VERSION,
+            update_supported: false,
+            epoch,
+            session,
+            source: source.clone(),
+            consumers: BTreeMap::from([
+                ("receipts".into(), consumer.clone()),
+                ("settings".into(), consumer),
+            ]),
+            catalogue,
+            ui: None,
+        };
+        let server = tokio::spawn(async move {
+            let mut anchor = wire::Reader::new(listener.accept().await.unwrap());
+            let opening: Opening = anchor.read().await.unwrap();
+            assert!(matches!(opening.request, Request::Connect));
+            wire::write(&mut anchor.inner, &Response::Connected(connected))
+                .await
+                .unwrap();
+            for _ in 0..6 {
+                let mut call_conn = wire::Reader::new(listener.accept().await.unwrap());
+                let call_open: Opening = call_conn.read().await.unwrap();
+                assert!(matches!(call_open.request, Request::Call { session: s } if s == session));
+                wire::write(&mut call_conn.inner, &Response::Accepted)
+                    .await
+                    .unwrap();
+            }
+            drop(anchor);
+        });
+
+        let host_client = HostClient::connect(&socket, Some(epoch)).await.unwrap();
+        let journal = Journal::open(&dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let client = Client::new(host_client, journal, "receipts".into()).unwrap();
+
+        let ticket_attachment = |value: &str| {
+            Attachments::from([(
+                "ticket".into(),
+                Arc::new(Utf8Secret(value.to_owned())) as Arc<dyn ReadResource>,
+            )])
+        };
+
+        // connectModelShare rejects missing ticket, empty ticket, or wrong slot name.
+        for bad in [
+            Attachments::new(),
+            ticket_attachment(""),
+            channel_save_secret("maka://model/wrong-slot"),
+        ] {
+            assert!(
+                client
+                    .settings_mutation(
+                        Uuid::new_v4(),
+                        "settings",
+                        "connectModelShare",
+                        json!({}),
+                        bad,
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Non-ticket model share mutations reject stray attachments.
+        for method in [
+            "createModelShareInvite",
+            "reissueModelShareInvite",
+            "updateModelShare",
+            "revokeModelShare",
+            "removeModelShareSource",
+        ] {
+            assert!(
+                client
+                    .settings_mutation(
+                        Uuid::new_v4(),
+                        "settings",
+                        method,
+                        json!({}),
+                        ticket_attachment("maka://model/unexpected"),
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Valid calls open cleanly on all 6 model share mutations.
+        for (method, resources) in [
+            ("createModelShareInvite", Attachments::new()),
+            ("reissueModelShareInvite", Attachments::new()),
+            ("updateModelShare", Attachments::new()),
+            ("revokeModelShare", Attachments::new()),
+            (
+                "connectModelShare",
+                ticket_attachment("maka://model/valid-ticket"),
+            ),
+            ("removeModelShareSource", Attachments::new()),
+        ] {
+            let op_id = Uuid::new_v4();
+            let mutation = client
+                .settings_mutation(op_id, "settings", method, json!({}), resources)
+                .await
+                .unwrap_or_else(|err| panic!("valid {method} must open cleanly: {err}"));
+            drop(mutation);
+            client.abandon_unprepared(op_id).await.unwrap();
+        }
+
+        server.await.unwrap();
     }
 
     fn read_and_subscribe_catalogue() -> (

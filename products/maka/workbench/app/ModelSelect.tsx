@@ -590,7 +590,9 @@ function ModelMenu(props: {
                   <Button
                     accessibilityLabel={tr('Use {model} · {connection}', {
                       model: choice().label,
-                      connection: choice().sourceName,
+                      connection: choice().hostName
+                        ? `${choice().hostName} · ${choice().sourceName}`
+                        : choice().sourceName,
                     })}
                     disabled={pending()}
                     selected={checked()}
