@@ -19,7 +19,9 @@
 
 pub(super) mod quick_look;
 
-use super::{Loaded, MediaBlob, Selection, Source, StagedFile, check_size, error, exported_video};
+use super::{
+    Loaded, MediaBlob, Selection, Source, StagedFile, UploadFile, check_size, error, exported_video,
+};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use nsh_core::{element::JsError, geometry::DevicePixels, picker::PickRequest};
@@ -481,7 +483,7 @@ fn thumbnail(asset: &AVAsset) -> Result<String, JsError> {
     ))
 }
 
-pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<MediaBlob, JsError> {
+pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<UploadFile, JsError> {
     let file = StagedFile::new("clip.mp4")?;
     let (tx, rx) = mpsc::channel();
     // SAFETY: immutable local asset, fresh output URL, and a copied Send completion.
@@ -526,9 +528,7 @@ pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<MediaBlob
         }
         Ok(())
     })?;
-    let mut movie = exported_video(&file.path)?;
-    movie.data = super::retain_media(movie.data)?;
-    Ok(movie)
+    exported_video(file)
 }
 
 pub(super) async fn share(file: Arc<StagedFile>) -> Result<(), JsError> {

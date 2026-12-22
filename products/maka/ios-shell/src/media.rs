@@ -17,13 +17,12 @@
  * under the License.
  */
 
-#[cfg(any(target_os = "ios", test))]
 use crate::attachments::MAX_BYTES;
-#[cfg(target_os = "ios")]
-use nsh_core::element::blocking;
 use nsh_core::{
     ImageData,
-    element::{Instance, JsError, JsHost, JsOwned, Later, PropError, Ret, TsTypes},
+    element::{
+        ClassDef, Instance, JsError, JsHost, JsOwned, Later, PropError, Ret, TsTypes, blocking,
+    },
 };
 use serde_json::Value;
 use std::{
@@ -43,14 +42,12 @@ fn error(message: impl ToString) -> JsError {
     JsError::Error(message.to_string())
 }
 
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
-struct StagedFile {
+pub(crate) struct StagedFile {
     _directory: TempDir,
     path: PathBuf,
 }
 
 impl StagedFile {
-    #[cfg(any(target_os = "ios", test))]
     fn new(name: &str) -> Result<Self, JsError> {
         if Path::new(name).file_name().and_then(|s| s.to_str()) != Some(name)
             || name.contains(['\\', ':'])
@@ -232,21 +229,226 @@ fn check_size(size: u64) -> Result<(), JsError> {
     }
 }
 
+#[nsh_core::element::class]
+pub(crate) struct UploadFile {
+    file: Arc<StagedFile>,
+    name: String,
+    mime: &'static str,
+    size: usize,
+    preview: CancellationToken,
+}
+
+impl Drop for UploadFile {
+    fn drop(&mut self) {
+        self.preview.cancel();
+    }
+}
+
+#[nsh_core::element::class]
+impl UploadFile {
+    #[getter]
+    pub fn name(&self) -> String {
+        self.name.clone()
+    }
+    #[getter]
+    pub fn mime(&self) -> String {
+        self.mime.to_owned()
+    }
+    #[getter]
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    pub fn present(&self) -> Later<()> {
+        #[cfg(target_os = "ios")]
+        let (file, cancel, preview) = (
+            self.file.clone(),
+            self.preview.clone(),
+            self.mime.starts_with("video/")
+                || matches!(
+                    self.mime,
+                    "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/avif"
+                )
+                || document_name(self.mime, &self.name).is_some(),
+        );
+        Later::new(async move {
+            #[cfg(target_os = "ios")]
+            if preview {
+                ios::quick_look::show(&file.path, false, cancel)
+                    .await
+                    .map(drop)
+            } else {
+                ios::share(file).await
+            }
+            #[cfg(not(target_os = "ios"))]
+            {
+                Err::<(), _>(error("Quick Look requires iOS"))
+            }
+        })
+    }
+}
+
+impl UploadFile {
+    pub(crate) fn snapshot(&self) -> (Arc<StagedFile>, usize) {
+        (self.file.clone(), self.size)
+    }
+}
+
+impl StagedFile {
+    pub(crate) fn open(&self) -> std::io::Result<std::fs::File> {
+        std::fs::File::open(&self.path)
+    }
+}
+
+pub(crate) struct PickedFiles(Vec<Picked>);
+
+enum Picked {
+    Small(String, &'static str, ImageData),
+    Staged(UploadFile),
+}
+
+impl Ret for PickedFiles {
+    fn ts_type(types: &mut TsTypes) -> String {
+        format!(
+            "(File | {})[]",
+            <Instance<UploadFile> as Ret>::ts_type(types)
+        )
+    }
+    fn classes(out: &mut Vec<&'static ClassDef>) {
+        <Instance<UploadFile> as Ret>::classes(out);
+    }
+    fn into_js(self, host: &dyn JsHost) -> Result<JsOwned<'_>, PropError> {
+        let mut items = Vec::with_capacity(self.0.len());
+        for file in self.0 {
+            items.push(match file {
+                Picked::Small(name, mime, data) => {
+                    JsOwned::new(host, host.new_file(&data, mime, &name, None)?)
+                }
+                Picked::Staged(file) => Instance::new(file).into_js(host)?,
+            });
+        }
+        let raws = items.into_iter().map(JsOwned::into_raw).collect();
+        Ok(JsOwned::new(host, host.new_array(raws)?))
+    }
+}
+
+fn picked_file(path: PathBuf, inline_left: &mut usize) -> Result<Picked, JsError> {
+    use std::io::Read;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| error("Invalid file name"))?
+        .to_owned();
+    let mut options = std::fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut input = options.read(true).open(&path).map_err(error)?;
+    let meta = input.metadata().map_err(error)?;
+    if !meta.is_file() {
+        return Err(error("Expected a regular file"));
+    }
+    let size = usize::try_from(meta.len()).map_err(error)?;
+    let mime = nsh_core::picker::mime_for_file(&name, &[]);
+    // Preserve small inline previews without multiplying memory by the batch size.
+    if size <= MAX_BYTES && size <= *inline_left && !mime.starts_with("video/") {
+        #[cfg(target_os = "ios")]
+        let Some(charge) = nsh_platform_ios::file_budget::reserve(size) else {
+            return stage_pick(input, name, mime, size);
+        };
+        *inline_left -= size;
+        let mut bytes = vec![0; size];
+        input.read_exact(&mut bytes).map_err(error)?;
+        if input.read(&mut [0]).map_err(error)? != 0 {
+            return Err(error("Picked file changed"));
+        }
+        let mime = nsh_core::picker::mime_for_file(&name, &bytes);
+        #[cfg(target_os = "ios")]
+        let bytes = charge.hold(bytes);
+        return Ok(Picked::Small(name, mime, ImageData::new(bytes)));
+    }
+    stage_pick(input, name, mime, size)
+}
+
+fn stage_pick(
+    input: std::fs::File,
+    name: String,
+    mime: &'static str,
+    size: usize,
+) -> Result<Picked, JsError> {
+    use std::io::Read;
+    let file = StagedFile::new(&name)?;
+    let mut output = std::fs::File::create(&file.path).map_err(error)?;
+    if std::io::copy(
+        &mut input.take((size as u64).saturating_add(1)),
+        &mut output,
+    )
+    .map_err(error)?
+        != size as u64
+    {
+        return Err(error("Picked file changed"));
+    }
+    Ok(Picked::Staged(UploadFile {
+        file: Arc::new(file),
+        preview: CancellationToken::new(),
+        name,
+        mime,
+        size,
+    }))
+}
+
+pub(crate) async fn pick_files(limit: u32, mut inline_left: usize) -> Result<PickedFiles, JsError> {
+    if !(1..=nsh_core::picker::MAX_PICKED).contains(&limit) {
+        return Err(error("Invalid file selection limit"));
+    }
+    let dialog = nsh_core::file_dialog::FileDialog::new();
+    let paths = if limit == 1 {
+        dialog
+            .open_file()
+            .await
+            .map_err(error)?
+            .into_iter()
+            .collect()
+    } else {
+        dialog.open_files().await.map_err(error)?
+    };
+    if paths.len() > limit as usize {
+        return Err(error("Too many files selected").with_code("batch_limit"));
+    }
+    blocking(move || {
+        paths
+            .into_iter()
+            .map(|path| picked_file(path, &mut inline_left))
+            .collect::<Result<Vec<_>, _>>()
+            .map(PickedFiles)
+    })
+    .await
+    .map_err(error)?
+}
+
 #[cfg(any(target_os = "ios", test))]
-fn exported_video(path: &Path) -> Result<MediaBlob, JsError> {
-    check_size(path.metadata().map_err(error)?.len())?;
-    let bytes = std::fs::read(path).map_err(error)?;
-    if bytes.get(4..8) != Some(b"ftyp")
+fn exported_video(file: StagedFile) -> Result<UploadFile, JsError> {
+    use std::io::Read;
+    let mut input = file.open().map_err(error)?;
+    let size = usize::try_from(input.metadata().map_err(error)?.len()).map_err(error)?;
+    let mut bytes = [0; 12];
+    input.read_exact(&mut bytes).map_err(error)?;
+    if &bytes[4..8] != b"ftyp"
         || !matches!(
-            bytes.get(8..12),
-            Some(b"mp41" | b"mp42" | b"isom" | b"avc1" | b"iso2" | b"iso5" | b"iso6" | b"M4V ")
+            &bytes[8..12],
+            b"mp41" | b"mp42" | b"isom" | b"avc1" | b"iso2" | b"iso5" | b"iso6" | b"M4V "
         )
     {
         return Err(error("Expected an MPEG-4 movie"));
     }
-    Ok(MediaBlob {
-        data: ImageData::new(bytes),
-        mime: "video/mp4".into(),
+    Ok(UploadFile {
+        file: Arc::new(file),
+        preview: CancellationToken::new(),
+        name: "clip.mp4".into(),
+        mime: "video/mp4",
+        size,
     })
 }
 
@@ -334,23 +536,30 @@ impl MediaPick {
         })
     }
 
-    pub fn encode(&self) -> Later<MediaBlob> {
+    pub fn photo(&self) -> Result<MediaBlob, JsError> {
+        match self.source.get() {
+            Some(Source::Photo(photo)) => Ok(MediaBlob {
+                data: photo.data.clone(),
+                mime: photo.mime.clone(),
+            }),
+            _ => Err(error("Photo not loaded")),
+        }
+    }
+
+    pub fn encode(&self) -> Later<Instance<UploadFile>> {
         let source = self.source.clone();
         let cancel = self.cancel.clone();
         Later::new(async move {
-            match source.get().ok_or_else(|| error("Media not loaded"))? {
-                Source::Photo(photo) => Ok(MediaBlob {
-                    data: photo.data.clone(),
-                    mime: photo.mime.clone(),
-                }),
-                Source::Video(file) => encode(file.clone(), cancel).await,
-            }
+            let Some(Source::Video(file)) = source.get() else {
+                return Err(error("Video not loaded"));
+            };
+            encode(file.clone(), cancel).await.map(Instance::new)
         })
     }
 }
 
 #[cfg(target_os = "ios")]
-async fn encode(file: Arc<StagedFile>, cancel: CancellationToken) -> Result<MediaBlob, JsError> {
+async fn encode(file: Arc<StagedFile>, cancel: CancellationToken) -> Result<UploadFile, JsError> {
     static EXPORT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let permit = cancel
         .run_until_cancelled(EXPORT.acquire())
@@ -366,7 +575,7 @@ async fn encode(file: Arc<StagedFile>, cancel: CancellationToken) -> Result<Medi
 }
 
 #[cfg(not(target_os = "ios"))]
-async fn encode(_: Arc<StagedFile>, _: CancellationToken) -> Result<MediaBlob, JsError> {
+async fn encode(_: Arc<StagedFile>, _: CancellationToken) -> Result<UploadFile, JsError> {
     Err(error("Video encoding requires iOS"))
 }
 
@@ -427,34 +636,85 @@ mod tests {
     #[test]
     fn exported_mp4_brands_reach_the_host_as_video() {
         for brand in [b"mp42", b"iso5", b"iso6", b"M4V "] {
-            let file = tempfile::NamedTempFile::new().unwrap();
+            let file = StagedFile::new("clip.mp4").unwrap();
             let mut bytes = b"\0\0\0\x14ftypmp42\0\0\0\0isom".to_vec();
             bytes[8..12].copy_from_slice(brand);
-            std::fs::write(file.path(), &bytes).unwrap();
-            let movie = exported_video(file.path()).unwrap();
+            std::fs::write(&file.path, &bytes).unwrap();
+            let movie = exported_video(file).unwrap();
             assert_eq!(
-                maka_agent_facts::attachment::sniff_mime(movie.data.bytes()),
+                maka_agent_facts::attachment::sniff_mime(&std::fs::read(&movie.file.path).unwrap()),
                 Some("video/mp4")
             );
         }
     }
 
     #[test]
-    fn only_nonempty_mp4_exports_within_upload_limit_are_admitted() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        assert!(exported_video(file.path()).is_err());
+    fn only_nonempty_mp4_exports_are_admitted_and_large_movies_remain_staged() {
+        let empty = StagedFile::new("empty.mp4").unwrap();
+        std::fs::File::create(&empty.path).unwrap();
+        assert!(exported_video(empty).is_err());
         for brand in [b"heic", b"qt  ", b"M4A "] {
-            std::fs::write(file.path(), [b"\0\0\0\x14ftyp".as_slice(), brand].concat()).unwrap();
-            assert!(exported_video(file.path()).is_err());
+            let file = StagedFile::new("clip.mp4").unwrap();
+            std::fs::write(&file.path, [b"\0\0\0\x14ftyp".as_slice(), brand].concat()).unwrap();
+            assert!(exported_video(file).is_err());
         }
-        std::fs::write(file.path(), b"\0\0\0\x14ftypmp42\0\0\0\0isom").unwrap();
-        assert_eq!(exported_video(file.path()).unwrap().mime, "video/mp4");
+        let file = StagedFile::new("clip.mp4").unwrap();
+        std::fs::write(&file.path, b"\0\0\0\x14ftypmp42\0\0\0\0isom").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file.path)
+            .unwrap()
+            .set_len(MAX_BYTES as u64 + 1)
+            .unwrap();
+        let path = file.path.clone();
+        let movie = exported_video(file).unwrap();
+        assert_eq!(movie.mime, "video/mp4");
+        assert_eq!(movie.size, MAX_BYTES + 1);
+        let (snapshot, _) = movie.snapshot();
+        drop(movie);
+        assert!(path.exists());
+        drop(snapshot);
+        assert!(!path.exists());
         assert!(check_size(MAX_BYTES as u64).is_ok());
-        file.as_file().set_len(MAX_BYTES as u64 + 1).unwrap();
         assert_eq!(
-            exported_video(file.path()).err().unwrap().code(),
+            check_size(MAX_BYTES as u64 + 1).unwrap_err().code(),
             Some("too_large")
         );
+    }
+
+    #[test]
+    fn picker_charges_only_inline_files_and_stages_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("document.pdf");
+        std::fs::write(&path, b"test").unwrap();
+        let movie = dir.path().join("small.mov");
+        std::fs::write(&movie, b"movie").unwrap();
+        let mut left = 9;
+        assert!(matches!(
+            picked_file(movie, &mut left).unwrap(),
+            Picked::Staged(_)
+        ));
+        assert_eq!(left, 9);
+        for _ in 0..2 {
+            let Picked::Small(_, mime, bytes) = picked_file(path.clone(), &mut left).unwrap()
+            else {
+                panic!("expected inline file");
+            };
+            assert_eq!(mime, "application/pdf");
+            assert_eq!(bytes.bytes(), b"test");
+        }
+        let Picked::Staged(file) = picked_file(path.clone(), &mut left).unwrap() else {
+            panic!("expected file-backed overflow");
+        };
+        assert_eq!(left, 1);
+        std::fs::write(&path, b"changed").unwrap();
+        assert_eq!(std::fs::read(&file.file.path).unwrap(), b"test");
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(path, &alias).unwrap();
+            assert!(picked_file(alias, &mut left).is_err());
+        }
     }
 
     #[test]

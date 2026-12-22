@@ -438,12 +438,12 @@ function attachmentDraft({ upload, pickMedia, pickFiles, showToast }) {
       cleanup() {},
       effect: (fn) => fn(),
       reduceMotion: () => true,
-      Picker: { pickFiles },
     },
     'maka/host': {
       iosAttachments: {
         scanAvailable: async () => false,
         pickMedia,
+        pickFiles,
         upload,
       },
     },
@@ -522,16 +522,13 @@ test('file and photo picks append every item beyond four in selection order', as
     (_, i) => new File(['img'], i + '.jpg', { type: 'image/jpeg' }),
   );
   const { composer, snapshot } = attachmentDraft({
-    pickFiles: async ({ limit }) =>
-      files
-        .slice(0, limit)
-        .map((file) => ({ file, name: file.name, type: file.type, size: file.size })),
+    pickFiles: async (limit) => files.slice(0, limit),
     pickMedia: async (_, limit) =>
       files.slice(0, limit).map((file) => ({
         video: false,
         name: file.name,
         load: async () => ({ name: file.name }),
-        encode: async () => file,
+        photo: () => file,
         dispose() {},
       })),
     upload: async (_, __, sessionId, id, name) => ({
@@ -625,8 +622,88 @@ test('Markup checks resident bytes at save and frees space when an image is remo
   for (const item of composer.items()) composer.remove(item.key);
 });
 
+test('large Files uploads retry the same snapshot and release it on removal', async (t) => {
+  const file = {
+    name: 'large.bin',
+    mime: 'application/octet-stream',
+    size: 80 * 1024 ** 2,
+    dispose: t.mock.fn(),
+  };
+  const record = { id: 'large', name: file.name, mimeType: file.mime, bytes: file.size };
+  const upload = t.mock.fn(async (_root, _generation, sessionId, _attempt, name, source) => {
+    assert.equal(source, file);
+    assert.equal(name, file.name);
+    return { kind: 'uploaded', attachment: { ...record, sessionId } };
+  });
+  upload.mock.mockImplementationOnce(async () => ({ kind: 'not_submitted' }));
+  const { composer, snapshot } = attachmentDraft({ upload, pickFiles: async () => [file] });
+  await composer.pick('files');
+  await upload.mock.calls[0].result;
+  assert.equal(upload.mock.calls[0].arguments[5], file);
+  assert.equal(snapshot(), null);
+  const [item] = composer.items();
+  assert.equal(item.action, 'retry');
+  assert.equal(file.dispose.mock.callCount(), 0);
+  composer.recover(item.key);
+  await upload.mock.calls[1].result;
+  assert.deepEqual(snapshot(), [record]);
+  composer.remove(item.key);
+  assert.equal(file.dispose.mock.callCount(), 1);
+});
+
+test('staged uploads do not consume the draft Blob budget and late exports are released', async (t) => {
+  const image = new File(['img'], 'small.jpg', { type: 'image/jpeg' });
+  const movie = { mime: 'video/mp4', size: 80 * 1024 ** 2, dispose: t.mock.fn() };
+  const pending = Promise.withResolvers();
+  const pickFiles = t.mock.fn(async () => []);
+  const media = () => ({
+    video: true,
+    name: 'clip.mp4',
+    load: async () => ({ duration: 1, thumbnail: null }),
+    encode: () => pending.promise,
+    dispose: t.mock.fn(),
+  });
+  const upload = t.mock.fn(async (_, __, sessionId, id, name, source) => ({
+    kind: 'uploaded',
+    attachment: {
+      sessionId,
+      id,
+      name,
+      mimeType: typeof source === 'string' ? image.type : source.mime,
+      bytes: typeof source === 'string' ? image.size : source.size,
+    },
+  }));
+  pickFiles.mock.mockImplementationOnce(async () => [{ ...movie, name: 'first.mp4' }]);
+  const { composer } = attachmentDraft({ upload, pickFiles, pickMedia: async () => [media()] });
+  await composer.pick('files');
+  assert.equal(
+    composer.addDraftImage({
+      rootId: 'host',
+      sessionId: 'chat',
+      generation: 1,
+      name: image.name,
+      blob: image,
+    }),
+    true,
+  );
+  await composer.pick('files');
+  assert.equal(pickFiles.mock.calls[1].arguments[1], 64 * 1024 ** 2 - image.size);
+  await composer.pick('photos');
+  await setImmediate();
+  const removed = composer.items().at(-1);
+  assert.equal(removed.kind, 'preparing');
+  composer.remove(removed.key);
+  const late = { ...movie, dispose: t.mock.fn() };
+  pending.resolve(late);
+  await setImmediate();
+  assert.equal(late.dispose.mock.callCount(), 1);
+  assert.equal(upload.mock.callCount(), 2);
+  for (const item of composer.items()) composer.remove(item.key);
+  assert.equal(movie.dispose.mock.callCount(), 1);
+});
+
 test('a rejected movie blocks the draft until replaced by an uploaded video', async (t) => {
-  const clip = new Blob(['encoded movie'], { type: 'video/mp4' });
+  const clip = { mime: 'video/mp4', size: 80 * 1024 ** 2, dispose: t.mock.fn() };
   const encoded = Promise.withResolvers();
   const media = {
     name: 'ScreenRecording_01-02-2026 12-34-56_1.mp4',
@@ -638,34 +715,23 @@ test('a rejected movie blocks the draft until replaced by an uploaded video', as
     dispose: t.mock.fn(),
   };
   const picks = [media, { ...media, encode: () => encoded.promise }];
-  const uploaded = { id: 'movie-id', name: media.name, mimeType: clip.type, bytes: clip.size };
+  const uploaded = { id: 'movie-id', name: media.name, mimeType: clip.mime, bytes: clip.size };
   const image = new File(['png'], '3.png', { type: 'image/png' });
   const photo = { id: 'photo-id', name: image.name, mimeType: image.type, bytes: image.size };
   const upload = t.mock.fn(async (_root, _generation, sessionId, _attempt, name, url) => {
     const record = name === image.name ? photo : uploaded;
     assert.equal(name, record.name);
-    assert.equal(await (await fetch(url)).text(), record === photo ? 'png' : 'encoded movie');
+    if (record === photo) assert.equal(await (await fetch(url)).text(), 'png');
+    else assert.equal(url, clip);
     return { kind: 'uploaded', attachment: { ...record, sessionId } };
   });
   const { composer, snapshot } = attachmentDraft({
     upload,
     pickMedia: async () => [picks.shift()],
-    pickFiles: async () => [
-      {
-        file: null,
-        name: 'clip.mov',
-        type: 'video/quicktime',
-        size: 17 * 1024 ** 2,
-        status: 'tooLarge',
-      },
-      { name: image.name, type: image.type, size: image.size, file: image, status: 'read' },
-    ],
+    pickFiles: async () => [image],
   });
   await composer.pick('files');
   await upload.mock.calls[0].result;
-  assert.equal(snapshot(), null);
-  assert.equal(composer.items()[0].reason, 'too_large');
-  composer.remove(composer.items()[0].key);
   assert.deepEqual(snapshot(), [photo]);
 
   await composer.pick('photos');
@@ -683,5 +749,6 @@ test('a rejected movie blocks the draft until replaced by an uploaded video', as
   await upload.mock.calls[1].result;
   assert.deepEqual(snapshot(), [photo, uploaded]);
   composer.remove(key);
+  assert.equal(clip.dispose.mock.callCount(), 1);
   composer.remove(composer.items()[0].key);
 });
