@@ -18,10 +18,12 @@
  */
 
 import { computed, resource, Scroll, signal, Text, token, View } from 'nsh';
-import { AlertDialog, MenuButton, type MenuButtonItem } from 'nsh/base';
+import { AlertDialog, Input, MenuButton, type MenuButtonItem } from 'nsh/base';
 import {
   formatRoomLatency,
   guestMember,
+  MAX_ROOM_INVITE_USES,
+  parseRoomInviteMaxUses,
   roomMemberId,
   roomOwnerLabel,
   type RoomLink,
@@ -35,6 +37,7 @@ import { roomReply } from '../../state/roomDraft';
 import {
   hostSessions,
   refreshJoinedRooms,
+  scopedJoinedRooms,
   type JoinedRoom,
   spawnRoomMember,
   type ScopedSession,
@@ -44,7 +47,7 @@ import {
 
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, BannerNotice, GroupRow, Icon, InsetGroup } from '../../ui';
+import { ActionButton, BannerNotice, GroupDivider, GroupRow, Icon, InsetGroup } from '../../ui';
 import {
   pickRoomAvatarBase64,
   roomAvatarTargetForMember,
@@ -554,6 +557,9 @@ function RoomInvites(props: {
 }) {
   const { rootId, sessionId, work } = props;
   const expanded = signal(false);
+  const mode = signal<'collaborate' | 'chat_only'>('collaborate');
+  const usesPreset = signal<'1' | '10' | 'custom'>('1');
+  const customUses = signal('');
   const rpc = settingsRpc(rootId, work.writeGeneration);
   const links = resource(
     () => expanded() && activeHostInfo(rootId)?.generation,
@@ -561,22 +567,66 @@ function RoomInvites(props: {
   );
   const copy = createTextCopy();
   const latest = signal<{ inviteId: string; uri: string } | undefined>(undefined);
-  const create = () =>
-    work.run(async () => {
-      const { action: mode } = await AlertDialog.show({
-        presentation: 'actionSheet',
-        title: tr('Create and copy link'),
-        actions: [
-          { id: 'collaborate', label: tr('Collaboration') },
-          { id: 'chat_only', label: tr('Chat only') },
-          { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
-        ],
-      });
-      if ((mode !== 'collaborate' && mode !== 'chat_only') || !work.canWrite()) return;
+  const parsedCustomUses = computed(() => parseRoomInviteMaxUses(customUses()));
+  const resolvedMaxUses = () => {
+    const preset = usesPreset();
+    if (preset === '1') return 1;
+    if (preset === '10') return 10;
+    const parsed = parsedCustomUses();
+    return parsed.ok ? parsed.value : null;
+  };
+  const customUsesError = () => {
+    if (usesPreset() !== 'custom') return '';
+    const parsed = parsedCustomUses();
+    if (parsed.ok || parsed.reason === 'empty') return '';
+    return parsed.reason === 'too_large'
+      ? tr('Maximum is {max} uses.', { max: String(MAX_ROOM_INVITE_USES) })
+      : tr('Enter a whole number between 1 and {max}.', { max: String(MAX_ROOM_INVITE_USES) });
+  };
+  const usesLabel = () => {
+    const preset = usesPreset();
+    if (preset === '1') return tr('Single use');
+    if (preset === '10') return tr('Up to 10');
+    const resolved = resolvedMaxUses();
+    return resolved === null ? tr('Custom') : tr('{count} uses', { count: String(resolved) });
+  };
+  const modeItems = computed((): MenuButtonItem[] => [
+    {
+      id: 'collaborate',
+      label: tr('Collaboration'),
+      icon: mode() === 'collaborate' ? 'checkmark' : undefined,
+    },
+    {
+      id: 'chat_only',
+      label: tr('Chat only'),
+      icon: mode() === 'chat_only' ? 'checkmark' : undefined,
+    },
+  ]);
+  const usesItems = computed((): MenuButtonItem[] => [
+    {
+      id: '1',
+      label: tr('Single use'),
+      icon: usesPreset() === '1' ? 'checkmark' : undefined,
+    },
+    {
+      id: '10',
+      label: tr('Up to 10'),
+      icon: usesPreset() === '10' ? 'checkmark' : undefined,
+    },
+    {
+      id: 'custom',
+      label: tr('Custom'),
+      icon: usesPreset() === 'custom' ? 'checkmark' : undefined,
+    },
+  ]);
+  const create = () => {
+    const maxUses = resolvedMaxUses();
+    if (maxUses === null) return;
+    void work.run(async () => {
       const invite = await rpc.mutate('agent', 'createRoomInvite', {
         sessionId,
-        mode,
-        maxUses: 1,
+        mode: mode(),
+        maxUses,
         expiresAtMs: Date.now() + 86_400_000,
       });
       if (!work.canWrite()) return;
@@ -584,6 +634,7 @@ function RoomInvites(props: {
       links.refetch();
       await copy(invite.uri, tr('Copied'));
     });
+  };
   const revoke = (inviteId: string) =>
     work.run(async () => {
       await rpc.mutate('agent', 'revokeRoomInvite', { sessionId, inviteId });
@@ -607,12 +658,67 @@ function RoomInvites(props: {
         <If when={work.error() || links.error()}>
           <BannerNotice tone="destructive" title={work.error() || String(links.error())} />
         </If>
+        <MenuButton
+          items={modeItems()}
+          accessibilityLabel={tr('Permissions')}
+          disabled={props.disabled}
+          onSelect={({ id }) => {
+            if (id === 'collaborate' || id === 'chat_only') mode.set(id);
+          }}
+        >
+          <GroupRow
+            variant="glass"
+            title={tr('Permissions')}
+            subtitle={mode() === 'chat_only' ? tr('Chat only') : tr('Collaboration')}
+            chevron
+            divider
+          />
+        </MenuButton>
+        <MenuButton
+          items={usesItems()}
+          accessibilityLabel={tr('Uses')}
+          disabled={props.disabled}
+          onSelect={({ id }) => {
+            if (id === '1' || id === '10' || id === 'custom') usesPreset.set(id);
+          }}
+        >
+          <GroupRow variant="glass" title={tr('Uses')} subtitle={usesLabel()} chevron divider />
+        </MenuButton>
+        <If when={usesPreset() === 'custom'}>
+          <View style={{ paddingHorizontal: 16, paddingVertical: 8, gap: 4 }}>
+            <Input
+              accessibilityLabel={tr('Custom uses')}
+              placeholder={`1–${MAX_ROOM_INVITE_USES}`}
+              keyboardType="number-pad"
+              value={customUses()}
+              disabled={props.disabled}
+              onChange={({ value }) => customUses.set(value)}
+              style={{
+                minHeight: spacing.rowMinHeight,
+                ...type.body,
+                color: token('foreground'),
+                placeholderColor: token('muted-foreground'),
+                backgroundColor: 'transparent',
+              }}
+            />
+            <If when={Boolean(customUsesError())}>
+              <Text style={{ ...type.caption, color: token('destructive') }}>
+                {customUsesError()}
+              </Text>
+            </If>
+          </View>
+          <GroupDivider inset={16} />
+        </If>
         <GroupRow
           title={tr('Create and copy link')}
-          subtitle={tr('Single use · 24 hours')}
+          subtitle={
+            resolvedMaxUses() === 1
+              ? tr('Single use · 24 hours')
+              : tr('{uses} · 24 hours', { uses: usesLabel() })
+          }
           tone="primary"
-          disabled={props.disabled || links.loading()}
-          onPress={() => void create()}
+          disabled={props.disabled || links.loading() || resolvedMaxUses() === null}
+          onPress={create}
         />
         <Each of={links()?.invites ?? []} key={(link) => link.inviteId}>
           {(link) => (
@@ -663,9 +769,125 @@ export function JoinedRoomInfoSheet(props: {
   const rpc = settingsRpc(rootId, work.writeGeneration);
   const generation = () => activeHostInfo(rootId)?.generation;
   const state = resource(generation, () => rpc.query('agent', 'roomState', { sessionId }));
+  const liveRoom = computed(() => {
+    for (const group of scopedJoinedRooms()) {
+      if (group.rootId !== rootId || !('rooms' in group)) continue;
+      const found = group.rooms.find((r) => r.membershipId === membershipId);
+      if (found) return { rootId, ...found };
+    }
+    return props.room;
+  });
+  const canManageAgent = () => liveRoom().mode === 'collaborate';
+  const canMutate = () => !work.busy() && generation() !== undefined && !state.error();
+  const bot = resource(
+    () => (canManageAgent() ? generation() : undefined),
+    async () => {
+      const head = await rpc.query('agent', 'botOutbox', { limit: 0 });
+      if (!head.sessionId) return null;
+      let botTitle = tr('Local Baka');
+      try {
+        const observed = await rpc.query('agent', 'observe', { sessionId: head.sessionId });
+        if (observed.session.title) botTitle = observed.session.title;
+      } catch {
+        // Keep fallback label.
+      }
+      return { id: head.sessionId, title: botTitle };
+    },
+  );
   const membersById = computed(
     () => new Map((state()?.members ?? []).map((member) => [roomMemberId(member), member])),
   );
+  const ownGuestAgent = computed(() =>
+    (state()?.members ?? []).find((member) => {
+      const guest = guestMember(member.sessionId);
+      return guest?.[1] === 'guest_agent' && guest[2] === membershipId;
+    }),
+  );
+  const agentChoices = computed((): MenuButtonItem[] => {
+    const boundId = liveRoom().localSessionId;
+    const localBot = bot();
+    const items: MenuButtonItem[] = [];
+    if (localBot) {
+      items.push({
+        id: localBot.id,
+        label: tr('Local Baka'),
+        icon: boundId === localBot.id ? 'checkmark' : 'sparkles',
+      });
+    }
+    for (const item of hostSessions(rootId)) {
+      const candidate = item.session;
+      if (
+        candidate.archived ||
+        candidate.incognito ||
+        candidate.kind === 'room' ||
+        candidate.id === localBot?.id
+      ) {
+        continue;
+      }
+      items.push({
+        id: candidate.id,
+        label: candidate.title || candidate.id,
+        icon: boundId === candidate.id ? 'checkmark' : 'bubble.left',
+      });
+    }
+    return items;
+  });
+  const bindAgent = (targetSessionId: string) => {
+    if (!canManageAgent() || !canMutate()) return;
+    return work.run(async () => {
+      const localBot = bot();
+      const sessionTitle =
+        localBot?.id === targetSessionId
+          ? localBot.title
+          : hostSessions(rootId).find((s) => s.session.id === targetSessionId)?.session.title ||
+            targetSessionId;
+      const currentAgentTitle = ownGuestAgent()?.title;
+      const defaultName = currentAgentTitle || sessionTitle;
+      const { action, value } = await AlertDialog.show({
+        title: tr('Agent display name'),
+        input: { defaultValue: defaultName, placeholder: sessionTitle },
+        actions: [
+          { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+          { id: 'save', label: tr('Save') },
+        ],
+      });
+      if (action !== 'save' || !work.canWrite()) return;
+      const customTitle = value?.trim() || '';
+      await rpc.mutate('agent', 'roomManage', {
+        sessionId,
+        action: {
+          kind: 'set_guest_agent',
+          localSessionId: targetSessionId,
+          ...(customTitle ? { agentTitle: customTitle } : {}),
+        },
+      });
+      state.refetch();
+      void refreshJoinedRooms(rootId);
+    });
+  };
+  const unbindAgent = () => {
+    const current = ownGuestAgent();
+    if (!canManageAgent() || !canMutate() || !current) return;
+    return work.run(async () => {
+      const { action } = await AlertDialog.show({
+        title: tr('Unbind {name}?', { name: current.title }),
+        actions: [
+          { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+          { id: 'unbind', label: tr('Unbind Agent'), role: 'destructive' },
+        ],
+      });
+      if (action !== 'unbind' || !work.canWrite()) return;
+      await rpc.mutate('agent', 'roomManage', {
+        sessionId,
+        action: {
+          kind: 'set_guest_agent',
+          localSessionId: null,
+        },
+      });
+      state.refetch();
+      void refreshJoinedRooms(rootId);
+    });
+  };
   const rename = (member: RoomMember) =>
     work.run(async () => {
       const guest = guestMember(member.sessionId);
@@ -801,7 +1023,7 @@ export function JoinedRoomInfoSheet(props: {
                         !canEditOwn() ? undefined : (
                           <MenuButton
                             accessibilityLabel={tr('More') + ' · ' + label()}
-                            disabled={work.busy() || generation() === undefined}
+                            disabled={!canMutate()}
                             items={ownActions()}
                             onSelect={({ id }) => {
                               if (id === 'rename') void rename(member());
@@ -822,11 +1044,55 @@ export function JoinedRoomInfoSheet(props: {
                           </MenuButton>
                         )
                       }
-                      divider={index() + 1 < room().members.length}
+                      divider={canManageAgent() || index() + 1 < room().members.length}
                     />
                   );
                 }}
               </Each>
+              <If when={canManageAgent()}>
+                <If
+                  when={ownGuestAgent()}
+                  else={
+                    <MenuButton
+                      items={agentChoices()}
+                      accessibilityLabel={tr('Add my Agent')}
+                      disabled={!canMutate() || !agentChoices().length}
+                      onSelect={({ id }) => void bindAgent(id)}
+                    >
+                      <GroupRow
+                        title={
+                          agentChoices().length ? tr('Add my Agent') : tr('No agents available')
+                        }
+                        chevron
+                      />
+                    </MenuButton>
+                  }
+                >
+                  {(agent) => (
+                    <>
+                      <MenuButton
+                        items={agentChoices()}
+                        accessibilityLabel={tr('Change Agent')}
+                        disabled={!canMutate() || !agentChoices().length}
+                        onSelect={({ id }) => void bindAgent(id)}
+                      >
+                        <GroupRow
+                          title={tr('Change Agent')}
+                          subtitle={agent().title}
+                          chevron
+                          divider
+                        />
+                      </MenuButton>
+                      <GroupRow
+                        tone="destructive"
+                        title={tr('Unbind Agent')}
+                        disabled={!canMutate()}
+                        onPress={() => void unbindAgent()}
+                      />
+                    </>
+                  )}
+                </If>
+              </If>
             </InsetGroup>
           )}
         </If>

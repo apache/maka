@@ -4959,5 +4959,13 @@
   "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "以前のリンクは無効になりましたが、新しいワンタイムリンクを取得できませんでした。再度リンクを再発行してください。",
   "Remove avatar": "アバターを削除",
   "Room owner": "ルームオーナー",
-  "Avatar image must be 5 MiB or smaller.": "アバター画像は 5 MiB 以下にしてください。"
+  "Avatar image must be 5 MiB or smaller.": "アバター画像は 5 MiB 以下にしてください。",
+  "Add my Agent": "自分の Agent を追加",
+  "Change Agent": "Agent を変更",
+  "Unbind Agent": "Agent の連携を解除",
+  "Change": "変更",
+  "Unbind": "解除",
+  "Custom uses": "カスタム使用回数",
+  "Enter a whole number between 1 and {max}.": "1 から {max} までの整数を入力してください。",
+  "Maximum is {max} uses.": "最大 {max} 回まで指定できます。"
 }

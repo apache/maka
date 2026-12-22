@@ -47,6 +47,19 @@ pub struct AgentHint {
 }
 
 const MAX_DISPLAY_NAME_BYTES: usize = 128;
+pub const MAX_ROOM_INVITE_USES: u32 = 1000;
+
+pub fn validate_invite_max_uses(max_uses: u32) -> Result<(), StoreError> {
+    if max_uses == 0 {
+        return Err(invalid("Invite must allow at least one use"));
+    }
+    if max_uses > MAX_ROOM_INVITE_USES {
+        return Err(invalid(format!(
+            "Invite max uses must be at most {MAX_ROOM_INVITE_USES}"
+        )));
+    }
+    Ok(())
+}
 
 pub fn validate_display_name(raw: &str) -> Result<&str, StoreError> {
     let trimmed = raw.trim();
@@ -86,6 +99,7 @@ pub(super) struct Member {
     pub name: String,
     pub title: String,
     pub agent: Option<String>,
+    pub agent_session_hint: Option<String>,
     pub chat_only: bool,
 }
 
@@ -104,6 +118,8 @@ pub enum MemberEvent {
         op_id: Uuid,
         message_id: String,
         hop: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_session: Option<String>,
     },
 }
 
@@ -146,12 +162,18 @@ pub(super) fn authorize(
     peer: &str,
     membership: &str,
 ) -> Result<Member, StoreError> {
-    let (room, name, agent, chat_only): (String, String, Option<String>, bool) = db
+    let (room, name, agent, agent_session_hint, chat_only): (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        bool,
+    ) = db
         .query_row(
-            "SELECT room,human_display_name,CASE WHEN mode='collaborate' THEN agent_title END,mode='chat_only' FROM agent_room_memberships
+            "SELECT room,human_display_name,CASE WHEN mode='collaborate' THEN agent_title END,CASE WHEN mode='collaborate' THEN agent_session_hint END,mode='chat_only' FROM agent_room_memberships
          WHERE owner=? AND peer_id=? AND membership_id=? AND status='active'",
             params![owner, peer, membership],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?
         .ok_or(StoreError::SessionNotFound)?;
@@ -161,6 +183,7 @@ pub(super) fn authorize(
         name,
         title,
         agent,
+        agent_session_hint,
         chat_only,
     })
 }
@@ -238,6 +261,7 @@ impl RoomStore {
     }
 
     pub async fn issue_invite(&self, invite: Invite) -> Result<(), StoreError> {
+        validate_invite_max_uses(invite.max_uses)?;
         let owner = serde_json::to_string(&self.owner)?;
         let op = Write(move |db: &Connection| {
             shared_title(db, &owner, &invite.room)?;
@@ -656,6 +680,74 @@ impl Statement for SetGuestAvatarStatement {
     }
 }
 
+pub(super) fn update_guest_agent_binding_tx(
+    db: &Connection,
+    owner: &str,
+    room: &str,
+    membership_id: &str,
+    agent_title: Option<&str>,
+    agent_session_hint: Option<&str>,
+) -> Result<bool, StoreError> {
+    super::ensure_room_writable(db, owner, room)?;
+    let next_title = agent_title.map(validate_display_name).transpose()?;
+    let next_hint = match (next_title, agent_session_hint) {
+        (None, Some(_)) => {
+            return Err(invalid("Agent session hint requires an agent title"));
+        }
+        (None, None) => None,
+        (Some(_), Some(hint)) => Some(validate_display_name(hint)?),
+        (Some(_), None) => None,
+    };
+    let (current_title, current_hint, mode): (Option<String>, Option<String>, String) = db
+        .query_row(
+            "SELECT agent_title,agent_session_hint,mode FROM agent_room_memberships
+             WHERE owner=? AND room=? AND membership_id=? AND status='active'",
+            params![owner, room, membership_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or(StoreError::SessionNotFound)?;
+    if mode != "collaborate" {
+        return Err(invalid("Chat-only memberships cannot bind an agent"));
+    }
+    let next_title_owned = next_title.map(str::to_owned);
+    let next_hint_owned = next_hint.map(str::to_owned);
+    let binding_changed = next_title_owned != current_title || next_hint_owned != current_hint;
+    if binding_changed {
+        db.execute(
+            "UPDATE agent_room_memberships SET agent_title=?,agent_session_hint=?
+             WHERE owner=? AND room=? AND membership_id=? AND status='active'",
+            params![
+                next_title_owned,
+                next_hint_owned,
+                owner,
+                room,
+                membership_id
+            ],
+        )?;
+    }
+    let wakes_cancelled = if next_title_owned.is_none() {
+        db.execute(
+            "UPDATE agent_room_membership_outbox SET status='cancelled',payload=NULL
+             WHERE membership_id=? AND kind='wake' AND status='pending' AND terminal IS NULL",
+            [membership_id],
+        )? != 0
+    } else if next_hint_owned != current_hint {
+        db.execute(
+            "UPDATE agent_room_membership_outbox SET status='cancelled',payload=NULL
+             WHERE membership_id=? AND kind='wake' AND status='pending' AND acknowledged=0 AND terminal IS NULL",
+            [membership_id],
+        )? != 0
+    } else {
+        false
+    };
+    let changed = binding_changed || wakes_cancelled;
+    if changed {
+        bump(db, owner, room)?;
+    }
+    Ok(changed)
+}
+
 fn bump(db: &Connection, owner: &str, room: &str) -> Result<(), StoreError> {
     db.execute(
         "UPDATE agent_rooms SET revision=revision+1 WHERE owner=? AND session=?",
@@ -766,9 +858,9 @@ impl Membership {
             if let Some(row) = rows.next()? {
                 let id = row.get(0)?;
                 let kind: String = row.get(1)?;
-                if kind != "revoked" {
+                let authorized = if kind != "revoked" {
                     match authorize(db, &m.owner, &m.peer, &m.id) {
-                        Ok(_) => {}
+                        Ok(member) => Some(member),
                         Err(StoreError::SessionNotFound)
                             if membership_archived(db, &m.owner, &m.peer, &m.id)? =>
                         {
@@ -776,16 +868,27 @@ impl Membership {
                         }
                         Err(error) => return Err(error),
                     }
-                }
+                } else {
+                    None
+                };
                 let event = match kind.as_str() {
                     "revoked" => MemberEvent::Revoked,
                     "title" => MemberEvent::Title(row.get(2)?),
-                    "wake" => MemberEvent::Wake {
-                        message_id: row.get(2)?,
-                        op_id: Uuid::parse_str(&row.get::<_, String>(3)?)
-                            .map_err(|_| invalid("Invalid wake"))?,
-                        hop: row.get(4)?,
-                    },
+                    "wake" => {
+                        let Some(member) = authorized else {
+                            return Ok(None);
+                        };
+                        if member.agent.is_none() {
+                            return Ok(None);
+                        }
+                        MemberEvent::Wake {
+                            message_id: row.get(2)?,
+                            op_id: Uuid::parse_str(&row.get::<_, String>(3)?)
+                                .map_err(|_| invalid("Invalid wake"))?,
+                            hop: row.get(4)?,
+                            target_session: member.agent_session_hint,
+                        }
+                    }
                     _ => return Err(invalid("Unsupported Room event")),
                 };
                 Ok(Some((id, event)))

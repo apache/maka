@@ -2602,6 +2602,11 @@ export type AgentRoomManageInput_AgentRoomManageAction =
   | {
       kind: 'clear_member_avatar';
       target: AgentRoomManageInput_AgentRoomAvatarTarget;
+    }
+  | {
+      kind: 'set_guest_agent';
+      localSessionId?: string | null;
+      agentTitle?: string | null;
     };
 export type AgentRoomManageInput_AgentRoomAvatarTarget =
   | {
@@ -3655,6 +3660,12 @@ export type AgentSessionManageOutput_AgentRoomManageResult =
       kind: 'member_avatar_updated';
       target: AgentSessionManageOutput_AgentRoomAvatarTarget;
       avatarId?: string | null;
+    }
+  | {
+      kind: 'guest_agent_updated';
+      membershipId: string;
+      localSessionId?: string | null;
+      agentTitle?: string | null;
     };
 export type AgentSessionManageOutput_AgentRoomAuthor =
   | {
@@ -7346,6 +7357,12 @@ export interface ServiceMethods {
             kind: 'member_avatar_updated';
             target: AgentRoomManageOutput_AgentRoomAvatarTarget;
             avatarId?: string | null;
+          }
+        | {
+            kind: 'guest_agent_updated';
+            membershipId: string;
+            localSessionId?: string | null;
+            agentTitle?: string | null;
           };
     };
     roomPost: {

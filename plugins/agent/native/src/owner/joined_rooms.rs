@@ -32,10 +32,15 @@ use maka_agent_facts::{
     },
 };
 use maka_agent_state::room::{
-    guest::{ActiveRooms, Binding, Bindings, Joined, Received},
-    invite::{Membership, validate_display_name},
+    guest::{ActiveRooms, BindableAgent, Binding, Bindings, Joined, JoinedState, Received},
+    invite::{Membership, validate_display_name, validate_invite_max_uses},
     projection::{ProjectedMember, ProjectedMessage, RoomProjection, RoomRequest},
 };
+
+const _: () = assert!(
+    maka_agent_api::contract::MAX_ROOM_INVITE_USES
+        == maka_agent_state::room::invite::MAX_ROOM_INVITE_USES
+);
 use maka_capabilities::call::{Attachments, Scope, immutable_bytes};
 use maka_event_log::{
     StoreError,
@@ -58,6 +63,12 @@ pub struct Publication {
 pub enum RoomJoinSource {
     JoinRoom,
     SessionManage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeOutcome {
+    Delivered,
+    BindingMismatch,
 }
 
 pub trait RoomNetwork: std::marker::Send + Sync {
@@ -104,6 +115,13 @@ pub trait RoomNetwork: std::marker::Send + Sync {
         max_uses: u32,
         expires: u64,
     ) -> BoxFuture<'a, Result<RoomInviteCreated, String>>;
+    fn update_guest_agent<'a>(
+        &'a self,
+        id: &'a str,
+        local_session_id: Option<String>,
+        agent_title: Option<String>,
+        at: i64,
+    ) -> BoxFuture<'a, Result<Option<String>, String>>;
 }
 
 #[derive(Clone)]
@@ -250,7 +268,8 @@ impl RoomReceiver {
         op: Uuid,
         message_id: String,
         hop: u8,
-    ) -> Result<(), String> {
+        target_session: Option<String>,
+    ) -> Result<WakeOutcome, String> {
         let owner = self.owner()?;
         let writer = owner.store.data_writer().map_err(|e| e.to_string())?;
         let binding = writer
@@ -258,13 +277,20 @@ impl RoomReceiver {
             .await
             .map_err(|e| e.to_string())?
             .ok_or("Missing membership")?;
-        let session = binding.local_session_id.ok_or("Room has no bound agent")?;
+        let Some(session) = binding.local_session_id else {
+            return Ok(WakeOutcome::BindingMismatch);
+        };
+        if let Some(expected) = target_session.as_deref()
+            && expected != session
+        {
+            return Ok(WakeOutcome::BindingMismatch);
+        }
         if writer
             .query(Received(id.into(), op))
             .await
             .map_err(|e| e.to_string())?
         {
-            return Ok(());
+            return Ok(WakeOutcome::Delivered);
         }
         let mut page = owner
             .network()?
@@ -285,7 +311,7 @@ impl RoomReceiver {
             .filter(|m| m.id == message_id)
             .ok_or("Room message unavailable")?;
         if post.deleted_at.is_some() {
-            return Ok(());
+            return Ok(WakeOutcome::Delivered);
         }
         let room = format!(
             "maka://root/{}/session/{}",
@@ -321,14 +347,14 @@ impl RoomReceiver {
             .await
             .map_err(|e| format!("{e:?}"))?;
         if result["kind"] == "queued" {
-            return Ok(());
+            return Ok(WakeOutcome::Delivered);
         }
         if result["kind"] == "rejected" {
             writer
                 .write(maka_agent_state::room::guest::RecordRejected(id.into(), op))
                 .await
                 .map_err(|e| e.to_string())?;
-            return Ok(());
+            return Ok(WakeOutcome::Delivered);
         }
         Err(format!("Room wake rejected: {result}"))
     }
@@ -757,6 +783,7 @@ impl Owner {
         input: CreateRoomInvite,
         scope: &Scope,
     ) -> Result<RoomInviteCreated, String> {
+        validate_invite_max_uses(input.max_uses).map_err(|e| e.to_string())?;
         self.authorize_room_invite_manage(&input.session_id, scope)
             .await?;
         self.network()?
@@ -1118,7 +1145,94 @@ impl Owner {
                     RoomManageResult::MemberAvatarUpdated { target, avatar_id },
                 )))
             }
-            _ => Err("Unsupported action in a joined Room".into()),
+            RoomManageAction::SetGuestAgent {
+                local_session_id,
+                agent_title,
+            } => {
+                let writer = self.message_writer(scope)?;
+                let joined = writer
+                    .query(Joined(binding.id.clone()))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .filter(|room| room.state == JoinedState::Active)
+                    .ok_or("Room not joined")?;
+                if joined.mode != "collaborate" {
+                    return Err("Chat-only rooms cannot bind an agent".into());
+                }
+                let membership_id = binding.id.clone();
+                let at = i64::try_from(now()).map_err(|_| "invalid clock")?;
+                match local_session_id {
+                    Some(raw_session_id) => {
+                        let target_session = raw_session_id.trim().to_owned();
+                        if target_session.is_empty() {
+                            return Err("Local session ID must not be empty".into());
+                        }
+                        if target_session.starts_with("maka://") {
+                            return Err("Bound agent must be a local Agent session".into());
+                        }
+                        if scope
+                            .identity
+                            .agent()
+                            .is_some_and(|exec| exec.session_id == target_session)
+                        {
+                            self.scoped_session(scope, &target_session).await?;
+                        } else {
+                            self.require_interaction_access(scope, &target_session)
+                                .await?;
+                        }
+                        let default_title = writer
+                            .query(BindableAgent(target_session.clone()))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let requested_title = match agent_title.as_deref() {
+                            Some(raw) if !raw.trim().is_empty() => {
+                                validate_display_name(raw).map(str::to_owned)
+                            }
+                            _ => validate_display_name(&default_title).map(str::to_owned),
+                        }
+                        .map_err(|e| e.to_string())?;
+                        let resolved_agent = self
+                            .network()?
+                            .update_guest_agent(
+                                &membership_id,
+                                Some(target_session.clone()),
+                                Some(requested_title),
+                                at,
+                            )
+                            .await?
+                            .ok_or("Updated agent membership missing from Room projection")?;
+                        Ok(NativeMutation::Returned(map(
+                            RoomManageResult::GuestAgentUpdated {
+                                membership_id,
+                                local_session_id: Some(target_session),
+                                agent_title: Some(resolved_agent),
+                            },
+                        )))
+                    }
+                    None => {
+                        if agent_title
+                            .as_deref()
+                            .is_some_and(|raw| !raw.trim().is_empty())
+                        {
+                            return Err("Agent title requires a bound local session".into());
+                        }
+                        self.network()?
+                            .update_guest_agent(&membership_id, None, None, at)
+                            .await?;
+                        Ok(NativeMutation::Returned(map(
+                            RoomManageResult::GuestAgentUpdated {
+                                membership_id,
+                                local_session_id: None,
+                                agent_title: None,
+                            },
+                        )))
+                    }
+                }
+            }
+            _ => Err(
+                "Only renaming your own membership, updating your bound agent, or updating your avatar is supported in a joined Room"
+                    .into(),
+            ),
         }
     }
 

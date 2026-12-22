@@ -458,6 +458,9 @@ impl Owner {
                     .map_err(|error| error.to_string())?;
                 Ok(NativeMutation::Computed { change })
             }
+            RoomManageAction::SetGuestAgent { .. } => {
+                Err("Setting a guest agent is only supported in a joined Room".into())
+            }
         }
     }
 

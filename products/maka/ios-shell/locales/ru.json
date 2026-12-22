@@ -995,5 +995,20 @@
   "Relay": "Ретранслятор",
   "Change avatar": "Сменить аватар",
   "Remove avatar": "Удалить аватар",
-  "Avatar image must be 5 MiB or smaller.": "Размер изображения аватара не должен превышать 5 МиБ."
+  "Avatar image must be 5 MiB or smaller.": "Размер изображения аватара не должен превышать 5 МиБ.",
+  "Add my Agent": "Добавить моего Agent",
+  "Change Agent": "Сменить Agent",
+  "Unbind Agent": "Отвязать Agent",
+  "Unbind {name}?": "Отвязать {name}?",
+  "Agent display name": "Отображаемое имя Agent",
+  "Local Baka": "Локальный Baka",
+  "Uses": "Использования",
+  "Single use": "Одноразовая",
+  "Up to 10": "До 10",
+  "Custom": "Другое",
+  "Custom uses": "Своё число использований",
+  "{count} uses": "{count} использований",
+  "{uses} · 24 hours": "{uses} · 24 часа",
+  "Enter a whole number between 1 and {max}.": "Введите целое число от 1 до {max}.",
+  "Maximum is {max} uses.": "Максимум — {max} использований."
 }

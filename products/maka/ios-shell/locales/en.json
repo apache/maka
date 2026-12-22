@@ -995,5 +995,20 @@
   "Relay": "Relay",
   "Change avatar": "Change avatar",
   "Remove avatar": "Remove avatar",
-  "Avatar image must be 5 MiB or smaller.": "Avatar image must be 5 MiB or smaller."
+  "Avatar image must be 5 MiB or smaller.": "Avatar image must be 5 MiB or smaller.",
+  "Add my Agent": "Add my Agent",
+  "Change Agent": "Change Agent",
+  "Unbind Agent": "Unbind Agent",
+  "Unbind {name}?": "Unbind {name}?",
+  "Agent display name": "Agent display name",
+  "Local Baka": "Local Baka",
+  "Uses": "Uses",
+  "Single use": "Single use",
+  "Up to 10": "Up to 10",
+  "Custom": "Custom",
+  "Custom uses": "Custom uses",
+  "{count} uses": "{count} uses",
+  "{uses} · 24 hours": "{uses} · 24 hours",
+  "Enter a whole number between 1 and {max}.": "Enter a whole number between 1 and {max}.",
+  "Maximum is {max} uses.": "Maximum is {max} uses."
 }

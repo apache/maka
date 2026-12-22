@@ -2192,6 +2192,12 @@ pub enum RoomManageAction {
     ClearMemberAvatar {
         target: RoomAvatarTarget,
     },
+    SetGuestAgent {
+        #[serde(default)]
+        local_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_title: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2281,6 +2287,13 @@ pub enum RoomManageResult {
         target: RoomAvatarTarget,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         avatar_id: Option<String>,
+    },
+    GuestAgentUpdated {
+        membership_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_title: Option<String>,
     },
 }
 

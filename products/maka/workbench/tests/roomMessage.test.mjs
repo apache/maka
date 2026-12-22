@@ -28,6 +28,8 @@ import {
   formatGuestMemberLabel,
   formatRoomLatency,
   formatInlineMention,
+  MAX_ROOM_INVITE_USES,
+  parseRoomInviteMaxUses,
   formatInlineRoleMention,
   formatRoomQuote,
   isGroupContinuation,
@@ -397,4 +399,23 @@ test('resolveRoomTimelineInitialSurface preserves failure across auto-reconnect 
     }),
     { kind: 'none' },
   );
+});
+
+test('parseRoomInviteMaxUses enforces positive integers within shared max bound', () => {
+  assert.deepEqual(parseRoomInviteMaxUses(''), { ok: false, reason: 'empty' });
+  assert.deepEqual(parseRoomInviteMaxUses('   '), { ok: false, reason: 'empty' });
+  assert.deepEqual(parseRoomInviteMaxUses('0'), { ok: false, reason: 'invalid' });
+  assert.deepEqual(parseRoomInviteMaxUses('-3'), { ok: false, reason: 'invalid' });
+  assert.deepEqual(parseRoomInviteMaxUses('2.5'), { ok: false, reason: 'invalid' });
+  assert.deepEqual(parseRoomInviteMaxUses('10x'), { ok: false, reason: 'invalid' });
+  assert.deepEqual(parseRoomInviteMaxUses('1'), { ok: true, value: 1 });
+  assert.deepEqual(parseRoomInviteMaxUses(' 20 '), { ok: true, value: 20 });
+  assert.deepEqual(parseRoomInviteMaxUses(String(MAX_ROOM_INVITE_USES)), {
+    ok: true,
+    value: MAX_ROOM_INVITE_USES,
+  });
+  assert.deepEqual(parseRoomInviteMaxUses(String(MAX_ROOM_INVITE_USES + 1)), {
+    ok: false,
+    reason: 'too_large',
+  });
 });

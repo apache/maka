@@ -995,5 +995,20 @@
   "Relay": "Relé",
   "Change avatar": "Cambiar avatar",
   "Remove avatar": "Quitar avatar",
-  "Avatar image must be 5 MiB or smaller.": "La imagen del avatar debe pesar 5 MiB o menos."
+  "Avatar image must be 5 MiB or smaller.": "La imagen del avatar debe pesar 5 MiB o menos.",
+  "Add my Agent": "Añadir mi Agent",
+  "Change Agent": "Cambiar Agent",
+  "Unbind Agent": "Desvincular Agent",
+  "Unbind {name}?": "¿Desvincular a {name}?",
+  "Agent display name": "Nombre visible del Agent",
+  "Local Baka": "Baka local",
+  "Uses": "Usos",
+  "Single use": "Un solo uso",
+  "Up to 10": "Hasta 10",
+  "Custom": "Personalizado",
+  "Custom uses": "Usos personalizados",
+  "{count} uses": "{count} usos",
+  "{uses} · 24 hours": "{uses} · 24 horas",
+  "Enter a whole number between 1 and {max}.": "Introduce un número entero entre 1 y {max}.",
+  "Maximum is {max} uses.": "El máximo es de {max} usos."
 }

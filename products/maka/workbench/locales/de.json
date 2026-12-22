@@ -4959,5 +4959,13 @@
   "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "Der vorherige Link wurde ersetzt, aber der neue einmalige Link konnte nicht zugestellt werden. Stelle einen neuen Link aus.",
   "Remove avatar": "Avatar entfernen",
   "Room owner": "Raumbesitzer",
-  "Avatar image must be 5 MiB or smaller.": "Das Avatar-Bild darf höchstens 5 MiB groß sein."
+  "Avatar image must be 5 MiB or smaller.": "Das Avatar-Bild darf höchstens 5 MiB groß sein.",
+  "Add my Agent": "Meinen Agent hinzufügen",
+  "Change Agent": "Agent wechseln",
+  "Unbind Agent": "Agent trennen",
+  "Change": "Ändern",
+  "Unbind": "Trennen",
+  "Custom uses": "Benutzerdefinierte Nutzungen",
+  "Enter a whole number between 1 and {max}.": "Gib eine ganze Zahl zwischen 1 und {max} ein.",
+  "Maximum is {max} uses.": "Maximal {max} Nutzungen möglich."
 }

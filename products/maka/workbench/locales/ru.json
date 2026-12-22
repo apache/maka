@@ -4959,5 +4959,13 @@
   "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "Предыдущая ссылка заменена, но новая одноразовая ссылка не была доставлена. Перевыпустите ссылку, чтобы создать новую.",
   "Remove avatar": "Удалить аватар",
   "Room owner": "Владелец комнаты",
-  "Avatar image must be 5 MiB or smaller.": "Размер изображения аватара не должен превышать 5 МиБ."
+  "Avatar image must be 5 MiB or smaller.": "Размер изображения аватара не должен превышать 5 МиБ.",
+  "Add my Agent": "Добавить моего Agent",
+  "Change Agent": "Сменить Agent",
+  "Unbind Agent": "Отвязать Agent",
+  "Change": "Сменить",
+  "Unbind": "Отвязать",
+  "Custom uses": "Своё число использований",
+  "Enter a whole number between 1 and {max}.": "Введите целое число от 1 до {max}.",
+  "Maximum is {max} uses.": "Максимум — {max} использований."
 }

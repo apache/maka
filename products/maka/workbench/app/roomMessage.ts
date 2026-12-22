@@ -756,6 +756,22 @@ export function resolveRoomTimelineInitialSurface(state: {
   return state.showLoading ? { kind: 'loading' } : { kind: 'none' };
 }
 
+export const MAX_ROOM_INVITE_USES = 1000;
+
+export type ParsedRoomInviteMaxUses =
+  | { ok: true; value: number }
+  | { ok: false; reason: 'empty' | 'invalid' | 'too_large' };
+
+export function parseRoomInviteMaxUses(raw: string): ParsedRoomInviteMaxUses {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, reason: 'empty' };
+  if (!/^\d+$/.test(trimmed)) return { ok: false, reason: 'invalid' };
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 1) return { ok: false, reason: 'invalid' };
+  if (value > MAX_ROOM_INVITE_USES) return { ok: false, reason: 'too_large' };
+  return { ok: true, value };
+}
+
 export function roomResult<T>(reply: unknown): T {
   const receipt = (reply as OperationReply).receipt;
   if (receipt.kind !== 'recorded') throw new Error('Operation receipt is not recorded.');

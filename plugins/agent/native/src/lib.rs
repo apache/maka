@@ -31,7 +31,9 @@ mod model;
 mod model_time;
 mod owner;
 mod remote_inference;
-pub use owner::joined_rooms::{Publication, RoomJoinSource, RoomNetwork, RoomReceiver};
+pub use owner::joined_rooms::{
+    Publication, RoomJoinSource, RoomNetwork, RoomReceiver, WakeOutcome,
+};
 pub use owner::role_model_availability;
 mod service;
 mod source_path;

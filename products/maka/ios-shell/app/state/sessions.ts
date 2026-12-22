@@ -1086,7 +1086,7 @@ export async function listHostDirectoryRoots(
 type JoinedRooms = ServiceMethods['agent']['joinedRooms']['output'];
 export type JoinedRoom = { rootId: string } & Pick<
   JoinedRooms['rooms'][number],
-  'sessionId' | 'membershipId' | 'title' | 'hostName'
+  'sessionId' | 'membershipId' | 'title' | 'hostName' | 'mode' | 'localSessionId'
 >;
 const joinedByHost = signal<
   Record<string, { generation: number } & (JoinedRooms | { error: string })>
