@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{error, file_url, presenter};
+use super::{error, file_url, root_presenter};
 use crate::media::{DocumentGallery, StagedFile, stage_document};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
@@ -136,10 +136,6 @@ struct Presentation {
 
 impl Presentation {
     fn dismiss(&self) {
-        if self.controller.isBeingPresented() {
-            // The presentation completion will dismiss it.
-            return;
-        }
         if self.controller.isBeingDismissed()
             && let Some(coordinator) = self.controller.transitionCoordinator()
         {
@@ -189,13 +185,13 @@ impl Presentation {
 
 fn present(
     mtm: MainThreadMarker,
+    top: &UIViewController,
     path: &Path,
     count: u32,
     selected: watch::Sender<u32>,
     closed: oneshot::Sender<()>,
-    cancel: CancellationToken,
+    shown: oneshot::Sender<()>,
 ) -> Result<MainThreadBound<Presentation>, JsError> {
-    let top = presenter(mtm)?;
     let url = file_url(path);
     let class = class!(QLPreviewController);
     // SAFETY: NSURL conforms to QLPreviewItem; this class is a UIViewController subclass.
@@ -224,23 +220,15 @@ fn present(
         }
         source
     };
-    let weak = Weak::from_retained(&controller);
-    let shown_source = source.clone();
-    let shown = RcBlock::new(move || {
-        if cancel.is_cancelled()
-            && let Some(controller) = weak.load()
-        {
-            Presentation {
-                controller,
-                source: shown_source.clone(),
-            }
-            .dismiss();
+    // UIKit may attach the presenter asynchronously. A rejected presentation drops
+    // its completion without calling it, closing the channel instead.
+    let shown = Cell::new(Some(shown));
+    let completion = RcBlock::new(move || {
+        if let Some(done) = shown.take() {
+            let _ = done.send(());
         }
     });
-    top.presentViewController_animated_completion(&controller, true, Some(&shown));
-    if controller.presentingViewController().is_none() {
-        return Err(error("Could not present Quick Look"));
-    }
+    top.presentViewController_animated_completion(&controller, true, Some(&completion));
     if count > 1 {
         let key = NSString::from_str("currentPreviewItemIndex");
         // SAFETY: Source implements the KVO callback and release removes it before either object drops.
@@ -254,31 +242,103 @@ fn present(
     ))
 }
 
+enum Start {
+    Presented(MainThreadBound<Presentation>),
+    Waiting {
+        transition: oneshot::Receiver<()>,
+        closed: oneshot::Sender<()>,
+        shown: oneshot::Sender<()>,
+    },
+    Cancelled,
+}
+
+fn start(
+    mtm: MainThreadMarker,
+    path: &Path,
+    count: u32,
+    selected: watch::Sender<u32>,
+    closed: oneshot::Sender<()>,
+    shown: oneshot::Sender<()>,
+) -> Result<Start, JsError> {
+    let mut top = root_presenter(mtm)?;
+    while let Some(next) = top.presentedViewController() {
+        top = next;
+        if top.isBeingDismissed() || top.isBeingPresented() {
+            break;
+        }
+    }
+    if top.isBeingDismissed() || top.isBeingPresented() {
+        let coordinator = top
+            .transitionCoordinator()
+            .ok_or_else(|| error("Presentation in transition"))?;
+        let (done, transition) = oneshot::channel();
+        let done = Cell::new(Some(done));
+        let completion = RcBlock::new(
+            move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
+                if let Some(done) = done.take() {
+                    let _ = done.send(());
+                }
+            },
+        );
+        if !coordinator.animateAlongsideTransition_completion(None, Some(&completion)) {
+            return Err(error("Could not observe presentation transition"));
+        }
+        return Ok(Start::Waiting {
+            transition,
+            closed,
+            shown,
+        });
+    }
+    present(mtm, &top, path, count, selected, closed, shown).map(Start::Presented)
+}
+
 pub(in crate::media) async fn show(
     files: &mut VecDeque<(u32, StagedFile)>,
     cancel: CancellationToken,
     mut gallery: Option<DocumentGallery>,
 ) -> Result<(), JsError> {
-    let (tx, rx) = oneshot::channel();
-    let (closed, mut dismissed) = oneshot::channel();
+    let (mut shown, presented) = oneshot::channel();
+    let (mut closed, mut dismissed) = oneshot::channel();
     let (selected, mut selection) = watch::channel(files[0].0);
     let count = gallery.as_ref().map_or(1, |g| g.count);
-    let path = files[0].1.path.clone();
-    let pending = cancel.clone();
-    DispatchQueue::main().exec_async(move || {
-        if tx.is_closed() {
-            return;
+    let presentation = loop {
+        let (tx, rx) = oneshot::channel();
+        let path = files[0].1.path.clone();
+        let pending = cancel.clone();
+        let selected = selected.clone();
+        DispatchQueue::main().exec_async(move || {
+            if tx.is_closed() {
+                return;
+            }
+            if pending.is_cancelled() {
+                let _ = tx.send(Ok(Start::Cancelled));
+            } else {
+                let mtm = MainThreadMarker::new().expect("main queue");
+                let _ = tx.send(start(mtm, &path, count, selected, closed, shown));
+            }
+        });
+        match rx.await.map_err(error)?? {
+            Start::Cancelled => return Ok(()),
+            Start::Presented(presentation) => break presentation,
+            Start::Waiting {
+                transition,
+                closed: next_closed,
+                shown: next_shown,
+            } => {
+                match cancel.run_until_cancelled(transition).await {
+                    Some(result) => result.map_err(error)?,
+                    None => return Ok(()),
+                }
+                closed = next_closed;
+                shown = next_shown;
+            }
         }
-        if pending.is_cancelled() {
-            let _ = tx.send(Ok(None));
-        } else {
-            let mtm = MainThreadMarker::new().expect("main queue");
-            let _ = tx.send(present(mtm, &path, count, selected, closed, pending).map(Some));
-        }
-    });
-    let Some(presentation) = rx.await.map_err(error)?? else {
-        return Ok(());
     };
+    // Even on cancellation, wait for UIKit to accept dismissal before releasing the file.
+    if presented.await.is_err() {
+        release(Arc::new(presentation)).await?;
+        return Err(error("Could not present Quick Look"));
+    }
     // Keep the weak UIKit data source and the staged file alive until either
     // UIKit's delegate or our programmatic dismissal signals completion.
     let presentation = Arc::new(presentation);
