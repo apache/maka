@@ -8112,7 +8112,13 @@ export function Conversation(props: ConversationProps) {
       ) {
         return [];
       }
-      return [{ keyPrefix: '', text: row.text, streaming: true }];
+      return [
+        {
+          keyPrefix: '',
+          text: row.text,
+          streaming: row.closedAt === null || Boolean(row.preview),
+        },
+      ];
     },
     scrollToRow: (rowKey) => {
       const index = displayKeys().indexOf(rowKey);

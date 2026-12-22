@@ -3700,7 +3700,7 @@ export function ChatScreen(
                     <Markdown
                       markdown={ctrl.livePreview().body}
                       options={{
-                        streaming: true,
+                        streaming: isRunning(),
                         preserveLineBreaks: true,
                       }}
                       streamReveal={{
