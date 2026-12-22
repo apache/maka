@@ -52,7 +52,7 @@ zstd.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["process", "test-util"] }
 zstd = { workspace = true, features = ["zdict_builder"] }
 
 [target.'cfg(windows)'.dependencies]
