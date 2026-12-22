@@ -17,8 +17,10 @@
  * under the License.
  */
 
-import { setTheme } from 'nsh';
+import { fontScale, platform, setTheme } from 'nsh';
 import canvas from './canvas.json' with { type: 'json' };
+
+export const largePhoneText = () => platform.idiom === 'phone' && fontScale() >= 2;
 
 const imageViewer = {
   'image-viewer-bg': '#000000',

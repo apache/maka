@@ -518,6 +518,8 @@ pub struct ViewProps {
     pub accessibility: Accessibility,
     /// `testID`: an identifier for UI tests.
     pub test_id: Option<Arc<str>>,
+    /// SF Symbol for the iOS Large Content Viewer, with the accessibility label as its title.
+    pub large_content_symbol: Option<Arc<str>>,
     /// `nativeID`: names the view for the embedding app's native code (a
     /// watched scroll view, `watchScroll`), apart from `testID`, which is
     /// for tests.

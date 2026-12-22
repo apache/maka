@@ -111,6 +111,7 @@ export type ApprovalReceipt = {
 function DeckButton(props: { disabled: boolean; step: -1 | 1; move: (step: -1 | 1) => void }) {
   return (
     <Button
+      ios={{ largeContentSymbol: props.step === -1 ? 'chevron.left' : 'chevron.right' }}
       accessibilityLabel={props.step === -1 ? tr('Previous request') : tr('Next request')}
       disabled={props.disabled}
       onPress={() => props.move(props.step)}

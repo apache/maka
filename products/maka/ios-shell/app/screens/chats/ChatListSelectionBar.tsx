@@ -48,7 +48,6 @@ import {
   GroupFooter,
   GroupRow,
   Icon,
-  type IconName,
   InsetGroup,
 } from '../../ui';
 import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
@@ -317,16 +316,27 @@ function ProjectPicker(props: { host: Picker; selection: ChatSelection }) {
   );
 }
 
+const toolSymbols = {
+  archive: 'archivebox',
+  restore: 'arrow.uturn.backward',
+  folder: 'folder',
+  trash: 'trash',
+};
+
 function Tool(props: {
   title: string;
-  icon: IconName;
+  icon: keyof typeof toolSymbols;
   danger?: boolean;
   disabled: boolean;
   onPress: () => void;
 }) {
+  const compact = () => windowSize().width < 360 * fontScale();
   const color = () => token(props.danger ? 'glass-destructive' : 'glass-foreground');
   return (
     <Button
+      ios={{
+        largeContentSymbol: compact() ? toolSymbols[props.icon] : undefined,
+      }}
       accessibilityLabel={props.title}
       disabled={props.disabled}
       onPress={props.onPress}
@@ -345,10 +355,7 @@ function Tool(props: {
         padding: 4,
       }}
     >
-      <If
-        when={windowSize().width >= 360 * fontScale()}
-        else={<Icon name={props.icon} color={color()} size={20} />}
-      >
+      <If when={!compact()} else={<Icon name={props.icon} color={color()} size={20} />}>
         <Text
           style={{
             ...type.subheadlineMedium,

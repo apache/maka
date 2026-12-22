@@ -417,6 +417,7 @@ fn a_tsx_hosts_attributes_win_over_the_roots_own_and_go_back() {
         &mut c,
         vec![
             js_description(Some("tsx")),
+            crate::Prop::LargeContentSymbol(Some("folder".into())),
             crate::Prop::Focusable(Some(false)),
         ],
     );
@@ -425,6 +426,7 @@ fn a_tsx_hosts_attributes_win_over_the_roots_own_and_go_back() {
     let props = props_of(&c, root);
     assert_eq!(props.accessibility.description.as_deref(), Some("tsx"));
     assert_eq!(props.focusable, Some(false));
+    assert_eq!(props.large_content_symbol.as_deref(), Some("folder"));
 
     apply(
         &mut c,
@@ -432,6 +434,10 @@ fn a_tsx_hosts_attributes_win_over_the_roots_own_and_go_back() {
             Op::SetProp {
                 id: 2,
                 prop: js_description(None),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: crate::Prop::LargeContentSymbol(None),
             },
             Op::SetProp {
                 id: 2,
@@ -443,6 +449,7 @@ fn a_tsx_hosts_attributes_win_over_the_roots_own_and_go_back() {
     let props = props_of(&c, root);
     assert_eq!(props.accessibility.description.as_deref(), Some("own"));
     assert_eq!(props.focusable, None);
+    assert_eq!(props.large_content_symbol, None);
 }
 
 /// A TSX app's `<Wraps accessibilityDescription="tsx">`, whose view gives

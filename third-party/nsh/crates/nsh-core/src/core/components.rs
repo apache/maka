@@ -637,7 +637,9 @@ pub(super) struct Instance {
 pub(super) fn js_host_attribute(prop: &Prop) -> bool {
     use crate::AccessibilityProp as A;
     match prop {
-        Prop::TestId(_) | Prop::Tooltip(_) | Prop::Focusable(_) => true,
+        Prop::TestId(_) | Prop::Tooltip(_) | Prop::Focusable(_) | Prop::LargeContentSymbol(_) => {
+            true
+        }
         Prop::Accessibility(a) => !matches!(a, A::Role(_) | A::State(_) | A::Orientation(_)),
         _ => false,
     }

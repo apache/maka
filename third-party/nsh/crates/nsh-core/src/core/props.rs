@@ -2115,6 +2115,13 @@ impl<M: TextEngine> Core<M> {
                 self.set_part_class(key, classes::Part::Content, &names);
                 return Ok(());
             }
+            Prop::LargeContentSymbol(value) => {
+                let props = node.props.get_or_insert_default();
+                if props.large_content_symbol != value {
+                    props.large_content_symbol = value;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
             Prop::TestId(value) => {
                 let props = node.props.get_or_insert_default();
                 if props.test_id != value {

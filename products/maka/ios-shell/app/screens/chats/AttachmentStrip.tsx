@@ -30,7 +30,7 @@ import {
   type ReadyAttachment,
 } from '../../state/attachments';
 import { showToast } from '../../state/hostPool';
-import { spacing, type } from '../../theme/tokens';
+import { largePhoneText, spacing, type } from '../../theme/tokens';
 import { Button, glassContentPressStyle, glassSurfaceStyle, Icon } from '../../ui';
 
 const attachmentStripHeight = 56;
@@ -280,6 +280,7 @@ function AttachmentRow(props: {
       </If>
       <If when={recording()}>
         <Button
+          ios={{ largeContentSymbol: 'square.and.arrow.up' }}
           accessibilityLabel={tr('Share or save')}
           disabled={sharing()}
           onPress={() => void shareRecording()}
@@ -298,16 +299,35 @@ function AttachmentRow(props: {
             )}
             disabled={action() === 'pick' && !props.composer.canReplace()}
             onPress={() => props.composer.recover(item().key)}
-            style={{ ...buttonStyle, maxWidth: 104 }}
+            ios={{
+              largeContentSymbol: largePhoneText()
+                ? action() === 'retry'
+                  ? 'arrow.clockwise'
+                  : 'folder'
+                : undefined,
+            }}
+            style={{ ...buttonStyle, maxWidth: largePhoneText() ? 44 : 104 }}
             activeStyle={glassContentPressStyle()}
           >
-            <Text style={{ ...type.caption, color: token('glass-foreground') }}>
-              {action() === 'retry' ? tr('Retry') : tr('Choose again')}
-            </Text>
+            <If
+              when={largePhoneText()}
+              else={
+                <Text style={{ ...type.caption, color: token('glass-foreground') }}>
+                  {action() === 'retry' ? tr('Retry') : tr('Choose again')}
+                </Text>
+              }
+            >
+              <Icon
+                name={action() === 'retry' ? 'refresh' : 'folder'}
+                color={token('glass-foreground')}
+                size={18}
+              />
+            </If>
           </Button>
         )}
       </If>
       <Button
+        ios={{ largeContentSymbol: 'xmark' }}
         accessibilityLabel={tr('Remove {name}', { name: label() })}
         onPress={() => props.composer.remove(item().key)}
         style={{

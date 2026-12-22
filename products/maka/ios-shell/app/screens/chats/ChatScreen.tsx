@@ -118,7 +118,7 @@ import {
   type SideDraftSource,
   type SideDraftRequest,
 } from '../../state/sideQuestions';
-import { spacing, type } from '../../theme/tokens';
+import { largePhoneText, spacing, type } from '../../theme/tokens';
 import {
   Button,
   ActionButton,
@@ -3059,7 +3059,9 @@ export function ChatScreen(
       list.scrollToIndex({ index, viewOffset: origin.viewOffset, animated: !reduceMotion() });
     };
 
-    const narrow = () => mainDraft() && windowSize().width - insets().left - insets().right < 640;
+    const narrow = () =>
+      mainDraft() &&
+      (largePhoneText() || windowSize().width - insets().left - insets().right < 640);
     const accessoryPadding = (inset: number) => Math.max(4, inset);
     // Reserve the gap between Changes and Dismiss, plus one slot for More.
     const shortcutBudget = () =>
@@ -3078,7 +3080,8 @@ export function ChatScreen(
       const metrics = contextMetrics();
       return metrics && contextRatio(metrics) != null ? 44 : 0;
     };
-    const shortcutSlots = () => Math.floor((shortcutBudget() - usageWidth()) / 44);
+    const shortcutSlots = () =>
+      largePhoneText() ? 0 : Math.floor((shortcutBudget() - usageWidth()) / 44);
     const iconOnlyAccessory = () =>
       narrow() || fontScale() >= 2 || windowSize().width - left() - right() < 320;
     const suggestionHeight = () =>
@@ -3315,7 +3318,15 @@ export function ChatScreen(
           break;
       }
     };
-    const glyph = () => {
+    const primarySymbols = {
+      refresh: 'arrow.clockwise',
+      mic: 'mic',
+      check: 'checkmark',
+      stop: 'stop.fill',
+      play: 'play.fill',
+      send: 'arrow.up',
+    };
+    const glyph = (): keyof typeof primarySymbols => {
       switch (primaryAction().kind) {
         case 'reconnect':
           return 'refresh';
@@ -3383,6 +3394,9 @@ export function ChatScreen(
       <Button
         testID="chat-primary-action"
         hitSlop={4}
+        ios={{
+          largeContentSymbol: primarySymbols[glyph()],
+        }}
         accessibilityLabel={actionLabel()}
         disabled={disabled()}
         accessibilityState={{
@@ -4101,6 +4115,7 @@ export function ChatScreen(
           >
             <If when={dictation.active()}>
               <Button
+                ios={{ largeContentSymbol: 'xmark' }}
                 accessibilityLabel={tr('Cancel dictation')}
                 onPress={dictation.cancel}
                 activeStyle={
@@ -4326,6 +4341,7 @@ export function ChatScreen(
                 <View
                   role="button"
                   testID="chat-thinking-accessory"
+                  ios={{ largeContentSymbol: 'slider.horizontal.3' }}
                   accessibilityLabel={tr('Thinking level')}
                   accessibilityState={{ expanded: thinkingOpen() }}
                   disabled={thinkingDisabled()}
@@ -4434,6 +4450,7 @@ export function ChatScreen(
                 >
                   <View
                     role="button"
+                    ios={{ largeContentSymbol: 'plus.forwardslash.minus' }}
                     accessibilityLabel={ctrl.isRoom() ? tr('Changes') : tr('Quote diff')}
                     hitSlop={{ top: 4, bottom: 4 }}
                     onPress={openFiles}
@@ -4468,6 +4485,7 @@ export function ChatScreen(
 
                 <View
                   role="button"
+                  ios={{ largeContentSymbol: 'keyboard.chevron.compact.down' }}
                   accessibilityLabel={tr('Dismiss keyboard')}
                   hitSlop={4}
                   onPress={() => {

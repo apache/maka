@@ -19,7 +19,7 @@ use nsh_engine::EngineControl;
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Retained, Weak},
-    runtime::AnyObject,
+    runtime::{AnyObject, ProtocolObject},
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
@@ -33,8 +33,9 @@ use objc2_ui_kit::{
     UIAccessibilityTraitSelected, UIAccessibilityTraitStaticText,
     UIAccessibilityTraitSummaryElement, UIAccessibilityTraitUpdatesFrequently,
     UIAccessibilityTraits, UIEvent, UIFocusAnimationCoordinator, UIFocusUpdateContext,
-    UIGestureRecognizer, UIGestureRecognizerState, UIKeyCommand, UIPress, UIPressesEvent,
-    UIResponder, UIScrollView, UITapGestureRecognizer, UITouch, UIView,
+    UIGestureRecognizer, UIGestureRecognizerState, UIImage, UIKeyCommand,
+    UILargeContentViewerInteraction, UIPress, UIPressesEvent, UIResponder, UIScrollView,
+    UITapGestureRecognizer, UITouch, UIView,
 };
 
 use crate::target::EventTarget;
@@ -545,6 +546,7 @@ impl FileDrag {
 #[derive(Default)]
 pub(crate) struct NshViewIvars {
     props: RefCell<ViewProps>,
+    viewer: RefCell<Option<Retained<UILargeContentViewerInteraction>>>,
     /// Where accessibility actions are reported (set once the view is mounted).
     control: RefCell<Option<EngineControl>>,
     /// The surface's target, for raw keys and focus (set once mounted). A
@@ -1128,6 +1130,19 @@ impl NshView {
                 drop.pending = None;
             }
         }
+        if self.ivars().props.borrow().large_content_symbol != props.large_content_symbol {
+            self.set_large_content_symbol(props.large_content_symbol.as_deref());
+        }
+        if props.large_content_symbol.is_some() {
+            self.setLargeContentTitle(
+                props
+                    .accessibility
+                    .label
+                    .as_deref()
+                    .map(NSString::from_str)
+                    .as_deref(),
+            );
+        }
         let late = self.late_step_value(&props);
         *self.ivars().props.borrow_mut() = props;
         *self.ivars().control.borrow_mut() = Some(control.clone());
@@ -1396,8 +1411,30 @@ impl NshView {
         self.ivars().glass_overflow.set(visible);
     }
 
+    fn set_large_content_symbol(&self, symbol: Option<&str>) {
+        let mut viewer = self.ivars().viewer.borrow_mut();
+        self.setShowsLargeContentViewer(symbol.is_some());
+        if let Some(symbol) = symbol {
+            let image = UIImage::systemImageNamed(&NSString::from_str(symbol));
+            self.setLargeContentImage(image.as_deref());
+            self.setScalesLargeContentImage(true);
+            if viewer.is_none() {
+                let interaction = UILargeContentViewerInteraction::new(self.mtm());
+                self.addInteraction(ProtocolObject::from_ref(&*interaction));
+                *viewer = Some(interaction);
+            }
+        } else if let Some(interaction) = viewer.take() {
+            self.removeInteraction(ProtocolObject::from_ref(&*interaction));
+            self.setLargeContentImage(None);
+            self.setLargeContentTitle(None);
+        }
+    }
+
     /// Replaces the label of the props set last (`MountItem::AccessibilityLabel`).
     pub(crate) fn set_accessibility_label(&self, label: Option<std::sync::Arc<str>>) {
+        if self.ivars().viewer.borrow().is_some() {
+            self.setLargeContentTitle(label.as_deref().map(NSString::from_str).as_deref());
+        }
         self.ivars().props.borrow_mut().accessibility.label = label;
     }
 
