@@ -612,6 +612,25 @@ impl Query for ActiveMembership {
     }
 }
 
+pub struct LeavingMembership {
+    pub home: Home,
+    pub room: String,
+}
+impl Query for LeavingMembership {
+    type Output = Option<String>;
+
+    fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
+        Ok(db
+            .query_row(
+                "SELECT membership_id FROM agent_joined_remote_rooms
+                 WHERE home_peer_id=? AND home_root_id=? AND room_id=? AND state!='revoked' AND state='leaving'",
+                params![self.home.peer_id, self.home.root_id, self.room],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+}
+
 pub struct ActiveRooms {
     pub local_session: Option<String>,
 }
