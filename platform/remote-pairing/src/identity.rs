@@ -149,7 +149,7 @@ impl DeviceIdentity {
         }
     }
 
-    fn load(path: &Path) -> Result<Self, PairingError> {
+    pub fn load(path: &Path) -> Result<Self, PairingError> {
         let mut file = fs::File::open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() != 32 {

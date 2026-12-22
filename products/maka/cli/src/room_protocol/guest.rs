@@ -30,7 +30,8 @@ use maka_agent_native::{RoomJoinSource, WakeOutcome};
 use maka_agent_state::room::{
     guest::{
         ActiveMembership, BeginJoin, BindableAgent, Change, Completion, Deny, Home, Joined,
-        JoinedRoom, JoinedState, Resume, Settle, UnsettledWakeSessions, Update, room_uri,
+        JoinedRoom, JoinedState, LeavingMembership, Resume, Settle, UnsettledWakeSessions, Update,
+        room_uri,
     },
     invite::validate_display_name,
 };
@@ -253,6 +254,28 @@ impl Drop for InFlightDialGuard {
     }
 }
 
+type RoomJoinKey = (String, String, String);
+
+struct RoomJoinGuard {
+    locks: Arc<Mutex<HashMap<RoomJoinKey, Weak<tokio::sync::Mutex<()>>>>>,
+    key: RoomJoinKey,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for RoomJoinGuard {
+    fn drop(&mut self) {
+        // Release the mutex guard (and its strong Arc) before pruning the map entry.
+        drop(self.guard.take());
+        let mut locks = self.locks.lock().unwrap();
+        if locks
+            .get(&self.key)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            locks.remove(&self.key);
+        }
+    }
+}
+
 struct Guest {
     receiver: Arc<RwLock<Option<RoomReceiver>>>,
     host: OnceLock<Weak<Host>>,
@@ -264,6 +287,7 @@ struct Guest {
     root: PathBuf,
     links: Mutex<HashMap<String, Arc<Link>>>,
     in_flight_dials: Arc<Mutex<HashMap<String, Arc<InFlightDial>>>>,
+    join_locks: Arc<Mutex<HashMap<RoomJoinKey, Weak<tokio::sync::Mutex<()>>>>>,
     binding_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     binding_watches: Mutex<HashMap<String, watch::Sender<u64>>>,
     pending_intents: Mutex<HashMap<String, Option<String>>>,
@@ -313,6 +337,7 @@ impl GuestRooms {
                 root,
                 links: Default::default(),
                 in_flight_dials: Default::default(),
+                join_locks: Default::default(),
                 binding_locks: Default::default(),
                 binding_watches: Default::default(),
                 pending_intents: Default::default(),
@@ -531,6 +556,7 @@ impl GuestRooms {
             }
             _ => None,
         };
+        let human_display_name = validate_pairing_name(name)?.to_owned();
         let home = Home {
             peer_id: invite.home_peer_id,
             root_id: invite.home_root_id,
@@ -538,6 +564,26 @@ impl GuestRooms {
         // Never persist short-lived RoomInvite grants to SQLite; Redeem returns the
         // durable peer-bound RoomMember routes persisted on activation.
         let pending_routes = invite.routes.stripped_grants();
+        let pending_routes_json = serde_json::to_string(&pending_routes)?;
+        let _room_join_guard = self.guest.lock_room_join(&home, &invite.room_id).await;
+        if let Some(leaving_id) = self
+            .guest
+            .data
+            .query(LeavingMembership {
+                home: home.clone(),
+                room: invite.room_id.clone(),
+            })
+            .await?
+        {
+            if let Some(session_id) = local_session_id.as_deref() {
+                self.guest
+                    .data
+                    .query(BindableAgent(session_id.to_owned()))
+                    .await?;
+            }
+            self.supersede_leaving_room(&leaving_id, &home, &invite.routes)
+                .await?;
+        }
         let mut join = self
             .guest
             .data
@@ -548,9 +594,9 @@ impl GuestRooms {
                 room_title: invite.room_title,
                 home_name: invite.host_name,
                 mode: invite.mode.as_str().into(),
-                routes_json: serde_json::to_string(&pending_routes)?,
+                routes_json: pending_routes_json,
                 local_session_id,
-                human_display_name: validate_pairing_name(name)?.to_owned(),
+                human_display_name,
                 at: now_ms() as i64,
             })
             .await?;
@@ -747,6 +793,45 @@ impl GuestRooms {
 
     pub async fn connection(&self, id: &str) -> Result<RoomClient> {
         Ok(self.active_link(id).await?.1)
+    }
+
+    async fn supersede_leaving_room(
+        &self,
+        old_id: &str,
+        home: &Home,
+        fresh_routes: &RoomRoutes,
+    ) -> Result<()> {
+        const SUPERSEDE_LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
+        let lock = self.guest.binding_lock(old_id);
+        let _guard = lock.lock().await;
+        let room = self.joined(old_id).await?;
+        let Some(room) = room else {
+            self.guest.drop_binding_state(old_id);
+            return Ok(());
+        };
+        if room.state != JoinedState::Leaving {
+            if room.state == JoinedState::Revoked {
+                self.guest.drop_binding_state(old_id);
+            }
+            return Ok(());
+        }
+        // Only abort background follow after taking binding_lock so a racing finish_leave
+        // that already committed revoke finishes cleanup(key) before we proceed.
+        self.subscriptions.lock().unwrap().remove(old_id);
+        if let Some(key_file) = room.key_file.as_deref() {
+            self.guest
+                .best_effort_leave_via_routes(
+                    old_id,
+                    key_file,
+                    &home.peer_id,
+                    fresh_routes,
+                    SUPERSEDE_LEAVE_TIMEOUT,
+                )
+                .await;
+        }
+        let result = self.guest.cleanup(self.guest.revoke(old_id).await?).await;
+        self.guest.drop_binding_state(old_id);
+        result
     }
 
     async fn begin_leave(&self, id: &str) -> Result<()> {
@@ -1098,6 +1183,28 @@ impl Guest {
             .await?)
     }
 
+    async fn lock_room_join(&self, home: &Home, room_id: &str) -> RoomJoinGuard {
+        let key = (
+            home.peer_id.clone(),
+            home.root_id.clone(),
+            room_id.to_owned(),
+        );
+        let lock = {
+            let mut locks = self.join_locks.lock().unwrap();
+            locks.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(key.clone(), Arc::downgrade(&fresh));
+                fresh
+            })
+        };
+        let guard = lock.lock_owned().await;
+        RoomJoinGuard {
+            locks: self.join_locks.clone(),
+            key,
+            guard: Some(guard),
+        }
+    }
+
     fn binding_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.binding_locks
             .lock()
@@ -1261,13 +1368,117 @@ impl Guest {
         Ok(())
     }
 
-    async fn finish_leave(&self, id: &str, room: &JoinedRoom) -> Result<()> {
-        let (_link, client, _inflight) = self.open_in_flight(room).await?;
-        match client.leave(id).await {
-            Ok(()) => {}
-            Err(error) if error.is::<super::Denied>() => {}
-            Err(error) => return Err(error),
+    async fn best_effort_leave_on_link(
+        id: &str,
+        client: &RoomClient,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        match tokio::time::timeout_at(deadline, client.leave(id)).await {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) if error.is::<super::Denied>() => {
+                log::debug!("Home already rejected leaving room membership {id}: {error}");
+                true
+            }
+            Ok(Err(error)) => {
+                log::warn!("Best-effort leave for {id} on cached link failed: {error}");
+                false
+            }
+            Err(_) => {
+                log::warn!("Best-effort leave for {id} on cached link timed out");
+                false
+            }
         }
+    }
+
+    async fn best_effort_leave_via_routes(
+        &self,
+        id: &str,
+        key_file: &str,
+        home_peer_id: &str,
+        routes: &RoomRoutes,
+        budget: Duration,
+    ) {
+        let deadline = tokio::time::Instant::now() + budget;
+        if let Some((link, _inflight)) = self.live_link_in_flight(key_file).await {
+            if Self::best_effort_leave_on_link(id, &link.client, deadline).await
+                || Self::link_is_healthy(&link)
+            {
+                return;
+            }
+        }
+        let _dial_guard =
+            match tokio::time::timeout_at(deadline, self.lock_exclusive_dial(key_file)).await {
+                Ok(guard) => guard,
+                Err(_) => {
+                    log::warn!("Best-effort leave for {id} timed out waiting for dial slot");
+                    return;
+                }
+            };
+        if let Some((link, _inflight)) = self.live_link_in_flight(key_file).await {
+            let _ = Self::best_effort_leave_on_link(id, &link.client, deadline).await;
+            return;
+        }
+        self.drop_cached_link_now(key_file).await;
+        let path = self.root.join(key_file);
+        let identity = match tokio::task::spawn_blocking(move || DeviceIdentity::load(&path)).await
+        {
+            Ok(Ok(identity)) => identity,
+            Ok(Err(error)) => {
+                log::debug!(
+                    "Skipping best-effort leave for {id}: guest identity key unavailable ({error})"
+                );
+                return;
+            }
+            Err(error) => {
+                log::warn!("Skipping best-effort leave for {id}: key load task failed ({error})");
+                return;
+            }
+        };
+        let bootstrap_ep =
+            match tokio::time::timeout_at(deadline, PeerEndpoint::bind_room(&identity, routes))
+                .await
+            {
+                Ok(Ok(ep)) => ep,
+                Ok(Err(error)) => {
+                    log::warn!("Best-effort leave for {id} failed to bind endpoint: {error}");
+                    return;
+                }
+                Err(_) => {
+                    log::warn!("Best-effort leave for {id} timed out binding endpoint");
+                    return;
+                }
+            };
+        let leave_result = tokio::time::timeout_at(deadline, async {
+            let client = RoomClient(bootstrap_ep.connect_room(home_peer_id, routes).await?);
+            client.leave(id).await
+        })
+        .await;
+        bootstrap_ep.close().await;
+        match leave_result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if error.is::<super::Denied>() => {
+                log::debug!("Home already rejected leaving room membership {id}: {error}");
+            }
+            Ok(Err(error)) => {
+                log::warn!("Best-effort leave for {id} over fresh invite routes failed: {error}");
+            }
+            Err(_) => {
+                log::warn!("Best-effort leave for {id} over fresh invite routes timed out");
+            }
+        }
+    }
+
+    async fn finish_leave(&self, id: &str, room: &JoinedRoom) -> Result<()> {
+        {
+            let (_link, client, _inflight) = self.open_in_flight(room).await?;
+            match client.leave(id).await {
+                Ok(()) => {}
+                Err(error) if error.is::<super::Denied>() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let lock = self.binding_lock(id);
+        let _guard = lock.lock().await;
         let result = self.cleanup(self.revoke(id).await?).await;
         self.drop_binding_state(id);
         result

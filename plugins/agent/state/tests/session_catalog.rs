@@ -3872,3 +3872,211 @@ async fn unsettled_wake_sessions_skips_queue_when_empty_and_uses_covering_index(
         .unwrap();
     assert!(after.is_empty());
 }
+
+#[tokio::test]
+async fn leaving_membership_matches_only_leaving_state_and_revoke_unblocks_rejoin() {
+    use maka_agent_state::room::guest::{
+        BeginJoin, Change as GuestChange, Home, LeavingMembership, Update as GuestUpdate,
+    };
+
+    let dir = tempdir().unwrap();
+    let (root, _store, _owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let home = Home {
+        peer_id: "home_peer_leave".into(),
+        root_id: "home_root_leave".into(),
+    };
+
+    let join1 = data
+        .write(BeginJoin {
+            home: home.clone(),
+            invite_id: "inv_1".into(),
+            room_id: "room_1".into(),
+            room_title: "Room 1".into(),
+            home_name: "Host".into(),
+            mode: "collaborate".into(),
+            routes_json: r#"{"relays":[]}"#.into(),
+            local_session_id: None,
+            human_display_name: "Bob".into(),
+            at: 100,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        data.query(LeavingMembership {
+            home: home.clone(),
+            room: "room_1".into(),
+        })
+        .await
+        .unwrap(),
+        None
+    );
+
+    data.write(GuestUpdate {
+        membership_id: "m_leave_1".into(),
+        change: GuestChange::Activate {
+            join_id: join1.join_id,
+            routes_json: None,
+        },
+        at: 101,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        data.query(LeavingMembership {
+            home: home.clone(),
+            room: "room_1".into(),
+        })
+        .await
+        .unwrap(),
+        None
+    );
+
+    data.write(GuestUpdate {
+        membership_id: "m_leave_1".into(),
+        change: GuestChange::Leave,
+        at: 102,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        data.query(LeavingMembership {
+            home: home.clone(),
+            room: "room_1".into(),
+        })
+        .await
+        .unwrap()
+        .as_deref(),
+        Some("m_leave_1")
+    );
+    assert!(matches!(
+        data.write(BeginJoin {
+            home: home.clone(),
+            invite_id: "inv_blocked".into(),
+            room_id: "room_1".into(),
+            room_title: "Room 1".into(),
+            home_name: "Host".into(),
+            mode: "collaborate".into(),
+            routes_json: r#"{"relays":[]}"#.into(),
+            local_session_id: None,
+            human_display_name: "Bob".into(),
+            at: 103,
+        })
+        .await,
+        Err(maka_event_log::StoreError::InvalidTransition(_))
+    ));
+
+    let join2 = data
+        .write(BeginJoin {
+            home: home.clone(),
+            invite_id: "inv_room2".into(),
+            room_id: "room_2".into(),
+            room_title: "Room 2".into(),
+            home_name: "Host".into(),
+            mode: "collaborate".into(),
+            routes_json: r#"{"relays":[]}"#.into(),
+            local_session_id: None,
+            human_display_name: "Bob".into(),
+            at: 104,
+        })
+        .await
+        .unwrap();
+    assert_eq!(join2.key_file, join1.key_file);
+    data.write(GuestUpdate {
+        membership_id: "m_other_room".into(),
+        change: GuestChange::Activate {
+            join_id: join2.join_id,
+            routes_json: None,
+        },
+        at: 105,
+    })
+    .await
+    .unwrap();
+
+    let released_while_sibling_active = data
+        .write(GuestUpdate {
+            membership_id: "m_leave_1".into(),
+            change: GuestChange::Revoke,
+            at: 106,
+        })
+        .await
+        .unwrap();
+    assert_eq!(released_while_sibling_active, None);
+    assert_eq!(
+        data.query(LeavingMembership {
+            home: home.clone(),
+            room: "room_1".into(),
+        })
+        .await
+        .unwrap(),
+        None
+    );
+
+    let rejoin_shared_key = data
+        .write(BeginJoin {
+            home: home.clone(),
+            invite_id: "inv_rejoin_1".into(),
+            room_id: "room_1".into(),
+            room_title: "Room 1".into(),
+            home_name: "Host".into(),
+            mode: "collaborate".into(),
+            routes_json: r#"{"relays":[]}"#.into(),
+            local_session_id: None,
+            human_display_name: "Bob".into(),
+            at: 107,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rejoin_shared_key.key_file, join1.key_file);
+    data.write(GuestUpdate {
+        membership_id: "m_rejoin_1".into(),
+        change: GuestChange::Activate {
+            join_id: rejoin_shared_key.join_id,
+            routes_json: None,
+        },
+        at: 108,
+    })
+    .await
+    .unwrap();
+
+    data.write(GuestUpdate {
+        membership_id: "m_other_room".into(),
+        change: GuestChange::Revoke,
+        at: 109,
+    })
+    .await
+    .unwrap();
+    data.write(GuestUpdate {
+        membership_id: "m_rejoin_1".into(),
+        change: GuestChange::Leave,
+        at: 110,
+    })
+    .await
+    .unwrap();
+    let released_last = data
+        .write(GuestUpdate {
+            membership_id: "m_rejoin_1".into(),
+            change: GuestChange::Revoke,
+            at: 111,
+        })
+        .await
+        .unwrap();
+    assert_eq!(released_last.as_deref(), Some(join1.key_file.as_str()));
+
+    let rejoin_fresh_key = data
+        .write(BeginJoin {
+            home,
+            invite_id: "inv_rejoin_2".into(),
+            room_id: "room_1".into(),
+            room_title: "Room 1".into(),
+            home_name: "Host".into(),
+            mode: "collaborate".into(),
+            routes_json: r#"{"relays":[]}"#.into(),
+            local_session_id: None,
+            human_display_name: "Bob".into(),
+            at: 112,
+        })
+        .await
+        .unwrap();
+    assert_ne!(rejoin_fresh_key.key_file, join1.key_file);
+}

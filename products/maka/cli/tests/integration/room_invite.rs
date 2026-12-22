@@ -5591,3 +5591,570 @@ async fn guest_agent_update_response_loss_and_restart_convergence_prevent_hol_li
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn rejoin_with_fresh_invite_supersedes_dead_route_leaving_and_cleans_up_old_membership() {
+    use maka_agent_state::room::guest::JoinedState;
+    use maka_cli::room_protocol::RoomGrantSource;
+    use maka_host_runtime::application::host::remote_access::PathSource;
+    use maka_remote_pairing::DeviceIdentity;
+
+    timeout(Duration::from_secs(90), async {
+        let secret_a_str = "dead-leave-secret-A";
+        let secret_b_str = "dead-leave-secret-B";
+        let tls_a = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let tls_b = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let relay_a_srv = RelayServer::bind(
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Some(&tls_a),
+            Some(secret_a_str.into()),
+        )
+        .await
+        .unwrap();
+        let relay_b_srv = RelayServer::bind(
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Some(&tls_b),
+            Some(secret_b_str.into()),
+        )
+        .await
+        .unwrap();
+        let ep_a = RelayEndpoint {
+            url: format!("https://{}", relay_a_srv.https_addr().unwrap()),
+            cert_sha256: Some(hex::encode(tls_a.cert_sha256())),
+            quic_port: None,
+        };
+        let ep_b = RelayEndpoint {
+            url: format!("https://{}", relay_b_srv.https_addr().unwrap()),
+            cert_sha256: Some(hex::encode(tls_b.cert_sha256())),
+            quic_port: None,
+        };
+        let relay_a = Relay::new(&ep_a, None, Some(secret_a_str.into())).unwrap();
+        let relay_b = Relay::new(&ep_b, None, Some(secret_b_str.into())).unwrap();
+
+        let alice_sb = Sandbox::new().await.unwrap();
+        let bob_sb = Sandbox::new().await.unwrap();
+        let (alice_host, alice_store) = machine(&alice_sb).await;
+        let (_bob_host, bob_store) = machine(&bob_sb).await;
+
+        let owner = RunOwner {
+            deployment: alice_host.source().deployment,
+            namespace: serde_json::from_value(json!([Uuid::new_v4()])).unwrap(),
+        };
+        let alice_data = alice_store.data_writer().unwrap();
+        let alice_rooms = RoomStore::new(alice_data.clone(), owner.clone());
+        let room_cfg = json!({
+            "title": "Dead Route Leave Room",
+            "incognito": false,
+            "kind": "room",
+            "labels": [],
+            "pinned": false
+        });
+        alice_store
+            .create_session("s_dead_leave", "s_dead_leave", &room_cfg, 1000)
+            .await
+            .unwrap();
+        alice_data
+            .write(alice_rooms.create_statement("s_dead_leave".into()))
+            .await
+            .unwrap();
+
+        let grants = RoomGrantSource::default();
+        grants.set_local_relays(std::slice::from_ref(&relay_a));
+        let home = RoomHome::new(alice_host.clone(), alice_data.clone(), owner.clone())
+            .with_grants(grants.clone());
+        let stop_a = CancellationToken::new();
+        let (send_a, _recv_a) = HostPeerTransport::ingress();
+        let transport_a = home
+            .attach(
+                HostPeerTransport::bind(&alice_host, std::slice::from_ref(&relay_a), true)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+        let ready_a = transport_a.wait_for_relay().await.unwrap();
+        alice_host
+            .set_native_relays(PathSource::ManualPublic, ready_a.clone())
+            .unwrap();
+        let serving_a = tokio::spawn(transport_a.serve(send_a, stop_a.clone(), |_, _| {}));
+
+        let now_a = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let invite_a_routes = grants
+            .mint_invite_routes(ready_a, vec![], now_a + 60_000)
+            .await
+            .unwrap();
+        let invite_a = home
+            .issue(
+                "s_dead_leave",
+                "Alice",
+                RoomMode::Collaborate,
+                invite_a_routes,
+                1,
+                now_a + 60_000,
+            )
+            .await
+            .unwrap();
+
+        let bob_data = bob_store.data_writer().unwrap();
+        let bob = GuestRooms::new(bob_data.clone(), bob_sb.root.clone());
+        let old_id = bob.join(&invite_a, "Bob", None).await.unwrap();
+        let old_row = bob.joined(&old_id).await.unwrap().unwrap();
+        assert_eq!(old_row.state, JoinedState::Active);
+        let old_key_file = old_row.key_file.clone().unwrap();
+        let old_key_path = bob_sb.root.join(&old_key_file);
+        assert!(old_key_path.exists());
+        let old_peer = DeviceIdentity::load(&old_key_path)
+            .unwrap()
+            .public_key()
+            .to_string();
+        alice_rooms
+            .authorize_member(&old_peer, &old_id)
+            .await
+            .unwrap();
+
+        bob.connection(&old_id)
+            .await
+            .unwrap()
+            .request(
+                &old_id,
+                RoomRequest::Post {
+                    text: "before relay A died".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        stop_a.cancel();
+        serving_a.await.unwrap().unwrap();
+        alice_host.stop_remote_path(PathSource::ManualPublic);
+        relay_a_srv.shutdown().await.unwrap();
+
+        assert!(
+            bob.leave(&old_id).await.is_err(),
+            "leave over dead Relay A must fail and leave membership in leaving state"
+        );
+        let stuck_row = bob.joined(&old_id).await.unwrap().unwrap();
+        assert_eq!(stuck_row.state, JoinedState::Leaving);
+        assert!(old_key_path.exists());
+
+        grants.set_local_relays(std::slice::from_ref(&relay_b));
+        let stop_b = CancellationToken::new();
+        let (send_b, _recv_b) = HostPeerTransport::ingress();
+        let transport_b = home
+            .attach(
+                HostPeerTransport::bind(&alice_host, std::slice::from_ref(&relay_b), true)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+        let ready_b = transport_b.wait_for_relay().await.unwrap();
+        alice_host
+            .set_native_relays(PathSource::ManualPublic, ready_b.clone())
+            .unwrap();
+        let serving_b = tokio::spawn(transport_b.serve(send_b, stop_b.clone(), |_, _| {}));
+
+        let now_b = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let invite_b_routes = grants
+            .mint_invite_routes(ready_b.clone(), vec![], now_b + 60_000)
+            .await
+            .unwrap();
+        let invite_b = home
+            .issue(
+                "s_dead_leave",
+                "Alice",
+                RoomMode::Collaborate,
+                invite_b_routes,
+                2,
+                now_b + 60_000,
+            )
+            .await
+            .unwrap();
+
+        assert!(bob.join("not-a-valid-invite", "Bob", None).await.is_err());
+        assert!(bob.join(&invite_b, "   ", None).await.is_err());
+        assert!(
+            bob.join(&invite_b, "Bob", Some("missing_session".into()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            bob.joined(&old_id).await.unwrap().unwrap().state,
+            JoinedState::Leaving,
+            "invalid join attempts must not disturb the existing leaving row"
+        );
+        assert!(old_key_path.exists());
+
+        let new_id = bob.join(&invite_b, "Bob", None).await.unwrap();
+        assert_ne!(new_id, old_id);
+
+        let revoked_old = bob.joined(&old_id).await.unwrap().unwrap();
+        assert_eq!(revoked_old.state, JoinedState::Revoked);
+        assert!(
+            !old_key_path.exists(),
+            "old guest identity key file must be removed once the leaving row is superseded"
+        );
+
+        let new_row = bob.joined(&new_id).await.unwrap().unwrap();
+        assert_eq!(new_row.state, JoinedState::Active);
+        let new_key_file = new_row.key_file.clone().unwrap();
+        assert_ne!(new_key_file, old_key_file);
+        let new_peer = DeviceIdentity::load(&bob_sb.root.join(&new_key_file))
+            .unwrap()
+            .public_key()
+            .to_string();
+
+        assert!(
+            alice_rooms
+                .authorize_member(&old_peer, &old_id)
+                .await
+                .is_err(),
+            "Home must have revoked the superseded leaving membership via the fresh routes"
+        );
+        alice_rooms
+            .authorize_member(&new_peer, &new_id)
+            .await
+            .unwrap();
+
+        let posted = bob
+            .connection(&new_id)
+            .await
+            .unwrap()
+            .request(
+                &new_id,
+                RoomRequest::Post {
+                    text: "rejoined over relay B".into(),
+                    mentions: vec![],
+                    reply_to: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            posted
+                .items
+                .iter()
+                .any(|item| item.text == "rejoined over relay B")
+        );
+
+        let bob_client = bob.connection(&new_id).await.unwrap();
+        let mut bob_view = bob_client.subscribe(&new_id).await.unwrap();
+        let before_wm = bob_view.next().await.unwrap();
+        alice_data
+            .write(alice_rooms.post_statement(Post {
+                session: "s_dead_leave".into(),
+                id: "rm_home_after_rejoin".into(),
+                at: UnixMillis(2000),
+                author: RoomAuthor::Human,
+                content: "home reply over relay B".into(),
+                reply_to: None,
+                mentions: vec![],
+                deliveries: vec![],
+                published_evidence: vec![],
+            }))
+            .await
+            .unwrap();
+        loop {
+            let wm = bob_view.next().await.unwrap();
+            if wm.through > before_wm.through {
+                break;
+            }
+        }
+        let received = bob_client.request(&new_id, tail()).await.unwrap();
+        assert!(
+            received
+                .items
+                .iter()
+                .any(|item| item.text == "home reply over relay B"),
+            "rejoined Guest must receive new messages posted by Home"
+        );
+        drop(bob_view);
+
+        let invite_b2_routes = grants
+            .mint_invite_routes(ready_b, vec![], now_b + 60_000)
+            .await
+            .unwrap();
+        let invite_b2 = home
+            .issue(
+                "s_dead_leave",
+                "Alice",
+                RoomMode::Collaborate,
+                invite_b2_routes,
+                1,
+                now_b + 60_000,
+            )
+            .await
+            .unwrap();
+        let still_active_id = bob.join(&invite_b2, "Bob", None).await.unwrap();
+        assert_eq!(
+            still_active_id, new_id,
+            "re-joining an active room must keep the active membership intact"
+        );
+
+        stop_b.cancel();
+        serving_b.await.unwrap().unwrap();
+        relay_b_srv.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_rejoin_with_two_invites_supersedes_leaving_and_leaves_single_home_member() {
+    use maka_agent_state::room::guest::JoinedState;
+    use maka_cli::room_protocol::RoomGrantSource;
+    use maka_event_log::connection::Query;
+    use maka_host_runtime::application::host::remote_access::PathSource;
+    use maka_remote_pairing::DeviceIdentity;
+    use rusqlite::Connection;
+
+    struct ActiveRoomMemberships(String);
+    impl Query for ActiveRoomMemberships {
+        type Output = Vec<String>;
+        fn execute(self, db: &Connection) -> Result<Self::Output, maka_event_log::StoreError> {
+            let mut stmt = db.prepare(
+                "SELECT membership_id FROM agent_room_memberships
+                 WHERE room=? AND status='active' ORDER BY membership_id",
+            )?;
+            let ids = stmt
+                .query_map([self.0], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ids)
+        }
+    }
+
+    timeout(Duration::from_secs(90), async {
+        let secret_a_str = "concurrent-rejoin-secret-A";
+        let secret_b_str = "concurrent-rejoin-secret-B";
+        let tls_a = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let tls_b = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let relay_a_srv = RelayServer::bind(
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Some(&tls_a),
+            Some(secret_a_str.into()),
+        )
+        .await
+        .unwrap();
+        let relay_b_srv = RelayServer::bind(
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Some(&tls_b),
+            Some(secret_b_str.into()),
+        )
+        .await
+        .unwrap();
+        let ep_a = RelayEndpoint {
+            url: format!("https://{}", relay_a_srv.https_addr().unwrap()),
+            cert_sha256: Some(hex::encode(tls_a.cert_sha256())),
+            quic_port: None,
+        };
+        let ep_b = RelayEndpoint {
+            url: format!("https://{}", relay_b_srv.https_addr().unwrap()),
+            cert_sha256: Some(hex::encode(tls_b.cert_sha256())),
+            quic_port: None,
+        };
+        let relay_a = Relay::new(&ep_a, None, Some(secret_a_str.into())).unwrap();
+        let relay_b = Relay::new(&ep_b, None, Some(secret_b_str.into())).unwrap();
+
+        let alice_sb = Sandbox::new().await.unwrap();
+        let bob_sb = Sandbox::new().await.unwrap();
+        let (alice_host, alice_store) = machine(&alice_sb).await;
+        let (_bob_host, bob_store) = machine(&bob_sb).await;
+
+        let owner = RunOwner {
+            deployment: alice_host.source().deployment,
+            namespace: serde_json::from_value(json!([Uuid::new_v4()])).unwrap(),
+        };
+        let alice_data = alice_store.data_writer().unwrap();
+        let alice_rooms = RoomStore::new(alice_data.clone(), owner.clone());
+        let room_cfg = json!({
+            "title": "Concurrent Rejoin Room",
+            "incognito": false,
+            "kind": "room",
+            "labels": [],
+            "pinned": false
+        });
+        alice_store
+            .create_session(
+                "s_concurrent_rejoin",
+                "s_concurrent_rejoin",
+                &room_cfg,
+                1000,
+            )
+            .await
+            .unwrap();
+        alice_data
+            .write(alice_rooms.create_statement("s_concurrent_rejoin".into()))
+            .await
+            .unwrap();
+
+        let grants = RoomGrantSource::default();
+        grants.set_local_relays(std::slice::from_ref(&relay_a));
+        let home = RoomHome::new(alice_host.clone(), alice_data.clone(), owner.clone())
+            .with_grants(grants.clone());
+        let stop_a = CancellationToken::new();
+        let (send_a, _recv_a) = HostPeerTransport::ingress();
+        let transport_a = home
+            .attach(
+                HostPeerTransport::bind(&alice_host, std::slice::from_ref(&relay_a), true)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+        let ready_a = transport_a.wait_for_relay().await.unwrap();
+        alice_host
+            .set_native_relays(PathSource::ManualPublic, ready_a.clone())
+            .unwrap();
+        let serving_a = tokio::spawn(transport_a.serve(send_a, stop_a.clone(), |_, _| {}));
+
+        let now_a = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let invite_a_routes = grants
+            .mint_invite_routes(ready_a, vec![], now_a + 60_000)
+            .await
+            .unwrap();
+        let invite_a = home
+            .issue(
+                "s_concurrent_rejoin",
+                "Alice",
+                RoomMode::Collaborate,
+                invite_a_routes,
+                1,
+                now_a + 60_000,
+            )
+            .await
+            .unwrap();
+
+        let bob_data = bob_store.data_writer().unwrap();
+        let bob = GuestRooms::new(bob_data.clone(), bob_sb.root.clone());
+        let old_id = bob.join(&invite_a, "Bob", None).await.unwrap();
+        let old_key_path = bob_sb.root.join(
+            bob.joined(&old_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .key_file
+                .unwrap(),
+        );
+        let old_peer = DeviceIdentity::load(&old_key_path)
+            .unwrap()
+            .public_key()
+            .to_string();
+
+        stop_a.cancel();
+        serving_a.await.unwrap().unwrap();
+        alice_host.stop_remote_path(PathSource::ManualPublic);
+        relay_a_srv.shutdown().await.unwrap();
+
+        assert!(bob.leave(&old_id).await.is_err());
+        assert_eq!(
+            bob.joined(&old_id).await.unwrap().unwrap().state,
+            JoinedState::Leaving
+        );
+
+        grants.set_local_relays(std::slice::from_ref(&relay_b));
+        let stop_b = CancellationToken::new();
+        let (send_b, _recv_b) = HostPeerTransport::ingress();
+        let transport_b = home
+            .attach(
+                HostPeerTransport::bind(&alice_host, std::slice::from_ref(&relay_b), true)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+        let ready_b = transport_b.wait_for_relay().await.unwrap();
+        alice_host
+            .set_native_relays(PathSource::ManualPublic, ready_b.clone())
+            .unwrap();
+        let serving_b = tokio::spawn(transport_b.serve(send_b, stop_b.clone(), |_, _| {}));
+
+        let now_b = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let routes_b1 = grants
+            .mint_invite_routes(ready_b.clone(), vec![], now_b + 60_000)
+            .await
+            .unwrap();
+        let routes_b2 = grants
+            .mint_invite_routes(ready_b, vec![], now_b + 60_000)
+            .await
+            .unwrap();
+        let invite_b1 = home
+            .issue(
+                "s_concurrent_rejoin",
+                "Alice",
+                RoomMode::Collaborate,
+                routes_b1,
+                1,
+                now_b + 60_000,
+            )
+            .await
+            .unwrap();
+        let invite_b2 = home
+            .issue(
+                "s_concurrent_rejoin",
+                "Alice",
+                RoomMode::Collaborate,
+                routes_b2,
+                1,
+                now_b + 60_000,
+            )
+            .await
+            .unwrap();
+
+        let (res_1, res_2) = tokio::join!(
+            bob.join(&invite_b1, "Bob", None),
+            bob.join(&invite_b2, "Bob", None),
+        );
+        let new_id_1 = res_1.unwrap();
+        let new_id_2 = res_2.unwrap();
+        assert_eq!(
+            new_id_1, new_id_2,
+            "concurrent joins for the same room must converge on a single membership"
+        );
+        assert_ne!(new_id_1, old_id);
+        assert_eq!(
+            bob.joined(&old_id).await.unwrap().unwrap().state,
+            JoinedState::Revoked
+        );
+        assert!(!old_key_path.exists());
+        assert!(
+            alice_rooms
+                .authorize_member(&old_peer, &old_id)
+                .await
+                .is_err()
+        );
+
+        let active_home_members = alice_data
+            .query(ActiveRoomMemberships("s_concurrent_rejoin".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            active_home_members,
+            vec![new_id_1.clone()],
+            "Home must have exactly one active membership after concurrent two-invite rejoin"
+        );
+
+        stop_b.cancel();
+        serving_b.await.unwrap().unwrap();
+        relay_b_srv.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
