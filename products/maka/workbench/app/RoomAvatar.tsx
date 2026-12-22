@@ -18,7 +18,7 @@
  */
 
 import { Buffer } from 'buffer';
-import { cleanup, effect, Image, Picker, signal, Text, View } from 'nsh';
+import { cleanup, effect, Image, Picker, platform, reduceMotion, signal, Text, View } from 'nsh';
 import type { AgentRoomMember } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Input } from './host';
 
@@ -30,7 +30,7 @@ import { useOptionalHost } from './host';
 import { immutableAsset } from './immutableAsset';
 import { tr } from './locale';
 import { guestMember, roomAvatarColor, roomAvatarInitial } from './roomMessage';
-import { fontWeights } from './ui';
+import { fontWeights, motion } from './ui';
 
 export const MAX_ROOM_AVATAR_BYTES = 5 * 1024 * 1024;
 const RESOLVED_URI_CACHE_LIMIT = 256;
@@ -226,6 +226,10 @@ export function RoomAvatar(props: {
             bottom: 0,
             borderRadius: radius,
             objectFit: 'cover',
+            opacity: loaded() ? 1 : 0,
+            ...(platform.idiom !== 'terminal' && !reduceMotion()
+              ? { transition: `opacity ${motion.indicatorIn}ms ${motion.ease}` }
+              : {}),
           }}
         />
       </If>

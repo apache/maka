@@ -113,7 +113,12 @@ import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
 import { WhatsNewOverlay } from './WhatsNew';
-import { ConversationSkeleton, SettingsSkeleton, SidebarListSkeleton } from './Loading';
+import {
+  ConversationSkeleton,
+  LoadingReveal,
+  SettingsSkeleton,
+  SidebarListSkeleton,
+} from './Loading';
 import { Icon } from './Icon';
 import { currentLocale, setLocaleAuthorityRoot, tr, type MessageKey } from './locale';
 import { toast } from './toastStore';
@@ -3203,7 +3208,10 @@ function App(
               <If
                 when={platform.os === 'web'}
                 else={
-                  <If when={runtime.ready()} else={<SidebarListSkeleton />}>
+                  <LoadingReveal
+                    loading={!runtime.ready()}
+                    fallback={<SidebarListSkeleton delay={0} />}
+                  >
                     {runtime.renderView(
                       configuration.navigation,
                       conversationNavigationView,
@@ -3216,7 +3224,7 @@ function App(
                       },
                       { loading: () => <SidebarListSkeleton /> },
                     )}
-                  </If>
+                  </LoadingReveal>
                 }
               >
                 <If when={activeViewOwner() !== null} else={renderWebFallbackSidebar()}>

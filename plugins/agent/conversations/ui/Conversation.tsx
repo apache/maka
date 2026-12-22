@@ -330,6 +330,7 @@ import {
   MessageRow,
   type MessageViewState,
 } from '../../../../products/maka/workbench/app/MessageRow';
+import { createLiveRowTracker } from '../../../../products/maka/workbench/app/liveMessageMotion';
 import {
   isMessageExportSupported,
   resolveHistoryRowExportMessage,
@@ -1053,7 +1054,14 @@ export function Conversation(props: ConversationProps) {
     }
     return state;
   };
+  const liveMotion = createLiveRowTracker();
   const liveRows = computed(() => indexRows(live()));
+  effect(() => {
+    const liveIds = liveRows().byId.keys();
+    const pendingIds = shownPending().map(stableRowId);
+    liveMotion.observeLive(liveIds);
+    liveMotion.observeLive(pendingIds);
+  });
   const currentRow = (id: string) =>
     historyRows().byId.get(id) ??
     liveRows().byId.get(id) ??
@@ -2774,6 +2782,7 @@ export function Conversation(props: ConversationProps) {
     const current = historyRows();
     const changed = mergeHistoryPage(chunks, (key) => current.byKey.get(key), older, through);
     if (changed.length) {
+      liveMotion.seed(changed.map(stableRowId));
       current.put(changed);
       historyRows.set(current);
       mergeInspectorRows(changed);
@@ -2949,6 +2958,12 @@ export function Conversation(props: ConversationProps) {
           false,
           page.after === null && page.before === null ? 0 : undefined,
         );
+        if (!liveMotion.isHydrated()) {
+          liveMotion.seed(historyRows().byId.keys());
+          liveMotion.seed(liveRows().byId.keys());
+          liveMotion.seed(shownPending().map(stableRowId));
+          liveMotion.markHydrated();
+        }
         ready.set(true);
         historyFollowPaused.set(
           position.kind !== 'tail' || (pendingRestore !== null && !jumpToTail),
@@ -8692,6 +8707,7 @@ export function Conversation(props: ConversationProps) {
           return (
             <MessageRow
               item={row}
+              isLive={() => liveMotion.consumeEntrance(initial.rowId)}
               conversationTitle={() => displayTitle() ?? undefined}
               multiSelect={batchExport.selection}
               multiSelectId={() => historySelectionId(initial.rowId)}

@@ -37,7 +37,7 @@ import {
   type JSX,
   type ScrollRef,
 } from 'nsh';
-import { Checkbox, Menu, MenuItem } from 'nsh/base';
+import { Checkbox, Menu, MenuItem, Presence } from 'nsh/base';
 import { host as nativeHost } from 'maka/host';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { openRoomJoin } from './roomInviteNavigation';
@@ -96,12 +96,15 @@ import {
   lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
+  motion,
   PILL,
   quietFocusStyle,
   radius,
+  SearchClearButton,
   selectedRowStyle,
   SidebarTitleRow,
   stateLayer,
+  SubtleNumber,
   type BrowserHeader,
   fontWeights,
   fontSizes,
@@ -879,15 +882,15 @@ export function createRoomWorkspace(options: {
                   flex: 1,
                 }}
               />
-              <If when={Boolean(searchQuery())}>
-                <Button
-                  accessibilityLabel={tr('Cancel')}
-                  onPress={() => searchQuery.set('')}
-                  style={{ padding: 2 }}
-                >
-                  <Icon name="close" size={12} color={C.muted} />
-                </Button>
-              </If>
+              <SearchClearButton
+                compact
+                visible={Boolean(searchQuery())}
+                label={tr('Cancel')}
+                onPress={() => {
+                  searchQuery.set('');
+                  searchInput?.focus();
+                }}
+              />
             </View>
           </View>
           <If when={roomFilter() === 'archived'}>
@@ -2819,14 +2822,39 @@ export function RoomTimeline(props: {
         </Scroll>
 
         {/* Floating absolute Latest circular button (never shifts scroll height) */}
-        <If when={Boolean(after()) || !atEnd() || unseenCount() > 0}>
-          <Button
-            accessibilityLabel={tr('Latest')}
-            onPress={() => void latest()}
-            style={{
+        <Presence
+          when={Boolean(after()) || !atEnd() || unseenCount() > 0}
+          class={
+            platform.idiom === 'terminal'
+              ? undefined
+              : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+          }
+          startingClass={
+            platform.idiom === 'terminal' ? undefined : 'opacity-0 translate-y-[8px] scale-[0.94]'
+          }
+          endingClass={
+            platform.idiom === 'terminal'
+              ? undefined
+              : `opacity-0 translate-y-[6px] scale-[0.94] duration-${motion.overlayExit}`
+          }
+          style={[
+            {
               position: 'absolute',
               right: 24,
               bottom: 14,
+            },
+            {
+              pointerEvents: Boolean(after()) || !atEnd() || unseenCount() > 0 ? 'auto' : 'none',
+            },
+          ]}
+        >
+          <Button
+            accessibilityLabel={tr('Latest')}
+            disabled={!(Boolean(after()) || !atEnd() || unseenCount() > 0)}
+            onPress={() => {
+              if (Boolean(after()) || !atEnd() || unseenCount() > 0) void latest();
+            }}
+            style={{
               minWidth: 34,
               height: 34,
               paddingHorizontal: unseenCount() > 0 ? 10 : 0,
@@ -2845,18 +2873,17 @@ export function RoomTimeline(props: {
           >
             <Icon name="latest" size={14} color={unseenCount() > 0 ? C.accentText : C.secondary} />
             <If when={unseenCount() > 0}>
-              <Text
+              <SubtleNumber
+                value={unseenCount()}
                 style={{
                   fontSize: fontSizes.small,
                   fontWeight: fontWeights.medium,
                   color: C.accentText,
                 }}
-              >
-                {String(unseenCount())}
-              </Text>
+              />
             </If>
           </Button>
-        </If>
+        </Presence>
       </View>
 
       <MessageSelectionBar controller={batchExport} />

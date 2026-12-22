@@ -528,11 +528,12 @@ fn sidebar_hover_peek_macos_handoff_pin_scroll_and_clean_unmount() {
     app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
     app.wait_for(SIDEBAR_FLOATING).unwrap();
 
-    // Leaving closes after the delay and leaves no hidden focusable controls behind.
+    // Leaving closes after the hover delay + 150ms Presence exit and leaves no focusable controls behind.
     app.hover(SIDEBAR_AWAY).unwrap();
     app.run_for(SIDEBAR_HOVER_CLOSE_DELAY / 2).unwrap();
     assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(true));
-    app.run_for(SIDEBAR_HOVER_CLOSE_DELAY).unwrap();
+    app.run_for(SIDEBAR_HOVER_CLOSE_DELAY + std::time::Duration::from_millis(200))
+        .unwrap();
     assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
     assert_eq!(
         app.screen().matches("role:button[Navigation actions]"),

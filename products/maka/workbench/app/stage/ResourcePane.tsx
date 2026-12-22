@@ -31,6 +31,7 @@ import {
   View,
   type ViewRef,
 } from 'nsh';
+import { Tab, Tabs } from 'nsh/base';
 import type {
   WorkspaceFileDropTarget,
   WorkspaceViewInput,
@@ -494,7 +495,9 @@ export function ResourcePane(props: {
           }}
           style={{ flex: 1, minWidth: 0 }}
         >
-          <View
+          <Tabs
+            orientation="horizontal"
+            accessibilityLabel={tr('Workspace')}
             style={{
               flexDirection: 'row',
               alignItems: 'center',
@@ -502,6 +505,17 @@ export function ResourcePane(props: {
               paddingVertical: 3,
               paddingHorizontal: 2,
             }}
+            indicatorStyle={
+              platform.idiom === 'terminal'
+                ? undefined
+                : {
+                    bottom: 0,
+                    height: 2,
+                    marginHorizontal: 6,
+                    borderRadius: 1,
+                    backgroundColor: C.accent,
+                  }
+            }
           >
             {/* Section Stage Tabs */}
             <If when={resources.openSections().length > 0}>
@@ -543,7 +557,7 @@ export function ResourcePane(props: {
                           {...dragHandlers}
                           style={{ flexDirection: 'row', alignItems: 'center' }}
                         >
-                          <Button
+                          <Tab
                             ref={
                               idx() === 0
                                 ? (node) => {
@@ -625,7 +639,7 @@ export function ResourcePane(props: {
                                 }}
                               />
                             </If>
-                          </Button>
+                          </Tab>
                         </View>
                         <Button
                           accessibilityLabel={tr('Close {name}', { name: meta().label })}
@@ -710,7 +724,7 @@ export function ResourcePane(props: {
                           {...dragHandlers}
                           style={{ flexDirection: 'row', alignItems: 'center' }}
                         >
-                          <Button
+                          <Tab
                             ref={
                               resources.openSections().length === 0 && idx() === 0
                                 ? (node) => {
@@ -773,7 +787,7 @@ export function ResourcePane(props: {
                             >
                               {shortTitle()}
                             </Text>
-                          </Button>
+                          </Tab>
                         </View>
                         <Button
                           onPress={inputAction(resources.closeTab, {
@@ -839,7 +853,7 @@ export function ResourcePane(props: {
             >
               <Icon name="plus" size={14} color={C.muted} />
             </Button>
-          </View>
+          </Tabs>
         </Scroll>
 
         {/* Right Stage Controls: Fullscreen / Exit Fullscreen + Close */}

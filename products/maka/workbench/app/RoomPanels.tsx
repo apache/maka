@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { cleanup, effect, platform, Scroll, signal, Text, View, windowSize, type JSX } from 'nsh';
+import {
+  cleanup,
+  effect,
+  platform,
+  reduceMotion,
+  Scroll,
+  signal,
+  Text,
+  View,
+  windowSize,
+  type JSX,
+} from 'nsh';
 import { Input, Menu, Popover } from 'nsh/base';
 import type {
   AgentCreated,
@@ -67,6 +78,7 @@ import {
   inputTextStyle,
   layered,
   lineWidth,
+  motion,
   PILL,
   quietFocusStyle,
   quietHoverStyle,
@@ -175,6 +187,8 @@ export function RoomHeaderControls(props: {
 }) {
   const pinnedOpen = signal(false);
   const searchOpen = signal(false);
+  const avatarGroupHovered = signal(false);
+  const hoveredAvatarIndex = signal<number | null>(null);
   const activeMembers = () => props.members().filter((m) => !m.unavailable);
   const shownMembers = () => activeMembers().slice(0, 5);
   const narrow = () => platform.idiom !== 'terminal' && windowSize().width < 520;
@@ -235,7 +249,14 @@ export function RoomHeaderControls(props: {
       <If
         when={narrow()}
         else={
-          <View style={{ flexDirection: 'row', alignItems: 'center', marginRight: 4 }}>
+          <View
+            onMouseEnter={() => avatarGroupHovered.set(true)}
+            onMouseLeave={() => {
+              avatarGroupHovered.set(false);
+              hoveredAvatarIndex.set(null);
+            }}
+            style={{ flexDirection: 'row', alignItems: 'center', marginRight: 4 }}
+          >
             <Each of={shownMembers()} key={roomMemberId}>
               {(member, index) => {
                 const isWorking = () => member().activity === 'working';
@@ -251,12 +272,41 @@ export function RoomHeaderControls(props: {
                       : null;
                   return status ? title() + ' · ' + status : title();
                 };
+                const animateHover = () => platform.idiom !== 'terminal' && !reduceMotion();
+                const avatarLiftStyle = () => {
+                  if (!animateHover()) return {};
+                  const active = hoveredAvatarIndex();
+                  const hovered = avatarGroupHovered();
+                  const i = index();
+                  const dist = active === null ? null : Math.abs(i - active);
+                  const liftY = dist === 0 ? -3 : dist === 1 ? -1.5 : 0;
+                  const spreadX =
+                    hovered && active !== null
+                      ? i < active
+                        ? -3
+                        : i > active
+                          ? 3
+                          : 0
+                      : hovered
+                        ? (i - (shownMembers().length - 1) / 2) * 2
+                        : 0;
+                  const scale = dist === 0 ? 1.08 : 1;
+                  const dur = hovered ? motion.hoverIn : motion.hoverOut;
+                  const ease = hovered ? motion.ease : motion.easePop;
+                  return {
+                    transform: [{ translateX: spreadX }, { translateY: liftY }, { scale }],
+                    transition: `transform ${dur}ms ${ease}`,
+                  };
+                };
                 return (
                   <View
+                    onMouseEnter={() => hoveredAvatarIndex.set(index())}
                     style={{
                       position: 'relative',
                       marginLeft: index() === 0 ? 0 : -6,
-                      zIndex: isInspected() ? 6 : 5 - index(),
+                      zIndex:
+                        hoveredAvatarIndex() === index() ? 8 : isInspected() ? 6 : 5 - index(),
+                      ...avatarLiftStyle(),
                     }}
                   >
                     <If when={isWorking() && !isInspected()}>

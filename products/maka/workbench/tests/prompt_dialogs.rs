@@ -488,3 +488,221 @@ fn toaster_collapsed_exit_skips_hidden_and_keeps_stack_geometry() {
     assert!(!app.shows("Stack C"));
     assert!(!app.screen().matches("id:toast-slot-stack-c").unwrap());
 }
+
+#[test]
+fn return_to_latest_presence_exits_cleanly_and_blocks_exit_presses() {
+    use std::time::{Duration, SystemTime};
+    let mut config = fixture(Os::MacOs, Idiom::Desktop);
+    config.clock = nsh_engine::Clock::manual(SystemTime::now());
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.wait_for("role:button[Open phase2 motion]").unwrap();
+    app.press("role:button[Open phase2 motion]").unwrap();
+    app.wait_for("role:button[Show latest pill]").unwrap();
+
+    assert!(
+        !app.screen()
+            .matches("role:button[Return to latest]")
+            .unwrap()
+    );
+    app.press("role:button[Show latest pill]").unwrap();
+    app.wait_for("role:button[Return to latest]").unwrap();
+    app.run_for(Duration::from_millis(300)).unwrap();
+
+    app.press("role:button[Return to latest]").unwrap();
+    assert!(app.shows("Latest activations:1"));
+
+    // Hiding keeps the button mounted through its 150ms exit window, and blocks stale clicks.
+    app.press("role:button[Hide latest pill]").unwrap();
+    app.run_for(Duration::from_millis(60)).unwrap();
+    assert!(
+        app.screen()
+            .matches("role:button[Return to latest]")
+            .unwrap(),
+        "ReturnToLatest should stay mounted during its 150ms Presence exit"
+    );
+    let _ = app.press("role:button[Return to latest]");
+    assert!(
+        app.shows("Latest activations:1"),
+        "exiting ReturnToLatest must not fire activate() during exit"
+    );
+
+    // Finishes exiting cleanly after 150ms.
+    app.run_for(Duration::from_millis(140)).unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:button[Return to latest]")
+            .unwrap(),
+        "ReturnToLatest must unmount after exit completes"
+    );
+}
+
+#[test]
+fn loading_reveal_delays_300ms_and_holds_500ms_without_fast_flash() {
+    use std::time::{Duration, SystemTime};
+    let mut config = fixture(Os::MacOs, Idiom::Desktop);
+    config.clock = nsh_engine::Clock::manual(SystemTime::now());
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.wait_for("role:button[Open phase2 motion]").unwrap();
+    app.press("role:button[Open phase2 motion]").unwrap();
+    app.wait_for("Loaded content").unwrap();
+
+    // Fast load (< 300ms): skeleton never flashes.
+    app.press("role:button[Start reveal load]").unwrap();
+    app.run_for(Duration::from_millis(200)).unwrap();
+    assert!(
+        !app.shows("Skeleton fallback"),
+        "fast load under 300ms must not flash skeleton"
+    );
+    app.press("role:button[Stop reveal load]").unwrap();
+    app.run_for(Duration::from_millis(300)).unwrap();
+    assert!(!app.shows("Skeleton fallback"));
+    assert!(app.shows("Loaded content"));
+
+    // Slow load (>= 300ms): appears after 300ms and holds at least 500ms once shown.
+    app.press("role:button[Start reveal load]").unwrap();
+    app.run_for(Duration::from_millis(280)).unwrap();
+    assert!(!app.shows("Skeleton fallback"));
+    app.run_for(Duration::from_millis(40)).unwrap();
+    assert!(
+        app.shows("Skeleton fallback"),
+        "slow load must reveal skeleton after 300ms"
+    );
+    app.press("role:button[Stop reveal load]").unwrap();
+    app.run_for(Duration::from_millis(400)).unwrap();
+    assert!(
+        app.shows("Skeleton fallback"),
+        "revealed skeleton must hold for at least 500ms"
+    );
+    app.run_for(Duration::from_millis(350)).unwrap();
+    assert!(!app.shows("Skeleton fallback"));
+    assert!(app.shows("Loaded content"));
+}
+
+#[test]
+fn message_row_historical_zero_animation_and_live_entrance() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime};
+    let mut config = fixture(Os::MacOs, Idiom::Desktop);
+    config.clock = nsh_engine::Clock::manual(SystemTime::now());
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    let bindings: Arc<Mutex<HashMap<nsh_core::NodeId, Vec<nsh_core::animation::AnimationProp>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let sink = Arc::clone(&bindings);
+    app.observe(move |_, batch| {
+        let mut map = sink.lock().unwrap();
+        for item in &batch.items {
+            if let nsh_core::MountItem::AnimationBindings { id, bindings } = item {
+                map.insert(*id, bindings.iter().map(|(prop, _)| prop.clone()).collect());
+            }
+        }
+    });
+    app.wait_for("role:button[Open phase2 motion]").unwrap();
+    app.press("role:button[Open phase2 motion]").unwrap();
+    app.wait_for("Historical message").unwrap();
+
+    // Historical MessageRow must mount with zero native entrance animation bindings.
+    let hist_id = app.screen().id("id:historical-message-row").unwrap();
+    let hist_props = bindings
+        .lock()
+        .unwrap()
+        .get(&hist_id)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        hist_props.is_empty(),
+        "historical MessageRow must mount without entrance animations, got {:?}",
+        hist_props
+    );
+
+    // Live MessageRow binds native Opacity + TranslateY entrance animations via useLiveMessageStyle.
+    app.press("role:button[Append live message]").unwrap();
+    app.wait_for("Live incoming message").unwrap();
+    let live_id = app.screen().id("id:live-message-row").unwrap();
+    let live_props = bindings
+        .lock()
+        .unwrap()
+        .get(&live_id)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        live_props.contains(&nsh_core::animation::AnimationProp::Opacity),
+        "live MessageRow must bind Opacity entrance animation, got {:?}",
+        live_props
+    );
+    assert!(
+        live_props.contains(&nsh_core::animation::AnimationProp::Transform(0)),
+        "live MessageRow must bind Transform(0) entrance animation, got {:?}",
+        live_props
+    );
+    app.run_for(Duration::from_millis(300)).unwrap();
+    assert!(app.shows("Live incoming message"));
+}
+
+#[test]
+fn message_copy_and_search_clear_and_field_error_presence() {
+    use std::time::{Duration, SystemTime};
+    let mut config = fixture(Os::MacOs, Idiom::Desktop);
+    config.clock = nsh_engine::Clock::manual(SystemTime::now());
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.wait_for("role:button[Open phase2 motion]").unwrap();
+    app.press("role:button[Open phase2 motion]").unwrap();
+    app.wait_for("id:phase2-copy-slot >> role:button[Copy message]")
+        .unwrap();
+
+    // Copy triggers swap to Copied state, writes Row A to clipboard, and switching target resets cleanly.
+    app.press("id:phase2-copy-slot >> role:button[Copy message]")
+        .unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().clipboard(), Some("Row A text"));
+    app.hover("id:phase2-copy-slot >> role:button[Copy message]")
+        .unwrap();
+    app.run_for(Duration::from_millis(120)).unwrap();
+    assert!(
+        app.shows("Copied"),
+        "pressing Copy message must enter Copied tooltip/swap state"
+    );
+    app.press("role:button[Switch copy row]").unwrap();
+    app.run_for(Duration::from_millis(120)).unwrap();
+    assert!(
+        !app.shows("Copied"),
+        "switching copy target must reset Copied state immediately"
+    );
+    app.press("id:phase2-copy-slot >> role:button[Copy message]")
+        .unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.screen().clipboard(), Some("Row B text"));
+
+    // SearchClearButton enters on text and exits cleanly via Presence.
+    assert!(
+        !app.screen()
+            .matches("role:button[Clear phase2 search]")
+            .unwrap()
+    );
+    app.press("role:button[Fill search draft]").unwrap();
+    app.wait_for("role:button[Clear phase2 search]").unwrap();
+    app.run_for(Duration::from_millis(200)).unwrap();
+    app.press("role:button[Clear phase2 search]").unwrap();
+    assert!(app.shows("Search draft:"));
+    app.run_for(Duration::from_millis(200)).unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:button[Clear phase2 search]")
+            .unwrap(),
+        "SearchClearButton must unmount cleanly after Presence exit"
+    );
+
+    // SettingsField error reveals, retains text through its 100ms exit, and unmounts cleanly.
+    assert!(!app.shows("Invalid token"));
+    app.press("role:button[Trigger field error]").unwrap();
+    app.wait_for("Invalid token").unwrap();
+    app.run_for(Duration::from_millis(350)).unwrap();
+    app.press("role:button[Clear field error]").unwrap();
+    app.run_for(Duration::from_millis(40)).unwrap();
+    assert!(
+        app.shows("Invalid token"),
+        "clearing error must retain text through the 100ms Presence exit"
+    );
+    app.run_for(Duration::from_millis(120)).unwrap();
+    assert!(!app.shows("Invalid token"));
+}
