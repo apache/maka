@@ -153,6 +153,11 @@ impl Relay {
         if url.scheme() != "https" && trust != TlsTrust::System {
             return Err("relay TLS trust requires https://".into());
         }
+        if let TlsTrust::CaDer(der) = &trust {
+            TlsTrust::CaDer(der.clone())
+                .client_config(&url)
+                .map_err(|_| "invalid relay CA certificate (expected DER-encoded X.509)")?;
+        }
         if url.scheme() != "https" && auth_token.is_some() && !loopback_http {
             return Err("relay Bearer authentication requires https://".into());
         }

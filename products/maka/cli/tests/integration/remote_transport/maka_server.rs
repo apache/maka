@@ -1050,7 +1050,7 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
             local.epoch(),
             RemoteAccessUpdate {
                 enabled: true,
-                relay_only: true,
+                relay_only: false,
                 relays: vec![RemoteRelayUpdate {
                     endpoint: shared_route.clone(),
                     ca_der_path: None,
@@ -1305,6 +1305,43 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
         timeout(Duration::from_secs(15), device_connection.closed())
             .await
             .unwrap();
+        loop {
+            let status = Client::remote_access_status(&socket, local.epoch(), None)
+                .await
+                .unwrap();
+            if status.error.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        let mut set_after_revoke = command();
+        set_after_revoke
+            .args([
+                "host",
+                "relay",
+                "set",
+                "https://relay.example.com/",
+                "--root",
+            ])
+            .arg(&sandbox.root);
+        let set_after_revoke_out = output(set_after_revoke).await;
+        assert_eq!(set_after_revoke_out["hostRunning"], true);
+        assert_eq!(set_after_revoke_out["appliedLive"], false);
+        assert_eq!(set_after_revoke_out["enabled"], true);
+        assert_eq!(
+            set_after_revoke_out["relays"][0]["endpoint"]["url"],
+            "https://relay.example.com/"
+        );
+        let mut show_after_revoke = command();
+        show_after_revoke
+            .args(["host", "relay", "show", "--root"])
+            .arg(&sandbox.root);
+        let show_after_revoke_out = output(show_after_revoke).await;
+        assert_eq!(show_after_revoke_out["enabled"], true);
+        assert_eq!(
+            show_after_revoke_out["relays"][0]["endpoint"]["url"],
+            "https://relay.example.com/"
+        );
         host.quit(&mut local).await.unwrap();
         assert!(!socket.exists());
         device_endpoint.close().await;
@@ -2987,4 +3024,358 @@ rl.on('line', async (line) => {
     })
     .await
     .expect("remote external agent E2E test timed out");
+}
+
+#[tokio::test]
+async fn host_join_and_leave_roundtrip_offline_and_live_and_tailscale_http_hint() {
+    timeout(Duration::from_secs(90), async {
+        let sandbox = Sandbox::new().await.unwrap();
+        let state_dir = sandbox.directory.path().join("server-state");
+        let executable = crate::maka_executable();
+        let command = || {
+            command_for_in(
+                &executable,
+                &sandbox.home,
+                &sandbox.workspace,
+                sandbox.directory.path(),
+            )
+        };
+        let admin = "join-leave-admin-token";
+
+        let mut server_cmd = command();
+        server_cmd
+            .args([
+                "server",
+                "up",
+                "--https",
+                "127.0.0.1:0",
+                "--api-https",
+                "127.0.0.1:0",
+                "--self-signed",
+                "--tls-san",
+                "127.0.0.1",
+                "--admin-token",
+                admin,
+                "--state-dir",
+            ])
+            .arg(&state_dir);
+        let (mut server, ready) = spawn_ready(server_cmd, Stdio::inherit()).await;
+        let origin = ready["serverUrl"].as_str().unwrap();
+        let pin = ready["certSha256"].as_str().unwrap();
+
+        // 1. Tailscale plaintext HTTP without --allow-insecure-http prints copy-pasteable fix without leaking secret.
+        let secret = "tailscale-secret-must-not-leak";
+        let mut bad_join = command();
+        bad_join
+            .args([
+                "host",
+                "join",
+                "--invite-link",
+                &format!("maka://server/v1?url=http%3A%2F%2F100.64.0.10%3A3341&invite={secret}"),
+                "--root",
+            ])
+            .arg(&sandbox.root);
+        let rejected = bad_join.output().await.unwrap();
+        assert!(!rejected.status.success());
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(stderr.contains("Tailscale/CGNAT"), "{stderr}");
+        assert!(stderr.contains("--allow-insecure-http"), "{stderr}");
+        assert!(
+            !stderr.contains(secret),
+            "secret must not leak in stderr: {stderr}"
+        );
+
+        // 2. Issue a host invite via CLI (non-TTY returns pure JSON).
+        let mut invite_cmd = command();
+        invite_cmd.args([
+            "server",
+            "invite",
+            "--server",
+            origin,
+            "--admin-token",
+            admin,
+            "--cert-sha256",
+            pin,
+            "--role",
+            "host",
+            "--max-uses",
+            "2",
+        ]);
+        let invite_json = output(invite_cmd).await;
+        let invite_link = invite_json["inviteLink"].as_str().unwrap().to_owned();
+
+        // 3. Offline join + offline leave roundtrip.
+        let mut join_offline = command();
+        join_offline
+            .args(["host", "join", "--invite-link", &invite_link, "--root"])
+            .arg(&sandbox.root);
+        let joined_offline = output(join_offline).await;
+        assert_eq!(joined_offline["serverUrl"], origin);
+        assert!(sandbox.root.join("maka-server.json").exists());
+
+        let mut leave_offline = command();
+        leave_offline
+            .args(["host", "leave", "--root"])
+            .arg(&sandbox.root);
+        let left_offline = output(leave_offline).await;
+        assert_eq!(left_offline["left"], true);
+        assert_eq!(left_offline["live"], false);
+        assert_eq!(left_offline["serverUrl"], origin);
+        assert!(!sandbox.root.join("maka-server.json").exists());
+
+        let mut leave_again = command();
+        leave_again
+            .args(["host", "leave", "--json", "--root"])
+            .arg(&sandbox.root);
+        let left_again = output(leave_again).await;
+        assert_eq!(left_again["left"], false);
+        assert_eq!(left_again["live"], false);
+
+        // 4. Live join + live leave roundtrip against a running Host.
+        let mut host = Host::spawn_command(command(), &sandbox.root).unwrap();
+        let (mut local, socket) = host.ready().await.unwrap();
+
+        let mut join_live = command();
+        join_live
+            .args(["host", "join", "--invite-link", &invite_link, "--root"])
+            .arg(&sandbox.root);
+        let joined_live = output(join_live).await;
+        assert_eq!(joined_live["serverUrl"], origin);
+
+        let status_joined = Client::remote_access_status(&socket, local.epoch(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            status_joined.directory_role,
+            maka_host_runtime::application::host::remote_access::DirectoryRole::Joined
+        );
+
+        let mut leave_live = command();
+        leave_live
+            .args(["host", "leave", "--root"])
+            .arg(&sandbox.root);
+        let left_live = output(leave_live).await;
+        assert_eq!(left_live["left"], true);
+        assert_eq!(left_live["live"], true);
+        assert_eq!(left_live["serverUrl"], origin);
+        assert!(!sandbox.root.join("maka-server.json").exists());
+
+        let status_after = Client::remote_access_status(&socket, local.epoch(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            status_after.directory_role,
+            maka_host_runtime::application::host::remote_access::DirectoryRole::None
+        );
+
+        host.quit(&mut local).await.unwrap();
+        let _ = server.kill().await;
+        let _ = server.wait().await;
+    })
+    .await
+    .expect("host join/leave roundtrip test timed out");
+}
+
+#[tokio::test]
+async fn joined_host_hot_switches_relay_only_on_shared_server_relay() {
+    timeout(Duration::from_secs(90), async {
+        let sandbox = Sandbox::new().await.unwrap();
+        let state_dir = sandbox.directory.path().join("server-state");
+        let executable = crate::maka_executable();
+        let command = || {
+            command_for_in(
+                &executable,
+                &sandbox.home,
+                &sandbox.workspace,
+                sandbox.directory.path(),
+            )
+        };
+        let admin = "shared-relay-only-admin";
+
+        let mut server_cmd = command();
+        server_cmd
+            .args([
+                "server",
+                "up",
+                "--https",
+                "127.0.0.1:0",
+                "--api-https",
+                "127.0.0.1:0",
+                "--self-signed",
+                "--tls-san",
+                "127.0.0.1",
+                "--admin-token",
+                admin,
+                "--state-dir",
+            ])
+            .arg(&state_dir);
+        let (mut server, ready) = spawn_ready(server_cmd, Stdio::inherit()).await;
+        let origin = ready["serverUrl"].as_str().unwrap();
+        let pin = ready["certSha256"].as_str().unwrap();
+        let server_relay_url = ready["relayUrls"][0]["url"].as_str().unwrap().to_owned();
+        let shared_route = maka_remote_pairing::RelayEndpoint {
+            url: server_relay_url.clone(),
+            quic_port: ready["relayUrls"][0]["quicPort"]
+                .as_u64()
+                .map(|port| u16::try_from(port).unwrap()),
+            cert_sha256: Some(pin.to_owned()),
+        };
+
+        let mut invite_cmd = command();
+        invite_cmd.args([
+            "server",
+            "invite",
+            "--server",
+            origin,
+            "--admin-token",
+            admin,
+            "--cert-sha256",
+            pin,
+            "--role",
+            "host",
+        ]);
+        let invite_link = output(invite_cmd).await["inviteLink"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let mut join_cmd = command();
+        join_cmd
+            .args(["host", "join", "--invite-link", &invite_link, "--root"])
+            .arg(&sandbox.root);
+        let _ = output(join_cmd).await;
+
+        let mut host = Host::spawn_command(command(), &sandbox.root).unwrap();
+        let (mut local, socket) = host.ready().await.unwrap();
+
+        // Wait until ServerDefault transport is connected.
+        loop {
+            let status = Client::remote_access_status(&socket, local.epoch(), None)
+                .await
+                .unwrap();
+            if status.paths.iter().any(|p| {
+                p.source
+                    == maka_host_runtime::application::host::remote_access::PathSource::ServerDefault
+                    && p.status
+                        == maka_host_runtime::application::host::remote_access::ConnectionStatus::Connected
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+
+        // Enable shared Public Relay pointing at the Server's own relay without --relay-only.
+        let mut set_direct = command();
+        set_direct
+            .args([
+                "host",
+                "relay",
+                "set",
+                &server_relay_url,
+                "--cert-sha256",
+                pin,
+                "--root",
+            ])
+            .arg(&sandbox.root);
+        let set_direct_out = output(set_direct).await;
+        assert_eq!(set_direct_out["appliedLive"], true);
+        assert_eq!(set_direct_out["relayOnly"], false);
+
+        // Wait for shared personal pairing to activate on ServerDefault, then connect a real peer
+        // (with client-side direct IP enabled) over the current shared HostPeerTransport.
+        loop {
+            let st = Client::remote_access_status(&socket, local.epoch(), None)
+                .await
+                .unwrap();
+            if st.pairing_paths
+                == [maka_host_runtime::application::host::remote_access::PathSource::ServerDefault]
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        let mut invite_before = command();
+        invite_before
+            .args(["host", "access", "invite", "--root"])
+            .arg(&sandbox.root);
+        let before_uri = output(invite_before).await["uri"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let before_ticket =
+            maka_remote_pairing::SignedPairingTicket::parse_and_verify_uri(&before_uri, 0).unwrap();
+        let peer_id = DeviceIdentity::generate().unwrap();
+        let client_relays = [Relay::new(&shared_route, None, None).unwrap()];
+        let client_ep = PeerEndpoint::bind(&peer_id, &client_relays, false)
+            .await
+            .unwrap();
+        let conn_before = client_ep.connect_ticket(&before_ticket).await.unwrap();
+        conn_before
+            .redeem_pairing(&before_ticket, Some("HotSwitch Peer".into()))
+            .await
+            .unwrap();
+
+        // Toggle --relay-only ON via CLI: the shared Server HostPeerTransport must stop and rebuild.
+        let mut set_relay_only = command();
+        set_relay_only
+            .args([
+                "host",
+                "relay",
+                "set",
+                &server_relay_url,
+                "--cert-sha256",
+                pin,
+                "--relay-only",
+                "--root",
+            ])
+            .arg(&sandbox.root);
+        let set_ro_out = output(set_relay_only).await;
+        assert_eq!(set_ro_out["appliedLive"], true);
+        assert_eq!(set_ro_out["relayOnly"], true);
+
+        // Closing the rebuilt shared transport MUST drop the pre-toggle connection.
+        timeout(Duration::from_secs(15), conn_before.closed())
+            .await
+            .expect("toggling --relay-only must rebuild the shared Server transport and close prior connections");
+
+        // Wait for the rebuilt ServerDefault transport to reconnect.
+        loop {
+            let status = Client::remote_access_status(&socket, local.epoch(), None)
+                .await
+                .unwrap();
+            if status.config.relay_only
+                && status.paths.iter().any(|p| {
+                    p.source
+                        == maka_host_runtime::application::host::remote_access::PathSource::ServerDefault
+                        && p.status
+                            == maka_host_runtime::application::host::remote_access::ConnectionStatus::Connected
+                })
+            {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+
+        // Reconnect from the same relay_only=false client endpoint: because the rebuilt Host
+        // transport has relay_only=true, the connection must stay relayed (direct == false).
+        let host_key = maka_remote_pairing::parse_peer_id(&before_ticket.payload().host_peer_id)
+            .unwrap();
+        let conn_after = client_ep.connect(&host_key).await.unwrap();
+        sleep(Duration::from_millis(300)).await;
+        let summary = conn_after
+            .path_summary()
+            .expect("reconnected peer must have an active path summary");
+        assert!(
+            !summary.direct,
+            "rebuilt shared Server transport with --relay-only must not upgrade to a direct IP path"
+        );
+        conn_after.close();
+        client_ep.close().await;
+
+        host.quit(&mut local).await.unwrap();
+        let _ = server.kill().await;
+        let _ = server.wait().await;
+    })
+    .await
+    .expect("shared server relay_only hot-switch test timed out");
 }
