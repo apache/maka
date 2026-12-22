@@ -341,7 +341,7 @@ export function ProjectFilesScreen(props: {
       <View
         ref={(view) => {
           row.drag?.(view);
-          if (row.selectable) stroke.rows.set(index, { view, path: row.path });
+          stroke.rows.set(index, { view, path: row.selectable ? row.path : undefined });
         }}
         onStartShouldSetResponderCapture={(event) => stroke.capture(index, event)}
         onResponderGrant={() => true}
@@ -389,9 +389,18 @@ export function ProjectFilesScreen(props: {
 
   function ProjectContent() {
     const insets = safeAreaInsets();
+    cleanup(stroke.cancel);
     return (
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
+          ref={(view) =>
+            stroke.attach(view, () => ({
+              top: insets().top,
+              bottom: editing() ? 0 : insets().bottom,
+            }))
+          }
+          onScroll={({ offset }) => stroke.scroll(offset.y)}
+          onScrollDragStart={stroke.cancel}
           style={{ flex: 1 }}
           contentStyle={{
             flexGrow: 1,

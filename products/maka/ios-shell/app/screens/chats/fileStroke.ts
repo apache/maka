@@ -17,26 +17,32 @@
  * under the License.
  */
 
-import { cleanup, windowSize, type GestureResponderEvent, type ViewRef } from 'nsh';
+import { cleanup, windowSize, type GestureResponderEvent, type ScrollRef, type ViewRef } from 'nsh';
 import { spacing } from '../../theme/tokens';
-import { selectionStroke } from './selectionStroke';
+import { nearbyRows, selectionStroke, type StrokeViewport } from './selectionStroke';
 
 export function fileStroke(enabled: () => boolean, select: (paths: string[]) => void) {
-  const rows = new Map<number, { view: ViewRef; path: string }>();
+  const rows = new Map<number, { view: ViewRef; path?: string }>();
   let stroke: ReturnType<typeof selectionStroke>;
+  let viewport: StrokeViewport | undefined;
+  let offset = 0;
   let firstDown: number | undefined;
   let suppressPress = false;
   const cancel = () => {
+    stroke?.cancel();
     stroke = undefined;
   };
   cleanup(cancel);
 
-  function apply() {
-    const paths = stroke?.crossed();
-    if (paths?.length && enabled()) select(paths);
-  }
-
   return {
+    attach(ref: ScrollRef, insets: StrokeViewport['insets']) {
+      viewport = { ref, offset: () => offset, insets };
+      offset = 0;
+    },
+    scroll(y: number) {
+      offset = y;
+      stroke?.scroll();
+    },
     rows,
     cancel,
     suppressPress: () => suppressPress,
@@ -51,36 +57,24 @@ export function fileStroke(enabled: () => boolean, select: (paths: string[]) => 
         return false;
       firstDown = undefined;
       const size = windowSize();
-      const next = selectionStroke(touches, size.width);
-      if (!next || !enabled() || !rows.has(index)) return false;
-      stroke = next;
+      const start = rows.get(index);
+      if (!enabled() || !start?.path || !viewport) return false;
       const radius = Math.ceil(size.height / spacing.rowMinHeight) + 1;
-      const nearby = [];
-      for (let i = Math.max(0, index - radius); i <= index + radius; i++) {
-        const row = rows.get(i);
-        if (row) nearby.push(row);
-      }
-      void Promise.all(
-        nearby.map(async ({ view, path }) => {
-          const frame = await view.measure();
-          return (
-            frame && {
-              key: path,
-              top: frame.pagePosition.y,
-              bottom: frame.pagePosition.y + frame.bounds.size.height,
-            }
-          );
+      stroke = selectionStroke(
+        touches,
+        size.width,
+        viewport,
+        nearbyRows(index, radius, (i) => {
+          const row = rows.get(i);
+          if (row) return { key: row.path, view: row.view };
         }),
-      ).then((frames) => {
-        if (stroke !== next) return;
-        next.layout(frames.filter((frame) => !!frame));
-        apply();
-      });
-      return true;
+        enabled,
+        select,
+      );
+      return !!stroke;
     },
     move({ touches }: GestureResponderEvent) {
       stroke?.move(touches);
-      apply();
     },
   };
 }
