@@ -18,6 +18,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { resolveObjectURL } from 'node:buffer';
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -150,7 +151,7 @@ function chat(t, bytes, intercept, attachmentRange) {
       cleanup: (fn) => cleanups.push(fn),
       Image: { getSize: async () => ({ width: 100, height: 80 }) },
     },
-    './chat': {},
+    './chat': { historyAddressKey: JSON.stringify },
     './attachments': { isPreviewableImage: (mime) => mime === 'image/png' },
     '../bridge': {
       attachmentRange,
@@ -206,6 +207,99 @@ function chat(t, bytes, intercept, attachmentRange) {
   }
   return { preview, mount, reads, data, transition };
 }
+
+test('Quick Look requests only the selected same-message document and discards stale reads', async (t) => {
+  const pending = Promise.withResolvers();
+  const calls = [];
+  const data = Buffer.from('pdf');
+  const info = { mimeType: 'application/pdf', name: 'duplicate.pdf', bytes: data.length };
+  const source = { kind: 'room', messageId: 'message', attachmentIndex: 2 };
+  const { preview, transition, mount } = chat(t, 3, undefined, async (root, epoch, input) => {
+    assert.deepEqual([root, epoch, input.sessionId], ['root', 1, 'chat']);
+    calls.push(input.path.attachment);
+    if (calls.length === 2) await pending.promise;
+    return {
+      dataBase64: data.toString('base64'),
+      totalBytes: data.length,
+      mimeType: info.mimeType,
+      version: 'sha256:' + crypto.createHash('sha256').update(data).digest('hex'),
+    };
+  });
+  await preview.open({
+    info,
+    location: { kind: 'remote', source },
+    messageItems: [info, { ...info, mimeType: 'text/html' }, info, info],
+  });
+  const supplied = [];
+  const gallery = preview.documentGallery(
+    (mime) => mime === info.mimeType,
+    async (index, url) => supplied.push([index, url]),
+  );
+  assert.deepEqual([gallery.index, gallery.count], [1, 3]);
+  assert.deepEqual(calls, [source]);
+  gallery.request(0);
+  gallery.request(2);
+  assert.equal(calls.length, 2);
+  pending.resolve();
+  await setImmediate();
+  assert.deepEqual(calls, [
+    source,
+    { ...source, attachmentIndex: 0 },
+    { ...source, attachmentIndex: 3 },
+  ]);
+  assert.deepEqual(
+    supplied.map(([index]) => index),
+    [2],
+  );
+  assert.equal(resolveObjectURL(supplied[0][1]), undefined);
+  gallery.request(0);
+  transition(mount('other'), false);
+  await setImmediate();
+  assert.equal(supplied.length, 1);
+  gallery.dispose();
+  gallery.request(2);
+  assert.equal(calls.length, 4);
+});
+
+test('a failed sibling retries its original history address and fence', async (t) => {
+  const data = Buffer.from('text');
+  const info = { mimeType: 'text/plain', name: 'notes.txt', bytes: data.length };
+  const source = {
+    kind: 'history',
+    position: { kind: 'live', sequence: 3, fact: 5, itemIndex: 1 },
+    through: 12,
+    attachmentIndex: 0,
+  };
+  const reads = [];
+  const { preview } = chat(t, data.length, undefined, async (_, __, input) => {
+    reads.push(input.path.attachment);
+    return {
+      dataBase64: data.toString('base64'),
+      totalBytes: data.length,
+      mimeType: info.mimeType,
+      version:
+        'sha256:' +
+        crypto
+          .createHash('sha256')
+          .update(reads.length === 2 ? 'bad' : data)
+          .digest('hex'),
+    };
+  });
+  t.mock.method(console, 'warn', () => {});
+  await preview.open({ info, location: { kind: 'remote', source }, messageItems: [info, info] });
+  const supply = t.mock.fn();
+  const gallery = preview.documentGallery(() => true, supply);
+  gallery.request(1);
+  await setImmediate();
+  assert.equal(supply.mock.callCount(), 0);
+  assert.equal(preview.state().kind, 'failed');
+  gallery.dispose();
+  preview.retry();
+  await setImmediate();
+  const sibling = { ...source, attachmentIndex: 1 };
+  assert.deepEqual(reads, [source, sibling, sibling]);
+  assert.equal(preview.documentGallery(() => true, supply).index, 1);
+});
 
 test('chat links keep workspace files in the source session and web links in the browser', async (t) => {
   const pool = new URL('./hostPool.ts', file);

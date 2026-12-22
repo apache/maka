@@ -464,7 +464,12 @@ export function AttachmentStrip(props: {
 
 export type OnAttachmentPreview = {
   cachedUrl: AttachmentPreview['cachedUrl'];
-  open(info: AttachmentInfo, source: AgentAttachmentImageSource, zoomSource: string): void;
+  open(
+    info: AttachmentInfo,
+    source: AgentAttachmentImageSource,
+    zoomSource: string,
+    items: readonly AttachmentInfo[],
+  ): void;
   duration(source: AgentAttachmentImageSource): Promise<number | undefined> | undefined;
 };
 
@@ -494,7 +499,9 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
                 {(location) => (
                   <AttachmentChip
                     item={item()}
-                    onPress={(source) => props.onPreview.open(item(), location(), source)}
+                    onPress={(source) =>
+                      props.onPreview.open(item(), location(), source, props.items)
+                    }
                     duration={() => props.onPreview.duration(location())}
                     cachedUrl={() => props.onPreview.cachedUrl(item(), location())}
                   />

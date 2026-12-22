@@ -48,6 +48,7 @@ type Unresolved = {
 type Preview = (Attachment | Unresolved) & {
   draftKey?: number;
   gallery?: Gallery;
+  messageItems?: readonly AttachmentInfo[];
   zoomSource?: string;
 };
 type PreviewState =
@@ -646,8 +647,92 @@ export function createAttachmentPreview(
     };
   }
 
+  function documentGallery(
+    supported: (mime: string) => boolean,
+    supply: (index: number, url: string, mime: string, name: string) => Promise<void>,
+  ) {
+    const owner = state();
+    const epoch = generation();
+    if (owner?.kind !== 'ready' || epoch == null) return;
+    const { messageItems, location } = owner.request;
+    if (!messageItems || location.kind !== 'remote') return;
+    const { source } = location;
+    if (source.kind !== 'room' && source.kind !== 'history') return;
+    const items = messageItems.flatMap((info, attachmentIndex) =>
+      info.bytes > 0 && info.bytes <= maxPreviewBytes && supported(info.mimeType)
+        ? [{ info, source: { ...source, attachmentIndex } }]
+        : [],
+    );
+    const index = items.findIndex((item) => item.source.attachmentIndex === source.attachmentIndex);
+    if (index < 0 || items.length < 2) return;
+
+    let selected: { index: number } | null = null;
+    let running = false;
+    let disposed = false;
+    const download: Download = {};
+    const live = () => !disposed && state() === owner && active() && generation() === epoch;
+    const serve = async () => {
+      running = true;
+      while (live() && selected !== null) {
+        const request = selected;
+        const item = items[request.index];
+        const current = () => live() && selected === request;
+        try {
+          const first = await queryPage(rootId, sessionId, item.source, epoch, 0, item.info);
+          const blob = await readAttachment(
+            rootId,
+            sessionId,
+            item.source,
+            item.info,
+            first,
+            download,
+            epoch,
+            current,
+          );
+          if (blob && current()) {
+            const url = URL.createObjectURL(blob);
+            try {
+              await supply(request.index, url, item.info.mimeType, item.info.name);
+            } finally {
+              URL.revokeObjectURL(url);
+            }
+          }
+        } catch (cause) {
+          if (current()) {
+            console.warn('Could not preview document', cause);
+            state.set({
+              kind: 'failed',
+              request: {
+                info: item.info,
+                location: { kind: 'remote', source: item.source },
+                messageItems,
+              },
+            });
+          }
+        } finally {
+          releaseDownload(download);
+        }
+        if (selected === request) break;
+      }
+      running = false;
+    };
+    return {
+      index,
+      count: items.length,
+      request(page: number | null) {
+        selected = page === null ? null : { index: page };
+        if (!running) void serve();
+      },
+      dispose() {
+        disposed = true;
+        releaseDownload(download);
+      },
+    };
+  }
+
   return {
     state,
+    documentGallery,
     inlineImage,
     cachedReplyImage,
     cachedUrl(info: AttachmentInfo, source: AgentAttachmentImageSource) {

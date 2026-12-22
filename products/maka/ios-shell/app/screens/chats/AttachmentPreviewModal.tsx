@@ -137,10 +137,13 @@ export function createPreviewActions(preview: AttachmentPreview) {
   const present = async (
     handle: NonNullable<ReturnType<typeof iosAttachments.documentPreview>>,
     source: string,
+    gallery?: ReturnType<AttachmentPreview['documentGallery']>,
   ) => {
     action.set('preview');
     try {
-      await handle.present(source);
+      if (gallery)
+        await handle.presentGallery(source, gallery.index, gallery.count, gallery.request);
+      else await handle.present(source);
     } catch (cause) {
       if (document() !== handle) return;
       console.warn('Could not preview document', cause);
@@ -170,8 +173,16 @@ export function createPreviewActions(preview: AttachmentPreview) {
       return;
     }
     document.set(handle);
+    const gallery =
+      state.request.messageItems && state.kind === 'ready'
+        ? preview.documentGallery(
+            (mime) => iosAttachments.supportsDocument(mime),
+            (index, url, mime, name) => handle.supply(index, url, mime, name),
+          )
+        : undefined;
     cleanup(() => {
       document.set(null);
+      gallery?.dispose();
       handle.dispose();
     });
     if (state.kind !== 'ready') {
@@ -179,7 +190,7 @@ export function createPreviewActions(preview: AttachmentPreview) {
       return;
     }
     route.set('native');
-    void present(handle, state.url);
+    void present(handle, state.url, gallery);
   });
   return { route, document, action, sharing, quickLook };
 }

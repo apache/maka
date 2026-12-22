@@ -118,6 +118,7 @@ impl Drop for UploadAttempt {
 
 #[nsh_core::element::class]
 struct DocumentPreview {
+    pages: Option<tokio::sync::mpsc::Sender<media::DocumentPage>>,
     name: String,
     cancel: CancellationToken,
 }
@@ -135,7 +136,60 @@ impl DocumentPreview {
             blob.0,
             self.name.clone(),
             self.cancel.clone(),
+            None,
         ))
+    }
+
+    pub fn present_gallery(
+        &mut self,
+        blob: PickedBlob,
+        index: u32,
+        count: u32,
+        request: Callback<Option<u32>>,
+    ) -> Result<Later<()>, JsError> {
+        if index >= count {
+            return Err(JsError::Error("Invalid document index".into()));
+        }
+        let (send, pages) = tokio::sync::mpsc::channel(1);
+        self.pages = Some(send);
+        Ok(Later::new(media::preview_document(
+            blob.0,
+            self.name.clone(),
+            self.cancel.clone(),
+            Some(media::DocumentGallery {
+                index,
+                count,
+                request,
+                pages,
+            }),
+        )))
+    }
+
+    pub fn supply(
+        &self,
+        index: u32,
+        blob: PickedBlob,
+        mime_type: String,
+        name: String,
+    ) -> Result<Later<()>, JsError> {
+        let name = media::document_name(&mime_type, &name)
+            .ok_or_else(|| JsError::Error("Unsupported document".into()))?;
+        let (done, result) = tokio::sync::oneshot::channel();
+        self.pages
+            .as_ref()
+            .ok_or_else(|| JsError::Error("Missing gallery".into()))?
+            .try_send(media::DocumentPage {
+                index,
+                name,
+                blob: blob.0,
+                done,
+            })
+            .map_err(|err| JsError::Error(err.to_string()))?;
+        Ok(Later::new(async move {
+            result
+                .await
+                .map_err(|err| JsError::Error(err.to_string()))?
+        }))
     }
 }
 
@@ -214,12 +268,17 @@ impl IosAttachments {
         Later::new(media::pick(camera, limit))
     }
 
+    pub fn supports_document(&self, mime_type: String) -> bool {
+        media::document_suffix(&mime_type).is_some()
+    }
+
     pub fn document_preview(
         &self,
         mime_type: String,
         name: String,
     ) -> Option<Instance<DocumentPreview>> {
         Some(Instance::new(DocumentPreview {
+            pages: None,
             name: media::document_name(&mime_type, &name)?,
             cancel: CancellationToken::new(),
         }))
