@@ -30,38 +30,30 @@ export type AlertSource = {
 };
 type Pending = AlertSource & { summary: AgentInteractionSummary };
 
+export function requestCategory({ summary }: Pending) {
+  return summary.kind === 'question' || summary.kind === 'form' ? 'questions' : 'approvals';
+}
+
 export function pendingGroups(rows: Pending[]) {
-  const groups = new Map<string, { source: Pending; category: Category; requests: Set<string> }>();
-  for (const source of rows) {
-    const { sessionId, summary } = source;
-    const category =
-      summary.kind === 'question' || summary.kind === 'form' ? 'questions' : 'approvals';
-    const key = category + ':' + sessionId;
+  const groups = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const key = requestCategory(row) + ':' + row.sessionId;
     const group = groups.get(key);
-    if (group) group.requests.add(summary.requestId);
-    else
-      groups.set(key, {
-        source,
-        category,
-        requests: new Set([summary.requestId]),
-      });
+    if (group) group.add(row.summary.requestId);
+    else groups.set(key, new Set([row.summary.requestId]));
   }
   return groups;
 }
 
-export function pendingChanges(previous: Pending[], items: Pending[]) {
+// One banner per conversation and category, bound to an actual new request.
+export function newRequests(previous: Pending[], items: Pending[]) {
   const before = pendingGroups(previous);
-  const next = pendingGroups(items);
-  const changes: { source: AlertSource; category: Category; show: boolean }[] = [];
-  for (const [key, { source, category, requests }] of next) {
-    const old = before.get(key);
-    if ([...requests].some((id) => !old?.requests.has(id)))
-      changes.push({ source, category, show: true });
+  const changes = new Map<string, Pending>();
+  for (const row of items) {
+    const key = requestCategory(row) + ':' + row.sessionId;
+    if (!changes.has(key) && !before.get(key)?.has(row.summary.requestId)) changes.set(key, row);
   }
-  for (const [key, { source, category }] of before) {
-    if (!next.has(key)) changes.push({ source, category, show: false });
-  }
-  return changes;
+  return changes.values();
 }
 
 // History may already include the end of the run seen by the parallel
@@ -99,11 +91,12 @@ export function notificationBinding(host: SavedHostItem | undefined) {
 
 export function notificationTarget(id: string, hosts: SavedHostItem[]) {
   const match =
-    /^maka:(approvals|questions|completed|failed):(server-[a-f0-9]{64}|[a-f0-9-]+):([a-zA-Z0-9_-]+)$/.exec(
+    /^maka:(approvals|questions|completed|failed):(server-[a-f0-9]{64}|[a-f0-9-]+):([a-zA-Z0-9_-]+)(?::[^:]+(?::later)?)?$/.exec(
       id,
     );
   if (!match) return;
   const binding = match[2]!;
-  const host = hosts.find((h) => notificationBinding(h) === binding);
+  const matches = hosts.filter((h) => notificationBinding(h) === binding);
+  const host = matches.length === 1 ? matches[0] : undefined;
   if (host) return { rootId: host.rootId, binding, sessionId: match[3]! };
 }

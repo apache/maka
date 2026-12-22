@@ -200,6 +200,10 @@ export type {
 
 /* ---- Low-level nsh/host transport ---- */
 
+export function registerNotificationActions(view: string, remind: string) {
+  return host.call('ios.notificationActions', [view, remind]);
+}
+
 export function takeSessionHead() {
   return host.call('ios.takeSessionHead', {}) as Promise<
     {

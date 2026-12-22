@@ -64,6 +64,8 @@ const CHAT_MUTATION_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.bootstrap",
     "ios.takeSessionHead",
+    #[cfg(target_os = "ios")]
+    "ios.notificationActions",
     "ios.enrollServer",
     "ios.refreshServer",
     "ios.readMirror",
@@ -932,6 +934,12 @@ impl Bridge {
 
     async fn dispatch(self: &Arc<Self>, name: &str, data: Value) -> Result<Value, String> {
         match name {
+            #[cfg(target_os = "ios")]
+            "ios.notificationActions" => {
+                let [view, remind]: [String; 2] = decode(data)?;
+                crate::notification_actions::register(&view, &remind);
+                Ok(Value::Null)
+            }
             "ios.takeSessionHead" => Ok(self.state.lock().await.take_session_head()),
             "ios.bootstrap" => {
                 let mut snapshot = self.snapshot(&*self.state.lock().await);
