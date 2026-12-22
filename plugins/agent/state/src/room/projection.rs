@@ -589,27 +589,42 @@ pub(super) fn roster(
     owner: &str,
     room: &str,
 ) -> Result<Vec<RosterEntry>, StoreError> {
+    let owner_name: Option<String> = db
+        .query_row(
+            "SELECT owner_display_name FROM agent_rooms WHERE owner=? AND session=?",
+            params![owner, room],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten()
+        .and_then(|value: String| super::invite::non_empty_name(&value));
     let mut members = vec![RosterEntry {
         address: "human".into(),
-        name: "Human".into(),
+        name: owner_name.unwrap_or_else(|| "Human".into()),
         owner_name: None,
     }];
     let mut agents = db.prepare_cached(
-        "SELECT m.member_session, s.configuration->>'title'
+        "SELECT m.member_session,
+                COALESCE(NULLIF(TRIM(m.display_name), ''), NULLIF(TRIM(s.configuration->>'title'), ''))
          FROM agent_room_members m JOIN session_control s ON s.id=m.member_session
          WHERE m.owner=?1 AND m.session=?2 AND NOT EXISTS(
              SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
          UNION ALL
-         SELECT 'maka://root/'||member_root||'/session/'||member_session, member_title
+         SELECT 'maka://root/'||member_root||'/session/'||member_session,
+                COALESCE(NULLIF(TRIM(display_name), ''), NULLIF(TRIM(member_title), ''))
          FROM agent_room_remote_members
-         WHERE owner=?1 AND session=?2 AND member_title IS NOT NULL
+         WHERE owner=?1 AND session=?2
          ORDER BY 1",
     )?;
     let mut rows = agents.query(params![owner, room])?;
     while let Some(row) = rows.next()? {
+        let address: String = row.get(0)?;
+        let name = row
+            .get::<_, Option<String>>(1)?
+            .unwrap_or_else(|| member_id(room, &address));
         members.push(RosterEntry {
-            address: row.get(0)?,
-            name: row.get(1)?,
+            address,
+            name,
             owner_name: None,
         });
     }

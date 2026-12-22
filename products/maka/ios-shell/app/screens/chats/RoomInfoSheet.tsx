@@ -23,6 +23,7 @@ import {
   formatRoomLatency,
   guestMember,
   roomMemberId,
+  roomOwnerLabel,
   type RoomLink,
 } from '../../../../workbench/app/roomMessage';
 import { formatCompactTime } from '../../../../../../plugins/shared/makaServer';
@@ -88,6 +89,7 @@ export function RoomInfoSheet(props: {
   const invitations = settingsWork(rootId);
   const busy = () => creating() || renaming() || ctrl.roomBusy() || invitations.busy();
   const disabled = () => busy() || generation() == null || session().archived;
+  const ownerDisplayName = () => state()?.ownerDisplayName?.trim() || undefined;
   const members = () => state()?.members ?? [];
   const membersById = computed(
     () => new Map(members().map((member) => [roomMemberId(member), member])),
@@ -127,10 +129,32 @@ export function RoomInfoSheet(props: {
     )
       await ctrl.changeRoom({ kind: 'set_topic', topic: value.trim() });
   };
+  const renameOwner = async () => {
+    const connection = generation();
+    if (disabled()) return;
+    renaming.set(true);
+    try {
+      const current = ownerDisplayName() ?? '';
+      const { action, value } = await AlertDialog.show({
+        title: tr('Rename'),
+        input: { defaultValue: current, placeholder: tr('You') },
+        actions: [
+          { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+          { id: 'save', label: tr('Save') },
+        ],
+      });
+      if (action !== 'save' || connection !== generation() || value == null) return;
+      const next = value.trim();
+      if (next === current) return;
+      await ctrl.changeRoom({ kind: 'rename_member', sessionId: 'human', displayName: next });
+    } finally {
+      renaming.set(false);
+    }
+  };
   const rename = async (member: RoomMember) => {
     const guest = guestMember(member.sessionId);
     const connection = generation();
-    if (!guest || disabled()) return;
+    if (member.unavailable || disabled()) return;
     renaming.set(true);
     try {
       const { action, value } = await AlertDialog.show({
@@ -143,13 +167,23 @@ export function RoomInfoSheet(props: {
       });
       if (action !== 'save' || connection !== generation() || value == null) return;
       const next = value.trim();
-      if (!next || next === member.title) return;
-      const [, kind, membershipId] = guest;
-      await ctrl.changeRoom(
-        kind === 'guest_agent'
-          ? { kind: 'rename_guest_member', membershipId: membershipId!, agentTitle: next }
-          : { kind: 'rename_guest_member', membershipId: membershipId!, humanDisplayName: next },
-      );
+      if (guest) {
+        if (!next || next === member.title) return;
+        const [, kind, membershipId] = guest;
+        await ctrl.changeRoom(
+          kind === 'guest_agent'
+            ? { kind: 'rename_guest_member', membershipId: membershipId!, agentTitle: next }
+            : { kind: 'rename_guest_member', membershipId: membershipId!, humanDisplayName: next },
+        );
+        return;
+      }
+      if (next === member.title) return;
+      await ctrl.changeRoom({
+        kind: 'rename_member',
+        ...(member.rootId ? { rootId: member.rootId } : {}),
+        sessionId: member.sessionId,
+        displayName: next,
+      });
     } finally {
       renaming.set(false);
     }
@@ -290,15 +324,34 @@ export function RoomInfoSheet(props: {
                 work={invitations}
               />
               <InsetGroup elevated variant="glass" header={tr('Room members')}>
+                <GroupRow
+                  variant="glass"
+                  accessible={false}
+                  leading={<RoomAvatar id="human" name={ownerDisplayName() || tr('You')} />}
+                  title={ownerDisplayName() || tr('You')}
+                  subtitle={ownerDisplayName() ? tr('You') : undefined}
+                  divider
+                  trailing={
+                    <ActionButton
+                      title={tr('Rename')}
+                      accessibilityLabel={`${tr('Rename')} · ${ownerDisplayName() || tr('You')}`}
+                      compact
+                      minHeight={44}
+                      variant="glassQuiet"
+                      disabled={disabled()}
+                      onPress={() => void renameOwner().catch(report)}
+                    />
+                  }
+                />
                 <Each of={members()} key={roomMemberId}>
                   {(member) => {
                     const label = () => memberName(member(), membersById());
-                    const isGuest = () => Boolean(guestMember(member().sessionId));
+                    const canRename = () => !member().unavailable;
                     const canRemove = () => removable(member());
                     return (
                       <GroupRow
                         variant="glass"
-                        accessible={!canRemove() && !isGuest()}
+                        accessible={!canRemove() && !canRename()}
                         leading={<RoomAvatar id={roomMemberId(member())} name={label()} />}
                         title={label()}
                         subtitle={[activity(member()), member().roleName]
@@ -306,9 +359,9 @@ export function RoomInfoSheet(props: {
                           .join(' · ')}
                         divider
                         trailing={
-                          !canRemove() && !isGuest() ? undefined : (
+                          !canRemove() && !canRename() ? undefined : (
                             <View style={{ flexDirection: 'row' }}>
-                              <If when={isGuest()}>
+                              <If when={canRename()}>
                                 <ActionButton
                                   title={tr('Rename')}
                                   accessibilityLabel={`${tr('Rename')} · ${label()}`}
@@ -558,12 +611,16 @@ export function JoinedRoomInfoSheet(props: {
               <Each of={room().members} key={roomMemberId}>
                 {(member, index) => {
                   const label = () => memberName(member(), membersById());
+                  const displayTitle = () =>
+                    member().sessionId === 'human'
+                      ? roomOwnerLabel(member().title, hostName)
+                      : label();
                   const canRename = () => guestMember(member().sessionId)?.[2] === membershipId;
                   return (
                     <GroupRow
                       accessible={!canRename()}
-                      leading={<RoomAvatar id={roomMemberId(member())} name={label()} />}
-                      title={member().sessionId === 'human' ? hostName : label()}
+                      leading={<RoomAvatar id={roomMemberId(member())} name={displayTitle()} />}
+                      title={displayTitle()}
                       subtitle={
                         guestLabel(member().sessionId) ??
                         (member().sessionId === 'human' ? tr('Room owner') : tr('Agent'))

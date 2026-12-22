@@ -2571,6 +2571,12 @@ export type AgentRoomManageInput_AgentRoomManageAction =
       membershipId: string;
       humanDisplayName?: string | null;
       agentTitle?: string | null;
+    }
+  | {
+      kind: 'rename_member';
+      rootId?: string | null;
+      sessionId: string;
+      displayName: string;
     };
 export type AgentRoomSearchOutput_AgentRoomAuthor =
   | {
@@ -3447,6 +3453,13 @@ export type AgentSessionManageOutput_AgentRoomManageResult =
       membershipId: string;
       humanDisplayName: string;
       agentTitle?: string | null;
+    }
+  | {
+      kind: 'member_renamed';
+      rootId?: string | null;
+      sessionId: string;
+      displayName?: string | null;
+      title: string;
     };
 export type AgentSessionManageOutput_AgentRoomAuthor =
   | {
@@ -7105,6 +7118,13 @@ export interface ServiceMethods {
             membershipId: string;
             humanDisplayName: string;
             agentTitle?: string | null;
+          }
+        | {
+            kind: 'member_renamed';
+            rootId?: string | null;
+            sessionId: string;
+            displayName?: string | null;
+            title: string;
           };
     };
     roomPost: {
@@ -7136,6 +7156,7 @@ export interface ServiceMethods {
       output: {
         sessionId: string;
         topic: string;
+        ownerDisplayName?: string | null;
         members: Runtime.AgentRoomMember[];
         pinned: Runtime.AgentRoomMessage[];
       };

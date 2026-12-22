@@ -429,6 +429,10 @@
       "plugins/agent/state/migrations/0108_recall_repack_zombie_blocks.sql": {
         "version": 108,
         "sha384": "63e3017053e1c4d67ee064bcbd14ea2987843c424a6dbe44b1edd290d210b78ec988feeda659adf16672645001335aaf"
+      },
+      "plugins/agent/state/migrations/0109_room_member_display_name.sql": {
+        "version": 109,
+        "sha384": "a567d17f885765e4caa83c26f7dc39058fe7a265324a21a5274e1b93a9d3ae8e28d22e033bb70069f4e76e11a2f88f32"
       }
     },
     "checkpoint-repository": {

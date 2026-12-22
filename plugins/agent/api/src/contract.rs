@@ -2070,6 +2070,8 @@ pub struct RoomStateRead {
 pub struct RoomStateView {
     pub session_id: String,
     pub topic: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_display_name: Option<String>,
     pub members: Vec<maka_agent_facts::room::RoomMember>,
     pub pinned: Vec<RoomMessage>,
 }
@@ -2079,6 +2081,7 @@ impl From<maka_agent_facts::room::RoomState> for RoomStateView {
         Self {
             session_id: state.session_id,
             topic: state.topic,
+            owner_display_name: state.owner_display_name,
             members: state.members,
             pinned: state.pinned.into_iter().map(RoomMessage::from).collect(),
         }
@@ -2171,6 +2174,13 @@ pub enum RoomManageAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_title: Option<String>,
     },
+    RenameMember {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_id: Option<String>,
+        #[schemars(length(min = 1))]
+        session_id: String,
+        display_name: String,
+    },
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -2217,6 +2227,14 @@ pub enum RoomManageResult {
         human_display_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_title: Option<String>,
+    },
+    MemberRenamed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_id: Option<String>,
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
+        title: String,
     },
 }
 

@@ -2634,3 +2634,476 @@ async fn room_guest_member_disambiguation_and_renaming() {
         Err(maka_event_log::StoreError::SessionNotFound)
     ));
 }
+
+#[tokio::test]
+async fn room_rename_owner_local_and_remote_members() {
+    use maka_agent_facts::room::{RoomAuthor, RoomPosition};
+    use maka_agent_state::room::{
+        Post, RoomStore,
+        invite::{Invite, Redemption},
+        projection::RoomRequest,
+    };
+
+    let dir = tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let rooms = RoomStore::new(data.clone(), owner);
+
+    create_session(&root, "s_room_a", "Room A", 100, None).await;
+    create_session(&root, "s_room_b", "Room B", 101, None).await;
+    create_session(&root, "s_baka", "Baka", 102, None).await;
+    create_session(&root, "s_outsider", "Outsider", 103, None).await;
+
+    data.write(rooms.create_statement("s_room_a".into()))
+        .await
+        .unwrap();
+    data.write(rooms.create_statement("s_room_b".into()))
+        .await
+        .unwrap();
+    data.write(rooms.add_members_statement(
+        "s_room_a".into(),
+        vec!["s_baka".into()],
+        UnixMillis(110),
+    ))
+    .await
+    .unwrap();
+    data.write(rooms.add_members_statement(
+        "s_room_b".into(),
+        vec!["s_baka".into()],
+        UnixMillis(111),
+    ))
+    .await
+    .unwrap();
+
+    let remote_root = "aa".repeat(32);
+    data.write(
+        rooms
+            .remote_member_statement(
+                "s_room_a".into(),
+                remote_root.clone(),
+                "s_remote".into(),
+                Some(UnixMillis(112)),
+            )
+            .with_metadata(Some("Remote Baka".into()), Some("Linux Box".into())),
+    )
+    .await
+    .unwrap();
+
+    let hash = [9u8; 32];
+    rooms
+        .issue_invite(Invite {
+            id: "inv_local_rename".into(),
+            room: "s_room_a".into(),
+            hash,
+            label: "guest".into(),
+            mode: "chat_only".into(),
+            max_uses: 2,
+            expires_at: u64::MAX / 4,
+        })
+        .await
+        .unwrap();
+    let guest_id = rooms
+        .redeem(
+            "inv_local_rename".into(),
+            hash,
+            Redemption {
+                peer: "peer_guest".into(),
+                join_id: "j_guest".into(),
+                name: "Guest".into(),
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+    let membership = rooms.membership("peer_guest", &guest_id).await.unwrap();
+
+    // 1. Local agent rename takes effect across Room state, page, context, and Guest projection
+    //    without mutating session_control.title or other Rooms containing the same session.
+    let wm_before = membership.watermark(&data).await.unwrap();
+    let renamed = data
+        .write(rooms.rename_member_statement(
+            "s_room_a".into(),
+            None,
+            "s_baka".into(),
+            "  Architect Baka  ".into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(renamed.display_name.as_deref(), Some("Architect Baka"));
+    assert_eq!(renamed.title, "Architect Baka");
+    let wm_after = membership.watermark(&data).await.unwrap();
+    assert!(wm_after.revision > wm_before.revision);
+
+    // No-op rename must not bump revision.
+    data.write(rooms.rename_member_statement(
+        "s_room_a".into(),
+        None,
+        "s_baka".into(),
+        "Architect Baka".into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        membership.watermark(&data).await.unwrap().revision,
+        wm_after.revision
+    );
+
+    let state_a = rooms.state("s_room_a").await.unwrap();
+    assert_eq!(
+        state_a
+            .members
+            .iter()
+            .find(|m| m.session_id == "s_baka" && m.root_id.is_none())
+            .unwrap()
+            .title,
+        "Architect Baka"
+    );
+    let page_a = rooms
+        .page("s_room_a".into(), None, RoomPosition::Tail, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        page_a
+            .participants
+            .iter()
+            .find(|m| m.session_id == "s_baka")
+            .unwrap()
+            .title,
+        "Architect Baka"
+    );
+    let ctx_a = rooms.context_snapshot("s_room_a", 5, vec![]).await.unwrap();
+    assert_eq!(
+        ctx_a
+            .members
+            .iter()
+            .find(|m| m.session_id == "s_baka" && m.root_id.is_none())
+            .unwrap()
+            .title,
+        "Architect Baka"
+    );
+    let state_b = rooms.state("s_room_b").await.unwrap();
+    assert_eq!(
+        state_b
+            .members
+            .iter()
+            .find(|m| m.session_id == "s_baka")
+            .unwrap()
+            .title,
+        "Baka",
+        "alias in Room A must not leak into Room B"
+    );
+    assert_eq!(
+        root.get_session::<serde_json::Value>("s_baka")
+            .await
+            .unwrap()
+            .unwrap()
+            .configuration["title"],
+        json!("Baka"),
+        "underlying session_control.title must remain unchanged"
+    );
+
+    let projected = rooms
+        .project("peer_guest", &guest_id, RoomRequest::State)
+        .await
+        .unwrap();
+    assert!(
+        projected.members.iter().any(|m| m.name == "Architect Baka"),
+        "Guest RoomProjection must reflect local agent alias"
+    );
+
+    // 2. Clearing local alias with whitespace restores underlying session title.
+    let cleared = data
+        .write(rooms.rename_member_statement(
+            "s_room_a".into(),
+            None,
+            "s_baka".into(),
+            "   ".into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cleared.display_name, None);
+    assert_eq!(cleared.title, "Baka");
+    assert_eq!(
+        rooms
+            .state("s_room_a")
+            .await
+            .unwrap()
+            .members
+            .iter()
+            .find(|m| m.session_id == "s_baka")
+            .unwrap()
+            .title,
+        "Baka"
+    );
+
+    // 3. Remote member alias survives metadata refresh and falls back to updated member_title when cleared.
+    let remote_renamed = data
+        .write(rooms.rename_member_statement(
+            "s_room_a".into(),
+            Some(remote_root.clone()),
+            "s_remote".into(),
+            "GPU Worker".into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(remote_renamed.display_name.as_deref(), Some("GPU Worker"));
+    assert_eq!(remote_renamed.title, "GPU Worker");
+    data.write(
+        rooms
+            .remote_member_statement(
+                "s_room_a".into(),
+                remote_root.clone(),
+                "s_remote".into(),
+                Some(UnixMillis(120)),
+            )
+            .with_metadata(
+                Some("Synced Upstream Title".into()),
+                Some("Linux Box".into()),
+            ),
+    )
+    .await
+    .unwrap();
+    let state_after_sync = rooms.state("s_room_a").await.unwrap();
+    assert_eq!(
+        state_after_sync
+            .members
+            .iter()
+            .find(|m| m.root_id.as_deref() == Some(remote_root.as_str())
+                && m.session_id == "s_remote")
+            .unwrap()
+            .title,
+        "GPU Worker",
+        "remote metadata sync must not clobber explicit room display_name"
+    );
+    let proj_remote = rooms
+        .project("peer_guest", &guest_id, RoomRequest::State)
+        .await
+        .unwrap();
+    assert!(proj_remote.members.iter().any(|m| m.name == "GPU Worker"));
+    let remote_cleared = data
+        .write(rooms.rename_member_statement(
+            "s_room_a".into(),
+            Some(remote_root.clone()),
+            "s_remote".into(),
+            "".into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(remote_cleared.display_name, None);
+    assert_eq!(remote_cleared.title, "Synced Upstream Title");
+
+    // 3b. Untitled remote member (member_title IS NULL, as added by Workbench) must stay in
+    //     Guest projection and remain @mentionable after renaming and clearing its alias,
+    //     without leaking the raw cross-root URI.
+    data.write(rooms.remote_member_statement(
+        "s_room_a".into(),
+        remote_root.clone(),
+        "s_untitled_remote".into(),
+        Some(UnixMillis(121)),
+    ))
+    .await
+    .unwrap();
+    data.write(rooms.rename_member_statement(
+        "s_room_a".into(),
+        Some(remote_root.clone()),
+        "s_untitled_remote".into(),
+        "Temp Remote Alias".into(),
+    ))
+    .await
+    .unwrap();
+    let proj_untitled_aliased = rooms
+        .project("peer_guest", &guest_id, RoomRequest::State)
+        .await
+        .unwrap();
+    let untitled_opaque_id = proj_untitled_aliased
+        .members
+        .iter()
+        .find(|m| m.name == "Temp Remote Alias")
+        .expect("aliased untitled remote member must appear in Guest projection")
+        .id
+        .clone();
+    assert!(untitled_opaque_id.starts_with("agent_"));
+    assert!(!untitled_opaque_id.contains("s_untitled_remote"));
+    assert!(!untitled_opaque_id.contains(&remote_root));
+
+    let untitled_cleared = data
+        .write(rooms.rename_member_statement(
+            "s_room_a".into(),
+            Some(remote_root.clone()),
+            "s_untitled_remote".into(),
+            "".into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(untitled_cleared.display_name, None);
+    assert_eq!(untitled_cleared.title, "s_untitled_remote");
+
+    let proj_untitled_cleared = rooms
+        .project("peer_guest", &guest_id, RoomRequest::State)
+        .await
+        .unwrap();
+    let untitled_after_clear = proj_untitled_cleared
+        .members
+        .iter()
+        .find(|m| m.id == untitled_opaque_id)
+        .expect("clearing alias on untitled remote member must not drop it from Guest roster");
+    assert_eq!(untitled_after_clear.name, untitled_opaque_id);
+    assert!(!untitled_after_clear.name.contains("maka://root/"));
+
+    let (_, _, resolved_mentions, _) = rooms
+        .guest_post(
+            "peer_guest".into(),
+            guest_id.clone(),
+            false,
+            "ping untitled remote".into(),
+            vec![untitled_opaque_id.clone()],
+        )
+        .await
+        .expect("Guest @mention of untitled remote member must succeed after alias clear");
+    assert_eq!(
+        resolved_mentions,
+        vec![format!(
+            "maka://root/{remote_root}/session/s_untitled_remote"
+        )]
+    );
+
+    // 4. Owner ("human") in-room nickname flows to RoomState, RoomContextSnapshot, and Guest projection,
+    //    and clears back to default ("Human").
+    let owner_renamed = data
+        .write(rooms.rename_member_statement(
+            "s_room_a".into(),
+            None,
+            "human".into(),
+            "  Captain Wang  ".into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(owner_renamed.display_name.as_deref(), Some("Captain Wang"));
+    assert_eq!(owner_renamed.title, "Captain Wang");
+    let state_owner = rooms.state("s_room_a").await.unwrap();
+    assert_eq!(
+        state_owner.owner_display_name.as_deref(),
+        Some("Captain Wang")
+    );
+    let ctx_owner = rooms.context_snapshot("s_room_a", 5, vec![]).await.unwrap();
+    assert_eq!(
+        ctx_owner.owner_display_name.as_deref(),
+        Some("Captain Wang")
+    );
+    let proj_owner = rooms
+        .project("peer_guest", &guest_id, RoomRequest::State)
+        .await
+        .unwrap();
+    assert_eq!(
+        proj_owner
+            .members
+            .iter()
+            .find(|m| m.id == "human")
+            .unwrap()
+            .name,
+        "Captain Wang"
+    );
+    let owner_cleared = data
+        .write(rooms.rename_member_statement("s_room_a".into(), None, "human".into(), "   ".into()))
+        .await
+        .unwrap();
+    assert_eq!(owner_cleared.display_name, None);
+    assert_eq!(owner_cleared.title, "Human");
+    assert_eq!(
+        rooms.state("s_room_a").await.unwrap().owner_display_name,
+        None
+    );
+    assert_eq!(
+        rooms
+            .project("peer_guest", &guest_id, RoomRequest::State)
+            .await
+            .unwrap()
+            .members
+            .iter()
+            .find(|m| m.id == "human")
+            .unwrap()
+            .name,
+        "Human"
+    );
+
+    // 5. Validation and membership guards: control chars, >128 UTF-8 bytes, non-member, and archived room.
+    assert!(
+        data.write(
+            rooms.rename_member_statement(
+                "s_room_a".into(),
+                None,
+                "s_baka".into(),
+                "bad
+name"
+                    .into(),
+            )
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        data.write(rooms.rename_member_statement(
+            "s_room_a".into(),
+            None,
+            "human".into(),
+            "x".repeat(129),
+        ))
+        .await
+        .is_err()
+    );
+    for invalid_target in [
+        "s_outsider",
+        "s_missing",
+        &format!("guest_human_{guest_id}"),
+    ] {
+        assert!(matches!(
+            data.write(rooms.rename_member_statement(
+                "s_room_a".into(),
+                None,
+                invalid_target.into(),
+                "Nope".into(),
+            ))
+            .await,
+            Err(maka_event_log::StoreError::SessionNotFound)
+        ));
+    }
+    assert!(matches!(
+        data.write(rooms.rename_member_statement(
+            "s_room_a".into(),
+            Some(remote_root),
+            "s_missing_remote".into(),
+            "Nope".into(),
+        ))
+        .await,
+        Err(maka_event_log::StoreError::SessionNotFound)
+    ));
+
+    // Post a human message to verify RoomAuthor::Human still works cleanly alongside owner_display_name.
+    data.write(rooms.post_statement(Post {
+        session: "s_room_a".into(),
+        id: "m_owner".into(),
+        at: UnixMillis(130),
+        author: RoomAuthor::Human,
+        content: "hello".into(),
+        reply_to: None,
+        mentions: vec![],
+        deliveries: vec![],
+        published_evidence: vec![],
+    }))
+    .await
+    .unwrap();
+
+    root.set_session_archived::<serde_json::Value>("s_room_a", true, 300)
+        .await
+        .unwrap();
+    assert!(matches!(
+        data.write(rooms.rename_member_statement(
+            "s_room_a".into(),
+            None,
+            "human".into(),
+            "Blocked".into(),
+        ))
+        .await,
+        Err(maka_event_log::StoreError::SessionNotFound)
+    ));
+}

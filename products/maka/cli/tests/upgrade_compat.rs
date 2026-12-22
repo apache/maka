@@ -818,6 +818,242 @@ async fn continue_room_invite(
         );
         assert!(rooms.preview_invite(id.into(), hash).await.is_err());
         let membership = rooms.membership("compat-peer", &member).await.unwrap();
+        // Verify migration 0109 per-room display name overrides on upgraded capsule state.
+        let owner_renamed = data
+            .write(rooms.rename_member_statement(
+                room.into(),
+                None,
+                "human".into(),
+                "Compat Host".into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(owner_renamed.title, "Compat Host");
+        assert_eq!(
+            rooms
+                .state(room)
+                .await
+                .unwrap()
+                .owner_display_name
+                .as_deref(),
+            Some("Compat Host")
+        );
+        let projected_owner = rooms
+            .project(
+                "compat-peer",
+                &member,
+                maka_agent_state::room::projection::RoomRequest::State,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            projected_owner
+                .members
+                .iter()
+                .find(|m| m.id == "human")
+                .unwrap()
+                .name,
+            "Compat Host"
+        );
+        data.write(rooms.rename_member_statement(room.into(), None, "human".into(), "   ".into()))
+            .await
+            .unwrap();
+        assert_eq!(rooms.state(room).await.unwrap().owner_display_name, None);
+
+        let compat_remote_root = "bb".repeat(32);
+        data.write(
+            rooms
+                .remote_member_statement(
+                    room.into(),
+                    compat_remote_root.clone(),
+                    "compat-remote-agent".into(),
+                    Some(UnixMillis(1005)),
+                )
+                .with_metadata(Some("Upstream Bot".into()), Some("Peer Host".into())),
+        )
+        .await
+        .unwrap();
+        data.write(rooms.rename_member_statement(
+            room.into(),
+            Some(compat_remote_root.clone()),
+            "compat-remote-agent".into(),
+            "Compat Remote Alias".into(),
+        ))
+        .await
+        .unwrap();
+        data.write(
+            rooms
+                .remote_member_statement(
+                    room.into(),
+                    compat_remote_root.clone(),
+                    "compat-remote-agent".into(),
+                    Some(UnixMillis(1006)),
+                )
+                .with_metadata(Some("Refreshed Upstream".into()), Some("Peer Host".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rooms
+                .state(room)
+                .await
+                .unwrap()
+                .members
+                .iter()
+                .find(|m| {
+                    m.root_id.as_deref() == Some(compat_remote_root.as_str())
+                        && m.session_id == "compat-remote-agent"
+                })
+                .unwrap()
+                .title,
+            "Compat Remote Alias"
+        );
+        data.write(rooms.rename_member_statement(
+            room.into(),
+            Some(compat_remote_root.clone()),
+            "compat-remote-agent".into(),
+            "".into(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            rooms
+                .state(room)
+                .await
+                .unwrap()
+                .members
+                .iter()
+                .find(|m| {
+                    m.root_id.as_deref() == Some(compat_remote_root.as_str())
+                        && m.session_id == "compat-remote-agent"
+                })
+                .unwrap()
+                .title,
+            "Refreshed Upstream"
+        );
+        data.write(rooms.remote_member_statement(
+            room.into(),
+            compat_remote_root,
+            "compat-remote-agent".into(),
+            None,
+        ))
+        .await
+        .unwrap();
+
+        let db_for_local = root.join("runtime-rust.sqlite");
+        let room_for_local = room.to_owned();
+        let (local_session_id, original_local_title): (String, String) =
+            tokio::task::spawn_blocking(move || {
+                let conn =
+                    Connection::open_with_flags(db_for_local, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .unwrap();
+                conn.query_row(
+                    "SELECT s.id, COALESCE(json_extract(s.configuration, '$.title'), s.id)
+                     FROM session_control s
+                     WHERE s.id != ?1
+                       AND NOT EXISTS(SELECT 1 FROM agent_rooms r WHERE r.session = s.id)
+                       AND NOT EXISTS(
+                           SELECT 1 FROM session_retirements d
+                           WHERE d.session_id = s.id AND d.remove_session = 1
+                       )
+                     ORDER BY s.id ASC
+                     LIMIT 1",
+                    [room_for_local],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("upgraded capsule must contain at least one non-room local session")
+            })
+            .await
+            .unwrap();
+        let added_local = data
+            .write(rooms.add_members_statement(
+                room.into(),
+                vec![local_session_id.clone()],
+                UnixMillis(1007),
+            ))
+            .await
+            .unwrap();
+        data.write(rooms.rename_member_statement(
+            room.into(),
+            None,
+            local_session_id.clone(),
+            "Compat Local Alias".into(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            rooms
+                .state(room)
+                .await
+                .unwrap()
+                .members
+                .iter()
+                .find(|m| m.session_id == local_session_id && m.root_id.is_none())
+                .unwrap()
+                .title,
+            "Compat Local Alias"
+        );
+        let projected_local = rooms
+            .project(
+                "compat-peer",
+                &member,
+                maka_agent_state::room::projection::RoomRequest::State,
+            )
+            .await
+            .unwrap();
+        assert!(
+            projected_local
+                .members
+                .iter()
+                .any(|m| m.name == "Compat Local Alias"),
+            "Guest projection must reflect local member alias on upgraded capsule"
+        );
+        let db_check_title = root.join("runtime-rust.sqlite");
+        let sid_check = local_session_id.clone();
+        let persisted_title: String = tokio::task::spawn_blocking(move || {
+            let conn =
+                Connection::open_with_flags(db_check_title, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+            conn.query_row(
+                "SELECT COALESCE(json_extract(configuration, '$.title'), id)
+                 FROM session_control WHERE id = ?1",
+                [sid_check],
+                |row| row.get(0),
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            persisted_title, original_local_title,
+            "rename_member must not mutate underlying session_control.title on upgraded capsule"
+        );
+        data.write(rooms.rename_member_statement(
+            room.into(),
+            None,
+            local_session_id.clone(),
+            "   ".into(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            rooms
+                .state(room)
+                .await
+                .unwrap()
+                .members
+                .iter()
+                .find(|m| m.session_id == local_session_id && m.root_id.is_none())
+                .unwrap()
+                .title,
+            original_local_title
+        );
+        if !added_local.is_empty() {
+            data.write(rooms.remove_members_statement(room.into(), added_local))
+                .await
+                .unwrap();
+        }
+
         rooms.revoke_member(&member, None).await.unwrap();
         assert_eq!(
             membership.pending(&data).await.unwrap().unwrap().1,

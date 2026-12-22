@@ -365,6 +365,37 @@ impl Owner {
                     .map_err(|error| error.to_string())?;
                 Ok(NativeMutation::Computed { change })
             }
+            RoomManageAction::RenameMember {
+                root_id,
+                session_id,
+                display_name,
+            } => {
+                if root_id.as_deref() == Some(self.data_source.state_domain.as_str()) {
+                    return Err("Remote Room member must have a different home Root".into());
+                }
+                let statement = room.rename_member_statement(
+                    input.session_id,
+                    root_id,
+                    session_id,
+                    display_name,
+                );
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(
+                            statement,
+                            move |renamed: maka_agent_state::room::RenamedMember| {
+                                map(RoomManageResult::MemberRenamed {
+                                    root_id: renamed.root_id,
+                                    session_id: renamed.session_id,
+                                    display_name: renamed.display_name,
+                                    title: renamed.title,
+                                })
+                            },
+                        ))
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
         }
     }
 
@@ -1220,8 +1251,10 @@ fn format_author_label(
     target_root: Option<&str>,
     target_id: &str,
     names: &HashMap<&str, &RoomMember>,
+    owner_display_name: Option<&str>,
 ) -> String {
     match author {
+        RoomAuthor::Human => owner_display_name.unwrap_or("Human").to_owned(),
         RoomAuthor::Remote {
             root_id,
             session_id,
@@ -1334,6 +1367,9 @@ fn build_room_context_envelope(
     if !snap.topic.is_empty() {
         out.push_str(&format!("Topic: {}\n", snap.topic));
     }
+    if let Some(owner_name) = snap.owner_display_name.as_deref() {
+        out.push_str(&format!("Room owner: {owner_name}\n"));
+    }
 
     let self_mention_key = match target_root {
         Some(root) => format!("maka://root/{root}/session/{target_id}"),
@@ -1370,7 +1406,13 @@ fn build_room_context_envelope(
     if !snap.pinned.is_empty() {
         out.push_str("Pinned notes:\n");
         for pin in snap.pinned.iter().take(5) {
-            let author = format_author_label(&pin.author, target_root, target_id, names);
+            let author = format_author_label(
+                &pin.author,
+                target_root,
+                target_id,
+                names,
+                snap.owner_display_name.as_deref(),
+            );
             out.push_str(&format!(
                 "- [{} · {}] {}\n",
                 pin.id,
@@ -1391,6 +1433,7 @@ fn build_room_context_envelope(
                 target_root,
                 target_id,
                 names,
+                snap.owner_display_name.as_deref(),
                 qualify_root,
             );
         }
@@ -1421,6 +1464,7 @@ fn build_room_context_envelope(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_compact_post(
     out: &mut String,
     room_id: &str,
@@ -1428,9 +1472,16 @@ fn format_compact_post(
     target_root: Option<&str>,
     target_id: &str,
     names: &HashMap<&str, &RoomMember>,
+    owner_display_name: Option<&str>,
     qualify_root: Option<&str>,
 ) {
-    let author = format_author_label(&post.author, target_root, target_id, names);
+    let author = format_author_label(
+        &post.author,
+        target_root,
+        target_id,
+        names,
+        owner_display_name,
+    );
     out.push_str(&format!(
         "- [#{} · {} · {}]",
         post.sequence, post.id, author
