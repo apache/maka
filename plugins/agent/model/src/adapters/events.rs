@@ -66,7 +66,10 @@ impl Events {
                 Stop::Interrupted => {
                     return Err(self.evidence.interrupted(
                         crate::ProviderFailureReason::StreamTruncated,
-                        "model stream ended without finish",
+                        finish.raw_reason.as_deref().map_or_else(
+                            || "model stream ended without finish".into(),
+                            |raw| format!("the model provider cut this response short ({raw})"),
+                        ),
                     ));
                 }
                 Stop::ContentFilter | Stop::Other => {

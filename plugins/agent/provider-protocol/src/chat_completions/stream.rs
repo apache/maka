@@ -26,7 +26,6 @@ use crate::{
     output::{Event, Finish, ProviderError, ReasoningField, Stop, TextKind},
     sse,
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -104,23 +103,24 @@ impl Prose {
         });
     }
 }
-#[derive(Deserialize)]
-struct ErrorBody {
-    error: ErrorDetail,
-}
-#[derive(Deserialize, serde::Serialize)]
-struct ErrorDetail {
-    message: String,
-    #[serde(
-        rename = "type",
-        default,
-        skip_serializing_if = "crate::Field::is_missing"
-    )]
-    kind: crate::Field<Value>,
-    #[serde(default, skip_serializing_if = "crate::Field::is_missing")]
-    param: crate::Field<Value>,
-    #[serde(default, skip_serializing_if = "crate::Field::is_missing")]
-    code: crate::Field<Value>,
+fn provider_error(raw: &Value) -> Option<ProviderError> {
+    let error = raw
+        .get("error")
+        .or_else(|| raw.pointer("/choices/0/error"))?;
+    let message = error.get("message")?.as_str()?;
+    let code = error.get("code");
+    Some(ProviderError {
+        message: Some(message.into()),
+        kind: error.get("type").and_then(Value::as_str).map(Into::into),
+        code: code.cloned(),
+        // The stream began with 200, so gateways put the HTTP status in the code.
+        status: code
+            .and_then(Value::as_u64)
+            .and_then(|code| u16::try_from(code).ok())
+            .filter(|code| (400..600).contains(code)),
+        retryable: None,
+        data: json!({ "error": error }),
+    })
 }
 /// Transport-independent Chat Completions decoding. Every incoming record is
 /// parsed here, including error frames; hosts receive only native events.
@@ -201,27 +201,20 @@ impl Stream {
             }
             // A normal chunk wins if a provider includes an unrelated error
             // extension. Otherwise a complete error envelope is a protocol event.
-            let envelope = match Envelope::parse(&raw, true) {
+            // OpenRouter adds the error to the chunk that finishes with "error".
+            let envelope = Envelope::parse(&raw, true);
+            if envelope.as_ref().map_or(true, Envelope::failed)
+                && let Some(error) = provider_error(&raw)
+            {
+                self.finish = Some((Stop::Error, None));
+                events.push(Event::ProviderError { usage: None, error });
+                continue;
+            }
+            let envelope = match envelope {
                 Ok(value) => value,
                 Err(error) => {
                     self.finish = Some((Stop::Error, None));
-                    if let Ok(error) = serde_json::from_value::<ErrorBody>(raw.clone()) {
-                        let data =
-                            serde_json::to_value(&error.error).expect("error fields are JSON");
-                        events.push(Event::ProviderError {
-                            usage: None,
-                            error: ProviderError {
-                                message: Some(error.error.message),
-                                kind: data["type"].as_str().map(str::to_owned),
-                                code: data.get("code").cloned(),
-                                status: None,
-                                retryable: None,
-                                data,
-                            },
-                        });
-                    } else {
-                        events.push(Event::Error(error));
-                    }
+                    events.push(Event::Error(error));
                     continue;
                 }
             };
@@ -373,12 +366,23 @@ impl Stream {
             )));
             (Stop::Error, None)
         });
-        events.push(Event::Finish(Finish {
-            reason,
-            raw_reason,
-            extensions: response::extensions(self.usage.as_ref(), &self.namespace),
-            usage: self.usage.take().map(|usage| usage.normalized()),
-        }));
+        let extensions = response::extensions(self.usage.as_ref(), &self.namespace);
+        let usage = self.usage.take().map(|usage| usage.normalized());
+        events.push(
+            if raw_reason.as_deref() == Some("model_context_window_exceeded") {
+                Event::ProviderError {
+                    usage: usage.map(Box::new),
+                    error: ProviderError::context_window_filled(),
+                }
+            } else {
+                Event::Finish(Finish {
+                    reason,
+                    raw_reason,
+                    extensions,
+                    usage,
+                })
+            },
+        );
         Ok(events)
     }
 }
