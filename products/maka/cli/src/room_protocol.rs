@@ -1231,6 +1231,16 @@ impl RoomHome {
                         .await
                     {
                         Ok(next) if last_routes.as_ref() != Some(&next) => {
+                            if skip_loopback_route_broadcast(
+                                &self.grants,
+                                seen_version,
+                                stream_id,
+                                peer,
+                                last_routes.as_ref(),
+                                &next,
+                            ) {
+                                continue;
+                            }
                             let wire = RoomMemberEvent::Routes(next.clone());
                             if self
                                 .send_event_and_wait_ack(&member, &mut changes, io, &wire)
@@ -1445,11 +1455,32 @@ impl<R: tokio::io::AsyncRead + Unpin> View<R> {
     }
 }
 
-pub struct Events {
-    pub(super) io: PeerStream,
+fn skip_loopback_route_broadcast(
+    grants: &RoomGrantSource,
+    seen_version: u64,
+    stream_id: u64,
+    peer: &str,
+    last_routes: Option<&RoomRoutes>,
+    next: &RoomRoutes,
+) -> bool {
+    if last_routes.is_some_and(|prev| prev.would_downgrade_to_loopback(next)) {
+        log::warn!("skipping loopback-only room route update for remote peer {peer}");
+        grants.record_routes_delivered(seen_version, stream_id);
+        return true;
+    }
+    false
+}
+
+pub struct Events<IO = PeerStream> {
+    pub(super) io: IO,
     v2: bool,
 }
-impl Events {
+impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Events<IO> {
+    #[cfg(test)]
+    pub(super) fn from_io(io: IO, v2: bool) -> Self {
+        Self { io, v2 }
+    }
+
     pub async fn next(&mut self) -> Result<RoomMemberEvent> {
         if self.v2 {
             room_recv(&mut self.io).await
@@ -1461,5 +1492,74 @@ impl Events {
     }
     pub async fn ack(&mut self) -> Result<()> {
         room_send(&mut self.io, &()).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn routes_for(url: &str) -> RoomRoutes {
+        RoomRoutes::from_endpoints(
+            vec![RelayEndpoint {
+                url: url.to_owned(),
+                quic_port: None,
+                cert_sha256: None,
+            }],
+            vec![],
+        )
+    }
+
+    #[tokio::test]
+    async fn skipping_loopback_route_broadcast_unblocks_pre_stop_announcement() {
+        let grants = RoomGrantSource::default();
+        let guard = grants.enter_v2_stream();
+        let stream_id = guard.stream_id;
+        let mut rx = grants.subscribe();
+
+        let grants_announce = grants.clone();
+        let loopback_ep = RelayEndpoint {
+            url: "http://127.0.0.1:3340/".to_owned(),
+            quic_port: None,
+            cert_sha256: None,
+        };
+        let announce = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            grants_announce
+                .announce_relays_before_stop(Some(&[]), None, vec![loopback_ep])
+                .await;
+            started.elapsed()
+        });
+
+        rx.changed().await.unwrap();
+        let seen_version = *rx.borrow_and_update();
+        let prev = routes_for("https://relay.example.com/");
+        let next = routes_for("http://127.0.0.1:3340/");
+
+        assert!(skip_loopback_route_broadcast(
+            &grants,
+            seen_version,
+            stream_id,
+            "peer-remote",
+            Some(&prev),
+            &next,
+        ));
+        let elapsed = announce.await.unwrap();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "announce_relays_before_stop should complete immediately when loopback broadcast is skipped, took {elapsed:?}"
+        );
+
+        // Local loopback-to-loopback transitions remain allowed.
+        let loopback_alt = routes_for("https://127.0.0.1:4443/");
+        assert!(!skip_loopback_route_broadcast(
+            &grants,
+            seen_version,
+            stream_id,
+            "peer-local",
+            Some(&next),
+            &loopback_alt,
+        ));
+        drop(guard);
     }
 }
