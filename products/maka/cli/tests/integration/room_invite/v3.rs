@@ -106,6 +106,63 @@ async fn assert_denied(client: &PluginClient, open: OpenLane) {
     assert_eq!(error.to_string(), "Room plugin lane denied");
 }
 
+#[tokio::test]
+async fn datagram_lane_enforces_the_negotiated_payload_boundary() -> Result<()> {
+    use iroh::{
+        Endpoint, RelayMode,
+        endpoint::{QuicTransportConfig, presets},
+    };
+    use maka_remote_pairing::DeviceIdentity;
+    use maka_remote_transport::{PeerEndpoint, mux::RoomMux};
+
+    // QUIC can increase the sender's path MTU between max_payload() and send().
+    let server = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .alpns(vec![ROOM_ALPN_V3.to_vec()])
+        .transport_config(
+            QuicTransportConfig::builder()
+                .mtu_discovery_config(None)
+                .build(),
+        )
+        .bind()
+        .await?;
+    let routes = RoomRoutes {
+        relays: vec![],
+        direct_addrs: server.addr().ip_addrs().copied().collect(),
+    };
+    let client = PeerEndpoint::bind_room(&DeviceIdentity::generate()?, &routes).await?;
+    let peer = server.addr().id.to_string();
+    let (outgoing, incoming) = timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
+            async {
+                let mux = RoomMux::connect(&client, &peer, &routes).await?;
+                mux.open(request("room", "player", "game", LaneSpec::Datagram))
+                    .await
+            },
+            async {
+                let connection = server.accept().await.unwrap().await?;
+                RoomMux::single_offer(connection).await?.1.accept().await
+            }
+        )
+    })
+    .await??;
+    let (Lane::Datagram(rx), Lane::Datagram(tx)) = (outgoing, incoming) else {
+        panic!("expected datagrams");
+    };
+    let limit = tx.max_payload()?;
+    let payload = vec![1; limit + 1];
+    assert_eq!(
+        tx.send(&payload).unwrap_err().to_string(),
+        "datagram exceeds path MTU"
+    );
+    tx.send(&payload[..limit])?;
+    assert_eq!(
+        timeout(Duration::from_secs(3), rx.recv()).await??.as_ref(),
+        &payload[..limit]
+    );
+    Ok(())
+}
+
 struct GameLanes {
     stream: Reliable,
     packets: Datagram,
@@ -121,7 +178,7 @@ impl GameLanes {
         else {
             panic!("wrong lane kind")
         };
-        let too_large = vec![0; packets.max_payload()? + 1];
+        let too_large = vec![0; usize::from(u16::MAX)];
         assert_eq!(
             packets.send(&too_large).unwrap_err().to_string(),
             "datagram exceeds path MTU"

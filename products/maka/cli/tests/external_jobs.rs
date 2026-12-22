@@ -4729,6 +4729,7 @@ enum BridgeCut {
     NestedPair,
     LocalReturned,
     ChildAdmitted,
+    ChildStarted,
     WaitAdmitted,
     WaitInterrupted,
     CleanupConfirmed,
@@ -4738,7 +4739,10 @@ async fn bridge_cut(rig: &Rig, run: &Value, cut: BridgeCut) -> Result<()> {
     let path = rig.sandbox.root.join("runtime-rust.sqlite");
     let run = run.as_str().unwrap().to_owned();
     let cleanup = matches!(cut, BridgeCut::CleanupConfirmed);
-    let child = matches!(cut, BridgeCut::ChildAdmitted | BridgeCut::NestedPair);
+    let child = matches!(
+        cut,
+        BridgeCut::ChildAdmitted | BridgeCut::ChildStarted | BridgeCut::NestedPair
+    );
     let local = matches!(cut, BridgeCut::LocalReturned);
     let count = if matches!(cut, BridgeCut::Pair | BridgeCut::NestedPair) {
         2
@@ -4789,7 +4793,12 @@ async fn bridge_cut(rig: &Rig, run: &Value, cut: BridgeCut) -> Result<()> {
                 |r| r.get::<_,bool>(0),
             )
         }).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
-        if reached {
+        if reached
+            && (!matches!(cut, BridgeCut::ChildStarted)
+                || tokio::fs::try_exists(rig.sandbox.workspace.join("nested-shell-started"))
+                    .await
+                    .map_err(|e| e.to_string())?)
+        {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -5782,7 +5791,7 @@ async fn lost_bridge_sessions_can_be_archived_and_removed() {
         .await?;
         let original = rig.controller.event("ACP-nested", "ready").await?;
         let _ = rig.resource(original["pid"].as_u64().unwrap()).await?;
-        bridge_cut(rig, &run, BridgeCut::ChildAdmitted).await?;
+        bridge_cut(rig, &run, BridgeCut::ChildStarted).await?;
         sdk.close().await?;
         rig.clients.pop();
         rig.hosts[0].sigkill().await?;
