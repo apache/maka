@@ -658,14 +658,14 @@ impl Rig {
     async fn cleanup(&mut self) -> Vec<String> {
         let mut errors = vec![];
         self.controller.exit_all();
-        for host in &mut self.hosts {
-            if let Err(error) = phase("reap exact Host", host.cleanup()).await {
-                errors.push(error);
-            }
-        }
         for client in self.clients.drain(..) {
             if let Err(error) = phase("close retained SDK request resources", client.close()).await
             {
+                errors.push(error);
+            }
+        }
+        for host in &mut self.hosts {
+            if let Err(error) = phase("reap exact Host", host.cleanup()).await {
                 errors.push(error);
             }
         }
@@ -1037,6 +1037,33 @@ fn confirmed_effect(facts: &[Value], task: &Value, effect: &Value, title: &str, 
     );
     assert_eq!(effect["title"], title);
     assert_ne!(effect["session"], parent);
+}
+
+async fn configured_case(
+    runtime: &str,
+    name: &str,
+    run: impl AsyncFnOnce(&mut Rig, &mut HostClient, Client, DeploymentRef) -> Result<()>,
+) {
+    let mut rig = Rig::new().await.expect("isolated Host and ACP fixture");
+    let work = async {
+        let (mut anchor, sdk, deployment) = phase("configure external runtime", async {
+            let (mut anchor, bootstrap) = rig.start().await?;
+            let deployment = rig.configure(&mut anchor, &bootstrap, runtime).await?;
+            bootstrap.close().await?;
+            rig.clients.pop();
+            let sdk = connect_sdk(&mut rig, &anchor).await?;
+            Ok((anchor, sdk, deployment))
+        })
+        .await?;
+        phase(name, run(&mut rig, &mut anchor, sdk, deployment)).await
+    };
+    let outcome = AssertUnwindSafe(work).catch_unwind().await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
 }
 
 async fn connect_sdk(rig: &mut Rig, anchor: &HostClient) -> Result<Client> {
@@ -2438,14 +2465,7 @@ async fn antigravity_steers_new_and_queued_messages_before_older_followups() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn antigravity_accepts_steers_through_cancel_and_resume() {
-    let mut rig = Rig::new().await.expect("isolated Host and ACP fixture");
-    let work = async {
-        let (mut anchor, bootstrap) = rig.start().await?;
-        rig.configure(&mut anchor, &bootstrap, "antigravity")
-            .await?;
-        bootstrap.close().await?;
-        rig.clients.pop();
-        let sdk = connect_sdk(&mut rig, &anchor).await?;
+    configured_case("antigravity", "ACP steering handoff", async |rig, anchor, sdk, _| {
         let (session, parent) = launch(
             &sdk,
             &rig.sandbox.workspace,
@@ -2670,18 +2690,10 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
         terminal_state(&sdk, &session, &after_manual_run, "completed").await?;
         sdk.close().await?;
         rig.clients.pop();
-        rig.hosts[0].quit(&mut anchor).await?;
-        Ok::<_, String>(())
-    };
-    let outcome = AssertUnwindSafe(phase("ACP steering handoff", work))
-        .catch_unwind()
-        .await;
-    let cleanup = rig.cleanup().await;
-    match outcome {
-        Err(panic) => std::panic::resume_unwind(panic),
-        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
-        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
-    }
+        rig.hosts[0].quit(anchor).await?;
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5263,19 +5275,13 @@ fn check_bound_cells(
 }
 
 async fn lost_bridge_case(label: &str, startup: Startup) {
-    let mut rig = Rig::new().await.unwrap();
     let codex = matches!(label, "lost-wait" | "C");
     let unbound = matches!(label, "ACP-original" | "C");
     let automatic = startup == Startup::AdmittedOnly;
     let pair = matches!(label, "ACP-pair" | "ACP-nested-pair");
     let historical = startup.historical();
     let runtime = if codex { "codex" } else { "antigravity" };
-    let work = async {
-        let (mut anchor, bootstrap) = rig.start().await?;
-        let deployment = rig.configure(&mut anchor, &bootstrap, runtime).await?;
-        bootstrap.close().await?;
-        rig.clients.pop();
-        let sdk = connect_sdk(&mut rig, &anchor).await?;
+    configured_case(runtime, label, async |rig, _, sdk, deployment| {
         let (session, run) = launch(
             &sdk,
             &rig.sandbox.workspace,
@@ -5292,12 +5298,12 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
             "ACP-original" | "C" => {
                 checkpoint(&sdk, &session, &run, &original["checkpoint"]).await?;
             }
-            "ACP-nested-pair" => bridge_cut(&rig, &run, BridgeCut::NestedPair).await?,
-            "ACP-pair" => bridge_cut(&rig, &run, BridgeCut::Pair).await?,
-            "ACP-local" => bridge_cut(&rig, &run, BridgeCut::LocalReturned).await?,
-            "ACP-bound" => bridge_cut(&rig, &run, BridgeCut::Bound).await?,
-            "ACP-nested" => bridge_cut(&rig, &run, BridgeCut::ChildAdmitted).await?,
-            "lost-wait" => bridge_cut(&rig, &run, BridgeCut::WaitAdmitted).await?,
+            "ACP-nested-pair" => bridge_cut(rig, &run, BridgeCut::NestedPair).await?,
+            "ACP-pair" => bridge_cut(rig, &run, BridgeCut::Pair).await?,
+            "ACP-local" => bridge_cut(rig, &run, BridgeCut::LocalReturned).await?,
+            "ACP-bound" => bridge_cut(rig, &run, BridgeCut::Bound).await?,
+            "ACP-nested" => bridge_cut(rig, &run, BridgeCut::ChildAdmitted).await?,
+            "lost-wait" => bridge_cut(rig, &run, BridgeCut::WaitAdmitted).await?,
             _ => unreachable!(),
         }
         sdk.close().await?;
@@ -5314,7 +5320,7 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
         let child_gap = startup.child_gap().is_some();
         let child = matches!(label, "ACP-nested" | "ACP-nested-pair") || child_gap;
         if unbound || child_gap || historical {
-            append_bridge_fixture(&rig, &run, startup, deployment).await?;
+            append_bridge_fixture(rig, &run, startup, deployment).await?;
         }
         let before = rig.inspect(&session, &run).await?;
         assert_eq!(
@@ -5376,7 +5382,7 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
                     "{rejected}"
                 );
             } else {
-                bridge_cut(&rig, &run, BridgeCut::WaitInterrupted).await?;
+                bridge_cut(rig, &run, BridgeCut::WaitInterrupted).await?;
             }
             assert!(
                 isolated::cleanup_evidence(&resource)
@@ -5400,7 +5406,7 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
             },
         )
         .await?;
-        bridge_cut(&rig, &run, BridgeCut::CleanupConfirmed).await?;
+        bridge_cut(rig, &run, BridgeCut::CleanupConfirmed).await?;
         if startup.child_gap() == Some(ChildGap::MissingService) {
             let rejected = mutate(
                 &recovery,
@@ -5567,15 +5573,9 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
             .await
             .unwrap();
         }
-        Ok::<_, String>(())
-    };
-    let outcome = AssertUnwindSafe(phase(label, work)).catch_unwind().await;
-    let cleanup = rig.cleanup().await;
-    match outcome {
-        Err(panic) => std::panic::resume_unwind(panic),
-        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
-        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
-    }
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
