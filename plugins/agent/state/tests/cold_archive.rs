@@ -2391,7 +2391,16 @@ async fn v107_repairs_hot_and_frozen_recall_without_reviving_slimmed_traces() {
             c.query_row("SELECT MAX(version) FROM _sqlx_migrations", [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
-            108
+            111
+        );
+        assert_eq!(
+            c.query_row(
+                "SELECT COUNT(*) FROM _sqlx_migrations WHERE version IN (107,108) AND success",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
         );
         assert!(
             c.query_row(

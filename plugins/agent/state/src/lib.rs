@@ -683,6 +683,11 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         "store content-addressed custom avatar references for Room participants",
         include_str!("../migrations/0110_room_member_avatars.sql"),
     ),
+    maka_event_log::migration::Migration::sql(
+        111,
+        "mount Room spaces and separate guest actors from membership",
+        include_str!("../migrations/0111_room_spaces.sql"),
+    ),
 ];
 
 fn v87_session_is_quiescent(

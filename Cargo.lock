@@ -6776,6 +6776,7 @@ dependencies = [
  "maka-goal",
  "maka-host-runtime",
  "maka-plugin-core",
+ "maka-room-runtime",
  "maka-sandbox",
  "maka-scheduler",
  "maka-skills",
@@ -6856,6 +6857,7 @@ dependencies = [
  "maka-i18n-build",
  "maka-plugin-core",
  "maka-provider-protocol",
+ "maka-room-runtime",
  "maka-sandbox",
  "regress",
  "ropey",
@@ -6919,6 +6921,7 @@ dependencies = [
  "maka-process",
  "maka-processes-native",
  "maka-providers",
+ "maka-room-runtime",
  "maka-sandbox",
  "maka-scheduler",
  "maka-session-import",
@@ -6982,6 +6985,7 @@ dependencies = [
  "maka-event-log",
  "maka-plugin-core",
  "maka-provider-protocol",
+ "maka-room-runtime",
  "maka-sandbox",
  "maka-session-state",
  "regex",
@@ -8190,6 +8194,15 @@ dependencies = [
  "url",
  "uuid",
  "x509-parser",
+]
+
+[[package]]
+name = "maka-room-runtime"
+version = "0.4.0"
+dependencies = [
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

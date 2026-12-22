@@ -595,6 +595,10 @@ pub enum SessionManageAction {
         invite_id: String,
     },
     LeaveRoom,
+    RoomReadCore,
+    RoomDetachGuestAgent {
+        local_session_id: String,
+    },
     JoinRoom {
         uri: String,
         name: String,

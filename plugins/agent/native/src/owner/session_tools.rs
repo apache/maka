@@ -1635,6 +1635,7 @@ impl Owner {
 
         self.create_for_session_tool(
             Create {
+                layout: None,
                 host_capabilities: input.host_capabilities,
                 incognito: false,
                 kind,
@@ -2034,6 +2035,28 @@ impl Owner {
                     }
                 })
             }
+            SessionManageAction::RoomReadCore => self
+                .room_manage_mapped(
+                    RoomManage {
+                        session_id,
+                        action: RoomManageAction::ReadCore,
+                    },
+                    scope,
+                    |result| SessionManageOutput::RoomUpdated { result },
+                )
+                .await
+                .map_err(humanize_agent_error),
+            SessionManageAction::RoomDetachGuestAgent { local_session_id } => self
+                .room_manage_mapped(
+                    RoomManage {
+                        session_id,
+                        action: RoomManageAction::DetachGuestAgent { local_session_id },
+                    },
+                    scope,
+                    |result| SessionManageOutput::RoomUpdated { result },
+                )
+                .await
+                .map_err(humanize_agent_error),
             SessionManageAction::RoomTopic { topic } => self
                 .room_manage_mapped(
                     RoomManage {

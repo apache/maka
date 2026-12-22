@@ -660,6 +660,75 @@ export type AgentCompactOutput_AgentCompactRejection =
   | 'archived'
   | 'backend_unavailable'
   | 'workspace_changed';
+export type AgentCreateInput_AgentSessionKind = 'agent' | 'room';
+export type AgentCreateInput_SpaceId = string;
+export type AgentCreateInput_PackageRef = string;
+export type AgentCreateInput_AuthorityPlacement =
+  | ('home' | 'peer')
+  | {
+      delegated: AgentCreateInput_ProviderRef;
+    };
+export type AgentCreateInput_ProviderRef = string;
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentCreateInput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentCreateInput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentCreateInput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      hostRootId?: string | null;
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentCreateInput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentCreateInput_AgentExecutorSelection;
+    };
+export type AgentCreateInput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentCreateInput_ExecutorEffort = string;
+export type AgentCreateInput_AgentWorkspaceSelection =
+  | {
+      kind: 'isolated_git';
+      path: string;
+    }
+  | {
+      kind: 'project';
+      projectId: string;
+      path: string;
+    }
+  | {
+      kind: 'directory';
+      path: string;
+    }
+  | {
+      kind: 'session';
+      sessionId: string;
+    };
 export type AgentCreateRoomInviteInput_AgentRoomInviteMode = 'collaborate' | 'chat_only';
 export type AgentDeleteGitHubTokenOutput_AgentGitHubTokenSource =
   | 'manual'
@@ -2533,6 +2602,22 @@ export type AgentRolesOutput_RoleAvailability =
 export type AgentRoomInvitesOutput_AgentRoomInviteMode = 'collaborate' | 'chat_only';
 export type AgentRoomManageInput_AgentRoomManageAction =
   | {
+      kind: 'read_core';
+    }
+  | {
+      kind: 'set_layout';
+      layout: AgentRoomManageInput_RoomLayout;
+    }
+  | {
+      kind: 'attach_guest_agent';
+      localSessionId: string;
+      agentTitle?: string | null;
+    }
+  | {
+      kind: 'detach_guest_agent';
+      localSessionId: string;
+    }
+  | {
       kind: 'set_topic';
       topic: string;
     }
@@ -2608,6 +2693,14 @@ export type AgentRoomManageInput_AgentRoomManageAction =
       localSessionId?: string | null;
       agentTitle?: string | null;
     };
+export type AgentRoomManageInput_SpaceId = string;
+export type AgentRoomManageInput_PackageRef = string;
+export type AgentRoomManageInput_AuthorityPlacement =
+  | ('home' | 'peer')
+  | {
+      delegated: AgentRoomManageInput_ProviderRef;
+    };
+export type AgentRoomManageInput_ProviderRef = string;
 export type AgentRoomManageInput_AgentRoomAvatarTarget =
   | {
       kind: 'owner';
@@ -2629,6 +2722,16 @@ export type AgentRoomManageInput_AgentRoomAvatarTarget =
       kind: 'guest_agent';
       membershipId: string;
     };
+export type AgentRoomManageOutput_SpaceId = string;
+export type AgentRoomManageOutput_PackageRef = string;
+export type AgentRoomManageOutput_AuthorityPlacement =
+  | ('home' | 'peer')
+  | {
+      delegated: AgentRoomManageOutput_ProviderRef;
+    };
+export type AgentRoomManageOutput_ProviderRef = string;
+export type AgentRoomManageOutput_MemberId = string;
+export type AgentRoomManageOutput_ActorId = string;
 export type AgentRoomManageOutput_AgentRoomAuthor =
   | {
       kind: 'human';
@@ -3287,6 +3390,13 @@ export type AgentSessionManageInput_AgentSessionManageAction =
       kind: 'leave_room';
     }
   | {
+      kind: 'room_read_core';
+    }
+  | {
+      kind: 'room_detach_guest_agent';
+      localSessionId: string;
+    }
+  | {
       kind: 'join_room';
       uri: string;
       name: string;
@@ -3617,6 +3727,14 @@ export type AgentSessionManageOutput_AgentContinuationRejection =
   | 'safety_check_failed';
 export type AgentSessionManageOutput_AgentRoomManageResult =
   | {
+      kind: 'core';
+      core: AgentSessionManageOutput_RoomCore;
+    }
+  | {
+      kind: 'layout_updated';
+      layout: AgentSessionManageOutput_RoomLayout;
+    }
+  | {
       kind: 'topic_updated';
       topic: string;
     }
@@ -3667,6 +3785,16 @@ export type AgentSessionManageOutput_AgentRoomManageResult =
       localSessionId?: string | null;
       agentTitle?: string | null;
     };
+export type AgentSessionManageOutput_SpaceId = string;
+export type AgentSessionManageOutput_PackageRef = string;
+export type AgentSessionManageOutput_AuthorityPlacement =
+  | ('home' | 'peer')
+  | {
+      delegated: AgentSessionManageOutput_ProviderRef;
+    };
+export type AgentSessionManageOutput_ProviderRef = string;
+export type AgentSessionManageOutput_MemberId = string;
+export type AgentSessionManageOutput_ActorId = string;
 export type AgentSessionManageOutput_AgentRoomAuthor =
   | {
       kind: 'human';
@@ -5745,7 +5873,46 @@ export interface ServiceMethods {
     };
     create: {
       mode: 'mutation';
-      input: Runtime.AgentCreate;
+      input: {
+        hostCapabilities?: AgentCreateInput_HostCapabilities;
+        /**
+         * Immutable memory privacy boundary; descendants inherit it.
+         */
+        incognito?: boolean;
+        kind?: AgentCreateInput_AgentSessionKind;
+        layout?: AgentCreateInput_RoomLayout | null;
+        /**
+         * Apply a file-driven Agent Role by slug at creation.
+         */
+        role?: AgentCreateInput_RoleSlug | null;
+        /**
+         * Optional explicit location disambiguating project vs user role with the same slug.
+         */
+        roleLocation?: AgentCreateInput_RoleLocation | null;
+        /**
+         * Initial next-turn preference; admission resolves it again.
+         */
+        backend?: AgentCreateInput_AgentBackendPreference | null;
+        /**
+         * Treat title as a placeholder for one title derived from the first user message.
+         */
+        automaticTitle?: boolean;
+        /**
+         * Immutable narrowing of this Agent's installed tools. None uses the installation;
+         * an empty list permits no model tools. External executors cannot enforce this.
+         */
+        tools?: string[] | null;
+        /**
+         * Optional conversation-specific instructions appended after workspace and role rules.
+         */
+        systemPrompt?: string | null;
+        /**
+         * A concise, specific task name people can recognize in navigation; avoid generic worker numbers.
+         */
+        title: string;
+        labels: string[];
+        workspace: AgentCreateInput_AgentWorkspaceSelection;
+      };
       output: Runtime.AgentCreated;
     };
     createRoomInvite: {
@@ -7313,6 +7480,14 @@ export interface ServiceMethods {
         action: AgentRoomManageInput_AgentRoomManageAction;
       };
       output:
+        | {
+            kind: 'core';
+            core: AgentRoomManageOutput_RoomCore;
+          }
+        | {
+            kind: 'layout_updated';
+            layout: AgentRoomManageOutput_RoomLayout;
+          }
         | {
             kind: 'topic_updated';
             topic: string;
@@ -10527,6 +10702,43 @@ export interface AgentCompactOutput_ContentRef {
   digest: string;
   bytes: number;
 }
+export interface AgentCreateInput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
+export interface AgentCreateInput_RoomLayout {
+  primary: AgentCreateInput_SpaceId;
+  spaces: AgentCreateInput_SpaceBinding[];
+  bindings: AgentCreateInput_ServiceBinding[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentCreateInput_SpaceBinding {
+  id: AgentCreateInput_SpaceId;
+  package: AgentCreateInput_PackageRef;
+  entry: string;
+  config: unknown;
+  authority: AgentCreateInput_AuthorityPlacement;
+  [k: string]: unknown | undefined;
+}
+export interface AgentCreateInput_ServiceBinding {
+  consumer: AgentCreateInput_SpaceId;
+  service: string;
+  provider: AgentCreateInput_SpaceId;
+  [k: string]: unknown | undefined;
+}
+export interface AgentCreateInput_AgentExecutorSelection {
+  hostRootId?: string | null;
+  executor: string;
+  settings: AgentCreateInput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentCreateInput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentCreateInput_ExecutorEffort | null;
+  runtime?: string | null;
+}
 export interface AgentDeleteGitHubTokenOutput_AgentGitHubAuthStatus {
   host: string;
   authenticated: boolean;
@@ -11841,6 +12053,62 @@ export interface AgentRoomInvitesOutput_AgentActiveRoomInvite {
   uses: number;
   expiresAtMs: number;
 }
+export interface AgentRoomManageInput_RoomLayout {
+  primary: AgentRoomManageInput_SpaceId;
+  spaces: AgentRoomManageInput_SpaceBinding[];
+  bindings: AgentRoomManageInput_ServiceBinding[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageInput_SpaceBinding {
+  id: AgentRoomManageInput_SpaceId;
+  package: AgentRoomManageInput_PackageRef;
+  entry: string;
+  config: unknown;
+  authority: AgentRoomManageInput_AuthorityPlacement;
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageInput_ServiceBinding {
+  consumer: AgentRoomManageInput_SpaceId;
+  service: string;
+  provider: AgentRoomManageInput_SpaceId;
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageOutput_RoomCore {
+  layout: AgentRoomManageOutput_RoomLayout;
+  actors: AgentRoomManageOutput_ActorProfile[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageOutput_RoomLayout {
+  primary: AgentRoomManageOutput_SpaceId;
+  spaces: AgentRoomManageOutput_SpaceBinding[];
+  bindings: AgentRoomManageOutput_ServiceBinding[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageOutput_SpaceBinding {
+  id: AgentRoomManageOutput_SpaceId;
+  package: AgentRoomManageOutput_PackageRef;
+  entry: string;
+  config: unknown;
+  authority: AgentRoomManageOutput_AuthorityPlacement;
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageOutput_ServiceBinding {
+  consumer: AgentRoomManageOutput_SpaceId;
+  service: string;
+  provider: AgentRoomManageOutput_SpaceId;
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageOutput_ActorProfile {
+  principal: AgentRoomManageOutput_Principal;
+  name: string;
+  avatarId?: string | null;
+  [k: string]: unknown | undefined;
+}
+export interface AgentRoomManageOutput_Principal {
+  member: AgentRoomManageOutput_MemberId;
+  actor: AgentRoomManageOutput_ActorId;
+  [k: string]: unknown | undefined;
+}
 export interface AgentRoomManageOutput_AgentRoomMessage {
   id: string;
   sequence: number;
@@ -12312,6 +12580,42 @@ export interface AgentSessionManageOutput_RecoveryContract {
 export interface AgentSessionManageOutput_ContentRef {
   digest: string;
   bytes: number;
+}
+export interface AgentSessionManageOutput_RoomCore {
+  layout: AgentSessionManageOutput_RoomLayout;
+  actors: AgentSessionManageOutput_ActorProfile[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentSessionManageOutput_RoomLayout {
+  primary: AgentSessionManageOutput_SpaceId;
+  spaces: AgentSessionManageOutput_SpaceBinding[];
+  bindings: AgentSessionManageOutput_ServiceBinding[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentSessionManageOutput_SpaceBinding {
+  id: AgentSessionManageOutput_SpaceId;
+  package: AgentSessionManageOutput_PackageRef;
+  entry: string;
+  config: unknown;
+  authority: AgentSessionManageOutput_AuthorityPlacement;
+  [k: string]: unknown | undefined;
+}
+export interface AgentSessionManageOutput_ServiceBinding {
+  consumer: AgentSessionManageOutput_SpaceId;
+  service: string;
+  provider: AgentSessionManageOutput_SpaceId;
+  [k: string]: unknown | undefined;
+}
+export interface AgentSessionManageOutput_ActorProfile {
+  principal: AgentSessionManageOutput_Principal;
+  name: string;
+  avatarId?: string | null;
+  [k: string]: unknown | undefined;
+}
+export interface AgentSessionManageOutput_Principal {
+  member: AgentSessionManageOutput_MemberId;
+  actor: AgentSessionManageOutput_ActorId;
+  [k: string]: unknown | undefined;
 }
 export interface AgentSessionManageOutput_AgentRoomMessage {
   id: string;

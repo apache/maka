@@ -1246,6 +1246,12 @@ impl Owner {
             return Ok(creation::PreparedCreation::Rejected(reason));
         }
         let is_room = purpose.is_room();
+        if let Some(layout) = &input.layout {
+            if !is_room {
+                return Err("Only Rooms have a layout".into());
+            }
+            layout.validate()?;
+        }
         if is_room && (input.role.is_some() || input.backend.is_some()) {
             return Err("agent_room_has_no_backend".into());
         }
@@ -1634,6 +1640,11 @@ impl Owner {
             caller_fence,
             worktree_pin,
             purpose,
+            is_room.then(|| {
+                input
+                    .layout
+                    .unwrap_or_else(maka_room_runtime::RoomLayout::chat)
+            }),
             move |binding| StoredSessionConfiguration {
                 incognito,
                 parent_session_id: parent_session_id.clone(),

@@ -506,6 +506,25 @@ async fn continue_room_invite(
         .await
         .unwrap();
     let membership = rooms.membership(peer, &member).await.unwrap();
+    let core = rooms.core(room).await.unwrap();
+    assert_eq!(core.layout.primary.as_str(), "chat");
+    assert_eq!(core.layout.spaces.len(), 1);
+    let chat = &core.layout.spaces[0];
+    assert_eq!(chat.id, core.layout.primary);
+    assert_eq!(chat.package.as_str(), "maka.room.chat");
+    assert_eq!(chat.entry, "main");
+    assert_eq!(chat.config, json!({}));
+    assert_eq!(serde_json::to_value(&chat.authority).unwrap(), "home");
+    assert!(core.layout.bindings.is_empty());
+    let binding = rooms.self_agent(peer, &member).await.unwrap().unwrap();
+    assert_eq!(binding.title.as_deref(), Some("Worker"));
+    assert_eq!(binding.session_hint.as_deref(), Some("guest"));
+    let worker = core
+        .actors
+        .iter()
+        .find(|a| a.principal.member.as_str() == member && a.name == "Worker")
+        .unwrap();
+    assert_ne!(worker.principal.actor.as_str(), "human");
     let guest_post_id = "compat-guest-agent-post";
     let guest_wake_session = "compat-guest-wake-target";
     let guest_wake_turn = "compat-guest-wake-turn";

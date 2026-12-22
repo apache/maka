@@ -31,6 +31,7 @@ mod model;
 mod model_time;
 mod owner;
 mod remote_inference;
+pub mod seat;
 pub use owner::joined_rooms::{
     Publication, RoomJoinSource, RoomNetwork, RoomReceiver, WakeOutcome,
 };
