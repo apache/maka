@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { selectionStroke } from '../app/screens/chats/selectionStroke.ts';
 import { actionWidth, revealOffset, rowReveal } from '../app/screens/chats/chatRowGestures.ts';
 
@@ -36,28 +37,56 @@ const rows = [
   { key: 'd', top: 260, bottom: 330 },
 ];
 
-test('vertical sweep waits for another row, covers skipped rows and never toggles on reversal', () => {
-  const stroke = selectionStroke(pair(104), 390)!;
-  stroke.layout(rows);
+function capture(points: ReturnType<typeof pair>) {
+  const box = (top: number, height: number) => ({
+    bounds: { origin: { x: 0, y: top }, size: { height, width: 390 } },
+    pagePosition: { x: 0, y: top },
+  });
+  const batches: string[][] = [];
+  const stroke = selectionStroke(
+    points,
+    390,
+    {
+      ref: { measure: async () => box(-60, 520), scrollTo: () => assert.fail('not at an edge') },
+      offset: () => 0,
+      insets: () => ({ top: 0, bottom: 0 }),
+    },
+    () =>
+      rows.map(({ key, top, bottom }) => ({
+        key,
+        view: { measure: async () => box(top, bottom - top) },
+      })),
+    () => true,
+    (keys) => batches.push(keys),
+  );
+  return { stroke, batches };
+}
+
+test('vertical sweep waits for another row, covers skipped rows and never toggles on reversal', async () => {
+  const { stroke, batches } = capture(pair(104));
+  assert.ok(stroke);
+  await setImmediate();
   stroke.move(pair(136));
-  assert.deepEqual(stroke.crossed(), []);
+  assert.deepEqual(batches, []);
   stroke.move(pair(310).reverse());
-  assert.deepEqual(stroke.crossed(), ['b', 'c', 'd']);
+  await setImmediate();
+  assert.deepEqual(batches, [['b', 'c', 'd']]);
   stroke.move(pair(20));
-  assert.deepEqual(stroke.crossed(), ['a']);
+  assert.deepEqual(batches, [['b', 'c', 'd'], ['a']]);
   stroke.move(pair(300));
-  assert.deepEqual(stroke.crossed(), []);
+  assert.equal(batches.length, 2);
 });
 
-test('one finger, edge gestures, horizontal movement, pinch and third touches do not select', () => {
-  assert.equal(selectionStroke(pair(40).slice(1), 390), undefined);
-  assert.equal(selectionStroke(pair(40, 12), 390), undefined);
+test('one finger, edge gestures, horizontal movement, pinch and third touches do not select', async () => {
+  assert.equal(capture(pair(40).slice(1)).stroke, undefined);
+  assert.equal(capture(pair(40, 12)).stroke, undefined);
   for (const points of [pair(45, 180), [pair(40)[0], pair(180)[1]], [...pair(120), pair(140)[0]]]) {
-    const stroke = selectionStroke(pair(40), 390)!;
-    stroke.layout(rows);
+    const { stroke, batches } = capture(pair(40));
+    assert.ok(stroke);
+    await setImmediate();
     stroke.move(points);
     stroke.move(pair(220));
-    assert.deepEqual(stroke.crossed(), []);
+    assert.deepEqual(batches, []);
   }
 });
 
