@@ -3824,6 +3824,8 @@
 		for (const name of [
 			"focus",
 			"blur",
+			"requestPointerLock",
+			"exitPointerLock",
 			"clearSelection",
 			"selectAll",
 			"scrollTo",

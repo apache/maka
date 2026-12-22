@@ -3336,6 +3336,8 @@ class Player {
     try {
     // Host events wait for the next app (`begin`).
     this.started = false;
+    if (this.lockedView && document.pointerLockElement === this.lockedView) document.exitPointerLock();
+    this.lockedView = null;
     this.hostEvents ??= [];
     this.frameSession?.close();
     this.viewportPageRelease?.(); this.viewportPageRelease = null;
@@ -11106,6 +11108,12 @@ class Player {
         else if (id === ROOT_ID || (el && el.contains(active)) || active?._link?.node === id) active?.blur?.();
         break;
       }
+      case "pointerLock":
+        if (!el) break;
+        if (args[0]) {
+          el.requestPointerLock?.()?.catch((err) => console.warn("[nsh] pointer lock:", err));
+        } else if (document.pointerLockElement === el) document.exitPointerLock();
+        break;
       case "clearSelection": {
         // The selection of the selectable view `el` is, is in or holds:
         // `selectionchange` then reports `""`.
@@ -13243,6 +13251,23 @@ class Player {
     const capOpts = signal ? { capture: true, signal } : true;
     const activeOpts = signal ? { passive: false, signal } : { passive: false };
     this.installFileDrop(root);
+    document.addEventListener("pointerlockchange", () => {
+      const el = document.pointerLockElement;
+      const next = el && this.view(el._id) === el ? el : null;
+      const previous = this.lockedView;
+      if (previous === next) return;
+      this.lockedView = next;
+      if (previous && this.view(previous._id) === previous && previous._events.has("onPointerLockChange")) {
+        this.event(previous._id, "onPointerLockChange", { locked: false });
+      }
+      if (next?._events.has("onPointerLockChange")) this.event(next._id, "onPointerLockChange", { locked: true });
+    }, opts);
+    root.addEventListener("mousemove", (e) => {
+      const el = this.lockedView;
+      if (el && e.target === el && el._events.has("onPointerDelta") && (e.movementX || e.movementY)) {
+        this.event(el._id, "onPointerDelta", { deltaX: e.movementX, deltaY: e.movementY });
+      }
+    }, opts);
     // What the user gives input with, told before it acts (the capture
     // phase, ahead of the app's handlers and the browser's focus moves):
     // the core shows the focus by it (`focus-visible:`), as the browser
