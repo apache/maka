@@ -1321,12 +1321,13 @@ test('optional Live Activity packaging changes retain the full unmapped plan', (
 
 test('iOS PR workflow validates optional packaging without releasing an IPA', () => {
   const workflow = readFileSync(join(root, '.github/workflows/ios-ipa.yml'), 'utf8');
-  const pr = workflow.split('  pull_request:\n')[1].split('\n  push:\n')[0];
-  const push = workflow.split('  push:\n')[1].split('\npermissions:')[0];
-  const paths = (section) =>
-    [...section.matchAll(/^      - "([^"]+)"$/gm)].map((match) => match[1]);
-  const prInputs = paths(pr);
-  assert.deepEqual(prInputs, paths(push));
+  const push = workflow.split('  push:\n')[1].split('\n  pull_request:\n')[0];
+  const pr = workflow.split('  pull_request:\n')[1].split('\npermissions:')[0];
+  assert.match(push, /^    branches: \[main\]\n    paths: &ios_paths\n/);
+  assert.equal(pr.trim(), 'paths: *ios_paths');
+  const prInputs = [...push.matchAll(/^      - "([^"]+)"$/gm)].map((match) => match[1]);
+  for (const [, action] of workflow.matchAll(/uses: \.\/(\.github\/actions\/[^\s]+)/g))
+    assert.ok(prInputs.includes(`${action}/action.yml`), action);
   for (const input of [
     'scripts/rust/package-ios-live-activity.mjs',
     'products/maka/workbench/app/roomMessage.ts',
