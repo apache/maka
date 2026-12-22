@@ -29,6 +29,19 @@ pub enum Group {
     ByTool,
 }
 
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "UsageToolScope")]
+pub enum ToolScope {
+    #[default]
+    All,
+    Provider,
+    Cell,
+    External,
+}
+
 /// Sum of reported counters, qualified by calls that omitted this counter.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

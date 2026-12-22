@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use maka_agent_facts::accounting::ToolScope;
 use maka_agent_facts::execution::ThinkingLevel;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -144,6 +145,27 @@ struct ScheduledCell {
     attempt: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum SubjectToolScope {
+    All,
+    Provider,
+    Cell,
+    External,
+    Mixed,
+}
+
+impl From<ToolScope> for SubjectToolScope {
+    fn from(scope: ToolScope) -> Self {
+        match scope {
+            ToolScope::All => Self::All,
+            ToolScope::Provider => Self::Provider,
+            ToolScope::Cell => Self::Cell,
+            ToolScope::External => Self::External,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SubjectSummary {
@@ -156,6 +178,9 @@ struct SubjectSummary {
     total_steps: u64,
     total_model_calls: u64,
     total_tool_calls: u64,
+    tool_scope: Option<SubjectToolScope>,
+    provider_tool_calls: Option<u64>,
+    cell_tool_calls: Option<u64>,
     known_input_tokens: u64,
     known_cache_tokens: u64,
     known_output_tokens: u64,
@@ -766,6 +791,8 @@ fn summarize_subject(
     let (mut reward_sum, mut complete_cost_sum, mut total_wall_duration_ms) =
         (0.0_f64, 0.0_f64, 0_u64);
 
+    let mut cell_tool_calls = Some(0_u64);
+
     for slot in slots.iter().skip(subject_idx).step_by(num_subjects) {
         summary.total_trials += 1;
         let Some(record) = slot else {
@@ -779,6 +806,8 @@ fn summarize_subject(
                 metering,
                 models,
                 tools,
+                tool_scope,
+                cell_tools,
                 ..
             } => {
                 summary.scored_trials += 1;
@@ -790,6 +819,14 @@ fn summarize_subject(
                     .saturating_add(u64::from(*steps_observed));
                 summary.total_model_calls = summary.total_model_calls.saturating_add(models.calls);
                 summary.total_tool_calls = summary.total_tool_calls.saturating_add(tools.calls);
+                let scope = SubjectToolScope::from(*tool_scope);
+                summary.tool_scope = Some(match summary.tool_scope {
+                    Some(previous) if previous != scope => SubjectToolScope::Mixed,
+                    _ => scope,
+                });
+                cell_tool_calls = cell_tool_calls
+                    .zip(cell_tools.as_ref())
+                    .map(|(sum, cell)| sum.saturating_add(cell.calls));
                 summary.known_input_tokens = summary
                     .known_input_tokens
                     .saturating_add(models.input.known);
@@ -813,6 +850,9 @@ fn summarize_subject(
     }
 
     if summary.scored_trials > 0 {
+        summary.provider_tool_calls = (summary.tool_scope == Some(SubjectToolScope::Provider))
+            .then_some(summary.total_tool_calls);
+        summary.cell_tool_calls = cell_tool_calls;
         let n = summary.scored_trials as f64;
         summary.mean_reward = Some(reward_sum / n);
         summary.mean_wall_duration_ms = Some(total_wall_duration_ms as f64 / n);

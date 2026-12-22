@@ -4882,6 +4882,7 @@ export type SettingsUsageOutput_OperationCleanup =
  * Breakdown selected for a bounded summary page.
  */
 export type SettingsUsageSummaryOutput_UsageGroup = 'byProvider' | 'byModel' | 'byTool';
+export type SettingsUsageSummaryOutput_UsageToolScope = 'all' | 'provider' | 'cell' | 'external';
 /**
  * Language preference: "auto" or a canonical BCP 47 locale tag.
  */
@@ -13065,6 +13066,7 @@ export interface SettingsUsageOutput_UsageFence {
 }
 export interface SettingsUsageOutput_UsageModelAttempt {
   requestId: string;
+  admissionSequence: number;
   origin: SettingsUsageOutput_UsageOrigin;
   sessionId: string | null;
   binding: SettingsUsageOutput_ModelBinding | null;
@@ -13247,6 +13249,7 @@ export interface SettingsUsageSummaryOutput_UsageToolSummary {
 }
 export interface SettingsUsageSummaryOutput_UsageGroupCursor {
   group: SettingsUsageSummaryOutput_UsageGroup;
+  toolScope: SettingsUsageSummaryOutput_UsageToolScope;
   key: string | null;
 }
 export interface SettingsWatchAssistantPreferencesOutput_MessagePredictionSettings {
