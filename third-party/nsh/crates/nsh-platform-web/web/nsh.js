@@ -2387,7 +2387,8 @@ class Player {
       };
     }
     if (WebAssembly.Module.imports(module).some(entry => entry.module === "nsh_browser")) {
-      const { createBrowserHost } = await import(this.options.pluginUrls?.runtimeUrl ?? "./browser/runtime.js");
+      const runtimeUrl = this.options.pluginUrls?.runtimeUrl;
+      const { createBrowserHost } = await (runtimeUrl == null ? import("./browser/runtime.js") : import(runtimeUrl));
       this.browserHost = createBrowserHost(this);
       imports.nsh_browser = this.browserHost.imports;
     }

@@ -551,6 +551,7 @@ impl NativeState {
         self.hosts.borrow().values().any(|host| match host {
             #[cfg(feature = "webview")]
             Host::Web(_) => true,
+            Host::PluginSurface(_) => true,
             Host::Component(item) => item.window.get().is_some(),
             #[cfg(feature = "media")]
             Host::Video(_) => false,
