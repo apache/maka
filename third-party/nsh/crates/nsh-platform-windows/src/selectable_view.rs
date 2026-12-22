@@ -561,7 +561,7 @@ pub(crate) fn end_batch(surface: &Rc<Surface>) {
         end(current);
         return;
     }
-    if current.model.is_empty() && !current.dragging {
+    if current.model.is_empty() && !current.dragging && current.down.is_none() {
         put(current);
         return;
     }
@@ -659,7 +659,9 @@ pub(crate) fn pointer(
             // select at once.
             current.dragging = clicks > 1 || extend;
             let texts = Texts::of(area);
-            if current.model.press(&texts, at, clicks, extend) {
+            // Content may have changed while the selection was empty and idle.
+            let changed = current.model.texts_changed(&texts);
+            if current.model.press(&texts, at, clicks, extend) || changed {
                 current.apply(&texts);
             }
             let handled = !current.over_press;
@@ -674,6 +676,7 @@ pub(crate) fn pointer(
                 put(current);
                 return false;
             };
+            let mut started_drag = false;
             if !current.dragging {
                 let slop = if current.over_press {
                     SELECT_SLOP_PRESS
@@ -685,9 +688,11 @@ pub(crate) fn pointer(
                     return false;
                 }
                 current.dragging = true;
+                started_drag = true;
             }
             let texts = Texts::of(area);
-            if current.model.drag(&texts, at) {
+            let changed = started_drag && current.model.texts_changed(&texts);
+            if current.model.drag(&texts, at) || changed {
                 current.apply(&texts);
             }
             current.last = area.to_root().and_then(|m| m.map(event.x, event.y));
@@ -1212,6 +1217,11 @@ mod tests {
                     shift: true,
                     ..Default::default()
                 };
+                let ctrl_alt = crate::input::Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    ..Default::default()
+                };
                 let ctrl_meta = crate::input::Modifiers {
                     ctrl: true,
                     meta: true,
@@ -1225,6 +1235,7 @@ mod tests {
                 assert!(!key(surface, &with_mods(0x2D, ctrl_shift))); // Ctrl+Shift+Insert
                 assert!(!key(surface, &with_mods(0x41, ctrl_meta))); // Ctrl+Win+A
                 assert!(!key(surface, &with_mods(0x43, ctrl_meta))); // Ctrl+Win+C
+                assert!(!key(surface, &with_mods(0x43, ctrl_alt))); // Ctrl+Alt+C (AltGr)
                 assert!(!key(surface, &with_mods(0x1B, shift_only))); // Shift+Escape
                 assert!(!key(surface, &key_down(0x1B, true))); // Ctrl+Escape
                 assert_eq!(range(), Some((0, full_len)));
@@ -1365,6 +1376,179 @@ mod tests {
             tree_changed();
             end_batch(&surface);
             assert!(CURRENT.with_borrow(|c| c.is_none()));
+
+            // Reconcile stale collapsed anchor on Shift+Click (insert & delete) and pre-slop drag.
+            use nsh_core::{ResolvedTextStyle, TextEngine, TextSpan};
+            let engine = crate::text::DWriteTextEngine::new(Arc::from("Segoe UI"));
+            let make_text = |id: u32, y: f32, s: &str| {
+                let view = NshView::new(id, ViewKind::Text);
+                let content = Arc::new(AttributedText {
+                    text: s.into(),
+                    spans: vec![TextSpan {
+                        start: 0,
+                        end: s.encode_utf16().count() as u32,
+                        style: ResolvedTextStyle {
+                            font_size: Points(15.0),
+                            ..Default::default()
+                        },
+                    }],
+                    ..Default::default()
+                });
+                let prepared = engine.prepare(&content);
+                let size = engine.measure(&prepared, None);
+                let layout = engine.layout(&prepared, size);
+                view.state_mut().frame =
+                    rect(0.0, y, size.width.0.max(120.0), size.height.0.max(20.0));
+                crate::text::set(
+                    &view,
+                    &content,
+                    &layout,
+                    Bounds::new(nsh_core::Point::default(), size),
+                );
+                view
+            };
+            let ptr = |kind: PointerKind, x: f32, y: f32, shift: bool| ItemPointer {
+                kind,
+                x,
+                y,
+                clicks: 1,
+                modifiers: crate::input::Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+                button: 0,
+                pointer: 1,
+                touch: false,
+                pen: false,
+            };
+
+            let area2 = NshView::new(410, ViewKind::View);
+            area2.state_mut().props.selectable_view = true;
+            area2.state_mut().frame = rect(0.0, 0.0, 300.0, 200.0);
+            area2.insert_before(&surface.root, None);
+
+            let text_b = make_text(412, 40.0, "Bravo second line");
+            let text_c = make_text(413, 80.0, "Charlie third line");
+            text_b.insert_before(&area2, None);
+            text_c.insert_before(&area2, None);
+
+            // 1. Click on B (anchor at index 0) -> release -> insert A before B + end_batch
+            //    (skipped while idle) -> Shift+Click near end of B must reconcile anchor to B
+            //    and select only within B, never pulling in A.
+            assert!(pointer(
+                &surface,
+                &area2,
+                &text_b,
+                &ptr(PointerKind::Down, 4.0, 48.0, false),
+            ));
+            let _ = pointer(
+                &surface,
+                &area2,
+                &text_b,
+                &ptr(PointerKind::Up, 4.0, 48.0, false),
+            );
+            let text_a = make_text(411, 0.0, "Alpha inserted before");
+            text_a.insert_before(&area2, Some(&text_b));
+            tree_changed();
+            end_batch(&surface);
+            // Still skipped recollection while empty and idle: focus index stays at pre-insert 0.
+            assert_eq!(
+                CURRENT
+                    .with_borrow(|c| c.as_ref().and_then(|cur| cur.model.focus()).map(|f| f.text)),
+                Some(0)
+            );
+            assert!(pointer(
+                &surface,
+                &area2,
+                &text_b,
+                &ptr(PointerKind::Down, 200.0, 48.0, true),
+            ));
+            let _ = pointer(
+                &surface,
+                &area2,
+                &text_b,
+                &ptr(PointerKind::Up, 200.0, 48.0, true),
+            );
+            let sel = selected_text(surface.key(), Some(&area2)).unwrap_or_default();
+            assert!(
+                sel.contains("Bravo") && !sel.contains("Alpha"),
+                "Shift+Click after inserting A before B must stay in B, got: {sel:?}"
+            );
+            assert_eq!(text_a.state().text.as_ref().unwrap().area_range.get(), None);
+
+            // 2. Click on C (last text, index 2) -> release -> remove C + end_batch (skipped while
+            //    idle, leaving out-of-bounds anchor.text == 2 >= texts.len()) -> Shift+Click on A
+            //    must clear the deleted anchor rather than selecting across A..B.
+            assert!(pointer(
+                &surface,
+                &area2,
+                &text_c,
+                &ptr(PointerKind::Down, 200.0, 88.0, false),
+            ));
+            let _ = pointer(
+                &surface,
+                &area2,
+                &text_c,
+                &ptr(PointerKind::Up, 200.0, 88.0, false),
+            );
+            area2.unparent_children(&[text_c]);
+            tree_changed();
+            end_batch(&surface);
+            assert!(pointer(
+                &surface,
+                &area2,
+                &text_a,
+                &ptr(PointerKind::Down, 4.0, 8.0, true),
+            ));
+            let _ = pointer(
+                &surface,
+                &area2,
+                &text_a,
+                &ptr(PointerKind::Up, 4.0, 8.0, true),
+            );
+            assert_eq!(
+                selected_text(surface.key(), Some(&area2)),
+                None,
+                "Shift+Click after deleting anchored text must not select unrelated text"
+            );
+
+            // 3. Pre-slop press down on B (down.is_some(), dragging == false) -> insert D above B
+            //    + end_batch -> Move past SELECT_SLOP across B must select only within B.
+            area2.unparent_children(&[text_a]);
+            assert!(pointer(
+                &surface,
+                &area2,
+                &text_b,
+                &ptr(PointerKind::Down, 4.0, 48.0, false),
+            ));
+            let text_d = make_text(414, 0.0, "Delta inserted pre-slop");
+            text_d.insert_before(&area2, Some(&text_b));
+            tree_changed();
+            end_batch(&surface);
+            assert_eq!(
+                CURRENT
+                    .with_borrow(|c| c.as_ref().and_then(|cur| cur.model.focus()).map(|f| f.text)),
+                Some(1),
+                "end_batch must still reconcile anchor while mouse is held pre-slop"
+            );
+            assert!(pointer(
+                &surface,
+                &area2,
+                &text_b,
+                &ptr(PointerKind::Move, 200.0, 48.0, false),
+            ));
+            let _ = pointer(
+                &surface,
+                &area2,
+                &text_b,
+                &ptr(PointerKind::Up, 200.0, 48.0, false),
+            );
+            let sel = selected_text(surface.key(), Some(&area2)).unwrap_or_default();
+            assert!(
+                sel.contains("Bravo") && !sel.contains("Delta"),
+                "pre-slop drag after inserting D before B must stay in B, got: {sel:?}"
+            );
+            assert_eq!(text_d.state().text.as_ref().unwrap().area_range.get(), None);
         })
         .join()
         .expect("isolated end_batch thread panicked");

@@ -8109,6 +8109,11 @@ mod tests {
                     shift: true,
                     ..Default::default()
                 };
+                let ctrl_alt = crate::input::Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    ..Default::default()
+                };
                 let ctrl_meta = crate::input::Modifiers {
                     ctrl: true,
                     meta: true,
@@ -8122,6 +8127,7 @@ mod tests {
                 assert!(!key(surface, &with_mods(0x2D, ctrl_shift))); // Ctrl+Shift+Insert
                 assert!(!key(surface, &with_mods(0x41, ctrl_meta))); // Ctrl+Win+A
                 assert!(!key(surface, &with_mods(0x43, ctrl_meta))); // Ctrl+Win+C
+                assert!(!key(surface, &with_mods(0x43, ctrl_alt))); // Ctrl+Alt+C (AltGr)
                 assert!(!key(surface, &with_mods(0x1B, shift_only))); // Shift+Escape
                 assert!(!key(surface, &key_down(0x1B, true))); // Ctrl+Escape
                 assert_eq!(range(), Some((0, 5)));
