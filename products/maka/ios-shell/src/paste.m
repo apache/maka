@@ -52,10 +52,11 @@ typedef void (^MakaPasteReply)(NSString *);
 UIView *maka_pairing_paste(MakaPasteReply reply) NS_RETURNS_RETAINED {
     MakaPairingPasteView *view = [MakaPairingPasteView new];
     view.reply = reply;
-    view.pasteConfiguration = [[UIPasteConfiguration alloc] initWithTypeIdentifiersForAcceptingClass:NSString.class];
-    [view.pasteConfiguration addTypeIdentifiersForAcceptingClass:NSURL.class];
+    view.pasteConfiguration = [[UIPasteConfiguration alloc] initWithAcceptableTypeIdentifiers:
+        [NSString.readableTypeIdentifiersForItemProvider arrayByAddingObjectsFromArray:NSURL.readableTypeIdentifiersForItemProvider]];
     if (@available(iOS 16.0, *)) {
-        UIPasteControl *control = [[UIPasteControl alloc] initWithFrame:view.bounds];
+        UIPasteControl *control = [[UIPasteControl alloc] initWithConfiguration:[UIPasteControlConfiguration new]];
+        control.frame = view.bounds;
         control.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         control.target = view;
         [view addSubview:control];
