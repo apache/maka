@@ -626,7 +626,13 @@ export function RoomComposer(props: {
       sequence: 0,
       at: Date.now(),
       author: guest
-        ? { kind: 'guest_human', membershipId: guest.membershipId, displayName: guest.name }
+        ? {
+            kind: 'guest_human',
+            membershipId: guest.membershipId,
+            displayName:
+              props.members().find((m) => m.sessionId === `guest_human_${guest.membershipId}`)
+                ?.title || guest.name,
+          }
         : { kind: 'human' },
       content: { text: text(), attachments: [] },
       replyTo: replyTo(),

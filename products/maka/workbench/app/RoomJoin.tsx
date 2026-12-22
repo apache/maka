@@ -99,6 +99,7 @@ function JoinDialog(props: Props & { uri: string }) {
   const uri = signal(props.uri);
   const preview = signal<Preview | null>(null);
   const bot = signal<string | null>(null);
+  const botTitle = signal<string | null>(null);
   const phase = signal<'idle' | 'previewing' | 'joining'>('idle');
   const joining = () => phase() === 'joining';
   const busy = () => phase() !== 'idle';
@@ -106,9 +107,22 @@ function JoinDialog(props: Props & { uri: string }) {
   const name = signal<string | null>(null);
   const defaultName = () => selectedRoot()?.name ?? '';
   const displayName = () => (name() ?? defaultName()).trim();
+  const agentName = signal('');
   const choice = signal<Choice>('human');
   const existing = signal<AgentSession | null>(null);
   const role = signal<RoleSummary | null>(null);
+  const defaultAgentName = () => {
+    switch (choice()) {
+      case 'bot':
+        return botTitle()?.trim() || 'Baka';
+      case 'existing':
+        return existing()?.title ?? '';
+      case 'new':
+        return role()?.name ?? preview()?.title ?? '';
+      default:
+        return '';
+    }
+  };
   const initialPath = props.initialWorkspace(initialRootId);
   const workspace = signal<AgentWorkspaceSelection | null>(
     initialPath ? { kind: 'directory', path: initialPath } : null,
@@ -159,6 +173,19 @@ function JoinDialog(props: Props & { uri: string }) {
             const head = await host.query('agent', 'botOutbox', { limit: 0 });
             if (!alive || seq !== submitSeq) return;
             bot.set(head.sessionId ?? null);
+            let resolvedBotTitle: string | null = null;
+            if (head.sessionId) {
+              try {
+                const observed = await host.query('agent', 'observe', {
+                  sessionId: head.sessionId,
+                });
+                if (!alive || seq !== submitSeq) return;
+                resolvedBotTitle = observed.session.title || null;
+              } catch {
+                resolvedBotTitle = null;
+              }
+            }
+            botTitle.set(resolvedBotTitle);
           }
           preview.set(result);
         }
@@ -195,9 +222,16 @@ function JoinDialog(props: Props & { uri: string }) {
           break;
         }
       }
+      const customAgentName = choice() !== 'human' ? agentName().trim() : '';
       const joined = roomResult<Output<'agent', 'joinRoom'>>(
-        (await host.control('joinRoom', { uri: uri().trim(), name: displayName(), sessionId }))
-          .reply,
+        (
+          await host.control('joinRoom', {
+            uri: uri().trim(),
+            name: displayName(),
+            sessionId,
+            ...(customAgentName ? { agentDisplayName: customAgentName } : {}),
+          })
+        ).reply,
       );
       if (!alive || seq !== submitSeq) return;
       await open(rootId, joined.sessionId);
@@ -214,6 +248,7 @@ function JoinDialog(props: Props & { uri: string }) {
     phase.set('idle');
     preview.set(null);
     bot.set(null);
+    botTitle.set(null);
     existing.set(null);
     role.set(null);
     created.set(null);
@@ -221,6 +256,7 @@ function JoinDialog(props: Props & { uri: string }) {
     error.set('');
     picking.set(false);
     name.set(null);
+    agentName.set('');
     const nextPath = props.initialWorkspace(nextRootId);
     workspace.set(nextPath ? { kind: 'directory', path: nextPath } : null);
     autoPreview = preservePreview && Boolean(uri().trim());
@@ -286,7 +322,12 @@ function JoinDialog(props: Props & { uri: string }) {
         accessibilityLabel={label}
         selected={selected()}
         disabled={busy()}
-        onPress={() => choice.set(value)}
+        onPress={() => {
+          if (choice() !== value) {
+            agentName.set('');
+            choice.set(value);
+          }
+        }}
         style={{
           ...row,
           borderRadius: radius(10),
@@ -463,6 +504,22 @@ function JoinDialog(props: Props & { uri: string }) {
                       </View>
                     </If>
                   </View>
+                  <If when={choice() !== 'human'}>
+                    <View style={{ gap: 4, paddingTop: 4 }}>
+                      <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                        {tr('Agent display name')}
+                      </Text>
+                      <Input
+                        accessibilityLabel={tr('Agent display name')}
+                        placeholder={defaultAgentName()}
+                        readonly={busy()}
+                        value={agentName()}
+                        onChange={({ value }) => agentName.set(value)}
+                        style={field()}
+                        focusStyle={{ borderColor: C.accent }}
+                      />
+                    </View>
+                  </If>
                 </HostProvider>
               </If>
             </If>

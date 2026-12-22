@@ -2573,3 +2573,186 @@ async fn builtin_with_unauthenticated_external_public_relay_keeps_external_relay
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn room_join_custom_agent_name_and_live_rename() {
+    timeout(Duration::from_secs(60), async {
+        let home_box = Sandbox::new().await.unwrap();
+        let alice_box = Sandbox::new().await.unwrap();
+        let bob_box = Sandbox::new().await.unwrap();
+        let (home_host, home_store) = machine(&home_box).await;
+        let (_alice_host, alice_store) = machine(&alice_box).await;
+        let (_bob_host, bob_store) = machine(&bob_box).await;
+        let stop = CancellationToken::new();
+
+        let owner = RunOwner {
+            deployment: home_host.source().deployment,
+            namespace: serde_json::from_value(json!([Uuid::new_v4()])).unwrap(),
+        };
+        let home_data = home_store.data_writer().unwrap();
+        let home_rooms = RoomStore::new(home_data.clone(), owner.clone());
+        let home = RoomHome::new(home_host, home_data.clone(), owner);
+        let (routes, serving) = home.bind_direct(stop.clone()).await.unwrap();
+
+        home_store
+            .create_session(
+                "s_room",
+                "s_room",
+                &json!({"title": "Naming Room", "incognito": false, "kind": "room", "labels": [], "pinned": false}),
+                1000,
+            )
+            .await
+            .unwrap();
+        home_data
+            .write(home_rooms.create_statement("s_room".into()))
+            .await
+            .unwrap();
+
+        for (guest_store, sid) in [(&alice_store, "s_alice_bot"), (&bob_store, "s_bob_bot")] {
+            guest_store
+                .create_session(
+                    sid,
+                    sid,
+                    &json!({"title": "Baka", "incognito": false, "kind": "agent", "labels": [], "pinned": false}),
+                    1000,
+                )
+                .await
+                .unwrap();
+        }
+
+        let alice_guest = GuestRooms::new(
+            alice_store.data_writer().unwrap(),
+            alice_box.root.clone(),
+        );
+        let bob_guest = GuestRooms::new(
+            bob_store.data_writer().unwrap(),
+            bob_box.root.clone(),
+        );
+
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 120_000;
+        let uri = home
+            .issue("s_room", "Home", RoomMode::Collaborate, routes, 3, expires)
+            .await
+            .unwrap();
+
+        // Custom agent display name without a bound session must be rejected explicitly.
+        assert!(
+            alice_guest
+                .join_with_agent_name(&uri, "Alice", None, Some("Orphan Bot".into()))
+                .await
+                .is_err()
+        );
+
+        // Alice joins without custom agent name -> falls back to bound session title "Baka".
+        let alice_id = alice_guest
+            .join_with_agent_name(&uri, "Alice", Some("s_alice_bot".into()), None)
+            .await
+            .unwrap();
+        // Bob joins with a custom agent display name (trimmed).
+        let bob_id = bob_guest
+            .join_with_agent_name(
+                &uri,
+                "Bob",
+                Some("s_bob_bot".into()),
+                Some("  Code Reviewer  ".into()),
+            )
+            .await
+            .unwrap();
+
+        let home_state = home_rooms.state("s_room").await.unwrap();
+        let alice_agent = home_state
+            .members
+            .iter()
+            .find(|m| m.session_id == format!("guest_agent_{alice_id}"))
+            .unwrap();
+        let bob_agent = home_state
+            .members
+            .iter()
+            .find(|m| m.session_id == format!("guest_agent_{bob_id}"))
+            .unwrap();
+        assert_eq!(alice_agent.title, "Baka");
+        assert_eq!(alice_agent.owner_name.as_deref(), Some("Alice"));
+        assert_eq!(bob_agent.title, "Code Reviewer");
+        assert_eq!(bob_agent.owner_name.as_deref(), Some("Bob"));
+
+        // Subscribe Bob's live watermark before Alice renames herself.
+        let alice_client = alice_guest.connection(&alice_id).await.unwrap();
+        let bob_client = bob_guest.connection(&bob_id).await.unwrap();
+        let mut bob_view = bob_client.subscribe(&bob_id).await.unwrap();
+        let initial_wm = bob_view.next().await.unwrap();
+
+        // Alice tries to rename Bob over the wire -> Home must reject.
+        assert!(
+            alice_client
+                .request(
+                    &alice_id,
+                    RoomRequest::UpdateMemberName {
+                        membership_id: Some(bob_id.clone()),
+                        human_display_name: Some("Mallory".into()),
+                        agent_title: None,
+                    },
+                )
+                .await
+                .is_err()
+        );
+
+        // Alice renames herself and her bound agent over the wire -> succeeds and notifies Bob.
+        let renamed_view = alice_client
+            .request(
+                &alice_id,
+                RoomRequest::UpdateMemberName {
+                    membership_id: Some(alice_id.clone()),
+                    human_display_name: Some("Alice Wu".into()),
+                    agent_title: Some("Research Baka".into()),
+                },
+            )
+            .await
+            .unwrap();
+        let alice_proj = renamed_view
+            .members
+            .iter()
+            .find(|m| m.id == format!("guest_agent_{alice_id}"))
+            .unwrap();
+        assert_eq!(alice_proj.name, "Research Baka");
+        assert_eq!(alice_proj.owner_name.as_deref(), Some("Alice Wu"));
+
+        let next_wm = bob_view.next().await.unwrap();
+        assert!(next_wm.revision > initial_wm.revision);
+        let bob_seen = bob_client
+            .request(&bob_id, RoomRequest::State)
+            .await
+            .unwrap();
+        let alice_from_bob = bob_seen
+            .members
+            .iter()
+            .find(|m| m.id == format!("guest_agent_{alice_id}"))
+            .unwrap();
+        assert_eq!(alice_from_bob.name, "Research Baka");
+        assert_eq!(alice_from_bob.owner_name.as_deref(), Some("Alice Wu"));
+
+        // Verify JoinRoom RPC deserialization with and without agentDisplayName.
+        let without_custom: maka_agent_api::contract::JoinRoom =
+            serde_json::from_value(json!({"uri": "maka://room/x", "name": "Alice"})).unwrap();
+        assert_eq!(without_custom.agent_display_name, None);
+        let with_custom: maka_agent_api::contract::JoinRoom = serde_json::from_value(json!({
+            "uri": "maka://room/x",
+            "name": "Alice",
+            "sessionId": "s_1",
+            "agentDisplayName": "Custom Bot"
+        }))
+        .unwrap();
+        assert_eq!(
+            with_custom.agent_display_name.as_deref(),
+            Some("Custom Bot")
+        );
+
+        stop.cancel();
+        serving.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}

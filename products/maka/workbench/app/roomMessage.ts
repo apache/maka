@@ -100,6 +100,58 @@ export function guestMember(id: string) {
   return /^(guest_human|guest_agent)_(.+)$/.exec(id);
 }
 
+export function distinctGuestOwner(
+  agentTitle: string,
+  ownerName: string | null | undefined,
+): string | undefined {
+  const owner = ownerName?.trim();
+  if (!owner) return undefined;
+  const title = agentTitle.trim();
+  if (title && owner.toLowerCase() === title.toLowerCase()) return undefined;
+  return owner;
+}
+
+export function formatGuestAgentName(
+  agentTitle: string,
+  ownerName: string | null | undefined,
+  fallbackLabel?: string,
+): string {
+  const title = agentTitle.trim();
+  const owner = distinctGuestOwner(title, ownerName);
+  const qualifier = owner || fallbackLabel?.trim();
+  if (!title) return qualifier ?? '';
+  return qualifier ? `${title} · ${qualifier}` : title;
+}
+
+export function resolveGuestAgentOwner(
+  membershipId: string,
+  member: Pick<AgentRoomMember, 'ownerName'> | undefined,
+  membersById?: ReadonlyMap<string, Pick<AgentRoomMember, 'title'>>,
+): string | undefined {
+  const explicit = member?.ownerName?.trim();
+  if (explicit) return explicit;
+  const human = membersById?.get(`guest_human_${membershipId}`)?.title.trim();
+  return human || undefined;
+}
+
+export function formatGuestMemberLabel(
+  id: string,
+  membersById: ReadonlyMap<string, Pick<AgentRoomMember, 'title' | 'ownerName'>>,
+  labels: { guest: string; guestAgent: string },
+): string | null {
+  const visitor = guestMember(id);
+  if (!visitor) return null;
+  const [, kind, membershipId] = visitor;
+  const member = membersById.get(id);
+  if (kind === 'guest_agent') {
+    const owner = resolveGuestAgentOwner(membershipId!, member, membersById);
+    return member
+      ? formatGuestAgentName(member.title, owner, labels.guestAgent)
+      : labels.guestAgent;
+  }
+  return member ? `${member.title} · ${labels.guest}` : labels.guest;
+}
+
 function roomAuthorKey(message: AgentRoomMessage): string {
   const author = message.author;
   switch (author.kind) {
@@ -258,6 +310,7 @@ export function buildRoomMentionChoices(options: {
   const activeRoleSlugs = new Set(
     activeMembers.map((member) => member.roleSlug).filter((slug): slug is string => Boolean(slug)),
   );
+  const membersById = new Map(activeMembers.map((member) => [roomMemberId(member), member]));
   const unmentionedMembers = activeMembers.filter(
     (m) => !options.alreadyMentioned.has(roomMemberId(m)),
   );
@@ -277,10 +330,18 @@ export function buildRoomMentionChoices(options: {
 
   for (const member of unmentionedMembers) {
     const id = roomMemberId(member);
-    const title = options.name?.(id) ?? member.title;
+    const visitor = guestMember(id);
+    const owner =
+      visitor?.[1] === 'guest_agent'
+        ? resolveGuestAgentOwner(visitor[2]!, member, membersById)
+        : undefined;
+    const title =
+      options.name?.(id) ??
+      (visitor?.[1] === 'guest_agent' ? formatGuestAgentName(member.title, owner) : member.title);
     if (
       !needle ||
       title.toLowerCase().includes(needle) ||
+      (owner?.toLowerCase().includes(needle) ?? false) ||
       (member.roleName?.toLowerCase().includes(needle) ?? false) ||
       (member.roleSlug?.toLowerCase().includes(needle) ?? false)
     ) {

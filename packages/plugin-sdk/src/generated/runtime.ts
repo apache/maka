@@ -5053,6 +5053,7 @@ export type AgentRoomAuthor =
       kind: 'guest_agent';
       membershipId: string;
       displayName: string;
+      ownerName?: string | null;
     };
 export type AgentDeliveryPage =
   | {
@@ -10001,6 +10002,7 @@ export interface AgentRoomMember {
   rootName?: string | null;
   sessionId: string;
   title: string;
+  ownerName?: string | null;
   roleName?: string | null;
   roleSlug?: string | null;
   workspacePath: string;

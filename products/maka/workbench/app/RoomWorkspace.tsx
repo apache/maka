@@ -142,6 +142,7 @@ import {
   applyRoomWatchUpdate,
   createSerialQueue,
   isSameDayGroupContinuation,
+  formatGuestMemberLabel,
   roomAuthorSession,
   guestMember,
   isOwnRoomMessage,
@@ -1528,12 +1529,11 @@ export function RoomTimeline(props: {
   const members = signal<AgentRoomMember[]>([]);
   const membersById = computed(() => new Map(members().map((m) => [roomMemberId(m), m])));
   const name = (id: string) => {
-    const visitor = guestMember(id);
-    if (visitor) {
-      const member = membersById().get(id);
-      const label = visitor[1] === 'guest_agent' ? tr('Guest agent') : tr('Guest');
-      return member ? member.title + ' · ' + label : label;
-    }
+    const guestLabel = formatGuestMemberLabel(id, membersById(), {
+      guest: tr('Guest'),
+      guestAgent: tr('Guest agent'),
+    });
+    if (guestLabel) return guestLabel;
     if (!guest) return props.name(id);
     if (id === 'human') return guest.hostName;
     return (membersById().get(id)?.title ?? tr('Deleted session')) + ' · ' + guest.hostName;
@@ -2818,6 +2818,7 @@ export function RoomTimeline(props: {
       <If when={props.visible() && membersOpen()}>
         <RoomMembersModal
           guest={Boolean(guest)}
+          membershipId={guest?.membershipId}
           hostName={guest?.hostName}
           link={guest ? guestLink : undefined}
           localOwner={props.localOwner}

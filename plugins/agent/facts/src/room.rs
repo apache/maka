@@ -48,6 +48,8 @@ pub enum RoomAuthor {
     GuestAgent {
         membership_id: String,
         display_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_name: Option<String>,
     },
 }
 
@@ -68,8 +70,36 @@ impl std::fmt::Display for RoomAuthor {
             Self::GuestAgent {
                 membership_id,
                 display_name,
-            } => write!(f, "Guest agent {display_name:?} ({membership_id})"),
+                owner_name,
+            } => match distinct_guest_owner(display_name, owner_name.as_deref()) {
+                Some(owner) => write!(
+                    f,
+                    "Guest agent {display_name:?} · {owner} ({membership_id})"
+                ),
+                None => write!(f, "Guest agent {display_name:?} ({membership_id})"),
+            },
         }
+    }
+}
+
+pub fn distinct_guest_owner<'a>(title: &str, owner_name: Option<&'a str>) -> Option<&'a str> {
+    let owner = owner_name?.trim();
+    if owner.is_empty() {
+        return None;
+    }
+    let title = title.trim();
+    if !title.is_empty() && owner.to_lowercase() == title.to_lowercase() {
+        return None;
+    }
+    Some(owner)
+}
+
+pub fn format_guest_agent_label(title: &str, owner_name: Option<&str>) -> String {
+    let trimmed = title.trim();
+    match distinct_guest_owner(trimmed, owner_name) {
+        Some(owner) if !trimmed.is_empty() => format!("{trimmed} · {owner}"),
+        Some(owner) => owner.to_owned(),
+        None => title.to_owned(),
     }
 }
 
@@ -249,6 +279,8 @@ pub struct RoomMember {
     pub session_id: String,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_slug: Option<String>,
@@ -269,6 +301,7 @@ impl RoomMember {
         Self {
             session_id,
             title,
+            owner_name: None,
             added_at,
             root_id: None,
             root_name: None,
@@ -280,6 +313,14 @@ impl RoomMember {
             archived: false,
             unavailable: false,
         }
+    }
+
+    pub fn with_owner_name(mut self, owner_name: Option<String>) -> Self {
+        self.owner_name = owner_name.and_then(|name| {
+            let trimmed = name.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        self
     }
 }
 

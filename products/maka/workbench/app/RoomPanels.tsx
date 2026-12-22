@@ -36,6 +36,7 @@ import { InteractionAction } from './InteractionComposer';
 import { ModalDialog, DialogHeader, DialogFooter } from './ModalDialog';
 import { tr } from './locale';
 import {
+  formatGuestAgentName,
   formatRoomLatency,
   formatRoomPreviewText,
   type RoomLink,
@@ -575,8 +576,16 @@ export function roomAuthorName(
   switch (author.kind) {
     case 'guest_human':
       return author.displayName + ' · ' + tr('Guest');
-    case 'guest_agent':
-      return author.displayName + ' · ' + tr('Guest agent');
+    case 'guest_agent': {
+      const fallback = tr('Guest agent');
+      if (author.ownerName?.trim()) {
+        return formatGuestAgentName(author.displayName, author.ownerName, fallback);
+      }
+      const resolved = name(`guest_agent_${author.membershipId}`);
+      return resolved && resolved !== fallback
+        ? resolved
+        : formatGuestAgentName(author.displayName, undefined, fallback);
+    }
     case 'remote_human':
       return joined ? name('human') : roomRootLabel([], author.rootId);
     case 'human':
@@ -935,6 +944,7 @@ export function RoomEmptySeating(props: {
 /** Modal for managing Room roster: add existing sessions, remove members, or add from a Role. */
 export function RoomMembersModal(props: {
   guest?: boolean;
+  membershipId?: string;
   hostName?: string;
   link?: () => RoomLink | null;
   localOwner?: boolean;
@@ -967,6 +977,8 @@ export function RoomMembersModal(props: {
   const useWorktree = signal(false);
   const busy = signal(false);
   const error = signal('');
+  const editingId = signal<string | null>(null);
+  const renameDraft = signal('');
   let gen = 0;
   let alive = true;
   let roleStream: { close(): Promise<void> } | null = null;
@@ -1027,6 +1039,60 @@ export function RoomMembersModal(props: {
     props.guest || member.rootId || guestMember(member.sessionId)
       ? props.name(roomMemberId(member))
       : member.title;
+  const canRenameMember = (member: AgentRoomMember) => {
+    const visitor = guestMember(member.sessionId);
+    if (!visitor) return false;
+    return !props.guest || visitor[2] === props.membershipId;
+  };
+  const startRename = (member: AgentRoomMember) => {
+    error.set('');
+    editingId.set(roomMemberId(member));
+    renameDraft.set(member.title);
+  };
+  const cancelRename = () => {
+    editingId.set(null);
+    renameDraft.set('');
+  };
+  const saveRename = async (member: AgentRoomMember) => {
+    const visitor = guestMember(member.sessionId);
+    if (!visitor || busy()) return;
+    const next = renameDraft().trim();
+    if (!next) return;
+    if (next === member.title) {
+      cancelRename();
+      return;
+    }
+    const [, kind, membershipId] = visitor;
+    busy.set(true);
+    error.set('');
+    try {
+      roomResult(
+        (
+          await props.host.control('roomManage', {
+            sessionId: props.sessionId,
+            action:
+              kind === 'guest_agent'
+                ? {
+                    kind: 'rename_guest_member',
+                    membershipId: membershipId!,
+                    agentTitle: next,
+                  }
+                : {
+                    kind: 'rename_guest_member',
+                    membershipId: membershipId!,
+                    humanDisplayName: next,
+                  },
+          })
+        ).reply,
+      );
+      cancelRename();
+      await props.onChanged();
+    } catch (reason) {
+      error.set(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      busy.set(false);
+    }
+  };
   const addableSessions = () => {
     const existing = new Set(activeMembers().map(roomMemberId));
     return candidates()
@@ -1123,7 +1189,18 @@ export function RoomMembersModal(props: {
   };
 
   return (
-    <ModalDialog size="form" dismissOnBackdrop onCancel={props.onClose}>
+    <ModalDialog
+      size="form"
+      dismissOnBackdrop
+      onCancel={() => {
+        if (busy()) return;
+        if (editingId()) {
+          cancelRename();
+          return;
+        }
+        props.onClose();
+      }}
+    >
       <DialogHeader title={tr('Room members')} />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
         <If when={props.guest && (props.hostName || props.link?.())}>
@@ -1206,26 +1283,99 @@ export function RoomMembersModal(props: {
                   {roomAvatarInitial(memberLabel(member()))}
                 </Text>
               </View>
-              <Button
-                accessibilityLabel={memberLabel(member())}
-                onPress={() => {
-                  props.onClose();
-                  props.onOpenAgent(roomMemberId(member()));
-                }}
-                style={{ flex: 1, minWidth: 0 }}
+              <If
+                when={editingId() === roomMemberId(member())}
+                else={
+                  <>
+                    <Button
+                      accessibilityLabel={memberLabel(member())}
+                      onPress={() => {
+                        props.onClose();
+                        props.onOpenAgent(roomMemberId(member()));
+                      }}
+                      style={{ flex: 1, minWidth: 0 }}
+                    >
+                      <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
+                        {memberLabel(member())}
+                      </Text>
+                      <If when={Boolean(member().roleName)}>
+                        <Text style={{ ...captionTextStyle, color: C.muted }}>
+                          {member().roleName}
+                        </Text>
+                      </If>
+                    </Button>
+                    <If when={canRenameMember(member())}>
+                      <Button
+                        accessibilityLabel={tr('Rename')}
+                        tooltip={textTooltip(() => tr('Rename'))}
+                        disabled={busy()}
+                        onPress={() => startRename(member())}
+                        style={{ ...controlStyle(), minHeight: 24 }}
+                        surface="filled"
+                        fill={C.raised}
+                      >
+                        <Icon name="edit" size={13} color={C.muted} />
+                      </Button>
+                    </If>
+                    <If
+                      when={!props.guest && guestMember(member().sessionId)?.[1] !== 'guest_agent'}
+                    >
+                      <Button
+                        accessibilityLabel={tr('Remove member')}
+                        disabled={busy()}
+                        onPress={() =>
+                          void changeMember('remove', member().sessionId, member().rootId)
+                        }
+                        style={{ ...controlStyle(), minHeight: 24 }}
+                        surface="filled"
+                        fill={C.raised}
+                      >
+                        <Icon name="close" size={13} color={C.muted} />
+                      </Button>
+                    </If>
+                  </>
+                }
               >
-                <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
-                  {memberLabel(member())}
-                </Text>
-                <If when={Boolean(member().roleName)}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>{member().roleName}</Text>
-                </If>
-              </Button>
-              <If when={!props.guest && guestMember(member().sessionId)?.[1] !== 'guest_agent'}>
+                <Input
+                  autoFocus
+                  accessibilityLabel={tr('Display name')}
+                  value={renameDraft()}
+                  readonly={busy()}
+                  onChange={({ value }) => {
+                    renameDraft.set(value);
+                    error.set('');
+                  }}
+                  onSubmit={() => void saveRename(member())}
+                  style={{
+                    ...inputTextStyle,
+                    flex: 1,
+                    minWidth: 0,
+                    color: C.text,
+                    backgroundColor: C.sheet,
+                    borderWidth: lineWidth(),
+                    borderColor: C.line,
+                    borderRadius: inputBorderRadius(),
+                    paddingHorizontal: 8,
+                    paddingVertical: 4,
+                  }}
+                  focusStyle={{ borderColor: C.accent }}
+                />
                 <Button
-                  accessibilityLabel={tr('Remove member')}
+                  accessibilityLabel={tr('Save')}
+                  tooltip={textTooltip(() => tr('Save'))}
+                  disabled={busy() || !renameDraft().trim()}
+                  onPress={() => void saveRename(member())}
+                  style={{ ...controlStyle(), minHeight: 24 }}
+                  surface="filled"
+                  fill={C.raised}
+                >
+                  <Icon name="check" size={13} color={C.accentText} />
+                </Button>
+                <Button
+                  accessibilityLabel={tr('Cancel')}
+                  tooltip={textTooltip(() => tr('Cancel'))}
                   disabled={busy()}
-                  onPress={() => void changeMember('remove', member().sessionId, member().rootId)}
+                  onPress={cancelRename}
                   style={{ ...controlStyle(), minHeight: 24 }}
                   surface="filled"
                   fill={C.raised}
@@ -1425,11 +1575,10 @@ export function RoomMembersModal(props: {
             </View>
           </View>
         </If>
-
-        <If when={Boolean(error())}>
-          <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
-        </If>
       </Scroll>
+      <If when={Boolean(error())}>
+        <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+      </If>
       <DialogFooter>
         <InteractionAction label={tr('Close')} disabled={busy()} onPress={props.onClose} />
       </DialogFooter>

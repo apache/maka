@@ -858,10 +858,14 @@ impl RoomHome {
                 agent,
             } => {
                 let (id, hash) = self.ticket(&uri)?;
-                if let Some(hint) = &agent {
-                    validate_pairing_name(&hint.session_id)?;
-                    validate_pairing_name(&hint.title)?;
-                }
+                let agent = agent
+                    .map(|hint| {
+                        Ok::<_, maka_remote_pairing::PairingNameError>(AgentHint {
+                            session_id: validate_pairing_name(&hint.session_id)?.into(),
+                            title: validate_pairing_name(&hint.title)?.into(),
+                        })
+                    })
+                    .transpose()?;
                 let guest = Redemption {
                     peer: peer.into(),
                     join_id: validate_pairing_name(&join_id)?.into(),

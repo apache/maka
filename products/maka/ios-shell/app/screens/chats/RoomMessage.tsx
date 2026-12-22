@@ -21,6 +21,8 @@ import { computed, Scroll, signal, Text, token, View } from 'nsh';
 import { ContextMenu, MenuButton, type MenuButtonItem } from 'nsh/base';
 import { Markdown } from '../../CodeBlockModal';
 import {
+  formatGuestAgentName,
+  resolveGuestAgentOwner,
   roomAvatarColor,
   roomAvatarInitial,
   isOwnRoomMessage,
@@ -49,7 +51,22 @@ const target = {
 };
 const quickReactions = ['👍', '❤️', '🎉', '👀', '🙏'];
 
-export function memberName(member: RoomMember) {
+export function memberName(
+  member: RoomMember,
+  membersById?: ReadonlyMap<string, Pick<RoomMember, 'title'>>,
+  options?: { includeGuestFallback?: boolean },
+) {
+  const guest = guestMember(member.sessionId);
+  if (guest?.[1] === 'guest_agent') {
+    const owner = resolveGuestAgentOwner(guest[2]!, member, membersById);
+    return (
+      formatGuestAgentName(
+        member.title,
+        owner,
+        options?.includeGuestFallback ? tr('Guest agent') : undefined,
+      ) || tr('Unknown')
+    );
+  }
   return [member.title, member.rootName].filter(Boolean).join(' · ') || tr('Unknown');
 }
 
@@ -127,9 +144,12 @@ export function RoomReplyBar(props: {
 
 export function RoomMentions(props: {
   members: RoomMember[];
+  allMembers?: ReadonlyMap<string, Pick<RoomMember, 'title'>>;
   onPick: (member: RoomMember) => void;
   compact: boolean;
 }) {
+  const labelFor = (member: RoomMember) =>
+    memberName(member, props.allMembers, { includeGuestFallback: true });
   return (
     <Scroll
       keyboardShouldPersistTaps="handled"
@@ -145,9 +165,7 @@ export function RoomMentions(props: {
       <Each of={props.members} key={roomMemberId}>
         {(member) => (
           <Button
-            accessibilityLabel={[memberName(member()), member().roleName]
-              .filter(Boolean)
-              .join(' · ')}
+            accessibilityLabel={[labelFor(member()), member().roleName].filter(Boolean).join(' · ')}
             onPress={() => props.onPick(member())}
             style={{
               flexDirection: 'row',
@@ -157,9 +175,9 @@ export function RoomMentions(props: {
               paddingHorizontal: 12,
             }}
           >
-            <RoomAvatar id={roomMemberId(member())} name={memberName(member())} />
+            <RoomAvatar id={roomMemberId(member())} name={labelFor(member())} />
             <Text style={{ ...type.bodyMedium, ...oneLine, color: token('foreground') }}>
-              {memberName(member())}
+              {labelFor(member())}
             </Text>
             <If when={member().roleName}>
               <Text style={{ ...type.footnote, ...oneLine, color: token('glass-muted') }}>
@@ -260,13 +278,21 @@ export function RoomTranscriptItem(
   };
   const recipient = (id: string) => {
     const member = props.members.get(id);
-    return member ? memberName(member) : tr('Unknown');
+    return member ? memberName(member, props.members) : tr('Unknown');
   };
   const name = () => {
     const id = sender();
     if (!id) return tr('You');
     const author = props.message.author;
-    if (author.kind === 'guest_agent' || author.kind === 'guest_human') return author.displayName;
+    if (author.kind === 'guest_human') return author.displayName;
+    if (author.kind === 'guest_agent') {
+      const owner = resolveGuestAgentOwner(
+        author.membershipId,
+        { ownerName: author.ownerName },
+        props.members,
+      );
+      return formatGuestAgentName(author.displayName, owner) || tr('Guest agent');
+    }
     return id === 'human' ? tr('Room owner') : recipient(id);
   };
   const notices = computed(() => roomDeliveryNotices(props.message.deliveryStates));

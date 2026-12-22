@@ -38,6 +38,7 @@
   "Access denied.": "접근이 거부되었습니다.",
   "ACP agent": "ACP 에이전트",
   "Active calls: {count}": "활성 호출: {count}",
+  "Agent display name": "에이전트 표시 이름",
   "Allow access to this computer": "이 컴퓨터에 대한 접근 허용",
   "Allow access to this computer for {device}": "{device}의 이 컴퓨터 접근 허용",
   "API key": "API 키",

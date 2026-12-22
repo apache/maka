@@ -27,11 +27,13 @@ use maka_agent_api::contract::cross_root::{CrossRootAttachment, MAX_HOPS};
 use maka_agent_facts::{
     attachment::AttachmentKind,
     read::ResourceAddress,
-    room::{RoomActor, RoomAuthor, RoomMember, RoomPosition, RoomReaction},
+    room::{
+        RoomActor, RoomAuthor, RoomMember, RoomPosition, RoomReaction, format_guest_agent_label,
+    },
 };
 use maka_agent_state::room::{
     guest::{ActiveRooms, Binding, Bindings, Joined, Received},
-    invite::Membership,
+    invite::{Membership, validate_display_name},
     projection::{ProjectedMember, ProjectedMessage, RoomProjection, RoomRequest},
 };
 use maka_capabilities::call::{Attachments, Scope, immutable_bytes};
@@ -85,6 +87,7 @@ pub trait RoomNetwork: std::marker::Send + Sync {
         uri: &'a str,
         name: &'a str,
         session: Option<String>,
+        agent_display_name: Option<String>,
         source: RoomJoinSource,
     ) -> BoxFuture<'a, Result<RoomJoined, String>>;
     fn leave<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), String>>;
@@ -241,7 +244,11 @@ impl RoomReceiver {
             root_id: Some(binding.home.root_id.clone()),
             session_id: binding.room_id,
             message_id,
-            author: projected_author(&binding.home.root_id, &post.author, &page.members),
+            author: projected_author(
+                &binding.home.root_id,
+                &post,
+                &ProjectedMemberIndex::new(&page.members),
+            ),
             reply_to: post.reply_to,
             mentions: post.mentions,
             hop_count: Some(hop),
@@ -280,10 +287,82 @@ fn stored_mode(mode: &str) -> Result<InviteMode, String> {
         .map_err(|e| e.to_string())
 }
 
+pub(super) struct ProjectedMemberIndex<'a> {
+    by_id: std::collections::HashMap<&'a str, &'a ProjectedMember>,
+    guest_humans: std::collections::HashMap<&'a str, &'a str>,
+}
+
+impl<'a> ProjectedMemberIndex<'a> {
+    pub(super) fn new(members: &'a [ProjectedMember]) -> Self {
+        let mut by_id = std::collections::HashMap::with_capacity(members.len());
+        let mut guest_humans = std::collections::HashMap::new();
+        for member in members {
+            by_id.insert(member.id.as_str(), member);
+            if let Some(id) = member.id.strip_prefix("guest_human_") {
+                let name = member.name.trim();
+                if !name.is_empty() {
+                    guest_humans.insert(id, name);
+                }
+            }
+        }
+        Self {
+            by_id,
+            guest_humans,
+        }
+    }
+
+    fn owner_for_agent(
+        &self,
+        membership_id: &str,
+        member: Option<&'a ProjectedMember>,
+    ) -> Option<&'a str> {
+        member
+            .and_then(|m| m.owner_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.guest_humans.get(membership_id).copied())
+    }
+
+    pub(super) fn member_display_name(&self, member: &ProjectedMember) -> String {
+        match member
+            .id
+            .strip_prefix("guest_agent_")
+            .and_then(|id| self.owner_for_agent(id, Some(member)))
+        {
+            Some(owner) => format_guest_agent_label(&member.name, Some(owner)),
+            None => member.name.clone(),
+        }
+    }
+
+    fn message_author_label(&self, message: &ProjectedMessage) -> Option<String> {
+        if let Some(member) = self.by_id.get(message.author.as_str()) {
+            return Some(self.member_display_name(member));
+        }
+        let name = message.author_name.as_deref()?;
+        if let Some(membership_id) = message.author.strip_prefix("guest_agent_") {
+            let owner = message
+                .author_owner_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| self.guest_humans.get(membership_id).copied());
+            return Some(format_guest_agent_label(name, owner));
+        }
+        Some(name.to_owned())
+    }
+}
+
 fn projected_members(members: Vec<ProjectedMember>) -> Vec<RoomMember> {
+    let index = ProjectedMemberIndex::new(&members);
     members
-        .into_iter()
-        .map(|m| RoomMember::projected(m.id, m.name, None))
+        .iter()
+        .map(|m| {
+            let owner_name =
+                m.id.strip_prefix("guest_agent_")
+                    .and_then(|id| index.owner_for_agent(id, Some(m)))
+                    .map(str::to_owned);
+            RoomMember::projected(m.id.clone(), m.name.clone(), None).with_owner_name(owner_name)
+        })
         .collect()
 }
 
@@ -292,42 +371,46 @@ fn projected_messages(
     items: Vec<ProjectedMessage>,
     members: &[ProjectedMember],
 ) -> Vec<RoomMessage> {
+    let index = ProjectedMemberIndex::new(members);
     items
         .into_iter()
-        .map(|m| RoomMessage {
-            id: m.id,
-            sequence: m.sequence,
-            at: m.at,
-            author: projected_author(root, &m.author, members),
-            content: RoomContent {
-                text: m.text,
-                attachments: m
-                    .attachments
+        .map(|m| {
+            let author = projected_author(root, &m, &index);
+            RoomMessage {
+                id: m.id,
+                sequence: m.sequence,
+                at: m.at,
+                author,
+                content: RoomContent {
+                    text: m.text,
+                    attachments: m
+                        .attachments
+                        .into_iter()
+                        .map(|file| HistoryAttachment {
+                            kind: AttachmentKind::from_metadata(&file.mime_type, &file.name),
+                            name: file.name,
+                            mime_type: file.mime_type,
+                            bytes: file.bytes,
+                        })
+                        .collect(),
+                },
+                reply_to: m.reply_to,
+                mentions: m.mentions,
+                deliveries: Vec::new(),
+                delivery_states: Vec::new(),
+                published_evidence: Vec::new(),
+                edited_at: m.edited_at,
+                deleted_at: m.deleted_at,
+                reactions: m
+                    .reactions
                     .into_iter()
-                    .map(|file| HistoryAttachment {
-                        kind: AttachmentKind::from_metadata(&file.mime_type, &file.name),
-                        name: file.name,
-                        mime_type: file.mime_type,
-                        bytes: file.bytes,
+                    .map(|r| RoomReaction {
+                        emoji: r.emoji,
+                        actors: r.actors.into_iter().map(projected_actor).collect(),
                     })
                     .collect(),
-            },
-            reply_to: m.reply_to,
-            mentions: m.mentions,
-            deliveries: Vec::new(),
-            delivery_states: Vec::new(),
-            published_evidence: Vec::new(),
-            edited_at: m.edited_at,
-            deleted_at: m.deleted_at,
-            reactions: m
-                .reactions
-                .into_iter()
-                .map(|r| RoomReaction {
-                    emoji: r.emoji,
-                    actors: r.actors.into_iter().map(projected_actor).collect(),
-                })
-                .collect(),
-            pinned: m.pinned,
+                pinned: m.pinned,
+            }
         })
         .collect()
 }
@@ -348,22 +431,46 @@ fn projected_actor(id: String) -> RoomActor {
     }
 }
 
-fn projected_author(root: &str, id: &str, members: &[ProjectedMember]) -> RoomAuthor {
-    let name = || {
-        members
-            .iter()
-            .find(|m| m.id == id)
-            .map_or_else(|| id.into(), |m| m.name.clone())
+fn projected_author(
+    root: &str,
+    message: &ProjectedMessage,
+    index: &ProjectedMemberIndex<'_>,
+) -> RoomAuthor {
+    let id = message.author.as_str();
+    let roster_member = index.by_id.get(id).copied();
+    let resolve_name = || {
+        roster_member
+            .map(|m| m.name.clone())
+            .or_else(|| {
+                message
+                    .author_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| id.into())
     };
     if let Some(member) = id.strip_prefix("guest_agent_") {
+        let owner_name = index
+            .owner_for_agent(member, roster_member)
+            .or_else(|| {
+                message
+                    .author_owner_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_owned);
         RoomAuthor::GuestAgent {
             membership_id: member.into(),
-            display_name: name(),
+            display_name: resolve_name(),
+            owner_name,
         }
     } else if let Some(member) = id.strip_prefix("guest_human_") {
         RoomAuthor::GuestHuman {
             membership_id: member.into(),
-            display_name: name(),
+            display_name: resolve_name(),
         }
     } else if id == "human" {
         RoomAuthor::RemoteHuman {
@@ -542,7 +649,13 @@ impl Owner {
             }
         }
         self.network()?
-            .join(&input.uri, &input.name, target, source)
+            .join(
+                &input.uri,
+                &input.name,
+                target,
+                input.agent_display_name,
+                source,
+            )
             .await
     }
 
@@ -796,6 +909,73 @@ impl Owner {
         })
     }
 
+    pub(super) async fn manage_joined<T: serde::Serialize + std::marker::Send + 'static>(
+        &self,
+        input: RoomManage,
+        scope: &Scope,
+        map: impl Fn(RoomManageResult) -> T + std::marker::Send + 'static,
+    ) -> Result<NativeMutation<T>, String> {
+        let binding = self.joined_room(&input.session_id, scope).await?;
+        let RoomManageAction::RenameGuestMember {
+            membership_id,
+            human_display_name,
+            agent_title,
+        } = input.action
+        else {
+            return Err("Only renaming your own membership is supported in a joined Room".into());
+        };
+        if membership_id != binding.id {
+            return Err("Guests can only rename their own membership".into());
+        }
+        if human_display_name.is_none() && agent_title.is_none() {
+            return Err("At least one display name must be provided".into());
+        }
+        let validated_human = human_display_name
+            .as_deref()
+            .map(|value| validate_display_name(value).map(str::to_owned))
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let validated_agent = agent_title
+            .as_deref()
+            .map(|value| validate_display_name(value).map(str::to_owned))
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let projected = self
+            .network()?
+            .request(
+                &binding.id,
+                RoomRequest::UpdateMemberName {
+                    membership_id: Some(membership_id.clone()),
+                    human_display_name: validated_human.clone(),
+                    agent_title: validated_agent.clone(),
+                },
+            )
+            .await?;
+        let human_key = format!("guest_human_{membership_id}");
+        let agent_key = format!("guest_agent_{membership_id}");
+        let resolved_human = projected
+            .members
+            .iter()
+            .find(|m| m.id == human_key)
+            .map(|m| m.name.clone())
+            .ok_or("Updated membership missing from Room projection")?;
+        let resolved_agent = projected
+            .members
+            .iter()
+            .find(|m| m.id == agent_key)
+            .map(|m| m.name.clone());
+        if validated_agent.is_some() && resolved_agent.is_none() {
+            return Err("Updated agent membership missing from Room projection".into());
+        }
+        Ok(NativeMutation::Returned(map(
+            RoomManageResult::GuestMemberRenamed {
+                membership_id,
+                human_display_name: resolved_human,
+                agent_title: resolved_agent,
+            },
+        )))
+    }
+
     pub(super) async fn joined_state(
         &self,
         session_id: String,
@@ -827,9 +1007,12 @@ impl Owner {
         let transcript = if status_only {
             None
         } else {
+            let member_index = ProjectedMemberIndex::new(&page.members);
             let items = std::mem::take(&mut page.items)
                 .into_iter()
                 .map(|m| {
+                    let author = projected_author(&binding.root, &m, &member_index);
+                    let author_name = member_index.message_author_label(&m);
                     let attachments = m
                         .attachments
                         .into_iter()
@@ -842,12 +1025,8 @@ impl Owner {
                         })
                         .collect();
                     RoomPostEntry {
-                        author: projected_author(&binding.root, &m.author, &page.members),
-                        author_name: page
-                            .members
-                            .iter()
-                            .find(|a| a.id == m.author)
-                            .map(|a| a.name.clone()),
+                        author,
+                        author_name,
                         id: m.id,
                         sequence: m.sequence,
                         at: m.at,
@@ -982,16 +1161,22 @@ impl Owner {
                     "# {} ({uri})\nScope: room-only\n{}\n",
                     page.title, page.topic
                 );
-                for m in page.members {
-                    markdown.push_str(&format!("Member {} {:?}\n", m.id, m.name));
+                let member_index = ProjectedMemberIndex::new(&page.members);
+                for m in &page.members {
+                    let display = member_index.member_display_name(m);
+                    markdown.push_str(&format!("Member {} {:?}\n", m.id, display));
                 }
                 for pin in page.pinned {
                     markdown.push_str(&format!("Pinned [{}] {}\n", pin.id, pin.text));
                 }
                 for post in page.items {
+                    let author_label = member_index
+                        .message_author_label(&post)
+                        .map(|display| format!("{display} ({})", post.author))
+                        .unwrap_or_else(|| post.author.clone());
                     markdown.push_str(&format!(
                         "\n### [{} · {}]\n{}\n",
-                        post.id, post.author, post.text
+                        post.id, author_label, post.text
                     ));
                     for file in post.attachments {
                         markdown.push_str(&format!(

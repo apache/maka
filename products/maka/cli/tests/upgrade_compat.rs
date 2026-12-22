@@ -165,7 +165,14 @@ async fn seed_pairing_invite(settings: &ConfigurationStore) {
         .unwrap();
 }
 
-async fn continue_room_invite(root: &Path, room: &str, seed: bool, redeem: bool, seed_wake: bool) {
+async fn continue_room_invite(
+    root: &Path,
+    room: &str,
+    seed: bool,
+    redeem: bool,
+    seed_wake: bool,
+    expected_guest_wake_run_id: Option<&str>,
+) -> Option<String> {
     use maka_agent_state::room::{
         RoomStore,
         guest::{BeginJoin, Deny, Home},
@@ -173,7 +180,7 @@ async fn continue_room_invite(root: &Path, room: &str, seed: bool, redeem: bool,
     };
     let db = root.join("runtime-rust.sqlite");
     let session = room.to_owned();
-    let owner = tokio::task::spawn_blocking(move || {
+    let owner: maka_agent_facts::durable::RunOwner = tokio::task::spawn_blocking(move || {
         let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let owner: String = conn
             .query_row(
@@ -193,14 +200,24 @@ async fn continue_room_invite(root: &Path, room: &str, seed: bool, redeem: bool,
     .await
     .unwrap();
     let data = store.data_writer().unwrap();
-    let rooms = RoomStore::new(data.clone(), owner);
+    let rooms = RoomStore::new(data.clone(), owner.clone());
     use maka_agent_facts::{
-        durable::{Terminal, UnixMillis},
+        durable::{
+            BackendSpec, Budget, Fact, RunId, RunOrigin, RunSpec, SCHEMA_VERSION, Terminal,
+            Trigger, UnixMillis,
+        },
+        execution::{CollaborationMode, ModelBinding},
+        input::{DeliveredMessage, MessageInput, RunInput},
+        language::Language,
+        message::{MessageDisposition, MessageOrigin, Placement, RootSourceMessage},
         room::{RoomAuthor, RoomDeliveryState},
     };
-    use maka_agent_state::room::{
-        Post,
-        invite::{AgentHint, MemberEvent},
+    use maka_agent_state::{
+        Admission, Change, ContentBlob, DriverDomain, Store,
+        room::{
+            Post,
+            invite::{AgentHint, MemberEvent},
+        },
     };
     let wake_id = "compat-room-wake";
     let peer = "compat-agent";
@@ -235,6 +252,169 @@ async fn continue_room_invite(root: &Path, room: &str, seed: bool, redeem: bool,
         .await
         .unwrap();
     let membership = rooms.membership(peer, &member).await.unwrap();
+    let guest_post_id = "compat-guest-agent-post";
+    let guest_wake_session = "compat-guest-wake-target";
+    let guest_wake_turn = "compat-guest-wake-turn";
+    let seed_guest_agent_wake = || async {
+        let (_, guest_author, _, _) = rooms
+            .guest_post(
+                peer.into(),
+                member.clone(),
+                true,
+                "Compat guest agent wake".into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            &guest_author,
+            RoomAuthor::GuestAgent {
+                display_name,
+                owner_name: Some(owner_name),
+                ..
+            } if display_name == "Worker" && owner_name == "Ada"
+        ));
+        let guest_post = Post {
+            session: room.into(),
+            id: guest_post_id.into(),
+            at: UnixMillis(1001),
+            author: guest_author.clone(),
+            content: "Compat guest agent wake".into(),
+            reply_to: None,
+            mentions: vec![],
+            deliveries: vec![],
+            published_evidence: vec![],
+        };
+        let first = data
+            .write(rooms.post_statement(guest_post.clone()))
+            .await
+            .unwrap();
+        let dup = data.write(rooms.post_statement(guest_post)).await.unwrap();
+        assert_eq!(dup.sequence, first.sequence);
+
+        store
+            .create_session(
+                guest_wake_session,
+                guest_wake_session,
+                &json!({"title": "Compat Guest Wake Target", "labels": [], "pinned": false}),
+                1001,
+            )
+            .await
+            .unwrap();
+        let agent_store =
+            Store::new(data.clone(), DriverDomain::new(data.clone()).unwrap()).unwrap();
+        let input_text = MessageInput::from("Compat guest agent wake".to_string());
+        let source_msg = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: guest_post_id.into(),
+                submitted_content_digest: input_text.content_digest().unwrap(),
+                content: input_text.clone(),
+                origin: Some(MessageOrigin::Room {
+                    root_id: None,
+                    session_id: room.into(),
+                    message_id: guest_post_id.into(),
+                    author: guest_author,
+                    reply_to: None,
+                    mentions: vec![],
+                    hop_count: Some(0),
+                }),
+            },
+            unprepared_content: input_text,
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let empty = ContentBlob::json(&json!({})).unwrap();
+        let input_blob = ContentBlob::json(&RunInput::Message {
+            content: source_msg.message.content.clone(),
+            request_fingerprint: None,
+            source_messages: vec![source_msg],
+        })
+        .unwrap();
+        let blob_ref = empty.reference().clone();
+        let spec = RunSpec {
+            schema_version: SCHEMA_VERSION,
+            session_id: guest_wake_session.into(),
+            owner: owner.clone(),
+            turn_id: guest_wake_turn.into(),
+            origin: RunOrigin::Local,
+            trigger: Trigger::Message {
+                message_id: guest_post_id.into(),
+            },
+            workspace: "/tmp".into(),
+            permission_basis: maka_sandbox::workspace::PermissionBasis {
+                boundary_revision: 1,
+                binding: maka_sandbox::workspace::BindingStamp {
+                    id: Uuid::new_v4(),
+                    permission_epoch: 1,
+                },
+            },
+            permission_ceiling: maka_sandbox::Permissions {
+                sandbox: maka_sandbox::Sandbox::Disabled,
+                approval: maka_sandbox::Approval::Never,
+            },
+            host_capabilities: Default::default(),
+            network_approval_ceiling: None,
+            filesystem_approval_ceiling: None,
+            backend: BackendSpec::Model {
+                binding: ModelBinding {
+                    host_root_id: None,
+                    connection_id: "compat-conn".into(),
+                    connection_slug: "compat".into(),
+                    model: "compat".into(),
+                },
+                descriptor: blob_ref.clone(),
+            },
+            collaboration: CollaborationMode::Agent,
+            language: Language::EN,
+            tool_discovery: false,
+            allowed_tools: None,
+            mcp_revision: None,
+            compaction_prompt: None,
+            memory_projection: None,
+            memory_admission: Default::default(),
+            automatic_memory_epoch: None,
+            system_prompt: blob_ref.clone(),
+            tool_selection: blob_ref,
+            input: input_blob.reference().clone(),
+            budget: Budget {
+                tokens: None,
+                retries: 1,
+                deadline: None,
+            },
+            budget_basis: None,
+        };
+        let run = RunId::new();
+        let head = agent_store
+            .admit(Admission::with_identity(
+                run,
+                spec,
+                UnixMillis(1001),
+                vec![input_blob, empty],
+            ))
+            .await
+            .unwrap()
+            .head;
+        let claim = agent_store.claim(run).await.unwrap();
+        agent_store
+            .append(
+                &claim,
+                head,
+                vec![Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis(1002),
+                )],
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        run
+    };
+    let mut seeded_guest_wake_run: Option<RunId> = None;
     if seed_wake {
         let (title, _) = membership.pending(&data).await.unwrap().unwrap();
         membership.ack(&data, title).await.unwrap();
@@ -251,6 +431,9 @@ async fn continue_room_invite(root: &Path, room: &str, seed: bool, redeem: bool,
         }))
         .await
         .unwrap();
+        if expected_guest_wake_run_id.is_none() {
+            seeded_guest_wake_run = Some(seed_guest_agent_wake().await);
+        }
     }
     if redeem {
         let (event, MemberEvent::Wake { op_id, .. }) =
@@ -267,6 +450,66 @@ async fn continue_room_invite(root: &Path, room: &str, seed: bool, redeem: bool,
         assert!(matches!(
             post.delivery_states.as_slice(),
             [RoomDeliveryState::Silent { .. }]
+        ));
+        let wake_run = match expected_guest_wake_run_id {
+            Some(run_id) => RunId::try_from(
+                Uuid::parse_str(run_id).expect("manifest roomGuestWakeRunId must be a valid UUID"),
+            )
+            .expect("manifest roomGuestWakeRunId must not be nil"),
+            None => match seeded_guest_wake_run {
+                Some(run) => run,
+                None => seed_guest_agent_wake().await,
+            },
+        };
+        let guest_post = rooms
+            .get(room, guest_post_id)
+            .await
+            .unwrap()
+            .expect("guest agent post must exist");
+        assert!(matches!(
+            &guest_post.author,
+            RoomAuthor::GuestAgent {
+                display_name,
+                owner_name: Some(owner_name),
+                ..
+            } if display_name == "Worker" && owner_name == "Ada"
+        ));
+        let agent_store =
+            Store::new(data.clone(), DriverDomain::new(data.clone()).unwrap()).unwrap();
+        assert_eq!(
+            agent_store
+                .latest_run(guest_wake_session.into())
+                .await
+                .unwrap(),
+            Some(wake_run),
+            "persisted GuestAgent wake run must exist and match expected run id",
+        );
+        let wake_view = agent_store.frontier(wake_run).await.unwrap();
+        let wake_bytes = agent_store
+            .content(wake_run, wake_view.spec.input)
+            .await
+            .unwrap();
+        let wake_input: RunInput = serde_json::from_slice(&wake_bytes).unwrap();
+        let persisted_origin = match wake_input {
+            RunInput::Message {
+                source_messages, ..
+            } => source_messages
+                .into_iter()
+                .next()
+                .and_then(|msg| msg.message.origin),
+            _ => None,
+        }
+        .expect("persisted GuestAgent wake MessageOrigin must round-trip");
+        assert!(matches!(
+            persisted_origin,
+            MessageOrigin::Room {
+                author: RoomAuthor::GuestAgent {
+                    display_name,
+                    owner_name: Some(owner_name),
+                    ..
+                },
+                ..
+            } if display_name == "Worker" && owner_name == "Ada"
         ));
     }
     let id = "compat-room-invite";
@@ -332,6 +575,7 @@ async fn continue_room_invite(root: &Path, room: &str, seed: bool, redeem: bool,
         );
     }
     store.close().await.unwrap();
+    seeded_guest_wake_run.map(|run| run.to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -360,6 +604,8 @@ struct CapsuleManifest {
     room_pre_message: String,
     #[serde(default)]
     room_pre_remote_op: Option<String>,
+    #[serde(default)]
+    room_guest_wake_run_id: Option<String>,
     preset_id: String,
     memory_id: String,
     memory_body: String,
@@ -3305,9 +3551,11 @@ async fn produce_capsule(
         settings.close().await.unwrap();
         let maka_server = Some(maka_server_compat::produce(bin, capsule_dir, &dirs).await);
         let migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
-        if migrations["runtime-rust.sqlite"].contains(&102) {
-            continue_room_invite(&dirs.root,&room_id,true,false,true).await;
-        }
+        let room_guest_wake_run_id = if migrations["runtime-rust.sqlite"].contains(&102) {
+            continue_room_invite(&dirs.root, &room_id, true, false, true, None).await
+        } else {
+            None
+        };
         CapsuleManifest {
             format_version: 1,
             base_dir: canonical_base.to_string_lossy().into_owned(),
@@ -3325,6 +3573,7 @@ async fn produce_capsule(
             room_id,
             room_pre_message,
             room_pre_remote_op: Some(room_pre_remote_op),
+            room_guest_wake_run_id,
             preset_id,
             memory_id,
             memory_body,
@@ -5907,8 +6156,14 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&103));
         let versions = &manifest.migrations["runtime-rust.sqlite"];
         continue_room_invite(
-            &dirs.root, &manifest.room_id, !versions.contains(&102), true, !versions.contains(&103)
-        ).await;
+            &dirs.root,
+            &manifest.room_id,
+            !versions.contains(&102),
+            true,
+            !versions.contains(&103),
+            manifest.room_guest_wake_run_id.as_deref(),
+        )
+        .await;
         assert!(
             upgraded_migrations["runtime-rust.sqlite"].contains(&107),
             "cold startup must install Recall tool stage intervals",

@@ -597,6 +597,8 @@ pub enum SessionManageAction {
     JoinRoom {
         uri: String,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_display_name: Option<String>,
     },
     Update {
         #[serde(default)]

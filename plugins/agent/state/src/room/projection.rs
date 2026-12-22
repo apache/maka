@@ -63,6 +63,14 @@ pub enum RoomRequest {
         message_id: String,
         attachment_id: String,
     },
+    UpdateMemberName {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        membership_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        human_display_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_title: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -83,6 +91,8 @@ pub struct RoomProjection {
 pub struct ProjectedMember {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -92,6 +102,10 @@ pub struct ProjectedMessage {
     pub sequence: u64,
     pub at: u64,
     pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_owner_name: Option<String>,
     pub text: String,
     pub reply_to: Option<String>,
     pub edited_at: Option<u64>,
@@ -164,6 +178,7 @@ impl RoomStore {
                     RoomAuthor::GuestAgent {
                         membership_id: id,
                         display_name: m.agent.ok_or(StoreError::SessionNotFound)?,
+                        owner_name: super::invite::non_empty_name(&m.name),
                     }
                 } else {
                     RoomAuthor::GuestHuman {
@@ -196,7 +211,8 @@ impl RoomStore {
             RoomRequest::Post { .. }
             | RoomRequest::React { .. }
             | RoomRequest::Edit { .. }
-            | RoomRequest::Delete { .. } => self.data.write(project).await,
+            | RoomRequest::Delete { .. }
+            | RoomRequest::UpdateMemberName { .. } => self.data.write(project).await,
         }
     }
 }
@@ -277,6 +293,37 @@ impl Statement for Project {
         let owner = serde_json::to_string(&self.store.owner)?;
         let member = super::invite::authorize(db, &owner, &self.peer, &self.membership)?;
         let room = &member.room;
+        if let RoomRequest::UpdateMemberName {
+            membership_id,
+            human_display_name,
+            agent_title,
+        } = &self.request
+        {
+            if let Some(target) = membership_id
+                && target != &self.membership
+            {
+                return Err(invalid("Guests can only rename their own membership"));
+            }
+            let (_, changed) = super::invite::rename_guest_membership_tx(
+                db,
+                &owner,
+                room,
+                &self.membership,
+                human_display_name.as_deref(),
+                agent_title.as_deref(),
+            )?;
+            let members = roster(db, &owner, room)?;
+            let view = RoomProjection::load(db, &owner, room, member.title, members)?;
+            return Ok(Prepared {
+                value: view,
+                changed,
+                notification: if changed {
+                    Notification::METADATA.with_sessions(Some(room.clone()))
+                } else {
+                    Notification::NONE
+                },
+            });
+        }
         let members = roster(db, &owner, room)?;
         let at = crate::sql::now()?;
         let actor = RoomActor::GuestHuman {
@@ -414,26 +461,45 @@ fn attachment_key<'a>(room: &str, file: &'a AttachmentRef) -> Option<&'a str> {
 }
 
 fn project_message(room: &str, message: RoomMessage) -> ProjectedMessage {
-    let author = match message.author {
-        RoomAuthor::Human => actor_id(room, RoomActor::Human),
-        RoomAuthor::RemoteHuman { root_id } => participant_id("human", room, &root_id),
-        RoomAuthor::Session { execution } => agent_id(room, &execution.session_id),
+    let (author, author_name, author_owner_name) = match message.author {
+        RoomAuthor::Human => (actor_id(room, RoomActor::Human), None, None),
+        RoomAuthor::RemoteHuman { root_id } => {
+            (participant_id("human", room, &root_id), None, None)
+        }
+        RoomAuthor::Session { execution } => (agent_id(room, &execution.session_id), None, None),
         RoomAuthor::Remote {
             root_id,
             session_id,
-        } => agent_id(room, &format!("maka://root/{root_id}/session/{session_id}")),
-        RoomAuthor::GuestHuman { membership_id, .. } => {
-            actor_id(room, RoomActor::GuestHuman { membership_id })
-        }
-        RoomAuthor::GuestAgent { membership_id, .. } => {
-            actor_id(room, RoomActor::GuestAgent { membership_id })
-        }
+        } => (
+            agent_id(room, &format!("maka://root/{root_id}/session/{session_id}")),
+            None,
+            None,
+        ),
+        RoomAuthor::GuestHuman {
+            membership_id,
+            display_name,
+        } => (
+            actor_id(room, RoomActor::GuestHuman { membership_id }),
+            Some(display_name),
+            None,
+        ),
+        RoomAuthor::GuestAgent {
+            membership_id,
+            display_name,
+            owner_name,
+        } => (
+            actor_id(room, RoomActor::GuestAgent { membership_id }),
+            Some(display_name),
+            owner_name,
+        ),
     };
     let mut item = ProjectedMessage {
         id: message.id,
         sequence: message.sequence,
         at: message.at,
         author,
+        author_name,
+        author_owner_name,
         text: String::new(),
         reply_to: message.reply_to,
         edited_at: message.edited_at,
@@ -512,12 +578,22 @@ fn member_id(room: &str, address: &str) -> String {
     }
 }
 
+pub(super) struct RosterEntry {
+    pub(super) address: String,
+    pub(super) name: String,
+    pub(super) owner_name: Option<String>,
+}
+
 pub(super) fn roster(
     db: &Connection,
     owner: &str,
     room: &str,
-) -> Result<Vec<(String, String)>, StoreError> {
-    let mut members = vec![("human".into(), "Human".into())];
+) -> Result<Vec<RosterEntry>, StoreError> {
+    let mut members = vec![RosterEntry {
+        address: "human".into(),
+        name: "Human".into(),
+        owner_name: None,
+    }];
     let mut agents = db.prepare_cached(
         "SELECT m.member_session, s.configuration->>'title'
          FROM agent_room_members m JOIN session_control s ON s.id=m.member_session
@@ -531,7 +607,11 @@ pub(super) fn roster(
     )?;
     let mut rows = agents.query(params![owner, room])?;
     while let Some(row) = rows.next()? {
-        members.push((row.get(0)?, row.get(1)?));
+        members.push(RosterEntry {
+            address: row.get(0)?,
+            name: row.get(1)?,
+            owner_name: None,
+        });
     }
     let mut guests = db.prepare_cached(
         "SELECT membership_id,human_display_name,agent_title FROM agent_room_memberships
@@ -540,9 +620,19 @@ pub(super) fn roster(
     let mut rows = guests.query(params![owner, room])?;
     while let Some(row) = rows.next()? {
         let membership_id: String = row.get(0)?;
-        members.push((format!("guest_human_{membership_id}"), row.get(1)?));
+        let human_name: String = row.get(1)?;
+        let owner_name = super::invite::non_empty_name(&human_name);
+        members.push(RosterEntry {
+            address: format!("guest_human_{membership_id}"),
+            name: human_name,
+            owner_name: None,
+        });
         if let Some(name) = row.get(2)? {
-            members.push((format!("guest_agent_{membership_id}"), name));
+            members.push(RosterEntry {
+                address: format!("guest_agent_{membership_id}"),
+                name,
+                owner_name,
+            });
         }
     }
     Ok(members)
@@ -554,13 +644,14 @@ impl RoomProjection {
         owner: &str,
         room: &str,
         title: String,
-        members: Vec<(String, String)>,
+        members: Vec<RosterEntry>,
     ) -> Result<Self, StoreError> {
         let members = members
             .into_iter()
-            .map(|(address, name)| ProjectedMember {
-                id: member_id(room, &address),
-                name,
+            .map(|entry| ProjectedMember {
+                id: member_id(room, &entry.address),
+                name: entry.name,
+                owner_name: entry.owner_name,
             })
             .collect();
         const MAX_PINNED_MESSAGES: u32 = 32;
@@ -598,7 +689,7 @@ impl RoomProjection {
 
 fn normalize_mentions(
     room: &str,
-    members: &[(String, String)],
+    members: &[RosterEntry],
     text: &str,
     mentions: &[String],
 ) -> Result<Vec<String>, StoreError> {
@@ -617,9 +708,9 @@ fn normalize_mentions(
         return Ok(Vec::new());
     }
     let mut aliases = HashMap::new();
-    for (address, _) in members {
-        aliases.insert(member_id(room, address), address.as_str());
-        aliases.insert(address.clone(), address.as_str());
+    for entry in members {
+        aliases.insert(member_id(room, &entry.address), entry.address.as_str());
+        aliases.insert(entry.address.clone(), entry.address.as_str());
     }
     let mut seen = HashSet::new();
     let mut normalized = Vec::new();

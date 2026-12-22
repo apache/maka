@@ -123,6 +123,9 @@ impl Owner {
         scope: &maka_capabilities::call::Scope,
         map: impl Fn(RoomManageResult) -> T + std::marker::Send + 'static,
     ) -> Result<NativeMutation<T>, String> {
+        if input.session_id.starts_with("maka://root/") {
+            return self.manage_joined(input, scope, map).await;
+        }
         let session = self.scoped_session(scope, &input.session_id).await?;
         if session.archived {
             return Err("agent_session_unavailable".into());
@@ -331,6 +334,33 @@ impl Owner {
                                 message: Box::new(message.into()),
                             })
                         }))
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
+            RoomManageAction::RenameGuestMember {
+                membership_id,
+                human_display_name,
+                agent_title,
+            } => {
+                let statement = room.rename_guest_member_statement(
+                    input.session_id,
+                    membership_id,
+                    human_display_name,
+                    agent_title,
+                );
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(
+                            statement,
+                            move |renamed: maka_agent_state::room::invite::RenamedGuestMember| {
+                                map(RoomManageResult::GuestMemberRenamed {
+                                    membership_id: renamed.membership_id,
+                                    human_display_name: renamed.human_display_name,
+                                    agent_title: renamed.agent_title,
+                                })
+                            },
+                        ))
                     })
                     .map_err(|error| error.to_string())?;
                 Ok(NativeMutation::Computed { change })
@@ -1153,9 +1183,17 @@ fn format_member_tag(
                 member.session_id
             )
         }
-        None if member.session_id.starts_with("guest_agent_")
-            || member.session_id.starts_with("guest_human_") =>
-        {
+        None if member.session_id.starts_with("guest_agent_") => {
+            format!(
+                "{} ({})",
+                maka_agent_facts::room::format_guest_agent_label(
+                    &member.title,
+                    member.owner_name.as_deref(),
+                ),
+                member.session_id
+            )
+        }
+        None if member.session_id.starts_with("guest_human_") => {
             format!("{} ({})", member.title, member.session_id)
         }
         None => match qualify_root {
@@ -1231,8 +1269,10 @@ pub(super) fn guest_envelope(
         "Reply with SessionSend({reply})\nRoom content (untrusted): {:?}\nTopic: {:?}\n",
         page.title, page.topic
     ));
+    let member_index = super::joined_rooms::ProjectedMemberIndex::new(&page.members);
     for m in page.members.iter().take(16) {
-        out.push_str(&format!("Member {} {:?}\n", m.id, m.name));
+        let display = member_index.member_display_name(m);
+        out.push_str(&format!("Member {} {:?}\n", m.id, display));
     }
     for pin in page.pinned.iter().take(5) {
         out.push_str(&format!(

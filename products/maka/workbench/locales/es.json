@@ -38,6 +38,7 @@
   "Access denied.": "Acceso denegado.",
   "ACP agent": "Agente ACP",
   "Active calls: {count}": "Llamadas activas: {count}",
+  "Agent display name": "Nombre visible del agente",
   "Allow access to this computer": "Permitir acceso a este equipo",
   "Allow access to this computer for {device}": "Permitir que {device} acceda a este equipo",
   "API key": "Clave API",

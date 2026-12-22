@@ -13339,6 +13339,9 @@ export const contracts: {
                       displayName: {
                         type: 'string',
                       },
+                      ownerName: {
+                        type: ['string', 'null'],
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
@@ -21393,6 +21396,9 @@ export const contracts: {
                       displayName: {
                         type: 'string',
                       },
+                      ownerName: {
+                        type: ['string', 'null'],
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
@@ -21803,6 +21809,9 @@ export const contracts: {
                   },
                   title: {
                     type: 'string',
+                  },
+                  ownerName: {
+                    type: ['string', 'null'],
                   },
                   roleName: {
                     type: ['string', 'null'],
@@ -24962,6 +24971,9 @@ export const contracts: {
                       },
                       displayName: {
                         type: 'string',
+                      },
+                      ownerName: {
+                        type: ['string', 'null'],
                       },
                     },
                     additionalProperties: false,
@@ -29709,6 +29721,9 @@ export const contracts: {
               sessionId: {
                 type: ['string', 'null'],
               },
+              agentDisplayName: {
+                type: ['string', 'null'],
+              },
             },
             additionalProperties: false,
             required: ['uri', 'name'],
@@ -32713,6 +32728,9 @@ export const contracts: {
                       displayName: {
                         type: 'string',
                       },
+                      ownerName: {
+                        type: ['string', 'null'],
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
@@ -33123,6 +33141,9 @@ export const contracts: {
                   },
                   title: {
                     type: 'string',
+                  },
+                  ownerName: {
+                    type: ['string', 'null'],
                   },
                   roleName: {
                     type: ['string', 'null'],
@@ -35285,6 +35306,9 @@ export const contracts: {
                       },
                       displayName: {
                         type: 'string',
+                      },
+                      ownerName: {
+                        type: ['string', 'null'],
                       },
                     },
                     additionalProperties: false,
@@ -43767,6 +43791,9 @@ export const contracts: {
                       displayName: {
                         type: 'string',
                       },
+                      ownerName: {
+                        type: ['string', 'null'],
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
@@ -52225,6 +52252,26 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'messageId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'rename_guest_member',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                      humanDisplayName: {
+                        type: ['string', 'null'],
+                      },
+                      agentTitle: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
             },
@@ -52331,6 +52378,26 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['kind', 'message'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'guest_member_renamed',
+                  },
+                  membershipId: {
+                    type: 'string',
+                  },
+                  humanDisplayName: {
+                    type: 'string',
+                  },
+                  agentTitle: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'membershipId', 'humanDisplayName'],
               },
             ],
             $defs: {
@@ -52496,6 +52563,9 @@ export const contracts: {
                       },
                       displayName: {
                         type: 'string',
+                      },
+                      ownerName: {
+                        type: ['string', 'null'],
                       },
                     },
                     additionalProperties: false,
@@ -53493,6 +53563,9 @@ export const contracts: {
                       displayName: {
                         type: 'string',
                       },
+                      ownerName: {
+                        type: ['string', 'null'],
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
@@ -53950,6 +54023,9 @@ export const contracts: {
                   title: {
                     type: 'string',
                   },
+                  ownerName: {
+                    type: ['string', 'null'],
+                  },
                   roleName: {
                     type: ['string', 'null'],
                   },
@@ -54151,6 +54227,9 @@ export const contracts: {
                       },
                       displayName: {
                         type: 'string',
+                      },
+                      ownerName: {
+                        type: ['string', 'null'],
                       },
                     },
                     additionalProperties: false,
@@ -62650,6 +62729,9 @@ export const contracts: {
                       name: {
                         type: 'string',
                       },
+                      agentDisplayName: {
+                        type: ['string', 'null'],
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'uri', 'name'],
@@ -64319,6 +64401,26 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'message'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'guest_member_renamed',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                      humanDisplayName: {
+                        type: 'string',
+                      },
+                      agentTitle: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId', 'humanDisplayName'],
+                  },
                 ],
               },
               AgentRoomMessage: {
@@ -64483,6 +64585,9 @@ export const contracts: {
                       },
                       displayName: {
                         type: 'string',
+                      },
+                      ownerName: {
+                        type: ['string', 'null'],
                       },
                     },
                     additionalProperties: false,
@@ -67058,6 +67163,9 @@ export const contracts: {
                   title: {
                     type: 'string',
                   },
+                  ownerName: {
+                    type: ['string', 'null'],
+                  },
                   roleName: {
                     type: ['string', 'null'],
                   },
@@ -67369,6 +67477,9 @@ export const contracts: {
                       },
                       displayName: {
                         type: 'string',
+                      },
+                      ownerName: {
+                        type: ['string', 'null'],
                       },
                     },
                     additionalProperties: false,
@@ -71670,6 +71781,9 @@ export const contracts: {
                       displayName: {
                         type: 'string',
                       },
+                      ownerName: {
+                        type: ['string', 'null'],
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'displayName'],
@@ -74107,6 +74221,9 @@ export const contracts: {
                       },
                       displayName: {
                         type: 'string',
+                      },
+                      ownerName: {
+                        type: ['string', 'null'],
                       },
                     },
                     additionalProperties: false,
