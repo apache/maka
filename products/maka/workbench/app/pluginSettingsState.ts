@@ -452,11 +452,7 @@ export function createPluginSettings(
   const load = async (keep: InstanceId | null = selected()?.instance ?? null) => {
     if (!visible()) return;
     const reading = ++generation;
-    batch(() => {
-      inventory.set(null);
-      detailFields.set(null);
-      loading.set(true);
-    });
+    loading.set(true);
     try {
       const result = await readManagedInstances(host, () => visible() && reading === generation);
       if (!result || !visible() || reading !== generation) return;
@@ -472,6 +468,7 @@ export function createPluginSettings(
         loading.set(false);
       });
       if (retainedGroup) await readGroupFields(retainedGroup, source);
+      else detailFields.set(null);
     } catch (reason) {
       if (visible() && reading === generation) operations.report(reason);
     } finally {
@@ -1430,11 +1427,9 @@ export function createPluginSettings(
       checkingUpdate.set(null);
       updateFeedback.set(null);
       editor.set(null);
+      inventory.set(null);
+      detailFields.set(null);
       if (visible()) void load();
-      else {
-        inventory.set(null);
-        detailFields.set(null);
-      }
     },
     back,
     returnToRoot() {
