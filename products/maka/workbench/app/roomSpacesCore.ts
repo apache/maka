@@ -21,6 +21,7 @@ import type {
   MediaTrack,
   Microphone,
   SpaceMediaCommand,
+  SpaceGuestToHostMessage,
   RoomLayout as SdkRoomLayout,
   SpaceBinding as SdkSpaceBinding,
 } from '../../../../packages/plugin-sdk/src/index.js';
@@ -271,6 +272,25 @@ export async function installCommunityRoomPlugin(
     packageId: installed.value.package.id,
     spaces: (installed.value.entries?.roomSpaces ?? []).map((s: { id: string }) => s.id),
   };
+}
+
+export type RoomModelShareRequest = Extract<
+  SpaceGuestToHostMessage,
+  { type: 'model_share_request' }
+>;
+
+export function isRoomModelShareRequest(payload: unknown): payload is RoomModelShareRequest {
+  return (payload as { type?: unknown } | null)?.type === 'model_share_request';
+}
+
+export function isLocalSpaceMessage(payload: unknown): boolean {
+  const type = (payload as { type?: unknown } | null)?.type;
+  return (
+    type === 'media_event' ||
+    type === 'media_result' ||
+    type === 'model_share_result' ||
+    type === 'model_share_request'
+  );
 }
 
 export interface MediaPrompt {

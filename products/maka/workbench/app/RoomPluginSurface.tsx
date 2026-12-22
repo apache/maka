@@ -31,9 +31,12 @@ import {
   type WebViewRef,
 } from 'nsh';
 import {
+  encodeHostToWebViewMessage,
   parseWebViewToHostEnvelope,
+  type SpaceModelShareResult,
   type SpaceUiRuntime,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { isRoomModelShareRequest, type RoomModelShareRequest } from './roomSpacesCore';
 import {
   ActionButton,
   Button,
@@ -80,6 +83,7 @@ export interface RoomPluginSurfaceProps {
   onReady?: () => void;
   /** Invoked when the plugin calls `SpaceBridge.postMessage(data)`. */
   onMessage?: (data: unknown) => void;
+  onModelShare?: (request: RoomModelShareRequest) => Promise<SpaceModelShareResult>;
   /** Invoked when the plugin calls `SpaceBridge.postBinary(bytes)`. */
   onBinary?: (bytes: Uint8Array) => void;
   /** Invoked when the plugin fails verification, throws, or trips sandbox limits. */
@@ -94,11 +98,56 @@ export interface RoomPluginSurfaceProps {
   testID?: string;
 }
 
+function captureSurfaceRef<T extends object>(ref: T | ((node: T) => void) | undefined) {
+  let current: T;
+  if (typeof ref === 'object') current = ref;
+  return {
+    ref:
+      typeof ref === 'object'
+        ? ref
+        : (node: T) => {
+            current = node;
+            ref?.(node);
+          },
+    node: () => current,
+  };
+}
+
 /** Host-owned shell around `<PluginSurface>` with an unforgeable system escape
  * and trust capsule rendered as a sibling above the clipped plugin viewport. */
 export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
   const status = signal<PluginSurfaceStatus>('loading');
   const errorMessage = signal<string | null>(null);
+
+  const surface = captureSurfaceRef(props.surfaceRef);
+  const webView = captureSurfaceRef(props.webViewRef);
+  let documentId = 0;
+
+  const handleModelShare = async (payload: RoomModelShareRequest) => {
+    const page = documentId;
+    const web = props.uiRuntime === 'webview' && props.webUrl;
+    const destination = web
+      ? { runtime: 'webview' as const, node: webView.node() }
+      : { runtime: 'nsh' as const, node: surface.node() };
+    const result: SpaceModelShareResult = props.onModelShare
+      ? await props.onModelShare(payload)
+      : {
+          type: 'model_share_result',
+          requestId: payload.requestId,
+          ok: false,
+          error: 'model_sharing_unavailable',
+        };
+    if (destination.runtime === 'nsh') destination.node.postMessage(result);
+    else if (page === documentId) destination.node.postMessage(encodeHostToWebViewMessage(result));
+  };
+
+  const handleMessage = (payload: unknown) => {
+    if (isRoomModelShareRequest(payload)) {
+      if (typeof payload.requestId === 'string') void handleModelShare(payload);
+      return;
+    }
+    props.onMessage?.(payload);
+  };
 
   const handleReady = () => {
     status.set('ready');
@@ -225,12 +274,13 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
         {() =>
           props.uiRuntime === 'webview' && props.webUrl ? (
             <WebView
-              ref={props.webViewRef}
+              ref={webView.ref}
               testID={`room-plugin-webview-${props.spaceId}`}
               src={props.webUrl}
               incognito
               injectedJavaScriptBeforeContentLoaded={props.webBridgeScript}
               onLoadStart={() => {
+                documentId++;
                 status.set('loading');
                 props.onLoadStart?.();
               }}
@@ -240,7 +290,7 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
                 if (parsed.kind === 'ready') {
                   handleReady();
                 } else if (parsed.kind === 'message') {
-                  props.onMessage?.(parsed.payload);
+                  handleMessage(parsed.payload);
                 } else if (parsed.kind === 'binary') {
                   props.onBinary?.(parsed.bytes);
                 }
@@ -252,14 +302,14 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
             />
           ) : (
             <PluginSurface
-              ref={props.surfaceRef}
+              ref={surface.ref}
               mediaScope={props.mediaScope}
               testID={`room-plugin-viewport-${props.spaceId}`}
               source={props.source}
               contentHash={props.contentHash}
               limits={props.limits}
               onReady={handleReady}
-              onMessage={props.onMessage}
+              onMessage={handleMessage}
               onBinary={props.onBinary}
               onError={handleError}
               style={{ flex: 1, width: '100%', height: '100%' }}

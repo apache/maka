@@ -28,7 +28,7 @@ import {
   createSphereMesh,
   createTileGridMesh,
 } from '../src/gpu.ts';
-import { defineSpace } from '../src/space.ts';
+import { createSpaceClient, createSpaceModelShareClient, defineSpace } from '../src/space.ts';
 import {
   SpaceAssetAssembler,
   buildSpaceWebUrl,
@@ -41,9 +41,10 @@ import {
   parseWebViewToHostEnvelope,
 } from '../src/space-webview-bridge.ts';
 
-test('window.SpaceBridge WebView injection delivers FIFO messages, binary frames, and live hostContext', () => {
+function webViewBridge() {
   const sentToHost = [];
   const messageListeners = [];
+  const hideListeners = [];
 
   const sandbox = {
     btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
@@ -60,6 +61,7 @@ test('window.SpaceBridge WebView injection delivers FIFO messages, binary frames
     },
     addEventListener(type, fn) {
       if (type === 'message') messageListeners.push(fn);
+      if (type === 'pagehide') hideListeners.push(fn);
     },
   };
 
@@ -74,6 +76,20 @@ test('window.SpaceBridge WebView injection delivers FIFO messages, binary frames
   vm.runInNewContext(script, sandbox);
 
   const bridge = sandbox.window.SpaceBridge;
+  const dispatchFromHost = (raw) => {
+    for (const fn of messageListeners) fn({ data: raw });
+  };
+  return {
+    bridge,
+    sentToHost,
+    dispatchFromHost,
+    window: sandbox.window,
+    hide: () => hideListeners.forEach((fn) => fn()),
+  };
+}
+
+test('window.SpaceBridge WebView injection delivers FIFO messages, binary frames, and live hostContext', () => {
+  const { bridge, sentToHost, dispatchFromHost } = webViewBridge();
   assert.ok(bridge, 'window.SpaceBridge must be installed');
   assert.equal(Object.isFrozen(bridge), true);
   assert.deepEqual(
@@ -93,9 +109,6 @@ test('window.SpaceBridge WebView injection delivers FIFO messages, binary frames
   assert.deepEqual(parseWebViewToHostEnvelope(sentToHost[0]), { kind: 'ready' });
 
   // Host sends messages and binary frames BEFORE plugin registers listeners -> FIFO buffered.
-  const dispatchFromHost = (raw) => {
-    for (const fn of messageListeners) fn({ data: raw });
-  };
   dispatchFromHost(encodeHostToWebViewMessage({ type: 'snapshot', turn: '1' }));
   dispatchFromHost(encodeHostToWebViewMessage({ type: 'event', kind: 'tick', seq: 2 }));
   dispatchFromHost(encodeHostToWebViewBinary(new Uint8Array([0, 1, 127, 255])));
@@ -391,4 +404,146 @@ test('defineSpace supports uiRuntime webview alongside backwards-compatible nsh 
   });
   assert.equal(webSpace.definition.uiRuntime, 'webview');
   assert.equal(webSpace.definition.uiEntry, 'web/index.html');
+});
+
+test('WebView model share resolves local replies out of order without draining the room inbox', async () => {
+  const { bridge, sentToHost, dispatchFromHost } = webViewBridge();
+  const send = (payload) => dispatchFromHost(encodeHostToWebViewMessage(payload));
+  send({ type: 'snapshot', turn: '7' });
+  const { modelShare } = bridge;
+  const models = [{ connectionId: 'local', modelId: 'fast' }];
+  const pending = [
+    modelShare.listShareableModels(),
+    modelShare.createInvite({ models, tokenLimit: 50_000_000 }),
+    modelShare.updateShareLimit({ shareId: 'A', tokenLimit: 100_000_000 }),
+    modelShare.acceptInvite({ inviteToken: 'maka://model/prize' }),
+    modelShare.revokeShare({ shareId: 'B' }),
+    modelShare.listShares(),
+  ];
+  const requests = sentToHost.slice(1).map((raw) => parseWebViewToHostEnvelope(raw).payload);
+  assert.deepEqual(
+    requests.map((r) => r.command),
+    [
+      { op: 'listShareableModels' },
+      { op: 'createInvite', input: { models, tokenLimit: 50_000_000 } },
+      { op: 'updateShareLimit', input: { shareId: 'A', tokenLimit: 100_000_000 } },
+      { op: 'acceptInvite', input: { inviteToken: 'maka://model/prize' } },
+      { op: 'revokeShare', input: { shareId: 'B' } },
+      { op: 'listShares' },
+    ],
+  );
+  const results = [
+    { connections: [], externalAgents: [] },
+    { inviteToken: 'maka://model/prize' },
+    { tokenLimit: 100_000_000 },
+    { sourceId: 'src' },
+    { revoked: true },
+    { shares: [], sources: [] },
+  ];
+  for (let i = requests.length - 1; i >= 0; i--) {
+    assert.equal(requests[i].type, 'model_share_request');
+    send({
+      type: 'model_share_result',
+      requestId: requests[i].requestId,
+      ok: true,
+      data: results[i],
+    });
+  }
+  assert.deepEqual(structuredClone(await Promise.all(pending)), results);
+  const failed = modelShare.acceptInvite({ inviteToken: 'expired' });
+  const { requestId } = parseWebViewToHostEnvelope(sentToHost.at(-1)).payload;
+  send({ type: 'model_share_result', requestId, ok: false, error: 'ticket expired' });
+  await assert.rejects(failed, /ticket expired/);
+  const inbox = [];
+  bridge.onMessage((message) => inbox.push({ ...message }));
+  assert.deepEqual(inbox, [{ type: 'snapshot', turn: '7' }]);
+});
+
+test('model share clients reject unsafe limits before the JSON bridge can turn them into null', async () => {
+  const { bridge, sentToHost } = webViewBridge();
+  const space = createSpaceClient(bridge);
+  const standalone = createSpaceModelShareClient(bridge);
+  for (const client of [space.modelShare, standalone, bridge.modelShare]) {
+    for (const key of ['tokenLimit', 'expiresAtMs']) {
+      for (const value of [NaN, Infinity, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '123']) {
+        const error = { message: `${key} must be positive` };
+        await assert.rejects(
+          client.createInvite({ scopes: { models: { mode: 'all' } }, [key]: value }),
+          error,
+        );
+        await assert.rejects(client.updateShareLimit({ shareId: 'p', [key]: value }), error);
+      }
+    }
+  }
+  assert.throws(
+    () =>
+      bridge.send({
+        type: 'model_share_request',
+        requestId: 'raw',
+        command: { op: 'createInvite', input: { tokenLimit: NaN } },
+      }),
+    /tokenLimit must be positive/,
+  );
+  assert.deepEqual(sentToHost.map(parseWebViewToHostEnvelope), [{ kind: 'ready' }]);
+  space.dispose();
+  standalone.dispose();
+});
+
+test('standalone share client leaves early snapshots, context and binary frames for their first listeners', async () => {
+  const { bridge, sentToHost, dispatchFromHost } = webViewBridge();
+  const snapshot = { type: 'snapshot', turn: 'first' };
+  const context = { type: 'host_context', locale: 'zh-CN' };
+  dispatchFromHost(encodeHostToWebViewMessage(snapshot));
+  dispatchFromHost(encodeHostToWebViewMessage(context));
+  dispatchFromHost(encodeHostToWebViewBinary(new Uint8Array([9, 8, 7])));
+  const standalone = createSpaceModelShareClient(bridge);
+  const messages = [];
+  const binaries = [];
+  bridge.onMessage((message) => messages.push({ ...message }));
+  bridge.onBinary((bytes) => binaries.push([...bytes]));
+  assert.deepEqual(messages, [snapshot, context]);
+  assert.deepEqual(binaries, [[9, 8, 7]]);
+  const pending = standalone.listShares();
+  const { requestId } = parseWebViewToHostEnvelope(sentToHost.at(-1)).payload;
+  dispatchFromHost(
+    encodeHostToWebViewMessage({
+      type: 'model_share_result',
+      requestId,
+      ok: true,
+      data: { shares: [], sources: [] },
+    }),
+  );
+  assert.deepEqual(structuredClone(await pending), { shares: [], sources: [] });
+  standalone.dispose();
+});
+
+test('WebView rejects requests without a transport and cancels outstanding calls on pagehide', async () => {
+  const { bridge, window, sentToHost, dispatchFromHost, hide } = webViewBridge();
+  const nsh = window.nsh;
+  delete window.nsh;
+  await assert.rejects(bridge.modelShare.listShares(), /model_sharing_unavailable/);
+  window.webkit = { messageHandlers: { nsh } };
+  const sdk = createSpaceModelShareClient(bridge);
+  const sdkRequest = sdk.listShares();
+  const a = bridge.modelShare.listShares();
+  const b = bridge.modelShare.updateShareLimit({ shareId: 'p', tokenLimit: null });
+  const { requestId, command } = parseWebViewToHostEnvelope(sentToHost.at(-1)).payload;
+  assert.deepEqual(command.input, { shareId: 'p', tokenLimit: null });
+  hide();
+  await Promise.all(
+    [a, b, sdkRequest].map((promise) => assert.rejects(promise, /model_sharing_unavailable/)),
+  );
+  sdk.dispose();
+  dispatchFromHost(
+    encodeHostToWebViewMessage({
+      type: 'model_share_result',
+      requestId,
+      ok: true,
+      data: { inviteToken: 'late' },
+    }),
+  );
+  const messages = [];
+  bridge.onMessage((message) => messages.push(message.type));
+  dispatchFromHost(encodeHostToWebViewMessage({ type: 'snapshot' }));
+  assert.deepEqual(messages, ['snapshot']);
 });

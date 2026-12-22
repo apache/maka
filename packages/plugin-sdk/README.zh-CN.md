@@ -71,6 +71,14 @@ function Camera({ track }: { track: VideoTrack }) {
 
 如果该 Space 已经发布到 Edge，Home 会自动转发活跃轨道。Edge 路由和只读观众的接入由原生宿主管理，插件无需处理授权令牌、媒体包或设备缓冲区。
 
+## 房间模型分享
+
+Workbench 挂载的房间插件可直接使用 `createSpaceClient().modelShare`、`createSpaceModelShareClient()` 或 WebView 的 `window.SpaceBridge.modelShare`。无需声明 capability，也不会逐次弹窗。用户可以在「设置 → 模型分享」里查看和撤销。关闭房间界面时记得对 SDK 客户端调用 `dispose()`。
+
+`listShareableModels()` 返回连接、模型和已启用的外部代理。调用 `createInvite` 时可传入 `models: [{ connectionId, modelId }]`，或用 `scopes` 指定 Settings 的分享范围。只有创建时会拿到一次性 `inviteToken`。把它私下交给领取者调用 `acceptInvite({ inviteToken })`，别写进公共房间状态或日志。
+
+`updateShareLimit({ shareId, tokenLimit, expiresAtMs })` 设置 Token 总上限和授权到期时间（Unix 毫秒）。省略字段保留原值，传 `null` 解除对应限制。`listShares()` 查询本地发出和收到的分享及用量。`revokeShare({ shareId })` 可以撤销待领取或使用中的分享。
+
 ## 重新生成契约
 
 修改 Rust 端协议结构后，无需编译 V8 或完整 CLI，直接通过 [`maka-schema`](../../tools/schema/Cargo.toml) 更新并校验 SDK：

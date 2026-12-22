@@ -27,7 +27,11 @@ import { Canvas, Text, View, mount, signal } from 'nsh';
 
 const pot = signal(100);
 SpaceBridge.onMessage((msg) => {
+  if (msg && msg.type === 'model_share_result' && msg.requestId === 'missing' && !msg.ok) {
+    SpaceBridge.postMessage({ type: 'shareError', error: msg.error });
+  }
   if (msg && msg.type === 'bet') {
+    SpaceBridge.postMessage({ type: 'model_share_request', requestId: 'missing', command: { op: 'listShares' } });
     pot.update((n) => n + msg.amount);
     SpaceBridge.postMessage({ type: 'pot', total: pot() });
   }
@@ -109,6 +113,15 @@ function Fixture() {
                     surfaceRef?.postBinary(new Uint8Array([1, 2, 3, 250]));
                   }}
                   onMessage={(msg) => {
+                    if (
+                      typeof msg === 'object' &&
+                      msg &&
+                      'type' in msg &&
+                      msg.type === 'shareError' &&
+                      'error' in msg
+                    ) {
+                      lastError.set(String(msg.error));
+                    }
                     if (
                       typeof msg === 'object' &&
                       msg !== null &&

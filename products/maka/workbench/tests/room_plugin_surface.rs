@@ -87,6 +87,7 @@ fn room_plugin_surface_isolates_maka_host_composes_space_slot_and_preserves_esca
     app.wait_for("text:Room Chat Drawer").unwrap();
     app.wait_for("text:pot:150").unwrap();
     app.wait_for("text:bin:ok").unwrap();
+    app.wait_for("text:model_sharing_unavailable").unwrap();
 
     // Inspect child surface directly to confirm native text + Canvas rendered inside it.
     let viewport_id = app.screen().id("id:room-plugin-viewport-poker").unwrap();

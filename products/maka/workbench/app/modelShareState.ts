@@ -80,6 +80,31 @@ const INITIAL_RECONNECT_MS = 1_000;
 const MAX_RECONNECT_MS = 15_000;
 const PREVIEW_DEBOUNCE_MS = 220;
 
+export async function runInviteWithProgress<
+  M extends 'createModelShareInvite' | 'reissueModelShareInvite',
+>(
+  host: Host,
+  method: M,
+  input: Input<'settings', M>,
+): Promise<{ summary: ModelShareSummary; delivery: ModelShareUriDelivery | null }> {
+  const mutation = await host.beginSetting('settings', method, input, null);
+  let delivery: ModelShareUriDelivery | null = null;
+  for (;;) {
+    const event = await mutation.next();
+    if (!event) throw new ActionPending();
+    if (event.kind === 'not_dispatched') {
+      throw new Error(tr('The share request was cancelled before it started.'));
+    }
+    if (event.kind === 'progress') {
+      const parsed = extractUriDelivery(event.value);
+      if (parsed) delivery = parsed;
+      continue;
+    }
+    const summary = settingsValue(event.reply) as ModelShareSummary;
+    return { summary, delivery };
+  }
+}
+
 export function createModelShareSettings(
   host: Host,
   operations: SettingsOperations,
@@ -264,30 +289,6 @@ export function createModelShareSettings(
     shareDialog.set(null);
   };
 
-  const runInviteWithProgress = async <
-    M extends 'createModelShareInvite' | 'reissueModelShareInvite',
-  >(
-    method: M,
-    input: Input<'settings', M>,
-  ): Promise<{ summary: ModelShareSummary; delivery: ModelShareUriDelivery | null }> => {
-    const mutation = await host.beginSetting('settings', method, input, null);
-    let delivery: ModelShareUriDelivery | null = null;
-    for (;;) {
-      const event = await mutation.next();
-      if (!event) throw new ActionPending();
-      if (event.kind === 'not_dispatched') {
-        throw new Error(tr('The share request was cancelled before it started.'));
-      }
-      if (event.kind === 'progress') {
-        const parsed = extractUriDelivery(event.value);
-        if (parsed) delivery = parsed;
-        continue;
-      }
-      const summary = settingsValue(event.reply) as ModelShareSummary;
-      return { summary, delivery };
-    }
-  };
-
   const submitShareDialog = async () => {
     const current = shareDialog();
     if (!current || current.kind !== 'form' || current.submitting || operationBlocked()) return;
@@ -326,6 +327,7 @@ export function createModelShareSettings(
               : {}),
           };
           const { summary, delivery } = await runInviteWithProgress(
+            host,
             'createModelShareInvite',
             input,
           );
@@ -404,7 +406,7 @@ export function createModelShareSettings(
     await operations.run(async () => {
       executed = true;
       try {
-        const result = await runInviteWithProgress('reissueModelShareInvite', {
+        const result = await runInviteWithProgress(host, 'reissueModelShareInvite', {
           shareId: share.shareId,
         });
         reissuedSummary = result.summary;

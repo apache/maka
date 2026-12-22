@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import type { ServiceMethods } from './generated/methods.js';
 import type {
   AudioLevel,
   MediaTrack,
@@ -124,7 +125,77 @@ export interface SpaceDefinition<
   agent?: SpaceAgentConfig;
 }
 
+type Settings = ServiceMethods['settings'];
+type ShareScope = Settings['createModelShareInvite']['input']['scope'];
+
+export interface SpaceShareableModels {
+  connections: {
+    connectionId: string;
+    connectionName: string;
+    models: { id: string; label: string }[];
+  }[];
+  externalAgents: { id: string; name: string }[];
+}
+
+interface ShareLimits {
+  tokenLimit?: number | null;
+  expiresAtMs?: number | null;
+}
+
+export function validateSpaceShareLimits(input: ShareLimits): void {
+  for (const key of ['tokenLimit', 'expiresAtMs'] as const) {
+    const value = input[key];
+    if (
+      value != null &&
+      (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0)
+    ) {
+      throw new Error(`${key} must be positive`);
+    }
+  }
+}
+
+export type SpaceCreateInvite = ShareLimits & { label?: string } & (
+    | { scopes: ShareScope; models?: never }
+    | { models: { connectionId: string; modelId: string }[]; scopes?: never }
+  );
+
+export interface SpaceShareSummary {
+  shareId: string;
+  label: string;
+  tokenLimit: number | null;
+  tokensUsed: number;
+  expiresAtMs: number | null;
+  status: Settings['createModelShareInvite']['output']['status'];
+}
+
+export interface SpaceShareSource extends SpaceShareSummary {
+  sourceId: string;
+  providerName: string;
+  connectionStatus: Settings['connectModelShare']['output']['connectionStatus'];
+}
+
+export interface SpaceModelShareClient {
+  listShareableModels(): Promise<SpaceShareableModels>;
+  createInvite(input: SpaceCreateInvite): Promise<SpaceShareSummary & { inviteToken: string }>;
+  updateShareLimit(input: ShareLimits & { shareId: string }): Promise<SpaceShareSummary>;
+  acceptInvite(input: { inviteToken: string }): Promise<SpaceShareSource>;
+  listShares(): Promise<{ shares: SpaceShareSummary[]; sources: SpaceShareSource[] }>;
+  revokeShare(input: { shareId: string }): Promise<{ revoked: boolean }>;
+}
+
+export type SpaceModelShareCommand = {
+  [K in keyof SpaceModelShareClient]: Parameters<SpaceModelShareClient[K]> extends [infer Input]
+    ? { op: K; input: Input }
+    : { op: K };
+}[keyof SpaceModelShareClient];
+
+export type SpaceModelShareResult = { type: 'model_share_result'; requestId: string } & (
+  | { ok: true; data: Awaited<ReturnType<SpaceModelShareClient[keyof SpaceModelShareClient]>> }
+  | { ok: false; error: string }
+);
+
 export type SpaceHostToGuestMessage<View = unknown> =
+  | SpaceModelShareResult
   | { type: 'media_result'; requestId: string; result: unknown }
   | { type: 'media_result'; requestId: string; error: string }
   | { type: 'media_event'; event: SpaceMediaEvent }
@@ -159,6 +230,7 @@ export type SpaceHostToGuestMessage<View = unknown> =
     };
 
 export type SpaceGuestToHostMessage =
+  | { type: 'model_share_request'; requestId: string; command: SpaceModelShareCommand }
   | { type: 'ready' }
   | { type: 'media'; requestId: string; command: SpaceMediaCommand }
   | {
@@ -793,7 +865,94 @@ export interface SpaceClientActionResult {
   currentTurn?: string;
 }
 
-let mediaSequence = 0;
+let localSequence = 0;
+
+function resolveSpaceBridge(bridge?: GlobalSpaceBridge): GlobalSpaceBridge {
+  const resolved = bridge ?? (globalThis as { SpaceBridge?: GlobalSpaceBridge }).SpaceBridge;
+  if (!resolved) throw new Error('SpaceBridge global is unavailable in this environment');
+  return resolved;
+}
+
+function createLocalRequests(
+  bridge: GlobalSpaceBridge,
+  onMessage?: (raw: Record<string, unknown>) => void,
+) {
+  const pending = new Map<string, (result: unknown, error?: string) => void>();
+  let disposed = false;
+  let unsubscribe: (() => void) | null | undefined;
+
+  function receive(raw: unknown) {
+    if (!isPlainRecord(raw)) return;
+    if (
+      (raw.type === 'media_result' || raw.type === 'model_share_result') &&
+      typeof raw.requestId === 'string'
+    ) {
+      const finish = pending.get(raw.requestId);
+      if (!finish) return;
+      pending.delete(raw.requestId);
+      if (raw.type === 'media_result')
+        finish(raw.result, typeof raw.error === 'string' ? raw.error : undefined);
+      else if (raw.ok === true) finish(raw.data);
+      else
+        finish(undefined, typeof raw.error === 'string' ? raw.error : 'Model share request failed');
+    } else onMessage?.(raw);
+  }
+
+  if (onMessage) unsubscribe = bridge.onMessage(receive) ?? null;
+
+  function request<T>(
+    message:
+      | { type: 'media'; command: SpaceMediaCommand }
+      | { type: 'model_share_request'; command: SpaceModelShareCommand },
+  ): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      if (disposed) throw new Error('Space client disposed');
+      if (message.type === 'model_share_request') {
+        const { command } = message;
+        if (command.op === 'createInvite' || command.op === 'updateShareLimit')
+          validateSpaceShareLimits(command.input);
+      }
+      if (unsubscribe === undefined) unsubscribe = bridge.onMessage(receive) ?? null;
+      const requestId = `${message.type}_${++localSequence}`;
+      pending.set(requestId, (result, error) => {
+        if (error !== undefined) reject(new Error(error));
+        else resolve(result as T);
+      });
+      try {
+        bridge.postMessage({ ...message, requestId } satisfies SpaceGuestToHostMessage);
+      } catch (error) {
+        pending.delete(requestId);
+        reject(error);
+      }
+    });
+  }
+
+  function requestModelShare<T>(command: SpaceModelShareCommand): Promise<T> {
+    return request({ type: 'model_share_request', command });
+  }
+
+  const modelShare: SpaceModelShareClient = {
+    listShareableModels: () => requestModelShare({ op: 'listShareableModels' }),
+    createInvite: (input) => requestModelShare({ op: 'createInvite', input }),
+    updateShareLimit: (input) => requestModelShare({ op: 'updateShareLimit', input }),
+    acceptInvite: (input) => requestModelShare({ op: 'acceptInvite', input }),
+    listShares: () => requestModelShare({ op: 'listShares' }),
+    revokeShare: (input) => requestModelShare({ op: 'revokeShare', input }),
+  };
+
+  return {
+    modelShare,
+    requestMedia<T>(command: SpaceMediaCommand): Promise<T> {
+      return request({ type: 'media', command });
+    },
+    dispose() {
+      disposed = true;
+      for (const finish of pending.values()) finish(undefined, 'Space client disposed');
+      pending.clear();
+      unsubscribe?.();
+    },
+  };
+}
 
 export class SpaceClientBridge<View = unknown> {
   private readonly bridge: GlobalSpaceBridge;
@@ -811,39 +970,27 @@ export class SpaceClientBridge<View = unknown> {
   >();
   private readonly binaryListeners = new Set<(bytes: Uint8Array) => void>();
   private readonly pending = new Map<string, (result: SpaceClientActionResult) => void>();
-  private readonly mediaRequests = new Map<string, (result: unknown, error?: string) => void>();
+  private readonly local: ReturnType<typeof createLocalRequests>;
+  readonly modelShare: SpaceModelShareClient;
   private readonly levels = new Set<(event: AudioLevel) => void>();
   private readonly tracks = new Set<(tracks: MediaTrack[]) => void>();
-  private disposed = false;
   private lastSnapshot: Extract<SpaceHostToGuestMessage<View>, { type: 'snapshot' }> | null = null;
   private lastHostContext: Extract<SpaceHostToGuestMessage<View>, { type: 'host_context' }> | null =
     null;
   private seq = 0;
-  private unsubMessage: (() => void) | null = null;
   private unsubBinary: (() => void) | null = null;
 
   constructor(bridge?: GlobalSpaceBridge) {
-    const resolved = bridge ?? (globalThis as { SpaceBridge?: GlobalSpaceBridge }).SpaceBridge;
-    if (!resolved) {
-      throw new Error('SpaceBridge global is unavailable in this environment');
-    }
-    this.bridge = resolved;
-    const unsubMsg = this.bridge.onMessage((raw) => this.handleMessage(raw));
-    if (typeof unsubMsg === 'function') this.unsubMessage = unsubMsg;
+    this.bridge = resolveSpaceBridge(bridge);
+    this.local = createLocalRequests(this.bridge, (raw) => this.handleMessage(raw));
+    this.modelShare = this.local.modelShare;
     const unsubBin = this.bridge.onBinary((bytes) => {
       for (const listener of this.binaryListeners) listener(bytes);
     });
     if (typeof unsubBin === 'function') this.unsubBinary = unsubBin;
   }
 
-  private handleMessage(raw: unknown): void {
-    if (!isPlainRecord(raw) || typeof raw.type !== 'string') return;
-    if (raw.type === 'media_result' && typeof raw.requestId === 'string') {
-      const finish = this.mediaRequests.get(raw.requestId);
-      this.mediaRequests.delete(raw.requestId);
-      finish?.(raw.result, typeof raw.error === 'string' ? raw.error : undefined);
-      return;
-    }
+  private handleMessage(raw: Record<string, unknown>): void {
     if (raw.type === 'media_event') {
       const event = raw.event as SpaceMediaEvent;
       if (event.type === 'audioLevel') {
@@ -889,37 +1036,17 @@ export class SpaceClientBridge<View = unknown> {
     }
   }
 
-  private requestMedia<T>(command: SpaceMediaCommand): Promise<T> {
-    if (this.disposed) return Promise.reject(new Error('Space client disposed'));
-    const requestId = `media_${++mediaSequence}`;
-    return new Promise<T>((resolve, reject) => {
-      this.mediaRequests.set(requestId, (result, error) => {
-        if (error !== undefined) reject(new Error(error));
-        else resolve(result as T);
-      });
-      try {
-        this.bridge.postMessage({
-          type: 'media',
-          requestId,
-          command,
-        } satisfies SpaceGuestToHostMessage);
-      } catch (error) {
-        this.mediaRequests.delete(requestId);
-        reject(error);
-      }
-    });
-  }
-
   readonly media: RoomMedia = {
-    listMicrophones: () => this.requestMedia({ op: 'listMicrophones' }),
+    listMicrophones: () => this.local.requestMedia({ op: 'listMicrophones' }),
     publishTrack: (kind, ...[deviceId]) =>
-      this.requestMedia(
+      this.local.requestMedia(
         kind === 'audio' ? { op: 'publishTrack', kind, deviceId } : { op: 'publishTrack', kind },
       ),
-    unpublishTrack: (trackId) => this.requestMedia({ op: 'unpublishTrack', trackId }),
-    setTrackMuted: (trackId, muted) => this.requestMedia({ op: 'setTrackMuted', trackId, muted }),
-    subscribeTrack: (trackId) => this.requestMedia({ op: 'subscribeTrack', trackId }),
-    listTracks: () => this.requestMedia({ op: 'listTracks' }),
+    unpublishTrack: (trackId) => this.local.requestMedia({ op: 'unpublishTrack', trackId }),
+    setTrackMuted: (trackId, muted) =>
+      this.local.requestMedia({ op: 'setTrackMuted', trackId, muted }),
+    subscribeTrack: (trackId) => this.local.requestMedia({ op: 'subscribeTrack', trackId }),
+    listTracks: () => this.local.requestMedia({ op: 'listTracks' }),
     onAudioLevel: (listener) => {
       this.levels.add(listener);
       return () => this.levels.delete(listener);
@@ -1009,12 +1136,9 @@ export class SpaceClientBridge<View = unknown> {
   }
 
   dispose(): void {
-    this.disposed = true;
-    for (const finish of this.mediaRequests.values()) finish(undefined, 'Space client disposed');
-    this.mediaRequests.clear();
+    this.local.dispose();
     this.levels.clear();
     this.tracks.clear();
-    this.unsubMessage?.();
     this.unsubBinary?.();
     this.snapshotListeners.clear();
     this.eventListeners.clear();
@@ -1029,4 +1153,9 @@ export function createSpaceClient<View = unknown>(
   bridge?: GlobalSpaceBridge,
 ): SpaceClientBridge<View> {
   return new SpaceClientBridge<View>(bridge);
+}
+
+export function createSpaceModelShareClient(bridge?: GlobalSpaceBridge) {
+  const { modelShare, dispose } = createLocalRequests(resolveSpaceBridge(bridge));
+  return { ...modelShare, dispose };
 }
