@@ -99513,6 +99513,11 @@ export const contracts: {
                   requestId: {
                     type: 'string',
                   },
+                  admissionSequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
                   origin: {
                     $ref: '#/$defs/UsageOrigin',
                   },
@@ -99564,6 +99569,7 @@ export const contracts: {
                 additionalProperties: false,
                 required: [
                   'requestId',
+                  'admissionSequence',
                   'origin',
                   'sessionId',
                   'binding',
@@ -100435,6 +100441,10 @@ export const contracts: {
               group: {
                 $ref: '#/$defs/UsageGroup',
               },
+              toolScope: {
+                $ref: '#/$defs/UsageToolScope',
+                default: 'all',
+              },
               cursor: {
                 anyOf: [
                   {
@@ -100526,11 +100536,19 @@ export const contracts: {
                 type: 'string',
                 enum: ['byProvider', 'byModel', 'byTool'],
               },
+              UsageToolScope: {
+                type: 'string',
+                enum: ['all', 'provider', 'cell', 'external'],
+              },
               UsageGroupCursor: {
                 type: 'object',
                 properties: {
                   group: {
                     $ref: '#/$defs/UsageGroup',
+                  },
+                  toolScope: {
+                    $ref: '#/$defs/UsageToolScope',
+                    default: 'all',
                   },
                   key: {
                     type: ['string', 'null'],
@@ -100871,17 +100889,25 @@ export const contracts: {
                   group: {
                     $ref: '#/$defs/UsageGroup',
                   },
+                  toolScope: {
+                    $ref: '#/$defs/UsageToolScope',
+                    default: 'all',
+                  },
                   key: {
                     type: ['string', 'null'],
                   },
                 },
                 additionalProperties: false,
-                required: ['group', 'key'],
+                required: ['group', 'toolScope', 'key'],
               },
               UsageGroup: {
                 description: 'Breakdown selected for a bounded summary page.',
                 type: 'string',
                 enum: ['byProvider', 'byModel', 'byTool'],
+              },
+              UsageToolScope: {
+                type: 'string',
+                enum: ['all', 'provider', 'cell', 'external'],
               },
             },
           },

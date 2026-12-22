@@ -437,6 +437,10 @@ async fn start_mock_provider(mode: MockMode) -> MockAiServer {
                     if call_idx == 2 {
                         let code = format!(
                             r#"
+                    const missing = await tools.Read({{ path: "missing-eval-fixture.txt" }});
+                    if (missing.kind !== "failed") {{
+                      throw new Error("Read unexpectedly succeeded");
+                    }}
                     const ml = await tools.ModelList({{ request: {{ kind: "start" }} }});
                     const backend = ml.choices.find(c => c.selection.kind === "model").selection;
                     const created = await tools.SessionCreate({{
@@ -447,30 +451,37 @@ async fn start_mock_provider(mode: MockMode) -> MockAiServer {
                     }});
                     const cid = created.session.id;
                     await tools.SessionSend({{ sessionId: cid, message: "DELEGATED_CHILD_PROMPT", onComplete: "none" }});
+                    let reads = 0;
+                    let done = false;
                     for (let i = 0; i < 100; i++) {{
+                      reads++;
                       const h = await tools.SessionRead({{ sessionId: cid, position: "start" }});
-                      if (JSON.stringify(h).includes("CHILD_DONE_TOKEN")) break;
+                      if (JSON.stringify(h).includes("CHILD_DONE_TOKEN")) {{
+                        done = true;
+                        break;
+                      }}
                       await new Promise(r => setTimeout(r, 40));
                     }}
-                    text("DELEGATION_COMPLETE:" + cid);
+                    if (!done) throw new Error("CHILD_DONE_TOKEN not observed");
+                    text("DELEGATION_COMPLETE:" + cid + ":" + reads);
                     "#,
                             serde_json::to_string(workspace_path).unwrap()
                         );
                         TurnPlan::new()
                             .push_tool_call("call_1", "exec", json!({ "code": code }))
-                            .with_usage(usage_with_cache(100, 20, Some(20)))
+                            .with_usage(usage_with_cache(100, 20, Some(20)).with_reasoning(7).with_cache_creation(3))
                             .finish(FinishReason::ToolCalls)
                     } else if msgs.contains("DELEGATED_CHILD_PROMPT")
                         && !msgs.contains("DELEGATION_COMPLETE:")
                     {
                         TurnPlan::new()
                             .push_text("CHILD_DONE_TOKEN")
-                            .with_usage(usage_with_cache(500, 100, Some(20)))
+                            .with_usage(usage_with_cache(500, 100, Some(20)).with_reasoning(13).with_cache_creation(4))
                             .finish(FinishReason::Stop)
                     } else {
                         TurnPlan::new()
                             .push_text("Parent task completed.")
-                            .with_usage(usage_with_cache(150, 30, Some(20)))
+                            .with_usage(usage_with_cache(150, 30, Some(20)).with_reasoning(5).with_cache_creation(2))
                             .finish(FinishReason::Stop)
                     }
                 }
@@ -675,18 +686,147 @@ async fn guest_run_completed_accounts_delegated_subagents_retries_429_and_keeps_
     assert!(completed["settlement"].get("outputTokens").is_none());
     assert_eq!(completed["evidence"]["stepsObserved"], 2);
 
-    let models = &completed["evidence"]["hostUsage"]["summary"]["models"];
+    let evidence = &completed["evidence"];
+    let host_usage = &evidence["hostUsage"];
+    let usage = &host_usage["summary"];
+    assert_eq!(usage["pending"], json!({"models": 0, "tools": 0}));
+    assert_eq!(usage["tools"]["calls"], 1);
+    assert_eq!(usage["tools"]["success"], 1);
+    assert_eq!(usage["tools"]["error"], 0);
+    assert_eq!(
+        usage["byTool"],
+        json!([{"name": "exec", "totals": usage["tools"]}])
+    );
+    assert_eq!(host_usage["nextCursor"], Value::Null);
+
+    let transcript = read_json(&transcript_path);
+    assert_eq!(transcript.as_object().unwrap().len(), 3);
+    assert!(transcript.get("through").is_some());
+    let root_session_id = transcript["sessionId"].as_str().unwrap();
+    let root_chunks: Vec<_> = transcript["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|page| page["chunks"].as_array().unwrap())
+        .collect();
+    let (cid, reads) = root_chunks
+        .iter()
+        .filter_map(|chunk| chunk["text"].as_str())
+        .find_map(|text| {
+            let (_, marker) = text.split_once("DELEGATION_COMPLETE:")?;
+            let (cid, reads) = marker.split_once(':')?;
+            let reads = reads.split(|ch: char| !ch.is_ascii_digit()).next()?;
+            Some((cid, reads.parse::<u64>().ok()?))
+        })
+        .expect("delegation completed with an observed poll count");
+    assert!(reads > 0);
+    let cell = &evidence["cellTools"];
+    assert_eq!(cell["totals"]["calls"], 4 + reads);
+    assert_eq!(cell["totals"]["success"], 3 + reads);
+    assert_eq!(cell["totals"]["error"], 1);
+    let by_tool: Vec<_> = cell["byTool"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| {
+            (
+                tool["name"].as_str().unwrap(),
+                tool["totals"]["calls"].as_u64().unwrap(),
+                tool["totals"]["error"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        by_tool,
+        [
+            ("ModelList", 1, 0),
+            ("Read", 1, 1),
+            ("SessionCreate", 1, 0),
+            ("SessionRead", reads, 0),
+            ("SessionSend", 1, 0)
+        ]
+    );
+
+    let models = &usage["models"];
+    let calls = evidence["modelCalls"].as_array().unwrap();
+    assert_eq!(calls.len(), 4);
     assert_eq!(models["calls"], 4);
     assert_eq!(models["success"], 3);
     assert_eq!(models["error"], 1);
-    assert_eq!(models["input"]["known"], 750);
-    assert_eq!(models["output"]["known"], 150);
-    assert_eq!(models["input"]["missing"], 1);
-    assert!(
-        std::fs::read_to_string(&transcript_path)
-            .unwrap()
-            .contains("DELEGATION_COMPLETE:")
+    let run_id = &evidence["execution"]["runId"];
+    let retry = &calls[0];
+    assert_eq!(retry["outcome"], "error");
+    assert_eq!(retry["sessionId"], root_session_id);
+    assert_eq!(retry["inputTokens"], Value::Null);
+    assert_eq!(retry["origin"]["link"]["run"], *run_id);
+    assert_eq!(
+        retry["origin"]["link"]["step"],
+        calls[1]["origin"]["link"]["step"]
     );
+    assert_ne!(
+        retry["origin"]["link"]["attempt"],
+        calls[1]["origin"]["link"]["attempt"]
+    );
+
+    for (call, (input, output, reasoning, cache_write)) in
+        calls[1..]
+            .iter()
+            .zip([(100, 20, 7, 3), (500, 100, 13, 4), (150, 30, 5, 2)])
+    {
+        assert_eq!(call["outcome"], "success");
+        assert_eq!(call["modelId"], "deepseek-chat");
+        assert_eq!(call["inputTokens"], input);
+        assert_eq!(call["cacheReadTokens"], 20);
+        assert_eq!(call["cacheWriteTokens"], cache_write);
+        assert_eq!(call["outputTokens"], output);
+        assert_eq!(call["reasoningTokens"], reasoning);
+        let cost = call["costUsd"].as_f64().unwrap();
+        assert!(cost.is_finite() && cost > 0.0);
+        let duration = call["durationMs"].as_f64().unwrap();
+        assert!(duration.is_finite() && duration >= 0.0);
+    }
+
+    for call in [&calls[1], &calls[3]] {
+        assert_eq!(call["sessionId"], root_session_id);
+        let link = &call["origin"]["link"];
+        assert_eq!(link["run"], *run_id);
+        assert_eq!(
+            root_chunks
+                .iter()
+                .filter(|chunk| {
+                    chunk["runId"] == link["run"]
+                        && chunk["modelPart"]["stepId"] == link["step"]
+                        && chunk["modelPart"]["attemptId"] == link["attempt"]
+                })
+                .count(),
+            1,
+            "expected one transcript model part for {link}"
+        );
+    }
+
+    let child = &calls[2];
+    assert_eq!(child["sessionId"], cid);
+    assert_ne!(child["origin"]["link"]["run"], *run_id);
+
+    for (field, counter) in [
+        ("inputTokens", "input"),
+        ("outputTokens", "output"),
+        ("cacheReadTokens", "cacheRead"),
+        ("cacheWriteTokens", "cacheWrite"),
+        ("reasoningTokens", "reasoning"),
+    ] {
+        let known = calls
+            .iter()
+            .filter_map(|call| call[field].as_u64())
+            .sum::<u64>();
+        let missing = calls.iter().filter(|call| call[field].is_null()).count();
+        assert_eq!(models[counter], json!({"known": known, "missing": missing}));
+    }
+    let duration_ms = calls
+        .iter()
+        .map(|call| call["durationMs"].as_f64().unwrap())
+        .sum::<f64>();
+    assert_eq!(models["durationMs"], duration_ms);
 
     assert_eq!(env.host_run_dirs().len(), 1);
     assert_eq!(env.retire_live_hosts().await, 1);
@@ -706,6 +846,9 @@ async fn guest_run_completed_accounts_delegated_subagents_retries_429_and_keeps_
     assert_eq!(summary["reward"], 0.0);
     assert_eq!(summary["guest"]["status"], "completed");
     assert_eq!(summary["guest"]["usage"]["models"]["input"]["known"], 750);
+    assert_eq!(summary["guest"]["usage"]["byTool"], usage["byTool"]);
+    assert_eq!(summary["guest"]["cellTools"], *cell);
+    assert_eq!(summary["guest"]["modelCalls"], evidence["modelCalls"]);
     let known_usd = summary["guest"]["usage"]["models"]["cost"]["knownUsd"]
         .as_f64()
         .unwrap();
@@ -739,6 +882,26 @@ async fn guest_run_max_steps_stops_in_flight_stream_retires_host_and_passes_vali
         stopped["evidence"]["hostUsage"]["summary"]["models"]["input"]["known"],
         80
     );
+    let stopped_summary_usage = &stopped["evidence"]["hostUsage"]["summary"];
+    let calls = stopped["evidence"]["modelCalls"].as_array().unwrap();
+    let settled_calls = stopped_summary_usage["models"]["calls"].as_u64().unwrap();
+    let pending_models = stopped_summary_usage["pending"]["models"].as_u64().unwrap();
+    assert_eq!(calls.len() as u64, settled_calls);
+    assert_eq!(settled_calls + pending_models, 2);
+    assert_eq!(calls[0]["outcome"], "success");
+    assert_eq!(calls[0]["inputTokens"], 80);
+    assert_eq!(calls[0]["cacheReadTokens"], 20);
+    assert_eq!(calls[0]["outputTokens"], 20);
+    match calls.as_slice() {
+        [_] => assert_eq!(pending_models, 1),
+        [_, aborted] => {
+            assert_eq!(aborted["outcome"], "aborted");
+            assert_eq!(aborted["inputTokens"], Value::Null);
+            let duration_ms = aborted["durationMs"].as_f64().unwrap();
+            assert!(duration_ms.is_finite() && duration_ms >= 0.0);
+        }
+        _ => panic!("expected one or two model calls"),
+    }
     assert!(env.host_run_dirs().is_empty());
     assert_eq!(env.retire_live_hosts().await, 0);
 
@@ -758,6 +921,10 @@ async fn guest_run_max_steps_stops_in_flight_stream_retires_host_and_passes_vali
     assert_eq!(stopped_summary["guest"]["status"], "subjectStopped");
     assert_eq!(stopped_summary["guest"]["metering"], "lower_bound");
     assert_eq!(stopped_summary["guest"]["costUsd"], Value::Null);
+    assert_eq!(
+        stopped_summary["guest"]["modelCalls"],
+        stopped["evidence"]["modelCalls"]
+    );
 }
 
 #[test]

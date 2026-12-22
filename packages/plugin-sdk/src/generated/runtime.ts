@@ -1859,6 +1859,7 @@ export type UsageToolStatus = 'success' | 'error' | 'unknown';
  * Breakdown selected for a bounded summary page.
  */
 export type UsageGroup = 'byProvider' | 'byModel' | 'byTool';
+export type UsageToolScope = 'all' | 'provider' | 'cell' | 'external';
 export type SettingsPricingResult =
   | {
       kind: 'updated';
@@ -7387,6 +7388,7 @@ export interface SettingsUsagePage {
 }
 export interface UsageModelAttempt {
   requestId: string;
+  admissionSequence: number;
   origin: UsageOrigin;
   sessionId?: string | null;
   binding?: ModelBinding | null;
@@ -7544,11 +7546,13 @@ export interface UsageToolSummary {
 }
 export interface UsageGroupCursor {
   group: UsageGroup;
+  toolScope?: UsageToolScope;
   key?: string | null;
 }
 export interface SettingsUsageSummaryRead {
   range: SettingsUsageRange;
   group: UsageGroup;
+  toolScope?: UsageToolScope;
   cursor: UsageGroupCursor | null;
 }
 export interface PricingUpdate {

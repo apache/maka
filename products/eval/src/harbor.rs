@@ -497,6 +497,12 @@ fn build_guest_json(guest: &GuestRunResult) -> Value {
         map.insert("stepsObserved".into(), json!(ev.steps_observed));
         map.insert("execution".into(), json!(ev.execution));
         map.insert("usage".into(), json!(ev.host_usage.summary));
+        if let Some(cell_tools) = &ev.cell_tools {
+            map.insert("cellTools".into(), json!(cell_tools));
+        }
+        if let Some(model_calls) = &ev.model_calls {
+            map.insert("modelCalls".into(), json!(model_calls));
+        }
     }
     match settlement.map(|s| s.metering) {
         Some(Metering::Complete { cost_usd }) => {
