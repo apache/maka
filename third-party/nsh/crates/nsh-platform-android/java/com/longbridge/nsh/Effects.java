@@ -34,15 +34,34 @@ final class Effects {
     int outlineColor, outlineStyle;
     boolean hidden;
     int cursor;
-    /**
-     * Transition: property groups (0: none), ms (a spring's: the time it settles in), ms, and its
-     * curve: a cubic Bézier's control points, or with {@code transitionSpring} a spring's
-     * stiffness, damping and mass.
-     */
-    int transitionProps;
-    float transitionDuration, transitionDelay;
-    boolean transitionSpring;
-    final float[] transitionEasing = new float[4];
+    static final class Track {
+        final int properties;
+        final float duration, delay;
+        final TimeInterpolator easing;
+
+        Track(ByteBuffer b) {
+            properties = b.getInt();
+            duration = b.getFloat();
+            delay = b.getFloat();
+            boolean spring = b.getInt() == 1;
+            float x1 = b.getFloat(), y1 = b.getFloat(), x2 = b.getFloat(), y2 = b.getFloat();
+            easing = spring ? spring(x1, y1, x2, duration) : new PathInterpolator(x1, y1, x2, y2);
+        }
+
+        float progress(float ms) {
+            if (ms < delay) return 0;
+            if (ms >= delay + duration) return 1;
+            return easing.getInterpolation((ms - delay) / duration);
+        }
+    }
+
+    private static final Track[] NONE = {};
+    Track[] tracks;
+
+    Track track(int group) {
+        for (Track t : tracks) if ((t.properties & group) != 0) return t;
+        return null;
+    }
     /** Keyframes: 0 none, 1 spin, 2 ping, 3 pulse, 4 bounce. */
     int keyframes;
     /** The highest rate the keyframes need, in Hz (`animationFrameRate`); 0: the screen's. */
@@ -151,11 +170,9 @@ final class Effects {
         e.outlineOffset = b.getFloat() * density;
         e.hidden = b.getInt() != 0;
         e.cursor = b.getInt();
-        e.transitionProps = b.getInt();
-        e.transitionDuration = b.getFloat();
-        e.transitionDelay = b.getFloat();
-        e.transitionSpring = b.getInt() == 1;
-        for (int i = 0; i < 4; i++) e.transitionEasing[i] = b.getFloat();
+        int count = b.getInt();
+        e.tracks = count == 0 ? NONE : new Track[count];
+        for (int i = 0; i < count; i++) e.tracks[i] = new Track(b);
         e.keyframes = b.getInt();
         e.animationDuration = b.getFloat();
         e.animationDelay = b.getFloat();
@@ -188,15 +205,9 @@ final class Effects {
         return f;
     }
 
-    /**
-     * The transition's curve: its cubic Bézier (a {@code y} outside 0..1 overshoots), or its spring
-     * released at rest over the time it settles in, as `nsh_core`'s {@code Spring::progress}.
-     */
-    TimeInterpolator transitionInterpolator() {
-        float[] c = transitionEasing;
-        if (!transitionSpring) return new PathInterpolator(c[0], c[1], c[2], c[3]);
-        final double k = c[0], m = c[2], seconds = transitionDuration / 1000.0;
-        final double omega = Math.sqrt(k / m), zeta = c[1] / (2 * Math.sqrt(k * m));
+    private static TimeInterpolator spring(double k, double damping, double m, double duration) {
+        final double seconds = duration / 1000.0;
+        final double omega = Math.sqrt(k / m), zeta = damping / (2 * Math.sqrt(k * m));
         return t -> {
             if (t >= 1) return 1;
             double s = Math.max(t, 0) * seconds;

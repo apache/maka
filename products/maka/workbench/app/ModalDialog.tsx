@@ -19,10 +19,12 @@
 
 import {
   cleanup,
+  effect,
   keyboardFrame,
   platform,
   safeArea,
   signal,
+  split,
   Text,
   untracked,
   View,
@@ -31,7 +33,7 @@ import {
   type Signal,
   type ViewStyle,
 } from 'nsh';
-import { Dialog } from 'nsh/base';
+import { Dialog, Presence, type DialogProps, type DialogChangeReason } from 'nsh/base';
 import { dialogTop } from './chrome';
 import { C, dialogElevation, lineWidth, radius, fontSizes, fontWeights } from './ui';
 
@@ -49,7 +51,96 @@ export const hasOpenModalSurface = (insideDialog = false) =>
  * Main-window modal `<Dialog>` wrapper: tracks mounted modal dialogs so page-level
  * `Escape` bindings (such as Settings) yield while any main-window dialog is open.
  */
-export function WindowDialog(props: Parameters<typeof Dialog>[0]) {
+export function WindowDialog(
+  props: DialogProps & { startingClass?: string; endingClass?: string },
+) {
+  const [motion, dialog] = split(props, ['startingClass', 'endingClass']);
+  if (motion.startingClass == null && motion.endingClass == null) {
+    return (
+      <If when={props.open !== false}>
+        <MountedDialog {...dialog} />
+      </If>
+    );
+  }
+
+  const [body, host] = split(dialog, [
+    'open',
+    'children',
+    'class',
+    'style',
+    'backdropClass',
+    'backdropStyle',
+    'backdropTestID',
+    'onOpenChange',
+  ]);
+  const phase = signal<'open' | 'closing' | 'closed'>('closed');
+  const close = () => {
+    if (untracked(phase) === 'open') phase.set('closing');
+  };
+  effect(() => {
+    if (body.open !== false) phase.set('open');
+    else close();
+  });
+  const cancel = ({ reason }: { reason: DialogChangeReason }) => {
+    if (phase() !== 'open') return;
+    host.onCancel?.({ reason });
+    const allowed =
+      reason === 'swipe'
+        ? host.closeOnSwipe
+        : reason === 'cancel'
+          ? host.closeOnEscape
+          : host.closeOnBackdropPress;
+    if (allowed !== false) {
+      close();
+      body.onOpenChange?.({ open: false, reason });
+    }
+  };
+  return (
+    <If when={phase() !== 'closed'}>
+      <MountedDialog
+        {...host}
+        animation="none"
+        closeOnEscape={false}
+        closeOnBackdropPress={false}
+        closeOnSwipe={false}
+        onCancel={cancel}
+        style={{ flex: 1, pointerEvents: 'box-none' }}
+      >
+        <If when={body.backdropClass != null || body.backdropStyle != null}>
+          <Presence
+            when={phase() === 'open'}
+            class="absolute inset-0 transition-opacity duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]"
+            startingClass={motion.startingClass == null ? undefined : 'opacity-0'}
+            endingClass={motion.endingClass == null ? undefined : 'opacity-0 duration-150'}
+          >
+            <View
+              testID={body.backdropTestID}
+              class={`absolute inset-0 ${body.backdropClass ?? ''}`}
+              style={body.backdropStyle}
+              focusable={false}
+              accessibilityElementsHidden
+              onPress={() => cancel({ reason: 'backdropPress' })}
+            />
+          </Presence>
+        </If>
+        <Presence
+          when={phase() === 'open'}
+          class={`transition-[opacity,transform] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] ${body.class ?? ''}`}
+          style={body.style}
+          startingClass={motion.startingClass}
+          endingClass={motion.endingClass}
+          onClose={() => {
+            if (phase() === 'closing') phase.set('closed');
+          }}
+        >
+          {body.children}
+        </Presence>
+      </MountedDialog>
+    </If>
+  );
+}
+
+function MountedDialog(props: DialogProps) {
   const modals = openModalSurfaces();
   modals.set(untracked(modals) + 1);
   cleanup(() => {
@@ -70,6 +161,7 @@ const WIDTHS = { alert: 400, form: 520, editor: 720 } as const;
  */
 export function ModalDialog(props: {
   size: keyof typeof WIDTHS;
+  open?: boolean;
   role?: 'dialog' | 'alertdialog';
   accessibilityLabel?: string;
   accessibilityDescription?: string;
@@ -89,6 +181,9 @@ export function ModalDialog(props: {
   const dismissOnBackdrop = props.dismissOnBackdrop ?? Boolean(props.launcher);
   return (
     <WindowDialog
+      open={props.open}
+      startingClass={props.open === undefined ? undefined : 'opacity-0'}
+      endingClass={props.open === undefined ? undefined : 'opacity-0 duration-150'}
       animation="none"
       role={props.role}
       accessibilityLabel={props.accessibilityLabel}
@@ -98,7 +193,9 @@ export function ModalDialog(props: {
       closeOnSwipe={false}
       onOpen={props.onOpen}
       onCancel={props.onCancel}
-      backdropStyle={dismissOnBackdrop ? { backgroundColor: C.scrim } : undefined}
+      backdropStyle={
+        dismissOnBackdrop || props.open !== undefined ? { backgroundColor: C.scrim } : undefined
+      }
       style={{
         flex: 1,
         justifyContent: props.launcher ? 'flex-start' : 'center',
@@ -110,7 +207,11 @@ export function ModalDialog(props: {
           (props.launcher && windowSize().height >= 480
             ? Math.round(windowSize().height / 8)
             : dialogTop(16)) + insets().top,
-        ...(dismissOnBackdrop ? { pointerEvents: 'box-none' } : { backgroundColor: C.scrim }),
+        ...(dismissOnBackdrop
+          ? { pointerEvents: 'box-none' }
+          : props.open === undefined
+            ? { backgroundColor: C.scrim }
+            : {}),
       }}
     >
       <View

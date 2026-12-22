@@ -3282,6 +3282,14 @@ pub trait Styled: Sized {
         transition(self, TransitionProps::ALL)
     }
 
+    /// CSS transition shorthand, including independent property timings.
+    fn transitions(mut self, tracks: impl IntoReactive<SharedString>) -> Self {
+        self.style().bind_value(tracks, |s, tracks: SharedString| {
+            s.css(StyleKey::Transition, &tracks);
+        });
+        self
+    }
+
     /// Changes of colors animate.
     fn transition_colors(self) -> Self {
         transition(self, TransitionProps::COLORS)

@@ -130,7 +130,7 @@ export function createNavigation(reactive, dom, environment, animation) {
     let closedByUser = false;
     const tick = signal(0);
     const close = reason => {
-      props.onCancel?.();
+      props.onCancel?.({ reason });
       const flag = { backdropPress: "closeOnBackdropPress", swipe: "closeOnSwipe", cancel: "closeOnEscape" }[reason];
       if (props[flag] === false || closedByUser) return;
       batch(() => { props.onOpenChange?.({ open: false, reason }); closedByUser = true; tick.update(n => n + 1); });

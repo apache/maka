@@ -3777,40 +3777,28 @@ impl Mounter {
         // Transitions apply to changes of a view already on screen, not to
         // its first style: there is nothing to transition from (`nsh_core`'s
         // `transition::restyle` and Android's mounter skip it the same way).
-        let transition = style
-            .transition
-            .filter(|t| t.run_ms() > 0.0 && s.styled && view.window().is_some());
+        let changes = if s.styled
+            && (s.style.transition.is_some() || style.transition.is_some())
+            && view.window().is_some()
+        {
+            crate::interaction::style_changes(&layer, &s.decor, &s.style, &style)
+        } else {
+            Vec::new()
+        };
         if let Some(nsh) = s.native.nsh() {
             nsh.set_clip_path(style.clip_path().copied());
         }
         s.style = style;
         s.styled = true;
         view.setHidden(s.style.hidden);
-        match transition {
-            Some(t) => {
-                // Sublayers animate implicitly in the transaction; the
-                // view's layer gets explicit animations.
-                let this: *mut Self = self;
-                crate::interaction::transition(&view, &t, || {
-                    // SAFETY: `self` is borrowed mutably for the whole call;
-                    // the closure runs synchronously inside it.
-                    let this = unsafe { &mut *this };
-                    this.decorate_animated(id);
-                    if let Some(s) = this.views.get_mut(id as usize)
-                        && apply_dynamic(s, &this.animator, true).1
-                    {
-                        this.untransformed.push(id);
-                    }
-                });
-            }
-            None => {
-                self.decorate(id);
-                if let Some(s) = self.views.get_mut(id as usize)
-                    && apply_dynamic(s, &self.animator, true).1
-                {
-                    self.untransformed.push(id);
-                }
-            }
+        self.decorate(id);
+        if let Some(s) = self.views.get_mut(id as usize)
+            && apply_dynamic(s, &self.animator, true).1
+        {
+            self.untransformed.push(id);
+        }
+        for change in changes {
+            change.start();
         }
         let Some(s) = self.slot_mut(id) else { return };
         if keyframes_changed {
@@ -3863,29 +3851,6 @@ impl Mounter {
             self.layout_shader(id);
         }
         self.layout_gpu(id);
-    }
-
-    /// Restyles with Core Animation's implicit animations on.
-    fn decorate_animated(&mut self, id: NodeId) {
-        let (mtm, animator) = (self.mtm, &self.animator);
-        let Some(s) = self.views.get_mut(id as usize) else {
-            return;
-        };
-        let background = dynamic_background(s, animator);
-        let kind = s.native.kind();
-        let bound = bound_style(s, animator);
-        s.decor.apply_animated(
-            s.native.view(),
-            kind,
-            bound.as_ref().unwrap_or(&s.style),
-            background,
-            mtm,
-        );
-        if bound.is_some() {
-            apply_bound_decor(s, animator);
-        }
-        s.applied.background = None;
-        s.applied.border_color = None;
     }
 
     /// The core asked for the states of `id` it reads (`active:`, ...).

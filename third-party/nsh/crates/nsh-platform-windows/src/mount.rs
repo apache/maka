@@ -794,6 +794,9 @@ fn only_pure_translation_style_changed(a: &ViewStyle, b: &ViewStyle) -> bool {
     let mut normalized = b.clone();
     normalized.transform = a.transform;
     normalized.transition = a.transition;
+    normalized
+        .additional_transitions
+        .clone_from(&a.additional_transitions);
     *a == normalized
 }
 
