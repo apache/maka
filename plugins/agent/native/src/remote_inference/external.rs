@@ -18,9 +18,9 @@
  */
 
 use super::{
-    EXTERNAL_CHANNEL, FrameReader,
+    EXTERNAL_CHANNEL, FrameReader, admit_peer_execution,
     protocol::{ExternalClientFrame, ExternalServerFrame, RemoteAttachmentManifest},
-    spawn_policy_cancel_guard, write_chunked_file, write_frame,
+    write_chunked_file, write_frame, write_frame_cancellable,
 };
 use crate::{
     executor::{
@@ -37,7 +37,7 @@ use maka_agent_facts::attachment::{native_image_extension, sanitize_attachment_f
 use maka_agent_ports::executor::{
     Admitted, Error, Execution, Outcome, OutputSink, Request, RootSettlementOwner, Settlement,
 };
-use maka_host_runtime::application::{RootRouter, RootStream, RootStreamPeer};
+use maka_host_runtime::application::{RootRouter, RootStream, RootStreamPeer, ShareTarget};
 use maka_plugin_core::operation::OperationCleanup;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -658,27 +658,10 @@ pub(crate) async fn handle_external_stream(
 ) {
     let (reader, writer) = tokio::io::split(stream);
     let mut reader = FrameReader::new(reader);
-    let (tx, mut rx) = mpsc::channel::<ExternalServerFrame>(128);
-    let turn_cancel = cancel.child_token();
-    let writer_cancel = turn_cancel.clone();
-    let writer_task = tokio::spawn(async move {
-        let mut writer = writer;
-        while let Some(frame) = rx.recv().await {
-            if write_frame(&mut writer, &frame).await.is_err() {
-                writer_cancel.cancel();
-                break;
-            }
-        }
-        let _ = writer.shutdown().await;
-    });
-
+    let mut writer = writer;
     let start = tokio::select! {
         biased;
-        () = turn_cancel.cancelled() => {
-            drop(tx);
-            let _ = writer_task.await;
-            return;
-        }
+        () = cancel.cancelled() => return,
         frame = reader.read_frame::<ExternalClientFrame>() => match frame {
             Ok(Some(ExternalClientFrame::Start {
                 session_id,
@@ -701,52 +684,8 @@ pub(crate) async fn handle_external_stream(
                 tool_definitions,
                 attachments,
             ),
-            _ => {
-                drop(tx);
-                let _ = writer_task.await;
-                return;
-            }
+            _ => return,
         }
-    };
-
-    let policy_rx = owner.configuration.subscribe_runtime_policy();
-    let policy = match owner.configuration.runtime_policy().await {
-        Ok(snapshot) => snapshot.policy.remote_model_sharing,
-        Err(error) => {
-            tracing::warn!(%error, "Remote external stream configuration unavailable");
-            let _ = tx
-                .send(ExternalServerFrame::Failed {
-                    message: "configuration unavailable on provider Host".into(),
-                    cancelled: false,
-                })
-                .await;
-            drop(tx);
-            let _ = writer_task.await;
-            return;
-        }
-    };
-    if !policy.allows_external(peer.co_located) {
-        let _ = tx
-            .send(ExternalServerFrame::Failed {
-                message: "remote external agent sharing is disabled on this Host".into(),
-                cancelled: false,
-            })
-            .await;
-        drop(tx);
-        let _ = writer_task.await;
-        return;
-    }
-
-    let Some(external_owner) = owner.local_external_owner() else {
-        let _ = tx
-            .send(ExternalServerFrame::Failed {
-                message: "external agents are not enabled on this Host".into(),
-                cancelled: false,
-            })
-            .await;
-        drop(tx);
-        let _ = writer_task.await;
-        return;
     };
 
     let (
@@ -761,42 +700,90 @@ pub(crate) async fn handle_external_stream(
         attachments,
     ) = start;
 
-    let policy_guard = spawn_policy_cancel_guard(
-        owner.configuration.clone(),
-        policy_rx,
-        peer.co_located,
-        true,
-        turn_cancel.clone(),
-    );
+    let exec_guard = match admit_peer_execution(
+        &owner.configuration,
+        &peer,
+        ShareTarget::External {
+            runtime: runtime.clone(),
+        },
+        &cancel,
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(message) => {
+            let _ = write_frame_cancellable(
+                &mut writer,
+                &ExternalServerFrame::Failed {
+                    message,
+                    cancelled: false,
+                },
+                &cancel,
+            )
+            .await;
+            return;
+        }
+    };
+    let turn_cancel = exec_guard.token();
+
+    // Startup errors write and flush directly before writer_task exists so biased cancel on
+    // turn_cancel cannot race and drop the error frame.
+    async fn send_startup_failure<W: tokio::io::AsyncWrite + Unpin>(
+        writer: &mut W,
+        message: String,
+        cancelled: bool,
+        cancel: &CancellationToken,
+    ) {
+        let _ = write_frame_cancellable(
+            writer,
+            &ExternalServerFrame::Failed { message, cancelled },
+            cancel,
+        )
+        .await;
+        if !cancel.is_cancelled() {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(1), writer.shutdown()).await;
+        }
+    }
+
+    let Some(external_owner) = owner.local_external_owner() else {
+        send_startup_failure(
+            &mut writer,
+            "external agents are not enabled on this Host".into(),
+            false,
+            &turn_cancel,
+        )
+        .await;
+        exec_guard.finish().await;
+        return;
+    };
+
+    let isolation_key = peer.isolation_key();
 
     let state_root = match owner.store.owned_root() {
         Ok(root) => local_runtime_path(root.canonical_path()),
         Err(error) => {
-            let _ = tx
-                .send(ExternalServerFrame::Failed {
-                    message: format!("state root unavailable: {error}"),
-                    cancelled: false,
-                })
-                .await;
-            turn_cancel.cancel();
-            drop(tx);
-            let _ = writer_task.await;
-            let _ = policy_guard.await;
+            send_startup_failure(
+                &mut writer,
+                format!("state root unavailable: {error}"),
+                false,
+                &turn_cancel,
+            )
+            .await;
+            exec_guard.finish().await;
             return;
         }
     };
-    let scratch_cwd = remote_scratch_cwd(&state_root, &peer.root_id, &session_id, &runtime);
+    let scratch_cwd = remote_scratch_cwd(&state_root, &isolation_key, &session_id, &runtime);
     if let Err(error) = tokio::fs::create_dir_all(&scratch_cwd).await {
-        let _ = tx
-            .send(ExternalServerFrame::Failed {
-                message: format!("failed to prepare remote scratch directory: {error}"),
-                cancelled: false,
-            })
-            .await;
-        turn_cancel.cancel();
-        drop(tx);
-        let _ = writer_task.await;
-        let _ = policy_guard.await;
+        send_startup_failure(
+            &mut writer,
+            format!("failed to prepare remote scratch directory: {error}"),
+            false,
+            &turn_cancel,
+        )
+        .await;
+        exec_guard.finish().await;
         return;
     }
 
@@ -814,21 +801,19 @@ pub(crate) async fn handle_external_stream(
         Ok(result) => result,
         Err(error) => {
             let cancelled = turn_cancel.is_cancelled();
-            let _ = tx
-                .send(ExternalServerFrame::Failed {
-                    message: if cancelled {
-                        "remote external turn cancelled".into()
-                    } else {
-                        format!("failed to receive remote attachments: {error}")
-                    },
-                    cancelled,
-                })
-                .await;
+            send_startup_failure(
+                &mut writer,
+                if cancelled {
+                    "remote external turn cancelled".into()
+                } else {
+                    format!("failed to receive remote attachments: {error}")
+                },
+                cancelled,
+                &turn_cancel,
+            )
+            .await;
             let _ = remove_materialized_dir(&turn_attachments_dir);
-            turn_cancel.cancel();
-            drop(tx);
-            let _ = writer_task.await;
-            let _ = policy_guard.await;
+            exec_guard.finish().await;
             return;
         }
     };
@@ -844,20 +829,44 @@ pub(crate) async fn handle_external_stream(
     {
         Ok(isolated) => isolated,
         Err(error) => {
-            let _ = tx
-                .send(ExternalServerFrame::Failed {
-                    message: format!("failed to prepare isolated runner: {error}"),
-                    cancelled: false,
-                })
-                .await;
+            send_startup_failure(
+                &mut writer,
+                format!("failed to prepare isolated runner: {error}"),
+                false,
+                &turn_cancel,
+            )
+            .await;
             let _ = remove_materialized_dir(&turn_attachments_dir);
-            turn_cancel.cancel();
-            drop(tx);
-            let _ = writer_task.await;
-            let _ = policy_guard.await;
+            exec_guard.finish().await;
             return;
         }
     };
+
+    let (tx, mut rx) = mpsc::channel::<ExternalServerFrame>(128);
+    let writer_cancel = turn_cancel.clone();
+    let writer_task = tokio::spawn(async move {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                () = writer_cancel.cancelled() => break,
+                next = rx.recv() => match next {
+                    Some(frame) => frame,
+                    None => break,
+                }
+            };
+            if write_frame_cancellable(&mut writer, &frame, &writer_cancel)
+                .await
+                .is_err()
+            {
+                writer_cancel.cancel();
+                break;
+            }
+        }
+        if !writer_cancel.is_cancelled() {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(1), writer.shutdown()).await;
+        }
+    });
 
     let finish_signal = CancellationToken::new();
     let steering_notify = Arc::new(Notify::new());
@@ -1010,10 +1019,15 @@ pub(crate) async fn handle_external_stream(
         }),
     };
 
-    let work_host_name = owner
-        .remote_inference
-        .peer_name(&peer.root_id)
-        .unwrap_or_else(|| peer.root_id.chars().take(8).collect());
+    let work_host_name = match &peer {
+        RootStreamPeer::Server { root_id, .. } => owner
+            .remote_inference
+            .peer_name(root_id)
+            .unwrap_or_else(|| root_id.chars().take(8).collect()),
+        RootStreamPeer::ModelShare { share_id, .. } => {
+            format!("share:{}", share_id.chars().take(8).collect::<String>())
+        }
+    };
     let guidance = remote_workspace_guidance(&work_host_name, &workspace_path);
     let combined_instructions = match instructions.filter(|s| !s.trim().is_empty()) {
         Some(existing) => Some(format!("{guidance}\n\n{existing}")),
@@ -1023,7 +1037,7 @@ pub(crate) async fn handle_external_stream(
     let launch_cwd_str = scratch_cwd.to_string_lossy().into_owned();
     let result = external_owner
         .execute_remote(
-            &peer.root_id,
+            &isolation_key,
             &session_id,
             &runtime,
             model,
@@ -1042,26 +1056,27 @@ pub(crate) async fn handle_external_stream(
         )
         .await;
 
-    match result {
-        Ok(outcome) => {
-            let _ = tx.send(ExternalServerFrame::Completed(outcome)).await;
-        }
+    let final_frame = match result {
+        Ok(outcome) => ExternalServerFrame::Completed(outcome),
         Err(error) => {
             let cancelled = matches!(error, Error::Cancelled | Error::ObservationRetired);
-            let _ = tx
-                .send(ExternalServerFrame::Failed {
-                    message: error.to_string(),
-                    cancelled,
-                })
-                .await;
+            ExternalServerFrame::Failed {
+                message: error.to_string(),
+                cancelled,
+            }
         }
+    };
+    tokio::select! {
+        biased;
+        () = turn_cancel.cancelled() => {},
+        _ = tx.send(final_frame) => {},
     }
 
-    turn_cancel.cancel();
     drop(tx);
-    let _ = reader_task.await;
     let _ = writer_task.await;
-    let _ = policy_guard.await;
+    turn_cancel.cancel();
+    let _ = reader_task.await;
+    exec_guard.finish().await;
     let _ = remove_materialized_dir(&turn_attachments_dir);
 }
 

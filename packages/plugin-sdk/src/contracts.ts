@@ -89927,6 +89927,160 @@ export const contracts: {
             },
           },
         },
+        connectModelShare: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ConnectModelShareInput',
+            description:
+              'Ticket URI is delivered via the transient "ticket" resource attachment, never in durable JSON input.',
+            type: 'object',
+            properties: {
+              expectedShareId: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ModelShareSourceSummary',
+            type: 'object',
+            properties: {
+              sourceId: {
+                type: 'string',
+              },
+              shareId: {
+                type: 'string',
+              },
+              providerRootId: {
+                type: 'string',
+              },
+              providerPeerId: {
+                type: 'string',
+              },
+              providerName: {
+                type: 'string',
+              },
+              note: {
+                type: 'string',
+              },
+              state: {
+                $ref: '#/$defs/ModelShareSourceStatus',
+              },
+              connectionStatus: {
+                $ref: '#/$defs/ModelShareConnectionStatus',
+              },
+              needsReconnectTicket: {
+                type: 'boolean',
+              },
+              alsoInSameServer: {
+                type: 'boolean',
+              },
+              scopeSummary: {
+                $ref: '#/$defs/ModelShareScopeSummary',
+              },
+              expiresAtMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              createdAtMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              updatedAtMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              lastConnectedAtMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'sourceId',
+              'shareId',
+              'providerRootId',
+              'providerPeerId',
+              'providerName',
+              'note',
+              'state',
+              'connectionStatus',
+              'needsReconnectTicket',
+              'alsoInSameServer',
+              'scopeSummary',
+              'createdAtMs',
+              'updatedAtMs',
+            ],
+            $defs: {
+              ModelShareSourceStatus: {
+                type: 'string',
+                enum: ['pending', 'active', 'revoked', 'expired'],
+              },
+              ModelShareConnectionStatus: {
+                type: 'string',
+                enum: ['connecting', 'online', 'offline', 'routeExpired', 'revoked', 'expired'],
+              },
+              ModelShareScopeSummary: {
+                type: 'object',
+                properties: {
+                  modelsMode: {
+                    $ref: '#/$defs/ModelShareScopeMode',
+                  },
+                  connectionCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  modelCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  externalMode: {
+                    $ref: '#/$defs/ModelShareScopeMode',
+                  },
+                  externalCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'modelsMode',
+                  'connectionCount',
+                  'modelCount',
+                  'externalMode',
+                  'externalCount',
+                ],
+              },
+              ModelShareScopeMode: {
+                type: 'string',
+                enum: ['none', 'all', 'selected'],
+              },
+            },
+          },
+          resources: {
+            ticket: {
+              type: {
+                name: 'maka.text.utf8',
+                version: 1,
+              },
+              optional: false,
+            },
+          },
+        },
         connection: {
           mode: 'query',
           input: {
@@ -91280,6 +91434,446 @@ export const contracts: {
           },
           resources: {},
         },
+        createModelShareInvite: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'CreateModelShareInput',
+            type: 'object',
+            properties: {
+              scope: {
+                $ref: '#/$defs/ShareScope',
+              },
+              note: {
+                type: ['string', 'null'],
+                default: null,
+              },
+              inviteTtlSecs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+                default: null,
+              },
+              grantExpiresAtMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+                default: null,
+              },
+            },
+            additionalProperties: false,
+            required: ['scope'],
+            $defs: {
+              ShareScope: {
+                type: 'object',
+                properties: {
+                  models: {
+                    $ref: '#/$defs/ModelShareScope',
+                  },
+                  externalAgents: {
+                    $ref: '#/$defs/ExternalAgentShareScope',
+                    default: {
+                      mode: 'none',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['models'],
+              },
+              ModelShareScope: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'none',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'all',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'selected',
+                      },
+                      connectionIds: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                      models: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/ScopedModelRef',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode'],
+                  },
+                ],
+              },
+              ScopedModelRef: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  modelId: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['connectionId', 'modelId'],
+              },
+              ExternalAgentShareScope: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'none',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'all',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'selected',
+                      },
+                      runtimes: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode'],
+                  },
+                ],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ModelShareSummary',
+            type: 'object',
+            properties: {
+              shareId: {
+                type: 'string',
+              },
+              status: {
+                $ref: '#/$defs/ModelShareStatus',
+              },
+              scope: {
+                $ref: '#/$defs/ShareScope',
+              },
+              scopeSummary: {
+                $ref: '#/$defs/ModelShareScopeSummary',
+              },
+              note: {
+                type: 'string',
+              },
+              inviteExpiresAtMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              grantExpiresAtMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              createdAtMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              updatedAtMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              redeemedAtMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              consumerPeerId: {
+                type: ['string', 'null'],
+              },
+              consumerName: {
+                type: 'string',
+              },
+              lastSeenAtMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              revokedAtMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              connected: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'shareId',
+              'status',
+              'scope',
+              'scopeSummary',
+              'note',
+              'inviteExpiresAtMs',
+              'createdAtMs',
+              'updatedAtMs',
+              'consumerName',
+              'connected',
+            ],
+            $defs: {
+              ModelShareStatus: {
+                type: 'string',
+                enum: ['pending', 'active', 'revoked', 'expired'],
+              },
+              ShareScope: {
+                type: 'object',
+                properties: {
+                  models: {
+                    $ref: '#/$defs/ModelShareScope',
+                  },
+                  externalAgents: {
+                    $ref: '#/$defs/ExternalAgentShareScope',
+                    default: {
+                      mode: 'none',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['models', 'externalAgents'],
+              },
+              ModelShareScope: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'none',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'all',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'selected',
+                      },
+                      connectionIds: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                      models: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/ScopedModelRef',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode', 'connectionIds', 'models'],
+                  },
+                ],
+              },
+              ScopedModelRef: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  modelId: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['connectionId', 'modelId'],
+              },
+              ExternalAgentShareScope: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'none',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'all',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'selected',
+                      },
+                      runtimes: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode', 'runtimes'],
+                  },
+                ],
+              },
+              ModelShareScopeSummary: {
+                type: 'object',
+                properties: {
+                  modelsMode: {
+                    $ref: '#/$defs/ModelShareScopeMode',
+                  },
+                  connectionCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  modelCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  externalMode: {
+                    $ref: '#/$defs/ModelShareScopeMode',
+                  },
+                  externalCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'modelsMode',
+                  'connectionCount',
+                  'modelCount',
+                  'externalMode',
+                  'externalCount',
+                ],
+              },
+              ModelShareScopeMode: {
+                type: 'string',
+                enum: ['none', 'all', 'selected'],
+              },
+            },
+          },
+          progress: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              shareId: {
+                type: 'string',
+              },
+              uri: {
+                type: 'string',
+              },
+              inviteExpiresAtMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              directOnly: {
+                type: 'boolean',
+              },
+            },
+            required: ['shareId', 'uri', 'inviteExpiresAtMs', 'directOnly'],
+            description:
+              'Non-persistent progress event delivering a freshly signed one-time invite URI.\nNever written into durable application_operations outcomes.',
+            title: 'ModelShareUriDelivery',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
         credentialStatus: {
           mode: 'query',
           input: {
@@ -92078,6 +92672,375 @@ export const contracts: {
           },
           resources: {},
         },
+        listModelShares: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ModelSharesRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ModelSharesSnapshot',
+            type: 'object',
+            properties: {
+              shares: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/ModelShareSummary',
+                },
+              },
+              sources: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/ModelShareSourceSummary',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['shares', 'sources'],
+            $defs: {
+              ModelShareSummary: {
+                type: 'object',
+                properties: {
+                  shareId: {
+                    type: 'string',
+                  },
+                  status: {
+                    $ref: '#/$defs/ModelShareStatus',
+                  },
+                  scope: {
+                    $ref: '#/$defs/ShareScope',
+                  },
+                  scopeSummary: {
+                    $ref: '#/$defs/ModelShareScopeSummary',
+                  },
+                  note: {
+                    type: 'string',
+                  },
+                  inviteExpiresAtMs: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  grantExpiresAtMs: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  createdAtMs: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  updatedAtMs: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  redeemedAtMs: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  consumerPeerId: {
+                    type: ['string', 'null'],
+                  },
+                  consumerName: {
+                    type: 'string',
+                  },
+                  lastSeenAtMs: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  revokedAtMs: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  connected: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'shareId',
+                  'status',
+                  'scope',
+                  'scopeSummary',
+                  'note',
+                  'inviteExpiresAtMs',
+                  'createdAtMs',
+                  'updatedAtMs',
+                  'consumerName',
+                  'connected',
+                ],
+              },
+              ModelShareStatus: {
+                type: 'string',
+                enum: ['pending', 'active', 'revoked', 'expired'],
+              },
+              ShareScope: {
+                type: 'object',
+                properties: {
+                  models: {
+                    $ref: '#/$defs/ModelShareScope',
+                  },
+                  externalAgents: {
+                    $ref: '#/$defs/ExternalAgentShareScope',
+                    default: {
+                      mode: 'none',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['models', 'externalAgents'],
+              },
+              ModelShareScope: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'none',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'all',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'selected',
+                      },
+                      connectionIds: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                      models: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/ScopedModelRef',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode', 'connectionIds', 'models'],
+                  },
+                ],
+              },
+              ScopedModelRef: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  modelId: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['connectionId', 'modelId'],
+              },
+              ExternalAgentShareScope: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'none',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'all',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'selected',
+                      },
+                      runtimes: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode', 'runtimes'],
+                  },
+                ],
+              },
+              ModelShareScopeSummary: {
+                type: 'object',
+                properties: {
+                  modelsMode: {
+                    $ref: '#/$defs/ModelShareScopeMode',
+                  },
+                  connectionCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  modelCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  externalMode: {
+                    $ref: '#/$defs/ModelShareScopeMode',
+                  },
+                  externalCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'modelsMode',
+                  'connectionCount',
+                  'modelCount',
+                  'externalMode',
+                  'externalCount',
+                ],
+              },
+              ModelShareScopeMode: {
+                type: 'string',
+                enum: ['none', 'all', 'selected'],
+              },
+              ModelShareSourceSummary: {
+                type: 'object',
+                properties: {
+                  sourceId: {
+                    type: 'string',
+                  },
+                  shareId: {
+                    type: 'string',
+                  },
+                  providerRootId: {
+                    type: 'string',
+                  },
+                  providerPeerId: {
+                    type: 'string',
+                  },
+                  providerName: {
+                    type: 'string',
+                  },
+                  note: {
+                    type: 'string',
+                  },
+                  state: {
+                    $ref: '#/$defs/ModelShareSourceStatus',
+                  },
+                  connectionStatus: {
+                    $ref: '#/$defs/ModelShareConnectionStatus',
+                  },
+                  needsReconnectTicket: {
+                    type: 'boolean',
+                  },
+                  alsoInSameServer: {
+                    type: 'boolean',
+                  },
+                  scopeSummary: {
+                    $ref: '#/$defs/ModelShareScopeSummary',
+                  },
+                  expiresAtMs: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  createdAtMs: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  updatedAtMs: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  lastConnectedAtMs: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'sourceId',
+                  'shareId',
+                  'providerRootId',
+                  'providerPeerId',
+                  'providerName',
+                  'note',
+                  'state',
+                  'connectionStatus',
+                  'needsReconnectTicket',
+                  'alsoInSameServer',
+                  'scopeSummary',
+                  'createdAtMs',
+                  'updatedAtMs',
+                ],
+              },
+              ModelShareSourceStatus: {
+                type: 'string',
+                enum: ['pending', 'active', 'revoked', 'expired'],
+              },
+              ModelShareConnectionStatus: {
+                type: 'string',
+                enum: ['connecting', 'online', 'offline', 'routeExpired', 'revoked', 'expired'],
+              },
+            },
+          },
+          resources: {},
+        },
         models: {
           mode: 'query',
           input: {
@@ -92702,6 +93665,123 @@ export const contracts: {
           },
           resources: {},
         },
+        previewModelShare: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'PreviewModelShareInput',
+            type: 'object',
+            properties: {
+              uri: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['uri'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ModelSharePreview',
+            type: 'object',
+            properties: {
+              shareId: {
+                type: 'string',
+              },
+              providerName: {
+                type: 'string',
+              },
+              providerRootId: {
+                type: 'string',
+              },
+              providerPeerId: {
+                type: 'string',
+              },
+              note: {
+                type: ['string', 'null'],
+              },
+              scopeSummary: {
+                $ref: '#/$defs/ModelShareScopeSummary',
+              },
+              inviteExpiresAtMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              grantExpiresAtMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              expired: {
+                type: 'boolean',
+              },
+              isSelf: {
+                type: 'boolean',
+              },
+              existingSourceId: {
+                type: ['string', 'null'],
+              },
+              alsoInSameServer: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'shareId',
+              'providerName',
+              'providerRootId',
+              'providerPeerId',
+              'scopeSummary',
+              'inviteExpiresAtMs',
+              'expired',
+              'isSelf',
+              'alsoInSameServer',
+            ],
+            $defs: {
+              ModelShareScopeSummary: {
+                type: 'object',
+                properties: {
+                  modelsMode: {
+                    $ref: '#/$defs/ModelShareScopeMode',
+                  },
+                  connectionCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  modelCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  externalMode: {
+                    $ref: '#/$defs/ModelShareScopeMode',
+                  },
+                  externalCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'modelsMode',
+                  'connectionCount',
+                  'modelCount',
+                  'externalMode',
+                  'externalCount',
+                ],
+              },
+              ModelShareScopeMode: {
+                type: 'string',
+                enum: ['none', 'all', 'selected'],
+              },
+            },
+          },
+          resources: {},
+        },
         prices: {
           mode: 'query',
           input: {
@@ -92966,6 +94046,309 @@ export const contracts: {
           },
           resources: {},
         },
+        reissueModelShareInvite: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ReissueModelShareInput',
+            type: 'object',
+            properties: {
+              shareId: {
+                type: 'string',
+              },
+              inviteTtlSecs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+                default: null,
+              },
+            },
+            additionalProperties: false,
+            required: ['shareId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ModelShareSummary',
+            type: 'object',
+            properties: {
+              shareId: {
+                type: 'string',
+              },
+              status: {
+                $ref: '#/$defs/ModelShareStatus',
+              },
+              scope: {
+                $ref: '#/$defs/ShareScope',
+              },
+              scopeSummary: {
+                $ref: '#/$defs/ModelShareScopeSummary',
+              },
+              note: {
+                type: 'string',
+              },
+              inviteExpiresAtMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              grantExpiresAtMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              createdAtMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              updatedAtMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              redeemedAtMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              consumerPeerId: {
+                type: ['string', 'null'],
+              },
+              consumerName: {
+                type: 'string',
+              },
+              lastSeenAtMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              revokedAtMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              connected: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'shareId',
+              'status',
+              'scope',
+              'scopeSummary',
+              'note',
+              'inviteExpiresAtMs',
+              'createdAtMs',
+              'updatedAtMs',
+              'consumerName',
+              'connected',
+            ],
+            $defs: {
+              ModelShareStatus: {
+                type: 'string',
+                enum: ['pending', 'active', 'revoked', 'expired'],
+              },
+              ShareScope: {
+                type: 'object',
+                properties: {
+                  models: {
+                    $ref: '#/$defs/ModelShareScope',
+                  },
+                  externalAgents: {
+                    $ref: '#/$defs/ExternalAgentShareScope',
+                    default: {
+                      mode: 'none',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['models', 'externalAgents'],
+              },
+              ModelShareScope: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'none',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'all',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'selected',
+                      },
+                      connectionIds: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                      models: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/ScopedModelRef',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode', 'connectionIds', 'models'],
+                  },
+                ],
+              },
+              ScopedModelRef: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  modelId: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['connectionId', 'modelId'],
+              },
+              ExternalAgentShareScope: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'none',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'all',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'selected',
+                      },
+                      runtimes: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode', 'runtimes'],
+                  },
+                ],
+              },
+              ModelShareScopeSummary: {
+                type: 'object',
+                properties: {
+                  modelsMode: {
+                    $ref: '#/$defs/ModelShareScopeMode',
+                  },
+                  connectionCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  modelCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  externalMode: {
+                    $ref: '#/$defs/ModelShareScopeMode',
+                  },
+                  externalCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'modelsMode',
+                  'connectionCount',
+                  'modelCount',
+                  'externalMode',
+                  'externalCount',
+                ],
+              },
+              ModelShareScopeMode: {
+                type: 'string',
+                enum: ['none', 'all', 'selected'],
+              },
+            },
+          },
+          progress: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              shareId: {
+                type: 'string',
+              },
+              uri: {
+                type: 'string',
+              },
+              inviteExpiresAtMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              directOnly: {
+                type: 'boolean',
+              },
+            },
+            required: ['shareId', 'uri', 'inviteExpiresAtMs', 'directOnly'],
+            description:
+              'Non-persistent progress event delivering a freshly signed one-time invite URI.\nNever written into durable application_operations outcomes.',
+            title: 'ModelShareUriDelivery',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
         remove: {
           mode: 'mutation',
           input: {
@@ -93151,6 +94534,34 @@ export const contracts: {
                 required: ['connectionId', 'modelId'],
               },
             },
+          },
+          resources: {},
+        },
+        removeModelShareSource: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RemoveModelShareSourceInput',
+            type: 'object',
+            properties: {
+              sourceId: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['sourceId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RemoveModelShareSourceResult',
+            type: 'object',
+            properties: {
+              removed: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['removed'],
           },
           resources: {},
         },
@@ -93725,6 +95136,34 @@ export const contracts: {
                 ],
               },
             },
+          },
+          resources: {},
+        },
+        revokeModelShare: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RevokeModelShareInput',
+            type: 'object',
+            properties: {
+              shareId: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['shareId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RevokeModelShareResult',
+            type: 'object',
+            properties: {
+              revoked: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['revoked'],
           },
           resources: {},
         },
@@ -96813,6 +98252,424 @@ export const contracts: {
           },
           resources: {},
         },
+        updateModelShare: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'UpdateModelShareInput',
+            type: 'object',
+            properties: {
+              shareId: {
+                type: 'string',
+              },
+              scope: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/ShareScope',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+                default: null,
+              },
+              note: {
+                type: ['string', 'null'],
+                default: null,
+              },
+              grantExpiresAtMs: {
+                description: 'Present with null clears expiry; omitted leaves expiry unchanged.',
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                default: null,
+              },
+            },
+            additionalProperties: false,
+            required: ['shareId'],
+            $defs: {
+              ShareScope: {
+                type: 'object',
+                properties: {
+                  models: {
+                    $ref: '#/$defs/ModelShareScope',
+                  },
+                  externalAgents: {
+                    $ref: '#/$defs/ExternalAgentShareScope',
+                    default: {
+                      mode: 'none',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['models'],
+              },
+              ModelShareScope: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'none',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'all',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'selected',
+                      },
+                      connectionIds: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                      models: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/ScopedModelRef',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode'],
+                  },
+                ],
+              },
+              ScopedModelRef: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  modelId: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['connectionId', 'modelId'],
+              },
+              ExternalAgentShareScope: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'none',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'all',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'selected',
+                      },
+                      runtimes: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode'],
+                  },
+                ],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ModelShareSummary',
+            type: 'object',
+            properties: {
+              shareId: {
+                type: 'string',
+              },
+              status: {
+                $ref: '#/$defs/ModelShareStatus',
+              },
+              scope: {
+                $ref: '#/$defs/ShareScope',
+              },
+              scopeSummary: {
+                $ref: '#/$defs/ModelShareScopeSummary',
+              },
+              note: {
+                type: 'string',
+              },
+              inviteExpiresAtMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              grantExpiresAtMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              createdAtMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              updatedAtMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              redeemedAtMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              consumerPeerId: {
+                type: ['string', 'null'],
+              },
+              consumerName: {
+                type: 'string',
+              },
+              lastSeenAtMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              revokedAtMs: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              connected: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'shareId',
+              'status',
+              'scope',
+              'scopeSummary',
+              'note',
+              'inviteExpiresAtMs',
+              'createdAtMs',
+              'updatedAtMs',
+              'consumerName',
+              'connected',
+            ],
+            $defs: {
+              ModelShareStatus: {
+                type: 'string',
+                enum: ['pending', 'active', 'revoked', 'expired'],
+              },
+              ShareScope: {
+                type: 'object',
+                properties: {
+                  models: {
+                    $ref: '#/$defs/ModelShareScope',
+                  },
+                  externalAgents: {
+                    $ref: '#/$defs/ExternalAgentShareScope',
+                    default: {
+                      mode: 'none',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['models', 'externalAgents'],
+              },
+              ModelShareScope: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'none',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'all',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'selected',
+                      },
+                      connectionIds: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                      models: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/ScopedModelRef',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode', 'connectionIds', 'models'],
+                  },
+                ],
+              },
+              ScopedModelRef: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  modelId: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['connectionId', 'modelId'],
+              },
+              ExternalAgentShareScope: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'none',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'all',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'selected',
+                      },
+                      runtimes: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode', 'runtimes'],
+                  },
+                ],
+              },
+              ModelShareScopeSummary: {
+                type: 'object',
+                properties: {
+                  modelsMode: {
+                    $ref: '#/$defs/ModelShareScopeMode',
+                  },
+                  connectionCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  modelCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  externalMode: {
+                    $ref: '#/$defs/ModelShareScopeMode',
+                  },
+                  externalCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'modelsMode',
+                  'connectionCount',
+                  'modelCount',
+                  'externalMode',
+                  'externalCount',
+                ],
+              },
+              ModelShareScopeMode: {
+                type: 'string',
+                enum: ['none', 'all', 'selected'],
+              },
+            },
+          },
+          resources: {},
+        },
         updateNetwork: {
           mode: 'mutation',
           input: {
@@ -99504,6 +101361,375 @@ export const contracts: {
               DictationProtocol: {
                 type: 'string',
                 enum: ['deepseek_tools_asr', 'openai_audio_transcriptions'],
+              },
+            },
+          },
+          resources: {},
+        },
+        watchModelShares: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ModelSharesRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'ModelSharesSnapshot',
+            type: 'object',
+            properties: {
+              shares: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/ModelShareSummary',
+                },
+              },
+              sources: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/ModelShareSourceSummary',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['shares', 'sources'],
+            $defs: {
+              ModelShareSummary: {
+                type: 'object',
+                properties: {
+                  shareId: {
+                    type: 'string',
+                  },
+                  status: {
+                    $ref: '#/$defs/ModelShareStatus',
+                  },
+                  scope: {
+                    $ref: '#/$defs/ShareScope',
+                  },
+                  scopeSummary: {
+                    $ref: '#/$defs/ModelShareScopeSummary',
+                  },
+                  note: {
+                    type: 'string',
+                  },
+                  inviteExpiresAtMs: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  grantExpiresAtMs: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  createdAtMs: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  updatedAtMs: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  redeemedAtMs: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  consumerPeerId: {
+                    type: ['string', 'null'],
+                  },
+                  consumerName: {
+                    type: 'string',
+                  },
+                  lastSeenAtMs: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  revokedAtMs: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  connected: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'shareId',
+                  'status',
+                  'scope',
+                  'scopeSummary',
+                  'note',
+                  'inviteExpiresAtMs',
+                  'createdAtMs',
+                  'updatedAtMs',
+                  'consumerName',
+                  'connected',
+                ],
+              },
+              ModelShareStatus: {
+                type: 'string',
+                enum: ['pending', 'active', 'revoked', 'expired'],
+              },
+              ShareScope: {
+                type: 'object',
+                properties: {
+                  models: {
+                    $ref: '#/$defs/ModelShareScope',
+                  },
+                  externalAgents: {
+                    $ref: '#/$defs/ExternalAgentShareScope',
+                    default: {
+                      mode: 'none',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['models', 'externalAgents'],
+              },
+              ModelShareScope: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'none',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'all',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'selected',
+                      },
+                      connectionIds: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                      models: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/ScopedModelRef',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode', 'connectionIds', 'models'],
+                  },
+                ],
+              },
+              ScopedModelRef: {
+                type: 'object',
+                properties: {
+                  connectionId: {
+                    type: 'string',
+                  },
+                  modelId: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['connectionId', 'modelId'],
+              },
+              ExternalAgentShareScope: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'none',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'all',
+                      },
+                    },
+                    required: ['mode'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: {
+                        type: 'string',
+                        const: 'selected',
+                      },
+                      runtimes: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['mode', 'runtimes'],
+                  },
+                ],
+              },
+              ModelShareScopeSummary: {
+                type: 'object',
+                properties: {
+                  modelsMode: {
+                    $ref: '#/$defs/ModelShareScopeMode',
+                  },
+                  connectionCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  modelCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  externalMode: {
+                    $ref: '#/$defs/ModelShareScopeMode',
+                  },
+                  externalCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'modelsMode',
+                  'connectionCount',
+                  'modelCount',
+                  'externalMode',
+                  'externalCount',
+                ],
+              },
+              ModelShareScopeMode: {
+                type: 'string',
+                enum: ['none', 'all', 'selected'],
+              },
+              ModelShareSourceSummary: {
+                type: 'object',
+                properties: {
+                  sourceId: {
+                    type: 'string',
+                  },
+                  shareId: {
+                    type: 'string',
+                  },
+                  providerRootId: {
+                    type: 'string',
+                  },
+                  providerPeerId: {
+                    type: 'string',
+                  },
+                  providerName: {
+                    type: 'string',
+                  },
+                  note: {
+                    type: 'string',
+                  },
+                  state: {
+                    $ref: '#/$defs/ModelShareSourceStatus',
+                  },
+                  connectionStatus: {
+                    $ref: '#/$defs/ModelShareConnectionStatus',
+                  },
+                  needsReconnectTicket: {
+                    type: 'boolean',
+                  },
+                  alsoInSameServer: {
+                    type: 'boolean',
+                  },
+                  scopeSummary: {
+                    $ref: '#/$defs/ModelShareScopeSummary',
+                  },
+                  expiresAtMs: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  createdAtMs: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  updatedAtMs: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  lastConnectedAtMs: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'sourceId',
+                  'shareId',
+                  'providerRootId',
+                  'providerPeerId',
+                  'providerName',
+                  'note',
+                  'state',
+                  'connectionStatus',
+                  'needsReconnectTicket',
+                  'alsoInSameServer',
+                  'scopeSummary',
+                  'createdAtMs',
+                  'updatedAtMs',
+                ],
+              },
+              ModelShareSourceStatus: {
+                type: 'string',
+                enum: ['pending', 'active', 'revoked', 'expired'],
+              },
+              ModelShareConnectionStatus: {
+                type: 'string',
+                enum: ['connecting', 'online', 'offline', 'routeExpired', 'revoked', 'expired'],
               },
             },
           },

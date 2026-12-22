@@ -452,24 +452,25 @@ impl Owner {
     }
 
     fn remote_choices(&self, refresh: bool) -> (Vec<ModelChoice>, bool) {
-        let mut choices = Vec::new();
         let mut refreshing = false;
-        for peer in self
+        let peers: Vec<_> = self
             .remote_inference
             .peers()
             .into_iter()
             .filter(|p| p.online)
-        {
-            if let Some(rx) = self.remote_inference.catalog(self, &peer, refresh) {
+            .collect();
+        let mut pages = Vec::with_capacity(peers.len());
+        for peer in &peers {
+            if let Some(rx) = self.remote_inference.catalog(self, peer, refresh) {
                 if let Some(page) = rx.borrow().as_ref() {
-                    choices.extend_from_slice(&page.choices);
                     refreshing |= page.discovery == Discovery::Refreshing;
+                    pages.push((peer.clone(), page.choices.clone()));
                 } else {
                     refreshing = true;
                 }
             }
         }
-        (choices, refreshing)
+        (merge_remote_peer_choices(pages), refreshing)
     }
 }
 fn external_selection(
@@ -523,5 +524,196 @@ pub(super) fn same_model(a: &BackendPreference, b: &BackendPreference) -> bool {
                 && a.settings.model == b.settings.model
         }
         _ => false,
+    }
+}
+
+fn remote_choice_dedup_key(selection: &BackendPreference) -> Option<String> {
+    match selection {
+        BackendPreference::Model {
+            connection_id,
+            model_id,
+            service_tier,
+            ..
+        } => Some(format!(
+            "m:{connection_id}:{model_id}:{}",
+            service_tier.as_deref().unwrap_or("")
+        )),
+        BackendPreference::Executor { selection } => Some(format!(
+            "e:{}:{}:{}",
+            selection.executor,
+            selection.settings.runtime.as_deref().unwrap_or(""),
+            selection.settings.model.as_deref().unwrap_or("")
+        )),
+    }
+}
+
+fn merge_remote_peer_choices(
+    peer_choices: Vec<(
+        maka_host_runtime::application::PeerRootSummary,
+        Vec<ModelChoice>,
+    )>,
+) -> Vec<ModelChoice> {
+    let mut choices = Vec::new();
+    let mut directory_seen = std::collections::BTreeSet::<(String, String)>::new();
+    let mut share_pages = Vec::new();
+    for (peer, page) in peer_choices {
+        if peer.underlying_root_id.is_some() {
+            share_pages.push((peer, page));
+            continue;
+        }
+        for choice in page {
+            if let Some(key) = remote_choice_dedup_key(&choice.selection) {
+                directory_seen.insert((peer.root_id.clone(), key));
+            }
+            choices.push(choice);
+        }
+    }
+    for (peer, page) in share_pages {
+        let underlying = peer.underlying_root_id.as_deref().unwrap_or("");
+        for choice in page {
+            if let Some(key) = remote_choice_dedup_key(&choice.selection)
+                && directory_seen.contains(&(underlying.to_owned(), key))
+            {
+                continue;
+            }
+            choices.push(choice);
+        }
+    }
+    choices
+}
+
+#[cfg(test)]
+mod model_share_router_tests {
+    use super::*;
+    use crate::remote_inference::InferenceRouter;
+    use futures_util::future::BoxFuture;
+    use maka_host_runtime::application::{
+        Attachments, PeerRootSummary, RootCallError, RootRouter, RootStream,
+    };
+    use serde_json::Value;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    struct StaticRouter(Vec<PeerRootSummary>);
+    impl RootRouter for StaticRouter {
+        fn peers(&self) -> Vec<PeerRootSummary> {
+            self.0.clone()
+        }
+        fn call<'a>(
+            &'a self,
+            _root: &'a str,
+            _endpoint: &'a str,
+            _method: &'a str,
+            _input: Value,
+            _attachments: Attachments,
+            _mutation: Option<Uuid>,
+        ) -> BoxFuture<'a, Result<Value, RootCallError>> {
+            Box::pin(async { Ok(Value::Null) })
+        }
+        fn open_stream<'a>(
+            &'a self,
+            _root: &'a str,
+            _channel: &'a str,
+        ) -> BoxFuture<'a, Result<RootStream, RootCallError>> {
+            Box::pin(async { Err(RootCallError::Unavailable("stub".into())) })
+        }
+    }
+
+    fn model_choice(host_root_id: &str, connection_id: &str, model_id: &str) -> ModelChoice {
+        ModelChoice {
+            host_root_id: Some(host_root_id.into()),
+            host_name: Some("Host".into()),
+            provider_id: Some("test".into()),
+            service_tiers: Vec::new(),
+            aliases: Vec::new(),
+            source_name: format!("{host_root_id}:{connection_id}"),
+            label: model_id.into(),
+            thinking_levels: Vec::new(),
+            default_thinking_level: None,
+            selection: BackendPreference::Model {
+                host_root_id: Some(host_root_id.into()),
+                connection_id: connection_id.into(),
+                model_id: model_id.into(),
+                thinking_level: None,
+                service_tier: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn inference_router_isolates_base_root_router_and_deduplicates_picker_choices() {
+        let dir_root = "provider-root-1";
+        let share_route = "share:src-1";
+        let base: Arc<dyn RootRouter> = Arc::new(StaticRouter(vec![PeerRootSummary {
+            root_id: dir_root.into(),
+            name: "ProviderDir".into(),
+            online: true,
+            underlying_root_id: None,
+        }]));
+        let shares: Arc<dyn RootRouter> = Arc::new(StaticRouter(vec![PeerRootSummary {
+            root_id: share_route.into(),
+            name: "ProviderShare".into(),
+            online: true,
+            underlying_root_id: Some(dir_root.into()),
+        }]));
+
+        // Base RootRouter (SessionList / cross-root RPCs) never exposes share:* sources.
+        assert_eq!(base.peers().len(), 1);
+        assert!(
+            base.peers()
+                .iter()
+                .all(|p| !p.root_id.starts_with("share:"))
+        );
+
+        let combined = InferenceRouter::combine(Some(base), Some(shares)).unwrap();
+        let peers = combined.peers();
+        assert_eq!(peers.len(), 2);
+        assert!(peers.iter().any(|p| p.root_id == dir_root));
+        assert!(peers.iter().any(|p| p.root_id == share_route));
+
+        // Cross-root RPC against share:* is rejected even on InferenceRouter.
+        let err = combined
+            .call(
+                share_route,
+                "agent",
+                "sessions",
+                Value::Null,
+                Attachments::new(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RootCallError::Rejected(_)));
+
+        // Picker deduplication collapses overlapping (underlying_root_id, connection, model)
+        // while keeping unshared directory models AND extra share-only models.
+        let merged = merge_remote_peer_choices(vec![
+            (
+                peers[0].clone(),
+                vec![
+                    model_choice(dir_root, "conn-a", "gpt-shared"),
+                    model_choice(dir_root, "conn-a", "gpt-dir-only"),
+                ],
+            ),
+            (
+                peers[1].clone(),
+                vec![
+                    model_choice(share_route, "conn-a", "gpt-shared"),
+                    model_choice(share_route, "conn-b", "gpt-share-only"),
+                ],
+            ),
+        ]);
+        let ids: Vec<String> = merged
+            .iter()
+            .map(|c| format!("{}:{}", c.source_name, c.label))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "provider-root-1:conn-a:gpt-shared",
+                "provider-root-1:conn-a:gpt-dir-only",
+                "share:src-1:conn-b:gpt-share-only",
+            ]
+        );
     }
 }

@@ -300,6 +300,154 @@ impl RemoteModelSharingPolicy {
     pub fn allows_external(&self, co_located: bool) -> bool {
         self.allows_models(co_located) && self.share_external_agents
     }
+
+    pub fn effective_scope(&self, co_located: bool) -> ShareScope {
+        let models = if self.allows_models(co_located) {
+            ModelShareScope::All
+        } else {
+            ModelShareScope::None
+        };
+        let external_agents = if self.allows_external(co_located) {
+            ExternalAgentShareScope::All
+        } else {
+            ExternalAgentShareScope::None
+        };
+        ShareScope {
+            models,
+            external_agents,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "ScopedModelRef")]
+pub struct ScopedModelRef {
+    pub connection_id: String,
+    pub model_id: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "mode",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "ModelShareScope")]
+pub enum ModelShareScope {
+    #[default]
+    None,
+    All,
+    Selected {
+        #[serde(default)]
+        connection_ids: Vec<String>,
+        #[serde(default)]
+        models: Vec<ScopedModelRef>,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "mode",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "ExternalAgentShareScope")]
+pub enum ExternalAgentShareScope {
+    #[default]
+    None,
+    All,
+    Selected {
+        #[serde(default)]
+        runtimes: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "ShareScope")]
+pub struct ShareScope {
+    pub models: ModelShareScope,
+    #[serde(default)]
+    pub external_agents: ExternalAgentShareScope,
+}
+
+impl ShareScope {
+    pub fn allows_any_models(&self) -> bool {
+        match &self.models {
+            ModelShareScope::None => false,
+            ModelShareScope::All => true,
+            ModelShareScope::Selected {
+                connection_ids,
+                models,
+            } => !connection_ids.is_empty() || !models.is_empty(),
+        }
+    }
+
+    pub fn allows_model(&self, connection_id: &str, model_id: &str) -> bool {
+        match &self.models {
+            ModelShareScope::None => false,
+            ModelShareScope::All => true,
+            ModelShareScope::Selected {
+                connection_ids,
+                models,
+            } => {
+                connection_ids.iter().any(|id| id == connection_id)
+                    || models
+                        .iter()
+                        .any(|m| m.connection_id == connection_id && m.model_id == model_id)
+            }
+        }
+    }
+
+    pub fn allows_any_external(&self) -> bool {
+        match &self.external_agents {
+            ExternalAgentShareScope::None => false,
+            ExternalAgentShareScope::All => true,
+            ExternalAgentShareScope::Selected { runtimes } => !runtimes.is_empty(),
+        }
+    }
+
+    pub fn allows_external(&self, runtime: &str) -> bool {
+        match &self.external_agents {
+            ExternalAgentShareScope::None => false,
+            ExternalAgentShareScope::All => true,
+            ExternalAgentShareScope::Selected { runtimes } => {
+                runtimes.iter().any(|allowed| allowed == runtime)
+            }
+        }
+    }
+
+    pub fn selected_external_runtimes(&self) -> Option<&[String]> {
+        match &self.external_agents {
+            ExternalAgentShareScope::Selected { runtimes } => Some(runtimes.as_slice()),
+            ExternalAgentShareScope::None | ExternalAgentShareScope::All => None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.allows_any_models() && !self.allows_any_external()
+    }
+
+    pub fn normalize(&mut self) {
+        if let ModelShareScope::Selected {
+            connection_ids,
+            models,
+        } = &mut self.models
+        {
+            connection_ids.sort();
+            connection_ids.dedup();
+            models.sort();
+            models.dedup();
+            models.retain(|m| !connection_ids.iter().any(|c| c == &m.connection_id));
+        }
+        if let ExternalAgentShareScope::Selected { runtimes } = &mut self.external_agents {
+            runtimes.sort();
+            runtimes.dedup();
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

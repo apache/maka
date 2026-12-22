@@ -78,13 +78,20 @@ pub(super) struct PublicRelay {
 }
 
 #[derive(Clone)]
-struct RoomListener(Arc<GuestRooms>);
+struct RoomListener {
+    rooms: Arc<GuestRooms>,
+    model_shares: Option<Arc<maka_cli::model_share::ModelShareService>>,
+}
 
 impl RoomListener {
-    fn attach(&self, transport: HostPeerTransport) -> Result<HostPeerTransport, HostError> {
-        let rooms_v2 = self.0.clone();
-        let rooms_v1 = self.0.clone();
-        transport
+    fn attach(
+        &self,
+        transport: HostPeerTransport,
+        share_gate: Option<Arc<maka_cli::model_share::TransportExecutionGate>>,
+    ) -> Result<HostPeerTransport, HostError> {
+        let rooms_v2 = self.rooms.clone();
+        let rooms_v1 = self.rooms.clone();
+        let transport = transport
             .with_alpn(maka_remote_transport::ROOM_ALPN_V2, move |connection| {
                 let rooms = rooms_v2.clone();
                 async move { rooms.home()?.serve(connection).await }
@@ -92,15 +99,20 @@ impl RoomListener {
             .with_alpn(maka_remote_transport::ROOM_ALPN, move |connection| {
                 let rooms = rooms_v1.clone();
                 async move { rooms.home()?.serve(connection).await }
-            })
+            })?;
+        match (&self.model_shares, share_gate) {
+            (Some(shares), Some(gate)) => shares.attach_with_gate(transport, gate),
+            (Some(shares), None) => shares.attach(transport),
+            (None, _) => Ok(transport),
+        }
     }
 
     fn set_local_relay_secrets(&self, relays: &[Relay]) {
-        self.0.set_local_relay_secrets(relays);
+        self.rooms.set_local_relay_secrets(relays);
     }
 
     fn set_server_relays(&self, relays: &[Relay]) {
-        self.0.set_server_relays(relays);
+        self.rooms.set_server_relays(relays);
     }
 
     fn set_server_room_relays(
@@ -108,25 +120,25 @@ impl RoomListener {
         mapping: Option<(String, Vec<maka_remote_pairing::RelayEndpoint>)>,
         authenticated: bool,
     ) {
-        self.0.set_server_room_relays(mapping, authenticated);
+        self.rooms.set_server_room_relays(mapping, authenticated);
     }
 
     fn builtin_external_room_relays(&self) -> Option<Vec<maka_remote_pairing::RelayEndpoint>> {
-        self.0.builtin_external_room_relays()
+        self.rooms.builtin_external_room_relays()
     }
 
     fn map_server_room_relays(
         &self,
         routes: &[maka_remote_pairing::RelayEndpoint],
     ) -> Vec<maka_remote_pairing::RelayEndpoint> {
-        self.0.map_server_room_relays(routes)
+        self.rooms.map_server_room_relays(routes)
     }
 
     fn set_joined_server(
         &self,
         server: Option<(maka_remote_transport::maka_server::MakaServerClient, String)>,
     ) {
-        self.0.set_joined_server(server);
+        self.rooms.set_joined_server(server);
     }
 
     async fn announce_relays_before_stop(
@@ -135,9 +147,15 @@ impl RoomListener {
         server_relays: Option<&[Relay]>,
         next_endpoints: Vec<maka_remote_pairing::RelayEndpoint>,
     ) {
-        self.0
+        self.rooms
             .announce_relays_before_stop(local_relays, server_relays, next_endpoints)
             .await;
+    }
+
+    async fn network_change(&self) {
+        if let Some(shares) = &self.model_shares {
+            shares.network_change().await;
+        }
     }
 }
 
@@ -249,7 +267,10 @@ pub(super) async fn supervise(
     let mut active_builtin_config = saved_builtin.clone();
     let guests = product.rooms.as_ref().ok_or("Missing Room runtime")?;
     guests.resume().await?;
-    let rooms = RoomListener(guests.clone());
+    let rooms = RoomListener {
+        rooms: guests.clone(),
+        model_shares: product.model_shares.clone(),
+    };
     let mut public = Public::load(host, rooms, routing.relay).await;
     let sync = async |membership, public: &mut Public| {
         start_sync(
@@ -1269,6 +1290,34 @@ async fn read_public_relay(host: &Host) -> Result<PublicRelay, HostError> {
 struct Running {
     cancel: CancellationToken,
     task: JoinHandle<Result<(), HostError>>,
+    share_gate: Option<Arc<maka_cli::model_share::TransportExecutionGate>>,
+}
+
+enum TransportStopDecision {
+    KeepRunning,
+    StopImmediate,
+    StopPlanned(Option<tokio::sync::OwnedRwLockWriteGuard<()>>),
+}
+
+fn decide_transport_rotation(
+    refresh: crate::server::RelayRefresh,
+    needs_grant_rotation: bool,
+    transport_finished: bool,
+    gate: Option<&maka_cli::model_share::TransportExecutionGate>,
+) -> TransportStopDecision {
+    if refresh == crate::server::RelayRefresh::RoutesChanged || transport_finished {
+        return TransportStopDecision::StopImmediate;
+    }
+    if !needs_grant_rotation {
+        return TransportStopDecision::KeepRunning;
+    }
+    match gate {
+        Some(gate) => match gate.try_begin_planned_stop() {
+            Some(guard) => TransportStopDecision::StopPlanned(Some(guard)),
+            None => TransportStopDecision::KeepRunning,
+        },
+        None => TransportStopDecision::StopPlanned(None),
+    }
 }
 
 impl Running {
@@ -1351,7 +1400,7 @@ fn start_public(
                 () = cancel.cancelled() => {host.stop_remote_path(PathSource::ManualPublic);return Ok(());},
                 result = bind => result,
             };
-            let result = match transport.and_then(|transport| rooms.attach(transport)) {
+            let result = match transport.and_then(|transport| rooms.attach(transport, None)) {
                 Ok(transport) => {
                     router.set_dialer(PathSource::ManualPublic, Some(transport.dialer()));
                     let result = transport.serve(ingress, cancel, |peer, sas| {
@@ -1371,7 +1420,11 @@ fn start_public(
             Ok(())
         }
     });
-    Some(Running { cancel, task })
+    Some(Running {
+        cancel,
+        task,
+        share_gate: None,
+    })
 }
 
 async fn start_sync(
@@ -1450,7 +1503,11 @@ async fn start_sync(
                     Ok(())
                 }
             });
-            Some(Running { cancel, task })
+            Some(Running {
+                cancel,
+                task,
+                share_gate: None,
+            })
         }
         Err(error) => {
             host.remote_path_error(PathSource::ServerDefault, error.to_string());
@@ -1708,11 +1765,12 @@ async fn sync_directory(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let rotate_for_grant = refresh == crate::server::RelayRefresh::GrantsUpdated
-                && membership.relays().is_ok_and(|relays| {
-                    router.dialer_needs_grant_rotation(PathSource::ServerDefault, now_secs, &relays)
-                });
-            if (refresh == crate::server::RelayRefresh::RoutesChanged || rotate_for_grant)
+            let needs_grant_rotation = membership.relays().is_ok_and(|relays| {
+                router.dialer_needs_grant_rotation(PathSource::ServerDefault, now_secs, &relays)
+            });
+            let announce_for_grant =
+                refresh == crate::server::RelayRefresh::GrantsUpdated && needs_grant_rotation;
+            if (refresh == crate::server::RelayRefresh::RoutesChanged || announce_for_grant)
                 && let Ok(next_server_relays) = membership.relays()
             {
                 let next_endpoints = if !effective_public.relays.is_empty() {
@@ -1726,16 +1784,30 @@ async fn sync_directory(
             }
             let desired_relay_only =
                 desired_server_relay_only(&effective_public, &membership.relay_urls);
-            if (refresh == crate::server::RelayRefresh::RoutesChanged
-                || rotate_for_grant
-                || transport_relay_only.is_some_and(|current| current != desired_relay_only)
+            let force_stop = transport_relay_only
+                .is_some_and(|current| current != desired_relay_only)
                 || transport
                     .as_ref()
-                    .is_some_and(|running| running.task.is_finished()))
-                && let Some(running) = transport.take()
-            {
-                running.stop().await?;
-                transport_relay_only = None;
+                    .is_some_and(|running| running.task.is_finished());
+            let gate = transport
+                .as_ref()
+                .and_then(|running| running.share_gate.as_deref());
+            match decide_transport_rotation(refresh, needs_grant_rotation, force_stop, gate) {
+                TransportStopDecision::KeepRunning => {}
+                TransportStopDecision::StopImmediate => {
+                    if let Some(running) = transport.take() {
+                        transport_relay_only = None;
+                        running.stop().await?;
+                    }
+                }
+                TransportStopDecision::StopPlanned(drain_guard) => {
+                    if let Some(running) = transport.take() {
+                        transport_relay_only = None;
+                        let result = running.stop().await;
+                        drop(drain_guard);
+                        result?;
+                    }
+                }
             }
             if reconcile_public {
                 if let Some(previous) = manual.take() {
@@ -1945,6 +2017,7 @@ async fn sync_directory(
                 web_enabled.send_modify(|_| {});
             }
             router.network_change().await;
+            rooms.network_change().await;
             delay = HEARTBEAT;
         }
     }
@@ -2031,6 +2104,8 @@ fn start_joined(
     rooms.set_server_relays(&relays);
     let rooms = rooms.clone();
     let cancel = stop.child_token();
+    let share_gate = Arc::new(maka_cli::model_share::TransportExecutionGate::new());
+    let task_gate = share_gate.clone();
     let task = tokio::spawn({
         let host = host.clone();
         let cancel = cancel.clone();
@@ -2066,29 +2141,30 @@ fn start_joined(
                 () = cancel.cancelled() => return Ok(()),
                 result = bind => result,
             };
-            let result = match transport.and_then(|transport| rooms.attach(transport)) {
-                Ok(transport) => {
-                    router.set_dialer(PathSource::ServerDefault, Some(transport.dialer()));
-                    let result = transport
-                        .serve(ingress, cancel, |peer, sas| {
-                            if let Some(output) = &output {
-                                let event = serde_json::json!({
-                                    "kind": "peerSas",
-                                    "peerId": peer.as_str(),
-                                    "sas": sas,
-                                });
-                                let _ = output.try_send(format!(
-                                    "{event}
+            let result =
+                match transport.and_then(|transport| rooms.attach(transport, Some(task_gate))) {
+                    Ok(transport) => {
+                        router.set_dialer(PathSource::ServerDefault, Some(transport.dialer()));
+                        let result = transport
+                            .serve(ingress, cancel, |peer, sas| {
+                                if let Some(output) = &output {
+                                    let event = serde_json::json!({
+                                        "kind": "peerSas",
+                                        "peerId": peer.as_str(),
+                                        "sas": sas,
+                                    });
+                                    let _ = output.try_send(format!(
+                                        "{event}
 "
-                                ));
-                            }
-                        })
-                        .await;
-                    router.set_dialer(PathSource::ServerDefault, None);
-                    result
-                }
-                Err(error) => Err(error),
-            };
+                                    ));
+                                }
+                            })
+                            .await;
+                        router.set_dialer(PathSource::ServerDefault, None);
+                        result
+                    }
+                    Err(error) => Err(error),
+                };
             if let Err(error) = result {
                 host.remote_path_error(PathSource::ServerDefault, error.to_string());
                 log::warn!("Maka Server peer transport stopped: {error}");
@@ -2096,7 +2172,11 @@ fn start_joined(
             Ok(())
         }
     });
-    Running { cancel, task }
+    Running {
+        cancel,
+        task,
+        share_gate: Some(share_gate),
+    }
 }
 
 pub(crate) async fn read_ca(path: PathBuf) -> Result<Vec<u8>, HostError> {
@@ -2672,6 +2752,40 @@ mod tests {
                 force_relay_only: true,
             },
             std::slice::from_ref(&server_ep),
+        ));
+    }
+
+    #[test]
+    fn decide_transport_rotation_defers_while_active_then_rotates_on_unchanged_heartbeat() {
+        use crate::server::RelayRefresh;
+        use maka_cli::model_share::TransportExecutionGate;
+
+        let gate = TransportExecutionGate::new();
+        let exec_permit = gate.enter_execution().expect("enter execution");
+        assert!(matches!(
+            decide_transport_rotation(RelayRefresh::GrantsUpdated, true, false, Some(&gate)),
+            TransportStopDecision::KeepRunning
+        ));
+        assert!(matches!(
+            decide_transport_rotation(RelayRefresh::Unchanged, true, false, Some(&gate)),
+            TransportStopDecision::KeepRunning
+        ));
+        drop(exec_permit);
+        let decision = decide_transport_rotation(RelayRefresh::Unchanged, true, false, Some(&gate));
+        let guard = match decision {
+            TransportStopDecision::StopPlanned(Some(guard)) => guard,
+            _ => panic!("expected StopPlanned after execution drained"),
+        };
+        assert!(
+            gate.enter_execution().is_none(),
+            "new execution must be rejected once planned stop holds the gate"
+        );
+        drop(guard);
+        let other_gate = TransportExecutionGate::new();
+        let _busy = other_gate.enter_execution().expect("busy");
+        assert!(matches!(
+            decide_transport_rotation(RelayRefresh::RoutesChanged, false, false, Some(&other_gate)),
+            TransportStopDecision::StopImmediate
         ));
     }
 }
