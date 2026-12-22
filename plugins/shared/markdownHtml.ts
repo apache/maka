@@ -78,7 +78,19 @@ export function sanitizeExportImgSrc(
 export const ASTERISK_EMPHASIS_RE = /(?<!\*)\*(?![*\s])(.+?)(?<![*\s])\*(?!\*)/g;
 
 export function formatTextEmphases(raw: string, paragraph = false): string {
-  let out = escHtml(raw);
+  let open = '\uE000';
+  let close = '\uE001';
+  while (raw.includes(open) || raw.includes(close)) {
+    open += '\uE000';
+    close += '\uE001';
+  }
+  const escaped: string[] = [];
+  const source = raw.replace(/\\([!"#$%&'()*+,\-./:;<=>?@\[\]^_`{|}~])/g, (_m, ch: string) => {
+    const idx = escaped.length;
+    escaped.push(ch);
+    return `${open}${idx}${close}`;
+  });
+  let out = escHtml(source);
   if (paragraph) {
     out = out.replace(/(?<! ) {2,}\n|(?<!\\)((?:\\\\)*)\\\n/g, '$1<br />').replaceAll('\n', ' ');
   }
@@ -88,6 +100,10 @@ export function formatTextEmphases(raw: string, paragraph = false): string {
   out = out.replace(/~~(.+?)~~/g, '<del>$1</del>');
   out = out.replace(ASTERISK_EMPHASIS_RE, '<em>$1</em>');
   out = out.replace(/(?<![\w\\])_(?!_)(.+?)(?<!_)_(?!\w)/g, '<em>$1</em>');
+  if (escaped.length > 0) {
+    const restoreRe = new RegExp(`${open}(\\d+)${close}`, 'g');
+    out = out.replace(restoreRe, (_m, index: string) => escHtml(escaped[Number(index)] ?? ''));
+  }
   return out;
 }
 
@@ -124,28 +140,16 @@ export function renderInlineMarkdown(
 ): string {
   const assets = options.assetDataUris ?? EMPTY_ASSETS;
   const enableWikilinks = options.enableWikilinks ?? false;
-  let open = '\uE000';
-  let close = '\uE001';
-  while (raw.includes(open) || raw.includes(close)) {
-    open += '\uE000';
-    close += '\uE001';
-  }
-  const escaped: string[] = [];
-  const source = raw.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, (_m, ch: string) => {
-    const idx = escaped.length;
-    escaped.push(ch);
-    return `${open}${idx}${close}`;
-  });
   // Tokenize raw inline constructs before HTML escaping so '&' in URLs is escaped once
   // and script/data URL schemes are rejected before emitting anchor or image tags.
   const tokenRe =
-    /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|(!\[([^\]]*)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|(\[([^\]]+)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|(\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)/g;
+    /(?<![\\`])(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|((?<!\\)!\[([^\]]*)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|((?<!\\)\[([^\]]+)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|((?<!\\)\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)/g;
   let out = '';
   let lastIdx = 0;
-  let match: RegExpExecArray | null = tokenRe.exec(source);
+  let match: RegExpExecArray | null = tokenRe.exec(raw);
   while (match !== null) {
     if (match.index > lastIdx) {
-      out += formatTextEmphases(source.slice(lastIdx, match.index), paragraph);
+      out += formatTextEmphases(raw.slice(lastIdx, match.index), paragraph);
     }
     if (match[1]) {
       const delim = match[1].length;
@@ -200,14 +204,10 @@ export function renderInlineMarkdown(
       }
     }
     lastIdx = match.index + match[0].length;
-    match = tokenRe.exec(source);
+    match = tokenRe.exec(raw);
   }
-  if (lastIdx < source.length) {
-    out += formatTextEmphases(source.slice(lastIdx), paragraph);
-  }
-  if (escaped.length > 0) {
-    const restoreRe = new RegExp(`${open}(\\d+)${close}`, 'g');
-    out = out.replace(restoreRe, (_m, index: string) => escHtml(escaped[Number(index)] ?? ''));
+  if (lastIdx < raw.length) {
+    out += formatTextEmphases(raw.slice(lastIdx), paragraph);
   }
   return out;
 }

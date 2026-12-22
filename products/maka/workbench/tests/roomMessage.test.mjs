@@ -34,6 +34,7 @@ import {
   MAX_ROOM_INVITE_USES,
   parseRoomInviteMaxUses,
   formatInlineRoleMention,
+  formatRoomPreviewText,
   formatRoomQuote,
   isGroupContinuation,
   isHumanRoomMember,
@@ -94,16 +95,33 @@ test('Stage quote labels keep literal Markdown punctuation in Room and exports',
     'Q4/`signed`/Terms.pdf · Page 2',
     'Q4/$var$/Terms.pdf · Page 2',
     'Q4/~old~/Terms.pdf · Page 2',
+    'Q4/[draft](v2).pdf · Page 2',
   ];
   for (const label of labels) {
     const block = formatRoomQuote({ label, text: 'Notice within 30 days.' });
     assert.equal(markdownToPlainText(block).split('\n')[0], label);
-    assert.ok(renderMarkdownToHtml(block).includes(`<strong>${label}</strong>`));
+    const html = renderMarkdownToHtml(block);
+    assert.ok(html.includes(`<strong>${label}</strong>`));
+    assert.ok(!html.includes('<a href="v2"'));
+    assert.ok(formatRoomPreviewText(block).includes(label));
   }
   assert.equal(
     formatRoomQuote({ label: 'Q4/_signed_/Terms.pdf · Page 2', text: 'line' }),
     '> **Q4/\\_signed\\_/Terms.pdf · Page 2**\n> line',
   );
+});
+
+test('Quote labels with plain underscores stay searchable and previews show the original name', () => {
+  const label = 'Q4_report.pdf · Page 2';
+  const block = formatRoomQuote({ label, text: 'Notice within 30 days.' });
+  assert.equal(block.split('\n')[0], `> **${label}**`);
+  assert.ok(formatRoomPreviewText(block).includes(label));
+  assert.equal(markdownToPlainText(block).split('\n')[0], label);
+
+  const escaped = formatRoomQuote({ label: 'Q4/_signed_/Terms.pdf · Page 2', text: 'line' });
+  const preview = formatRoomPreviewText(escaped);
+  assert.ok(preview.includes('Q4/_signed_/Terms.pdf · Page 2'));
+  assert.ok(!preview.includes('\\_'));
 });
 
 test('roomInlineSegments splits single-line plain text and inline mention tokens', () => {

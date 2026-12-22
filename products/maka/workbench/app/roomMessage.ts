@@ -471,7 +471,17 @@ function isBlockquoteLine(line: string): boolean {
 }
 
 function escapeQuoteLabel(label: string): string {
-  return label.replace(/[\\`*_~$]/g, '\\$&');
+  return label.replace(/[\\`*_~$\[]/g, (ch, offset: number, text: string) => {
+    // Keep underscores inside words (for example Q4_report.pdf) literal so search still finds them.
+    if (
+      ch === '_' &&
+      /[A-Za-z0-9]/.test(text[offset - 1] ?? '') &&
+      /[A-Za-z0-9]/.test(text[offset + 1] ?? '')
+    ) {
+      return ch;
+    }
+    return `\\${ch}`;
+  });
 }
 
 export function formatRoomQuote(quote: QuoteRef): string {
@@ -482,7 +492,7 @@ export function formatRoomQuote(quote: QuoteRef): string {
     .join('\n');
   const block = header + body;
   // The Room host scans even blockquotes for mentions and unescapes a backslash before @.
-  const quoted = block.includes('](maka://') ? block.replace(/\[(?=\\?@)/g, '\\u005b') : block;
+  const quoted = block.includes('](maka://') ? block.replace(/\\?\[(?=\\?@)/g, '\\u005b') : block;
   return quote.note ? `${quoted}\n\n${quote.note}` : quoted;
 }
 
@@ -555,7 +565,7 @@ export function stripInlineMention(text: string, sessionId: string): string {
   return text.replace(re, '');
 }
 
-const MARKDOWN_LINK_RE = /\[((?:\\[^\r\n]|[^\]\\\r\n])+)\]\((?:[^)\r\n]+)\)/g;
+const MARKDOWN_LINK_RE = /(?<!\\)\[((?:\\[^\r\n]|[^\]\\\r\n])+)\]\((?:[^)\r\n]+)\)/g;
 
 /** Format raw Room message Markdown into clean single/multi-line preview prose for quotes, pins, and search snippets. */
 export type RoomLink = {
@@ -571,6 +581,7 @@ export function formatRoomLatency(rttMs: number): string {
 export function formatRoomPreviewText(text: string): string {
   return text
     .replace(MARKDOWN_LINK_RE, (_, label: string) => label.replace(/\\([\[\]\\])/g, '$1'))
+    .replace(/\\([\\`*_{}\[\]()#+\-.!|>~$])/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
 }

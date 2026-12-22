@@ -201,6 +201,25 @@ test('formatMessagesAsMarkdown and formatMessagesAsPlainText handle single and m
   assert.equal(formatMessagesAsPlainText([]), '');
 });
 
+test('exports keep inline code backslashes and math TeX intact when escapes are present', () => {
+  const md = ['Quote: **Q4/\\_signed\\_/Terms.pdf**', 'Regex: `a\\.b` and math $x\\_i$.'].join(
+    '\n',
+  );
+  const messages = [{ role: 'user', author: 'You', markdown: md }];
+  const seenTex = [];
+  const html = buildMessageExportHtml(messages, {
+    renderMathSvg: (tex) => {
+      seenTex.push(tex);
+      return '<svg></svg>';
+    },
+  });
+  assert.deepEqual(seenTex, ['x_i']);
+  assert.ok(html.includes('<strong>Q4/_signed_/Terms.pdf</strong>'));
+  assert.ok(html.includes('<code>a\\.b</code>'));
+  assert.ok(markdownToPlainText(md).includes('Q4/_signed_/Terms.pdf'));
+  assert.ok(markdownToPlainText(md).includes('a\\.b'));
+});
+
 test('exports preserve spaced asterisks alongside emphasis', () => {
   const text = 'Volume: 2 * 3 * 4 = *24*';
   const messages = [exportMessageFromHistoryRow({ key: 'row-1', role: 'assistant', text })];
