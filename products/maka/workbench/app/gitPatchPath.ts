@@ -16,16 +16,22 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+import { Buffer } from 'buffer';
+
 export function unquoteGitPath(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed === '/dev/null') return '';
   let unquoted = trimmed;
   if (unquoted.startsWith('"') && unquoted.endsWith('"')) {
-    try {
-      unquoted = JSON.parse(unquoted);
-    } catch {
-      unquoted = unquoted.slice(1, -1);
-    }
+    // Git escapes bytes, not Unicode code points. Decode after joining the octets.
+    const bytes = Array.from(
+      unquoted.slice(1, -1).matchAll(/([^\\]+)|\\([0-7]{3}|.)/g),
+      ([, plain, escape]) =>
+        plain !== undefined
+          ? Buffer.from(plain)
+          : Buffer.from(escape.length === 3 ? [Number.parseInt(escape, 8)] : escape),
+    );
+    unquoted = Buffer.concat(bytes).toString('utf8');
   }
   if (unquoted.startsWith('a/') || unquoted.startsWith('b/')) {
     return unquoted.slice(2);
