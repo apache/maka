@@ -227,10 +227,9 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
       }
     } else if (link?.target === 'scan') {
       clearDeepLink();
-      const routes = nav.routes();
-      if (routes[routes.length - 1]?.name !== 'scan') {
-        nav.push({ name: 'scan', purpose: 'pair' });
-      }
+      const current = nav.routes().at(-1);
+      if (current?.name !== 'scan') nav.push({ name: 'scan', purpose: 'pair' });
+      else if (current.purpose === 'server') nav.replace({ name: 'scan', purpose: 'pair' });
     }
   });
 
@@ -603,16 +602,19 @@ function MainTabShell() {
         else chatsNav.push(confirmation);
         selectTab(0);
       });
-    } else if (link.target === 'chats' || link.target === 'newChat') {
+    } else if (link.target === 'chats' || link.target === 'newChat' || link.target === 'pending') {
       untracked(() => {
         runningOpen.set(false);
-        if (isPairingModalOpen()) closeAddComputerFlow();
-        if (chatsNav.routes().length > 1) chatsNav.popToRoot();
-        selectTab(0);
-        if (link.target === 'newChat') newChatOpen.set(true);
+        if (isPairingModalOpen() && !isPairingBusy() && !currentPendingTicket()) {
+          closeAddComputerFlow();
+        }
+        const pending = link.target === 'pending';
+        const nav = pending ? inboxNav : chatsNav;
+        if (nav.routes().length > 1) nav.popToRoot();
+        selectTab(pending ? 1 : 0);
+        newChatOpen.set(link.target === 'newChat');
       });
-    } else if (link.target === 'pending') selectTab(1);
-    else if (link.target === 'settings') selectTab(2);
+    } else if (link.target === 'settings') selectTab(2);
   });
 
   const openMirrorSession = (ref: SessionRef, replace?: MirrorDetail) => {

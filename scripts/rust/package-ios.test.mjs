@@ -51,6 +51,10 @@ test('device and simulator use their own platform and deployment target', () => 
     assert.equal(settings.profile, profile);
     assert.equal(settings.triple, triple);
     assert.deepEqual(info.CFBundleSupportedPlatforms, [platform]);
+    assert.deepEqual(
+      info.UIApplicationShortcutItems.map((item) => item.UIApplicationShortcutItemType),
+      ['maka://new-chat', 'maka://scan', 'maka://pending'],
+    );
     assert.deepEqual(info.UIBackgroundModes, ['fetch']);
     assert.deepEqual(info.BGTaskSchedulerPermittedIdentifiers, [`${settings.bundleId}.sessions`]);
     assert.equal(info.MinimumOSVersion, '15.0');
@@ -397,6 +401,11 @@ test('stages localized privacy prompts, shortcut titles and Siri phrases', {
       for (const key of Object.keys(english)) {
         assert.match(phrases[key], /\$\{applicationName\}/);
         assert.notEqual(phrases[key], key);
+      }
+      const shortcuts = strings(tag, 'InfoPlist');
+      for (const { UIApplicationShortcutItemTitle: title } of info.UIApplicationShortcutItems) {
+        assert.ok(shortcuts[title]);
+        assert.notEqual(shortcuts[title], title);
       }
       const titles = strings(tag, 'Localizable');
       assert.notEqual(titles['New Chat'], 'New Chat');

@@ -51,6 +51,12 @@ const shortcutPhrases = {
   },
 };
 const launchScreen = { UIColorName: 'LaunchBackground', UIImageName: 'LaunchMark' };
+const quickActions = [
+  { url: 'maka://new-chat', title: 'New Chat', icon: 'square.and.pencil' },
+  { url: 'maka://scan', title: 'Scan QR Code', icon: 'qrcode.viewfinder' },
+  { url: 'maka://pending', title: 'Pending', icon: 'tray' },
+];
+
 const localizedUsageDescriptions = {
   NSLocalNetworkUsageDescription: 'Connect to your Maka Host and discover a direct connection.',
   NSMicrophoneUsageDescription:
@@ -196,6 +202,11 @@ export function appInfo({ platform, bundleId, appVersion, buildNumber }) {
     'CFBundleIcons~ipad': icon('AppIcon76', 'AppIcon83.5'),
     UIDeviceFamily: [1, 2],
     MinimumOSVersion: minimumOS,
+    UIApplicationShortcutItems: quickActions.map(({ url, title, icon }) => ({
+      UIApplicationShortcutItemType: url,
+      UIApplicationShortcutItemTitle: title,
+      UIApplicationShortcutItemIconSymbolName: icon,
+    })),
     UIApplicationSceneManifest: { UIApplicationSupportsMultipleScenes: false },
     UIBackgroundModes: ['fetch'],
     BGTaskSchedulerPermittedIdentifiers: [`${bundleId}.sessions`],
@@ -484,6 +495,7 @@ export async function stageLocalizations(app) {
     const descriptions = {};
     for (const [field, message] of Object.entries(localizedUsageDescriptions))
       descriptions[field] = translate(message);
+    for (const { title } of quickActions) descriptions[title] = translate(title);
     const directory = join(app, `${appleLocalization}.lproj`);
     await mkdir(directory);
     await writeFile(join(directory, 'InfoPlist.strings'), plist(descriptions));
