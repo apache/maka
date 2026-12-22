@@ -208,6 +208,31 @@ async fn next_room_event(mut events: Events) -> (Events, Result<RoomMemberEvent>
     (events, result)
 }
 
+type SharedDialOutcome = StdResult<(Arc<Link>, RoomClient), String>;
+
+struct InFlightDial {
+    target: Option<(String, RoomRoutes)>,
+    outcome: tokio::sync::watch::Sender<Option<SharedDialOutcome>>,
+}
+
+struct InFlightDialGuard {
+    dials: Arc<Mutex<HashMap<String, Arc<InFlightDial>>>>,
+    key: String,
+    entry: Arc<InFlightDial>,
+}
+
+impl Drop for InFlightDialGuard {
+    fn drop(&mut self) {
+        let mut dials = self.dials.lock().unwrap();
+        if dials
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.entry))
+        {
+            dials.remove(&self.key);
+        }
+    }
+}
+
 struct Guest {
     receiver: Arc<RwLock<Option<RoomReceiver>>>,
     host: OnceLock<Weak<Host>>,
@@ -218,7 +243,7 @@ struct Guest {
     data: DataWriter,
     root: PathBuf,
     links: Mutex<HashMap<String, Arc<Link>>>,
-    rebind_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    in_flight_dials: Arc<Mutex<HashMap<String, Arc<InFlightDial>>>>,
 }
 
 impl Drop for Guest {
@@ -264,7 +289,7 @@ impl GuestRooms {
                 data,
                 root,
                 links: Default::default(),
-                rebind_locks: Default::default(),
+                in_flight_dials: Default::default(),
             }),
             subscriptions: Default::default(),
         }
@@ -520,8 +545,7 @@ impl GuestRooms {
                 || missing_grants
                 || self.guest.live_link(&join.key_file).is_none();
             if needs_refresh {
-                let rebind_lock = self.guest.rebind_lock(&join.key_file);
-                let _guard = rebind_lock.lock().await;
+                let _guard = self.guest.lock_exclusive_dial(&join.key_file).await;
                 if endpoints_differ
                     || missing_grants
                     || self.guest.live_link(&join.key_file).is_none()
@@ -605,8 +629,7 @@ impl GuestRooms {
                         .await,
                 )
             } else {
-                let rebind_lock = self.guest.rebind_lock(&join.key_file);
-                let _guard = rebind_lock.lock().await;
+                let _guard = self.guest.lock_exclusive_dial(&join.key_file).await;
                 if let Some((link, _inflight)) =
                     self.guest.live_link_in_flight(&join.key_file).await
                 {
@@ -758,21 +781,49 @@ impl GuestRooms {
 }
 
 impl Guest {
+    async fn wait_for_dial_slot(
+        mut rx: tokio::sync::watch::Receiver<Option<SharedDialOutcome>>,
+    ) -> Option<SharedDialOutcome> {
+        loop {
+            if let Some(result) = rx.borrow().clone() {
+                return Some(result);
+            }
+            if rx.changed().await.is_err() {
+                return rx.borrow().clone();
+            }
+        }
+    }
+
+    async fn lock_exclusive_dial(&self, key: &str) -> InFlightDialGuard {
+        loop {
+            let rx = {
+                let mut dials = self.in_flight_dials.lock().unwrap();
+                if let Some(existing) = dials.get(key) {
+                    existing.outcome.subscribe()
+                } else {
+                    let (outcome, _) = tokio::sync::watch::channel(None);
+                    let entry = Arc::new(InFlightDial {
+                        target: None,
+                        outcome,
+                    });
+                    dials.insert(key.to_owned(), entry.clone());
+                    return InFlightDialGuard {
+                        dials: self.in_flight_dials.clone(),
+                        key: key.to_owned(),
+                        entry,
+                    };
+                }
+            };
+            let _ = Self::wait_for_dial_slot(rx).await;
+        }
+    }
+
     fn receiver(&self) -> Result<RoomReceiver> {
         self.receiver
             .read()
             .unwrap()
             .clone()
             .ok_or_else(|| "Agent unavailable".into())
-    }
-
-    fn rebind_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.rebind_locks
-            .lock()
-            .unwrap()
-            .entry(key.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
     }
 
     fn link_is_healthy(link: &Link) -> bool {
@@ -841,30 +892,90 @@ impl Guest {
         routes: RoomRoutes,
     ) -> Result<(Arc<Link>, RoomClient)> {
         let next_relays = PeerEndpoint::room_relays(&routes)?;
-        if let Some(link) = {
-            let links = self.links.lock().unwrap();
-            links
-                .get(key)
-                .filter(|link| Self::link_is_reusable(link, &routes, &next_relays))
-                .cloned()
-        } {
-            let client = link.client.clone();
-            return Ok((link, client));
-        }
+        loop {
+            if let Some(link) = {
+                let links = self.links.lock().unwrap();
+                links
+                    .get(key)
+                    .filter(|link| Self::link_is_reusable(link, &routes, &next_relays))
+                    .cloned()
+            } {
+                let client = link.client.clone();
+                return Ok((link, client));
+            }
 
-        let rebind_lock = self.rebind_lock(key);
-        let _guard = rebind_lock.lock().await;
-        if let Some(link) = {
-            let links = self.links.lock().unwrap();
-            links
-                .get(key)
-                .filter(|link| Self::link_is_reusable(link, &routes, &next_relays))
-                .cloned()
-        } {
-            let client = link.client.clone();
-            return Ok((link, client));
-        }
+            enum DialRole {
+                Leader(InFlightDialGuard),
+                Waiter {
+                    same_target: bool,
+                    rx: tokio::sync::watch::Receiver<Option<SharedDialOutcome>>,
+                },
+            }
 
+            let role = {
+                let mut dials = self.in_flight_dials.lock().unwrap();
+                if let Some(link) = {
+                    let links = self.links.lock().unwrap();
+                    links
+                        .get(key)
+                        .filter(|link| Self::link_is_reusable(link, &routes, &next_relays))
+                        .cloned()
+                } {
+                    let client = link.client.clone();
+                    return Ok((link, client));
+                }
+                if let Some(existing) = dials.get(key) {
+                    let same_target = existing
+                        .target
+                        .as_ref()
+                        .is_some_and(|(p, r)| p == peer && r == &routes);
+                    DialRole::Waiter {
+                        same_target,
+                        rx: existing.outcome.subscribe(),
+                    }
+                } else {
+                    let (outcome, _) = tokio::sync::watch::channel(None);
+                    let entry = Arc::new(InFlightDial {
+                        target: Some((peer.to_owned(), routes.clone())),
+                        outcome,
+                    });
+                    dials.insert(key.to_owned(), entry.clone());
+                    DialRole::Leader(InFlightDialGuard {
+                        dials: self.in_flight_dials.clone(),
+                        key: key.to_owned(),
+                        entry,
+                    })
+                }
+            };
+
+            match role {
+                DialRole::Waiter { same_target, rx } => {
+                    let outcome = Self::wait_for_dial_slot(rx).await;
+                    if same_target && let Some(result) = outcome {
+                        return result.map_err(Into::into);
+                    }
+                }
+                DialRole::Leader(guard) => {
+                    let result = self.dial_and_cache_link(key, peer, routes).await;
+                    let shared = match &result {
+                        Ok(pair) => Ok(pair.clone()),
+                        Err(error) => Err(error.to_string()),
+                    };
+                    let entry = guard.entry.clone();
+                    drop(guard);
+                    let _ = entry.outcome.send(Some(shared));
+                    return result;
+                }
+            }
+        }
+    }
+
+    async fn dial_and_cache_link(
+        &self,
+        key: &str,
+        peer: &str,
+        routes: RoomRoutes,
+    ) -> Result<(Arc<Link>, RoomClient)> {
         let path = self.root.join(key);
         let identity =
             tokio::task::spawn_blocking(move || DeviceIdentity::load_or_create(&path)).await??;
@@ -964,7 +1075,6 @@ impl Guest {
     async fn cleanup(&self, key: Option<String>) -> Result<()> {
         if let Some(key) = key {
             self.drop_cached_link_now(&key).await;
-            self.rebind_locks.lock().unwrap().remove(&key);
             let path = self.root.join(key);
             if let Err(error) = tokio::fs::remove_file(&path).await
                 && error.kind() != std::io::ErrorKind::NotFound

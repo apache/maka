@@ -2990,3 +2990,102 @@ async fn room_join_custom_agent_name_and_live_rename() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn foreground_watch_and_request_coalesce_with_background_follow_and_fail_in_bounded_time() {
+    use futures_util::StreamExt as _;
+    use maka_agent_native::RoomNetwork as _;
+
+    let alice_sb = Sandbox::new().await.unwrap();
+    let bob_sb = Sandbox::new().await.unwrap();
+    let (alice_host, alice_store) = machine(&alice_sb).await;
+    let (_bob_host, bob_store) = machine(&bob_sb).await;
+
+    let owner = RunOwner {
+        deployment: alice_host.source().deployment,
+        namespace: serde_json::from_value(json!([Uuid::new_v4()])).unwrap(),
+    };
+    let alice_data = alice_store.data_writer().unwrap();
+    let alice_rooms = RoomStore::new(alice_data.clone(), owner.clone());
+    let room_cfg = json!({
+        "title": "Unreachable Home Room",
+        "incognito": false,
+        "kind": "room",
+        "labels": [],
+        "pinned": false
+    });
+    alice_store
+        .create_session("s_unreachable", "s_unreachable", &room_cfg, 1000)
+        .await
+        .unwrap();
+    alice_data
+        .write(alice_rooms.create_statement("s_unreachable".into()))
+        .await
+        .unwrap();
+
+    let home = RoomHome::new(alice_host.clone(), alice_data.clone(), owner);
+    let stop = CancellationToken::new();
+    let (routes, serving) = home.bind_direct(stop.clone()).await.unwrap();
+    let expires = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 60_000;
+    let uri = home
+        .issue(
+            "s_unreachable",
+            "Alice",
+            RoomMode::Collaborate,
+            routes,
+            1,
+            expires,
+        )
+        .await
+        .unwrap();
+
+    let bob_data = bob_store.data_writer().unwrap();
+    let initial_guest = GuestRooms::new(bob_data.clone(), bob_sb.root.clone());
+    let membership_id = initial_guest.join(&uri, "Bob", None).await.unwrap();
+    drop(initial_guest);
+
+    // Take Home offline so the persisted route is unreachable.
+    stop.cancel();
+    serving.await.unwrap().unwrap();
+
+    // Cold-start GuestRooms so background follow() starts dialing the dead Home first.
+    let guest = GuestRooms::new(bob_data, bob_sb.root.clone());
+    guest.resume().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Concurrent foreground watch() and request() must coalesce onto the in-flight dial and
+    // surface the real timeout error within a single 15s dial budget (never 2x/3x serialized).
+    let started = std::time::Instant::now();
+    let (watch_first, request_result) = timeout(Duration::from_secs(22), async {
+        let mut watch_stream = guest.watch(&membership_id);
+        tokio::join!(
+            watch_stream.next(),
+            guest.request(&membership_id, RoomRequest::State),
+        )
+    })
+    .await
+    .expect("foreground watchRoom/request must not serialize behind background follow()");
+
+    let watch_err = match watch_first.expect("watch stream must emit terminal error item") {
+        Err(err) => err,
+        Ok(_) => panic!("watch against offline Home must fail"),
+    };
+    let request_err = request_result.expect_err("request against offline Home must fail");
+    assert!(
+        watch_err.contains("timed out"),
+        "expected timeout error on watch, got: {watch_err}"
+    );
+    assert!(
+        request_err.contains("timed out"),
+        "expected timeout error on request, got: {request_err}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(22),
+        "expected single coalesced dial budget, took {:?}",
+        started.elapsed()
+    );
+}

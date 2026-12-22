@@ -732,6 +732,30 @@ export function createSerialQueue() {
   };
 }
 
+export type RoomTimelineInitialSurface =
+  | { kind: 'none' }
+  | { kind: 'loading' }
+  | { kind: 'error'; message: string; reconnecting: boolean };
+
+export function resolveRoomTimelineInitialSurface(state: {
+  ready: boolean;
+  showLoading: boolean;
+  connecting: boolean;
+  error: string;
+  updatingApp: boolean;
+}): RoomTimelineInitialSurface {
+  if (state.ready) return { kind: 'none' };
+  const visibleError = state.updatingApp ? '' : state.error;
+  if (visibleError) {
+    return {
+      kind: 'error',
+      message: visibleError,
+      reconnecting: state.connecting,
+    };
+  }
+  return state.showLoading ? { kind: 'loading' } : { kind: 'none' };
+}
+
 export function roomResult<T>(reply: unknown): T {
   const receipt = (reply as OperationReply).receipt;
   if (receipt.kind !== 'recorded') throw new Error('Operation receipt is not recorded.');
