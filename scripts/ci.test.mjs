@@ -235,6 +235,24 @@ test('a shared input plans the maintained platform jobs rather than silently nar
   }
 });
 
+test('distribution changes select native builds and the packaging contract suite', () => {
+  for (const path of [
+    '.github/workflows/build-release-artifacts.yml',
+    '.github/actions/build-distribution-target/action.yml',
+    'scripts/rust/build-cli.mjs',
+    'scripts/rust/package-nightly.mjs',
+  ]) {
+    const { suites } = createPlan({
+      root,
+      changes: [path],
+      metadata: {},
+      revision: 'test',
+      baseline: 'base',
+    });
+    assert.ok(suites.tooling && suites['native-build'] && suites['macos-host'], path);
+  }
+});
+
 test('external_jobs run on both native workers and the Linux workspace suite', () => {
   const plan = full();
   assert.equal(

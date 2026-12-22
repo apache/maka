@@ -27,6 +27,9 @@ inputs:
   target:
     description: Native distribution target.
     required: true
+  variant:
+    description: Distribution variant (desktop or Linux headless).
+    required: true
   pack_npm:
     description: Whether to build and upload the npm platform package.
     required: true
@@ -196,6 +199,7 @@ runs:
         V8_CACHE_KEY: ${{ steps.v8-key.outputs.key }}
         RELEASE_CHANNEL: ${{ inputs.channel }}
         RELEASE_TARGET: ${{ inputs.target }}
+        VARIANT: ${{ inputs.variant }}
         PACK_NPM: ${{ inputs.pack_npm }}
         RELEASE_VERSION: ${{ inputs.version }}
       run: |
@@ -203,22 +207,29 @@ runs:
           export CARGO_PROFILE_DIST_LTO=off
           export FORGE_LTO=0
         fi
-        npm_args=()
-        if [[ "$PACK_NPM" == "true" ]]; then
-          npm_args+=(--npm-output npm-out)
+        artifact="$RELEASE_CHANNEL-pkg-$RELEASE_TARGET"
+        outputs=()
+        if [[ "$VARIANT" == headless ]]; then
+          artifact+="-headless"
+        else
+          outputs+=(--v8-output v8-out)
+          if [[ "$PACK_NPM" == true ]]; then
+            outputs+=(--npm-output npm-out)
+          fi
         fi
         node scripts/rust/package-nightly.mjs build \
           --channel "$RELEASE_CHANNEL" \
           --target "$RELEASE_TARGET" \
           --version "$RELEASE_VERSION" \
           --output dist-out \
-          "${npm_args[@]}" \
-          --v8-output v8-out
+          --variant "$VARIANT" \
+          "${outputs[@]}"
+        echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
         echo "succeeded=true" >> "$GITHUB_OUTPUT"
 
     - name: Save V8 cache
       uses: actions/cache/save@v6
-      if: ${{ !cancelled() && inputs.save_v8_cache == 'true' && steps.v8-cache.outputs.cache-hit != 'true' && hashFiles(format('target/v8/{0}/receipt.json', steps.v8-key.outputs.key)) != '' }}
+      if: ${{ !cancelled() && inputs.variant == 'desktop' && inputs.save_v8_cache == 'true' && steps.v8-cache.outputs.cache-hit != 'true' && hashFiles(format('target/v8/{0}/receipt.json', steps.v8-key.outputs.key)) != '' }}
       with:
         path: target/v8/${{ steps.v8-key.outputs.key }}
         key: maka-v8-${{ inputs.target }}-${{ steps.v8-key.outputs.key }}
@@ -226,13 +237,13 @@ runs:
     - name: Upload installers and update archives
       uses: actions/upload-artifact@v7
       with:
-        name: ${{ inputs.channel }}-pkg-${{ inputs.target }}
+        name: ${{ steps.build.outputs.artifact }}
         path: dist-out/*
         if-no-files-found: error
         compression-level: 0
 
     - name: Upload npm platform package
-      if: inputs.pack_npm == 'true'
+      if: inputs.variant == 'desktop' && inputs.pack_npm == 'true'
       uses: actions/upload-artifact@v7
       with:
         name: ${{ inputs.channel }}-npm-${{ inputs.target }}
