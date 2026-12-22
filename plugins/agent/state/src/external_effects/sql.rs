@@ -25,22 +25,41 @@ pub(crate) struct MissingReturns {
     pub owner: RunOwner,
     pub session: String,
     pub binding: uuid::Uuid,
+    pub before_run: RunId,
 }
 
 impl maka_event_log::connection::Query for MissingReturns {
     type Output = Vec<MissingReturn>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        // Unary + on r.owner keeps SQLite on agent_runs_session(session, admission_sequence).
         let mut statement = c.prepare_cached(
-            "SELECT e.run,e.task,e.operation,json_extract(e.body,'$.missingReturn')
+            "WITH current_run AS (
+                 SELECT admission_sequence FROM agent_runs WHERE run=?4
+             ),
+             cutoff AS (
+                 SELECT COALESCE(MAX(r.admission_sequence), 0) AS seq
+                 FROM agent_runs r
+                 WHERE +r.owner=?1 AND r.session=?2 AND r.local=1
+                   AND json_extract(r.terminal,'$')='completed'
+                   AND r.admission_sequence<(SELECT admission_sequence FROM current_run)
+             )
+             SELECT e.run,e.task,e.operation,json_extract(e.body,'$.missingReturn')
              FROM agent_external_effects e INDEXED BY agent_external_missing_returns
-             CROSS JOIN agent_run_specs r ON r.run=e.run JOIN contents s ON s.id=r.spec_content_id
+             CROSS JOIN agent_runs ar ON ar.run=e.run
+             CROSS JOIN agent_run_specs r ON r.run=e.run
+             JOIN contents s ON s.id=r.spec_content_id
              WHERE e.pending=1 AND json_extract(e.body,'$.missingReturn') IS NOT NULL
-             AND r.owner=? AND r.session=? AND json_extract(maka_content_text(s.payload,s.encoding),'$.permissionBasis.binding.id')=?
-             ORDER BY e.run,e.operation")?;
+               AND r.owner=?1 AND r.session=?2
+               AND ar.admission_sequence>(SELECT seq FROM cutoff)
+               AND ar.admission_sequence<(SELECT admission_sequence FROM current_run)
+               AND json_extract(maka_content_text(s.payload,s.encoding),'$.permissionBasis.binding.id')=?3
+             ORDER BY e.run,e.operation",
+        )?;
         let mut rows = statement.query(params![
             serde_json::to_string(&self.owner)?,
             self.session,
-            self.binding.to_string()
+            self.binding.to_string(),
+            self.before_run.to_string()
         ])?;
         let mut calls = Vec::new();
         while let Some(row) = rows.next()? {

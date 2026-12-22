@@ -1732,10 +1732,9 @@ impl Owner {
                 .quiescence_guard(self.run_owner(), input.session_id.clone())
                 .map_err(|error| error.to_string())?;
             if busy
-                || !guard
-                    .observe()
-                    .await
-                    .map_err(|error| error.to_string())?
+                || !self
+                    .observe_quiescence_with_repair(&guard)
+                    .await?
                     .is_quiescent()
             {
                 return Ok(NativeMutation::Returned(MetadataResult::Rejected {

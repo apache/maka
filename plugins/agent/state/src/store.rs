@@ -860,6 +860,7 @@ impl Store {
     }
     pub async fn missing_external_returns(
         &self,
+        before_run: RunId,
         spec: &RunSpec,
     ) -> Result<Vec<crate::external_effects::MissingReturn>, StoreError> {
         self.data
@@ -867,6 +868,7 @@ impl Store {
                 owner: spec.owner.clone(),
                 session: spec.session_id.clone(),
                 binding: spec.permission_basis.binding.id,
+                before_run,
             })
             .await
     }

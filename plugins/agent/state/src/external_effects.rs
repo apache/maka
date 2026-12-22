@@ -101,6 +101,25 @@ impl ExternalEffect {
         !self.known() || self.returned.is_none() || self.cleanup != OperationCleanup::Confirmed
     }
 
+    /// Whether this effect is an in-Host user interaction wait (Questions or
+    /// Forms) that holds no external workspace or OS side effects.
+    pub fn is_host_interaction(&self) -> bool {
+        match &self.reference {
+            Some(reference) => matches!(
+                reference.contract.name.as_str(),
+                "maka.interactions.Questions" | "maka.interactions.Forms"
+            ),
+            None => self
+                .display
+                .as_ref()
+                .and_then(|d| d.presentation.as_deref())
+                .is_some_and(|p| {
+                    p.starts_with("maka.interactions.Questions@")
+                        || p.starts_with("maka.interactions.Forms@")
+                }),
+        }
+    }
+
     /// Whether this effect still has an unsettled execution or unconfirmed
     /// cleanup that blocks settlement or retirement.
     pub fn unsettled(&self) -> bool {

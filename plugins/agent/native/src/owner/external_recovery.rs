@@ -22,7 +22,10 @@ use maka_agent_facts::{
     durable::{BackendSpec, ExecutionIdentity, RunId, UnixMillis},
     message::MessageOrigin,
 };
-use maka_agent_state::{DriverClaim, Store, external_effects::MissingReturn, fold::RunView};
+use maka_agent_state::{
+    DriverClaim, SessionObligation, SessionQuiescence, SessionQuiescenceGuard, Store,
+    external_effects::MissingReturn, fold::RunView,
+};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -46,7 +49,9 @@ impl RunAccess {
         // Session Runs are admitted in order. The original receipts themselves may still advance.
         Ok(self
             .missing_returns
-            .get_or_try_init(|| state.missing_external_returns(self.spec()))
+            .get_or_try_init(|| {
+                state.missing_external_returns(self.execution().run_id, self.spec())
+            })
             .await?
             .as_slice())
     }
@@ -131,6 +136,47 @@ impl Owner {
             )
             .await
             .map_err(|error| error.to_string())
+    }
+
+    pub(super) async fn repair_historical_lost_bridge(
+        &self,
+        session: &str,
+    ) -> Result<bool, String> {
+        let Some(latest) = self.latest_session_run(session).await? else {
+            return Ok(false);
+        };
+        if latest.external.is_none() || !latest.blocks_followup() {
+            return Ok(false);
+        }
+        Ok(!self.followup_blocked(&latest).await?)
+    }
+
+    pub(super) async fn repair_lost_bridge_for_quiescence(
+        &self,
+        session: &str,
+        observed: SessionQuiescence,
+    ) -> Result<bool, String> {
+        if !matches!(
+            observed,
+            SessionQuiescence::Busy(SessionObligation::ExternalEffect | SessionObligation::Cell)
+        ) {
+            return Ok(false);
+        }
+        self.repair_historical_lost_bridge(session).await
+    }
+
+    pub(super) async fn observe_quiescence_with_repair(
+        &self,
+        guard: &SessionQuiescenceGuard,
+    ) -> Result<SessionQuiescence, String> {
+        let initial = guard.observe().await.map_err(|error| error.to_string())?;
+        if !self
+            .repair_lost_bridge_for_quiescence(guard.session(), initial)
+            .await?
+        {
+            return Ok(initial);
+        }
+        guard.observe().await.map_err(|error| error.to_string())
     }
 
     pub(super) async fn interrupt_lost_bridge(
