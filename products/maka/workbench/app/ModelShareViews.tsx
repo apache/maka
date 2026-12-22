@@ -27,6 +27,9 @@ import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import {
   classifyExpiry,
   draftSharesExternalAgents,
+  formatTokenCount,
+  parseTokenLimit,
+  tokenPresets,
   isPlausibleModelShareUri,
   isShareDraftValid,
   sourceStatusMeta,
@@ -39,6 +42,8 @@ import {
   type ModelShareSourceSummary,
   type ModelShareSummary,
   type ShareDraft,
+  type ShareUsage,
+  type TokenPreset,
   type SourceStatusKey,
   type StatusTone,
 } from './modelShareCore';
@@ -57,7 +62,6 @@ import {
   ink,
   inputTextStyle,
   lineWidth,
-  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
@@ -126,6 +130,8 @@ function sourceStatusLabel(key: SourceStatusKey): string {
       return tr('Revoked');
     case 'expired':
       return tr('Expired');
+    case 'exhausted':
+      return tr('Exhausted');
     case 'needs_new_link':
       return tr('Needs new link');
   }
@@ -144,7 +150,11 @@ function toneColor(tone: StatusTone): string {
   }
 }
 
-function StatusBadge(props: { tone: StatusTone; label: string }) {
+function StatusBadge(props: { tone: StatusTone; label: string; usage: ShareUsage }) {
+  const count = () => {
+    const used = formatTokenCount(props.usage.tokensUsed);
+    return props.usage.tokenLimit ? used + ' / ' + formatTokenCount(props.usage.tokenLimit) : used;
+  };
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
       <If
@@ -162,6 +172,24 @@ function StatusBadge(props: { tone: StatusTone; label: string }) {
         />
       </If>
       <Text style={{ ...captionTextStyle, color: toneColor(props.tone) }}>{props.label}</Text>
+      <If when={props.usage.tokenLimit || props.usage.tokensUsed > 0}>
+        <Text style={{ ...captionTextStyle, color: C.secondary }}>
+          {tr('{count} tokens', { count: count() })}
+        </Text>
+        <If when={!terminal && props.usage.tokenLimit}>
+          <View style={{ height: 3, width: 64, borderRadius: 2, backgroundColor: ink(0.1) }}>
+            <View
+              style={{
+                height: 3,
+                borderRadius: 2,
+                width: `${Math.min(100, (100 * props.usage.tokensUsed) / props.usage.tokenLimit!)}%`,
+                backgroundColor:
+                  props.usage.tokensUsed >= props.usage.tokenLimit! ? C.warning : C.accent,
+              }}
+            />
+          </View>
+        </If>
+      </If>
     </View>
   );
 }
@@ -182,7 +210,7 @@ function SegmentedBar<T extends string>(props: {
           ? {}
           : {
               padding: 2,
-              borderRadius: radius(PILL),
+              borderRadius: radius(12),
               backgroundColor: ink(0.055),
               alignSelf: 'flex-start' as const,
             }),
@@ -296,13 +324,21 @@ export function SharedSourceRow(props: {
     }
     return parts.filter(Boolean).join(' · ');
   };
-  const showUpdateLink = () => meta().key === 'needs_new_link';
+  const showUpdateLink = () =>
+    meta().key === 'needs_new_link' ||
+    (props.source.state === 'exhausted' && props.source.needsReconnectTicket);
   return (
     <SettingsRow
       label={title()}
       description={description()}
       leading={<Icon name="link" color={C.secondary} />}
-      detail={<StatusBadge tone={meta().tone} label={sourceStatusLabel(meta().key)} />}
+      detail={
+        <StatusBadge
+          usage={props.source}
+          tone={meta().tone}
+          label={sourceStatusLabel(meta().key)}
+        />
+      }
       trailing={
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
           <If when={showUpdateLink()}>
@@ -346,6 +382,7 @@ export function SharedByMeSection(props: { shares: ModelShareSettingsOwner; disa
                 description={description()}
                 detail={
                   <StatusBadge
+                    usage={item()}
                     tone="warning"
                     label={tr('Pending') + ' · ' + formatShareExpiry(item().inviteExpiresAtMs)}
                   />
@@ -384,18 +421,26 @@ export function SharedByMeSection(props: { shares: ModelShareSettingsOwner; disa
               return parts.filter(Boolean).join(' · ');
             };
             const statusTone = (): StatusTone =>
-              item().status === 'expired' ? 'danger' : item().connected ? 'success' : 'muted';
+              item().status === 'expired'
+                ? 'danger'
+                : item().status === 'exhausted'
+                  ? 'warning'
+                  : item().connected
+                    ? 'success'
+                    : 'muted';
             const statusLabel = () =>
               item().status === 'expired'
                 ? tr('Expired')
-                : item().connected
-                  ? tr('Online')
-                  : tr('Offline');
+                : item().status === 'exhausted'
+                  ? tr('Exhausted')
+                  : item().connected
+                    ? tr('Online')
+                    : tr('Offline');
             return (
               <SettingsRow
                 label={label()}
                 description={description()}
-                detail={<StatusBadge tone={statusTone()} label={statusLabel()} />}
+                detail={<StatusBadge usage={item()} tone={statusTone()} label={statusLabel()} />}
                 trailing={
                   <View
                     style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}
@@ -624,6 +669,17 @@ export function ModelShareDialogs(props: {
             { value: 'selected', label: tr('Selected') },
             { value: 'all', label: tr('All') },
           ];
+          const tokenOptions = (): { value: TokenPreset; label: string }[] => {
+            const options: { value: TokenPreset; label: string }[] = [
+              { value: 'unlimited', label: tr('Unlimited') },
+              ...tokenPresets.map((value) => ({ value, label: value })),
+              { value: 'custom', label: tr('Custom') },
+            ];
+            if (draft().existingTokenLimit !== null) {
+              options.unshift({ value: 'keep', label: tr('Keep current') });
+            }
+            return options;
+          };
           const expiryOptions = (): { value: ExpiryPreset; label: string }[] => {
             const base: { value: ExpiryPreset; label: string }[] = [
               { value: 'never', label: tr('Never expires') },
@@ -647,7 +703,7 @@ export function ModelShareDialogs(props: {
                 title={draft().mode === 'create' ? tr('Share models') : tr('Edit share')}
               />
               <Scroll
-                style={{ maxHeight: 460, flexShrink: 1, minHeight: 0 }}
+                style={{ flexShrink: 1, minHeight: 0 }}
                 contentStyle={{ gap: 16, paddingRight: terminal ? 0 : 12 }}
               >
                 <View style={{ gap: 8 }}>
@@ -847,6 +903,41 @@ export function ModelShareDialogs(props: {
                   />
                 </View>
 
+                <View style={{ gap: 8 }}>
+                  <Text
+                    style={{
+                      ...captionTextStyle,
+                      fontWeight: fontWeights.medium,
+                      color: C.secondary,
+                    }}
+                  >
+                    {tr('Token limit')}
+                    {draft().existingTokenLimit !== null
+                      ? ' · ' + formatTokenCount(draft().existingTokenLimit!)
+                      : ''}
+                  </Text>
+                  <SegmentedBar
+                    options={tokenOptions()}
+                    value={draft().tokenPreset}
+                    disabled={submitting()}
+                    onChange={(tokenPreset) => shares.updateDraft((d) => ({ ...d, tokenPreset }))}
+                  />
+                  <If when={draft().tokenPreset === 'custom'}>
+                    <SettingsField
+                      label={tr('Custom token limit')}
+                      value={draft().customTokens}
+                      placeholder="250K, 50M, 1.5B"
+                      disabled={submitting()}
+                      change={(customTokens) => shares.updateDraft((d) => ({ ...d, customTokens }))}
+                      error={
+                        draft().customTokens && parseTokenLimit(draft().customTokens) === null
+                          ? tr('Enter a positive token count, e.g. 50M.')
+                          : undefined
+                      }
+                    />
+                  </If>
+                </View>
+
                 <If when={formError()}>
                   <InlineCallout tone="danger" message={formError()!} />
                 </If>
@@ -976,7 +1067,12 @@ export function ModelShareDialogs(props: {
                         <Text style={{ ...captionTextStyle, color: C.muted }}>
                           {[
                             formatShareScopeSummary(p().scopeSummary),
-                            formatShareExpiry(p().grantExpiresAtMs),
+                            p().grantExpiresAtMs || !p().tokenLimit
+                              ? formatShareExpiry(p().grantExpiresAtMs)
+                              : '',
+                            p().tokenLimit
+                              ? tr('{count} tokens', { count: formatTokenCount(p().tokenLimit!) })
+                              : '',
                           ]
                             .filter(Boolean)
                             .join(' · ')}

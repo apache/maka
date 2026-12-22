@@ -30,6 +30,7 @@ import {
   normalizeModelShareUri,
   partitionProviderShares,
   resolveGrantExpiresAtMs,
+  resolveTokenLimit,
   type ModelSharePreview,
   type ModelShareSourceSummary,
   type ModelSharesSnapshot,
@@ -291,6 +292,8 @@ export function createModelShareSettings(
     const current = shareDialog();
     if (!current || current.kind !== 'form' || current.submitting || operationBlocked()) return;
     const { draft } = current;
+    const tokenLimit = resolveTokenLimit(draft);
+    if (draft.tokenPreset === 'custom' && tokenLimit === null) return;
     if (!isShareDraftValid(draft)) {
       shareDialog.set({
         ...current,
@@ -316,6 +319,7 @@ export function createModelShareSettings(
         if (draft.mode === 'create') {
           const input = {
             scope,
+            ...(tokenLimit != null ? { tokenLimit } : {}),
             ...(trimmedNote ? { note: trimmedNote } : {}),
             ...(grantExpiresAtMs !== undefined && grantExpiresAtMs !== null
               ? { grantExpiresAtMs }
@@ -333,6 +337,7 @@ export function createModelShareSettings(
             scope,
             note: trimmedNote,
           };
+          if (tokenLimit !== undefined) input.tokenLimit = tokenLimit;
           if (grantExpiresAtMs !== undefined) {
             input.grantExpiresAtMs = grantExpiresAtMs;
           }

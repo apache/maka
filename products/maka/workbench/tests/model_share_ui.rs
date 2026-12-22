@@ -99,6 +99,9 @@ fn model_share_ui_renders_live_sources_external_warning_hide_models_and_link_sta
     app.wait_for("text:Bob Studio").unwrap();
     app.wait_for("text:Revoked").unwrap();
     app.wait_for("text:Teammate invite").unwrap();
+    app.wait_for("text:0 / 10M tokens").unwrap();
+    app.wait_for("text:12.4M / 500M tokens").unwrap();
+    app.wait_for("text:840 tokens").unwrap();
 
     // Update link appears only for routeExpired (Alice Mac), never for terminal revoked (Bob Studio).
     assert_eq!(app.screen().count("role:button[Update link]").unwrap(), 1);
@@ -135,6 +138,14 @@ fn model_share_ui_renders_live_sources_external_warning_hide_models_and_link_sta
     app.wait_for("text:GPT-5").unwrap();
     app.press("role:button[Hide models]").unwrap();
     app.wait_for_gone("text:GPT-5", Duration::from_secs(3))
+        .unwrap();
+
+    app.press("role:button[Custom]").unwrap();
+    app.type_text("label:Custom token limit", "0").unwrap();
+    app.wait_for("text:Enter a positive token count, e.g. 50M.")
+        .unwrap();
+    app.press("role:button[500M]").unwrap();
+    app.wait_for_gone("text:Custom token limit", Duration::from_secs(3))
         .unwrap();
 
     // Selecting All external agents surfaces the explicit security warning callout.

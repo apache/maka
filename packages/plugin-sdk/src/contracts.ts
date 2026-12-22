@@ -91394,6 +91394,18 @@ export const contracts: {
                 minimum: 0,
                 maximum: 9007199254740991,
               },
+              tokenLimit: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 1,
+                maximum: 9007199254740991,
+              },
+              tokensUsed: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
               createdAtMs: {
                 type: 'integer',
                 format: 'uint64',
@@ -91426,13 +91438,14 @@ export const contracts: {
               'needsReconnectTicket',
               'alsoInSameServer',
               'scopeSummary',
+              'tokensUsed',
               'createdAtMs',
               'updatedAtMs',
             ],
             $defs: {
               ModelShareSourceStatus: {
                 type: 'string',
-                enum: ['pending', 'active', 'revoked', 'expired'],
+                enum: ['pending', 'active', 'revoked', 'expired', 'exhausted'],
               },
               ModelShareConnectionStatus: {
                 type: 'string',
@@ -92869,6 +92882,12 @@ export const contracts: {
                 maximum: 9007199254740991,
                 default: null,
               },
+              tokenLimit: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 1,
+                maximum: 9007199254740991,
+              },
             },
             additionalProperties: false,
             required: ['scope'],
@@ -93031,6 +93050,18 @@ export const contracts: {
                 minimum: 0,
                 maximum: 9007199254740991,
               },
+              tokenLimit: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 1,
+                maximum: 9007199254740991,
+              },
+              tokensUsed: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
               createdAtMs: {
                 type: 'integer',
                 format: 'uint64',
@@ -93079,6 +93110,7 @@ export const contracts: {
               'scopeSummary',
               'note',
               'inviteExpiresAtMs',
+              'tokensUsed',
               'createdAtMs',
               'updatedAtMs',
               'consumerName',
@@ -93087,7 +93119,7 @@ export const contracts: {
             $defs: {
               ModelShareStatus: {
                 type: 'string',
-                enum: ['pending', 'active', 'revoked', 'expired'],
+                enum: ['pending', 'active', 'revoked', 'expired', 'exhausted'],
               },
               ShareScope: {
                 type: 'object',
@@ -94138,6 +94170,18 @@ export const contracts: {
                     minimum: 0,
                     maximum: 9007199254740991,
                   },
+                  tokenLimit: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 1,
+                    maximum: 9007199254740991,
+                  },
+                  tokensUsed: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
                   createdAtMs: {
                     type: 'integer',
                     format: 'uint64',
@@ -94186,6 +94230,7 @@ export const contracts: {
                   'scopeSummary',
                   'note',
                   'inviteExpiresAtMs',
+                  'tokensUsed',
                   'createdAtMs',
                   'updatedAtMs',
                   'consumerName',
@@ -94194,7 +94239,7 @@ export const contracts: {
               },
               ModelShareStatus: {
                 type: 'string',
-                enum: ['pending', 'active', 'revoked', 'expired'],
+                enum: ['pending', 'active', 'revoked', 'expired', 'exhausted'],
               },
               ShareScope: {
                 type: 'object',
@@ -94400,6 +94445,18 @@ export const contracts: {
                     minimum: 0,
                     maximum: 9007199254740991,
                   },
+                  tokenLimit: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 1,
+                    maximum: 9007199254740991,
+                  },
+                  tokensUsed: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
                   createdAtMs: {
                     type: 'integer',
                     format: 'uint64',
@@ -94432,13 +94489,14 @@ export const contracts: {
                   'needsReconnectTicket',
                   'alsoInSameServer',
                   'scopeSummary',
+                  'tokensUsed',
                   'createdAtMs',
                   'updatedAtMs',
                 ],
               },
               ModelShareSourceStatus: {
                 type: 'string',
-                enum: ['pending', 'active', 'revoked', 'expired'],
+                enum: ['pending', 'active', 'revoked', 'expired', 'exhausted'],
               },
               ModelShareConnectionStatus: {
                 type: 'string',
@@ -95121,6 +95179,18 @@ export const contracts: {
                 minimum: 0,
                 maximum: 9007199254740991,
               },
+              tokenLimit: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 1,
+                maximum: 9007199254740991,
+              },
+              tokensUsed: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
               expired: {
                 type: 'boolean',
               },
@@ -95142,6 +95212,7 @@ export const contracts: {
               'providerPeerId',
               'scopeSummary',
               'inviteExpiresAtMs',
+              'tokensUsed',
               'expired',
               'isSelf',
               'alsoInSameServer',
@@ -95506,6 +95577,18 @@ export const contracts: {
                 minimum: 0,
                 maximum: 9007199254740991,
               },
+              tokenLimit: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 1,
+                maximum: 9007199254740991,
+              },
+              tokensUsed: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
               createdAtMs: {
                 type: 'integer',
                 format: 'uint64',
@@ -95554,6 +95637,7 @@ export const contracts: {
               'scopeSummary',
               'note',
               'inviteExpiresAtMs',
+              'tokensUsed',
               'createdAtMs',
               'updatedAtMs',
               'consumerName',
@@ -95562,7 +95646,7 @@ export const contracts: {
             $defs: {
               ModelShareStatus: {
                 type: 'string',
-                enum: ['pending', 'active', 'revoked', 'expired'],
+                enum: ['pending', 'active', 'revoked', 'expired', 'exhausted'],
               },
               ShareScope: {
                 type: 'object',
@@ -99689,7 +99773,12 @@ export const contracts: {
                 type: ['integer', 'null'],
                 format: 'uint64',
                 minimum: 0,
-                default: null,
+              },
+              tokenLimit: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 1,
+                maximum: 9007199254740991,
               },
             },
             additionalProperties: false,
@@ -99853,6 +99942,18 @@ export const contracts: {
                 minimum: 0,
                 maximum: 9007199254740991,
               },
+              tokenLimit: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 1,
+                maximum: 9007199254740991,
+              },
+              tokensUsed: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
               createdAtMs: {
                 type: 'integer',
                 format: 'uint64',
@@ -99901,6 +100002,7 @@ export const contracts: {
               'scopeSummary',
               'note',
               'inviteExpiresAtMs',
+              'tokensUsed',
               'createdAtMs',
               'updatedAtMs',
               'consumerName',
@@ -99909,7 +100011,7 @@ export const contracts: {
             $defs: {
               ModelShareStatus: {
                 type: 'string',
-                enum: ['pending', 'active', 'revoked', 'expired'],
+                enum: ['pending', 'active', 'revoked', 'expired', 'exhausted'],
               },
               ShareScope: {
                 type: 'object',
@@ -102858,6 +102960,18 @@ export const contracts: {
                     minimum: 0,
                     maximum: 9007199254740991,
                   },
+                  tokenLimit: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 1,
+                    maximum: 9007199254740991,
+                  },
+                  tokensUsed: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
                   createdAtMs: {
                     type: 'integer',
                     format: 'uint64',
@@ -102906,6 +103020,7 @@ export const contracts: {
                   'scopeSummary',
                   'note',
                   'inviteExpiresAtMs',
+                  'tokensUsed',
                   'createdAtMs',
                   'updatedAtMs',
                   'consumerName',
@@ -102914,7 +103029,7 @@ export const contracts: {
               },
               ModelShareStatus: {
                 type: 'string',
-                enum: ['pending', 'active', 'revoked', 'expired'],
+                enum: ['pending', 'active', 'revoked', 'expired', 'exhausted'],
               },
               ShareScope: {
                 type: 'object',
@@ -103120,6 +103235,18 @@ export const contracts: {
                     minimum: 0,
                     maximum: 9007199254740991,
                   },
+                  tokenLimit: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 1,
+                    maximum: 9007199254740991,
+                  },
+                  tokensUsed: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
                   createdAtMs: {
                     type: 'integer',
                     format: 'uint64',
@@ -103152,13 +103279,14 @@ export const contracts: {
                   'needsReconnectTicket',
                   'alsoInSameServer',
                   'scopeSummary',
+                  'tokensUsed',
                   'createdAtMs',
                   'updatedAtMs',
                 ],
               },
               ModelShareSourceStatus: {
                 type: 'string',
-                enum: ['pending', 'active', 'revoked', 'expired'],
+                enum: ['pending', 'active', 'revoked', 'expired', 'exhausted'],
               },
               ModelShareConnectionStatus: {
                 type: 'string',

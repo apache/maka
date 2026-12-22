@@ -3273,6 +3273,27 @@ mod readable_context_tail_tests {
     }
 
     #[tokio::test]
+    async fn executor_history_uses_inclusive_input_for_cache_ratio() {
+        let mut fx = Fixture::open().await;
+        append_executor_outputs(
+            &mut fx,
+            "cache ratio",
+            [json!({"type": "turn_usage", "usage": {"tokens": {
+                "input_tokens": 80, "cache_read_tokens": 50, "cache_write_tokens": 20
+            }}})],
+        )
+        .await;
+        let (_, rows) = history_page(&fx.history, P::Start, V::Chat).await;
+        let timing = rows.iter().find_map(|row| row.timing.as_ref()).unwrap();
+        let cache = timing.prompt_cache.as_ref().unwrap();
+        assert_eq!((cache.read_tokens, cache.input_tokens), (50, 80));
+        assert_eq!(
+            timing.executor_usage.as_ref().unwrap().tokens.input_tokens,
+            Some(80)
+        );
+    }
+
+    #[tokio::test]
     async fn executor_history_preserves_tool_results_across_pages_and_eviction() {
         let mut fx = Fixture::open().await;
         let start = |id: &str, name: &str| json!({"type":"tool_start","toolCallId":id,"name":name,"input":{}});

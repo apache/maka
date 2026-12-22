@@ -4989,5 +4989,8 @@
   "Return": "Zurück",
   "Return to {space}": "Zurück zu {space}",
   "Connection to room space closed.": "Verbindung zum Raum-Space wurde getrennt.",
-  "Room space is disconnected.": "Raum-Space ist getrennt."
+  "Room space is disconnected.": "Raum-Space ist getrennt.",
+  "Exhausted": "Aufgebraucht",
+  "Custom token limit": "Eigenes Token-Limit",
+  "Enter a positive token count, e.g. 50M.": "Gib eine positive Token-Anzahl ein, z. B. 50M."
 }

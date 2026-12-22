@@ -4989,5 +4989,8 @@
   "Return": "Return",
   "Return to {space}": "Return to {space}",
   "Connection to room space closed.": "Connection to room space closed.",
-  "Room space is disconnected.": "Room space is disconnected."
+  "Room space is disconnected.": "Room space is disconnected.",
+  "Exhausted": "Exhausted",
+  "Custom token limit": "Custom token limit",
+  "Enter a positive token count, e.g. 50M.": "Enter a positive token count, e.g. 50M."
 }

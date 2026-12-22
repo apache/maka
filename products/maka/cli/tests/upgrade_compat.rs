@@ -182,6 +182,7 @@ async fn seed_model_shares_compat(settings: &ConfigurationStore) -> ModelShareCa
             note: "compat-capsule-share".into(),
             invite_expires_at_ms: i64::MAX as u64,
             grant_expires_at_ms: None,
+            token_limit: None,
             created_at_ms: 1_000,
         })
         .await
@@ -214,6 +215,8 @@ async fn seed_model_shares_compat(settings: &ConfigurationStore) -> ModelShareCa
             },
             scope_summary: summarize_scope(&scope),
             expires_at_ms: None,
+            token_limit: None,
+            tokens_used: 0,
             now_ms: 2_000,
         })
         .await
@@ -265,6 +268,7 @@ async fn verify_model_shares_compat(
             Some(cap.consumer_peer_id.as_str())
         );
         assert_eq!(share.note, "compat-capsule-share");
+        assert_eq!((share.token_limit, share.tokens_used), (None, 0));
         assert!(share.redeemed_at_ms.is_some());
         assert!(share.revoked_at_ms.is_none());
 
@@ -293,12 +297,20 @@ async fn verify_model_shares_compat(
                 }),
                 Some("compat-updated".into()),
                 None,
+                Some(Some(100)),
                 3_100,
             )
             .await
             .unwrap()
             .expect("share missing during update");
         assert_eq!(updated.note, "compat-updated");
+        assert_eq!(
+            settings
+                .record_model_share_tokens(cap.share_id.clone(), 110)
+                .await
+                .unwrap(),
+            (110, Some(100))
+        );
         assert!(
             settings
                 .revoke_model_share(cap.share_id.clone(), 3_200)
@@ -324,23 +336,32 @@ async fn verify_model_shares_compat(
         );
         assert_eq!(src.scope_summary, summarize_scope(&scope));
         assert_eq!(src.expires_at_ms, None);
+        assert_eq!((src.token_limit, src.tokens_used), (None, 0));
         let activated = settings
-            .activate_model_share_source(
+            .sync_model_share_source(
                 cap.source_id.clone(),
-                "CompatProvider".into(),
-                "compat-capsule-source".into(),
-                RoomRoutes {
+                maka_remote_pairing::model_share::ModelShareGrant {
+                    provider_name: "CompatProvider".into(),
+                    note: "compat-capsule-source".into(),
+                    scope_summary: summarize_scope(&scope),
+                    grant_expires_at_ms: None,
+                    token_limit: Some(100),
+                    tokens_used: 40,
+                },
+                Some(RoomRoutes {
                     relays: Vec::new(),
                     direct_addrs: vec!["127.0.0.1:4242".parse().unwrap()],
-                },
-                summarize_scope(&scope),
-                None,
+                }),
                 3_300,
             )
             .await
             .unwrap()
             .expect("pending source missing on activate");
         assert_eq!(activated.state, ModelShareSourceState::Active);
+        assert_eq!(
+            (activated.token_limit, activated.tokens_used),
+            (Some(100), 40)
+        );
         assert_eq!(
             settings
                 .remove_model_share_source(cap.source_id.clone())
@@ -363,6 +384,7 @@ async fn verify_model_shares_compat(
             note: "compat-share".into(),
             invite_expires_at_ms: i64::MAX as u64,
             grant_expires_at_ms: None,
+            token_limit: None,
             created_at_ms: 1_000,
         })
         .await
@@ -388,6 +410,8 @@ async fn verify_model_shares_compat(
             },
             scope_summary: summarize_scope(&scope),
             expires_at_ms: None,
+            token_limit: None,
+            tokens_used: 0,
             now_ms: 2_000,
         })
         .await

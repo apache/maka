@@ -525,6 +525,10 @@
       "plugins/settings/store/migrations/0016_model_shares.sql": {
         "version": 16,
         "sha384": "e6137f5f88803f7a969e750e4a03b2ef37fb918d26529c6989e3c8c395124fcf139447afd379bdcd91dbb904f3f8ef12"
+      },
+      "plugins/settings/store/migrations/0017_model_share_token_limits.sql": {
+        "version": 17,
+        "sha384": "a9df7f5adb1c096395ecf2a174c4ff8ce122c5d5515dccb6e3abcf047329e1742f00efae785804aabbb815d3cc9de946"
       }
     },
     "deployment": {
