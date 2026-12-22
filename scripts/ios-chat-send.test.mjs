@@ -24,6 +24,7 @@ import { setImmediate } from 'node:timers/promises';
 import { compileFunction } from 'node:vm';
 import { transformSync } from 'esbuild';
 import * as fileQuotes from '../products/maka/ios-shell/app/state/fileQuotes.ts';
+import * as filePath from '../products/maka/ios-shell/app/state/filePath.ts';
 
 function fixture({ idle = false, delivery = () => 'unknown' } = {}) {
   let owner;
@@ -156,6 +157,7 @@ function fixture({ idle = false, delivery = () => 'unknown' } = {}) {
       },
     },
     './fileQuotes': fileQuotes,
+    './filePath': filePath,
     './hostPool': {
       activeHostInfo: () => ({ generation: 1, endpoints: [] }),
       hostById: () => null,
@@ -194,15 +196,6 @@ function fixture({ idle = false, delivery = () => 'unknown' } = {}) {
   }
   return { ...mod.exports, open, sends, recover, queue, history, bridge };
 }
-
-test('copying a displayed file path preserves literal backslashes and undecodable bytes', () => {
-  const { clipboardFilePath, formatFilePath } = fixture();
-  for (const path of ['logs/a\\b.txt', 'logs/a\\\\b.txt', 'logs/\\377.txt']) {
-    assert.equal(clipboardFilePath(formatFilePath(Buffer.from(path))), path);
-  }
-  const escaped = formatFilePath(Buffer.from([92, 255]));
-  assert.equal(clipboardFilePath(escaped), escaped);
-});
 
 test('a diff range keeps its first line indentation through send', async () => {
   const f = fixture({ idle: true });

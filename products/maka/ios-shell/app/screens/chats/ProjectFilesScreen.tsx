@@ -39,8 +39,6 @@ import { formatCount, tr } from '../../locale';
 import {
   appendFileQuote,
   appendDraftQuotes,
-  clipboardFilePath,
-  formatFilePath,
   getDraft,
   quoteLimit,
   fetchGitWorkspaceDiff,
@@ -48,6 +46,7 @@ import {
   type ParsedDiffFile,
 } from '../../state/chat';
 import { fileQuote, selectFiles } from '../../state/fileQuotes';
+import { clipboardFilePath, formatFilePath } from '../../state/filePath';
 import { showToast } from '../../state/hostPool';
 import { hapticNotification, hapticSelection } from '../../state/preferences';
 import { findScopedSession, listHostFiles, type ScopedSession } from '../../state/sessions';
