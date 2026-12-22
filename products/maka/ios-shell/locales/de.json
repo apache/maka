@@ -681,6 +681,8 @@
   "Unknown · Incomplete usage": "Unbekannt · Verbrauchsdaten unvollständig",
   "Unlimited": "Unbegrenzt",
   "Unpin": "Lösen",
+  "Mark as read": "Als gelesen markieren",
+  "Could not mark conversations as read.": "Unterhaltungen konnten nicht als gelesen markiert werden.",
   "Unread": "Ungelesen",
   "Update": "Aktualisieren",
   "Updating goal…": "Ziel wird aktualisiert …",

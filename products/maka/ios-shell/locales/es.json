@@ -681,6 +681,8 @@
   "Unknown · Incomplete usage": "Desconocido · Uso incompleto",
   "Unlimited": "Sin límite",
   "Unpin": "Desfijar",
+  "Mark as read": "Marcar como leído",
+  "Could not mark conversations as read.": "No se pudieron marcar las conversaciones como leídas.",
   "Unread": "No leídos",
   "Update": "Actualizar",
   "Updating goal…": "Actualizando objetivo…",

@@ -681,6 +681,8 @@
   "Unknown · Incomplete usage": "Неизвестно · Данные неполные",
   "Unlimited": "Без лимита",
   "Unpin": "Открепить",
+  "Mark as read": "Отметить как прочитанное",
+  "Could not mark conversations as read.": "Не удалось отметить беседы как прочитанные.",
   "Unread": "Непрочитанные",
   "Update": "Обновить",
   "Updating goal…": "Обновление цели…",
