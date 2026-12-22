@@ -521,47 +521,73 @@ fn is_paren_location_comma(text: &str, comma_idx: usize) -> bool {
 }
 
 fn quoted_file_range(text: &str, at: usize) -> Option<(usize, usize)> {
-    for quote in ['"', '\'', '`'] {
-        let Some(open) = text[..at].rfind(quote) else {
-            continue;
+    let (mut single, mut double, mut backtick) = (None, None, None);
+    for (idx, c) in text.char_indices() {
+        let open = match c {
+            '\'' if text[..idx].ends_with(char::is_alphanumeric)
+                && text[idx + 1..].starts_with(char::is_alphanumeric) =>
+            {
+                continue;
+            }
+            '\'' => &mut single,
+            '"' => &mut double,
+            '`' => &mut backtick,
+            _ => continue,
         };
-        let Some(close) = text[at..].find(quote) else {
-            continue;
-        };
-        let start = open + 1;
-        let end = at + close;
-        let raw = &text[start..end];
-        if at < end
-            && raw.contains(char::is_whitespace)
-            && let Some((first, _)) = raw.split_once(['/', '\\'])
-            && !first.contains(char::is_whitespace)
-            && !first.contains('=')
-            && !raw.ends_with(char::is_whitespace)
-            && !raw.contains("://")
-        {
-            return Some((start, end));
+        if let Some(start) = open.take() {
+            if (start..idx).contains(&at) {
+                return Some((start, idx));
+            }
+        } else {
+            *open = Some(idx + 1);
         }
     }
     None
 }
 
-fn follows_path_bracket(suffix: &str) -> bool {
-    suffix.starts_with(['/', '\\'])
-        || suffix
-            .strip_prefix('.')
-            .is_some_and(|ext| ext.starts_with(char::is_alphanumeric))
+fn looks_like_quoted_path(path: &str) -> bool {
+    let Some((root, rest)) = path.split_once(['/', '\\']) else {
+        return false;
+    };
+    let Some((prefix, _)) = rest.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let file = rest.rsplit(['/', '\\']).next().unwrap_or_default();
+    !root.contains(char::is_whitespace)
+        && !root.contains('=')
+        && !rest.contains(':')
+        && !path.contains([',', ';', '|', '<', '>', '{', '}', '"', '\'', '`', '*', '?'])
+        && !has_file_extension(prefix)
+        && !rest
+            .split_whitespace()
+            .any(|word| word.starts_with('-') && word.len() > 1)
+        && (!file.contains(char::is_whitespace) || has_file_extension(file))
+}
+
+fn is_path_bracket(text: &str, idx: usize) -> bool {
+    let name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-');
+    let start = text[..idx]
+        .trim_end_matches(|c| name(c) || matches!(c, '[' | ']'))
+        .len();
+    let part = &text[start..];
+    let body = part.trim_start_matches('[');
+    let tail = body.trim_start_matches(name);
+    let suffix = tail.trim_start_matches(']');
+    let depth = tail.len() - suffix.len();
+    (1..=2).contains(&depth)
+        && part.len() - body.len() >= depth
+        && tail.len() < body.len()
+        && (text.len() - body.len() - depth..text.len() - suffix.len()).contains(&idx)
+        && (suffix.starts_with(['/', '\\'])
+            || suffix
+                .strip_prefix('.')
+                .is_some_and(|ext| ext.starts_with(char::is_alphanumeric)))
 }
 
 fn file_delimiter(text: &str, idx: usize, c: char) -> bool {
     match c {
         ',' => !is_paren_location_comma(text, idx),
-        '[' => {
-            let rest = &text[idx + 1..];
-            !rest
-                .find(['[', ']', '/', '\\'])
-                .is_some_and(|i| rest[i..].starts_with(']') && follows_path_bracket(&rest[i + 1..]))
-        }
-        ']' => !follows_path_bracket(&text[idx + 1..]),
+        '[' | ']' => !is_path_bracket(text, idx),
         '"' | '\'' | '`' | '<' | '>' | '{' | '}' | '|' | ';' | '*' | '?' => true,
         _ => c.is_whitespace() || (is_cjk(c) && !c.is_alphanumeric()),
     }
@@ -584,7 +610,7 @@ fn unquoted_file_range(text: &str, at: usize) -> (usize, usize) {
     }
     let mut raw = &text[start..end];
     while let Some(first) = raw.chars().next() {
-        if matches!(first, '(' | ':' | '!') {
+        if matches!(first, '(' | ':' | '!') || raw.starts_with("):") {
             start += first.len_utf8();
             raw = &raw[first.len_utf8()..];
         } else {
@@ -612,17 +638,20 @@ fn find_file_path(
     if at >= text.len() {
         return None;
     }
-    let (start, end) = quoted_file_range(text, at).unwrap_or_else(|| unquoted_file_range(text, at));
-    let raw = &text[start..end];
-    if !(start..end).contains(&at) || raw.contains("://") {
-        return None;
-    }
-
-    let (path, line, col) = split_path_location(raw);
-    if !looks_like_file_path(path) {
-        return None;
-    }
-    Some((start, end, path.to_owned(), line, col))
+    let parse = |(start, end): (usize, usize), quoted: bool| {
+        let raw = &text[start..end];
+        if !(start..end).contains(&at) || raw.contains("://") {
+            return None;
+        }
+        let (path, line, col) = split_path_location(raw);
+        if !looks_like_file_path(path) || (quoted && !looks_like_quoted_path(path)) {
+            return None;
+        }
+        Some((start, end, path.to_owned(), line, col))
+    };
+    quoted_file_range(text, at)
+        .and_then(|range| parse(range, true))
+        .or_else(|| parse(unquoted_file_range(text, at), false))
 }
 
 fn split_path_location(raw: &str) -> (&str, Option<u32>, Option<u32>) {
@@ -665,6 +694,15 @@ fn split_path_location(raw: &str) -> (&str, Option<u32>, Option<u32>) {
     (raw, None, None)
 }
 
+fn has_file_extension(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        !ext.is_empty()
+            && ext.len() <= 10
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            && ext.chars().any(|c| c.is_ascii_alphabetic())
+    })
+}
+
 fn looks_like_file_path(path: &str) -> bool {
     if path.len() < 2 || path.starts_with('-') || path.ends_with(['/', '\\']) {
         return false;
@@ -685,12 +723,7 @@ fn looks_like_file_path(path: &str) -> bool {
     {
         return path.len() > 2;
     }
-    if let Some((_, ext)) = path.rsplit_once('.')
-        && !ext.is_empty()
-        && ext.len() <= 10
-        && ext.chars().all(|c| c.is_ascii_alphanumeric())
-        && ext.chars().any(|c| c.is_ascii_alphabetic())
-    {
+    if has_file_extension(path) {
         return true;
     }
     let body = path.strip_prefix("\\\\").unwrap_or(path);
@@ -851,6 +884,28 @@ mod tests {
             ("", "[id]/page.ts", ":12:3", ""),
             ("at \"", r"C:\src\a bc\main.ts", ":12:3", "\" end"),
             ("'", r"\\server\共享\my docs\main.cpp", "(12,3)", "'"),
+            ("", "app/[[...slug]]/page.tsx", ":12:3", ""),
+            ("\"", r"C:\src\file - 2025.txt", ":12:3", "\""),
+            ("\"", "src/Makefile", "", " not found\""),
+            ("\"", "src/a.ts", "", " src/b.ts\""),
+            ("\"", "src/app.ts", ":12:3", ": unexpected token\""),
+            ("\"", "src/main.rs", "", " not found\""),
+            ("`", "./scripts/build.sh", "", " --release`"),
+            ("\"", "src/a.ts", "", ", src/b.ts\""),
+            ("\"src/a.ts, ", "src/b.ts", "", "\""),
+            ("\"", "src/app.ts", "", " --flag=1\""),
+            ("\"", "src/app.ts", "", " in dir/\""),
+            ("[\"hi\",'", r"C:\my dir\a.ts", "", "',\"ok\"]"),
+            ("\"see '", r"C:\my dir\a.ts", "", "' now\""),
+            ("err(\"x\"):", "src/a.ts", "", " at(\"y\")"),
+            ("prefix=\"a\",", "src/a.ts", "", " and note=\"b\""),
+            ("[a b]", "/c.ts", "", ""),
+            ("stray]", "/c.ts", "", ""),
+            ("\"", "/usr/bin/cc", "", " -c src/main.c\""),
+            ("\"/usr/bin/cc -c ", "src/main.c", "", "\""),
+            ("\"don't\" '", r"C:\my dir\a.ts", "", "'"),
+            ("[", "[id]/page.ts", ":12:3", "]"),
+            ("[", "[[...slug]]/page.ts", ":12:3", "]"),
         ] {
             let text = format!("{prefix}{path}{location}{suffix}");
             let screen = screen_with(&text, 80, 2);
@@ -862,11 +917,26 @@ mod tests {
                 true,
             );
             assert!(start < end);
+            if start > 0 {
+                assert!(
+                    link_at(View::Live(&screen), 0, start - 1).is_none(),
+                    "before {text}"
+                );
+            }
+            assert!(
+                link_at(View::Live(&screen), 0, end).is_none(),
+                "after {text}"
+            );
+            let expected = if location.is_empty() {
+                (None, None)
+            } else {
+                (Some(12), Some(3))
+            };
             for col in start..end {
                 let hit = link_at(View::Live(&screen), 0, col)
                     .unwrap_or_else(|| panic!("missing link at {col} in {text}"));
                 assert_eq!(hit.target, path, "column {col} in {text}");
-                assert_eq!((hit.line, hit.column), (Some(12), Some(3)));
+                assert_eq!((hit.line, hit.column), expected, "column {col} in {text}");
                 assert_eq!(hit.spans, [(0, start, end)]);
             }
         }
