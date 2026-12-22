@@ -54949,6 +54949,11 @@ export const contracts: {
             title: 'AgentRoomSpaceObserveOutput',
             type: 'object',
             properties: {
+              audienceCount: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
               roomId: {
                 type: 'string',
               },

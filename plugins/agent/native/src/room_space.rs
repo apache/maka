@@ -237,7 +237,22 @@ impl Drop for SpaceSeatConnection {
     }
 }
 
+pub struct AudienceCounter(Arc<SpaceInstance>);
+
+impl AudienceCounter {
+    pub fn report(&self, count: u64) {
+        *self.0.audience.lock().unwrap() = Some(count);
+    }
+}
+
+impl Drop for AudienceCounter {
+    fn drop(&mut self) {
+        *self.0.audience.lock().unwrap() = None;
+    }
+}
+
 pub struct SpaceInstance {
+    audience: Mutex<Option<u64>>,
     binding: SpaceBinding,
     assets: ResolvedSpaceAssets,
     vm: Vm,
@@ -373,11 +388,32 @@ impl SpaceInstance {
             retired,
             policy,
             call_lock: AsyncMutex::new(()),
+            audience: Mutex::new(None),
             next_sub_id: AtomicU64::new(1),
             subscribers: Mutex::new(Vec::new()),
             seated_ids: Mutex::new(HashSet::new()),
             pending_events: Mutex::new(HashMap::new()),
         }))
+    }
+
+    pub fn start_audience(self: &Arc<Self>) -> Result<AudienceCounter, &'static str> {
+        let mut count = self.audience.lock().unwrap();
+        if count.is_some() {
+            return Err("Space is already publishing");
+        }
+        *count = Some(0);
+        Ok(AudienceCounter(self.clone()))
+    }
+
+    pub fn audience_count(&self) -> Option<u64> {
+        *self.audience.lock().unwrap()
+    }
+
+    fn with_audience(mut snapshot: Value, count: Option<u64>) -> Value {
+        if let (Some(fields), Some(count)) = (snapshot.as_object_mut(), count) {
+            fields.insert("audienceCount".into(), count.into());
+        }
+        snapshot
     }
 
     pub fn ui_metadata(&self) -> SpaceUiMetadata {
@@ -451,12 +487,13 @@ impl SpaceInstance {
     fn fan_out_envelope(&self, envelope: &Value) {
         let mut subs = self.subscribers.lock().unwrap();
         if let Some(snapshots) = envelope.get("snapshots").and_then(Value::as_object) {
+            let count = self.audience_count();
             for (seat_id, snap) in snapshots {
                 for sub in subs.iter() {
                     if sub.seat_id == *seat_id
                         && let Some(ref tx) = sub.reliable
                     {
-                        let _ = tx.send(snap.clone());
+                        let _ = tx.send(Self::with_audience(snap.clone(), count));
                     }
                 }
             }
@@ -644,7 +681,7 @@ impl SpaceInstance {
         if value.is_null() {
             Ok(None)
         } else {
-            Ok(Some(value))
+            Ok(Some(Self::with_audience(value, self.audience_count())))
         }
     }
 
@@ -1531,6 +1568,7 @@ impl Owner {
             .map(|ev| json!({ "kind": ev.name, "payload": ev.payload }))
             .collect();
         Ok(RoomSpaceObserveOutput {
+            audience_count: snap.get("audienceCount").and_then(Value::as_u64),
             room_id: input.room_id,
             space_id,
             seat_id,

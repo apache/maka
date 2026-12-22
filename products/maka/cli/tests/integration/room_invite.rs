@@ -17,6 +17,7 @@
  * under the License.
  */
 
+mod audience;
 mod v3;
 
 use crate::{host_support::Sandbox, peer_access::open_stored_host};

@@ -21,11 +21,13 @@ use super::{
     ROOM_ALPN_V3, RoomConnection, RoomRecvStream, RoomSendStream, room_recv_limited, room_send,
 };
 use crate::{PeerEndpoint, Result};
-use bytes::{Bytes, BytesMut};
+pub use bytes::Bytes;
+use bytes::BytesMut;
 use futures_util::{
     future::BoxFuture,
     stream::{FuturesUnordered, StreamExt},
 };
+pub use iroh::endpoint::SendDatagramError;
 use maka_remote_pairing::room_invite::RoomRoutes;
 use maka_room_runtime::{Direction, LaneGrant, LaneId, LaneSpec, OpenLane, RoutePlan};
 use std::{collections::HashMap, sync::Arc};
@@ -35,6 +37,7 @@ use tokio::{
     task::JoinSet,
 };
 
+pub const AUDIENCE_ALPN: &str = "maka-room/audience/1";
 pub const DELEGATED_ALPN: &str = "maka-room/delegated/1";
 
 fn header(id: LaneId) -> Result<Bytes> {
@@ -226,6 +229,80 @@ impl ReliableRecv {
 
     pub fn stop(&mut self) {
         let _ = self.recv.stop(1u32.into());
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudienceJoin {
+    pub grant_token: String,
+    pub direction: Direction,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AudienceFrame {
+    Snapshot(Bytes),
+    Event(Bytes),
+    Datagram(Bytes),
+}
+
+const MAX_PUBLIC_FRAME: usize = 4 * 1024 * 1024;
+
+impl AudienceFrame {
+    pub async fn write(self, connection: &RoomConnection, send: &mut RoomSendStream) -> Result<()> {
+        let (tag, payload) = match self {
+            Self::Snapshot(bytes) => (0, bytes),
+            Self::Event(bytes) => (1, bytes),
+            Self::Datagram(bytes) => return Ok(connection.send_datagram(bytes)?),
+        };
+        if payload.len() > MAX_PUBLIC_FRAME {
+            return Err("public frame exceeds limit".into());
+        }
+        let mut header = [0; 5];
+        header[..4].copy_from_slice(&(1 + payload.len() as u32).to_be_bytes());
+        header[4] = tag;
+        send.write_all(&header).await?;
+        Ok(send.write_chunk(payload).await?)
+    }
+}
+
+pub struct AudienceStream {
+    connection: RoomConnection,
+    reliable: ReliableRecv,
+    _join: Option<RoomSendStream>,
+}
+
+impl AudienceStream {
+    pub fn from_publisher(connection: RoomConnection, recv: RoomRecvStream) -> Self {
+        Self {
+            connection,
+            reliable: ReliableRecv {
+                id: LaneId(recv.id().index()),
+                recv,
+                direction: Direction::FromHome,
+                home: false,
+                frame: FrameReader::default(),
+            },
+            _join: None,
+        }
+    }
+
+    pub async fn recv(&mut self) -> Result<AudienceFrame> {
+        tokio::select! {
+            data = self.connection.read_datagram() => Ok(AudienceFrame::Datagram(data?)),
+            frame = self.reliable.read_frame(MAX_PUBLIC_FRAME + 1) => {
+                let bytes = Bytes::from(frame?.ok_or("publication closed")?);
+                match bytes.first() {
+                    Some(0) => Ok(AudienceFrame::Snapshot(bytes.slice(1..))),
+                    Some(1) => Ok(AudienceFrame::Event(bytes.slice(1..))),
+                    _ => Err("invalid public frame".into()),
+                }
+            }
+        }
+    }
+
+    pub async fn closed(&self) {
+        self.connection.closed().await;
     }
 }
 
@@ -461,6 +538,44 @@ impl RoomMux {
                 .await
             }
         }
+    }
+
+    pub async fn audience_join(
+        endpoint: &PeerEndpoint,
+        route: RoutePlan,
+    ) -> Result<AudienceStream> {
+        let RoutePlan::EdgeFanout {
+            peer_id,
+            routes,
+            alpn,
+            grant_token,
+            ..
+        } = route
+        else {
+            return Err("missing audience route".into());
+        };
+        if alpn != AUDIENCE_ALPN {
+            return Err("unsupported audience ALPN".into());
+        }
+        routes.validate()?;
+        let connection = endpoint
+            .connect_delegated(peer_id.as_str(), &routes, alpn.as_bytes())
+            .await?;
+        let (mut send, mut recv) = connection.open_bi().await?;
+        room_send(
+            &mut send,
+            &AudienceJoin {
+                grant_token,
+                direction: Direction::FromHome,
+            },
+        )
+        .await?;
+        if !room_recv_limited::<_, bool>(&mut recv, 5).await? {
+            return Err("audience grant denied".into());
+        }
+        let mut audience = AudienceStream::from_publisher(connection, recv);
+        audience._join = Some(send);
+        Ok(audience)
     }
 
     pub async fn open_delegated(
