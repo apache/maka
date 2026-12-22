@@ -1,0 +1,431 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::{
+    ROOM_ALPN_V3, RoomConnection, RoomRecvStream, RoomSendStream, room_recv_limited, room_send,
+};
+use crate::{PeerEndpoint, Result};
+use bytes::{Bytes, BytesMut};
+use futures_util::{
+    future::BoxFuture,
+    stream::{FuturesUnordered, StreamExt},
+};
+use maka_remote_pairing::room_invite::RoomRoutes;
+use maka_room_runtime::{Direction, LaneGrant, LaneId, LaneSpec, OpenLane, RoutePlan};
+use std::{collections::HashMap, sync::Arc};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+};
+
+fn header(id: LaneId) -> Result<Bytes> {
+    let (width, prefix) = match id.0 {
+        0..64 => (1, 0),
+        64..16_384 => (2, 0x40),
+        16_384..1_073_741_824 => (4, 0x80),
+        1_073_741_824..4_611_686_018_427_387_904 => (8, 0xc0),
+        _ => return Err("invalid QUIC lane ID".into()),
+    };
+    let mut bytes = id.0.to_be_bytes();
+    bytes[8 - width] |= prefix;
+    Ok(Bytes::copy_from_slice(&bytes[8 - width..]))
+}
+
+fn decode(bytes: &[u8]) -> Option<(LaneId, usize)> {
+    let len = 1 << (bytes.first()? >> 6);
+    let mut value = [0; 8];
+    value[8 - len..].copy_from_slice(bytes.get(..len)?);
+    value[8 - len] &= 0x3f;
+    Some((LaneId(u64::from_be_bytes(value)), len))
+}
+
+async fn read_id(recv: &mut RoomRecvStream) -> Result<LaneId> {
+    let mut bytes = [0; 8];
+    bytes[0] = recv.read_u8().await?;
+    let len = 1 << (bytes[0] >> 6);
+    recv.read_exact(&mut bytes[1..len]).await?;
+    Ok(decode(&bytes).unwrap().0)
+}
+
+pub struct Reliable {
+    pub id: LaneId,
+    send: RoomSendStream,
+    recv: RoomRecvStream,
+    direction: Direction,
+    home: bool,
+}
+
+impl Reliable {
+    pub async fn read(&mut self, bytes: &mut [u8]) -> Result<Option<usize>> {
+        if matches!(
+            (self.home, self.direction),
+            (true, Direction::FromHome) | (false, Direction::ToHome)
+        ) {
+            return Err("send-only lane".into());
+        }
+        Ok(self.recv.read(bytes).await?)
+    }
+
+    pub async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        if matches!(
+            (self.home, self.direction),
+            (true, Direction::ToHome) | (false, Direction::FromHome)
+        ) {
+            return Err("receive-only lane".into());
+        }
+        Ok(self.send.write_all(bytes).await?)
+    }
+
+    pub fn reset(&mut self) {
+        let _ = self.send.reset(1u32.into());
+        let _ = self.recv.stop(1u32.into());
+    }
+}
+
+pub struct Datagram {
+    connection: RoomConnection,
+    prefix: Bytes,
+    inbox: async_channel::Receiver<Bytes>,
+    control: RoomSendStream,
+    _registration: Registration,
+    monitor: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Datagram {
+    fn drop(&mut self) {
+        let _ = self.control.reset(1u32.into());
+        self.inbox.close();
+        self.monitor.abort();
+    }
+}
+
+impl Datagram {
+    pub fn max_payload(&self) -> Result<usize> {
+        self.connection
+            .max_datagram_size()
+            .and_then(|size| size.checked_sub(self.prefix.len()))
+            .ok_or_else(|| "QUIC datagrams unavailable".into())
+    }
+
+    pub fn send(&self, payload: &[u8]) -> Result<()> {
+        if self.inbox.is_closed() {
+            return Err("datagram lane closed".into());
+        }
+        if payload.len() > self.max_payload()? {
+            return Err("datagram exceeds path MTU".into());
+        }
+        let mut packet = BytesMut::with_capacity(self.prefix.len() + payload.len());
+        packet.extend_from_slice(&self.prefix);
+        packet.extend_from_slice(payload);
+        Ok(self.connection.send_datagram(packet.freeze())?)
+    }
+
+    pub async fn recv(&self) -> Result<Bytes> {
+        let bytes = self.inbox.recv().await?;
+        if self.inbox.is_closed() {
+            return Err("datagram lane closed".into());
+        }
+        Ok(bytes)
+    }
+}
+
+pub enum Lane {
+    Reliable(Reliable),
+    Datagram(Datagram),
+}
+
+enum Route {
+    Datagram(async_channel::Sender<Bytes>),
+    Bulk(oneshot::Sender<RoomRecvStream>),
+}
+
+enum Command {
+    Register(LaneId, Route, oneshot::Sender<()>),
+    Remove(LaneId),
+}
+
+struct Registration(LaneId, mpsc::UnboundedSender<Command>);
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let _ = self.1.send(Command::Remove(self.0));
+    }
+}
+
+#[derive(Clone)]
+pub struct RoomMux {
+    connection: RoomConnection,
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+pub struct Offer {
+    mux: RoomMux,
+    id: LaneId,
+    send: RoomSendStream,
+    recv: RoomRecvStream,
+    spec: LaneSpec,
+}
+
+type Handler = Arc<dyn Fn(OpenLane, Offer) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+
+impl RoomMux {
+    pub fn is_closed(&self) -> bool {
+        self.connection.close_reason().is_some() || self.commands.is_closed()
+    }
+
+    pub async fn connect(endpoint: &PeerEndpoint, peer: &str, routes: &RoomRoutes) -> Result<Self> {
+        let connection = endpoint
+            .connect_routes_alpn(peer, routes, ROOM_ALPN_V3)
+            .await?;
+        let (commands, rx) = mpsc::unbounded_channel();
+        let guest = connection.clone();
+        tokio::spawn(async move {
+            if let Err(error) = dispatch(guest, rx, None).await {
+                log::debug!("Room plugin connection ended: {error}");
+            }
+        });
+        Ok(Self {
+            connection,
+            commands,
+        })
+    }
+
+    pub async fn serve<F, Fut>(connection: RoomConnection, handler: F) -> Result<()>
+    where
+        F: Fn(OpenLane, Offer) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let (commands, rx) = mpsc::unbounded_channel();
+        let mux = Self {
+            connection: connection.clone(),
+            commands,
+        };
+        dispatch(
+            connection,
+            rx,
+            Some((
+                mux,
+                Arc::new(move |open, offer| Box::pin(handler(open, offer))),
+            )),
+        )
+        .await
+    }
+
+    async fn register(&self, id: LaneId, route: Route) -> Result<Registration> {
+        let (tx, rx) = oneshot::channel();
+        self.commands.send(Command::Register(id, route, tx))?;
+        let registration = Registration(id, self.commands.clone());
+        rx.await?;
+        Ok(registration)
+    }
+
+    async fn request(&self, open: &OpenLane) -> Result<Offer> {
+        let (mut send, mut recv) = self.connection.open_bi().await?;
+        room_send(&mut send, open).await?;
+        let LaneGrant {
+            id,
+            route: RoutePlan::Home,
+        } = room_recv_limited::<_, Option<LaneGrant>>(&mut recv, 1024)
+            .await?
+            .ok_or("Room plugin lane denied")?;
+        if id.0 != recv.id().index() {
+            return Err("lane grant does not match stream".into());
+        }
+        Ok(Offer {
+            mux: self.clone(),
+            id,
+            send,
+            recv,
+            spec: open.spec,
+        })
+    }
+
+    pub async fn open(&self, open: OpenLane) -> Result<Lane> {
+        if matches!(open.spec, LaneSpec::Bulk { .. }) {
+            return Err("use bulk transfer".into());
+        }
+        self.request(&open).await?.establish(false).await
+    }
+
+    pub async fn bulk(&self, open: OpenLane) -> Result<RoomRecvStream> {
+        let LaneSpec::Bulk { .. } = open.spec else {
+            return Err("expected bulk lane".into());
+        };
+        let mut offer = self.request(&open).await?;
+        let (tx, rx) = oneshot::channel();
+        let _registration = self.register(offer.id, Route::Bulk(tx)).await?;
+        offer.send.write_all(&header(offer.id)?).await?;
+        tokio::select! {
+            stream = rx => {
+                let stream = stream?;
+                offer.send.finish()?;
+                Ok(stream)
+            }
+            _ = offer.recv.read_u8() => Err("bulk control closed before stream arrived".into()),
+        }
+    }
+}
+
+impl Offer {
+    pub async fn deny(mut self) -> Result<()> {
+        room_send(&mut self.send, &None::<LaneGrant>).await?;
+        Ok(self.send.finish()?)
+    }
+
+    async fn grant(&mut self) -> Result<()> {
+        room_send(
+            &mut self.send,
+            &Some(LaneGrant {
+                id: self.id,
+                route: RoutePlan::Home,
+            }),
+        )
+        .await?;
+        if read_id(&mut self.recv).await? != self.id {
+            return Err("lane ID mismatch".into());
+        }
+        Ok(())
+    }
+
+    pub async fn send_bulk(mut self, source: &mut (impl AsyncRead + Unpin)) -> Result<()> {
+        self.grant().await?;
+        let mut stream = self.mux.connection.open_uni().await?;
+        stream.write_all(&header(self.id)?).await?;
+        tokio::io::copy(source, &mut stream).await?;
+        stream.finish()?;
+        self.recv.read_to_end(0).await?;
+        stream.stopped().await?;
+        Ok(())
+    }
+
+    pub async fn accept(self) -> Result<Lane> {
+        self.establish(true).await
+    }
+
+    async fn handshake(&mut self, home: bool, prefix: &[u8]) -> Result<()> {
+        if home {
+            self.grant().await
+        } else {
+            Ok(self.send.write_all(prefix).await?)
+        }
+    }
+
+    async fn establish(mut self, home: bool) -> Result<Lane> {
+        let prefix = header(self.id)?;
+        match self.spec {
+            LaneSpec::Reliable { direction } => {
+                self.handshake(home, &prefix).await?;
+                if home {
+                    self.send.write_all(&prefix).await?;
+                } else if read_id(&mut self.recv).await? != self.id {
+                    return Err("reliable lane ID mismatch".into());
+                }
+                Ok(Lane::Reliable(Reliable {
+                    id: self.id,
+                    send: self.send,
+                    recv: self.recv,
+                    direction,
+                    home,
+                }))
+            }
+            LaneSpec::Datagram => {
+                let (tx, inbox) = async_channel::bounded(1);
+                let registration = self.mux.register(self.id, Route::Datagram(tx)).await?;
+                self.handshake(home, &prefix).await?;
+                let mut control = self.recv;
+                let closed = inbox.clone();
+                let monitor = tokio::spawn(async move {
+                    let _ = control.read_u8().await;
+                    closed.close();
+                });
+                Ok(Lane::Datagram(Datagram {
+                    connection: self.mux.connection,
+                    prefix,
+                    inbox,
+                    control: self.send,
+                    _registration: registration,
+                    monitor,
+                }))
+            }
+            LaneSpec::Bulk { .. } => Err("use bulk transfer".into()),
+        }
+    }
+}
+
+async fn dispatch(
+    connection: RoomConnection,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    home: Option<(RoomMux, Handler)>,
+) -> Result<()> {
+    let mut routes = HashMap::new();
+    let mut tasks = JoinSet::<Result<()>>::new();
+    let mut incoming = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            accepted = connection.accept_bi() => {
+                let (send, mut recv) = accepted?;
+                let Some((mux, handler)) = &home else { continue };
+                let mux = mux.clone();
+                let handler = handler.clone();
+                let id = LaneId(recv.id().index());
+                tasks.spawn(async move {
+                    let open: OpenLane = room_recv_limited(&mut recv, 1024 * 1024).await?;
+                    let spec = open.spec;
+                    handler(open, Offer { mux, id, send, recv, spec }).await
+                });
+            }
+            accepted = connection.accept_uni() => {
+                let mut stream = accepted?;
+                if home.is_none() {
+                    incoming.push(async move {
+                        let id = read_id(&mut stream).await?;
+                        Result::Ok((id, stream))
+                    });
+                }
+            }
+            Some(result) = incoming.next() => {
+                if let Ok((id, stream)) = result && matches!(routes.get(&id), Some(Route::Bulk(_)))
+                    && let Some(Route::Bulk(tx)) = routes.remove(&id) {
+                    let _ = tx.send(stream);
+                }
+            }
+            packet = connection.read_datagram() => {
+                let bytes = packet?;
+                if let Some((id, offset)) = decode(&bytes)
+                    && let Some(Route::Datagram(tx)) = routes.get(&id) {
+                    let _ = tx.force_send(bytes.slice(offset..));
+                }
+            }
+            command = commands.recv() => match command {
+                Some(Command::Register(id, route, ready)) => {
+                    routes.insert(id, route);
+                    let _ = ready.send(());
+                }
+                Some(Command::Remove(id)) => { routes.remove(&id); }
+                None => return Ok(()),
+            },
+            Some(result) = tasks.join_next() => match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => log::debug!("Room plugin lane ended: {error}"),
+                Err(error) => log::warn!("Room plugin lane task failed: {error}"),
+            }
+        }
+    }
+}

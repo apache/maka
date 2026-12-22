@@ -222,7 +222,14 @@ impl<S: Statement> Statement for RetirementChange<S> {
         Ok(self)
     }
     fn execute(&self, connection: &SqliteConnection) -> Result<Prepared<Self::Value>, StoreError> {
-        let changed_sessions = match &self.choice {
+        let mut changed_sessions = Vec::new();
+        let mut notify = |id: &str, inactive: bool| {
+            changed_sessions.push(id.to_owned());
+            if inactive {
+                changed_sessions.push(crate::commits::inactive_session_route(id));
+            }
+        };
+        match &self.choice {
             Choice::Archive {
                 preview,
                 expected,
@@ -249,9 +256,8 @@ impl<S: Statement> Statement for RetirementChange<S> {
                         return Err(StoreError::SessionRevisionConflict { expected, actual });
                     }
                 }
-                let mut sessions = Vec::new();
                 if changed {
-                    sessions.push(preview.id.clone());
+                    notify(&preview.id, *archived);
                 }
                 for extra in additional {
                     if catalog::session_visible(connection, extra)? {
@@ -259,11 +265,10 @@ impl<S: Statement> Statement for RetirementChange<S> {
                             connection, extra, None, *archived, *now,
                         )?;
                         if extra_changed {
-                            sessions.push(extra.clone());
+                            notify(extra, *archived);
                         }
                     }
                 }
-                sessions
             }
             Choice::Remove {
                 session,
@@ -281,12 +286,10 @@ impl<S: Statement> Statement for RetirementChange<S> {
                     }
                 }
                 if changed {
-                    vec![session.clone()]
-                } else {
-                    Vec::new()
+                    notify(session, true);
                 }
             }
-        };
+        }
         let domain = self.statement.execute(connection)?;
         let changed = !changed_sessions.is_empty();
         let root = if changed {

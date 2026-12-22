@@ -431,7 +431,9 @@ impl RoomStore {
                 });
             }
             revoke_active(db, &owner, &room, &id, peer.is_none())?;
-            Ok(change((), Some(room)))
+            let mut result = change((), Some(room));
+            result.notification = result.notification.with_sessions([core::member_route(&id)]);
+            Ok(result)
         });
         self.data.write(op).await
     }

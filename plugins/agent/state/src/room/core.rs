@@ -22,7 +22,7 @@ use super::{
     *,
 };
 use maka_agent_facts::room::{ActorProfile, RoomCore};
-use maka_room_runtime::{ActorId, MemberId, Principal, RoomLayout, SpaceId};
+use maka_room_runtime::{ActorId, MemberId, OpenLane, PackageRef, Principal, RoomLayout, SpaceId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -177,7 +177,73 @@ fn changed<T>(
     })
 }
 
+pub(super) fn member_route(id: &str) -> String {
+    format!("\0room/member/{id}")
+}
+
+fn space_route(room: &str, space: &SpaceId) -> String {
+    format!("\0room/space/{}/{room}/{}", room.len(), space.as_str())
+}
+
+pub struct LaneLease {
+    pub plugin: (PackageRef, String),
+    room: maka_event_log::SessionSubscription,
+    member: maka_event_log::SessionSubscription,
+    space: maka_event_log::SessionSubscription,
+}
+
+impl LaneLease {
+    pub async fn revoked(&mut self) -> Result<(), StoreError> {
+        tokio::select! {
+            result = self.room.changed() => result,
+            result = self.member.changed() => result,
+            result = self.space.changed() => result,
+        }
+    }
+}
+
 impl RoomStore {
+    pub async fn authorize_lane(
+        &self,
+        peer: String,
+        open: OpenLane,
+    ) -> Result<LaneLease, StoreError> {
+        let room = self.data.subscribe_session_deactivation(&open.room)?;
+        let member = self
+            .data
+            .subscribe_session(&member_route(open.member.as_str()))?;
+        let space = self
+            .data
+            .subscribe_session(&space_route(&open.room, &open.space))?;
+        let owner = serde_json::to_string(&self.owner)?;
+        let plugin = self
+            .data
+            .query(Read(move |db: &Connection| {
+                let guest = authorize(db, &owner, &peer, open.member.as_str())?;
+                if guest.room != open.room || guest.chat_only {
+                    return Err(StoreError::SessionNotFound);
+                }
+                let (package, entry): (String, String) = db
+                    .query_row(
+                        "SELECT value->>'package',value->>'entry'
+                     FROM agent_room_spaces, json_each(spaces)
+                     WHERE owner=? AND room=? AND value->>'id'=? AND value->>'authority'='home'",
+                        params![owner, guest.room, open.space.as_str()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?
+                    .ok_or(StoreError::SessionNotFound)?;
+                Ok((PackageRef::new(package).map_err(invalid)?, entry))
+            }))
+            .await?;
+        Ok(LaneLease {
+            plugin,
+            room,
+            member,
+            space,
+        })
+    }
+
     pub async fn core(&self, room: &str) -> Result<RoomCore, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         let room = room.to_owned();
@@ -195,8 +261,20 @@ impl RoomStore {
         Write(move |db: &Connection| {
             let owner = serde_json::to_string(&owner)?;
             ensure_room_writable(db, &owner, &room)?;
+            let previous = self::layout(db, &owner, &room)?;
             let updated = store_layout(db, &owner, &room, &layout)?;
-            changed(db, &owner, &room, layout.clone(), updated)
+            let mut result = changed(db, &owner, &room, layout.clone(), updated)?;
+            if updated {
+                let current: HashMap<_, _> = layout.spaces.iter().map(|s| (&s.id, s)).collect();
+                result.notification = result.notification.with_sessions(
+                    previous
+                        .spaces
+                        .iter()
+                        .filter(|s| current.get(&s.id).copied() != Some(*s))
+                        .map(|s| space_route(&room, &s.id)),
+                );
+            }
+            Ok(result)
         })
     }
 

@@ -53,6 +53,45 @@ macro_rules! identifier {
 
 identifier!(SpaceId, PackageRef, ProviderRef, MemberId, ActorId, SeatId);
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct LaneId(pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    ToHome,
+    FromHome,
+    Duplex,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneSpec {
+    Reliable { direction: Direction },
+    Datagram,
+    Bulk { sha256: [u8; 32] },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OpenLane {
+    pub room: String,
+    pub member: MemberId,
+    pub space: SpaceId,
+    pub spec: LaneSpec,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutePlan {
+    Home,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct LaneGrant {
+    pub id: LaneId,
+    pub route: RoutePlan,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthorityPlacement {

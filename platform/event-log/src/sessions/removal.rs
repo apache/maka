@@ -196,7 +196,7 @@ impl EventLog {
                 let (outcome, changed) = apply_removal(&tx, &session, expected)?;
                 if changed {
                     tx.commit().map_err(StoreError::CommitUnknown)?;
-                    commits.metadata();
+                    commits.sessions_deactivated();
                 }
                 Ok(outcome)
             })

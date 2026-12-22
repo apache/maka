@@ -18,6 +18,9 @@
  */
 
 mod guest;
+mod plugins;
+pub use plugins::{PluginClient, SpacePlugin};
+pub const ROOM_ALPNS: [&[u8]; 3] = [ROOM_ALPN_V3, ROOM_ALPN_V2, ROOM_ALPN];
 pub use guest::GuestRooms;
 use maka_agent_facts::{
     attachment::StorageRef,
@@ -45,7 +48,7 @@ use maka_remote_pairing::{
     validate_pairing_name,
 };
 use maka_remote_transport::{
-    PeerEndpoint, PeerStream, ROOM_ALPN, ROOM_ALPN_V2, Relay, Result, RoomConnection,
+    PeerEndpoint, PeerStream, ROOM_ALPN, ROOM_ALPN_V2, ROOM_ALPN_V3, Relay, Result, RoomConnection,
     host::HostPeerTransport,
     maka_server::{HostRelayGrantRequest, MakaServerClient, ServerPeerId},
     room_link_metrics, room_recv, room_recv_limited, room_send,
@@ -659,6 +662,7 @@ impl RoomGrantSource {
 
 #[derive(Clone)]
 pub struct RoomHome {
+    plugins: plugins::Plugins,
     receiver: Option<Arc<std::sync::RwLock<Option<RoomReceiver>>>>,
     host: Arc<Host>,
     data: DataWriter,
@@ -673,6 +677,7 @@ impl RoomHome {
             data,
             owner,
             receiver: None,
+            plugins: Default::default(),
             grants: RoomGrantSource::default(),
         }
     }
@@ -740,14 +745,11 @@ impl RoomHome {
     }
 
     pub fn attach(&self, transport: HostPeerTransport) -> Result<HostPeerTransport> {
-        let home_v2 = self.clone();
-        let home_v1 = self.clone();
-        transport
-            .with_alpn(ROOM_ALPN_V2, move |connection| {
-                home_v2.clone().serve(connection)
-            })?
-            .with_alpn(ROOM_ALPN, move |connection| {
-                home_v1.clone().serve(connection)
+        ROOM_ALPNS
+            .into_iter()
+            .try_fold(transport, |transport, alpn| {
+                let home = self.clone();
+                transport.with_alpn(alpn, move |connection| home.clone().serve(connection))
             })
     }
 
@@ -757,7 +759,7 @@ impl RoomHome {
     ) -> Result<(RoomRoutes, tokio::task::JoinHandle<Result<()>>)> {
         let endpoint = PeerEndpoint::bind_direct(
             self.host.device_identity(),
-            vec![ROOM_ALPN_V2.to_vec(), ROOM_ALPN.to_vec()],
+            ROOM_ALPNS.map(<[u8]>::to_vec).into(),
         )
         .await?;
         let routes = RoomRoutes {
@@ -797,6 +799,9 @@ impl RoomHome {
     }
 
     pub async fn serve(self, connection: RoomConnection) -> Result<()> {
+        if connection.alpn() == ROOM_ALPN_V3 {
+            return self.serve_plugins(connection).await;
+        }
         const MAX_REQUEST_STREAMS: usize = 32;
         const MAX_SUBSCRIPTION_STREAMS: usize = 256;
         let peer = hex::encode(connection.remote_id().as_bytes());
@@ -1094,7 +1099,15 @@ impl RoomHome {
             Stream::Core {
                 membership_id,
                 request,
-            } => reply(io, rooms.guest_core(peer, &membership_id, request).await).await,
+            } => {
+                let mut core = rooms.guest_core(peer, &membership_id, request).await;
+                if let Ok(core) = &mut core {
+                    for space in &mut core.layout.spaces {
+                        space.config = serde_json::json!({});
+                    }
+                }
+                reply(io, core).await
+            }
             Stream::Request {
                 membership_id,
                 request: RoomRequest::State,

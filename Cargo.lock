@@ -7135,6 +7135,7 @@ dependencies = [
  "maka-remote-client",
  "maka-remote-pairing",
  "maka-remote-transport",
+ "maka-room-runtime",
  "maka-sandbox",
  "maka-schema",
  "maka-server-web",
@@ -8159,7 +8160,9 @@ dependencies = [
 name = "maka-remote-transport"
 version = "0.4.0"
 dependencies = [
+ "async-channel",
  "axum",
+ "bytes",
  "flate2",
  "futures-util",
  "hex",
@@ -8173,6 +8176,7 @@ dependencies = [
  "maka-host-runtime",
  "maka-packages",
  "maka-remote-pairing",
+ "maka-room-runtime",
  "n0-error",
  "netdev",
  "rcgen",
