@@ -2423,7 +2423,7 @@ impl Cx {
 
     fn list_static_item(
         &self,
-        (ordered, start, loose): (bool, u32, bool),
+        (ordered, start, loose, indent): (bool, u32, bool, ListIndent),
         item: &ListItem,
         i: usize,
         total: usize,
@@ -2516,7 +2516,10 @@ impl Cx {
             if task {
                 v.gap(px(8.0)).ps(px(1.5))
             } else {
-                v.ps(px(LIST_INDENT))
+                match indent {
+                    ListIndent::Static(indent) => v.ps(px(indent)),
+                    ListIndent::Reactive(indent) => v.ps(move || px(indent.get())),
+                }
             }
         });
         self.part(row, Part::ListItem)
@@ -2526,7 +2529,7 @@ impl Cx {
 
     fn list_static_rows(
         &self,
-        shape: (bool, u32, bool),
+        (ordered, start, loose): (bool, u32, bool),
         items: &[ListItem],
         key: &str,
         tail: bool,
@@ -2534,10 +2537,11 @@ impl Cx {
     ) -> Vec<View> {
         let total = items.len();
         let depth = self.list_depth.get();
+        let indent = ListIndent::Static(list_indent(ordered, start, total));
         range
             .map(|i| {
                 self.list_static_item(
-                    shape,
+                    (ordered, start, loose, indent),
                     &items[i],
                     i,
                     total,
@@ -2609,6 +2613,17 @@ impl Cx {
                 })
             }
         });
+        let indent = computed(move || {
+            block.with(|b| match b {
+                Block::List {
+                    ordered,
+                    start,
+                    items,
+                    ..
+                } => list_indent(*ordered, *start, items.len()),
+                _ => LIST_INDENT,
+            })
+        });
         let key = key.to_owned();
         let depth = self.list_depth.get();
         let cx = self.clone();
@@ -2640,7 +2655,7 @@ impl Cx {
                             item_cx.caret_placed.set(false);
                         }
                         let el = item_cx.list_static_item(
-                            shape,
+                            (shape.0, shape.1, shape.2, ListIndent::Reactive(indent)),
                             &r.item,
                             r.index,
                             r.index + 1,
@@ -2783,7 +2798,7 @@ impl Cx {
                     view()
                         .flex_col()
                         .gap(px(ITEM_GAP))
-                        .ps(px(LIST_INDENT))
+                        .ps(px(list_indent(ordered, start, items.len())))
                         .children(rows)
                         .child(probe)
                         .into_element(),
@@ -2803,6 +2818,17 @@ impl Cx {
             _ => unreachable!(),
         });
         let ordered = matches!(block.get_untracked(), Block::List { ordered: true, .. });
+        let indent = computed(move || {
+            block.with(|b| match b {
+                Block::List {
+                    ordered,
+                    start,
+                    items,
+                    ..
+                } => list_indent(*ordered, *start, items.len()),
+                _ => LIST_INDENT,
+            })
+        });
         let kind = if ordered {
             Part::OrderedList
         } else {
@@ -2885,7 +2911,7 @@ impl Cx {
                         } else if task {
                             v.gap(px(8.0)).ps(px(1.5))
                         } else {
-                            v.ps(px(LIST_INDENT))
+                            v.ps(move || px(indent.get()))
                         }
                     });
                     cx.part(row, Part::ListItem)
@@ -2963,7 +2989,8 @@ impl Cx {
                 self.parts(marker, &parts).into_element()
             }
             None if terminal => {
-                let digits = (start as usize + total.saturating_sub(1)).to_string().len();
+                let digits =
+                    decimal_digits((start as usize).saturating_add(total.saturating_sub(1)));
                 let marker = if ordered {
                     format!("{:>digits$}. ", start as usize + index)
                 } else {
@@ -3032,13 +3059,14 @@ impl Cx {
                 // out of text selection and pointer hit-testing so drags
                 // across the indent or past an item's end never capture
                 // the marker.
+                let marker_box = MARKER_BOX.max(list_indent(ordered, start, index + 1));
                 let marker = self
                     .chrome(text(marker))
                     .absolute()
                     .top(px(0.0))
                     .end(relative(1.0))
-                    .w(px(MARKER_BOX))
-                    .pe(px(6.0))
+                    .w(px(marker_box))
+                    .pe(px(MARKER_GAP))
                     .text_end()
                     .pointer_events(PointerEvents::None)
                     .text_color(move || theme().muted_foreground);
@@ -5204,10 +5232,36 @@ const BLOCK_GAP: f32 = BODY_SIZE * 0.75;
 const ITEM_GAP: f32 = BODY_SIZE * 0.25;
 /// The indent of list items, their markers in it (1.4em).
 const LIST_INDENT: f32 = BODY_SIZE * 1.4;
-/// The width of the box a list marker is right-aligned in, before the
-/// content (its overflow reaches left of the indent, as numbers past 9 do
-/// in a browser).
+// Extra leading indent per digit past single-digit ordered markers so wide
+// numbers stay inside x >= 0 when parent-viewport virtualization clips cells.
+const ORDERED_DIGIT_STEP: f32 = BODY_SIZE * 0.7;
+const MARKER_GAP: f32 = 6.0;
+/// Minimum width of the box a list marker is right-aligned in before content.
 const MARKER_BOX: f32 = BODY_SIZE * 3.0;
+
+#[derive(Clone, Copy)]
+enum ListIndent {
+    Static(f32),
+    Reactive(Memo<f32>),
+}
+
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn list_indent(ordered: bool, start: u32, total: usize) -> f32 {
+    if !ordered {
+        return LIST_INDENT;
+    }
+    let last = (start as usize).saturating_add(total.saturating_sub(1));
+    let extra = decimal_digits(last).saturating_sub(1);
+    LIST_INDENT + extra as f32 * ORDERED_DIGIT_STEP
+}
 /// The size of a task item's box.
 const TASK_BOX: f32 = 15.0;
 /// The size of an alert's icon.
