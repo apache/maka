@@ -30,8 +30,8 @@ export function countPatchLines(patch: string): { added: number; deleted: number
       continue;
     }
     if (!inHunk) continue;
-    if (line.startsWith('+') && !line.startsWith('+++')) added += 1;
-    else if (line.startsWith('-') && !line.startsWith('---')) deleted += 1;
+    if (line.startsWith('+')) added += 1;
+    else if (line.startsWith('-')) deleted += 1;
   }
   return { added, deleted };
 }
