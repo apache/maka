@@ -52,6 +52,7 @@ import {
 import { useHost } from './host';
 import { NativeFileTree } from './NativeFileTree';
 import { pathTree } from './fileTreePaths';
+import { unquoteGitPath } from './gitPatchPath';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { LoadingState } from './Loading';
@@ -132,23 +133,6 @@ type PatchSection = {
   deleted: number;
   digest: string;
 };
-
-function unquoteGitPath(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed === '/dev/null') return '';
-  let unquoted = trimmed;
-  if (unquoted.startsWith('"') && unquoted.endsWith('"')) {
-    try {
-      unquoted = JSON.parse(unquoted);
-    } catch {
-      unquoted = unquoted.slice(1, -1);
-    }
-  }
-  if (unquoted.startsWith('a/') || unquoted.startsWith('b/')) {
-    return unquoted.slice(2);
-  }
-  return unquoted;
-}
 
 function parseMultiFilePatch(patch: string): PatchSection[] {
   if (!patch.trim()) return [];
