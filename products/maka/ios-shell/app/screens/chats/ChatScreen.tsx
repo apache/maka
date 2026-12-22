@@ -27,6 +27,7 @@ import {
   keymap,
   lifecycle,
   List,
+  nativeComponent,
   network,
   reduceMotion,
   safeAreaInsets,
@@ -274,6 +275,11 @@ function messageCaption(row: DisplayTurn | RoomTranscriptRow, body?: HistoryRow)
     .join('\n');
 }
 
+const ChatRotors = nativeComponent<{ labels: string[] }, { jump: { row: string; depth: number } }>(
+  'MakaChatRotors',
+  { props: ['labels'], events: ['jump'] },
+);
+
 function TurnFailure(props: { text: string }) {
   const expanded = signal(false);
   const copy = createTextCopy();
@@ -285,6 +291,7 @@ function TurnFailure(props: { text: string }) {
   });
   return (
     <View
+      testID="chat-error"
       style={{
         backgroundColor: token('destructive-tint'),
         borderRadius: 12,
@@ -2075,7 +2082,7 @@ export function ChatScreen(
     publishOutline?: (value: ReplyOutline) => () => void;
     onSelectMessages?: () => void;
   }) => (
-    <View style={{ gap: 2 }}>
+    <View testID="chat-agent" style={{ gap: 2 }}>
       <MessageBody
         publishOutline={
           props.publishOutline &&
@@ -2206,7 +2213,10 @@ export function ChatScreen(
             />
           )}
         </If>
-        <View style={{ flex: 1, minWidth: 0 }}>
+        <View
+          testID={props.turn.role === 'user' ? 'chat-user' : undefined}
+          style={{ flex: 1, minWidth: 0 }}
+        >
           <AgentMessage
             turn={props.turn}
             share={share()}
@@ -2892,9 +2902,9 @@ export function ChatScreen(
       );
     });
 
-    const jumpToIndex = (index: number, animated = !reduceMotion()) => {
+    const jumpToIndex = (index: number, animated = !reduceMotion(), depth = 0) => {
       followLatest.set(false);
-      transcriptRef()?.scrollToIndex({ index, viewOffset: transcriptTop(), animated });
+      transcriptRef()?.scrollToIndex({ index, viewOffset: transcriptTop() - depth, animated });
     };
     const jumpTo = async (key: string, page = false) => {
       if (ctrl.isRoom()) openedTranscript = true;
@@ -3627,6 +3637,25 @@ export function ChatScreen(
           }
           header={
             <View style={{ gap: 8 }}>
+              <If when={!ctrl.isRoom()}>
+                <ChatRotors
+                  style={{ position: 'absolute', width: 0, height: 0 }}
+                  labels={[
+                    tr('User messages'),
+                    tr('Agent replies'),
+                    tr('Code blocks'),
+                    tr('Errors'),
+                  ]}
+                  onJump={({ row, depth }) => {
+                    const index = Number(row.split(':', 2)[1]);
+                    const item = transcript()[index];
+                    if (!props.active() || !item || row !== 'chat-row:' + index + ':' + item.key)
+                      return;
+                    pagingDrag = undefined;
+                    jumpToIndex(index, false, depth);
+                  }}
+                />
+              </If>
               <If when={searching() ? null : ctrl.roomWindow()?.page.before}>
                 {(id) => (
                   <ActionButton
@@ -3758,10 +3787,10 @@ export function ChatScreen(
             </View>
           }
         >
-          {(item) => (
+          {(item, index) => (
             <Each of={[item()]} key={(row) => row.key}>
               {(row) => (
-                <View>
+                <View testID={'chat-row:' + index() + ':' + row().key}>
                   <If when={searchHit()?.rowKey === row().key}>
                     <View
                       accessible

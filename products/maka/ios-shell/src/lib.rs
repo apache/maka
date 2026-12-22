@@ -25,6 +25,8 @@ mod identity;
 #[cfg(target_os = "ios")]
 mod launch;
 mod media;
+#[cfg(target_os = "ios")]
+mod rotors;
 #[cfg(any(target_os = "ios", test))]
 mod scanner;
 
@@ -117,6 +119,7 @@ pub fn run() {
         launch::register(components);
         bridge::preview::register(components);
         scanner::register(components);
+        rotors::register(components);
         components.register_file_drop_contents("maka-chat-drop", 4, attachments::MAX_SIZE);
         nsh_system_controls::__nsh_native_components_ios(components);
     });

@@ -92,6 +92,7 @@ export function Markdown(props: TextViewProps) {
       onCodeBlockAction={codeAction}
       renderCodeBlockAction={({ id }) => (
         <View
+          testID={id === 'expand' ? 'chat-code' : undefined}
           hitSlop={{ top: 10, bottom: 10 }}
           style={{ width: 44, height: 24, alignItems: 'center', justifyContent: 'center' }}
         >
