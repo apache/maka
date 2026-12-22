@@ -23,7 +23,6 @@ import {
   effect,
   fontScale,
   LayoutAnimation,
-  platform,
   reduceMotion,
   safeAreaInsets,
   Scroll,
@@ -373,16 +372,13 @@ export function ChatListSelectionBar(props: {
   const selection = props.selection;
   const insets = safeAreaInsets();
   const disabled = () => !selection.count() || selection.busy();
-  const hasLiquidGlass = platform.os === 'ios' && Number.parseInt(platform.version, 10) >= 26;
   return (
     <View
       role="toolbar"
       accessibilityLabel={tr('{count} selected', { count: formatCount(selection.count()) })}
       onLayout={({ bounds }) => props.onHeight(bounds.size.height)}
       style={{
-        ...(hasLiquidGlass
-          ? { borderRadius: spacing.panelRadius, borderCurve: 'continuous', glassEffect: 'regular' }
-          : glassSurfaceStyle(spacing.panelRadius)),
+        ...glassSurfaceStyle(spacing.panelRadius),
         position: 'absolute',
         left: Math.max(spacing.pageX, insets().left),
         right: Math.max(spacing.pageX, insets().right),

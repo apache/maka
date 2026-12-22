@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { setTheme } from 'nsh';
+import { host, setTheme, signal } from 'nsh';
 import canvas from './canvas.json' with { type: 'json' };
 
 const imageViewer = {
@@ -100,10 +100,61 @@ declare module 'nsh' {
   interface Tokens extends IosColors {}
 }
 
+type DisplaySettings = {
+  reduceTransparency: boolean;
+  increaseContrast: boolean;
+  differentiateWithoutColor: boolean;
+};
+
+const display = signal<DisplaySettings>({
+  reduceTransparency: false,
+  increaseContrast: false,
+  differentiateWithoutColor: false,
+});
+
+export const solidSurfaces = () => display().reduceTransparency || display().increaseContrast;
+export const increaseContrast = () => display().increaseContrast;
+export const differentiateWithoutColor = () => display().differentiateWithoutColor;
+
 export function installTheme() {
+  applyTheme((host.params.iosAccessibility as DisplaySettings | undefined) ?? display());
+  host.on<DisplaySettings>('ios.accessibility', applyTheme);
+}
+
+function applyTheme(settings: DisplaySettings) {
+  display.set(settings);
+  const solid = solidSurfaces();
+  const contrast = increaseContrast();
+  const viewer = solid
+    ? {
+        'image-viewer-glass': '#242426',
+        'image-viewer-pressed': '#636366',
+        ...(contrast && {
+          'image-viewer-border': imageViewer['image-viewer-muted'],
+          'image-viewer-muted': imageViewer['image-viewer-foreground'],
+        }),
+      }
+    : {};
+
   setTheme({
     cssVars: {
-      light,
+      light: {
+        ...light,
+        ...viewer,
+        ...(solid && {
+          'glass-bg': light['surface-elevated'],
+          'glass-pressed-bg': light['surface-muted'],
+          'scanner-glass-bg': light.surface,
+        }),
+        ...(contrast && {
+          'muted-foreground': light['glass-foreground'],
+          'tertiary-foreground': light['glass-muted'],
+          'glass-muted': light.foreground,
+          'glass-border': light['glass-muted'],
+          separator: light['glass-muted'],
+          border: light['glass-muted'],
+        }),
+      },
       dark: {
         ...imageViewer,
         background: '#000000',
@@ -165,6 +216,20 @@ export function installTheme() {
         'scanner-bg': '#000000',
         'scanner-glass-bg': 'rgba(20, 20, 22, 0.92)',
         'scanner-fg': '#FFFFFF',
+        ...viewer,
+        ...(solid && {
+          'glass-bg': '#2C2C2E',
+          'glass-pressed-bg': '#36363B',
+          'scanner-glass-bg': '#141416',
+        }),
+        ...(contrast && {
+          'muted-foreground': '#FAFAFC',
+          'tertiary-foreground': '#C8C8D0',
+          'glass-muted': '#FFFFFF',
+          'glass-border': '#C8C8D0',
+          separator: '#C8C8D0',
+          border: '#C8C8D0',
+        }),
       },
     },
   });

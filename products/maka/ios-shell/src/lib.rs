@@ -17,6 +17,8 @@
  * under the License.
  */
 
+#[cfg(target_os = "ios")]
+mod accessibility;
 mod attachments;
 pub mod bridge;
 #[cfg(not(target_os = "ios"))]
@@ -112,6 +114,7 @@ pub fn run() {
                 .join("Maka")
         });
     let host = HostChannel::new();
+    accessibility::install(host.clone());
     bridge::refresh::install(host.clone(), support_dir.clone(), runtime.handle().clone());
     nsh_platform_ios::set_components(|components| {
         launch::register(components);

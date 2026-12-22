@@ -19,7 +19,7 @@
 
 import { fontScale, reduceMotion, safeAreaInsets, Scroll, Text, token, View } from 'nsh';
 import { Dialog } from 'nsh/base';
-import { hasLiquidGlass, type TabAccessoryPlacement } from 'nsh/mobile';
+import type { TabAccessoryPlacement } from 'nsh/mobile';
 import { formatCount, formatRelativeTime, tr } from '../../locale';
 import { runningChats, type ScopedSession } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
@@ -27,6 +27,7 @@ import {
   Button,
   glassContentPressStyle,
   glassSurfaceStyle,
+  useLiquidGlass,
   GroupDivider,
   Icon,
   IconBadge,
@@ -91,7 +92,7 @@ export function RunningChatsAccessory(props: {
       sharedElement="running-chats-pill"
       testID="running-chats"
       style={{
-        ...(hasLiquidGlass ? {} : glassSurfaceStyle(spacing.panelRadius)),
+        ...(useLiquidGlass() ? {} : glassSurfaceStyle(spacing.panelRadius)),
         width: '100%',
         height: '100%',
         flexDirection: 'row',
@@ -247,7 +248,7 @@ function RunningChatList(props: { close: () => void; choose: (item: ScopedSessio
           bare
           accessibilityLabel={tr('Close')}
           onPress={props.close}
-          activeStyle={hasLiquidGlass ? undefined : glassContentPressStyle()}
+          activeStyle={useLiquidGlass() ? undefined : glassContentPressStyle()}
           style={{
             ...glassSurfaceStyle(22, { interactive: true }),
             width: spacing.rowMinHeight,

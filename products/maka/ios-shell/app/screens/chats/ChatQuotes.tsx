@@ -42,7 +42,6 @@ import {
   type TextViewImage,
   type TextViewImageContext,
 } from 'nsh/base';
-import { hasLiquidGlass } from 'nsh/mobile';
 import { Markdown } from '../../CodeBlockModal';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
@@ -57,7 +56,14 @@ import {
 import { showToast } from '../../state/hostPool';
 import { createTextCopy } from '../../copyText';
 import { motion, spacing, type } from '../../theme/tokens';
-import { Button, glassContentPressStyle, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
+import {
+  Button,
+  glassContentPressStyle,
+  glassSurfaceStyle,
+  useLiquidGlass,
+  ActionButton,
+  Icon,
+} from '../../ui';
 import { isFinalBody, type ReplyShare } from './replyShare';
 
 function isQuotable(row: HistoryRow) {
@@ -576,7 +582,7 @@ export function QuoteReturnButton(props: {
       accessibilityLabel={props.seeking ? tr('Cancel') : tr('Back to reading position')}
       onPress={props.onPress}
       activeStyle={
-        hasLiquidGlass ? undefined : { backgroundColor: token('glass-action-pressed-bg') }
+        useLiquidGlass() ? undefined : { backgroundColor: token('glass-action-pressed-bg') }
       }
       style={{
         ...glassSurfaceStyle(22, { interactive: true }),
