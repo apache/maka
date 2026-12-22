@@ -87,7 +87,7 @@ export function ComposerDetails(props: {
   const goal = () => session.goal?.view()?.current;
   const goalPendingBusy = delayed(() => !!goal()?.pending, LOADING_DELAY_MS);
   const sendsBusy = delayed(() => session.sends().some((item) => item.busy), LOADING_DELAY_MS);
-  const renderGoal = session.goal ? createGoalContent({ goal: session.goal }) : null;
+  const renderGoal = session.goal ? createGoalContent({ goal: session.goal }).render : null;
   const todo = createChecklist(session.checklist, height, session.sessionId);
   const messages = createMessagesDock(session, height);
 

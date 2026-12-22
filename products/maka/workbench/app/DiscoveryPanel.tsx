@@ -71,7 +71,7 @@ import {
 } from './SettingsPage';
 import { formatScheduleCaption } from './Automations';
 import { localTimeZone } from './automationsCore';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { delayed } from './delayed';
 import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
 import { readSettingsModels, settingsModelKey } from './settings';
@@ -273,6 +273,8 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   const draftGroups = new Map<DiscoveryToolGroup, ReadonlySet<string>>();
   const reapproving = signal(false);
   const deleting = signal(false);
+  /** Nothing to lose: the dialog closes from its title row, `Escape` or a press outside. */
+  const browsing = () => !editing() && !deleting();
   // Running a plan now locks only that plan's controls, so the rest of the dialog stays still.
   const triggering = signal<string | null>(null);
   const firing = () => !!detail()?.pendingFire || triggering() === detail()?.task.id;
@@ -812,6 +814,10 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   const worker = () => detail()?.investigation?.sessionId ?? last()?.sessionId;
   const cancel = () => {
     if (busy()) return;
+    if (deleting()) {
+      deleting.set(false);
+      return;
+    }
     if (editing() && tasks().length) {
       if (selected() && tasks().some((task) => task.id === selected())) void select(selected()!);
       else void selectDefault();
@@ -838,6 +844,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   return (
     <ModalDialog
       size="form"
+      dismissOnBackdrop={browsing()}
       onCancel={cancel}
       style={
         editing() && platform.idiom !== 'terminal'
@@ -866,15 +873,20 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
             {tr(editingPlan() ? 'Edit discovery plan title' : 'New discovery plan title')}
           </Text>
         </If>
-        <If when={!editing() && tasks().length > 0}>
-          <SettingsButton
-            label={tr('New discovery plan')}
-            icon="plus"
-            tone="quiet"
-            disabled={busy()}
-            onPress={() => void edit(true)}
-          />
-        </If>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+          <If when={!editing() && tasks().length > 0}>
+            <SettingsButton
+              label={tr('New discovery plan')}
+              icon="plus"
+              tone="quiet"
+              disabled={busy()}
+              onPress={() => void edit(true)}
+            />
+          </If>
+          <If when={browsing()}>
+            <DialogClose disabled={busy()} onPress={props.close} />
+          </If>
+        </View>
       </View>
       <Scroll style={{ minHeight: 0, flexShrink: 1 }} contentStyle={{ gap: 12, paddingRight: 4 }}>
         <If when={showLoading()}>
@@ -1002,6 +1014,19 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
               </Text>
             </If>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 4 }}>
+              <If when={detail()!.task.status === 'active'}>
+                <SettingsButton
+                  label={tr('Run discovery now')}
+                  onPress={() => void change('trigger_now')}
+                  disabled={
+                    busy() ||
+                    triggering() !== null ||
+                    stale() ||
+                    !!detail()!.pendingFire ||
+                    !detail()!.approved
+                  }
+                />
+              </If>
               <If when={worker()}>
                 {(id) =>
                   action(
@@ -1206,78 +1231,64 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
       <If when={editing() && platform.idiom !== 'terminal'}>
         <View style={{ height: 1, marginHorizontal: -24, backgroundColor: C.lineSoft }} />
       </If>
-      <DialogFooter>
-        <If when={editing() && !deleting()}>
-          <Text
-            style={{
-              ...captionTextStyle,
-              color: C.muted,
-              flexGrow: 1,
-              flexBasis: windowSize().width < 440 ? '100%' : 0,
-            }}
-          >
-            {tr('Discovery model cost')}
-          </Text>
-        </If>
-        <If when={deleting()}>
-          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Delete discovery plan?')}</Text>
-          <SettingsButton
-            label={tr('Cancel')}
-            disabled={busy()}
-            onPress={() => deleting.set(false)}
-          />
-          <SettingsButton
-            label={tr('Delete')}
-            tone="danger"
-            disabled={busy() || stale() || firing()}
-            onPress={() => void change('delete')}
-          />
-        </If>
-        <If when={!deleting()}>
-          <If when={!watching()}>{action('Refresh', () => void watch())}</If>
-          <SettingsButton
-            label={tr(editing() ? 'Cancel' : 'Close')}
-            onPress={cancel}
-            disabled={busy()}
-          />
-          <If when={editing()}>
+      <If when={!browsing() || !watching()}>
+        <DialogFooter>
+          <If when={editing() && !deleting()}>
+            <Text
+              style={{
+                ...captionTextStyle,
+                color: C.muted,
+                flexGrow: 1,
+                flexBasis: windowSize().width < 440 ? '100%' : 0,
+              }}
+            >
+              {tr('Discovery model cost')}
+            </Text>
+          </If>
+          <If when={deleting()}>
+            <Text style={{ ...captionTextStyle, color: C.text }}>
+              {tr('Delete discovery plan?')}
+            </Text>
             <SettingsButton
-              label={tr(
-                reapproving() && (editingPlan()?.approved || needsRenewedApproval(editingPlan()))
-                  ? 'Approve and resume discovery'
-                  : editingPlan() && !reapproving()
-                    ? 'Approve and save discovery'
-                    : 'Approve and enable discovery',
-              )}
-              tone="primary"
-              onPress={() => void save()}
-              disabled={
-                busy() ||
-                loading() ||
-                !basis() ||
-                !!intervalError() ||
-                !toolPreview() ||
-                (!!editingPlan() && !!detail()?.pendingFire) ||
-                unavailableEditTarget()
-              }
+              label={tr('Cancel')}
+              disabled={busy()}
+              onPress={() => deleting.set(false)}
+            />
+            <SettingsButton
+              label={tr('Delete')}
+              tone="danger"
+              disabled={busy() || stale() || firing()}
+              onPress={() => void change('delete')}
             />
           </If>
-          <If when={!editing() && detail()?.task.status === 'active'}>
-            <SettingsButton
-              label={tr('Run discovery now')}
-              tone="primary"
-              onPress={() => void change('trigger_now')}
-              disabled={
-                busy() ||
-                triggering() !== null ||
-                stale() ||
-                !!detail()!.pendingFire ||
-                !detail()!.approved
-              }
-            />
+          <If when={!deleting()}>
+            <If when={!watching()}>{action('Refresh', () => void watch())}</If>
+            <If when={editing()}>
+              <SettingsButton label={tr('Cancel')} onPress={cancel} disabled={busy()} />
+              <SettingsButton
+                label={tr(
+                  reapproving() && (editingPlan()?.approved || needsRenewedApproval(editingPlan()))
+                    ? 'Approve and resume discovery'
+                    : editingPlan() && !reapproving()
+                      ? 'Approve and save discovery'
+                      : 'Approve and enable discovery',
+                )}
+                tone="primary"
+                onPress={() => void save()}
+                disabled={
+                  busy() ||
+                  loading() ||
+                  !basis() ||
+                  !!intervalError() ||
+                  !toolPreview() ||
+                  (!!editingPlan() && !!detail()?.pendingFire) ||
+                  unavailableEditTarget()
+                }
+              />
+            </If>
           </If>
-        </If>
-      </DialogFooter>
+        </DialogFooter>
+      </If>
     </ModalDialog>
   );
 }

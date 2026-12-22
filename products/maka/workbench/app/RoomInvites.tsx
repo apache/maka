@@ -32,7 +32,7 @@ import {
 import { Input } from 'nsh/base';
 import type { Host, Output } from './host';
 import { tr } from './locale';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { PairingCode } from './PairingCode';
 import { pairingQr } from './pairingQr';
 import { roomInviteNavigation } from './roomInviteNavigation';
@@ -193,7 +193,10 @@ function InviteDialog(props: Props & { close(): void }) {
   const sharing = () => !!active() && active()!.expiresAt > now();
   return (
     <ModalDialog size="form" dismissOnBackdrop onCancel={props.close}>
-      <DialogHeader title={tr('Invite another computer')} />
+      <DialogHeader
+        title={tr('Invite another computer')}
+        trailing={<DialogClose onPress={props.close} />}
+      />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
         <If
           when={sharing()}
@@ -353,11 +356,9 @@ function InviteDialog(props: Props & { close(): void }) {
         </If>
       </Scroll>
       <DialogFooter>
-        <ActionButton
-          tone="quiet"
-          label={sharing() ? tr('Back') : tr('Close')}
-          onPress={() => (sharing() ? active.set(null) : props.close())}
-        />
+        <If when={sharing()}>
+          <ActionButton tone="quiet" label={tr('Back')} onPress={() => active.set(null)} />
+        </If>
         <ActionButton
           tone="primary"
           disabled={busy() || (!sharing() && resolvedMaxUses() === null)}

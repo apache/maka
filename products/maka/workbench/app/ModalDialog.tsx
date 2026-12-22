@@ -35,7 +35,22 @@ import {
 } from 'nsh';
 import { Dialog, Presence, type DialogProps, type DialogChangeReason } from 'nsh/base';
 import { dialogTop } from './chrome';
-import { C, dialogElevation, lineWidth, radius, fontSizes, fontWeights } from './ui';
+import { Icon } from './Icon';
+import { tr } from './locale';
+import {
+  Button,
+  C,
+  controlStyle,
+  dialogElevation,
+  fontSizes,
+  fontWeights,
+  lineWidth,
+  quietActiveStyle,
+  quietFocusStyle,
+  quietHoverStyle,
+  radius,
+  textTooltip,
+} from './ui';
 
 const OPEN_MODAL_SURFACES_KEY = Symbol.for('maka.workbench.openModalSurfaces');
 type GlobalWithOpenModals = typeof globalThis & { [OPEN_MODAL_SURFACES_KEY]?: Signal<number> };
@@ -167,7 +182,7 @@ export function ModalDialog(props: {
   accessibilityDescription?: string;
   height?: number;
   launcher?: boolean;
-  /** Whether clicking the backdrop scrim triggers `onCancel`. Defaults to `Boolean(props.launcher)`; opt in explicitly for read-only/browse modals so form and alert dialogs stay protected. */
+  /** Whether clicking the backdrop scrim triggers `onCancel`. Defaults to `Boolean(props.launcher)`; opt in explicitly for read-only/browse modals so form and alert dialogs stay protected. Opting in also leaves the first control unfocused on opening: it is `DialogClose`, and `Enter` would press it. */
   dismissOnBackdrop?: boolean;
   onOpen?(): void;
   onCancel(): void;
@@ -178,7 +193,7 @@ export function ModalDialog(props: {
 }) {
   const insets = () => safeArea();
   const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
-  const dismissOnBackdrop = props.dismissOnBackdrop ?? Boolean(props.launcher);
+  const dismissOnBackdrop = () => props.dismissOnBackdrop ?? Boolean(props.launcher);
   return (
     <WindowDialog
       open={props.open}
@@ -188,13 +203,14 @@ export function ModalDialog(props: {
       role={props.role}
       accessibilityLabel={props.accessibilityLabel}
       accessibilityDescription={props.accessibilityDescription}
+      autoFocus={!props.dismissOnBackdrop}
       closeOnEscape={false}
       closeOnBackdropPress={false}
       closeOnSwipe={false}
       onOpen={props.onOpen}
       onCancel={props.onCancel}
       backdropStyle={
-        dismissOnBackdrop || props.open !== undefined ? { backgroundColor: C.scrim } : undefined
+        dismissOnBackdrop() || props.open !== undefined ? { backgroundColor: C.scrim } : undefined
       }
       style={{
         flex: 1,
@@ -207,7 +223,7 @@ export function ModalDialog(props: {
           (props.launcher && windowSize().height >= 480
             ? Math.round(windowSize().height / 8)
             : dialogTop(16)) + insets().top,
-        ...(dismissOnBackdrop
+        ...(dismissOnBackdrop()
           ? { pointerEvents: 'box-none' }
           : props.open === undefined
             ? { backgroundColor: C.scrim }
@@ -251,32 +267,59 @@ export const dialogCardStyle = () => ({
 export function DialogHeader(props: {
   title: string;
   icon?: JSX.Element;
+  trailing?: JSX.Element;
   detail?: string;
   wrapTitle?: boolean;
 }) {
-  const title = (
-    <Text
-      role="header"
-      style={[
-        { ...textStyle, fontWeight: fontWeights.semibold, color: C.text, flexShrink: 1 },
-        props.wrapTitle ? undefined : { numberOfLines: 2 },
-      ]}
-    >
-      {props.title}
-    </Text>
-  );
   return (
     <View style={{ gap: 8 }}>
-      <If when={props.icon} else={title}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-          {props.icon}
-          {title}
-        </View>
-      </If>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        {props.icon}
+        <Text
+          role="header"
+          style={[
+            {
+              ...textStyle,
+              fontWeight: fontWeights.semibold,
+              color: C.text,
+              flexGrow: 1,
+              flexShrink: 1,
+            },
+            props.wrapTitle ? undefined : { numberOfLines: 2 },
+          ]}
+        >
+          {props.title}
+        </Text>
+        {props.trailing}
+      </View>
       <If when={props.detail}>
         <Text style={{ ...textStyle, color: C.secondary }}>{props.detail}</Text>
       </If>
     </View>
+  );
+}
+
+/** Ends the title row of a dialog with nothing to submit, in place of a footer. */
+export function DialogClose(props: { disabled?: boolean; onPress(): void }) {
+  return (
+    <Button
+      accessibilityLabel={tr('Close')}
+      tooltip={textTooltip(() => tr('Close · Esc'))}
+      disabled={props.disabled}
+      onPress={props.onPress}
+      style={{
+        ...controlStyle(),
+        width: 32,
+        paddingHorizontal: 0,
+        alignItems: 'center',
+        flexShrink: 0,
+      }}
+      hoverStyle={quietHoverStyle()}
+      activeStyle={quietActiveStyle()}
+      focusStyle={quietFocusStyle()}
+    >
+      <Icon name="close" color={C.secondary} />
+    </Button>
   );
 }
 
