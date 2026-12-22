@@ -18,7 +18,9 @@
  */
 
 mod delegated;
+mod fanout;
 pub use delegated::{DELEGATED_ALPNS, DedicatedAuthority};
+pub use fanout::{EDGE_ALPNS, EdgeFanoutHub, EdgePublication};
 mod guest;
 mod plugins;
 pub use plugins::{PluginClient, SpacePlugin};

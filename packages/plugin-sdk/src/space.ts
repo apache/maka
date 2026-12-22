@@ -17,6 +17,8 @@
  * under the License.
  */
 
+export type MemberRole = 'seat' | 'audience';
+
 export type SpaceSeatKind = 'human' | 'agent';
 
 export interface SpaceSeat {
@@ -116,6 +118,8 @@ export type SpaceHostToGuestMessage<View = unknown> =
       spaceId: string;
       seat: SpaceSeat;
       members: SpaceSeat[];
+      role?: MemberRole;
+      audienceCount?: number;
       view: View;
       legalActions: SpaceLegalAction[];
       turn: string;

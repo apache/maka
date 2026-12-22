@@ -45,6 +45,7 @@ export {
   type DelegatedAuthorityConfig,
   type PolicyParams,
   type GlobalSpaceBridge,
+  type MemberRole,
   type SpaceActDispatchResult,
   type SpaceActRequest,
   type SpaceActionContext,

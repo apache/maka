@@ -58,6 +58,19 @@ pub struct LaneId(pub u64);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum MemberRole {
+    Seat,
+    Audience,
+}
+
+impl MemberRole {
+    pub fn allows(self, direction: Direction) -> bool {
+        self == Self::Seat || direction == Direction::FromHome
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Direction {
     ToHome,
     FromHome,
@@ -85,6 +98,13 @@ pub struct OpenLane {
 pub enum RoutePlan {
     Home,
     Delegated {
+        peer_id: ProviderRef,
+        routes: maka_remote_pairing::room_invite::RoomRoutes,
+        alpn: String,
+        grant_token: String,
+        expires_at: u64,
+    },
+    EdgeFanout {
         peer_id: ProviderRef,
         routes: maka_remote_pairing::room_invite::RoomRoutes,
         alpn: String,
@@ -238,6 +258,23 @@ pub trait Authority {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_route_plans_keep_their_wire_shape() {
+        for wire in [
+            serde_json::json!("home"),
+            serde_json::json!({"delegated": {
+                "peer_id": "authority",
+                "routes": {"relays": [], "directAddrs": ["127.0.0.1:1234"]},
+                "alpn": "maka-room/delegated/1",
+                "grant_token": "ticket",
+                "expires_at": 123
+            }}),
+        ] {
+            let route: RoutePlan = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(route).unwrap(), wire);
+        }
+    }
 
     #[test]
     fn layout_requires_distinct_instances_and_resolved_services() {

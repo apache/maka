@@ -36,7 +36,7 @@ use tokio::{io::AsyncReadExt, sync::oneshot};
 
 const CONTROL: &[u8] = b"maka-room/delegation/1";
 pub const DELEGATED_ALPNS: [&[u8]; 2] = [CONTROL, DELEGATED_ALPN.as_bytes()];
-const GRANT_MS: u64 = 30_000;
+pub(super) const GRANT_MS: u64 = 30_000;
 
 #[derive(Serialize, Deserialize)]
 struct Grant {
@@ -178,7 +178,7 @@ impl Drop for Pending<'_> {
     }
 }
 
-async fn deny(mut send: RoomSendStream) -> Result<()> {
+pub(super) async fn deny(mut send: RoomSendStream) -> Result<()> {
     room_send(&mut send, &false).await?;
     send.finish()?;
     send.stopped().await?;

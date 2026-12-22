@@ -317,6 +317,7 @@ async fn handle_guest_agent_observe(
         .collect();
     json!({
         "type": "agent_observe_result",
+        "audienceCount": snapshot.get("audienceCount"),
         "ok": true,
         "spaceId": open.space.as_str(),
         "seatId": seat.seat_id,

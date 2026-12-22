@@ -769,6 +769,8 @@ pub struct RoomSpaceObserveInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentRoomSpaceObserveOutput")]
 pub struct RoomSpaceObserveOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience_count: Option<u64>,
     pub room_id: String,
     pub space_id: String,
     pub seat_id: String,

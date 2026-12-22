@@ -7629,6 +7629,7 @@ export interface ServiceMethods {
         spaceId?: string | null;
       };
       output: {
+        audienceCount?: number | null;
         roomId: string;
         spaceId: string;
         seatId: string;

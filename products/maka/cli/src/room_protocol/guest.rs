@@ -2434,6 +2434,7 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
                         .to_owned());
                 }
                 return Ok(maka_agent_api::contract::RoomSpaceObserveOutput {
+                    audience_count: val.get("audienceCount").and_then(serde_json::Value::as_u64),
                     room_id: id.to_owned(),
                     space_id: val
                         .get("spaceId")
