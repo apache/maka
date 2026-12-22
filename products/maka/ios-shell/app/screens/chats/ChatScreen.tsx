@@ -43,14 +43,7 @@ import {
   type ViewRef,
   untracked,
 } from 'nsh';
-import {
-  AlertDialog,
-  Input,
-  MenuButton,
-  NavPage,
-  TextView,
-  type MenuButtonItem,
-} from 'nsh/base';
+import { AlertDialog, Input, MenuButton, NavPage, TextView, type MenuButtonItem } from 'nsh/base';
 import { hasLiquidGlass, InputAccessoryView } from 'nsh/mobile';
 import { codeBlockOpen, Markdown } from '../../CodeBlockModal';
 import { pendingRequests } from '../../approvalDeck';
