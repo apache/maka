@@ -104,6 +104,12 @@ export interface MarkdownHtmlOptions extends InlineMarkdownOptions {
   renderCodeBlock?: (lang: string, raw: string) => string;
 }
 
+function markdownDestination(raw: string): string {
+  const url = raw.trim();
+  const wrapped = /^<(.*)>$/.exec(url);
+  return wrapped ? wrapped[1]!.replace(/\\([\\<>])/g, '$1') : url;
+}
+
 const EMPTY_ASSETS: ReadonlyMap<string, string> = new Map();
 
 export function renderInlineMarkdown(
@@ -116,7 +122,7 @@ export function renderInlineMarkdown(
   // Tokenize raw inline constructs before HTML escaping so '&' in URLs is escaped once
   // and script/data URL schemes are rejected before emitting anchor or image tags.
   const tokenRe =
-    /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|(!\[([^\]]*)\]\(([^)]+)\))|(\[([^\]]+)\]\(([^)]+)\))|(\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)/g;
+    /(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|(!\[([^\]]*)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|(\[([^\]]+)\]\((<(?:\\.|[^\\<>\n])*>|[^)]+)\))|(\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)/g;
   let out = '';
   let lastIdx = 0;
   let match: RegExpExecArray | null = tokenRe.exec(raw);
@@ -133,7 +139,7 @@ export function renderInlineMarkdown(
       out += `<code>${escHtml(code)}</code>`;
     } else if (match[2]) {
       const alt = match[3] ?? '';
-      const rawUrl = (match[4] ?? '').trim();
+      const rawUrl = markdownDestination(match[4] ?? '');
       if (rawUrl.startsWith('note-asset://')) options.onImageAssetUri?.(rawUrl);
       const resolved = assets.get(rawUrl) ?? rawUrl;
       const safeSrc = sanitizeExportImgSrc(resolved, {
@@ -147,7 +153,7 @@ export function renderInlineMarkdown(
       }
     } else if (match[5]) {
       const label = match[6] ?? '';
-      const rawUrl = (match[7] ?? '').trim();
+      const rawUrl = markdownDestination(match[7] ?? '');
       const safeHref = sanitizeExportHref(rawUrl);
       if (safeHref) {
         out += `<a href="${escHtml(safeHref)}">${formatTextEmphases(label)}</a>`;

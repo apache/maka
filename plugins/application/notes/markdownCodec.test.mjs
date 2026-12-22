@@ -321,6 +321,40 @@ test('computeIncomingDiffHighlights reports changed line counts and inline range
   }
 });
 
+test('serializeDocToMarkdown keeps link and image destinations whole', () => {
+  const link = (href) =>
+    serializeDocToMarkdown({
+      type: 'doc',
+      content: [
+        {
+          type: 'paragraph',
+          content: [{ type: 'text', text: 'docs', marks: [{ type: 'link', attrs: { href } }] }],
+        },
+      ],
+    });
+  assert.equal(link('https://example.org/a)b'), '[docs](<https://example.org/a)b>)\n');
+  assert.equal(link('My Notes/Design.md'), '[docs](<My Notes/Design.md>)\n');
+  assert.equal(link('a<b>'), '[docs](<a\\<b\\>>)\n');
+  assert.equal(link('C:\\My Docs\\'), '[docs](<C:\\\\My Docs\\\\>)\n');
+  assert.equal(link('https://example.org/a_(b)'), '[docs](<https://example.org/a_(b)>)\n');
+  assert.equal(link('https://example.org/a%29b'), '[docs](https://example.org/a%29b)\n');
+  const image = (src) => ({ type: 'image', attrs: { src, alt: 'pic' } });
+  assert.equal(
+    serializeDocToMarkdown({
+      type: 'doc',
+      content: [{ type: 'paragraph', content: [image('i)1.png')] }, image('a b.png')],
+    }),
+    '![pic](<i)1.png>)\n\n![pic](<a b.png>)\n',
+  );
+  const html = buildNoteExportHtml({
+    title: 'Links',
+    markdown: `${link('https://example.org/a)b')}${link('My Notes/Design.md')}${link('a<b>')}`,
+  });
+  assert.ok(html.includes('<a href="https://example.org/a)b">docs</a>'), html);
+  assert.ok(html.includes('<a href="My Notes/Design.md">docs</a>'), html);
+  assert.ok(html.includes('<a href="a&lt;b&gt;">docs</a>'), html);
+});
+
 test('serializeDocToMarkdown escapes literal Markdown syntax while preserving [[WikiLinks]]', () => {
   const doc = {
     type: 'doc',
