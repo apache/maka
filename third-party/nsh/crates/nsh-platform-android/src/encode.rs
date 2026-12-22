@@ -84,6 +84,8 @@ pub(crate) enum Obj {
     Str(String),
     /// A sound's bytes (`Audio.java`), a `byte[]` on the Java side.
     Bytes(nsh_core::image::ImageData),
+    /// Arbitrary binary payload (e.g. `Command::PluginBinary`), a `byte[]` on Java.
+    RawBytes(Vec<u8>),
     Layout(GlobalRef),
 }
 
@@ -128,6 +130,12 @@ impl Encoded {
             None => self.int(-1),
         }
     }
+
+    fn raw_bytes(&mut self, bytes: Vec<u8>) {
+        let index = self.objects.len() as i32;
+        self.objects.push(Obj::RawBytes(bytes));
+        self.int(index);
+    }
 }
 
 /// `gpu_views` are the GPU views mounted so far (the engine thread's, kept
@@ -163,7 +171,8 @@ pub(crate) fn encode(
                     // (as React Native).
                     ViewKind::InputAccessory => 0,
                     ViewKind::Canvas => 14,
-                    ViewKind::Native | ViewKind::PluginSurface => 15,
+                    ViewKind::Native => 15,
+                    ViewKind::PluginSurface => 16,
                 });
             }
             MountItem::Insert {
@@ -541,10 +550,6 @@ pub(crate) fn encode(
                 e.int(id as i32);
                 screen_config(&mut e, &config);
             }
-            MountItem::NativeProps {
-                props: NativeProps::PluginSurface(_),
-                ..
-            } => {}
             MountItem::NativeProps { id, props } => {
                 e.int(NATIVE_PROPS);
                 e.int(id as i32);
@@ -912,8 +917,6 @@ pub(crate) fn encode(
                     // the core rejects the calls first.
                     | Command::HostCall { .. }
                     | Command::HostPost { .. }
-                    | Command::PluginMessage(_)
-                    | Command::PluginBinary(_)
                     // No desktop web view controls (`Environment::webview_requests`):
                     // the core answers these first.
                     | Command::WebViewRequest(_)
@@ -930,6 +933,15 @@ pub(crate) fn encode(
                     // `InputBox.commitComposition`: the composing text stays,
                     // committed, and a value held for its end applies.
                     Command::CommitComposition => e.int(70),
+                    Command::PluginMessage(data) => {
+                        e.int(75);
+                        let json = serde_json::to_string(&data).unwrap_or_else(|_| "null".into());
+                        e.string(json);
+                    }
+                    Command::PluginBinary(bytes) => {
+                        e.int(76);
+                        e.raw_bytes(bytes);
+                    }
                     // `SystemUi.openPath`: the file at the path, a `content:`
                     // URI the app's FilesProvider serves, to the system's
                     // viewer (`ACTION_VIEW`); open dialogs use `Picker.java`
@@ -1578,8 +1590,13 @@ fn native_props(e: &mut Encoded, p: &NativeProps) {
                 AudioSession::MixWithOthers => 2,
             });
         }
-        NativeProps::PluginSurface(_) => {
-            unreachable!("PluginSurface NativeProps are skipped before emitting NATIVE_PROPS")
+        NativeProps::PluginSurface(p) => {
+            e.int(5);
+            e.opt_string(p.source.as_deref());
+            e.opt_string(p.content_hash.as_deref());
+            e.int(p.limits.heap_mb.map_or(-1, |v| v as i32));
+            e.int(p.limits.stack_kb.map_or(-1, |v| v as i32));
+            e.int(p.limits.cpu_budget_ms.map_or(-1, |v| v as i32));
         }
     }
 }
@@ -2909,10 +2926,13 @@ mod tests {
             .map(|c| i32::from_le_bytes(*c))
             .collect();
         // Expected aligned stream:
-        // [CREATE, 2, 15], (NativeProps skipped), [COMMAND, 2, -1], [COMMAND, 2, -1], [CREATE, 3, 0]
-        assert_eq!(
-            ints,
-            vec![CREATE, 2, 15, COMMAND, 2, -1, COMMAND, 2, -1, CREATE, 3, 0]
-        );
+        // [CREATE, 2, 16], [NATIVE_PROPS, 2, 5, src_idx(0), hash(-1), -1, -1, -1],
+        // [COMMAND, 2, 75, json_idx(1)], [COMMAND, 2, 76, bin_idx(2)], [CREATE, 3, 0]
+        assert_eq!(ints[0..3], [CREATE, 2, 16]);
+        assert_eq!(ints[3..11], [NATIVE_PROPS, 2, 5, 0, -1, -1, -1, -1]);
+        assert_eq!(ints[11..15], [COMMAND, 2, 75, 1]);
+        assert_eq!(ints[15..19], [COMMAND, 2, 76, 2]);
+        assert!(matches!(&encoded.objects[2], Obj::RawBytes(bytes) if bytes == &[1, 2, 3]));
+        assert_eq!(ints[19..22], [CREATE, 3, 0]);
     }
 }

@@ -161,6 +161,12 @@ import { roomReply, type RoomReply } from '../../state/roomDraft';
 import type { RoomMember } from '../../state/sessions';
 import { RoomInfoSheet } from './RoomInfoSheet';
 import {
+  IosRoomSpaceStage,
+  RoomSpaceReturnBanner,
+  RoomSpacesSheet,
+  useRoomSpaceLayout,
+} from './RoomSpaceStage';
+import {
   memberName,
   PinnedBanner,
   RoomMentions,
@@ -1550,6 +1556,14 @@ export function ChatScreen(
   };
 
   const detailsOpen = signal(false);
+  const roomSpace = useRoomSpaceLayout({
+    rootId,
+    sessionId,
+    generation,
+    active: props.active,
+    enabled: ctrl.isRoom,
+    guest: false,
+  });
   const tocOpen = signal(false);
   const entries = computed(() =>
     tocOpen()
@@ -2450,7 +2464,10 @@ export function ChatScreen(
             ]
           : []),
         ...(ctrl.isRoom()
-          ? [{ id: 'usage', label: tr('Room info'), icon: 'info.circle' }]
+          ? [
+              { id: 'room-spaces', label: tr('Room spaces'), icon: 'square.grid.2x2' },
+              { id: 'usage', label: tr('Room info'), icon: 'info.circle' },
+            ]
           : [
               { id: 'turns', label: tr('Turns'), icon: 'list.bullet' },
               { id: 'usage', label: tr('Usage & Details'), icon: 'chart.bar' },
@@ -2502,6 +2519,9 @@ export function ChatScreen(
       case 'turns':
         closeThinking();
         tocOpen.set(true);
+        return;
+      case 'room-spaces':
+        if (ctrl.isRoom()) roomSpace.openSpaces();
         return;
       case 'usage':
         return openDetails();
@@ -2806,7 +2826,11 @@ export function ChatScreen(
         safeTop: insets().top,
         contextHeight: contextHeight(),
         searchHeight: searching() ? searchHeight() : undefined,
-        roomHeader: ctrl.jumping() || !!ctrl.roomWindow() || showRoomPins(),
+        roomHeader:
+          ctrl.jumping() ||
+          !!ctrl.roomWindow() ||
+          showRoomPins() ||
+          (ctrl.isRoom() && roomSpace.escapedFromPlugin()),
       }),
     );
     const transcriptTop = () => transcriptLayout().listTop;
@@ -3543,6 +3567,21 @@ export function ChatScreen(
               </If>
             </View>
           )}
+        </If>
+        <If when={ctrl.isRoom() && roomSpace.escapedFromPlugin()}>
+          <View
+            style={{
+              paddingTop: transcriptLayout().headerTop ? 0 : insets().top,
+              paddingLeft: left(),
+              paddingRight: right(),
+            }}
+          >
+            <RoomSpaceReturnBanner
+              spaceTitle={roomSpace.primaryTitle()}
+              onReturn={roomSpace.returnToSpace}
+              onOpenSpaces={roomSpace.openSpaces}
+            />
+          </View>
         </If>
         <List
           ref={(ref) => transcriptRef.set(ref)}
@@ -4639,6 +4678,46 @@ export function ChatScreen(
             onEarlier={() => startEarlier(ctrl.earlierFailed())}
             onClose={() => tocOpen.set(false)}
             onJump={(key) => void jumpTo(key)}
+          />
+        </If>
+        <If when={ctrl.isRoom() && roomSpace.pluginSpaceActive()}>
+          <View
+            style={{
+              position: 'absolute',
+              top: 0,
+              right: 0,
+              bottom: 0,
+              left: 0,
+              paddingTop: insets().top,
+              paddingLeft: left(),
+              paddingRight: right(),
+              paddingBottom: keyboardFrame().height || insets().bottom,
+              backgroundColor: token('canvas'),
+            }}
+          >
+            <IosRoomSpaceStage
+              rootId={rootId}
+              roomId={sessionId}
+              spaceId={roomSpace.activeBinding()?.id ?? ''}
+              title={roomSpace.primaryTitle()}
+              active={props.active}
+              onEscape={roomSpace.escapeToChat}
+              onOpenSpaces={roomSpace.openSpaces}
+            />
+          </View>
+        </If>
+        <If when={ctrl.isRoom() && roomSpace.spacesOpen() && props.active()}>
+          <RoomSpacesSheet
+            guest={false}
+            layout={roomSpace.layout}
+            activeSpaceId={() => roomSpace.activeBinding()?.id ?? ''}
+            installedSpaces={roomSpace.installedSpaces}
+            escapedToChat={roomSpace.escapedFromPlugin}
+            busy={roomSpace.busy}
+            onSelectLocalSpace={() => roomSpace.returnToSpace()}
+            onEscapeToChat={roomSpace.escapeToChat}
+            onUpdateLayout={roomSpace.updateLayout}
+            onClose={() => roomSpace.spacesOpen.set(false)}
           />
         </If>
         <If when={detailsOpen() && props.active() && ctrl.isRoom()}>

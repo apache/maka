@@ -1020,5 +1020,19 @@
   "{count} uses": "{count} uses",
   "{uses} · 24 hours": "{uses} · 24 hours",
   "Enter a whole number between 1 and {max}.": "Enter a whole number between 1 and {max}.",
-  "Maximum is {max} uses.": "Maximum is {max} uses."
+  "Maximum is {max} uses.": "Maximum is {max} uses.",
+  "Room spaces": "Room spaces",
+  "Loading room space…": "Loading room space…",
+  "Back to chat": "Back to chat",
+  "Guest CAS": "Guest CAS",
+  "Mounted spaces": "Mounted spaces",
+  "Switch": "Switch",
+  "Installed room plugins": "Installed room plugins",
+  "No room plugins installed yet.": "No room plugins installed yet.",
+  "All installed room plugins are mounted in this room.": "All installed room plugins are mounted in this room.",
+  "Add to room": "Add to room",
+  "Return": "Return",
+  "Return to {space}": "Return to {space}",
+  "Connection to room space closed.": "Connection to room space closed.",
+  "Room space is disconnected.": "Room space is disconnected."
 }

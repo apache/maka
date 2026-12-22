@@ -1253,8 +1253,7 @@ impl Surface {
         self.views.get(id)
     }
 
-    /// Reports fatal app errors to an embedding or development host.
-    #[cfg(any(feature = "dev", feature = "terminal", test))]
+    /// Reports fatal app errors to an embedding, development, or `<PluginSurface>` host.
     pub(crate) fn set_error_handler(&self, f: ErrorHandler) {
         *self.on_error.borrow_mut() = Some(f);
     }
@@ -1285,6 +1284,7 @@ impl Surface {
         self.host_environment.get().apply(&mut environment);
         if self.environment.replace(environment) != environment {
             self.control(|c| c.set_environment(environment));
+            crate::native::sync_plugin_environment(self, environment);
             crate::system::environment_applied(self);
         }
     }

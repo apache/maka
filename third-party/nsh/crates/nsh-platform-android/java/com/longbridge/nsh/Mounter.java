@@ -533,6 +533,8 @@ final class Mounter {
                 case INSERT: insert(b.getInt(), b.getInt(), b.getInt()); break;
                 case REMOVE: {
                     int id = b.getInt();
+                    detachPluginsInSubtree(id);
+                    logicalParents.delete(id);
                     noteKeyboardLeaving(views.get(id));
                     if (!removeHosted(id)) remove(id);
                     break;
@@ -952,6 +954,7 @@ final class Mounter {
         if (pendingFocus.id() != 0) retryFocus();
         settleKeyboardLeaving();
         reportMoves();
+        if (!pluginSurfaces.isEmpty()) reconcilePluginSurfaces();
         outputs(Native.afterBatch(handle(), seq));
     }
 
@@ -1057,6 +1060,12 @@ final class Mounter {
             case 13: v = new VideoBox(context, this, host, id); break;
             case 14: v = new CanvasBox(context, this, id); break;
             case 15: v = new ComponentBox(context, this, id); break;
+            case 16: {
+                PluginSurfaceBox p = new PluginSurfaceBox(context, this, id);
+                pluginSurfaces.add(p);
+                v = p;
+                break;
+            }
             default: v = new Box(context, this, id);
         }
         views.put(id, v);
@@ -1068,6 +1077,9 @@ final class Mounter {
      * The components the app registered ({@link NshView#registerComponent}),
      * and NSH's own (named under {@code nsh/}), which the app cannot replace.
      */
+    final java.util.ArrayList<PluginSurfaceBox> pluginSurfaces = new java.util.ArrayList<>();
+    /** Logical parent id for each mounted node (covers modals, screens, and animating removals). */
+    private final android.util.SparseIntArray logicalParents = new android.util.SparseIntArray();
     final java.util.Map<String, NshComponent.Factory> components = new java.util.HashMap<>();
     private final java.util.Set<String> missingComponents = new java.util.HashSet<>();
 
@@ -1095,6 +1107,7 @@ final class Mounter {
             releaseImages(v);
             if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
             if (v instanceof WebBox) ((WebBox) v).destroy();
+            if (v instanceof PluginSurfaceBox) ((PluginSurfaceBox) v).destroy();
             if (v instanceof ScrollBox) {
                 ((ScrollBox) v).unmounted = true;
                 unkeyScroll((ScrollBox) v);
@@ -1206,6 +1219,7 @@ final class Mounter {
     }
 
     private void insert(int parentId, int childId, int beforeId) {
+        logicalParents.put(childId, parentId);
         // Moved, not removed: the keyboard is not its to hide.
         if (keyboardLeaving != null && views.get(childId) == keyboardLeaving) forgetKeyboardLeaving();
         if (insertHosted(parentId, childId, beforeId)) return;
@@ -1396,6 +1410,52 @@ final class Mounter {
         if (v instanceof WebBox) ((WebBox) v).destroy();
         if (v instanceof VideoBox) ((VideoBox) v).destroy();
         if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
+        if (v instanceof PluginSurfaceBox) {
+            pluginSurfaces.remove(v);
+            ((PluginSurfaceBox) v).destroy();
+        }
+    }
+
+    private boolean isPluginAttached(PluginSurfaceBox plugin) {
+        if (views.get(plugin.id) != plugin) return false;
+        int cur = plugin.id;
+        int maxHops = views.size() + 1;
+        for (int hops = 0; hops < maxHops; hops++) {
+            if (cur == 1) return true;
+            int parentId = logicalParents.get(cur, -1);
+            if (parentId < 0) return false;
+            cur = parentId;
+        }
+        return false;
+    }
+
+    private void detachPluginsInSubtree(int ancestorId) {
+        if (pluginSurfaces.isEmpty() || ancestorId < 0) return;
+        int maxHops = views.size() + 1;
+        for (int i = 0; i < pluginSurfaces.size(); i++) {
+            PluginSurfaceBox plugin = pluginSurfaces.get(i);
+            int cur = plugin.id;
+            for (int hops = 0; hops < maxHops; hops++) {
+                if (cur == ancestorId) {
+                    plugin.detach();
+                    break;
+                }
+                int parentId = logicalParents.get(cur, -1);
+                if (parentId < 0) break;
+                cur = parentId;
+            }
+        }
+    }
+
+    private void reconcilePluginSurfaces() {
+        for (int i = 0; i < pluginSurfaces.size(); i++) {
+            PluginSurfaceBox plugin = pluginSurfaces.get(i);
+            boolean attached = isPluginAttached(plugin);
+            Box.Frame f = Box.frame(plugin);
+            float wDp = Math.max(0, f.right - f.left) / density;
+            float hDp = Math.max(0, f.bottom - f.top) / density;
+            plugin.reconcile(attached, wDp, hDp);
+        }
     }
 
     /** Whether {@code v} is in a page a stack still shows leaving ({@link StackBox#keeps}). */
@@ -1478,6 +1538,8 @@ final class Mounter {
         stickyHosts.remove(id);
         forgetStickyOffset(id);
         if (v instanceof ScrollBox) ((ScrollBox) v).forgetSticky();
+        detachPluginsInSubtree(id);
+        logicalParents.delete(id);
         if (v != null && v.getParent() != null && inKeptPage(v)) {
             keptDeleted.add(v);
             if (v instanceof VideoBox) ((VideoBox) v).silence();
@@ -1588,6 +1650,7 @@ final class Mounter {
         }
         if (!stacks.isEmpty() && wasEmpty != (to[2] <= to[0] || to[3] <= to[1])) bottomBarDirty = true;
         if (v instanceof ImageBox) loadImage((ImageBox) v);
+        if (v instanceof PluginSurfaceBox) ((PluginSurfaceBox) v).resized(w, h);
     }
 
     private Decor decor(View v) {
@@ -4048,6 +4111,33 @@ final class Mounter {
                 // ref.commitComposition(): the keyboard's composition ends, committed.
                 if (v instanceof InputBox) ((InputBox) v).commitComposition();
                 break;
+            case 75: {
+                String json = (String) objects[b.getInt()];
+                if (v instanceof PluginSurfaceBox) {
+                    PluginSurfaceBox plugin = (PluginSurfaceBox) v;
+                    if (isPluginAttached(plugin)) {
+                        Box.Frame f = Box.frame(plugin);
+                        plugin.reconcile(true, Math.max(0, f.right - f.left) / density, Math.max(0, f.bottom - f.top) / density);
+                    }
+                    plugin.sendMessage(json);
+                }
+                break;
+            }
+            case 76: {
+                int idx = b.getInt();
+                byte[] payload = idx >= 0 && idx < objects.length && objects[idx] instanceof byte[]
+                        ? (byte[]) objects[idx]
+                        : null;
+                if (v instanceof PluginSurfaceBox && payload != null) {
+                    PluginSurfaceBox plugin = (PluginSurfaceBox) v;
+                    if (isPluginAttached(plugin)) {
+                        Box.Frame f = Box.frame(plugin);
+                        plugin.reconcile(true, Math.max(0, f.right - f.left) / density, Math.max(0, f.bottom - f.top) / density);
+                    }
+                    plugin.sendBinary(payload);
+                }
+                break;
+            }
             case 65: {
                 // ref.insertText(text): in place of the input's selection.
                 String text = (String) objects[b.getInt()];
@@ -4134,6 +4224,17 @@ final class Mounter {
                 if (v instanceof VideoBox) {
                     ((VideoBox) v).configure(source, poster, paused, muted, volume, rate, repeat, mode, controls,
                             interval, audioSession);
+                }
+                break;
+            }
+            case 5: {
+                String source = optString(b, objects);
+                String contentHash = optString(b, objects);
+                int heapMb = b.getInt();
+                int stackKb = b.getInt();
+                int cpuBudgetMs = b.getInt();
+                if (v instanceof PluginSurfaceBox) {
+                    ((PluginSurfaceBox) v).setProps(source, contentHash, heapMb, stackKb, cpuBudgetMs);
                 }
                 break;
             }

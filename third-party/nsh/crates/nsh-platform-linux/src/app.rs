@@ -297,7 +297,14 @@ pub struct AppView {
 impl AppView {
     /// A view with no app yet.
     pub fn new(options: AppOptions) -> Rc<AppView> {
-        Self::new_inner(options, false)
+        Self::new_inner(options, false, false)
+    }
+
+    /// Creates an isolated child view for an embedded `<PluginSurface>`: does
+    /// not mutate global process notification identity or install independent
+    /// system environment watchers that would overwrite parent-synced state.
+    pub(crate) fn new_plugin_child(options: AppOptions) -> Rc<AppView> {
+        Self::new_inner(options, false, true)
     }
 
     /// Creates a view; when `defer_install` is true, initializes the
@@ -305,7 +312,7 @@ impl AppView {
     /// [`crate::system::finish_watch_environment`] after starting the engine so
     /// GTK style-sheet installation runs in parallel with the engine's first
     /// commit.
-    fn new_inner(options: AppOptions, defer_install: bool) -> Rc<AppView> {
+    fn new_inner(options: AppOptions, defer_install: bool, plugin_child: bool) -> Rc<AppView> {
         let surface = Surface::new(initial_environment());
         surface.appearance.set(options.appearance);
         let overlay = gtk::Overlay::new();
@@ -321,7 +328,9 @@ impl AppView {
         register_app_components(&options.components);
         surface.native.set_components(options.components.clone());
         surface.native.set_app_id(&options.app_id);
-        crate::notifications::set_app(&options.app_id, &options.title);
+        if !plugin_child {
+            crate::notifications::set_app(&options.app_id, &options.title);
+        }
         let view = Rc::new(AppView {
             surface,
             overlay,
@@ -330,10 +339,12 @@ impl AppView {
             #[cfg(feature = "dev")]
             dev: RefCell::new(None),
         });
-        if defer_install {
-            crate::system::init_environment(&view.surface);
-        } else {
-            crate::system::watch_environment(&view.surface);
+        if !plugin_child {
+            if defer_install {
+                crate::system::init_environment(&view.surface);
+            } else {
+                crate::system::watch_environment(&view.surface);
+            }
         }
         if view.options.borrow().fps || nsh_engine::perf::enabled_by_env() {
             view.surface.enable_fps();
@@ -435,7 +446,11 @@ impl AppView {
 
     /// Loads the host's engine configuration unchanged except for the native
     /// viewport and environment. Its asset reader also serves image views.
-    pub fn load_with_config(&self, mut config: EngineConfig) {
+    pub fn load_with_config(&self, config: EngineConfig) {
+        let _ = self.try_load_with_config(config);
+    }
+
+    pub(crate) fn try_load_with_config(&self, mut config: EngineConfig) -> Result<(), String> {
         if !self.surface.standalone.get() {
             config.context = config.context.with(nsh_engine::EmbeddedHost);
         }
@@ -450,8 +465,9 @@ impl AppView {
         *self.surface.image_assets.borrow_mut() = config.assets.clone().map(|assets| {
             Arc::new(move |uri: &str| assets.read(uri)) as nsh_core::image::loader::ReadAsset
         });
-        self.surface.start(config);
+        let started = self.surface.try_start(config);
         self.resume_input();
+        started
     }
 
     /// Refuses physical input and drains already admitted native edits before
@@ -607,6 +623,7 @@ impl AppView {
     pub fn set_theme_overrides(&self, json: Option<&str>) -> Result<(), nsh_base::ThemeError> {
         let tokens = json.map(nsh_base::theme_overrides).transpose()?;
         *self.surface.host_tokens.borrow_mut() = tokens.clone();
+        crate::native::sync_plugin_tokens(&self.surface, tokens.clone());
         self.surface.control(|c| c.set_tokens(tokens));
         Ok(())
     }
@@ -623,7 +640,6 @@ impl AppView {
         self.surface.stop();
     }
 
-    #[cfg(any(feature = "dev", test))]
     pub(crate) fn surface(&self) -> &Rc<Surface> {
         &self.surface
     }
@@ -931,7 +947,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
                 release_prepared_renderer();
             }
         });
-        let view = AppView::new_inner(options.clone(), true);
+        let view = AppView::new_inner(options.clone(), true, false);
         // Before the launch attributes apply: the main window is the app's.
         view.surface.standalone.set(true);
         {

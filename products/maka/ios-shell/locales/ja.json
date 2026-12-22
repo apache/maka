@@ -1020,5 +1020,19 @@
   "{count} uses": "{count} 回使用",
   "{uses} · 24 hours": "{uses} · 24 時間有効",
   "Enter a whole number between 1 and {max}.": "1 から {max} までの整数を入力してください。",
-  "Maximum is {max} uses.": "最大 {max} 回まで指定できます。"
+  "Maximum is {max} uses.": "最大 {max} 回まで指定できます。",
+  "Room spaces": "ルームスペース",
+  "Loading room space…": "ルームスペースを読み込み中…",
+  "Back to chat": "チャットに戻る",
+  "Guest CAS": "ゲスト CAS",
+  "Mounted spaces": "マウント済みスペース",
+  "Switch": "切替",
+  "Installed room plugins": "インストール済みのルームプラグイン",
+  "No room plugins installed yet.": "ルームプラグインはまだインストールされていません。",
+  "All installed room plugins are mounted in this room.": "インストール済みのルームプラグインはすべてこのルームにマウント済みです。",
+  "Add to room": "ルームに追加",
+  "Return": "戻る",
+  "Return to {space}": "{space} に戻る",
+  "Connection to room space closed.": "ルームスペースへの接続が切断されました。",
+  "Room space is disconnected.": "ルームスペースは切断されています。"
 }

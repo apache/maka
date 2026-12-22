@@ -3837,6 +3837,7 @@
 			"stopLoading",
 			"injectJavaScript",
 			"postMessage",
+			"postBinary",
 			"insertText",
 			"commitComposition",
 			"sendInput",

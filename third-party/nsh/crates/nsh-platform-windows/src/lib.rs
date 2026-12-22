@@ -58,6 +58,7 @@ mod native;
 mod navigation;
 mod notifications;
 mod picker;
+mod plugin_surface;
 mod popup;
 mod popup_menu;
 mod presence;
