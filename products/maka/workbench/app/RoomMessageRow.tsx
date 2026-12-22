@@ -89,7 +89,6 @@ import {
   radius,
   raisedShadow,
   readingTextStyle,
-  sheetStyle,
   stateLayer,
   textTooltip,
   fontSizes,
@@ -779,6 +778,28 @@ export function RoomMessageRow(props: {
                                 {authorName()}
                               </Text>
                             </Button>
+                            <If when={!isHuman()}>
+                              <View
+                                style={{
+                                  paddingHorizontal: 5,
+                                  paddingVertical: 1,
+                                  borderRadius: radius(4),
+                                  backgroundColor: C.surface,
+                                  borderWidth: lineWidth(),
+                                  borderColor: C.lineSoft,
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: fontSizes.caption,
+                                    fontWeight: fontWeights.medium,
+                                    color: C.secondary,
+                                  }}
+                                >
+                                  {tr('Agent')}
+                                </Text>
+                              </View>
+                            </If>
                             <Text
                               tooltip={textTooltip(() => messageDateTime(props.message().at))}
                               style={{ fontSize: fontSizes.caption, color: C.muted }}
@@ -903,19 +924,24 @@ export function RoomMessageRow(props: {
                               ? 16
                               : 4
                             : 15,
-                          paddingVertical: props.isEditing() ? 12 : 10,
+                          paddingVertical: props.isEditing() ? 12 : 9,
                           ...(platform.idiom === 'terminal'
-                            ? { borderRadius: radius(18), ...raisedShadow() }
-                            : sheetStyle(18, true)),
+                            ? { borderRadius: radius(12) }
+                            : {
+                                borderRadius: radius(12),
+                                borderWidth: lineWidth(),
+                                borderColor: C.lineSoft,
+                                ...raisedShadow(),
+                              }),
                           ...(props.isEditing() && !isDeleted()
                             ? { borderWidth: lineWidth(), borderColor: C.accent }
                             : {}),
-                          borderTopRightRadius: props.isContinuation() ? radius(8) : radius(18),
+                          borderTopRightRadius: props.isContinuation() ? radius(6) : radius(12),
                           backgroundColor: isDeleted()
                             ? C.surface
                             : platform.idiom === 'terminal'
                               ? C.card
-                              : C.sheet,
+                              : C.surface,
                           gap: 6,
                         }}
                       >

@@ -33,6 +33,7 @@ import {
   Text,
   untracked,
   View,
+  windowSize,
   type InputRef,
   type JSX,
   type ScrollRef,
@@ -91,8 +92,6 @@ import {
   inputBorderRadius,
   inputTextStyle,
   isTouchIdiom,
-  layered,
-  raisedControlStyle,
   lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
@@ -101,10 +100,12 @@ import {
   quietFocusStyle,
   radius,
   SearchClearButton,
+  sectionHeaderTextStyle,
   selectedRowStyle,
   SidebarTitleRow,
   stateLayer,
   SubtleNumber,
+  textTooltip,
   type BrowserHeader,
   fontWeights,
   fontSizes,
@@ -139,6 +140,7 @@ import { resolveRoomVisit, roomOpenTarget, type RoomVisitMessage } from './timel
 import {
   RoomEmptySeating,
   RoomHeaderControls,
+  RoomInspectorPane,
   RoomMembersModal,
   RoomWorkingFooter,
 } from './RoomPanels';
@@ -838,45 +840,7 @@ export function createRoomWorkspace(options: {
             <SidebarTitleRow toggle={options.browser().toggle} pin={pin} hover={hover} />
           </If>
           {modeSwitch}
-          <View style={{ gap: 2 }}>
-            <Menu
-              align="start"
-              offset={4}
-              {...dropdownMotionProps('bottom', 'start')}
-              popupStyle={floatingStyle()}
-              trigger={
-                <Button
-                  accessibilityLabel={tr('Rooms')}
-                  style={{
-                    ...raisedControlStyle(),
-                    borderRadius: radius(8),
-                    paddingHorizontal: 8,
-                    height: 32,
-                    flexDirection: 'row',
-                    gap: 8,
-                    alignItems: 'center',
-                  }}
-                  hoverStyle={{ backgroundColor: layered(C.sheet, 'quiet') }}
-                  activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
-                  focusStyle={quietFocusStyle()}
-                >
-                  <Icon name="plus" color={C.secondary} />
-                  <Text style={{ color: C.secondary, fontSize: fontSizes.body, flex: 1 }}>
-                    {tr('Rooms')}
-                  </Text>
-                  <Icon name="down" size={12} color={C.muted} />
-                </Button>
-              }
-            >
-              <RoomMenuItem label={tr('New room')} select={newRoom} />
-              <RoomMenuItem
-                label={tr('Join room')}
-                select={() => {
-                  options.closeNavigation();
-                  openRoomJoin();
-                }}
-              />
-            </Menu>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
             <View
               onPress={() => searchInput?.focus()}
               focusable={false}
@@ -885,22 +849,24 @@ export function createRoomWorkspace(options: {
               onFocusIn={() => searchFocused.set(true)}
               onFocusOut={() => searchFocused.set(false)}
               style={{
+                flex: 1,
+                minWidth: 0,
                 flexDirection: 'row',
                 alignItems: 'center',
-                gap: 8,
-                paddingHorizontal: 7,
-                height: 32,
-                borderRadius: radius(8),
+                gap: 7,
+                paddingHorizontal: 8,
+                height: 30,
+                borderRadius: radius(6),
                 borderWidth: 1,
                 ...(searchFocused() || searchQuery()
                   ? { borderColor: C.line, backgroundColor: C.sheet }
                   : {
                       borderColor: 'transparent',
-                      backgroundColor: searchHovered() ? stateLayer('quiet') : 'transparent',
+                      backgroundColor: searchHovered() ? stateLayer('hover') : stateLayer('quiet'),
                     }),
               }}
             >
-              <Icon name="search" color={C.secondary} />
+              <Icon name="search" size={13} color={C.muted} />
               <Input
                 ref={(node) => {
                   searchInput = node;
@@ -910,7 +876,7 @@ export function createRoomWorkspace(options: {
                 value={searchQuery()}
                 onChange={({ value }) => searchQuery.set(value)}
                 style={{
-                  ...(isTouchIdiom() ? inputTextStyle : { fontSize: fontSizes.body }),
+                  ...(isTouchIdiom() ? inputTextStyle : { fontSize: fontSizes.secondary }),
                   color: C.text,
                   flex: 1,
                 }}
@@ -925,6 +891,39 @@ export function createRoomWorkspace(options: {
                 }}
               />
             </View>
+            <Menu
+              align="end"
+              offset={4}
+              {...dropdownMotionProps('bottom', 'end')}
+              popupStyle={floatingStyle()}
+              trigger={
+                <Button
+                  pressScale="icon"
+                  accessibilityLabel={tr('New room')}
+                  tooltip={textTooltip(() => tr('New room'))}
+                  style={{
+                    width: isTouchIdiom() ? 36 : 30,
+                    height: isTouchIdiom() ? 36 : 30,
+                    borderRadius: radius(6),
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Icon name="plus" size={15} color={C.secondary} />
+                </Button>
+              }
+            >
+              <RoomMenuItem label={tr('New room')} select={newRoom} />
+              <RoomMenuItem
+                label={tr('Join room')}
+                select={() => {
+                  options.closeNavigation();
+                  openRoomJoin();
+                }}
+              />
+            </Menu>
           </View>
           <If when={roomFilter() === 'archived'}>
             <Button
@@ -985,80 +984,165 @@ export function createRoomWorkspace(options: {
                   action={{ label: tr('Retry'), onPress: loadJoined }}
                 />
               </If>
-              <Each of={filteredRooms()} key={(session) => session.id}>
-                {(session) => (
-                  <ContextMenu
-                    offset={4}
-                    margin={8}
-                    popupStyle={floatingStyle()}
-                    trigger={
-                      <Button
-                        accessibilityLabel={session().title}
-                        selected={selected() === session().id}
-                        onPress={() => void open(session().id)}
-                        style={{
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          gap: 8,
-                          paddingHorizontal: 8,
-                          height: 36,
-                          borderRadius: radius(8),
-                          backgroundColor: 'transparent',
-                          ...(selected() === session().id ? selectedRowStyle() : {}),
-                        }}
-                        hoverStyle={{
-                          backgroundColor: stateLayer(
-                            selected() === session().id ? 'selected' : 'quiet',
-                          ),
-                        }}
-                        activeStyle={{ backgroundColor: stateLayer('press') }}
-                        focusStyle={quietFocusStyle()}
-                      >
-                        <If
-                          when={'membershipId' in session()}
-                          else={
-                            <SidebarRoomGlyph
-                              sessionId={session().id}
-                              members={roomMembersMap().get(session().id) ?? []}
-                              pinned={session().pinned}
-                            />
-                          }
+              {(() => {
+                const renderRoomItem = (
+                  session: () => ReturnType<typeof filteredRooms>[number],
+                ) => {
+                  const isRemote = () => 'membershipId' in session();
+                  const isActive = () => selected() === session().id;
+                  const hostSubtitle = () => {
+                    const item = session();
+                    return 'hostName' in item ? item.hostName : '';
+                  };
+                  return (
+                    <ContextMenu
+                      offset={4}
+                      margin={8}
+                      popupStyle={floatingStyle()}
+                      trigger={
+                        <Button
+                          accessibilityLabel={session().title}
+                          selected={isActive()}
+                          onPress={() => void open(session().id)}
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 9,
+                            paddingHorizontal: 8,
+                            paddingVertical: 6,
+                            minHeight: isRemote() ? 42 : 36,
+                            borderRadius: radius(6),
+                            backgroundColor: 'transparent',
+                            ...(isActive() ? selectedRowStyle() : {}),
+                          }}
+                          hoverStyle={{
+                            backgroundColor: isActive()
+                              ? platform.idiom === 'terminal'
+                                ? C.raised
+                                : stateLayer('selected')
+                              : stateLayer('quiet'),
+                          }}
+                          activeStyle={{ backgroundColor: stateLayer('press') }}
+                          focusStyle={quietFocusStyle()}
                         >
-                          <Icon name="globe" size={14} color={C.muted} />
-                        </If>
-                        <Text
-                          style={[
-                            {
-                              ...bodyTextStyle,
-                              color: selected() === session().id ? C.text : C.secondary,
-                              flex: 1,
-                              minWidth: 0,
-                            },
-                            { numberOfLines: 1 },
-                          ]}
-                        >
-                          {session().title}
-                        </Text>
-                        <If when={session().hasUnread && selected() !== session().id}>
                           <View
                             style={{
-                              width: 6,
-                              height: 6,
-                              borderRadius: 3,
-                              backgroundColor: C.accent,
+                              width: 24,
+                              height: 24,
+                              borderRadius: radius(6),
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              flexShrink: 0,
+                              backgroundColor: C.raised,
                             }}
-                          />
-                        </If>
-                      </Button>
-                    }
-                  >
-                    {(() => {
-                      const item = session();
-                      return 'membershipId' in item ? leaveAction(item) : roomActions(item);
-                    })()}
-                  </ContextMenu>
-                )}
-              </Each>
+                          >
+                            <If
+                              when={isRemote()}
+                              else={
+                                <SidebarRoomGlyph
+                                  sessionId={session().id}
+                                  members={roomMembersMap().get(session().id) ?? []}
+                                  pinned={session().pinned}
+                                />
+                              }
+                            >
+                              <Icon name="globe" size={13} color={C.secondary} />
+                            </If>
+                          </View>
+                          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                            <Text
+                              style={[
+                                {
+                                  fontSize: fontSizes.secondary,
+                                  fontWeight: isActive() ? fontWeights.medium : fontWeights.regular,
+                                  color: isActive() ? C.text : C.secondary,
+                                },
+                                { numberOfLines: 1 },
+                              ]}
+                            >
+                              {session().title}
+                            </Text>
+                            <If when={Boolean(hostSubtitle())}>
+                              <Text
+                                style={[
+                                  {
+                                    fontSize: fontSizes.caption,
+                                    color: C.muted,
+                                  },
+                                  { numberOfLines: 1 },
+                                ]}
+                              >
+                                {hostSubtitle()}
+                              </Text>
+                            </If>
+                          </View>
+                          <If when={session().hasUnread && !isActive()}>
+                            <View
+                              style={{
+                                width: 6,
+                                height: 6,
+                                borderRadius: 3,
+                                backgroundColor: C.accent,
+                              }}
+                            />
+                          </If>
+                        </Button>
+                      }
+                    >
+                      {(() => {
+                        const item = session();
+                        return 'membershipId' in item ? leaveAction(item) : roomActions(item);
+                      })()}
+                    </ContextMenu>
+                  );
+                };
+                const remoteList = computed(() =>
+                  filteredRooms().filter((item) => 'membershipId' in item),
+                );
+                const localList = computed(() =>
+                  filteredRooms().filter((item) => !('membershipId' in item)),
+                );
+                const showGroupHeaders = () =>
+                  roomFilter() === 'all' && remoteList().length > 0 && localList().length > 0;
+                return (
+                  <View style={{ gap: 2 }}>
+                    <If when={remoteList().length > 0}>
+                      <If when={showGroupHeaders()}>
+                        <Text
+                          style={{
+                            ...sectionHeaderTextStyle(),
+                            paddingHorizontal: 8,
+                            paddingTop: 4,
+                            paddingBottom: 2,
+                          }}
+                        >
+                          {tr('Shared')}
+                        </Text>
+                      </If>
+                      <Each of={remoteList()} key={(session) => session.id}>
+                        {(session) => renderRoomItem(session)}
+                      </Each>
+                    </If>
+                    <If when={localList().length > 0}>
+                      <If when={showGroupHeaders()}>
+                        <Text
+                          style={{
+                            ...sectionHeaderTextStyle(),
+                            paddingHorizontal: 8,
+                            paddingTop: 10,
+                            paddingBottom: 2,
+                          }}
+                        >
+                          {tr('This computer')}
+                        </Text>
+                      </If>
+                      <Each of={localList()} key={(session) => session.id}>
+                        {(session) => renderRoomItem(session)}
+                      </Each>
+                    </If>
+                  </View>
+                );
+              })()}
               <If when={showRoomsLoading()}>
                 <View style={{ padding: 12 }}>
                   <LoadingIndicator />
@@ -1089,28 +1173,6 @@ export function createRoomWorkspace(options: {
                   retry={() => void browser.refresh()}
                 />
               </If>
-              <If when={roomFilter() === 'all'}>
-                <Button
-                  accessibilityLabel={tr('Archived rooms')}
-                  onPress={() => roomFilter.set('archived')}
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 8,
-                    paddingHorizontal: 8,
-                    height: 32,
-                    marginTop: 6,
-                    borderRadius: radius(8),
-                  }}
-                  surface="subtle"
-                  focusStyle={quietFocusStyle()}
-                >
-                  <Icon name="archive" color={C.muted} />
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>
-                    {tr('Archived rooms')}
-                  </Text>
-                </Button>
-              </If>
             </Scroll>
             <WhatsNewSidebarCard
               eligible={() => options.browser().navigationDocked && !pin && options.visible()}
@@ -1137,9 +1199,31 @@ export function createRoomWorkspace(options: {
               surface="subtle"
               focusStyle={quietFocusStyle()}
             >
-              <Icon name="settings" color={C.secondary} />
-              <Text style={{ color: C.secondary }}>{tr('Settings')}</Text>
+              <Icon name="settings" size={14} color={C.muted} />
+              <Text style={{ fontSize: fontSizes.secondary, color: C.secondary }}>
+                {tr('Settings')}
+              </Text>
             </Button>
+            <If when={roomFilter() === 'all'}>
+              <Button
+                pressScale="icon"
+                accessibilityLabel={tr('Archived rooms')}
+                tooltip={textTooltip(() => tr('Archived rooms'))}
+                onPress={() => roomFilter.set('archived')}
+                style={{
+                  width: isTouchIdiom() ? 36 : 30,
+                  height: isTouchIdiom() ? 36 : 30,
+                  borderRadius: radius(6),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0,
+                }}
+                surface="subtle"
+                focusStyle={quietFocusStyle()}
+              >
+                <Icon name="archive" size={14} color={C.muted} />
+              </Button>
+            </If>
             <SidebarUpdateButton />
           </View>
         </View>
@@ -1647,6 +1731,15 @@ export function RoomTimeline(props: {
   const throughSignal = signal(0);
   const viewer = signal<ImagePreview | null>(null);
   const membersOpen = signal(false);
+  const inspectorOpen = signal(platform.idiom !== 'terminal' && windowSize().width >= 1100);
+  const inspectorTab = signal<'members' | 'pinned' | 'connection'>('members');
+  const canDockInspector = () =>
+    platform.idiom !== 'terminal' &&
+    !isTouchIdiom() &&
+    !props.inspecting?.() &&
+    !props.browser?.().previewDocked &&
+    windowSize().width >= 960;
+  const showInspector = () => canDockInspector() && !pluginSpaceActive() && inspectorOpen();
   const editingTopic = signal(false);
   const topicDraft = signal('');
   const editingMessageId = signal<string | null>(null);
@@ -2702,6 +2795,23 @@ export function RoomTimeline(props: {
               guest={Boolean(guest)}
               hostName={guest?.hostName}
               link={guest ? guestLink : undefined}
+              reconnecting={() =>
+                Boolean(guest) && (streamBroken() || (connecting() && !guestLink()))
+              }
+              inspectorOpen={showInspector}
+              onToggleInspector={
+                canDockInspector() && !pluginSpaceActive()
+                  ? () => inspectorOpen.set(!inspectorOpen())
+                  : undefined
+              }
+              onOpenConnection={
+                canDockInspector() && !pluginSpaceActive()
+                  ? () => {
+                      inspectorTab.set('connection');
+                      inspectorOpen.set(true);
+                    }
+                  : undefined
+              }
               sessionId={props.sessionId}
               host={props.host}
               members={members}
@@ -2730,7 +2840,7 @@ export function RoomTimeline(props: {
         style={{
           flex: 1,
           minHeight: 0,
-          flexDirection: pluginSpaceActive() ? 'row' : 'column',
+          flexDirection: pluginSpaceActive() || showInspector() ? 'row' : 'column',
         }}
       >
         <If when={pluginSpaceActive()}>
@@ -2763,6 +2873,63 @@ export function RoomTimeline(props: {
             borderLeftColor: C.line,
           }}
         >
+          <If when={streamBroken() && messages().length > 0 && !appUpdater.isInstalling()}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                paddingHorizontal: 16,
+                paddingVertical: 8,
+                backgroundColor: C.surface,
+                borderBottomWidth: lineWidth(),
+                borderBottomColor: C.lineSoft,
+              }}
+            >
+              <View
+                style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 }}
+              >
+                <View
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: 3,
+                    backgroundColor: C.warning,
+                  }}
+                />
+                <Text
+                  style={[{ ...captionTextStyle, color: C.text, flex: 1 }, { numberOfLines: 1 }]}
+                >
+                  {tr('Reconnecting…')}
+                </Text>
+              </View>
+              <Button
+                accessibilityLabel={tr('Retry')}
+                disabled={connecting()}
+                onPress={() => void start(true)}
+                style={{
+                  height: 24,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(6),
+                  borderWidth: lineWidth(),
+                  borderColor: C.line,
+                  justifyContent: 'center',
+                }}
+                focusStyle={quietFocusStyle()}
+              >
+                <Text
+                  style={{
+                    ...captionTextStyle,
+                    fontWeight: fontWeights.medium,
+                    color: C.text,
+                  }}
+                >
+                  {tr('Retry')}
+                </Text>
+              </Button>
+            </View>
+          </If>
           <View style={{ flex: 1, minHeight: 0, position: 'relative' }}>
             <Scroll
               accessibilityLabel={tr('Room messages')}
@@ -2829,8 +2996,71 @@ export function RoomTimeline(props: {
                 </If>
 
                 <If when={initialSurface().kind === 'loading'}>
-                  <View style={{ padding: 24, alignItems: 'center' }}>
-                    <LoadingIndicator />
+                  <View style={{ paddingVertical: 40, gap: 18 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                      <LoadingIndicator size={14} color={C.muted} />
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {guest && streamBroken() ? tr('Reconnecting…') : tr('Connecting…')}
+                      </Text>
+                    </View>
+                    <View style={{ gap: 14, opacity: 0.55 }}>
+                      <View style={{ flexDirection: 'row', gap: 10, alignItems: 'flex-start' }}>
+                        <View
+                          style={{
+                            width: 28,
+                            height: 28,
+                            borderRadius: 14,
+                            backgroundColor: C.raised,
+                          }}
+                        />
+                        <View style={{ flex: 1, gap: 6 }}>
+                          <View
+                            style={{
+                              width: 96,
+                              height: 11,
+                              borderRadius: radius(4),
+                              backgroundColor: C.raised,
+                            }}
+                          />
+                          <View
+                            style={{
+                              width: '68%',
+                              height: 14,
+                              borderRadius: radius(4),
+                              backgroundColor: C.surface,
+                            }}
+                          />
+                        </View>
+                      </View>
+                      <View style={{ flexDirection: 'row', gap: 10, alignItems: 'flex-start' }}>
+                        <View
+                          style={{
+                            width: 28,
+                            height: 28,
+                            borderRadius: 14,
+                            backgroundColor: C.raised,
+                          }}
+                        />
+                        <View style={{ flex: 1, gap: 6 }}>
+                          <View
+                            style={{
+                              width: 120,
+                              height: 11,
+                              borderRadius: radius(4),
+                              backgroundColor: C.raised,
+                            }}
+                          />
+                          <View
+                            style={{
+                              width: '52%',
+                              height: 14,
+                              borderRadius: radius(4),
+                              backgroundColor: C.surface,
+                            }}
+                          />
+                        </View>
+                      </View>
+                    </View>
                   </View>
                 </If>
 
@@ -3091,7 +3321,11 @@ export function RoomTimeline(props: {
             members={members}
             waitingMembers={waitingMembers}
             promptHistory={promptHistory}
-            streamError={() => (ready() && !appUpdater.isInstalling() ? error() : '')}
+            streamError={() =>
+              ready() && !appUpdater.isInstalling() && !(streamBroken() && messages().length > 0)
+                ? error()
+                : ''
+            }
             retryStream={() => {
               if (streamBroken()) {
                 void start(true);
@@ -3146,6 +3380,28 @@ export function RoomTimeline(props: {
             }}
           />
         </View>
+
+        <If when={showInspector()}>
+          <RoomInspectorPane
+            guest={Boolean(guest)}
+            hostName={guest?.hostName}
+            link={guest ? guestLink : undefined}
+            reconnecting={() =>
+              Boolean(guest) && (streamBroken() || (connecting() && !guestLink()))
+            }
+            tab={inspectorTab}
+            onSelectTab={(next) => inspectorTab.set(next)}
+            sessionId={props.sessionId}
+            members={members}
+            pinned={pinnedMessages}
+            inspecting={() => props.inspecting?.() ?? null}
+            name={name}
+            onOpenAgent={openAgent}
+            onOpenMembers={() => membersOpen.set(true)}
+            onJump={(id) => void focusMessage(id)}
+            onUnpin={(id) => togglePin(id, false)}
+          />
+        </If>
       </View>
 
       <RoomSpacesModal
