@@ -54,9 +54,10 @@ import {
   type AgentRoomMessage,
   type AgentSession,
 } from '../../bridge';
-import { approvalFeedback } from '../../ui/ApprovalCard';
+import { approvalFeedback, ApprovalOutcome } from '../../ui/ApprovalCard';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
+import { BotChoiceCard } from '../../ui/BotChoiceCard';
 import { ApprovalDeck, type ApprovalReceipt } from '../../ui/ApprovalDeck';
 import { formatDuration } from '../../../../workbench/app/duration';
 import { formatMessageTime } from '../../../../workbench/app/messageTimeCore';
@@ -108,6 +109,7 @@ import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
 import { createTextCopy } from '../../copyText';
 import {
   markSessionRead,
+  botChoices,
   scopedBots,
   watchSideQuestions,
   type ScopedSession,
@@ -733,7 +735,11 @@ export function ChatScreen(
   const inlineInteractions = computed(() =>
     pendingRequests(ctrl.pendingInteractions(), feedback.outcomes()),
   );
+  const choiceFeedback = approvalFeedback<{ title: string; accepted: boolean }>();
+  const choices = computed(() => (pending ? [] : botChoices(rootId, sessionId)));
   const hasInteractions = () =>
+    choices().length > 0 ||
+    choiceFeedback.outcome() !== null ||
     inlineInteractions().length > 0 ||
     feedback.outcome() !== null ||
     ctrl.interactionError() !== null;
@@ -851,6 +857,7 @@ export function ChatScreen(
   effect(() => {
     generation();
     feedback.clear();
+    choiceFeedback.clear();
   });
   const moving = signal<number | null>(null);
   const canMove = () => !pending && canMoveToGroup(ctrl.nonBotSession());
@@ -3734,6 +3741,30 @@ export function ChatScreen(
                   </View>
                 )}
               </If>
+              <Each
+                of={choices()}
+                key={(card) => card.generation + ':' + card.sequence + ':' + card.choices.id}
+              >
+                {(card) => (
+                  <BotChoiceCard
+                    rootId={rootId}
+                    sessionId={sessionId}
+                    card={card()}
+                    onSettled={(source, title, accepted) => {
+                      if (props.active() && generation() === source)
+                        choiceFeedback.show({ title, accepted });
+                    }}
+                    disabled={
+                      !inlineAvailable() || !!computer() || !!queueEditor() || session().archived
+                    }
+                  />
+                )}
+              </Each>
+              <Each of={choiceFeedback.outcomes()}>
+                {(receipt) => (
+                  <ApprovalOutcome title={receipt().title} accepted={receipt().accepted} />
+                )}
+              </Each>
               <ApprovalDeck
                 pending={inlineInteractions()}
                 receipts={feedback.outcomes()}
