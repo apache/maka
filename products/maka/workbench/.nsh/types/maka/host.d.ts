@@ -440,6 +440,7 @@ export interface TerminalViewProps extends Omit<ComponentHostProps, "ref" | "acc
   ref?: TerminalViewRef | ((ref: TerminalViewRef) => void);
   grid?: TerminalGrid | null;
   readOnly: boolean;
+  powershellQuoting: boolean;
   palette: TerminalPalette;
   accessibilityLabel: string;
   accent?: string | null;
