@@ -959,7 +959,9 @@ async fn query_settled_usage_summary(
     let mut poll = tokio::time::interval(Duration::from_millis(50));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut report = loop {
-        let report = query_tool_usage_page(client, ToolScope::Provider, None, None).await?;
+        let report =
+            query_usage_summary_page(client, Group::ByTool, ToolScope::Provider, None, None)
+                .await?;
         if (report.summary.pending.models == 0 && report.summary.pending.tools == 0)
             || tokio::time::Instant::now() >= deadline
         {
@@ -968,6 +970,27 @@ async fn query_settled_usage_summary(
         poll.tick().await;
     };
     drain_usage_by_tool_pages(client, &mut report, ToolScope::Provider).await?;
+    let mut cursor = None;
+    loop {
+        let page = query_usage_summary_page(
+            client,
+            Group::ByModel,
+            ToolScope::Provider,
+            Some(&report.through),
+            cursor,
+        )
+        .await?;
+        if page.summary.by_model.is_empty() && page.next_cursor.is_some() {
+            return Err(
+                "settings.usageSummary returned empty byModel page before terminal cursor".into(),
+            );
+        }
+        report.summary.by_model.extend(page.summary.by_model);
+        let Some(next_cursor) = page.next_cursor else {
+            break;
+        };
+        cursor = Some(next_cursor);
+    }
     Ok(report)
 }
 
@@ -975,8 +998,14 @@ async fn query_cell_tool_usage(
     client: &Client,
     through_fence: &UsageFence,
 ) -> Result<CellToolUsage, String> {
-    let mut report =
-        query_tool_usage_page(client, ToolScope::Cell, Some(through_fence), None).await?;
+    let mut report = query_usage_summary_page(
+        client,
+        Group::ByTool,
+        ToolScope::Cell,
+        Some(through_fence),
+        None,
+    )
+    .await?;
     drain_usage_by_tool_pages(client, &mut report, ToolScope::Cell).await?;
     Ok(CellToolUsage {
         totals: report.summary.tools,
@@ -990,8 +1019,14 @@ async fn drain_usage_by_tool_pages(
     tool_scope: ToolScope,
 ) -> Result<(), String> {
     while let Some(cursor) = report.next_cursor.take() {
-        let next_page =
-            query_tool_usage_page(client, tool_scope, Some(&report.through), Some(cursor)).await?;
+        let next_page = query_usage_summary_page(
+            client,
+            Group::ByTool,
+            tool_scope,
+            Some(&report.through),
+            Some(cursor),
+        )
+        .await?;
         if next_page.summary.by_tool.is_empty() {
             return Err(
                 "settings.usageSummary returned empty byTool page before terminal cursor".into(),
@@ -1003,8 +1038,9 @@ async fn drain_usage_by_tool_pages(
     Ok(())
 }
 
-async fn query_tool_usage_page(
+async fn query_usage_summary_page(
     client: &Client,
+    group: Group,
     tool_scope: ToolScope,
     through: Option<&UsageFence>,
     cursor: Option<UsageGroupCursor>,
@@ -1020,7 +1056,7 @@ async fn query_tool_usage_page(
                 "sessionId": Value::Null,
                 "through": through,
             },
-            "group": Group::ByTool,
+            "group": group,
             "toolScope": tool_scope,
             "cursor": cursor,
         }),

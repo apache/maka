@@ -697,6 +697,10 @@ async fn guest_run_completed_accounts_delegated_subagents_retries_429_and_keeps_
         usage["byTool"],
         json!([{"name": "exec", "totals": usage["tools"]}])
     );
+    assert_eq!(
+        usage["byModel"],
+        json!([{"modelId": "deepseek-chat", "totals": usage["models"]}])
+    );
     assert_eq!(host_usage["nextCursor"], Value::Null);
 
     let transcript = read_json(&transcript_path);
@@ -827,6 +831,11 @@ async fn guest_run_completed_accounts_delegated_subagents_retries_429_and_keeps_
         .map(|call| call["durationMs"].as_f64().unwrap())
         .sum::<f64>();
     assert_eq!(models["durationMs"], duration_ms);
+    let cost_usd = calls
+        .iter()
+        .filter_map(|call| call["costUsd"].as_f64())
+        .sum::<f64>();
+    assert!((cost_usd - models["cost"]["knownUsd"].as_f64().unwrap()).abs() < 1e-12);
 
     assert_eq!(env.host_run_dirs().len(), 1);
     assert_eq!(env.retire_live_hosts().await, 1);
@@ -847,6 +856,7 @@ async fn guest_run_completed_accounts_delegated_subagents_retries_429_and_keeps_
     assert_eq!(summary["guest"]["status"], "completed");
     assert_eq!(summary["guest"]["usage"]["models"]["input"]["known"], 750);
     assert_eq!(summary["guest"]["usage"]["byTool"], usage["byTool"]);
+    assert_eq!(summary["guest"]["usage"]["byModel"], usage["byModel"]);
     assert_eq!(summary["guest"]["cellTools"], *cell);
     assert_eq!(summary["guest"]["modelCalls"], evidence["modelCalls"]);
     let known_usd = summary["guest"]["usage"]["models"]["cost"]["knownUsd"]
