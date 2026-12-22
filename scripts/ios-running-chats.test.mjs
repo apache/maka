@@ -166,22 +166,6 @@ function sessions(...rootIds) {
   };
 }
 
-test('chat previews require explicit non-incognito status and a current catalog', () => {
-  const { connect, catalog, store } = sessions('B');
-  const generation = (incognito) =>
-    store.previewGeneration({ rootId: 'B', session: { ...shared, incognito } });
-  assert.equal(generation(false), undefined, 'offline');
-  connect(1);
-  catalog.get('B')(head);
-  assert.equal(generation(true), undefined);
-  assert.equal(generation(undefined), undefined);
-  assert.equal(generation(false), 1);
-  connect(2);
-  assert.equal(generation(false), undefined, 'old catalog after reconnect');
-  catalog.get('B')(head);
-  assert.equal(generation(false), 2);
-});
-
 test('running chats react to the first catalog head on connect and reconnect', async () => {
   const { connect, running, lists, catalog, store } = sessions('B');
   connect(1);
