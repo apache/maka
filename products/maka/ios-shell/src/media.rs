@@ -137,6 +137,13 @@ impl Ret for PreviewResult {
 }
 
 #[cfg(target_os = "ios")]
+fn retain_media(data: ImageData) -> Result<ImageData, JsError> {
+    let reservation = nsh_platform_ios::file_budget::reserve(data.len())
+        .ok_or_else(|| error("Not enough attachment memory").with_code("memory"))?;
+    Ok(ImageData::new(reservation.hold(data)))
+}
+
+#[cfg(target_os = "ios")]
 pub(crate) async fn preview_document(
     blob: ImageData,
     item: PreviewItem,
@@ -169,10 +176,11 @@ pub(crate) async fn preview_document(
             .read_to_end(&mut bytes)
             .map_err(error)?;
         check_size(bytes.len() as u64)?;
-        let image = nsh_platform_ios::prepare_image(bytes, "Markup", &Default::default())
+        let mut image = nsh_platform_ios::prepare_image(bytes, "Markup", &Default::default())
             .filter(|image| image.size.width.0 > 0 && image.size.height.0 > 0)
             .ok_or_else(|| error("Invalid Markup image"))?;
         check_size(image.data.bytes().len() as u64)?;
+        image.data = retain_media(image.data)?;
         Ok(PreviewResult(Some(image)))
     })
     .await
@@ -364,7 +372,7 @@ async fn encode(_: Arc<StagedFile>, _: CancellationToken) -> Result<MediaBlob, J
 
 #[cfg(target_os = "ios")]
 pub(crate) async fn pick(camera: bool, limit: u32) -> Result<Vec<Instance<MediaPick>>, JsError> {
-    if !(1..=4).contains(&limit) {
+    if !(1..=nsh_core::picker::MAX_PICKED).contains(&limit) {
         return Err(error("Invalid media selection limit"));
     }
     Ok(ios::pick(camera, limit)

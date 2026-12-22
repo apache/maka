@@ -117,7 +117,11 @@ pub fn run() {
         launch::register(components);
         bridge::preview::register(components);
         scanner::register(components);
-        components.register_file_drop_contents("maka-chat-drop", 4, attachments::MAX_SIZE);
+        components.register_file_drop_contents(
+            "maka-chat-drop",
+            nsh_core::picker::MAX_PICKED,
+            attachments::MAX_SIZE,
+        );
         nsh_system_controls::__nsh_native_components_ios(components);
     });
     run_app(

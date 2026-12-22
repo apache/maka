@@ -112,6 +112,9 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 
 - **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL
   in the calling VM without deriving an image cache key on the VM thread.
+- **iOS file intake:** Picker and drop reads share a resident byte budget
+  with encoded photos and movies. The picker rejects incomplete selections
+  instead of truncating them. Paste copies are bounded across a whole event.
 - **iOS file drops:** Hosts can opt a view's `nativeID` into bounded
   `onFileDrop.files` via `Components::register_file_drop_contents`. This uses
   NSH's picker limits and existing `FileContents` event instead of making

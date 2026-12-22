@@ -77,6 +77,11 @@ impl Picker {
         }
         Ok(Later::new(async move {
             let files = crate::prelude::pick_files(request).await;
+            for file in &files {
+                if let picker::PickedStatus::Failed(reason) = file.status {
+                    return Err(JsError::Error(reason.into()));
+                }
+            }
             Ok::<_, JsError>(files.into_iter().map(PickedDocument).collect())
         }))
     }

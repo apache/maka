@@ -1007,18 +1007,24 @@ pub(crate) fn pasted(
                 .unwrap_or_default(),
         );
         paste.html = pasted_html(board).unwrap_or_default();
+        let mut remaining = crate::file_budget::CAPACITY as u64;
         let mut add = |file: Pasted| match file {
             Pasted::Read(file) => paste.files.push(file),
             Pasted::TooLarge(file) => paste.too_large.push(file),
         };
         if board.hasImages() {
-            let images = pasted_images(board, max_size);
+            let images = pasted_images(board, max_size, &mut remaining);
             if images.is_empty() {
                 // Images held only as objects, with no data of an image
                 // type: as PNG.
                 for image in board.images().map(|i| i.to_vec()).unwrap_or_default() {
                     if let Some(png) = image.png_representation() {
-                        add(pasted_data(&png, max_size, nsh_core::PastedFile::image));
+                        add(pasted_data(
+                            &png,
+                            max_size,
+                            &mut remaining,
+                            nsh_core::PastedFile::image,
+                        ));
                     }
                 }
             }
@@ -1026,7 +1032,7 @@ pub(crate) fn pasted(
                 add(image);
             }
         }
-        for file in pasted_files(board, max_size) {
+        for file in pasted_files(board, max_size, &mut remaining) {
             add(file);
         }
         if let Some(urls) = board.hasURLs().then(|| board.URLs()).flatten() {
@@ -1053,10 +1059,12 @@ enum Pasted {
 fn pasted_data(
     data: &NSData,
     max_size: Option<u64>,
+    remaining: &mut u64,
     make: impl FnOnce(Vec<u8>) -> nsh_core::PastedFile,
 ) -> Pasted {
     let len = data.length() as u64;
-    if max_size.is_none_or(|max| len <= max) {
+    if len <= *remaining && max_size.is_none_or(|max| len <= max) {
+        *remaining -= len;
         return Pasted::Read(make(data.to_vec()));
     }
     // Enough for every signature `PastedFile::image` sniffs.
@@ -1079,50 +1087,59 @@ fn pasted_data(
 /// open it, and a JPEG or an animated GIF is not re-encoded. Other image
 /// types (HEIC, TIFF) become PNG through `UIImage`; one that does not
 /// decode is left out.
-fn pasted_images(board: &objc2_ui_kit::UIPasteboard, max_size: Option<u64>) -> Vec<Pasted> {
+fn pasted_images(
+    board: &objc2_ui_kit::UIPasteboard,
+    max_size: Option<u64>,
+    remaining: &mut u64,
+) -> Vec<Pasted> {
     use crate::file_drop::conforms;
     items(board)
         .into_iter()
         .filter_map(|item| {
-            let raw = IMAGE_TYPES.iter().find_map(|(_, kind)| {
-                item.types
-                    .iter()
-                    .find(|offered| offered.to_string() == *kind)
-            });
-            let kind = raw.clone().or_else(|| {
-                item.types
-                    .iter()
-                    .find(|kind| conforms(kind, "public.image"))
-            })?;
-            // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
-            // user's paste.
-            let data: Option<Retained<NSArray<NSData>>> =
-                unsafe { msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*item.set] };
-            let data = data?.firstObject()?;
-            let data = match raw {
-                Some(_) => data,
-                None => objc2_ui_kit::UIImage::imageWithData(&data)?.png_representation()?,
-            };
-            let suggested = item.suggested;
-            Some(pasted_data(&data, max_size, |bytes| {
-                let mut file = nsh_core::PastedFile::image(bytes);
-                if let Some(suggested) = suggested {
-                    // The suggested name, with the extension of the bytes
-                    // when it has none or they were re-encoded.
-                    let extension = file.name.rsplit_once('.').map(|(_, e)| e.to_owned());
-                    let name = match (&raw, extension) {
-                        (None, Some(extension)) => std::path::Path::new(&suggested)
-                            .with_extension(extension)
-                            .to_string_lossy()
-                            .into_owned(),
-                        (_, extension) => {
-                            crate::file_drop::pasted_name(Some(&suggested), extension.as_deref())
-                        }
-                    };
-                    file.name = name;
-                }
-                file
-            }))
+            objc2::rc::autoreleasepool(|_| {
+                let raw = IMAGE_TYPES.iter().find_map(|(_, kind)| {
+                    item.types
+                        .iter()
+                        .find(|offered| offered.to_string() == *kind)
+                });
+                let kind = raw.clone().or_else(|| {
+                    item.types
+                        .iter()
+                        .find(|kind| conforms(kind, "public.image"))
+                })?;
+                // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
+                // user's paste.
+                let data: Option<Retained<NSArray<NSData>>> = unsafe {
+                    msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*item.set]
+                };
+                let data = data?.firstObject()?;
+                let data = match raw {
+                    Some(_) => data,
+                    None if data.length() as u64 > *remaining => data,
+                    None => objc2_ui_kit::UIImage::imageWithData(&data)?.png_representation()?,
+                };
+                let suggested = item.suggested;
+                Some(pasted_data(&data, max_size, remaining, |bytes| {
+                    let mut file = nsh_core::PastedFile::image(bytes);
+                    if let Some(suggested) = suggested {
+                        // The suggested name, with the extension of the bytes
+                        // when it has none or they were re-encoded.
+                        let extension = file.name.rsplit_once('.').map(|(_, e)| e.to_owned());
+                        let name = match (&raw, extension) {
+                            (None, Some(extension)) => std::path::Path::new(&suggested)
+                                .with_extension(extension)
+                                .to_string_lossy()
+                                .into_owned(),
+                            (_, extension) => crate::file_drop::pasted_name(
+                                Some(&suggested),
+                                extension.as_deref(),
+                            ),
+                        };
+                        file.name = name;
+                    }
+                    file
+                }))
+            })
         })
         .collect()
 }
@@ -1208,22 +1225,29 @@ impl Item {
 /// The files `board` holds as data ([`Item::file_type`]), named as their
 /// item providers suggest and typed by their uniform types' MIME types
 /// ([`pasted_data`] with `max_size`). Text, links and images are read above.
-fn pasted_files(board: &objc2_ui_kit::UIPasteboard, max_size: Option<u64>) -> Vec<Pasted> {
+fn pasted_files(
+    board: &objc2_ui_kit::UIPasteboard,
+    max_size: Option<u64>,
+    remaining: &mut u64,
+) -> Vec<Pasted> {
     items(board)
         .into_iter()
         .filter_map(|item| {
-            let kind = item.file_type()?;
-            // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
-            // user's paste.
-            let data: Option<Retained<NSArray<NSData>>> =
-                unsafe { msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*item.set] };
-            let data = data?.firstObject()?;
-            let (mime, extension) = crate::file_drop::mime_and_extension(&kind);
-            let name =
-                crate::file_drop::pasted_name(item.suggested.as_deref(), extension.as_deref());
-            Some(pasted_data(&data, max_size, |bytes| {
-                nsh_core::PastedFile::new(name, mime, bytes)
-            }))
+            objc2::rc::autoreleasepool(|_| {
+                let kind = item.file_type()?;
+                // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
+                // user's paste.
+                let data: Option<Retained<NSArray<NSData>>> = unsafe {
+                    msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*item.set]
+                };
+                let data = data?.firstObject()?;
+                let (mime, extension) = crate::file_drop::mime_and_extension(&kind);
+                let name =
+                    crate::file_drop::pasted_name(item.suggested.as_deref(), extension.as_deref());
+                Some(pasted_data(&data, max_size, remaining, |bytes| {
+                    nsh_core::PastedFile::new(name, mime, bytes)
+                }))
+            })
         })
         .collect()
 }

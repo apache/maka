@@ -41,7 +41,9 @@ import { tr } from '../locale';
 import { motion } from '../theme/tokens';
 import { showToast } from './hostPool';
 
-export const attachmentLimit = 4;
+// NSH MAX_PICKED applies to a single provider batch, never to a draft.
+const pickerBatch = 100;
+const residentBytes = 64 * 1024 * 1024;
 const maxBytes = 16 * 1024 * 1024;
 // Raster formats shared by the iOS decoder and agent.attachmentImage.
 const previewImageMimeTypes = new Set([
@@ -81,7 +83,7 @@ export type DropReview = {
   confirm: () => void;
   cancel: () => void;
 };
-type DroppedFile = { file: File | null; name: string; status: 'read' | 'tooLarge' };
+type DroppedFile = { size?: number; file: File | null; name: string; status: 'read' | 'tooLarge' };
 
 export type DraftAttachment = Entry &
   (
@@ -92,6 +94,7 @@ export type DraftAttachment = Entry &
     | ({
         kind: 'failed';
         reason:
+          | 'memory'
           | 'too_large'
           | 'not_submitted'
           | 'unconfirmed'
@@ -129,6 +132,20 @@ function update(
     else following.delete(key);
     return following;
   });
+}
+
+// Count only URLs still owned by drafts. Uploaded documents release theirs.
+function fitsDrafts(bytes: number) {
+  for (const items of drafts().values()) {
+    for (const item of items) {
+      if (item.local) bytes += item.info.bytes;
+    }
+  }
+  return bytes <= residentBytes;
+}
+
+function memoryIssue() {
+  return tr('Not enough attachment memory. Try fewer or smaller files.');
 }
 
 function animateAttachmentChange() {
@@ -175,17 +192,12 @@ export function mergeAttachments(owner: string, snapshot: readonly ReadyAttachme
   const additional = snapshot.filter(
     ({ id }) => !items.some((item) => item.kind === 'ready' && item.info.id === id),
   );
-  if (items.length + additional.length > attachmentLimit) {
-    showToast(tr('Attachment limit reached ({count})', { count: attachmentLimit }));
-    return false;
-  }
   if (additional.length) {
     update(owner, (items) => [
       ...items,
       ...additional.map((info) => ({ kind: 'ready' as const, key: ++nextKey, info })),
     ]);
   }
-  return true;
 }
 
 function patchAttempt(
@@ -399,16 +411,12 @@ export function createAttachmentComposer(
   function dropTarget(editable: Accessor<boolean>) {
     const offered = signal(0);
     const review = signal<DropReview | null>(null);
-    // A late camera capture stays in its draft even if another edit filled it.
-    const slots = () => Math.max(0, attachmentLimit - items().length);
     const bound = computed(() =>
       active() && lifecycle() === 'active' && !picking() && editable() ? generation() : undefined,
     );
     const listening = () => bound() !== undefined && !review();
-    const hovering = () => offered() > 0 && offered() <= slots();
+    const hovering = () => offered() > 0 && offered() <= pickerBatch;
     const leave = () => offered.set(0);
-    const limitNotice = () =>
-      showToast(tr('Remaining attachment slots: {count}', { count: slots() }));
     effect(() => {
       bound();
       return () => {
@@ -418,7 +426,8 @@ export function createAttachmentComposer(
     });
 
     effect(() => {
-      if (offered() && listening() && offered() > slots()) limitNotice();
+      if (offered() && listening() && offered() > pickerBatch)
+        showToast(tr('Select up to {count} files at a time.', { count: pickerBatch }));
     });
     const enter = ({ mimeTypes }: { mimeTypes: string[] }) => {
       if (!listening()) return;
@@ -429,15 +438,19 @@ export function createAttachmentComposer(
       const dropLease = lease;
       if (connection === undefined || review() || !dropLease) return;
       if (!files.length) return showToast(readError);
-      if (files.length > slots()) return limitNotice();
+      if (files.length > pickerBatch)
+        return showToast(tr('Select up to {count} files at a time.', { count: pickerBatch }));
       const accepted: File[] = [];
-      for (const { file, name, status } of files) {
+      for (const { file, name, status, size } of files) {
+        if (!file && size !== undefined && size <= maxBytes) return showToast(memoryIssue());
         if (status === 'tooLarge' || !file || file.size > maxBytes) {
           showToast(tr('{name} exceeds 16 MiB', { name }));
           return;
         }
         accepted.push(file);
       }
+      const bytes = accepted.reduce((total, file) => total + file.size, 0);
+      if (!fitsDrafts(bytes)) return showToast(memoryIssue());
       const entries: LocalEntry[] = [];
       const release = () => {
         for (const entry of entries) URL.revokeObjectURL(entry.local.url);
@@ -471,9 +484,9 @@ export function createAttachmentComposer(
           batch(() => {
             if (!take()) return;
             if (bound() !== connection || lease !== dropLease) return release();
-            if (entries.length > slots()) {
+            if (!fitsDrafts(bytes)) {
               release();
-              return limitNotice();
+              return showToast(memoryIssue());
             }
             animateAttachmentChange();
             for (const entry of entries) begin(entry, connection);
@@ -488,20 +501,11 @@ export function createAttachmentComposer(
     const paste = ({ files, tooLarge, uris }: PasteEvent) => {
       if (!files.length && !tooLarge.length && !uris.length) return;
       const batch: DroppedFile[] = files.map((file) => ({ file, name: file.name, status: 'read' }));
-      for (const { name } of tooLarge) batch.push({ file: null, name, status: 'tooLarge' });
+      for (const { name, size } of tooLarge)
+        batch.push({ file: null, name, size, status: 'tooLarge' });
       stage(batch, tr('Could not select attachments.'));
     };
-    return {
-      listening,
-      slots,
-      hovering,
-      enter,
-      leave,
-      receive,
-      review,
-      paste,
-      pasteMaxSize: maxBytes,
-    };
+    return { listening, hovering, enter, leave, receive, review, paste, pasteMaxSize: maxBytes };
   }
 
   const prepare = async (
@@ -525,6 +529,11 @@ export function createAttachmentComposer(
       }
       const file = await media.encode();
       if (!current()) return;
+      if (!fitsDrafts(file.size) && picker !== 'camera') {
+        media.dispose();
+        replace({ key, info, kind: 'failed', reason: 'memory', action: 'pick', picker });
+        return;
+      }
       const prepared = {
         key,
         video,
@@ -539,8 +548,12 @@ export function createAttachmentComposer(
       media.dispose();
     } catch (cause) {
       if (!current()) return;
-      const tooLarge = (cause as { code?: string }).code === 'too_large';
-      if (picker === 'camera' && media.video && (tooLarge || !video)) {
+      const code = (cause as { code?: string }).code;
+      const tooLarge = code === 'too_large';
+      if (code === 'memory' && !(picker === 'camera' && media.video)) {
+        media.dispose();
+        replace({ key, info, kind: 'failed', reason: 'memory', action: 'pick', picker });
+      } else if (picker === 'camera' && media.video && (tooLarge || !video)) {
         replace({ key, info, video, media, picker, kind: 'captureFailed', tooLarge });
       } else if (video && !tooLarge) {
         replace({ ...entry, video, kind: 'encodeFailed' });
@@ -557,12 +570,11 @@ export function createAttachmentComposer(
     const bound = generation();
     const pickingLease = lease;
     if (bound === undefined || !pickingLease || !pickerAvailable()) return;
-    const slots = () =>
-      attachmentLimit -
-      items().length +
-      Number(replace !== undefined && items().some(({ key }) => key === replace));
-    const limit = replace === undefined ? slots() : Math.min(1, slots());
-    if (limit <= 0) return;
+    if (picker === 'camera' && !fitsDrafts(maxBytes)) {
+      showToast(memoryIssue());
+      return;
+    }
+    const limit = replace === undefined && picker !== 'camera' ? pickerBatch : 1;
     if (picker === 'scan' && (!scanAvailable() || lifecycle() !== 'active')) {
       showToast(tr('Could not select attachments.'));
       return;
@@ -578,7 +590,7 @@ export function createAttachmentComposer(
         const selected = await iosAttachments.pickMedia(picker === 'camera', limit);
         if (selected.length && valid()) animateAttachmentChange();
         for (const media of selected) {
-          if (picker !== 'camera' && (!valid() || slots() <= 0)) {
+          if (picker !== 'camera' && !valid()) {
             media.dispose();
             continue;
           }
@@ -607,25 +619,22 @@ export function createAttachmentComposer(
           ? await scanDocument()
           : await Picker.pickFiles({ multiple: limit > 1, limit, maxSize: maxBytes });
       if (!valid()) return;
-      let remaining = replace === undefined ? slots() : 1;
-      let animating = false;
+      if (selected.length > limit) {
+        showToast(tr('Select up to {count} files at a time.', { count: limit }));
+        return;
+      }
+      if (selected.length) animateAttachmentChange();
       for (const picked of selected) {
         const file = picked.file;
         const name = picked.name;
-        if (remaining <= 0) continue;
-        remaining--;
-        if (!animating) {
-          animateAttachmentChange();
-          animating = true;
-        }
         const key = replace ?? ++nextKey;
-        if (!file || file.size > maxBytes) {
+        if (!file || file.size > maxBytes || !fitsDrafts(file.size)) {
           put(
             {
               key,
               info: { name, mimeType: picked.type, bytes: picked.size },
               kind: 'failed',
-              reason: 'too_large',
+              reason: picked.size > maxBytes ? 'too_large' : 'memory',
               action: 'pick',
               picker,
             },
@@ -669,8 +678,7 @@ export function createAttachmentComposer(
     )
       return tr('Already in draft');
     if (image.blob.size > maxBytes) return tr('{name} exceeds 16 MiB', { name: image.name });
-    if (items().length >= attachmentLimit)
-      return tr('Attachment limit reached ({count})', { count: attachmentLimit });
+    if (!fitsDrafts(image.blob.size)) return memoryIssue();
   };
   return {
     items,
@@ -702,7 +710,7 @@ export function createAttachmentComposer(
       return true;
     },
     canReplace,
-    canPick: () => canReplace() && items().length < attachmentLimit,
+    canPick: canReplace,
     pick,
     remove: (key: number) => remove(owner, key),
     recover: (key: number) => {

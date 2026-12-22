@@ -301,6 +301,11 @@ fn library_item(provider: &NSItemProvider) -> Selection {
             if video {
                 inspect(Arc::new(file))
             } else {
+                if file.path.metadata().map_err(error)?.len()
+                    > nsh_platform_ios::file_budget::CAPACITY as u64
+                {
+                    return Err(error("Not enough photo memory").with_code("memory"));
+                }
                 photo(std::fs::read(file.path).map_err(error)?, &name)
             }
         });
@@ -367,7 +372,7 @@ fn photo(bytes: Vec<u8>, name: &str) -> Result<Loaded, JsError> {
     Ok(Loaded {
         metadata: json!({"name": file.name}),
         source: Source::Photo(MediaBlob {
-            data: file.data,
+            data: super::retain_media(file.data)?,
             mime: file.mime,
         }),
     })
@@ -521,7 +526,9 @@ pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<MediaBlob
         }
         Ok(())
     })?;
-    exported_video(&file.path)
+    let mut movie = exported_video(&file.path)?;
+    movie.data = super::retain_media(movie.data)?;
+    Ok(movie)
 }
 
 pub(super) async fn share(file: Arc<StagedFile>) -> Result<(), JsError> {

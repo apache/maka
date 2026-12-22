@@ -71,6 +71,8 @@ function status(item: DraftAttachment): string {
     }
   }
   switch (item.reason) {
+    case 'memory':
+      return tr('Not enough attachment memory. Try fewer or smaller files.');
     case 'too_large':
       return tr('{name} exceeds 16 MiB', { name: item.info.name });
     case 'unconfirmed':

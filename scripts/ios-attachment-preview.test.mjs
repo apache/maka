@@ -493,9 +493,59 @@ test('pasted files share attachment review, batch limits and upload', async (t) 
     { id: image.name, name: image.name, mimeType: image.type, bytes: image.size },
     { id: pdf.name, name: pdf.name, mimeType: pdf.type, bytes: pdf.size },
   ]);
-  target.paste({ ...text, files: [image, pdf, image] });
-  assert.equal(showToast.mock.calls[1].arguments[0], 'Remaining attachment slots: {count}');
+  const files = Array.from({ length: 5 }, (_, i) => new File(['text'], i + '.txt'));
+  target.paste({ ...text, files });
+  assert.equal(target.review().entries.length, files.length);
+  target.review().confirm();
+  target.enter({ mimeTypes: files.map((file) => file.type) });
+  assert.equal(target.hovering(), true);
+  target.receive({ files: files.map((file) => ({ file, name: file.name, status: 'read' })) });
+  target.review().confirm();
+  await Promise.all(upload.mock.calls.map((call) => call.result));
+  assert.deepEqual(
+    snapshot().map(({ name }) => name),
+    [image, pdf, ...files, ...files].map((file) => file.name),
+  );
+  assert.equal(composer.canPick(), true);
+  assert.equal(showToast.mock.callCount(), 1);
+  const large = new File([new Uint8Array(16 * 1024 ** 2)], 'large.pdf');
+  target.paste({ ...text, files: [large, large, large, large] });
   assert.equal(target.review(), null);
+  assert.match(showToast.mock.calls[1].arguments[0], /memory/);
+  assert.equal(snapshot().length, 12);
+  for (const item of composer.items()) composer.remove(item.key);
+});
+
+test('file and photo picks append every item beyond four in selection order', async () => {
+  const files = Array.from(
+    { length: 6 },
+    (_, i) => new File(['img'], i + '.jpg', { type: 'image/jpeg' }),
+  );
+  const { composer, snapshot } = attachmentDraft({
+    pickFiles: async ({ limit }) =>
+      files
+        .slice(0, limit)
+        .map((file) => ({ file, name: file.name, type: file.type, size: file.size })),
+    pickMedia: async (_, limit) =>
+      files.slice(0, limit).map((file) => ({
+        video: false,
+        name: file.name,
+        load: async () => ({ name: file.name }),
+        encode: async () => file,
+        dispose() {},
+      })),
+    upload: async (_, __, sessionId, id, name) => ({
+      kind: 'uploaded',
+      attachment: { sessionId, id, name, mimeType: 'image/jpeg', bytes: 3 },
+    }),
+  });
+  await composer.pick('files');
+  await composer.pick('photos');
+  await setImmediate();
+  assert.deepEqual(
+    snapshot().map(({ name }) => name),
+    [...files, ...files].map((file) => file.name),
+  );
   for (const item of composer.items()) composer.remove(item.key);
 });
 
@@ -537,6 +587,40 @@ test('Markup adds a separate copy to the opening draft only after save', async (
       ['original', 'image/png'],
       ['edited', 'image/jpeg'],
     ],
+  );
+  for (const item of composer.items()) composer.remove(item.key);
+});
+
+test('Markup checks resident bytes at save and frees space when an image is removed', async (t) => {
+  const upload = t.mock.fn(async (_, __, sessionId, id, name) => ({
+    kind: 'uploaded',
+    attachment: { sessionId, id, name, mimeType: 'image/jpeg', bytes: sizes.get(name) },
+  }));
+  const { composer, snapshot } = attachmentDraft({ upload });
+  const owner = { rootId: 'host', sessionId: 'chat', generation: 1 };
+  const sizes = new Map();
+  const add = (blob) => {
+    sizes.set(blob.name, blob.size);
+    return composer.addDraftImage({ ...owner, blob, name: blob.name });
+  };
+  const full = new File([new Uint8Array(16 * 1024 ** 2)], 'original.jpg', { type: 'image/jpeg' });
+  const copy = new File(['edited'], 'Markup.jpg', { type: 'image/jpeg' });
+  for (let i = 0; i < 3; i++) assert.equal(add(full), true);
+  const preview = quickLookPreview(t, () => add);
+  const editing = preview.quickLook('blob:report');
+  assert.equal(add(full), true);
+  preview.pending.resolve(copy);
+  await editing;
+  assert.equal(preview.action(), 'previewFailed');
+  assert.equal(upload.mock.callCount(), 4);
+  assert.equal(snapshot().length, 4);
+  composer.remove(composer.items()[0].key);
+  assert.equal(add(copy), true);
+  assert.equal(add(copy), true);
+  await Promise.all(upload.mock.calls.map((call) => call.result));
+  assert.deepEqual(
+    snapshot().map((item) => item.name),
+    [full.name, full.name, full.name, copy.name, copy.name],
   );
   for (const item of composer.items()) composer.remove(item.key);
 });
