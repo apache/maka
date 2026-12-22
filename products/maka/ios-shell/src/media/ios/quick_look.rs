@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{error, file_url, presenter};
+use super::{error, file_url, root_presenter};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
 use nsh_core::element::JsError;
@@ -145,11 +145,11 @@ impl Presentation {
 
 fn present(
     mtm: MainThreadMarker,
+    top: &UIViewController,
     path: &Path,
     closed: oneshot::Sender<()>,
     shown: oneshot::Sender<()>,
 ) -> Result<MainThreadBound<Presentation>, JsError> {
-    let top = presenter(mtm)?;
     let url = file_url(path);
     let class = class!(QLPreviewController);
     // SAFETY: NSURL conforms to QLPreviewItem; this class is a UIViewController subclass.
@@ -189,25 +189,88 @@ fn present(
     ))
 }
 
+enum Start {
+    Presented(MainThreadBound<Presentation>),
+    Waiting {
+        transition: oneshot::Receiver<()>,
+        closed: oneshot::Sender<()>,
+        shown: oneshot::Sender<()>,
+    },
+    Cancelled,
+}
+
+fn start(
+    mtm: MainThreadMarker,
+    path: &Path,
+    closed: oneshot::Sender<()>,
+    shown: oneshot::Sender<()>,
+) -> Result<Start, JsError> {
+    let mut top = root_presenter(mtm)?;
+    while let Some(next) = top.presentedViewController() {
+        top = next;
+        if top.isBeingDismissed() || top.isBeingPresented() {
+            break;
+        }
+    }
+    if top.isBeingDismissed() || top.isBeingPresented() {
+        let coordinator = top
+            .transitionCoordinator()
+            .ok_or_else(|| error("Presentation in transition"))?;
+        let (done, transition) = oneshot::channel();
+        let done = Cell::new(Some(done));
+        let completion = RcBlock::new(
+            move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
+                if let Some(done) = done.take() {
+                    let _ = done.send(());
+                }
+            },
+        );
+        if !coordinator.animateAlongsideTransition_completion(None, Some(&completion)) {
+            return Err(error("Could not observe presentation transition"));
+        }
+        return Ok(Start::Waiting {
+            transition,
+            closed,
+            shown,
+        });
+    }
+    present(mtm, &top, path, closed, shown).map(Start::Presented)
+}
+
 pub(in crate::media) async fn show(path: &Path, cancel: CancellationToken) -> Result<(), JsError> {
-    let (tx, rx) = oneshot::channel();
-    let (shown, presented) = oneshot::channel();
-    let (closed, mut dismissed) = oneshot::channel();
-    let path = path.to_owned();
-    let pending = cancel.clone();
-    DispatchQueue::main().exec_async(move || {
-        if tx.is_closed() {
-            return;
+    let (mut shown, presented) = oneshot::channel();
+    let (mut closed, mut dismissed) = oneshot::channel();
+    let presentation = loop {
+        let (tx, rx) = oneshot::channel();
+        let path = path.to_owned();
+        let pending = cancel.clone();
+        DispatchQueue::main().exec_async(move || {
+            if tx.is_closed() {
+                return;
+            }
+            if pending.is_cancelled() {
+                let _ = tx.send(Ok(Start::Cancelled));
+            } else {
+                let mtm = MainThreadMarker::new().expect("main queue");
+                let _ = tx.send(start(mtm, &path, closed, shown));
+            }
+        });
+        match rx.await.map_err(error)?? {
+            Start::Cancelled => return Ok(()),
+            Start::Presented(presentation) => break presentation,
+            Start::Waiting {
+                transition,
+                closed: next_closed,
+                shown: next_shown,
+            } => {
+                match cancel.run_until_cancelled(transition).await {
+                    Some(result) => result.map_err(error)?,
+                    None => return Ok(()),
+                }
+                closed = next_closed;
+                shown = next_shown;
+            }
         }
-        if pending.is_cancelled() {
-            let _ = tx.send(Ok(None));
-        } else {
-            let mtm = MainThreadMarker::new().expect("main queue");
-            let _ = tx.send(present(mtm, &path, closed, shown).map(Some));
-        }
-    });
-    let Some(presentation) = rx.await.map_err(error)?? else {
-        return Ok(());
     };
     // Even on cancellation, wait for UIKit to accept dismissal before releasing the file.
     presented
