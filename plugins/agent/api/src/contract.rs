@@ -2072,6 +2072,8 @@ pub struct RoomStateView {
     pub topic: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_avatar_id: Option<String>,
     pub members: Vec<maka_agent_facts::room::RoomMember>,
     pub pinned: Vec<RoomMessage>,
 }
@@ -2082,6 +2084,7 @@ impl From<maka_agent_facts::room::RoomState> for RoomStateView {
             session_id: state.session_id,
             topic: state.topic,
             owner_display_name: state.owner_display_name,
+            owner_avatar_id: state.owner_avatar_id,
             members: state.members,
             pinned: state.pinned.into_iter().map(RoomMessage::from).collect(),
         }
@@ -2181,6 +2184,44 @@ pub enum RoomManageAction {
         session_id: String,
         display_name: String,
     },
+    SetMemberAvatar {
+        target: RoomAvatarTarget,
+        #[schemars(length(min = 1))]
+        data_base64: String,
+    },
+    ClearMemberAvatar {
+        target: RoomAvatarTarget,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AgentRoomAvatarTarget")]
+pub enum RoomAvatarTarget {
+    Owner,
+    Member {
+        #[schemars(length(min = 1))]
+        session_id: String,
+    },
+    RemoteMember {
+        #[schemars(length(min = 1))]
+        root_id: String,
+        #[schemars(length(min = 1))]
+        session_id: String,
+    },
+    GuestHuman {
+        #[schemars(length(min = 1))]
+        membership_id: String,
+    },
+    GuestAgent {
+        #[schemars(length(min = 1))]
+        membership_id: String,
+    },
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -2235,6 +2276,11 @@ pub enum RoomManageResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         display_name: Option<String>,
         title: String,
+    },
+    MemberAvatarUpdated {
+        target: RoomAvatarTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        avatar_id: Option<String>,
     },
 }
 
@@ -2467,6 +2513,10 @@ pub enum AttachmentImageSource {
         #[schemars(length(min = 1))]
         message_id: String,
         attachment_index: u32,
+    },
+    RoomAvatar {
+        #[schemars(length(min = 1))]
+        avatar_id: String,
     },
     Uploaded {
         #[schemars(length(min = 1))]

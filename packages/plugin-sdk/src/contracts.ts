@@ -2266,6 +2266,21 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'room_avatar',
+                      },
+                      avatarId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'avatarId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'uploaded',
                       },
                       id: {
@@ -2490,6 +2505,21 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'messageId', 'attachmentIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_avatar',
+                      },
+                      avatarId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'avatarId'],
                   },
                   {
                     type: 'object',
@@ -21844,6 +21874,9 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                   },
+                  avatarId: {
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
@@ -33176,6 +33209,9 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                   },
+                  avatarId: {
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
                 required: ['sessionId', 'title', 'workspacePath', 'activity'],
@@ -42233,6 +42269,21 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'room_avatar',
+                      },
+                      avatarId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'avatarId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'uploaded',
                       },
                       id: {
@@ -44763,6 +44814,21 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'room_avatar',
+                      },
+                      avatarId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'avatarId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'uploaded',
                       },
                       id: {
@@ -45165,6 +45231,21 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'messageId', 'attachmentIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_avatar',
+                      },
+                      avatarId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'avatarId'],
                   },
                   {
                     type: 'object',
@@ -45599,6 +45680,21 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'messageId', 'attachmentIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'room_avatar',
+                      },
+                      avatarId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'avatarId'],
                   },
                   {
                     type: 'object',
@@ -52293,6 +52389,117 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'displayName'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'set_member_avatar',
+                      },
+                      target: {
+                        $ref: '#/$defs/AgentRoomAvatarTarget',
+                      },
+                      dataBase64: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'target', 'dataBase64'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'clear_member_avatar',
+                      },
+                      target: {
+                        $ref: '#/$defs/AgentRoomAvatarTarget',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'target'],
+                  },
+                ],
+              },
+              AgentRoomAvatarTarget: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'owner',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'member',
+                      },
+                      sessionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote_member',
+                      },
+                      rootId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      sessionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'guest_human',
+                      },
+                      membershipId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'guest_agent',
+                      },
+                      membershipId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
                 ],
               },
             },
@@ -52442,6 +52649,23 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['kind', 'sessionId', 'title'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'member_avatar_updated',
+                  },
+                  target: {
+                    $ref: '#/$defs/AgentRoomAvatarTarget',
+                  },
+                  avatarId: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'target'],
               },
             ],
             $defs: {
@@ -53004,6 +53228,85 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'reason'],
+                  },
+                ],
+              },
+              AgentRoomAvatarTarget: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'owner',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'member',
+                      },
+                      sessionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote_member',
+                      },
+                      rootId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      sessionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'guest_human',
+                      },
+                      membershipId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'guest_agent',
+                      },
+                      membershipId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
                   },
                 ],
               },
@@ -54039,6 +54342,9 @@ export const contracts: {
               ownerDisplayName: {
                 type: ['string', 'null'],
               },
+              ownerAvatarId: {
+                type: ['string', 'null'],
+              },
               members: {
                 type: 'array',
                 items: {
@@ -54103,6 +54409,9 @@ export const contracts: {
                     type: ['integer', 'null'],
                     format: 'uint64',
                     minimum: 0,
+                  },
+                  avatarId: {
+                    type: ['string', 'null'],
                   },
                 },
                 additionalProperties: false,
@@ -64491,6 +64800,23 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'title'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'member_avatar_updated',
+                      },
+                      target: {
+                        $ref: '#/$defs/AgentRoomAvatarTarget',
+                      },
+                      avatarId: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'target'],
+                  },
                 ],
               },
               AgentRoomMessage: {
@@ -65048,6 +65374,85 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'sessionId', 'reason'],
+                  },
+                ],
+              },
+              AgentRoomAvatarTarget: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'owner',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'member',
+                      },
+                      sessionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remote_member',
+                      },
+                      rootId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      sessionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'rootId', 'sessionId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'guest_human',
+                      },
+                      membershipId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'guest_agent',
+                      },
+                      membershipId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
                   },
                 ],
               },
@@ -67266,6 +67671,9 @@ export const contracts: {
                     type: ['integer', 'null'],
                     format: 'uint64',
                     minimum: 0,
+                  },
+                  avatarId: {
+                    type: ['string', 'null'],
                   },
                 },
                 additionalProperties: false,

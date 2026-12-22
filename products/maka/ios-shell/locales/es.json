@@ -992,5 +992,8 @@
   "Guest agent": "Agente invitado",
   "Guest": "Invitado",
   "Direct": "Directa",
-  "Relay": "Relé"
+  "Relay": "Relé",
+  "Change avatar": "Cambiar avatar",
+  "Remove avatar": "Quitar avatar",
+  "Avatar image must be 5 MiB or smaller.": "La imagen del avatar debe pesar 5 MiB o menos."
 }

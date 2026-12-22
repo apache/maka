@@ -120,6 +120,7 @@ import {
   type RoomComposerHandle,
   type RoomComposerPromptAction,
 } from './RoomComposer';
+import { RoomAvatar } from './RoomAvatar';
 import { RoomMessageRow } from './RoomMessageRow';
 import { exportMessageFromRoomMessage } from './messageExport';
 import {
@@ -151,8 +152,6 @@ import {
   roomOwnerLabel,
   qualifiedRoomSession,
   roomRootLabel,
-  roomAvatarColor,
-  roomAvatarInitial,
   roomResult,
   workspaceTailName,
   type RoomLink,
@@ -274,7 +273,11 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
 }
 
 /** Mini overlapping avatar stack for a Room row in the left sidebar. */
-function SidebarRoomGlyph(props: { members: readonly AgentRoomMember[]; pinned: boolean }) {
+function SidebarRoomGlyph(props: {
+  sessionId?: string;
+  members: readonly AgentRoomMember[];
+  pinned: boolean;
+}) {
   const active = () => props.members.filter((m) => !m.unavailable).slice(0, 3);
   return (
     <If
@@ -290,22 +293,17 @@ function SidebarRoomGlyph(props: { members: readonly AgentRoomMember[]; pinned: 
       <View style={{ flexDirection: 'row', alignItems: 'center', minWidth: 16 }}>
         <Each of={active()} key={roomMemberId}>
           {(member, idx) => (
-            <View
-              style={{
-                marginLeft: idx() === 0 ? 0 : -5,
-                width: 14,
-                height: 14,
-                borderRadius: 7,
-                backgroundColor: roomAvatarColor(roomMemberId(member())),
-                borderWidth: lineWidth(),
-                borderColor: C.chrome,
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              <Text style={{ fontSize: 8, fontWeight: fontWeights.semibold, color: '#FFFFFF' }}>
-                {roomAvatarInitial(member().title)}
-              </Text>
+            <View style={{ marginLeft: idx() === 0 ? 0 : -5 }}>
+              <RoomAvatar
+                id={() => roomMemberId(member())}
+                name={() => member().title}
+                size={14}
+                fontSize={8}
+                borderWidth={lineWidth()}
+                borderColor={C.chrome}
+                sessionId={props.sessionId}
+                avatarId={() => member().avatarId}
+              />
             </View>
           )}
         </Each>
@@ -982,6 +980,7 @@ export function createRoomWorkspace(options: {
                           when={'membershipId' in session()}
                           else={
                             <SidebarRoomGlyph
+                              sessionId={session().id}
                               members={roomMembersMap().get(session().id) ?? []}
                               pinned={session().pinned}
                             />
@@ -1531,6 +1530,7 @@ export function RoomTimeline(props: {
   const messages = signal<AgentRoomMessage[]>([]);
   const topic = signal('');
   const ownerDisplayName = signal<string | undefined>(undefined);
+  const ownerAvatarId = signal<string | undefined>(undefined);
   const members = signal<AgentRoomMember[]>([]);
   const membersById = computed(() => new Map(members().map((m) => [roomMemberId(m), m])));
   const name = (id: string) => {
@@ -1758,6 +1758,29 @@ export function RoomTimeline(props: {
   };
 
   const map = () => new Map(messages().map((message) => [message.id, message]));
+  const historicalAvatars = signal<Map<string, string>>(new Map());
+  const rememberHistoricalAvatars = (list: readonly AgentRoomMember[] | undefined) => {
+    if (!list || list.length === 0) return;
+    let next: Map<string, string> | null = null;
+    const current = historicalAvatars();
+    for (const member of list) {
+      if (!member.avatarId) continue;
+      const key = roomMemberId(member);
+      if (current.get(key) === member.avatarId) continue;
+      if (!next) next = new Map(current);
+      next.set(key, member.avatarId);
+    }
+    if (next) historicalAvatars.set(next);
+  };
+  const avatarId = (id: string): string | undefined => {
+    if (id === 'human') {
+      return ownerAvatarId() ?? membersById().get('human')?.avatarId ?? undefined;
+    }
+    const member = membersById().get(id);
+    if (member) return member.avatarId ?? undefined;
+    return historicalAvatars().get(id) ?? undefined;
+  };
+
   const waitingMembers = () =>
     members().filter(
       (m) => !m.unavailable && (m.activity === 'waiting' || (m.pendingInteractions ?? 0) > 0),
@@ -1778,6 +1801,7 @@ export function RoomTimeline(props: {
     batch(() => {
       topic.set(state.topic);
       ownerDisplayName.set(state.ownerDisplayName ?? undefined);
+      ownerAvatarId.set(state.ownerAvatarId ?? undefined);
       members.set(state.members);
       pinnedMessages.set(state.pinned);
     });
@@ -1803,8 +1827,9 @@ export function RoomTimeline(props: {
     markLive = false,
   ) => {
     if (!alive) return;
-    if (!guest && page.participants && page.participants.length > 0) {
-      props.rememberParticipants?.(page.participants);
+    if (page.participants && page.participants.length > 0) {
+      rememberHistoricalAvatars(page.participants);
+      if (!guest) props.rememberParticipants?.(page.participants);
     }
     if (markLive) {
       const existingIds = new Set(messages().map((m) => m.id));
@@ -2011,7 +2036,10 @@ export function RoomTimeline(props: {
     for (let i = 0; i < maxPages && alive; i++) {
       const page = await read(position);
       if (!alive) return false;
-      if (!guest && page.participants?.length) props.rememberParticipants?.(page.participants);
+      if (page.participants?.length) {
+        rememberHistoricalAvatars(page.participants);
+        if (!guest) props.rememberParticipants?.(page.participants);
+      }
       for (const item of page.items) updated.set(item.id, item);
       const pageLast = page.items.at(-1);
       if (!pageLast || !page.after || pageLast.sequence >= stopSeq) break;
@@ -2628,6 +2656,7 @@ export function RoomTimeline(props: {
 
             <If when={ready() && messages().length === 0 && visibleSending() === null}>
               <RoomEmptySeating
+                sessionId={props.sessionId}
                 members={members}
                 name={name}
                 onOpenAgent={openAgent}
@@ -2656,6 +2685,7 @@ export function RoomTimeline(props: {
                   <RoomMessageRow
                     guest={guest}
                     sessionId={props.sessionId}
+                    avatarId={avatarId}
                     roomTitle={props.title}
                     multiSelect={batchExport.selection}
                     through={throughSignal}
@@ -2726,6 +2756,7 @@ export function RoomTimeline(props: {
                     guest={guest}
                     sending
                     sessionId={props.sessionId}
+                    avatarId={avatarId}
                     through={throughSignal}
                     message={outgoing}
                     isFirst={() => messages().length === 0}
@@ -2775,7 +2806,11 @@ export function RoomTimeline(props: {
               </Button>
             </If>
 
-            <RoomWorkingFooter members={members} onOpenAgent={openAgent} />
+            <RoomWorkingFooter
+              sessionId={props.sessionId}
+              members={members}
+              onOpenAgent={openAgent}
+            />
           </View>
         </Scroll>
 
@@ -2825,6 +2860,7 @@ export function RoomTimeline(props: {
       <RoomComposer
         guest={guest}
         sessionId={props.sessionId}
+        avatarId={avatarId}
         workspacePath={props.workspacePath}
         activeStageContext={props.activeStageContext}
         members={members}
@@ -2896,6 +2932,7 @@ export function RoomTimeline(props: {
           directory={props.directory}
           ownerDisplayName={ownerDisplayName}
           name={name}
+          ownerAvatarId={ownerAvatarId}
           members={members}
           searchSessions={props.searchSessions}
           onOpenAgent={openAgent}

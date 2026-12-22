@@ -20,6 +20,22 @@
 use crate::{durable::ExecutionIdentity, input::MessageInput};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const ROOM_AVATAR_ID_PREFIX: &str = "room_avatar_";
+
+pub fn is_valid_room_avatar_id(id: &str) -> bool {
+    id.strip_prefix(ROOM_AVATAR_ID_PREFIX).is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+pub fn room_avatar_id(encoded_bytes: &[u8]) -> String {
+    format!(
+        "{ROOM_AVATAR_ID_PREFIX}{}",
+        hex::encode(Sha256::digest(encoded_bytes))
+    )
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
@@ -294,6 +310,8 @@ pub struct RoomMember {
     pub unavailable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_id: Option<String>,
 }
 
 impl RoomMember {
@@ -312,6 +330,7 @@ impl RoomMember {
             pending_interactions: 0,
             archived: false,
             unavailable: false,
+            avatar_id: None,
         }
     }
 
@@ -320,6 +339,11 @@ impl RoomMember {
             let trimmed = name.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         });
+        self
+    }
+
+    pub fn with_avatar_id(mut self, avatar_id: Option<String>) -> Self {
+        self.avatar_id = avatar_id.filter(|id| is_valid_room_avatar_id(id));
         self
     }
 }
@@ -402,6 +426,8 @@ pub struct RoomState {
     pub topic: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_avatar_id: Option<String>,
     pub members: Vec<RoomMember>,
     pub pinned: Vec<RoomMessage>,
 }

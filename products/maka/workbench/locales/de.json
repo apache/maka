@@ -4956,5 +4956,8 @@
   "Workspace tools come from the remote device, but external agents run without Maka system sandboxing and may access your local files, commands, and network with your OS user permissions. Only share with people you fully trust.": "Arbeitsbereich-Werkzeuge kommen vom entfernten Gerät, aber externe Agenten laufen ohne Maka-System-Sandbox und können mit deinen OS-Benutzerrechten auf lokale Dateien, Befehle und das Netzwerk zugreifen. Nur mit Personen teilen, denen du voll vertraust.",
   "Share link unavailable": "Freigabelink nicht verfügbar",
   "Your share was created, but the one-time link could not be delivered. Reissue a link to generate a fresh one.": "Deine Freigabe wurde erstellt, aber der einmalige Link konnte nicht zugestellt werden. Stelle einen neuen Link aus.",
-  "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "Der vorherige Link wurde ersetzt, aber der neue einmalige Link konnte nicht zugestellt werden. Stelle einen neuen Link aus."
+  "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "Der vorherige Link wurde ersetzt, aber der neue einmalige Link konnte nicht zugestellt werden. Stelle einen neuen Link aus.",
+  "Remove avatar": "Avatar entfernen",
+  "Room owner": "Raumbesitzer",
+  "Avatar image must be 5 MiB or smaller.": "Das Avatar-Bild darf höchstens 5 MiB groß sein."
 }

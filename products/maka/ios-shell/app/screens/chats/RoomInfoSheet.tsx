@@ -44,7 +44,12 @@ import {
 
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, BannerNotice, GroupRow, InsetGroup } from '../../ui';
+import { ActionButton, BannerNotice, GroupRow, Icon, InsetGroup } from '../../ui';
+import {
+  pickRoomAvatarBase64,
+  roomAvatarTargetForMember,
+  type RoomAvatarTarget,
+} from '../../state/roomAvatar';
 import { guestLabel, memberName, RoomAvatar } from './RoomMessage';
 import { ConversationSheet } from './ChatSheet';
 
@@ -85,9 +90,11 @@ export function RoomInfoSheet(props: {
       : [];
   const creating = signal(false);
   const renaming = signal(false);
+  const updatingAvatar = signal(false);
   const issue = signal('');
   const invitations = settingsWork(rootId);
-  const busy = () => creating() || renaming() || ctrl.roomBusy() || invitations.busy();
+  const busy = () =>
+    creating() || renaming() || updatingAvatar() || ctrl.roomBusy() || invitations.busy();
   const disabled = () => busy() || generation() == null || session().archived;
   const ownerDisplayName = () => state()?.ownerDisplayName?.trim() || undefined;
   const members = () => state()?.members ?? [];
@@ -109,6 +116,31 @@ export function RoomInfoSheet(props: {
   });
   const report = (cause: unknown) =>
     issue.set(cause instanceof Error ? cause.message : String(cause));
+  const uploadAvatar = async (target: RoomAvatarTarget) => {
+    const connection = generation();
+    if (disabled()) return;
+    issue.set('');
+    const dataBase64 = await pickRoomAvatarBase64();
+    if (!dataBase64 || connection !== generation()) return;
+    updatingAvatar.set(true);
+    try {
+      await ctrl.changeRoom({ kind: 'set_member_avatar', target, dataBase64 });
+    } finally {
+      updatingAvatar.set(false);
+    }
+  };
+  const clearAvatar = async (target: RoomAvatarTarget) => {
+    const connection = generation();
+    if (disabled()) return;
+    issue.set('');
+    updatingAvatar.set(true);
+    try {
+      if (connection !== generation()) return;
+      await ctrl.changeRoom({ kind: 'clear_member_avatar', target });
+    } finally {
+      updatingAvatar.set(false);
+    }
+  };
   const editTopic = async () => {
     const initial = state()?.topic;
     const connection = generation();
@@ -327,20 +359,55 @@ export function RoomInfoSheet(props: {
                 <GroupRow
                   variant="glass"
                   accessible={false}
-                  leading={<RoomAvatar id="human" name={ownerDisplayName() || tr('You')} />}
+                  leading={
+                    <RoomAvatar
+                      id="human"
+                      name={ownerDisplayName() || tr('You')}
+                      rootId={rootId}
+                      sessionId={session().id}
+                      avatarId={room().ownerAvatarId}
+                    />
+                  }
                   title={ownerDisplayName() || tr('You')}
-                  subtitle={ownerDisplayName() ? tr('You') : undefined}
+                  subtitle={ownerDisplayName() ? tr('You') : tr('Room owner')}
                   divider
                   trailing={
-                    <ActionButton
-                      title={tr('Rename')}
-                      accessibilityLabel={`${tr('Rename')} · ${ownerDisplayName() || tr('You')}`}
-                      compact
-                      minHeight={44}
-                      variant="glassQuiet"
+                    <MenuButton
+                      accessibilityLabel={tr('More') + ' · ' + (ownerDisplayName() || tr('You'))}
                       disabled={disabled()}
-                      onPress={() => void renameOwner().catch(report)}
-                    />
+                      items={[
+                        { id: 'rename', label: tr('Rename'), icon: 'pencil' },
+                        { id: 'avatar', label: tr('Change avatar'), icon: 'camera' },
+                        ...(room().ownerAvatarId
+                          ? [
+                              {
+                                id: 'clear_avatar',
+                                label: tr('Remove avatar'),
+                                icon: 'trash',
+                                destructive: true,
+                              },
+                            ]
+                          : []),
+                      ]}
+                      onSelect={({ id }) => {
+                        if (id === 'rename') void renameOwner().catch(report);
+                        else if (id === 'avatar')
+                          void uploadAvatar({ kind: 'owner' }).catch(report);
+                        else if (id === 'clear_avatar')
+                          void clearAvatar({ kind: 'owner' }).catch(report);
+                      }}
+                    >
+                      <View
+                        style={{
+                          minWidth: 44,
+                          minHeight: 44,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Icon name="more" size={18} color={token('glass-muted')} />
+                      </View>
+                    </MenuButton>
                   }
                 />
                 <Each of={members()} key={roomMemberId}>
@@ -348,23 +415,83 @@ export function RoomInfoSheet(props: {
                     const label = () => memberName(member(), membersById());
                     const canRename = () => !member().unavailable;
                     const canRemove = () => removable(member());
+                    const target = () => roomAvatarTargetForMember(member(), { guest: false });
+                    const agentActions = () => [
+                      ...(canRename()
+                        ? [{ id: 'rename', label: tr('Rename'), icon: 'pencil' }]
+                        : []),
+                      { id: 'avatar', label: tr('Change avatar'), icon: 'camera' },
+                      ...(member().avatarId
+                        ? [
+                            {
+                              id: 'clear_avatar',
+                              label: tr('Remove avatar'),
+                              icon: 'trash',
+                              destructive: true,
+                            },
+                          ]
+                        : []),
+                      ...(canRemove()
+                        ? [
+                            {
+                              id: 'remove',
+                              label: tr('Remove'),
+                              icon: 'minus.circle',
+                              destructive: true,
+                            },
+                          ]
+                        : []),
+                    ];
                     return (
                       <GroupRow
                         variant="glass"
-                        accessible={!canRemove() && !canRename()}
-                        leading={<RoomAvatar id={roomMemberId(member())} name={label()} />}
+                        accessible={!canRemove() && !canRename() && target() === null}
+                        leading={
+                          <RoomAvatar
+                            id={roomMemberId(member())}
+                            name={label()}
+                            rootId={rootId}
+                            sessionId={session().id}
+                            avatarId={member().avatarId}
+                          />
+                        }
                         title={label()}
                         subtitle={[activity(member()), member().roleName]
                           .filter(Boolean)
                           .join(' · ')}
                         divider
                         trailing={
-                          !canRemove() && !canRename() ? undefined : (
+                          target() !== null ? (
+                            <MenuButton
+                              accessibilityLabel={tr('More') + ' · ' + label()}
+                              disabled={disabled()}
+                              items={agentActions()}
+                              onSelect={({ id }) => {
+                                const t = target();
+                                if (id === 'rename') void rename(member()).catch(report);
+                                else if (id === 'avatar' && t) void uploadAvatar(t).catch(report);
+                                else if (id === 'clear_avatar' && t)
+                                  void clearAvatar(t).catch(report);
+                                else if (id === 'remove') void remove(member()).catch(report);
+                              }}
+                            >
+                              <View
+                                style={{
+                                  minWidth: 44,
+                                  minHeight: 44,
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                }}
+                              >
+                                <Icon name="more" size={18} color={token('glass-muted')} />
+                              </View>
+                            </MenuButton>
+                          ) : !canRemove() && !canRename() ? undefined : (
                             <View style={{ flexDirection: 'row' }}>
                               <If when={canRename()}>
                                 <ActionButton
                                   title={tr('Rename')}
-                                  accessibilityLabel={`${tr('Rename')} · ${label()}`}
+                                  accessibilityLabel={tr('Rename') + ' · ' + label()}
                                   compact
                                   minHeight={44}
                                   variant="glassQuiet"
@@ -564,6 +691,28 @@ export function JoinedRoomInfoSheet(props: {
       state.refetch();
       void refreshJoinedRooms(rootId);
     });
+  const uploadAvatar = (member: RoomMember) =>
+    work.run(async () => {
+      const target = roomAvatarTargetForMember(member, { guest: true, membershipId });
+      if (!target) return;
+      const dataBase64 = await pickRoomAvatarBase64();
+      if (!dataBase64 || !work.canWrite()) return;
+      await rpc.mutate('agent', 'roomManage', {
+        sessionId,
+        action: { kind: 'set_member_avatar', target, dataBase64 },
+      });
+      state.refetch();
+    });
+  const clearAvatar = (member: RoomMember) =>
+    work.run(async () => {
+      const target = roomAvatarTargetForMember(member, { guest: true, membershipId });
+      if (!target || !work.canWrite()) return;
+      await rpc.mutate('agent', 'roomManage', {
+        sessionId,
+        action: { kind: 'clear_member_avatar', target },
+      });
+      state.refetch();
+    });
   const leave = () =>
     work.run(async () => {
       const { action } = await AlertDialog.show({
@@ -615,27 +764,62 @@ export function JoinedRoomInfoSheet(props: {
                     member().sessionId === 'human'
                       ? roomOwnerLabel(member().title, hostName)
                       : label();
-                  const canRename = () => guestMember(member().sessionId)?.[2] === membershipId;
+                  const canEditOwn = () =>
+                    roomAvatarTargetForMember(member(), { guest: true, membershipId }) !== null;
+                  const ownActions = () => [
+                    { id: 'rename', label: tr('Rename'), icon: 'pencil' },
+                    { id: 'avatar', label: tr('Change avatar'), icon: 'camera' },
+                    ...(member().avatarId
+                      ? [
+                          {
+                            id: 'clear_avatar',
+                            label: tr('Remove avatar'),
+                            icon: 'trash',
+                            destructive: true,
+                          },
+                        ]
+                      : []),
+                  ];
                   return (
                     <GroupRow
-                      accessible={!canRename()}
-                      leading={<RoomAvatar id={roomMemberId(member())} name={displayTitle()} />}
+                      accessible={!canEditOwn()}
+                      leading={
+                        <RoomAvatar
+                          id={roomMemberId(member())}
+                          name={displayTitle()}
+                          rootId={rootId}
+                          sessionId={sessionId}
+                          avatarId={member().avatarId}
+                        />
+                      }
                       title={displayTitle()}
                       subtitle={
                         guestLabel(member().sessionId) ??
                         (member().sessionId === 'human' ? tr('Room owner') : tr('Agent'))
                       }
                       trailing={
-                        !canRename() ? undefined : (
-                          <ActionButton
-                            title={tr('Rename')}
-                            accessibilityLabel={`${tr('Rename')} · ${label()}`}
-                            compact
-                            minHeight={44}
-                            variant="glassQuiet"
+                        !canEditOwn() ? undefined : (
+                          <MenuButton
+                            accessibilityLabel={tr('More') + ' · ' + label()}
                             disabled={work.busy() || generation() === undefined}
-                            onPress={() => void rename(member())}
-                          />
+                            items={ownActions()}
+                            onSelect={({ id }) => {
+                              if (id === 'rename') void rename(member());
+                              else if (id === 'avatar') void uploadAvatar(member());
+                              else if (id === 'clear_avatar') void clearAvatar(member());
+                            }}
+                          >
+                            <View
+                              style={{
+                                minWidth: 44,
+                                minHeight: 44,
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                              }}
+                            >
+                              <Icon name="more" size={18} color={token('glass-muted')} />
+                            </View>
+                          </MenuButton>
                         )
                       }
                       divider={index() + 1 < room().members.length}

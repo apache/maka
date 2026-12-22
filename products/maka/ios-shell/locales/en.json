@@ -992,5 +992,8 @@
   "Guest agent": "Guest agent",
   "Guest": "Guest",
   "Direct": "Direct",
-  "Relay": "Relay"
+  "Relay": "Relay",
+  "Change avatar": "Change avatar",
+  "Remove avatar": "Remove avatar",
+  "Avatar image must be 5 MiB or smaller.": "Avatar image must be 5 MiB or smaller."
 }

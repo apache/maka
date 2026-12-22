@@ -82,6 +82,12 @@ pub trait RoomNetwork: std::marker::Send + Sync {
         message: &'a str,
         file: &'a str,
     ) -> BoxFuture<'a, Result<(String, Vec<u8>), String>>;
+    fn set_avatar<'a>(
+        &'a self,
+        id: &'a str,
+        agent: bool,
+        bytes: Option<Vec<u8>>,
+    ) -> BoxFuture<'a, Result<Option<String>, String>>;
     fn join<'a>(
         &'a self,
         uri: &'a str,
@@ -190,6 +196,52 @@ impl RoomReceiver {
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| format!("Room post rejected: {result}"))
+    }
+
+    pub async fn set_guest_avatar(
+        &self,
+        peer: &str,
+        id: &str,
+        agent: bool,
+        raw_bytes: Option<Vec<u8>>,
+    ) -> Result<Option<String>, String> {
+        let owner = self.owner()?;
+        let rooms = owner.rooms()?;
+        let membership = rooms
+            .membership(peer, id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let room_session = membership.room.clone();
+        let (avatar_id, prepared) = match raw_bytes {
+            Some(raw) => {
+                let run_owner = owner.run_owner();
+                let created_at: u64 = now().try_into().map_err(|_| "invalid clock")?;
+                let (avatar_id, prepared) = tokio::task::spawn_blocking(move || {
+                    let normalized = super::room_avatar::normalize_room_avatar(&raw)?;
+                    super::room_avatar::prepare_avatar_upload(
+                        run_owner,
+                        room_session,
+                        normalized,
+                        created_at,
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                (Some(avatar_id), Some(prepared))
+            }
+            None => (None, None),
+        };
+        let writer = owner.store.data_writer().map_err(|e| e.to_string())?;
+        writer
+            .write(rooms.set_guest_avatar_statement(
+                peer.to_owned(),
+                id.to_owned(),
+                agent,
+                avatar_id,
+                prepared,
+            ))
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn wake(
@@ -352,8 +404,8 @@ impl<'a> ProjectedMemberIndex<'a> {
     }
 }
 
-fn projected_members(members: Vec<ProjectedMember>) -> Vec<RoomMember> {
-    let index = ProjectedMemberIndex::new(&members);
+fn projected_members(members: &[ProjectedMember]) -> Vec<RoomMember> {
+    let index = ProjectedMemberIndex::new(members);
     members
         .iter()
         .map(|m| {
@@ -361,7 +413,9 @@ fn projected_members(members: Vec<ProjectedMember>) -> Vec<RoomMember> {
                 m.id.strip_prefix("guest_agent_")
                     .and_then(|id| index.owner_for_agent(id, Some(m)))
                     .map(str::to_owned);
-            RoomMember::projected(m.id.clone(), m.name.clone(), None).with_owner_name(owner_name)
+            RoomMember::projected(m.id.clone(), m.name.clone(), None)
+                .with_owner_name(owner_name)
+                .with_avatar_id(m.avatar_id.clone())
         })
         .collect()
 }
@@ -900,9 +954,39 @@ impl Owner {
                 },
             )
             .await?;
+        let mut participants = projected_members(&page.members);
+        let mut seen: std::collections::HashSet<String> =
+            participants.iter().map(|m| m.session_id.clone()).collect();
+        for member in &page.historical_members {
+            if seen.insert(member.id.clone()) {
+                let mut historical =
+                    RoomMember::projected(member.id.clone(), member.name.clone(), None)
+                        .with_owner_name(member.owner_name.clone())
+                        .with_avatar_id(member.avatar_id.clone());
+                historical.unavailable = true;
+                participants.push(historical);
+            }
+        }
+        for item in &page.items {
+            if let Some(avatar_id) = &item.author_avatar_id
+                && seen.insert(item.author.clone())
+            {
+                let mut historical = RoomMember::projected(
+                    item.author.clone(),
+                    item.author_name
+                        .clone()
+                        .unwrap_or_else(|| item.author.clone()),
+                    None,
+                )
+                .with_owner_name(item.author_owner_name.clone())
+                .with_avatar_id(Some(avatar_id.clone()));
+                historical.unavailable = true;
+                participants.push(historical);
+            }
+        }
         Ok(RoomHistoryPage {
             items: projected_messages(&binding.root, page.items, &page.members),
-            participants: projected_members(page.members),
+            participants,
             through: page.through,
             before: page.before,
             after: page.after,
@@ -916,64 +1000,157 @@ impl Owner {
         map: impl Fn(RoomManageResult) -> T + std::marker::Send + 'static,
     ) -> Result<NativeMutation<T>, String> {
         let binding = self.joined_room(&input.session_id, scope).await?;
-        let RoomManageAction::RenameGuestMember {
-            membership_id,
-            human_display_name,
-            agent_title,
-        } = input.action
-        else {
-            return Err("Only renaming your own membership is supported in a joined Room".into());
-        };
-        if membership_id != binding.id {
-            return Err("Guests can only rename their own membership".into());
-        }
-        if human_display_name.is_none() && agent_title.is_none() {
-            return Err("At least one display name must be provided".into());
-        }
-        let validated_human = human_display_name
-            .as_deref()
-            .map(|value| validate_display_name(value).map(str::to_owned))
-            .transpose()
-            .map_err(|e| e.to_string())?;
-        let validated_agent = agent_title
-            .as_deref()
-            .map(|value| validate_display_name(value).map(str::to_owned))
-            .transpose()
-            .map_err(|e| e.to_string())?;
-        let projected = self
-            .network()?
-            .request(
-                &binding.id,
-                RoomRequest::UpdateMemberName {
-                    membership_id: Some(membership_id.clone()),
-                    human_display_name: validated_human.clone(),
-                    agent_title: validated_agent.clone(),
-                },
-            )
-            .await?;
-        let human_key = format!("guest_human_{membership_id}");
-        let agent_key = format!("guest_agent_{membership_id}");
-        let resolved_human = projected
-            .members
-            .iter()
-            .find(|m| m.id == human_key)
-            .map(|m| m.name.clone())
-            .ok_or("Updated membership missing from Room projection")?;
-        let resolved_agent = projected
-            .members
-            .iter()
-            .find(|m| m.id == agent_key)
-            .map(|m| m.name.clone());
-        if validated_agent.is_some() && resolved_agent.is_none() {
-            return Err("Updated agent membership missing from Room projection".into());
-        }
-        Ok(NativeMutation::Returned(map(
-            RoomManageResult::GuestMemberRenamed {
+        match input.action {
+            RoomManageAction::RenameGuestMember {
                 membership_id,
-                human_display_name: resolved_human,
-                agent_title: resolved_agent,
-            },
-        )))
+                human_display_name,
+                agent_title,
+            } => {
+                if membership_id != binding.id {
+                    return Err("Guests can only rename their own membership".into());
+                }
+                if human_display_name.is_none() && agent_title.is_none() {
+                    return Err("At least one display name must be provided".into());
+                }
+                let validated_human = human_display_name
+                    .as_deref()
+                    .map(|value| validate_display_name(value).map(str::to_owned))
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
+                let validated_agent = agent_title
+                    .as_deref()
+                    .map(|value| validate_display_name(value).map(str::to_owned))
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
+                let projected = self
+                    .network()?
+                    .request(
+                        &binding.id,
+                        RoomRequest::UpdateMemberName {
+                            membership_id: Some(membership_id.clone()),
+                            human_display_name: validated_human.clone(),
+                            agent_title: validated_agent.clone(),
+                        },
+                    )
+                    .await?;
+                let human_key = format!("guest_human_{membership_id}");
+                let agent_key = format!("guest_agent_{membership_id}");
+                let resolved_human = projected
+                    .members
+                    .iter()
+                    .find(|m| m.id == human_key)
+                    .map(|m| m.name.clone())
+                    .ok_or("Updated membership missing from Room projection")?;
+                let resolved_agent = projected
+                    .members
+                    .iter()
+                    .find(|m| m.id == agent_key)
+                    .map(|m| m.name.clone());
+                if validated_agent.is_some() && resolved_agent.is_none() {
+                    return Err("Updated agent membership missing from Room projection".into());
+                }
+                Ok(NativeMutation::Returned(map(
+                    RoomManageResult::GuestMemberRenamed {
+                        membership_id,
+                        human_display_name: resolved_human,
+                        agent_title: resolved_agent,
+                    },
+                )))
+            }
+            RoomManageAction::SetMemberAvatar {
+                target,
+                data_base64,
+            } => {
+                if scope.identity.agent().is_some() {
+                    return Err("Only humans can update Room member avatars".into());
+                }
+                let agent = match &target {
+                    RoomAvatarTarget::GuestHuman { membership_id }
+                        if membership_id == &binding.id =>
+                    {
+                        false
+                    }
+                    RoomAvatarTarget::GuestAgent { membership_id }
+                        if membership_id == &binding.id =>
+                    {
+                        if binding.session.is_none() {
+                            return Err("This Room membership does not have a bound Agent".into());
+                        }
+                        true
+                    }
+                    _ => return Err("Guests can only update their own avatar".into()),
+                };
+                let raw = tokio::task::spawn_blocking(move || {
+                    super::room_avatar::decode_avatar_base64(&data_base64)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                let avatar_id = self
+                    .network()?
+                    .set_avatar(&binding.id, agent, Some(raw))
+                    .await?;
+                Ok(NativeMutation::Returned(map(
+                    RoomManageResult::MemberAvatarUpdated { target, avatar_id },
+                )))
+            }
+            RoomManageAction::ClearMemberAvatar { target } => {
+                if scope.identity.agent().is_some() {
+                    return Err("Only humans can update Room member avatars".into());
+                }
+                let agent = match &target {
+                    RoomAvatarTarget::GuestHuman { membership_id }
+                        if membership_id == &binding.id =>
+                    {
+                        false
+                    }
+                    RoomAvatarTarget::GuestAgent { membership_id }
+                        if membership_id == &binding.id =>
+                    {
+                        if binding.session.is_none() {
+                            return Err("This Room membership does not have a bound Agent".into());
+                        }
+                        true
+                    }
+                    _ => return Err("Guests can only update their own avatar".into()),
+                };
+                let avatar_id = self.network()?.set_avatar(&binding.id, agent, None).await?;
+                Ok(NativeMutation::Returned(map(
+                    RoomManageResult::MemberAvatarUpdated { target, avatar_id },
+                )))
+            }
+            _ => Err("Unsupported action in a joined Room".into()),
+        }
+    }
+
+    pub(crate) async fn fetch_joined_room_avatar(
+        &self,
+        session_id: &str,
+        avatar_id: &str,
+        scope: &Scope,
+    ) -> Result<(String, Arc<Vec<u8>>), String> {
+        if !maka_agent_facts::room::is_valid_room_avatar_id(avatar_id) {
+            return Err("agent_image_source_invalid".into());
+        }
+        let binding = self.joined_room(session_id, scope).await?;
+        let cache_key = format!("{}:{avatar_id}", binding.id);
+        if let Some(hit) = self.room_avatar_cache.get(&cache_key) {
+            return Ok(hit);
+        }
+        let (mime_type, bytes) = self
+            .network()?
+            .attachment(&binding.id, "", avatar_id)
+            .await?;
+        if !matches!(
+            mime_type.as_str(),
+            "image/jpeg" | "image/png" | "image/webp"
+        ) || maka_agent_facts::room::room_avatar_id(&bytes) != avatar_id
+        {
+            return Err("agent_image_source_invalid".into());
+        }
+        let shared = Arc::new(bytes);
+        self.room_avatar_cache
+            .insert(cache_key, mime_type.clone(), shared.clone());
+        Ok((mime_type, shared))
     }
 
     pub(super) async fn joined_state(
@@ -986,19 +1163,19 @@ impl Owner {
             .network()?
             .request(&binding.id, RoomRequest::State)
             .await?;
-        let owner_display_name = page
-            .members
-            .iter()
-            .find(|m| m.id == "human")
+        let owner_member = page.members.iter().find(|m| m.id == "human");
+        let owner_display_name = owner_member
             .map(|m| m.name.trim())
             .filter(|name| !name.is_empty() && *name != "Human")
             .map(str::to_owned);
+        let owner_avatar_id = owner_member.and_then(|m| m.avatar_id.clone());
         Ok(RoomStateView {
             session_id,
             topic: page.topic,
             owner_display_name,
+            owner_avatar_id,
             pinned: projected_messages(&binding.root, page.pinned, &page.members),
-            members: projected_members(page.members),
+            members: projected_members(&page.members),
         })
     }
 
@@ -1061,7 +1238,7 @@ impl Owner {
         };
         let room = RoomOverview {
             topic: page.topic,
-            members: projected_members(page.members),
+            members: projected_members(&page.members),
             pinned_message_ids: page.pinned.into_iter().map(|p| p.id).collect(),
         };
         Ok(SessionReadOutput {

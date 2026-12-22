@@ -76,6 +76,7 @@ import type { ImagePreview } from './ImageThumbnail';
 import { RichInput } from './RichInput';
 import type { ComposerEditor } from './ComposerEditor';
 import { Icon } from './Icon';
+import { RoomAvatar } from './RoomAvatar';
 import { isObservationCancelled } from './text';
 import {
   Button,
@@ -114,8 +115,6 @@ import {
   replaceInlineRoleMention,
   roomAuthorMember,
   roomMemberId,
-  roomAvatarColor,
-  roomAvatarInitial,
   roomMentionAt,
   roomResult,
   stripInlineMention,
@@ -161,6 +160,7 @@ export function RoomComposer(props: {
   streamError?(): string;
   retryStream?(): void;
   name(id: string): string;
+  avatarId?(id: string): string | undefined;
   resolveNames(ids: string[]): Promise<void>;
   message(id: string): AgentRoomMessage | undefined;
   searchSessions(query: string): Promise<AgentSession[]>;
@@ -1250,26 +1250,14 @@ export function RoomComposer(props: {
                                 <If
                                   when={entry().kind === 'room'}
                                   else={
-                                    <View
-                                      style={{
-                                        width: 22,
-                                        height: 22,
-                                        borderRadius: 11,
-                                        backgroundColor: roomAvatarColor(entry().id),
-                                        alignItems: 'center',
-                                        justifyContent: 'center',
-                                      }}
-                                    >
-                                      <Text
-                                        style={{
-                                          fontSize: fontSizes.caption,
-                                          fontWeight: fontWeights.semibold,
-                                          color: '#FFFFFF',
-                                        }}
-                                      >
-                                        {roomAvatarInitial(entry().title)}
-                                      </Text>
-                                    </View>
+                                    <RoomAvatar
+                                      id={() => entry().id}
+                                      name={() => entry().title}
+                                      size={22}
+                                      fontSize={fontSizes.caption}
+                                      sessionId={props.sessionId}
+                                      avatarId={() => props.avatarId?.(entry().id)}
+                                    />
                                   }
                                 >
                                   <View
@@ -1504,22 +1492,14 @@ export function RoomComposer(props: {
                     fill={C.surface}
                     focusVisibleStyle={controlFocusStyle()}
                   >
-                    <View
-                      style={{
-                        width: 14,
-                        height: 14,
-                        borderRadius: 7,
-                        backgroundColor: roomAvatarColor(id()),
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                      }}
-                    >
-                      <Text
-                        style={{ fontSize: 9, fontWeight: fontWeights.semibold, color: '#FFFFFF' }}
-                      >
-                        {roomAvatarInitial(props.name(id()))}
-                      </Text>
-                    </View>
+                    <RoomAvatar
+                      id={id}
+                      name={() => props.name(id())}
+                      size={14}
+                      fontSize={9}
+                      sessionId={props.sessionId}
+                      avatarId={() => props.avatarId?.(id())}
+                    />
                     <Text style={{ ...captionTextStyle, color: C.accentText }}>
                       @{props.name(id())}
                     </Text>

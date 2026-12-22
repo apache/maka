@@ -3821,6 +3821,9 @@ export function ChatScreen(
                         </View>
                       </If>
                       <RoomTranscriptItem
+                        rootId={rootId}
+                        sessionId={sessionId}
+                        ownerAvatarId={ctrl.roomState()?.ownerAvatarId}
                         motionKey={sendMotionKey(rootId, sessionId, row().key)}
                         onLink={onLink}
                         message={(row() as RoomTranscriptRow).message}
@@ -4068,6 +4071,8 @@ export function ChatScreen(
           </If>
           <If when={mentionChoices().length}>
             <RoomMentions
+              rootId={rootId}
+              sessionId={sessionId}
               members={mentionChoices()}
               allMembers={members()}
               onPick={pickMention}

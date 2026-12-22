@@ -618,5 +618,6 @@
   "Join from": "從哪部電腦加入",
   "Add folder…": "新增檔案夾…",
   "Default folder: {path}": "預設檔案夾：{path}",
-  "Clear folder filter": "清除檔案夾篩選"
+  "Clear folder filter": "清除檔案夾篩選",
+  "Avatar image must be 5 MiB or smaller.": "頭像圖片不可超過 5 MiB。"
 }

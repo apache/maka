@@ -4956,5 +4956,8 @@
   "Workspace tools come from the remote device, but external agents run without Maka system sandboxing and may access your local files, commands, and network with your OS user permissions. Only share with people you fully trust.": "Инструменты рабочей области предоставляются с удалённого устройства, но внешние агенты работают без системной песочницы Maka и могут получать доступ к локальным файлам, командам и сети с правами вашего пользователя ОС. Делитесь только с теми, кому полностью доверяете.",
   "Share link unavailable": "Ссылка общего доступа недоступна",
   "Your share was created, but the one-time link could not be delivered. Reissue a link to generate a fresh one.": "Общий доступ создан, но одноразовая ссылка не была доставлена. Перевыпустите ссылку, чтобы создать новую.",
-  "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "Предыдущая ссылка заменена, но новая одноразовая ссылка не была доставлена. Перевыпустите ссылку, чтобы создать новую."
+  "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "Предыдущая ссылка заменена, но новая одноразовая ссылка не была доставлена. Перевыпустите ссылку, чтобы создать новую.",
+  "Remove avatar": "Удалить аватар",
+  "Room owner": "Владелец комнаты",
+  "Avatar image must be 5 MiB or smaller.": "Размер изображения аватара не должен превышать 5 МиБ."
 }

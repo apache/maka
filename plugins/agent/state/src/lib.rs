@@ -678,6 +678,11 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         "store per-room display name overrides for owner, local, and remote members",
         include_str!("../migrations/0109_room_member_display_name.sql"),
     ),
+    maka_event_log::migration::Migration::sql(
+        110,
+        "store content-addressed custom avatar references for Room participants",
+        include_str!("../migrations/0110_room_member_avatars.sql"),
+    ),
 ];
 
 fn v87_session_is_quiescent(

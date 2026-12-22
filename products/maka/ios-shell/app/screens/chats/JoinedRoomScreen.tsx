@@ -331,6 +331,8 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
             const target = () => original(message().replyTo);
             return (
               <RoomTranscriptItem
+                rootId={rootId}
+                sessionId={sessionId}
                 onLink={(url) => openChatLink(url)}
                 membershipId={membershipId}
                 hostName={hostName}

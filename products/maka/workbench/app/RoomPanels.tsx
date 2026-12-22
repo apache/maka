@@ -30,6 +30,12 @@ import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbenc
 import type { Host, Output } from './host';
 import { Icon } from './Icon';
 import { RoomInvites } from './RoomInvites';
+import {
+  pickRoomAvatarBase64,
+  RoomAvatar,
+  roomAvatarTargetForMember,
+  type RoomAvatarTarget,
+} from './RoomAvatar';
 import { delayed } from './delayed';
 import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
 import { InteractionAction } from './InteractionComposer';
@@ -40,8 +46,6 @@ import {
   formatRoomLatency,
   formatRoomPreviewText,
   type RoomLink,
-  roomAvatarColor,
-  roomAvatarInitial,
   roomDeliveryReasonKey,
   guestMember,
   roomAuthorMember,
@@ -264,28 +268,23 @@ export function RoomHeaderControls(props: {
                       tooltip={textTooltip(tip)}
                       onPress={() => props.onOpenAgent(roomMemberId(member()))}
                       style={{
-                        width: 22,
-                        height: 22,
                         borderRadius: 11,
-                        backgroundColor: roomAvatarColor(roomMemberId(member())),
                         borderWidth: 2,
                         borderColor: isInspected() ? C.accent : C.background,
-                        alignItems: 'center',
-                        justifyContent: 'center',
+                        overflow: 'hidden',
                       }}
                       hoverStyle={{ borderColor: C.accent }}
                       activeStyle={{ borderColor: C.accent, opacity: 0.85 }}
                       focusStyle={quietFocusStyle()}
                     >
-                      <Text
-                        style={{
-                          fontSize: fontSizes.micro,
-                          fontWeight: fontWeights.semibold,
-                          color: '#FFFFFF',
-                        }}
-                      >
-                        {roomAvatarInitial(title())}
-                      </Text>
+                      <RoomAvatar
+                        id={() => roomMemberId(member())}
+                        name={title}
+                        size={18}
+                        fontSize={fontSizes.micro}
+                        sessionId={props.sessionId}
+                        avatarId={() => member().avatarId}
+                      />
                     </Button>
                     <If when={isWaiting()}>
                       <BreathingWaitingDot />
@@ -795,6 +794,7 @@ export function RoomDeliveryStrip(props: {
 
 /** Calm single-line organic presence indicator at the bottom of the timeline when Agents are working. */
 export function RoomWorkingFooter(props: {
+  sessionId?: string;
   members(): readonly AgentRoomMember[];
   onOpenAgent(id: string): void;
 }) {
@@ -827,27 +827,22 @@ export function RoomWorkingFooter(props: {
                   style={[
                     {
                       marginLeft: idx() === 0 ? 0 : -4,
-                      width: 18,
-                      height: 18,
                       borderRadius: 9,
-                      backgroundColor: roomAvatarColor(roomMemberId(member())),
                       borderWidth: 1.5,
                       borderColor: C.background,
-                      alignItems: 'center',
-                      justifyContent: 'center',
+                      overflow: 'hidden',
                     },
                     pulse,
                   ]}
                 >
-                  <Text
-                    style={{
-                      fontSize: fontSizes.micro,
-                      fontWeight: fontWeights.semibold,
-                      color: '#FFFFFF',
-                    }}
-                  >
-                    {roomAvatarInitial(member().title)}
-                  </Text>
+                  <RoomAvatar
+                    id={() => roomMemberId(member())}
+                    name={() => member().title}
+                    size={15}
+                    fontSize={fontSizes.micro}
+                    sessionId={props.sessionId}
+                    avatarId={() => member().avatarId}
+                  />
                 </Button>
               );
             }}
@@ -862,6 +857,7 @@ export function RoomWorkingFooter(props: {
 
 /** Distinctive quiet seating table shown in a fresh, empty Room. */
 export function RoomEmptySeating(props: {
+  sessionId?: string;
   name(id: string): string;
   members(): readonly AgentRoomMember[];
   onOpenAgent(id: string): void;
@@ -911,26 +907,19 @@ export function RoomEmptySeating(props: {
                 accessibilityLabel={props.name(roomMemberId(member()))}
                 tooltip={textTooltip(() => props.name(roomMemberId(member())))}
                 onPress={() => props.onOpenAgent(roomMemberId(member()))}
-                style={{
-                  width: 38,
-                  height: 38,
-                  borderRadius: 19,
-                  backgroundColor: roomAvatarColor(roomMemberId(member())),
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
+                style={{ borderRadius: 19, overflow: 'hidden' }}
                 hoverStyle={{ opacity: 0.9 }}
                 activeStyle={{ opacity: 0.78 }}
               >
-                <Text
-                  style={{
-                    fontSize: fontSizes.title,
-                    fontWeight: fontWeights.medium,
-                    color: '#FFFFFF',
-                  }}
-                >
-                  {roomAvatarInitial(props.name(roomMemberId(member())))}
-                </Text>
+                <RoomAvatar
+                  id={() => roomMemberId(member())}
+                  name={() => props.name(roomMemberId(member()))}
+                  size={38}
+                  fontSize={fontSizes.title}
+                  fontWeight={fontWeights.medium}
+                  sessionId={props.sessionId}
+                  avatarId={() => member().avatarId}
+                />
               </Button>
             )}
           </Each>
@@ -954,6 +943,7 @@ export function RoomMembersModal(props: {
   directory?: RoomDirectory;
   ownerDisplayName?: () => string | undefined;
   name(id: string): string;
+  ownerAvatarId?(): string | undefined;
   members(): readonly AgentRoomMember[];
   searchSessions(query: string): Promise<AgentSession[]>;
   onOpenAgent(id: string): void;
@@ -1051,6 +1041,63 @@ export function RoomMembersModal(props: {
     error.set('');
     editingId.set('human');
     renameDraft.set(ownerDisplayName() ?? '');
+  };
+  const avatarTarget = (member: AgentRoomMember) =>
+    roomAvatarTargetForMember(member, { guest: props.guest, membershipId: props.membershipId });
+  const uploadAvatar = async (target: RoomAvatarTarget) => {
+    if (busy()) return;
+    error.set('');
+    let dataBase64: string | null;
+    try {
+      dataBase64 = await pickRoomAvatarBase64();
+    } catch (reason) {
+      error.set(reason instanceof Error ? reason.message : String(reason));
+      return;
+    }
+    if (!dataBase64) return;
+    busy.set(true);
+    try {
+      roomResult(
+        (
+          await props.host.control('roomManage', {
+            sessionId: props.sessionId,
+            action: {
+              kind: 'set_member_avatar',
+              target,
+              dataBase64,
+            },
+          })
+        ).reply,
+      );
+      await props.onChanged();
+    } catch (reason) {
+      error.set(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      busy.set(false);
+    }
+  };
+  const clearAvatar = async (target: RoomAvatarTarget) => {
+    if (busy()) return;
+    busy.set(true);
+    error.set('');
+    try {
+      roomResult(
+        (
+          await props.host.control('roomManage', {
+            sessionId: props.sessionId,
+            action: {
+              kind: 'clear_member_avatar',
+              target,
+            },
+          })
+        ).reply,
+      );
+      await props.onChanged();
+    } catch (reason) {
+      error.set(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      busy.set(false);
+    }
   };
   const startRename = (member: AgentRoomMember) => {
     error.set('');
@@ -1308,26 +1355,14 @@ export function RoomMembersModal(props: {
               backgroundColor: C.raised,
             }}
           >
-            <View
-              style={{
-                width: 24,
-                height: 24,
-                borderRadius: 12,
-                backgroundColor: roomAvatarColor('human'),
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              <Text
-                style={{
-                  fontSize: fontSizes.caption,
-                  fontWeight: fontWeights.semibold,
-                  color: '#FFFFFF',
-                }}
-              >
-                {roomAvatarInitial(ownerDisplayName() || tr('You'))}
-              </Text>
-            </View>
+            <RoomAvatar
+              id="human"
+              name={() => ownerDisplayName() || tr('You')}
+              size={28}
+              fontSize={fontSizes.caption}
+              sessionId={props.sessionId}
+              avatarId={() => props.ownerAvatarId?.()}
+            />
             <If
               when={editingId() === 'human'}
               else={
@@ -1336,10 +1371,36 @@ export function RoomMembersModal(props: {
                     <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
                       {ownerDisplayName() || tr('You')}
                     </Text>
-                    <If when={Boolean(ownerDisplayName())}>
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('You')}</Text>
-                    </If>
+                    <Text style={{ ...captionTextStyle, color: C.muted }}>
+                      {ownerDisplayName() ? tr('You') : tr('Room owner')}
+                    </Text>
                   </View>
+                  <If when={platform.idiom !== 'terminal'}>
+                    <Button
+                      accessibilityLabel={tr('Change avatar')}
+                      tooltip={textTooltip(() => tr('Change avatar'))}
+                      disabled={busy()}
+                      onPress={() => void uploadAvatar({ kind: 'owner' })}
+                      style={{ ...controlStyle(), minHeight: 24 }}
+                      surface="filled"
+                      fill={C.raised}
+                    >
+                      <Icon name="camera" size={13} color={C.muted} />
+                    </Button>
+                  </If>
+                  <If when={Boolean(props.ownerAvatarId?.())}>
+                    <Button
+                      accessibilityLabel={tr('Remove avatar')}
+                      tooltip={textTooltip(() => tr('Remove avatar'))}
+                      disabled={busy()}
+                      onPress={() => void clearAvatar({ kind: 'owner' })}
+                      style={{ ...controlStyle(), minHeight: 24 }}
+                      surface="filled"
+                      fill={C.raised}
+                    >
+                      <Icon name="trash" size={13} color={C.muted} />
+                    </Button>
+                  </If>
                   <Button
                     accessibilityLabel={tr('Rename')}
                     tooltip={textTooltip(() => tr('Rename'))}
@@ -1421,26 +1482,14 @@ export function RoomMembersModal(props: {
                 backgroundColor: C.raised,
               }}
             >
-              <View
-                style={{
-                  width: 24,
-                  height: 24,
-                  borderRadius: 12,
-                  backgroundColor: roomAvatarColor(roomMemberId(member())),
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: fontSizes.caption,
-                    fontWeight: fontWeights.semibold,
-                    color: '#FFFFFF',
-                  }}
-                >
-                  {roomAvatarInitial(memberLabel(member()))}
-                </Text>
-              </View>
+              <RoomAvatar
+                id={() => roomMemberId(member())}
+                name={() => memberLabel(member())}
+                size={28}
+                fontSize={fontSizes.caption}
+                sessionId={props.sessionId}
+                avatarId={() => member().avatarId}
+              />
               <If
                 when={editingId() === roomMemberId(member())}
                 else={
@@ -1462,6 +1511,40 @@ export function RoomMembersModal(props: {
                         </Text>
                       </If>
                     </Button>
+                    <If when={avatarTarget(member()) !== null}>
+                      <If when={platform.idiom !== 'terminal'}>
+                        <Button
+                          accessibilityLabel={tr('Change avatar')}
+                          tooltip={textTooltip(() => tr('Change avatar'))}
+                          disabled={busy()}
+                          onPress={() => {
+                            const target = avatarTarget(member());
+                            if (target) void uploadAvatar(target);
+                          }}
+                          style={{ ...controlStyle(), minHeight: 24 }}
+                          surface="filled"
+                          fill={C.raised}
+                        >
+                          <Icon name="camera" size={13} color={C.muted} />
+                        </Button>
+                      </If>
+                      <If when={Boolean(member().avatarId)}>
+                        <Button
+                          accessibilityLabel={tr('Remove avatar')}
+                          tooltip={textTooltip(() => tr('Remove avatar'))}
+                          disabled={busy()}
+                          onPress={() => {
+                            const target = avatarTarget(member());
+                            if (target) void clearAvatar(target);
+                          }}
+                          style={{ ...controlStyle(), minHeight: 24 }}
+                          surface="filled"
+                          fill={C.raised}
+                        >
+                          <Icon name="trash" size={13} color={C.muted} />
+                        </Button>
+                      </If>
+                    </If>
                     <If when={canRenameMember(member())}>
                       <Button
                         accessibilityLabel={tr('Rename')}

@@ -1317,6 +1317,23 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
                 .map_err(|e| e.to_string())
         })
     }
+    fn set_avatar<'a>(
+        &'a self,
+        id: &'a str,
+        agent: bool,
+        bytes: Option<Vec<u8>>,
+    ) -> BoxFuture<'a, StdResult<Option<String>, String>> {
+        Box::pin(async move {
+            let (client, _inflight) = self
+                .active_link_in_flight(id)
+                .await
+                .map_err(|e| e.to_string())?;
+            client
+                .set_avatar(id, agent, bytes)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
     fn join<'a>(
         &'a self,
         uri: &'a str,
