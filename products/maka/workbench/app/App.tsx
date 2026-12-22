@@ -142,7 +142,7 @@ import { InteractionAction } from './InteractionComposer';
 import { registerDesktopLeaseSystemPermissionsOpener } from './desktopLeaseHost';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { createPlugins } from './plugins/registry';
-import type { RecallAnchor } from './RecallSearch';
+import { RecallSearch, type RecallAnchor } from './RecallSearch';
 import { PluginInstances, registerPluginErrorRecovery } from './plugins/RuntimeView';
 import { MirrorBrowser } from './MirrorBrowser';
 import { ConnectComputer, RootEmptyState, WslActivationPanel } from './ComputerModals';
@@ -152,6 +152,7 @@ import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
 import {
   resolveMultiComputerTargetRoot,
+  resolveSidebarSearch,
   selectBotOnRoot,
   type FleetMarkReadTarget,
 } from './sidebarMultiComputer';
@@ -1028,18 +1029,18 @@ function App(
         : Storage.setItem(routeKey, JSON.stringify(next));
     void write.catch(reportRoots);
   };
-  let searchOnAttach = false;
-  let pendingRecall: RecallAnchor | undefined;
+  const shellSearch = signal<string | null>(null);
+  const pendingRecall = signal<RecallAnchor | undefined>(undefined);
   const setSelection = (next: Selection, anchor?: RecallAnchor) => {
     const current = untracked(selection);
+    pendingRecall.set(anchor);
     if (
       current.rootId === next.rootId &&
       current.kind === next.kind &&
       current.sessionId === next.sessionId
     )
       return;
-    searchOnAttach = false;
-    pendingRecall = anchor;
+    shellSearch.set(null);
     selection.set(next);
     persistSelection(next);
   };
@@ -1689,14 +1690,14 @@ function App(
     if (opened && current() && target()?.rootId !== ref.rootId) chooseTarget(ref.rootId);
     return opened;
   };
+  const computerTarget = () => ({
+    computerFilter: computerFilter(),
+    activeRootId: rootId(),
+    localRootId: platform.os === 'web' ? null : localRootId,
+    roots: roots(),
+  });
   const resolveFeatureTargetRoot = (explicitRootId?: string | null): string | null =>
-    explicitRootId ??
-    resolveMultiComputerTargetRoot({
-      computerFilter: computerFilter(),
-      activeRootId: rootId(),
-      localRootId: platform.os === 'web' ? null : localRootId,
-      roots: roots(),
-    });
+    explicitRootId ?? resolveMultiComputerTargetRoot(computerTarget());
   const openBotOn = (explicitRootId?: string | null) => {
     if (!alive || blocked()) return;
     const targetRootId = resolveFeatureTargetRoot(explicitRootId);
@@ -2741,6 +2742,25 @@ function App(
       (target() ?? currentRoot())?.name,
     );
   const fleetMarkingRead = signal(false);
+  const resolveHost = async (targetRootId: string) => {
+    if (platform.os !== 'web' && targetRootId === localRootId) return appHost;
+    const scoped = await scopeRoot(targetRootId);
+    return createHost(scoped as unknown as typeof uiHost);
+  };
+  const searchConversations = () => {
+    const active = session();
+    const route = resolveSidebarSearch(computerTarget(), Boolean(active?.searchConversations));
+    switch (route.kind) {
+      case 'session':
+        return active!.searchConversations!();
+      case 'shell':
+        return shellSearch.set(route.rootId);
+      case 'mirror':
+        return serverSearch.set(true);
+      case 'unavailable':
+        return reportRoots(new UiError('The computer is unavailable.'));
+    }
+  };
   const fleet: WorkspaceBrowserFleet = {
     localRootId: platform.os === 'web' ? null : localRootId,
     activeRootId: rootId,
@@ -2802,17 +2822,13 @@ function App(
       );
     },
     recall: {
-      search() {
-        const active = session();
-        if (active?.searchConversations) active.searchConversations();
-        else if (currentRoot()?.connected) searchOnAttach = true;
-        else if (currentRoot()?.mirrored) serverSearch.set(true);
-      },
+      search: searchConversations,
+      resolveHost,
       open: openScoped,
       takeAnchor(root, id) {
-        if (!pendingRecall || rootId() !== root || selected() !== id) return;
-        const anchor = pendingRecall;
-        pendingRecall = undefined;
+        const anchor = pendingRecall();
+        if (!anchor || rootId() !== root || selected() !== id) return;
+        pendingRecall.set(undefined);
         return anchor;
       },
     },
@@ -3044,7 +3060,7 @@ function App(
         create={async () => {}}
         newConversation={() => newConversationMulti()}
         settings={() => fleet.openRemoteSettings()}
-        search={() => serverSearch.set(true)}
+        search={searchConversations}
         changeSession={async () => {}}
         fleet={fleet}
       />
@@ -3290,10 +3306,6 @@ function App(
                                 attach(handle) {
                                   attached = handle;
                                   session.set(handle);
-                                  if (searchOnAttach) {
-                                    searchOnAttach = false;
-                                    handle.searchConversations?.();
-                                  }
                                 },
                               },
                               { loading: () => withFallbackHeader(<ConversationSkeleton />) },
@@ -3776,6 +3788,15 @@ function App(
         </ModalDialog>
       </If>
       <HostProvider value={appHost}>
+        <If when={shellSearch() !== null}>
+          <RecallSearch
+            fleet={fleet}
+            initialRootId={shellSearch()!}
+            origin={null}
+            open={(_, target) => openScoped(target.ref, target.anchor)}
+            close={() => shellSearch.set(null)}
+          />
+        </If>
         <RoomJoin
           roots={roots}
           activeRootId={rootId}
@@ -3784,11 +3805,7 @@ function App(
             const current = checkout();
             return current?.rootId === targetRootId ? current.path : undefined;
           }}
-          resolveHost={async (targetRootId) => {
-            if (platform.os !== 'web' && targetRootId === localRootId) return appHost;
-            const scoped = await scopeRoot(targetRootId);
-            return createHost(scoped as unknown as typeof uiHost);
-          }}
+          resolveHost={resolveHost}
           open={(targetRootId, id) => openSessionOn(targetRootId, id, { kind: 'room' })}
         />
         <Each of={picker() ? [picker()!] : []} key={(choice) => choice.instance}>

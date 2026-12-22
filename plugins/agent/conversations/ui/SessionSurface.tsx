@@ -3135,6 +3135,14 @@ export function createConversationUi(
   const navigationFleet = signal<WorkspaceBrowserProps['fleet']>(undefined);
   const effectiveFleet = () =>
     navigationFleet() ?? (shell()?.fleet as WorkspaceBrowserProps['fleet']);
+  if (!side)
+    effect(() => {
+      const owner = handle();
+      if (!owner) return;
+      const anchor = effectiveFleet()?.recall?.takeAnchor(host.rootId, owner.sessionId);
+      if (anchor)
+        untracked(() => void owner.reveal(anchor, () => alive && handle() === owner).catch(report));
+    });
   const rawBotOpenChoices = computed<readonly BotOpenChoiceLike[]>(() => {
     const fromHead = notificationBotHead()?.openChoices;
     return fromHead ?? effectiveFleet()?.catalog.botStates().get(host.rootId)?.openChoices ?? [];
@@ -3261,12 +3269,12 @@ export function createConversationUi(
     if (!alive || selected() !== origin) return false;
     if (instance !== null && overlay()?.instance !== instance) return false;
     const opened = await switchSession(
-      target.sessionId,
+      target.ref.sessionId,
       { sessionId: origin, instance },
       target.anchor,
       { preempt: true },
     );
-    if (!opened || !alive || selected() !== target.sessionId) return false;
+    if (!opened || !alive || selected() !== target.ref.sessionId) return false;
     closeAutomations();
     if (!target.anchor) handle()?.jumpLatest(null);
     browserFocus.set(false);
@@ -4735,12 +4743,6 @@ export function createConversationUi(
                     restartBot={restartBot}
                     attach={(next) => {
                       handle.set(next);
-                      const anchor =
-                        !side && effectiveFleet()?.recall?.takeAnchor(host.rootId, next.sessionId);
-                      if (anchor) {
-                        void next.reveal(anchor, () => alive && handle() === next).catch(report);
-                        return;
-                      }
                       const request = pendingReveal;
                       if (request !== null && request.sessionId === next.sessionId) {
                         pendingReveal = null;
@@ -5162,7 +5164,11 @@ export function createConversationUi(
                       fleet={effectiveFleet()}
                       origin={current.sessionId}
                       within={current.within}
-                      open={(origin, target) => openRecalled(current.instance, origin, target)}
+                      open={(origin, target) =>
+                        target.ref.rootId === host.rootId
+                          ? openRecalled(current.instance, origin, target)
+                          : effectiveFleet()!.recall!.open(target.ref, target.anchor)
+                      }
                       onImport={() => {
                         closeOverlay(current.instance);
                         openLocalOverlay(() => ({

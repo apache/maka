@@ -24,6 +24,7 @@ import { wslStateCaption } from './ComputerModals';
 import { Popover } from './Workbench';
 import { Icon } from './Icon';
 import { tr } from './locale';
+import type { Host } from './host';
 import type { RecallAnchor } from './RecallSearch';
 import type { RootCatalog } from './rootCatalog';
 import type { FleetMarkReadTarget } from './sidebarMultiComputer';
@@ -79,6 +80,7 @@ export type WorkspaceBrowserFleet = {
   openOfflineMirror(root: RootInfo): void;
   recall?: {
     search(): void;
+    resolveHost(rootId: string): Promise<Host>;
     open(ref: ScopedSessionRef, anchor?: RecallAnchor): Promise<boolean>;
     takeAnchor(rootId: string, sessionId: string): RecallAnchor | undefined;
   };
