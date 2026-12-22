@@ -17,6 +17,8 @@
  * under the License.
  */
 
+mod delegated;
+pub use delegated::{DELEGATED_ALPNS, DedicatedAuthority};
 mod guest;
 mod plugins;
 pub use plugins::{PluginClient, SpacePlugin};

@@ -6878,6 +6878,7 @@ name = "maka-agent-native"
 version = "0.4.0"
 dependencies = [
  "agent-client-protocol",
+ "async-channel",
  "asyncband",
  "axum",
  "base64 0.23.1",
@@ -8204,6 +8205,7 @@ dependencies = [
 name = "maka-room-runtime"
 version = "0.4.0"
 dependencies = [
+ "maka-remote-pairing",
  "schemars 1.2.3",
  "serde",
  "serde_json",

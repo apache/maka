@@ -83,6 +83,15 @@ export interface SpaceAgentConfig {
   wakeupOn?: string[];
 }
 
+export interface DelegatedAuthorityConfig {
+  routes: {
+    directAddrs: string[];
+    relays: { url: string; quicPort?: number; certSha256?: string }[];
+  };
+}
+
+export type PolicyParams = Record<string, unknown>;
+
 export interface SpaceDefinition<
   State = unknown,
   Config = Record<string, unknown>,
@@ -95,6 +104,9 @@ export interface SpaceDefinition<
   onJoin?(state: State, seat: SpaceSeat, ctx: SpaceActionContext): SpaceActionOutcome | void;
   onLeave?(state: State, seat: SpaceSeat, ctx: SpaceActionContext): SpaceActionOutcome | void;
   onDatagram?(state: State, seat: SpaceSeat, bytes: Uint8Array, ctx: SpaceActionContext): void;
+  onBinaryTick?(state: State, previousAction: Uint8Array): Uint8Array;
+  onPolicyTick?(observation: Uint8Array, params: Readonly<PolicyParams>): Uint8Array;
+  policyParams?(state: State): PolicyParams;
   agent?: SpaceAgentConfig;
 }
 
@@ -330,6 +342,15 @@ export class SpaceHostRuntime<State = unknown, Config = Record<string, unknown>,
     this.spaceId = options.spaceId;
     this.nowFn = options.now ?? (() => Date.now());
     this.state = definition.initialState((options.config ?? {}) as Config);
+  }
+
+  binaryTick(previousAction: Uint8Array): Uint8Array {
+    if (!this.def.onBinaryTick) throw new Error('Missing onBinaryTick');
+    return this.def.onBinaryTick(this.state, previousAction);
+  }
+
+  policyParams(): PolicyParams {
+    return this.def.policyParams?.(this.state) ?? {};
   }
 
   listSeats(): SpaceSeat[] {
@@ -656,6 +677,10 @@ export function defineSpace<State = unknown, Config = Record<string, unknown>, V
       );
     }
   }
+  if (Boolean(definition.onBinaryTick) !== Boolean(definition.onPolicyTick)) {
+    throw new TypeError('onBinaryTick and onPolicyTick must be supplied together');
+  }
+  let params: PolicyParams = {};
   let hostRuntime: SpaceHostRuntime<State, Config, View> | null = null;
   const serializeEnvelope = (envelope: SpaceDispatchEnvelope<View>) => ({
     snapshots: Object.fromEntries(envelope.snapshots),
@@ -673,6 +698,18 @@ export function defineSpace<State = unknown, Config = Record<string, unknown>, V
     createRuntime(options: SpaceHostRuntimeOptions<Config>) {
       return new SpaceHostRuntime(definition, options);
     },
+    __makaBinaryTick(previousAction: Uint8Array): Uint8Array {
+      if (!hostRuntime) throw new Error('Space runtime has not been initialized');
+      return hostRuntime.binaryTick(previousAction);
+    },
+    __makaPolicyTick(observation: Uint8Array): Uint8Array {
+      if (!definition.onPolicyTick) throw new Error('Missing onPolicyTick');
+      return definition.onPolicyTick(observation, params);
+    },
+    __makaSetPolicyParams(next: PolicyParams) {
+      params = next;
+      return null;
+    },
     __makaHostCall(op: string, payload?: unknown): unknown {
       const arg = isPlainRecord(payload) ? payload : {};
       if (op === 'init') {
@@ -683,6 +720,7 @@ export function defineSpace<State = unknown, Config = Record<string, unknown>, V
         });
         return {
           ok: true,
+          ...(definition.onPolicyTick ? { policyParams: hostRuntime.policyParams() } : {}),
           hasDatagram: typeof definition.onDatagram === 'function',
           wakeupOn: definition.agent?.wakeupOn ?? [],
         };
@@ -707,6 +745,9 @@ export function defineSpace<State = unknown, Config = Record<string, unknown>, V
           turn: typeof arg.turn === 'string' ? arg.turn : undefined,
         });
         return {
+          ...(definition.onPolicyTick && res.reply.ok
+            ? { policyParams: hostRuntime.policyParams() }
+            : {}),
           reply: res.reply,
           ...serializeEnvelope(res),
         };

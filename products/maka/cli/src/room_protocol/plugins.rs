@@ -25,7 +25,7 @@ use maka_remote_transport::{
     Result, RoomConnection,
     mux::{Lane, Offer, RoomMux},
 };
-use maka_room_runtime::{Direction, LaneSpec, OpenLane, PackageRef};
+use maka_room_runtime::{AuthorityPlacement, Direction, LaneSpec, OpenLane, PackageRef};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -41,6 +41,14 @@ pub(super) const MAX_SPACE_RELIABLE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub trait SpacePlugin: Send + Sync {
     fn accepts(&self, spec: LaneSpec) -> bool;
     fn client_asset(&self, sha256: &[u8; 32]) -> Option<PathBuf>;
+    fn serve_delegated<'a>(
+        &'a self,
+        open: OpenLane,
+        _seat: maka_room_runtime::SeatId,
+        lane: &'a mut Lane,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.serve(open, lane)
+    }
     fn serve<'a>(&'a self, open: OpenLane, lane: &'a mut Lane) -> BoxFuture<'a, Result<()>>;
 }
 
@@ -370,6 +378,7 @@ impl RoomHome {
     pub(super) async fn serve_plugins(self, connection: RoomConnection) -> Result<()> {
         let peer = hex::encode(connection.remote_id().as_bytes());
         RoomMux::serve(connection, move |open, offer| {
+            let home = self.clone();
             let peer = peer.clone();
             let rooms = self.rooms();
             let plugins = self.plugins.clone();
@@ -387,10 +396,19 @@ impl RoomHome {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                let plugin = plugins.read().unwrap().get(&lease.plugin).cloned();
+                match &lease.binding.authority {
+                    AuthorityPlacement::Peer => return offer.deny().await,
+                    AuthorityPlacement::Delegated(_)
+                        if !matches!(open.spec, LaneSpec::Bulk { .. }) =>
+                    {
+                        return home.redirect(open, peer, lease, offer).await;
+                    }
+                    _ => {}
+                }
+                let plugin_ref = (lease.binding.package.clone(), lease.binding.entry.clone());
+                let plugin = plugins.read().unwrap().get(&plugin_ref).cloned();
                 let Some(plugin) = plugin else {
                     if let Some(hub) = hub {
-                        let plugin_ref = lease.plugin.clone();
                         return serve_hub_space(hub, rooms, peer, open, plugin_ref, lease, offer)
                             .await;
                     }

@@ -778,14 +778,14 @@ export default createSpace();
             .join(&uri_r5, "GuestAda", Some("guest-agent-sess".into()))
             .await?;
 
-        let obs = maka_agent_native::RoomNetwork::space_observe(
-            &guest,
-            &membership_r5,
-            Some("poker"),
-            "guest-agent-sess",
-        )
-        .await
-        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        let poker_seat = || maka_agent_native::room_space::NetworkSeat::Guest {
+            membership: membership_r5.clone(),
+            space: Some("poker".into()),
+        };
+        let obs =
+            maka_agent_native::RoomNetwork::space_observe(&guest, poker_seat(), "guest-agent-sess")
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
         assert!(
             !obs.seat_id.starts_with("guest:"),
             "Agent seat must be the bound agent, not phantom human: {}",
@@ -804,8 +804,7 @@ export default createSpace();
         );
         let act = maka_agent_native::RoomNetwork::space_act(
             &guest,
-            &membership_r5,
-            Some("poker"),
+            poker_seat(),
             "guest-agent-sess",
             "bet",
             json!({ "amount": 25 }),
@@ -827,4 +826,376 @@ export default createSpace();
         Ok(())
     })
     .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delegated_space_routes_frames_and_revokes_both_clients() -> Result<()> {
+    timeout(Duration::from_secs(60), delegated_scenario(None, None)).await?
+}
+
+async fn test_relay() -> Result<(RelayServer, RelayEndpoint)> {
+    let tls = RelayTls::self_signed(vec!["127.0.0.1".into()])?;
+    let relay =
+        RelayServer::bind(None, Some("127.0.0.1:0".parse()?), None, Some(&tls), None).await?;
+    let route = RelayEndpoint {
+        url: format!("https://{}", relay.https_addr().unwrap()),
+        cert_sha256: Some(hex::encode(tls.cert_sha256())),
+        quic_port: None,
+    };
+    Ok((relay, route))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delegated_space_can_use_relay_only() -> Result<()> {
+    let (relay, route) = test_relay().await?;
+    let result = timeout(
+        Duration::from_secs(60),
+        delegated_scenario(Some(&route), Some(&route)),
+    )
+    .await?;
+    relay.shutdown().await?;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delegated_space_dials_direct_from_relay_only_home() -> Result<()> {
+    let (relay, route) = test_relay().await?;
+    let result = timeout(
+        Duration::from_secs(60),
+        delegated_scenario(Some(&route), None),
+    )
+    .await?;
+    relay.shutdown().await?;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delegated_space_switches_relays() -> Result<()> {
+    let (home, a) = test_relay().await?;
+    let (game, b) = test_relay().await?;
+    let result = timeout(
+        Duration::from_secs(60),
+        delegated_scenario(Some(&a), Some(&b)),
+    )
+    .await?;
+    home.shutdown().await?;
+    game.shutdown().await?;
+    result
+}
+
+async fn delegated_scenario(
+    home_relay: Option<&RelayEndpoint>,
+    relay: Option<&RelayEndpoint>,
+) -> Result<()> {
+    use maka_cli::room_protocol::{DELEGATED_ALPNS, DedicatedAuthority};
+    use maka_remote_pairing::DeviceIdentity;
+    use maka_remote_transport::{PeerEndpoint, room_recv_limited, room_send};
+    let a = Sandbox::new().await?;
+    let b = Sandbox::new().await?;
+    let (host, store) = machine(&a).await;
+    let (guest_host, guest_store) = machine(&b).await;
+    let owner = RunOwner {
+        deployment: host.source().deployment,
+        namespace: serde_json::from_value(json!([Uuid::new_v4()]))?,
+    };
+    let data = store.data_writer()?;
+    let rooms = RoomStore::new(data.clone(), owner.clone());
+    let home = RoomHome::new(host.clone(), data.clone(), owner);
+    let guest = GuestRooms::new(guest_store.data_writer()?, b.root.clone());
+    guest.set_host(&guest_host);
+    let server = DeviceIdentity::generate()?;
+    let relays = relay
+        .map(|route| Relay::new(route, None, None))
+        .transpose()?
+        .into_iter()
+        .collect::<Vec<_>>();
+    let endpoint = PeerEndpoint::bind_alpn(
+        &server,
+        &relays,
+        relay.is_some(),
+        DELEGATED_ALPNS.map(<[u8]>::to_vec).into(),
+    )
+    .await?;
+    let routes = if relay.is_some() {
+        assert!(endpoint.addr().ip_addrs().next().is_none());
+        RoomRoutes::from_endpoints(endpoint.wait_for_relay().await?, vec![])
+    } else {
+        RoomRoutes::from_endpoints(vec![], endpoint.addr().ip_addrs().copied().collect())
+    };
+    let authority = Arc::new(DedicatedAuthority::new(
+        host.device_identity().public_key(),
+        server.public_key(),
+        Arc::new(Game {
+            client: a.root.join("unused"),
+            hash: [0; 32],
+            requests: AtomicUsize::new(0),
+        }),
+    ));
+    let listener = tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        while let Some(incoming) = endpoint.accept().await {
+            let authority = authority.clone();
+            tasks.spawn(async move { authority.serve(incoming.await?).await });
+        }
+    });
+    let probe = PeerEndpoint::bind_room(&DeviceIdentity::generate()?, &routes).await?;
+    let peer = server.public_key().to_string();
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let register = async |open: &OpenLane, expires: u64, signer: &DeviceIdentity| -> Result<_> {
+        let conn = probe
+            .connect_routes_alpn(&peer, &routes, DELEGATED_ALPNS[0])
+            .await?;
+        let (mut send, recv) = conn.open_bi().await?;
+        let payload = serde_json::to_vec(&json!({
+            "open": open,
+            "seat_id": "human:owner", "authority_peer": peer,
+            "client_peer": probe.local_key().to_string(), "control_peer": probe.local_key().to_string(),
+            "expires_at": expires,
+        }))?;
+        let token = format!(
+            "{}.{}",
+            hex::encode(signer.sign_room_lane(&payload)),
+            hex::encode(payload)
+        );
+        room_send(&mut send, &token).await?;
+        Ok((conn, send, recv, token))
+    };
+    for (expires, signer, allowed) in [
+        (now() + 30_000, guest_host.device_identity(), false),
+        (now() - 1, host.device_identity(), false),
+        (now() + 30_000, host.device_identity(), true),
+    ] {
+        let open = request("arena", "home", "game", DUPLEX);
+        let (_control, _send, mut recv, token) = register(&open, expires, signer).await?;
+        assert_eq!(room_recv_limited::<_, bool>(&mut recv, 5).await?, allowed);
+        if allowed {
+            use maka_remote_transport::mux::{DELEGATED_ALPN, RoomMux};
+            let route = maka_room_runtime::RoutePlan::Delegated {
+                peer_id: maka_room_runtime::ProviderRef::new(&peer)?,
+                routes: routes.clone(),
+                alpn: DELEGATED_ALPN.into(),
+                grant_token: token,
+                expires_at: expires,
+            };
+            let _granted = RoomMux::open_delegated(&probe, open.clone(), route.clone()).await?;
+            let Err(replay) = RoomMux::open_delegated(&probe, open, route).await else {
+                panic!("second redemption of a one-lane grant");
+            };
+            assert_eq!(replay.to_string(), "delegated grant denied");
+        }
+    }
+    if home_relay.is_none() {
+        use maka_remote_transport::mux::{DELEGATED_ALPN, RoomMux};
+        let one_way = request(
+            "arena",
+            "home",
+            "game",
+            LaneSpec::Reliable {
+                direction: Direction::FromHome,
+            },
+        );
+        let expires = now() + 30_000;
+        let (control, _send, mut recv, token) =
+            register(&one_way, expires, host.device_identity()).await?;
+        assert!(room_recv_limited::<_, bool>(&mut recv, 5).await?);
+        let route = maka_room_runtime::RoutePlan::Delegated {
+            peer_id: maka_room_runtime::ProviderRef::new(&peer)?,
+            routes: routes.clone(),
+            alpn: DELEGATED_ALPN.into(),
+            grant_token: token,
+            expires_at: expires,
+        };
+        let Lane::Reliable(mut finished) = RoomMux::open_delegated(&probe, one_way, route).await?
+        else {
+            panic!("expected a reliable reply");
+        };
+        let mut tag = [0];
+        assert_eq!(finished.read(&mut tag).await?, Some(1));
+        assert_eq!(tag, *b"g");
+        timeout(Duration::from_secs(2), control.closed())
+            .await
+            .expect("completed lane retained control");
+        for idle in [false, true] {
+            let open = request(
+                "arena",
+                "home",
+                "game",
+                LaneSpec::Reliable {
+                    direction: Direction::ToHome,
+                },
+            );
+            let expires = now() + if idle { 1_000 } else { 30_000 };
+            let (control, _send, mut recv, token) =
+                register(&open, expires, host.device_identity()).await?;
+            assert!(room_recv_limited::<_, bool>(&mut recv, 5).await?);
+            let data = probe
+                .connect_routes_alpn(&peer, &routes, DELEGATED_ALPNS[1])
+                .await?;
+            let (mut auth, mut ack) = data.open_bi().await?;
+            room_send(&mut auth, &token).await?;
+            auth.finish()?;
+            assert!(room_recv_limited::<_, bool>(&mut ack, 5).await?);
+            if !idle {
+                let (mut send, mut recv) = data.open_bi().await?;
+                room_send(&mut send, &open).await?;
+                let grant: Option<maka_room_runtime::LaneGrant> =
+                    room_recv_limited(&mut recv, 1024).await?;
+                assert!(grant.is_none());
+            }
+            timeout(Duration::from_secs(2), data.closed())
+                .await
+                .expect("unused data connection survived");
+            assert_eq!(now() >= expires, idle);
+            timeout(Duration::from_secs(2), control.closed())
+                .await
+                .expect("unused grant retained control");
+        }
+    }
+    let layout: RoomLayout = serde_json::from_value(json!({
+        "primary":"game", "bindings":[], "spaces":[{
+            "id":"game", "package":"test.game", "entry":"main",
+            "authority":{"delegated": peer}, "config":{"delegatedAuthority":{"routes":routes}}
+        }]
+    }))?;
+    store
+        .create_session("arena", "arena", &json!({"title":"arena","kind":"room"}), 1)
+        .await?;
+    data.write(rooms.create_with_layout("arena".into(), layout.clone()))
+        .await?;
+    let stop = CancellationToken::new();
+    let (send, _recv) = HostPeerTransport::ingress();
+    let (home_routes, serving) = if let Some(route) = home_relay {
+        let transport = home.attach(
+            HostPeerTransport::bind(&host, &[Relay::new(route, None, None)?], true).await?,
+        )?;
+        assert!(transport.dialer().addr().ip_addrs().next().is_none());
+        let advertised = transport.wait_for_relay().await?;
+        (
+            RoomRoutes::from_endpoints(advertised, vec![]),
+            tokio::spawn(transport.serve(send, stop.clone(), |_, _| {})),
+        )
+    } else {
+        home.bind_direct(stop.clone()).await?
+    };
+    store
+        .create_session("lobby", "lobby", &json!({"title":"lobby","kind":"room"}), 1)
+        .await?;
+    data.write(rooms.create_statement("lobby".into())).await?;
+    let lobby_invite = home
+        .issue(
+            "lobby",
+            "Home",
+            RoomMode::Collaborate,
+            home_routes.clone(),
+            1,
+            now() + 120_000,
+        )
+        .await?;
+    let lobby = guest.join(&lobby_invite, "Ada", None).await?;
+    let invite = home
+        .issue(
+            "arena",
+            "Home",
+            RoomMode::Collaborate,
+            home_routes,
+            2,
+            now() + 120_000,
+        )
+        .await?;
+    let member = guest.join(&invite, "Ada", None).await?;
+    let client = guest.plugins(&member).await?;
+    let Lane::Reliable(mut spectator) = client
+        .open(request(
+            "arena",
+            &member,
+            "game",
+            LaneSpec::Reliable {
+                direction: Direction::FromHome,
+            },
+        ))
+        .await?
+    else {
+        panic!("wrong spectator lane");
+    };
+    let mut tag = [0];
+    assert_eq!(spectator.read(&mut tag).await?, Some(1));
+    assert_eq!(tag, *b"g");
+    assert_eq!(spectator.read(&mut tag).await?, None);
+    let unsupported = LaneSpec::Reliable {
+        direction: Direction::ToHome,
+    };
+    let Err(denied) = home
+        .open_local_lane(request("arena", "home", "game", unsupported))
+        .await
+    else {
+        panic!("dedicated server accepted unsupported local lane");
+    };
+    assert_eq!(denied.to_string(), "Room plugin lane denied");
+    assert_denied(&client, request("arena", &member, "game", unsupported)).await;
+    let mut remote = GameLanes::open(&client, "arena", &member, "game").await?;
+    let (Lane::Reliable(stream), Lane::Datagram(packets)) = tokio::try_join!(
+        home.open_local_lane(request("arena", "home", "game", DUPLEX)),
+        home.open_local_lane(request("arena", "home", "game", LaneSpec::Datagram)),
+    )?
+    else {
+        panic!("wrong local lane kind")
+    };
+    let mut local = GameLanes {
+        stream,
+        packets,
+        tag: b'g',
+    };
+    let mut clock = tokio::time::interval(Duration::from_secs_f64(1.0 / 60.0));
+    for frame in 0..60 {
+        clock.tick().await;
+        tokio::try_join!(remote.exchange(frame), local.exchange(255 - frame))?;
+    }
+    data.write(rooms.set_layout_statement("arena".into(), RoomLayout::chat()))
+        .await?;
+    tokio::join!(
+        async {
+            timeout(Duration::from_secs(2), remote.terminated())
+                .await
+                .expect("Guest lanes survived unmount")
+        },
+        async {
+            timeout(Duration::from_secs(2), local.terminated())
+                .await
+                .expect("Home lanes survived unmount")
+        },
+    );
+    assert_denied(&client, request("arena", &member, "game", DUPLEX)).await;
+    data.write(rooms.set_layout_statement("arena".into(), layout))
+        .await?;
+    let mut rejoined = GameLanes::open(&client, "arena", &member, "game").await?;
+    rejoined.exchange(65).await?;
+    home.kick(&member).await?;
+    timeout(Duration::from_secs(2), rejoined.terminated())
+        .await
+        .expect("Guest lanes survived kick");
+    assert_denied(
+        &client,
+        request("arena", &member, "game", LaneSpec::Datagram),
+    )
+    .await;
+    assert_eq!(
+        guest
+            .core(&lobby, CoreRequest::Read)
+            .await?
+            .layout
+            .primary
+            .as_str(),
+        "chat"
+    );
+    stop.cancel();
+    serving.await??;
+    listener.abort();
+    host.shutdown().await?;
+    guest_host.shutdown().await?;
+    Ok(())
 }

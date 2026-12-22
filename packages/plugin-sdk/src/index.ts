@@ -42,6 +42,8 @@ export {
   createSpaceClient,
   defineSpace,
   type DefinedSpace,
+  type DelegatedAuthorityConfig,
+  type PolicyParams,
   type GlobalSpaceBridge,
   type SpaceActDispatchResult,
   type SpaceActRequest,

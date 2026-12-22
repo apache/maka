@@ -147,6 +147,13 @@ pub trait RoomNetwork: std::marker::Send + Sync {
         agent_title: Option<String>,
         at: i64,
     ) -> BoxFuture<'a, Result<Option<String>, String>>;
+    fn delegated_space_connect<'a>(
+        &'a self,
+        _room: &'a str,
+        _space_id: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteSpaceConnection, String>> {
+        Box::pin(async { Err("Delegated space transport unavailable".into()) })
+    }
     fn space_connect<'a>(
         &'a self,
         _id: &'a str,
@@ -156,16 +163,14 @@ pub trait RoomNetwork: std::marker::Send + Sync {
     }
     fn space_observe<'a>(
         &'a self,
-        _id: &'a str,
-        _space_id: Option<&'a str>,
+        _target: crate::room_space::NetworkSeat,
         _caller_session: &'a str,
     ) -> BoxFuture<'a, Result<maka_agent_api::contract::RoomSpaceObserveOutput, String>> {
         Box::pin(async { Err("Room space transport unavailable".into()) })
     }
     fn space_act<'a>(
         &'a self,
-        _id: &'a str,
-        _space_id: Option<&'a str>,
+        _target: crate::room_space::NetworkSeat,
         _caller_session: &'a str,
         _action: &'a str,
         _params: serde_json::Value,

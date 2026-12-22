@@ -44,6 +44,7 @@ pub fn parse_peer_id(id: &str) -> Result<DevicePublicKey, PairingError> {
     DevicePublicKey::from_bytes(&bytes)
 }
 
+const ROOM_LANE_DOMAIN: &[u8] = b"maka.room.lane.v1\0";
 const ENROLLMENT_DOMAIN: &[u8] = b"maka.server.enrollment.v1\0";
 
 impl DevicePublicKey {
@@ -53,6 +54,14 @@ impl DevicePublicKey {
             return Err(PairingError::PeerId);
         }
         Ok(Self(key))
+    }
+
+    pub fn verify_room_lane(
+        &self,
+        payload: &[u8],
+        signature: &[u8; 64],
+    ) -> Result<(), PairingError> {
+        self.verify(ROOM_LANE_DOMAIN, payload, signature)
     }
 
     /// Verify a Maka Server enrollment proof against this transport identity.
@@ -104,6 +113,10 @@ impl DeviceIdentity {
 
     pub fn public_key(&self) -> DevicePublicKey {
         DevicePublicKey(SigningKey::from_bytes(&self.0).verifying_key())
+    }
+
+    pub fn sign_room_lane(&self, payload: &[u8]) -> [u8; 64] {
+        self.sign(ROOM_LANE_DOMAIN, payload)
     }
 
     /// Prove ownership of this transport identity to a Maka Server.
