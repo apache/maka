@@ -494,7 +494,7 @@ impl RemoteMutations {
                 | RemoteClientError::OperationNeedsReconciliation(_),
             ) => {
                 self.router
-                    .reconcile_remote(calls, id, "receipts", true)
+                    .reconcile_remote(calls, id, "receipts", true, None)
                     .await
             }
             result => result,

@@ -339,7 +339,9 @@ impl Bridge {
                 let operation = self.operations.journal.get(op_id).await.map_err(error)?;
                 let replay = scope == MUTATION_SCOPE
                     && operation.is_some_and(|operation| operation.reference_json.is_some());
-                let recovery = self.fleet.reconcile_remote(&calls, op_id, RECEIPTS, replay);
+                let recovery = self
+                    .fleet
+                    .reconcile_remote(&calls, op_id, RECEIPTS, replay, None);
                 if let Some(deadline) = deadline {
                     tokio::time::timeout_at(deadline, recovery)
                         .await
@@ -428,6 +430,7 @@ impl Bridge {
                     operation.op_id,
                     RECEIPTS,
                     operation.scope == MUTATION_SCOPE && operation.reference_json.is_some(),
+                    Some(self.chat_mutation_timeout),
                 )
                 .await;
             if operation.endpoint == "agent"

@@ -768,6 +768,92 @@ async fn attachment_cancel_before_prepare_closes_without_confirm() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_recovers_later_sends_when_an_older_receipt_stalls() {
+    let dir = tempfile::tempdir().unwrap();
+    let channel = HostChannel::new();
+    let attached = HostBridge::attach_with_timeouts(
+        channel.clone(),
+        dir.path().into(),
+        Handle::current(),
+        PROGRESS_ACK_STALL_TIMEOUT,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let bridge = &attached.bridge;
+    save_upload_test_host(bridge).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_, session, _anchor) = upload_receipt_connection(bridge, &listener).await;
+    let (_app, mut events) = attachment_driver(&attached, &channel);
+    let root: RootId = "root".parse().unwrap();
+    let calls = bridge.fleet.remote_calls(&root).unwrap();
+    let [older, later] = [Uuid::from_u128(1), Uuid::from_u128(2)];
+
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let mut references = Vec::new();
+        for (operation, chat) in [(older, "older-chat"), (later, "later-chat")] {
+            let call = bridge.fleet.call_remote_idempotent(
+                &calls,
+                operation,
+                "ios",
+                ("agent", "send", json!({"sessionId": chat})),
+                maka_remote_client::Attachments::new(),
+                (
+                    |_| std::future::ready(Ok(())),
+                    |_| std::future::ready(()),
+                    None,
+                ),
+            );
+            let (result, reference) = tokio::join!(call, async {
+                let (method, mut mutation) = open_rpc(&listener, session).await;
+                assert_eq!(method, "send");
+                prepare_mutation(&mut mutation).await
+            });
+            assert!(matches!(
+                result,
+                Err(RemoteClientError::MutationUncertain { .. })
+            ));
+            references.push(reference);
+        }
+        let journal = PendingOperationJournal::open(dir.path().join("pending-operations.sqlite3"))
+            .await
+            .unwrap();
+
+        bridge.remove_connection(&mut *bridge.state.lock().await, &root);
+        let (_, reconnected, _new_anchor) = upload_receipt_connection(bridge, &listener).await;
+        let _stalled = accept_receipt(&listener, reconnected, &references[0]).await;
+        let mut receipt = accept_receipt(&listener, reconnected, &references[1]).await;
+        finish_receipt(
+            &mut receipt,
+            &references[1],
+            json!({
+                "kind":"recorded","cleanup":{"kind":"confirmed"},"outcome":{"kind":"returned",
+                    "result":{"kind":"failure","diagnostic":"chat no longer accepts messages"}},
+            }),
+        )
+        .await;
+        assert_eq!(
+            events.recv().await.unwrap(),
+            json!({
+                "rootId": "root",
+                "sessionId": "later-chat",
+                "operationId": later,
+                "rejected": "chat no longer accepts messages",
+            })
+        );
+        let pending = journal.unresolved(&root).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].op_id, older);
+        assert_eq!(
+            pending[0].state,
+            maka_remote_client::OperationState::Uncertain
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconnect_recovers_confirmed_upload_ahead_of_stalled_journal_receipts() {
     let dir = tempfile::tempdir().unwrap();
     let channel = HostChannel::new();
@@ -1015,6 +1101,7 @@ fn attachment_driver(
         r#"
         import { host } from 'nsh';
         import { iosAttachments } from 'maka/host';
+        host.on('ios.recoveredSend', event => host.post('test.uploadEvent', event));
         host.on('ios.attachmentProgress', event => {
             if (event.phase === 'confirming') host.post('test.uploadEvent', event);
         });

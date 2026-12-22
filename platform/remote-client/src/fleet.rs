@@ -28,7 +28,9 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     future::Future,
+    io,
     sync::{Arc, RwLock},
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -443,7 +445,7 @@ impl FleetRouter {
         op_id: Uuid,
         receipt_endpoint: &str,
     ) -> Result<Value, RemoteClientError> {
-        self.reconcile_with(root_id, op_id, receipt_endpoint, true, None)
+        self.reconcile_with(root_id, op_id, receipt_endpoint, true, None, None)
             .await
     }
 
@@ -455,6 +457,7 @@ impl FleetRouter {
         op_id: Uuid,
         receipt_endpoint: &str,
         replay: bool,
+        receipt_read_timeout: Option<Duration>,
     ) -> Result<Value, RemoteClientError> {
         let root_id = calls
             .root_id()
@@ -462,8 +465,15 @@ impl FleetRouter {
             .map_err(|error: crate::InvalidRootId| {
                 RemoteClientError::Protocol(error.to_string())
             })?;
-        self.reconcile_with(&root_id, op_id, receipt_endpoint, replay, Some(calls))
-            .await
+        self.reconcile_with(
+            &root_id,
+            op_id,
+            receipt_endpoint,
+            replay,
+            Some(calls),
+            receipt_read_timeout,
+        )
+        .await
     }
 
     async fn reconcile_with(
@@ -473,6 +483,7 @@ impl FleetRouter {
         receipt_endpoint: &str,
         replay: bool,
         pinned: Option<&dyn RootTransport>,
+        receipt_read_timeout: Option<Duration>,
     ) -> Result<Value, RemoteClientError> {
         let operation = self
             .journal
@@ -498,9 +509,13 @@ impl FleetRouter {
         };
         if let Some(reference) = operation.reference_json {
             let reference: Value = serde_json::from_str(&reference)?;
-            let reply = transport
-                .call(receipt_endpoint, "read", reference.clone())
-                .await?;
+            let read = transport.call(receipt_endpoint, "read", reference.clone());
+            let reply = match receipt_read_timeout {
+                Some(timeout) => tokio::time::timeout(timeout, read)
+                    .await
+                    .map_err(|cause| io::Error::new(io::ErrorKind::TimedOut, cause))?,
+                None => read.await,
+            }?;
             if reply.get("reference") != Some(&reference) {
                 return Err(RemoteClientError::OperationReferenceChanged(op_id));
             }
