@@ -2069,9 +2069,11 @@ export function ChatScreen(
     const range = suggestions.caret();
     return range && validSelection(text, range) ? roomMentionAt(text, range) : null;
   });
+  const dismissedMention = signal<ReturnType<typeof roomMentionAt>>(null);
   const mentionChoices = computed(() => {
-    const query = mention()?.query.toLowerCase();
-    if (query == null) return [];
+    const current = mention();
+    if (!current || current === dismissedMention()) return [];
+    const query = current.query.toLowerCase();
     return [...members().values()].filter(
       (member) =>
         !member.unavailable &&
@@ -2725,15 +2727,19 @@ export function ChatScreen(
             },
           ],
   }));
-  const chatKeysEnabled = () =>
+  const composerKeysEnabled = () =>
     chatUnobstructed() &&
     !props.covered &&
     !dictation.active() &&
     !composing() &&
-    !suggestions.visible() &&
-    !mentionChoices().length;
+    !suggestions.visible();
+  const chatKeysEnabled = () => composerKeysEnabled() && !mentionChoices().length;
   effect(() => {
-    if (props.pendingSide || searching() || !chatKeysEnabled()) return;
+    if (props.pendingSide || searching() || !composerKeysEnabled()) return;
+    if (mentionChoices().length) {
+      const current = mention();
+      return keymap.bind('escape', () => dismissedMention.set(current), { when: 'always' });
+    }
     const editing = suggestions.focused();
     const when = editing ? 'always' : 'notEditing';
     cleanup(
