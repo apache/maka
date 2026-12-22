@@ -225,3 +225,69 @@ test('createPluginSettings reset clears cached inventory and detailFields when v
     drainCleanups();
   }
 });
+
+test('createPluginSettings tracks installed pure room space packages from management.roomSpaces', async () => {
+  const s = globalThis.__makaTestNsh.signal;
+  const active = s(true);
+  const operations = makeOperations();
+  const instance = makeInstance();
+
+  const host = {
+    async query(service, method) {
+      assert.equal(service, 'management');
+      if (method === 'instances') {
+        return {
+          source: { deployment: 'dep-1', revision: 1 },
+          instances: [instance],
+          next: null,
+        };
+      }
+      if (method === 'roomSpaces') {
+        return {
+          source: { stateDomain: 'root-1', deployment: 'dep-1', revision: 1 },
+          packages: [
+            {
+              package: { id: 'm4n5ter.room-poker', revision: 'sha256:abc' },
+              version: '0.1.0',
+              presentation: { displayName: 'Texas Holdem', description: '', localizations: {} },
+              spaces: [
+                {
+                  id: 'poker',
+                  displayName: 'Texas Holdem',
+                  description: '',
+                  defaultCompanionSpaces: ['maka.room.chat'],
+                  capabilities: ['reliable', 'datagram'],
+                },
+              ],
+            },
+          ],
+        };
+      }
+      throw new Error('unexpected query ' + service + '.' + method);
+    },
+  };
+
+  const runtime = {
+    contributions: () => [],
+    root: () => null,
+    source: () => ({ deployment: 'dep-1', revision: 1 }),
+  };
+  const context = {
+    services: { management: [{}] },
+    operations: {
+      pending: async () => [],
+      recover: async () => ({ receipt: { kind: 'missing' } }),
+    },
+  };
+
+  const owner = createPluginSettings(host, operations, active, runtime, context);
+  try {
+    owner.activate();
+    await flush();
+    const installed = owner.installedRoomPackage('M4n5ter/maka-room-poker', 'm4n5ter.room-poker');
+    assert.deepEqual(installed, { packageId: 'm4n5ter.room-poker', version: '0.1.0' });
+    assert.equal(owner.installedRoomPackage('M4n5ter/other', 'm4n5ter.other'), null);
+  } finally {
+    drainCleanups();
+  }
+});

@@ -97,6 +97,128 @@ impl Reliable {
         let _ = self.send.reset(1u32.into());
         let _ = self.recv.stop(1u32.into());
     }
+
+    pub fn into_split(self) -> (ReliableSend, ReliableRecv) {
+        (
+            ReliableSend {
+                id: self.id,
+                send: self.send,
+                direction: self.direction,
+                home: self.home,
+            },
+            ReliableRecv {
+                id: self.id,
+                recv: self.recv,
+                direction: self.direction,
+                home: self.home,
+                frame: FrameReader::default(),
+            },
+        )
+    }
+}
+
+pub struct ReliableSend {
+    pub id: LaneId,
+    send: RoomSendStream,
+    direction: Direction,
+    home: bool,
+}
+
+impl ReliableSend {
+    pub async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        if matches!(
+            (self.home, self.direction),
+            (true, Direction::ToHome) | (false, Direction::FromHome)
+        ) {
+            return Err("receive-only lane".into());
+        }
+        Ok(self.send.write_all(bytes).await?)
+    }
+
+    pub async fn write_frame(&mut self, payload: &[u8]) -> Result<()> {
+        let len = u32::try_from(payload.len()).map_err(|_| "reliable frame too large")?;
+        self.write_all(&len.to_be_bytes()).await?;
+        self.write_all(payload).await
+    }
+
+    pub fn reset(&mut self) {
+        let _ = self.send.reset(1u32.into());
+    }
+}
+
+#[derive(Default)]
+struct FrameReader {
+    header: [u8; 4],
+    header_read: usize,
+    body: Option<Vec<u8>>,
+    body_read: usize,
+}
+
+pub struct ReliableRecv {
+    pub id: LaneId,
+    recv: RoomRecvStream,
+    direction: Direction,
+    home: bool,
+    frame: FrameReader,
+}
+
+impl ReliableRecv {
+    pub async fn read(&mut self, bytes: &mut [u8]) -> Result<Option<usize>> {
+        if matches!(
+            (self.home, self.direction),
+            (true, Direction::FromHome) | (false, Direction::ToHome)
+        ) {
+            return Err("send-only lane".into());
+        }
+        Ok(self.recv.read(bytes).await?)
+    }
+
+    /// Cancel-safe length-prefixed frame reader: partial header/body progress lives on `self`.
+    pub async fn read_frame(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+        if matches!(
+            (self.home, self.direction),
+            (true, Direction::FromHome) | (false, Direction::ToHome)
+        ) {
+            return Err("send-only lane".into());
+        }
+        while self.frame.header_read < 4 {
+            match self
+                .recv
+                .read(&mut self.frame.header[self.frame.header_read..])
+                .await?
+            {
+                None if self.frame.header_read == 0 => return Ok(None),
+                None => {
+                    self.frame = FrameReader::default();
+                    return Err("unexpected EOF in reliable frame header".into());
+                }
+                Some(n) => self.frame.header_read += n,
+            }
+        }
+        let len = u32::from_be_bytes(self.frame.header) as usize;
+        if len > max_bytes {
+            self.frame = FrameReader::default();
+            return Err("reliable frame exceeds limit".into());
+        }
+        let body = self.frame.body.get_or_insert_with(|| vec![0u8; len]);
+        while self.frame.body_read < body.len() {
+            match self.recv.read(&mut body[self.frame.body_read..]).await? {
+                None => {
+                    self.frame = FrameReader::default();
+                    return Err("unexpected EOF in reliable frame body".into());
+                }
+                Some(n) => self.frame.body_read += n,
+            }
+        }
+        let completed = self.frame.body.take().unwrap_or_default();
+        self.frame.header_read = 0;
+        self.frame.body_read = 0;
+        Ok(Some(completed))
+    }
+
+    pub fn stop(&mut self) {
+        let _ = self.recv.stop(1u32.into());
+    }
 }
 
 pub struct Datagram {

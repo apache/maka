@@ -116,6 +116,57 @@ pub enum DesktopCapability {
     MenuBarItems,
 }
 
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum RoomSpaceCapability {
+    Reliable,
+    Datagram,
+    Bulk,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoomSpaceDeclaration {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: String,
+    pub host_entry: String,
+    pub ui_entry: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_companion_spaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<RoomSpaceCapability>,
+}
+
+/// Public room-space metadata safe to expose to UI pickers (never includes hostEntry).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoomSpaceSummary {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_companion_spaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<RoomSpaceCapability>,
+}
+
+impl From<&RoomSpaceDeclaration> for RoomSpaceSummary {
+    fn from(space: &RoomSpaceDeclaration) -> Self {
+        Self {
+            id: space.id.clone(),
+            display_name: space.display_name.clone(),
+            description: space.description.clone(),
+            default_companion_spaces: space.default_companion_spaces.clone(),
+            capabilities: space.capabilities.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UiEntry {

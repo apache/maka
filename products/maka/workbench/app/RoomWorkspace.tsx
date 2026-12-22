@@ -142,6 +142,21 @@ import {
   RoomMembersModal,
   RoomWorkingFooter,
 } from './RoomPanels';
+
+import { CreateRoomSpaceSelector, RoomSpacesModal, RoomSpaceStage } from './RoomSpacePicker';
+import {
+  CHAT_PACKAGE,
+  buildInitialRoomLayout,
+  defaultChatLayout,
+  hasChatSpace,
+  isChatPrimary,
+  loadInstalledRoomSpaces,
+  normalizeRoomLayout,
+  primarySpaceBinding,
+  switchPrimarySpace,
+  type InstalledRoomSpaceOption,
+  type RoomLayout,
+} from './roomSpacesCore';
 import {
   roomDayKey,
   applyRoomWatchUpdate,
@@ -364,6 +379,17 @@ export function createRoomWorkspace(options: {
   const createWorkspaceLabel = signal('');
   const choosingWorkspace = signal(false);
   const createBusy = signal(false);
+  const installedRoomSpaces = signal<InstalledRoomSpaceOption[]>([]);
+  const createSpace = signal<InstalledRoomSpaceOption | null>(null);
+  const createIncludeChat = signal(true);
+  const refreshInstalledSpaces = async () => {
+    try {
+      const spaces = await loadInstalledRoomSpaces(host);
+      if (alive) installedRoomSpaces.set(spaces);
+    } catch {
+      // Keep previous list if host is reconnecting.
+    }
+  };
   const renaming = signal<AgentSession | null>(null);
   let renameInput: InputRef | undefined;
   let createInput: InputRef | undefined;
@@ -468,6 +494,9 @@ export function createRoomWorkspace(options: {
     error.set('');
     createTitle.set('');
     createTopic.set('');
+    createSpace.set(null);
+    createIncludeChat.set(true);
+    void refreshInstalledSpaces();
     const currentAgent = options.agentSession();
     const currentRoom = selected() ? known().get(selected()!) : undefined;
     if (currentRoom) {
@@ -505,11 +534,16 @@ export function createRoomWorkspace(options: {
     createBusy.set(true);
     error.set('');
     try {
+      const selectedSpace = createSpace();
+      const layout = selectedSpace
+        ? buildInitialRoomLayout(selectedSpace, createIncludeChat())
+        : undefined;
       const observed = await host.control('create', {
         kind: 'room',
         title: createTitle().trim(),
         labels: [],
         workspace,
+        ...(layout ? { layout } : {}),
       });
       const result = roomResult<AgentCreated>(observed.reply);
       if (result.kind !== 'created') throw new Error(result.kind);
@@ -1252,6 +1286,23 @@ export function createRoomWorkspace(options: {
               </Text>
             </Button>
           </View>
+          <If when={installedRoomSpaces().length > 0}>
+            <CreateRoomSpaceSelector
+              installed={installedRoomSpaces}
+              selected={createSpace}
+              includeChat={createIncludeChat}
+              onSelect={(option) => {
+                createSpace.set(option);
+                if (option) {
+                  createIncludeChat.set(
+                    option.defaultCompanionSpaces.length === 0 ||
+                      option.defaultCompanionSpaces.includes(CHAT_PACKAGE),
+                  );
+                }
+              }}
+              onIncludeChatChange={(next) => createIncludeChat.set(next)}
+            />
+          </If>
         </View>
         <If when={error()}>
           <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
@@ -1802,6 +1853,82 @@ export function RoomTimeline(props: {
     return result.page;
   };
 
+  const roomLayout = signal<RoomLayout>(defaultChatLayout());
+  const spacesOpen = signal(false);
+  const chatDrawerOpen = signal(false);
+  const localEscapedToChat = signal(false);
+  const detailInstalledSpaces = signal<InstalledRoomSpaceOption[]>([]);
+
+  const refreshDetailInstalledSpaces = async (): Promise<void> => {
+    if (guest) return;
+    try {
+      const list = await loadInstalledRoomSpaces(props.host);
+      if (alive) detailInstalledSpaces.set(list);
+    } catch {
+      // Keep previous list while host refreshes.
+    }
+  };
+
+  const loadRoomLayout = async (): Promise<void> => {
+    try {
+      const res = roomResult<RoomManageOutput>(
+        (
+          await props.host.control('roomManage', {
+            sessionId: props.sessionId,
+            action: { kind: 'read_core' },
+          })
+        ).reply,
+      );
+      if (!alive || res.kind !== 'core') return;
+      const next = normalizeRoomLayout(res.core.layout);
+      const prevPrimary = untracked(roomLayout).primary;
+      roomLayout.set(next);
+      if (next.primary !== prevPrimary) {
+        localEscapedToChat.set(false);
+      }
+    } catch {
+      // Rooms without core layout fall back to built-in chat.
+    }
+  };
+
+  const updateRoomLayout = async (next: RoomLayout): Promise<void> => {
+    const res = roomResult<RoomManageOutput>(
+      (
+        await props.host.control('roomManage', {
+          sessionId: props.sessionId,
+          action: { kind: 'set_layout', layout: next },
+        })
+      ).reply,
+    );
+    if (!alive) return;
+    if (res.kind === 'layout_updated') {
+      roomLayout.set(normalizeRoomLayout(res.layout));
+      localEscapedToChat.set(false);
+    }
+  };
+
+  const activeSpaceBinding = () => primarySpaceBinding(roomLayout());
+  const escapedFromPlugin = () => localEscapedToChat() && !isChatPrimary(roomLayout());
+  const pluginSpaceActive = () => !localEscapedToChat() && !isChatPrimary(roomLayout());
+  const primarySpaceTitle = () => {
+    const binding = activeSpaceBinding();
+    if (!binding || binding.package === CHAT_PACKAGE) return tr('Chat');
+    const matched = detailInstalledSpaces().find(
+      (item) => item.packageId === binding.package && item.spaceId === binding.entry,
+    );
+    return matched?.displayName ?? binding.id;
+  };
+  const activeSpaceTitle = () => (escapedFromPlugin() ? tr('Chat') : primarySpaceTitle());
+  const escapePluginSpace = () => {
+    const layout = roomLayout();
+    const chat = layout.spaces.find((s: { package: string }) => s.package === CHAT_PACKAGE);
+    if (!guest && chat) {
+      void updateRoomLayout(switchPrimarySpace(layout, chat.id));
+    } else {
+      localEscapedToChat.set(true);
+    }
+  };
+
   const loadState = async (): Promise<void> => {
     const state = await props.host.query('agent', 'roomState', { sessionId: props.sessionId });
     if (!alive) return;
@@ -1812,7 +1939,9 @@ export function RoomTimeline(props: {
       members.set(state.members);
       pinnedMessages.set(state.pinned);
     });
+    void loadRoomLayout();
     if (guest) return;
+    void refreshDetailInstalledSpaces();
     props.rememberParticipants?.(state.members);
     void props.resolveNames(state.members.filter((member) => member.rootId).map(roomMemberId));
   };
@@ -2537,6 +2666,13 @@ export function RoomTimeline(props: {
           }}
         />
       </If>
+      <RoomMenuItem
+        label={tr('Room spaces')}
+        select={() => {
+          void refreshDetailInstalledSpaces();
+          spacesOpen.set(true);
+        }}
+      />
       <RoomMenuItem label={tr('Room members')} select={() => membersOpen.set(true)} />
     </>
   );
@@ -2569,6 +2705,14 @@ export function RoomTimeline(props: {
               pinned={pinnedMessages}
               inspecting={() => props.inspecting?.() ?? null}
               name={name}
+              spaceLabel={activeSpaceTitle}
+              spacePluginActive={pluginSpaceActive}
+              returnToSpaceLabel={() => (escapedFromPlugin() ? primarySpaceTitle() : null)}
+              onReturnToSpace={() => localEscapedToChat.set(false)}
+              onOpenSpaces={() => {
+                void refreshDetailInstalledSpaces();
+                spacesOpen.set(true);
+              }}
               onOpenAgent={openAgent}
               onOpenMembers={() => membersOpen.set(true)}
               onJump={(id) => void focusMessage(id)}
@@ -2579,375 +2723,441 @@ export function RoomTimeline(props: {
         />
       </If>
 
-      <View style={{ flex: 1, minHeight: 0, position: 'relative' }}>
-        <Scroll
-          accessibilityLabel={tr('Room messages')}
-          ref={(node) => {
-            scroll = node;
-          }}
-          style={{ flex: 1, minHeight: 0 }}
-          onLayout={({ bounds }) => {
-            viewportHeight = bounds.size.height;
-            tryPlace();
-          }}
-          onScrollDragStart={() => {
-            cancelRoomRestore();
-            stopPlacing();
-          }}
-          onScrollIntent={() => {
-            cancelRoomRestore();
-            stopPlacing();
-          }}
-          onScroll={(event) => {
-            scrollY = event.offset.y;
-            viewportHeight = event.size.height;
-            if (pendingRestore === null && !positionUnsettled()) {
-              atEnd.set(
-                event.offset.y >=
-                  event.contentSize.height - event.size.height - ROOM_AT_END_THRESHOLD,
-              );
-              scheduleRoomScrollSave();
-            }
-          }}
-          contentStyle={{ paddingHorizontal: 24, paddingVertical: ROOM_CONTENT_PADDING_VERTICAL }}
-        >
-          <View
-            style={{ width: '100%', maxWidth: 912, alignSelf: 'center' }}
-            onLayout={({ bounds }) => {
-              contentHeight = bounds.size.height;
-              if (prependAnchor) {
-                scroll?.scrollTo({
-                  y: prependAnchor.y + bounds.size.height - prependAnchor.height,
-                  animated: false,
-                });
-                prependAnchor = null;
-              } else if (pendingRestore) {
-                tryApplyRestore();
-              } else if (holdTail()) {
-                tryPlace();
-              } else if (atEnd() && after() === null) scroll?.scrollToEnd({ animated: false });
-            }}
-          >
-            <If when={before()}>
-              <Button
-                accessibilityLabel={tr('Earlier messages')}
-                disabled={loadingEarlier()}
-                onPress={() => void earlier()}
-                style={{ ...controlStyle(), alignSelf: 'center', marginBottom: 12 }}
-              >
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                  {tr('Earlier messages')}
-                </Text>
-              </Button>
-            </If>
-
-            <If when={initialSurface().kind === 'loading'}>
-              <View style={{ padding: 24, alignItems: 'center' }}>
-                <LoadingIndicator />
-              </View>
-            </If>
-
-            <If when={initialError() !== null}>
-              <RegionEmptyError
-                tone="danger"
-                title={initialError()?.message ?? ''}
-                detail={initialError()?.reconnecting ? tr('Reconnecting…') : undefined}
-                action={{
-                  label: tr('Retry'),
-                  disabled: connecting(),
-                  onPress: () => void start(true),
-                }}
-                style={{ paddingVertical: 72 }}
-              />
-            </If>
-
-            <If when={ready() && messages().length === 0 && visibleSending() === null}>
-              <RoomEmptySeating
-                sessionId={props.sessionId}
-                members={members}
-                name={name}
-                onOpenAgent={openAgent}
-                onOpenMembers={() => membersOpen.set(true)}
-              />
-            </If>
-
-            <Each of={messages()} key={(message) => message.id}>
-              {(message, index) => {
-                const prev = () => (index() > 0 ? messages()[index() - 1] : undefined);
-                const sameDayAsPrev = computed(() => {
-                  const p = prev();
-                  if (!p) return false;
-                  const tz = currentTimeZone();
-                  return roomDayKey(p.at, tz) === roomDayKey(message().at, tz);
-                });
-                const showDate = () => !sameDayAsPrev();
-                const startsNew = () => firstUnreadId() === message().id;
-                const continuation = computed(
-                  () =>
-                    !startsNew() &&
-                    sameDayAsPrev() &&
-                    isSameDayGroupContinuation(prev(), message()),
-                );
-                return (
-                  <RoomMessageRow
-                    guest={guest}
-                    sessionId={props.sessionId}
-                    avatarId={avatarId}
-                    roomTitle={props.title}
-                    multiSelect={batchExport.selection}
-                    through={throughSignal}
-                    message={message}
-                    isFirst={() => index() === 0}
-                    isContinuation={continuation}
-                    showDateDivider={showDate}
-                    showNewDivider={startsNew}
-                    dayLabel={() => dayLabelOf(message().at)}
-                    isLive={() => liveAddedIds.has(message().id)}
-                    isHighlighted={() => highlightedId() === message().id}
-                    highlightTick={highlightTick}
-                    isEditing={() => editingMessageId() === message().id}
-                    isSavingEdit={savingEdit}
-                    editDraft={editDraft}
-                    setEditDraft={(v) => editDraft.set(v)}
-                    inspecting={() => props.inspecting?.() ?? null}
-                    repliedMessage={() =>
-                      message().replyTo ? map().get(message().replyTo!) : undefined
-                    }
-                    name={name}
-                    burstFor={(emoji) => reactionBursts().get(message().id + ':' + emoji) ?? 0}
-                    onBurstDone={(emoji) => clearReactionBurst(message().id, emoji)}
-                    onRowLayout={handleRowLayout}
-                    onError={(reason) => error.set(reasonText(reason))}
-                    onReply={(msg) => composer?.reply(msg)}
-                    onJump={(id) => void focusMessage(id)}
-                    onReact={toggleReaction}
-                    onTogglePin={togglePin}
-                    onStartEdit={(msg) => {
-                      if (savingEdit()) return;
-                      editingMessageId.set(msg.id);
-                      editDraft.set(msg.content.text);
-                    }}
-                    onSaveEdit={() => void saveEdit()}
-                    onCancelEdit={() => {
-                      if (savingEdit()) return;
-                      editingMessageId.set(null);
-                      editDraft.set('');
-                    }}
-                    onDelete={deleteMessage}
-                    onOpenAgent={openAgent}
-                    onOpenLink={openLink}
-                    onPreviewImage={(image) => viewer.set(image)}
-                    onOpenAttachment={props.openAttachment}
-                    onUserScroll={() => {}}
-                  />
-                );
-              }}
-            </Each>
-
-            <If when={visibleSending() !== null}>
-              {(() => {
-                const outgoing = () =>
-                  visibleSending() ?? sending()?.message ?? SENDING_PLACEHOLDER;
-                const prev = () => messages().at(-1);
-                const sameDayAsPrev = computed(() => {
-                  const p = prev();
-                  if (!p) return false;
-                  const tz = currentTimeZone();
-                  return roomDayKey(p.at, tz) === roomDayKey(outgoing().at, tz);
-                });
-                const continuation = computed(
-                  () => sameDayAsPrev() && isSameDayGroupContinuation(prev(), outgoing()),
-                );
-                return (
-                  <RoomMessageRow
-                    guest={guest}
-                    sending
-                    sessionId={props.sessionId}
-                    avatarId={avatarId}
-                    through={throughSignal}
-                    message={outgoing}
-                    isFirst={() => messages().length === 0}
-                    isContinuation={continuation}
-                    showDateDivider={() => !sameDayAsPrev()}
-                    dayLabel={() => dayLabelOf(outgoing().at)}
-                    isLive={() => true}
-                    isHighlighted={() => false}
-                    highlightTick={() => 0}
-                    isEditing={() => false}
-                    editDraft={() => ''}
-                    setEditDraft={() => {}}
-                    inspecting={() => null}
-                    repliedMessage={() =>
-                      outgoing().replyTo ? map().get(outgoing().replyTo!) : undefined
-                    }
-                    name={name}
-                    burstFor={() => 0}
-                    onReply={() => {}}
-                    onJump={(id) => void focusMessage(id)}
-                    onReact={() => {}}
-                    onTogglePin={() => {}}
-                    onStartEdit={() => {}}
-                    onSaveEdit={() => {}}
-                    onCancelEdit={() => {}}
-                    onDelete={() => {}}
-                    onOpenAgent={openAgent}
-                    onOpenLink={openLink}
-                    onPreviewImage={(image) => viewer.set(image)}
-                    onOpenAttachment={props.openAttachment}
-                    onUserScroll={() => {}}
-                  />
-                );
-              })()}
-            </If>
-
-            <If when={after()}>
-              <Button
-                accessibilityLabel={tr('Newer messages')}
-                disabled={loadingNewer()}
-                onPress={() => void newer()}
-                style={{ ...controlStyle(), alignSelf: 'center', marginTop: 12 }}
-              >
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                  {tr('Newer messages')}
-                </Text>
-              </Button>
-            </If>
-
-            <RoomWorkingFooter
-              sessionId={props.sessionId}
-              members={members}
-              onOpenAgent={openAgent}
+      <View
+        style={{
+          flex: 1,
+          minHeight: 0,
+          flexDirection: pluginSpaceActive() ? 'row' : 'column',
+        }}
+      >
+        <If when={pluginSpaceActive()}>
+          <View style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
+            <RoomSpaceStage
+              host={props.host}
+              roomId={props.sessionId}
+              spaceId={activeSpaceBinding()?.id ?? ''}
+              title={primarySpaceTitle()}
+              hasChatDrawer={hasChatSpace(roomLayout())}
+              chatDrawerOpen={chatDrawerOpen}
+              onToggleChatDrawer={() => chatDrawerOpen.set(!chatDrawerOpen())}
+              onEscape={escapePluginSpace}
             />
           </View>
-        </Scroll>
+        </If>
 
-        {/* Floating absolute Latest circular button (never shifts scroll height) */}
-        <Presence
-          when={Boolean(after()) || !atEnd() || unseenCount() > 0}
-          class={
-            platform.idiom === 'terminal'
-              ? undefined
-              : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
-          }
-          startingClass={
-            platform.idiom === 'terminal' ? undefined : 'opacity-0 translate-y-[8px] scale-[0.94]'
-          }
-          endingClass={
-            platform.idiom === 'terminal'
-              ? undefined
-              : `opacity-0 translate-y-[6px] scale-[0.94] duration-${motion.overlayExit}`
-          }
-          style={[
-            {
-              position: 'absolute',
-              right: 24,
-              bottom: 14,
-            },
-            {
-              pointerEvents: Boolean(after()) || !atEnd() || unseenCount() > 0 ? 'auto' : 'none',
-            },
-          ]}
+        <View
+          style={{
+            flex: pluginSpaceActive() ? 'none' : 1,
+            width: pluginSpaceActive() ? 360 : 'auto',
+            minWidth: 0,
+            minHeight: 0,
+            flexDirection: 'column',
+            display:
+              !pluginSpaceActive() || (hasChatSpace(roomLayout()) && chatDrawerOpen())
+                ? 'flex'
+                : 'none',
+            borderLeftWidth: pluginSpaceActive() ? lineWidth() : 0,
+            borderLeftColor: C.line,
+          }}
         >
-          <Button
-            accessibilityLabel={tr('Latest')}
-            disabled={!(Boolean(after()) || !atEnd() || unseenCount() > 0)}
-            onPress={() => {
-              if (Boolean(after()) || !atEnd() || unseenCount() > 0) void latest();
-            }}
-            style={{
-              minWidth: 34,
-              height: 34,
-              paddingHorizontal: unseenCount() > 0 ? 10 : 0,
-              borderRadius: radius(PILL),
-              backgroundColor: C.floating,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: 4,
-            }}
-            surface="filled"
-            fill={C.floating}
-            focusStyle={quietFocusStyle()}
-          >
-            <Icon name="latest" size={14} color={unseenCount() > 0 ? C.accentText : C.secondary} />
-            <If when={unseenCount() > 0}>
-              <SubtleNumber
-                value={unseenCount()}
-                style={{
-                  fontSize: fontSizes.small,
-                  fontWeight: fontWeights.medium,
-                  color: C.accentText,
+          <View style={{ flex: 1, minHeight: 0, position: 'relative' }}>
+            <Scroll
+              accessibilityLabel={tr('Room messages')}
+              ref={(node) => {
+                scroll = node;
+              }}
+              style={{ flex: 1, minHeight: 0 }}
+              onLayout={({ bounds }) => {
+                viewportHeight = bounds.size.height;
+                tryPlace();
+              }}
+              onScrollDragStart={() => {
+                cancelRoomRestore();
+                stopPlacing();
+              }}
+              onScrollIntent={() => {
+                cancelRoomRestore();
+                stopPlacing();
+              }}
+              onScroll={(event) => {
+                scrollY = event.offset.y;
+                viewportHeight = event.size.height;
+                if (pendingRestore === null && !positionUnsettled()) {
+                  atEnd.set(
+                    event.offset.y >=
+                      event.contentSize.height - event.size.height - ROOM_AT_END_THRESHOLD,
+                  );
+                  scheduleRoomScrollSave();
+                }
+              }}
+              contentStyle={{
+                paddingHorizontal: 24,
+                paddingVertical: ROOM_CONTENT_PADDING_VERTICAL,
+              }}
+            >
+              <View
+                style={{ width: '100%', maxWidth: 912, alignSelf: 'center' }}
+                onLayout={({ bounds }) => {
+                  contentHeight = bounds.size.height;
+                  if (prependAnchor) {
+                    scroll?.scrollTo({
+                      y: prependAnchor.y + bounds.size.height - prependAnchor.height,
+                      animated: false,
+                    });
+                    prependAnchor = null;
+                  } else if (pendingRestore) {
+                    tryApplyRestore();
+                  } else if (holdTail()) {
+                    tryPlace();
+                  } else if (atEnd() && after() === null) scroll?.scrollToEnd({ animated: false });
                 }}
-              />
-            </If>
-          </Button>
-        </Presence>
+              >
+                <If when={before()}>
+                  <Button
+                    accessibilityLabel={tr('Earlier messages')}
+                    disabled={loadingEarlier()}
+                    onPress={() => void earlier()}
+                    style={{ ...controlStyle(), alignSelf: 'center', marginBottom: 12 }}
+                  >
+                    <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                      {tr('Earlier messages')}
+                    </Text>
+                  </Button>
+                </If>
+
+                <If when={initialSurface().kind === 'loading'}>
+                  <View style={{ padding: 24, alignItems: 'center' }}>
+                    <LoadingIndicator />
+                  </View>
+                </If>
+
+                <If when={initialError() !== null}>
+                  <RegionEmptyError
+                    tone="danger"
+                    title={initialError()?.message ?? ''}
+                    detail={initialError()?.reconnecting ? tr('Reconnecting…') : undefined}
+                    action={{
+                      label: tr('Retry'),
+                      disabled: connecting(),
+                      onPress: () => void start(true),
+                    }}
+                    style={{ paddingVertical: 72 }}
+                  />
+                </If>
+
+                <If when={ready() && messages().length === 0 && visibleSending() === null}>
+                  <RoomEmptySeating
+                    sessionId={props.sessionId}
+                    members={members}
+                    name={name}
+                    onOpenAgent={openAgent}
+                    onOpenMembers={() => membersOpen.set(true)}
+                  />
+                </If>
+
+                <Each of={messages()} key={(message) => message.id}>
+                  {(message, index) => {
+                    const prev = () => (index() > 0 ? messages()[index() - 1] : undefined);
+                    const sameDayAsPrev = computed(() => {
+                      const p = prev();
+                      if (!p) return false;
+                      const tz = currentTimeZone();
+                      return roomDayKey(p.at, tz) === roomDayKey(message().at, tz);
+                    });
+                    const showDate = () => !sameDayAsPrev();
+                    const startsNew = () => firstUnreadId() === message().id;
+                    const continuation = computed(
+                      () =>
+                        !startsNew() &&
+                        sameDayAsPrev() &&
+                        isSameDayGroupContinuation(prev(), message()),
+                    );
+                    return (
+                      <RoomMessageRow
+                        guest={guest}
+                        sessionId={props.sessionId}
+                        avatarId={avatarId}
+                        roomTitle={props.title}
+                        multiSelect={batchExport.selection}
+                        through={throughSignal}
+                        message={message}
+                        isFirst={() => index() === 0}
+                        isContinuation={continuation}
+                        showDateDivider={showDate}
+                        showNewDivider={startsNew}
+                        dayLabel={() => dayLabelOf(message().at)}
+                        isLive={() => liveAddedIds.has(message().id)}
+                        isHighlighted={() => highlightedId() === message().id}
+                        highlightTick={highlightTick}
+                        isEditing={() => editingMessageId() === message().id}
+                        isSavingEdit={savingEdit}
+                        editDraft={editDraft}
+                        setEditDraft={(v) => editDraft.set(v)}
+                        inspecting={() => props.inspecting?.() ?? null}
+                        repliedMessage={() =>
+                          message().replyTo ? map().get(message().replyTo!) : undefined
+                        }
+                        name={name}
+                        burstFor={(emoji) => reactionBursts().get(message().id + ':' + emoji) ?? 0}
+                        onBurstDone={(emoji) => clearReactionBurst(message().id, emoji)}
+                        onRowLayout={handleRowLayout}
+                        onError={(reason) => error.set(reasonText(reason))}
+                        onReply={(msg) => composer?.reply(msg)}
+                        onJump={(id) => void focusMessage(id)}
+                        onReact={toggleReaction}
+                        onTogglePin={togglePin}
+                        onStartEdit={(msg) => {
+                          if (savingEdit()) return;
+                          editingMessageId.set(msg.id);
+                          editDraft.set(msg.content.text);
+                        }}
+                        onSaveEdit={() => void saveEdit()}
+                        onCancelEdit={() => {
+                          if (savingEdit()) return;
+                          editingMessageId.set(null);
+                          editDraft.set('');
+                        }}
+                        onDelete={deleteMessage}
+                        onOpenAgent={openAgent}
+                        onOpenLink={openLink}
+                        onPreviewImage={(image) => viewer.set(image)}
+                        onOpenAttachment={props.openAttachment}
+                        onUserScroll={() => {}}
+                      />
+                    );
+                  }}
+                </Each>
+
+                <If when={visibleSending() !== null}>
+                  {(() => {
+                    const outgoing = () =>
+                      visibleSending() ?? sending()?.message ?? SENDING_PLACEHOLDER;
+                    const prev = () => messages().at(-1);
+                    const sameDayAsPrev = computed(() => {
+                      const p = prev();
+                      if (!p) return false;
+                      const tz = currentTimeZone();
+                      return roomDayKey(p.at, tz) === roomDayKey(outgoing().at, tz);
+                    });
+                    const continuation = computed(
+                      () => sameDayAsPrev() && isSameDayGroupContinuation(prev(), outgoing()),
+                    );
+                    return (
+                      <RoomMessageRow
+                        guest={guest}
+                        sending
+                        sessionId={props.sessionId}
+                        avatarId={avatarId}
+                        through={throughSignal}
+                        message={outgoing}
+                        isFirst={() => messages().length === 0}
+                        isContinuation={continuation}
+                        showDateDivider={() => !sameDayAsPrev()}
+                        dayLabel={() => dayLabelOf(outgoing().at)}
+                        isLive={() => true}
+                        isHighlighted={() => false}
+                        highlightTick={() => 0}
+                        isEditing={() => false}
+                        editDraft={() => ''}
+                        setEditDraft={() => {}}
+                        inspecting={() => null}
+                        repliedMessage={() =>
+                          outgoing().replyTo ? map().get(outgoing().replyTo!) : undefined
+                        }
+                        name={name}
+                        burstFor={() => 0}
+                        onReply={() => {}}
+                        onJump={(id) => void focusMessage(id)}
+                        onReact={() => {}}
+                        onTogglePin={() => {}}
+                        onStartEdit={() => {}}
+                        onSaveEdit={() => {}}
+                        onCancelEdit={() => {}}
+                        onDelete={() => {}}
+                        onOpenAgent={openAgent}
+                        onOpenLink={openLink}
+                        onPreviewImage={(image) => viewer.set(image)}
+                        onOpenAttachment={props.openAttachment}
+                        onUserScroll={() => {}}
+                      />
+                    );
+                  })()}
+                </If>
+
+                <If when={after()}>
+                  <Button
+                    accessibilityLabel={tr('Newer messages')}
+                    disabled={loadingNewer()}
+                    onPress={() => void newer()}
+                    style={{ ...controlStyle(), alignSelf: 'center', marginTop: 12 }}
+                  >
+                    <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                      {tr('Newer messages')}
+                    </Text>
+                  </Button>
+                </If>
+
+                <RoomWorkingFooter
+                  sessionId={props.sessionId}
+                  members={members}
+                  onOpenAgent={openAgent}
+                />
+              </View>
+            </Scroll>
+
+            {/* Floating absolute Latest circular button (never shifts scroll height) */}
+            <Presence
+              when={Boolean(after()) || !atEnd() || unseenCount() > 0}
+              class={
+                platform.idiom === 'terminal'
+                  ? undefined
+                  : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+              }
+              startingClass={
+                platform.idiom === 'terminal'
+                  ? undefined
+                  : 'opacity-0 translate-y-[8px] scale-[0.94]'
+              }
+              endingClass={
+                platform.idiom === 'terminal'
+                  ? undefined
+                  : `opacity-0 translate-y-[6px] scale-[0.94] duration-${motion.overlayExit}`
+              }
+              style={[
+                {
+                  position: 'absolute',
+                  right: 24,
+                  bottom: 14,
+                },
+                {
+                  pointerEvents:
+                    Boolean(after()) || !atEnd() || unseenCount() > 0 ? 'auto' : 'none',
+                },
+              ]}
+            >
+              <Button
+                accessibilityLabel={tr('Latest')}
+                disabled={!(Boolean(after()) || !atEnd() || unseenCount() > 0)}
+                onPress={() => {
+                  if (Boolean(after()) || !atEnd() || unseenCount() > 0) void latest();
+                }}
+                style={{
+                  minWidth: 34,
+                  height: 34,
+                  paddingHorizontal: unseenCount() > 0 ? 10 : 0,
+                  borderRadius: radius(PILL),
+                  backgroundColor: C.floating,
+                  borderWidth: lineWidth(),
+                  borderColor: C.line,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 4,
+                }}
+                surface="filled"
+                fill={C.floating}
+                focusStyle={quietFocusStyle()}
+              >
+                <Icon
+                  name="latest"
+                  size={14}
+                  color={unseenCount() > 0 ? C.accentText : C.secondary}
+                />
+                <If when={unseenCount() > 0}>
+                  <SubtleNumber
+                    value={unseenCount()}
+                    style={{
+                      fontSize: fontSizes.small,
+                      fontWeight: fontWeights.medium,
+                      color: C.accentText,
+                    }}
+                  />
+                </If>
+              </Button>
+            </Presence>
+          </View>
+
+          <MessageSelectionBar controller={batchExport} />
+
+          <RoomComposer
+            guest={guest}
+            sessionId={props.sessionId}
+            avatarId={avatarId}
+            workspacePath={props.workspacePath}
+            activeStageContext={props.activeStageContext}
+            members={members}
+            waitingMembers={waitingMembers}
+            promptHistory={promptHistory}
+            streamError={() => (ready() && !appUpdater.isInstalling() ? error() : '')}
+            retryStream={() => {
+              if (streamBroken()) {
+                void start(true);
+              } else {
+                error.set('');
+                void refresh().catch((reason) => {
+                  if (alive) error.set(reasonText(reason));
+                });
+              }
+            }}
+            name={name}
+            resolveNames={props.resolveNames}
+            message={(id) => map().get(id)}
+            searchSessions={props.searchSessions}
+            openAgent={openAgent}
+            posted={async () => {
+              await refresh();
+            }}
+            sending={(message) => {
+              if (message && visit().phase !== 'away') {
+                tickets++;
+                pendingBoundary = null;
+                visit.set({ phase: 'reading', readSeq: null });
+              }
+              sending.set(
+                message ? { message, after: sending()?.after ?? loadedSequence() } : null,
+              );
+              if (message && after() === null) {
+                cancelRoomRestore();
+                cancelRoomScrollSave();
+                clearSessionReadingPosition(props.sessionId);
+                // Following the row's layout keeps it in view even when the user was a little above the end.
+                atEnd.set(true);
+                scroll?.scrollToEnd({ animated: !reduceMotion() });
+              }
+            }}
+            preview={(image) => viewer.set(image)}
+            openAttachment={props.openAttachment}
+            attach={(handle) => {
+              composer = handle;
+              props.attach(
+                handle
+                  ? {
+                      ...handle,
+                      async flush() {
+                        persistRoomScrollPosition();
+                        await handle.flush();
+                      },
+                    }
+                  : null,
+              );
+            }}
+          />
+        </View>
       </View>
 
-      <MessageSelectionBar controller={batchExport} />
-
-      <RoomComposer
-        guest={guest}
-        sessionId={props.sessionId}
-        avatarId={avatarId}
-        workspacePath={props.workspacePath}
-        activeStageContext={props.activeStageContext}
-        members={members}
-        waitingMembers={waitingMembers}
-        promptHistory={promptHistory}
-        streamError={() => (ready() && !appUpdater.isInstalling() ? error() : '')}
-        retryStream={() => {
-          if (streamBroken()) {
-            void start(true);
-          } else {
-            error.set('');
-            void refresh().catch((reason) => {
-              if (alive) error.set(reasonText(reason));
-            });
-          }
-        }}
-        name={name}
-        resolveNames={props.resolveNames}
-        message={(id) => map().get(id)}
-        searchSessions={props.searchSessions}
-        openAgent={openAgent}
-        posted={async () => {
-          await refresh();
-        }}
-        sending={(message) => {
-          if (message && visit().phase !== 'away') {
-            tickets++;
-            pendingBoundary = null;
-            visit.set({ phase: 'reading', readSeq: null });
-          }
-          sending.set(message ? { message, after: sending()?.after ?? loadedSequence() } : null);
-          if (message && after() === null) {
-            cancelRoomRestore();
-            cancelRoomScrollSave();
-            clearSessionReadingPosition(props.sessionId);
-            // Following the row's layout keeps it in view even when the user was a little above the end.
-            atEnd.set(true);
-            scroll?.scrollToEnd({ animated: !reduceMotion() });
-          }
-        }}
-        preview={(image) => viewer.set(image)}
-        openAttachment={props.openAttachment}
-        attach={(handle) => {
-          composer = handle;
-          props.attach(
-            handle
-              ? {
-                  ...handle,
-                  async flush() {
-                    persistRoomScrollPosition();
-                    await handle.flush();
-                  },
-                }
-              : null,
-          );
-        }}
+      <RoomSpacesModal
+        open={() => props.visible() && spacesOpen()}
+        onClose={() => spacesOpen.set(false)}
+        host={props.host}
+        guest={Boolean(guest)}
+        layout={roomLayout}
+        installed={detailInstalledSpaces}
+        escapedFromSpace={escapedFromPlugin}
+        onReturnToSpace={() => localEscapedToChat.set(false)}
+        chatDrawerOpen={chatDrawerOpen}
+        onToggleChatDrawer={() => chatDrawerOpen.set(!chatDrawerOpen())}
+        onUpdateLayout={updateRoomLayout}
+        onRefreshInstalled={refreshDetailInstalledSpaces}
       />
 
       <If when={props.visible() && membersOpen()}>

@@ -361,6 +361,7 @@ pub(crate) struct Owner {
     >,
     image_generation_cache: std::sync::Mutex<Option<image_generation::CandidateCache>>,
     pub(crate) room_avatar_cache: room_avatar::AvatarCache,
+    pub(crate) room_spaces: Arc<crate::room_space::RoomSpaceHub>,
     codex_video_cache: Arc<video_view::CodexVideoUploadCache>,
     mcp: crate::mcp::Servers,
     mcp_projects: Arc<crate::mcp::Projects>,
@@ -883,6 +884,10 @@ impl Owner {
             selection_cache: std::sync::Mutex::new(Vec::new()),
             image_generation_cache: std::sync::Mutex::new(None),
             room_avatar_cache: room_avatar::AvatarCache::default(),
+            room_spaces: Arc::new(crate::room_space::RoomSpaceHub::new(
+                persistence.store().clone(),
+                persistence.source().deployment,
+            )),
             codex_video_cache: Arc::new(video_view::CodexVideoUploadCache::default()),
             mcp,
             mcp_projects,

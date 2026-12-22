@@ -118,15 +118,20 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
     busy = props.owner.communityBusy,
     more = props.owner.communityMore,
     error = props.owner.communityError;
-  const filtered = () => rows().filter((r) => category() === 'all' || category() === r.category);
+  const filtered = () =>
+    rows().filter(
+      (r) => category() === 'all' || category() === 'room' || category() === r.category,
+    );
   effect(() => {
     const term = query();
     const locale = currentLocale();
-    untracked(() => props.owner.syncCommunity(term, locale));
+    const cat = category();
+    untracked(() => props.owner.syncCommunity(term, locale, cat));
   });
   const terminal = platform.idiom === 'terminal';
   const categories: readonly { key: CommunityPluginCategory; label: () => string }[] = [
     { key: 'all', label: () => tr('All plugins') },
+    { key: 'room', label: () => tr('Room') },
     { key: 'quick', label: () => tr('Quick tools') },
     { key: 'other', label: () => tr('Other plugins') },
   ];
@@ -275,6 +280,8 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                 r().installable
                   ? props.owner.marketplaceInstalledGroup(r().name, r().id)
                   : undefined;
+              const installedRoom = () =>
+                r().installable ? props.owner.installedRoomPackage(r().name, r().id) : null;
               const updateAvailable = () => {
                 const group = updatableGroup();
                 return !!group && hasAvailableUpdate(group, r());
@@ -287,11 +294,15 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
               };
               const installedVersionLabel = () => {
                 const group = installedGroup();
-                return group ? formatVersionLabel(groupInstalledVersion(group)) : null;
+                if (group) return formatVersionLabel(groupInstalledVersion(group));
+                const roomPkg = installedRoom();
+                return roomPkg ? formatVersionLabel(roomPkg.version) : null;
               };
               return (
                 <If
-                  when={r().installable && !installing() && !!installedGroup()}
+                  when={
+                    r().installable && !installing() && Boolean(installedGroup() || installedRoom())
+                  }
                   else={
                     <SettingsRow
                       label={r().title || r().name}
@@ -335,11 +346,13 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                       <SettingsRow
                         label={r().title || r().name}
                         description={r().description}
-                        accessibilityLabel={tr('Open plugin {name}', {
-                          name: r().title || r().name,
-                        })}
+                        accessibilityLabel={
+                          installedGroup()
+                            ? tr('Open plugin {name}', { name: r().title || r().name })
+                            : r().title || r().name
+                        }
                         disabled={props.owner.disabled()}
-                        opens
+                        opens={Boolean(installedGroup())}
                         trailing={
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                             <If when={installedVersionLabel()}>

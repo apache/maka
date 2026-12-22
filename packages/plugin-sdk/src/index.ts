@@ -37,6 +37,33 @@ export type * from './workbench.js';
 export type * from './stage.js';
 export { defineUiViewContract } from './workbench.js';
 export {
+  SpaceClientBridge,
+  SpaceHostRuntime,
+  createSpaceClient,
+  defineSpace,
+  type DefinedSpace,
+  type GlobalSpaceBridge,
+  type SpaceActDispatchResult,
+  type SpaceActRequest,
+  type SpaceActionContext,
+  type SpaceActionErrorCode,
+  type SpaceActionHandler,
+  type SpaceActionOutcome,
+  type SpaceAgentConfig,
+  type SpaceClientActionResult,
+  type SpaceDatagramPacket,
+  type SpaceDefinition,
+  type SpaceDispatchEnvelope,
+  type SpaceEvent,
+  type SpaceGuestToHostMessage,
+  type SpaceHostRuntimeOptions,
+  type SpaceHostToGuestMessage,
+  type SpaceLegalAction,
+  type SpaceProjection,
+  type SpaceSeat,
+  type SpaceSeatKind,
+} from './space.js';
+export {
   SUPPORTED_LOCALES,
   createI18n,
   formatMessage,

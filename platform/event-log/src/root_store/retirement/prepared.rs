@@ -287,6 +287,9 @@ impl<S: Statement> Statement for RetirementChange<S> {
                 }
                 if changed {
                     notify(session, true);
+                    for room in removal::rooms_containing_member(connection, session)? {
+                        notify(&room, false);
+                    }
                 }
             }
         }

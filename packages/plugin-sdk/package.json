@@ -12,6 +12,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./space": {
+      "types": "./dist/space.d.ts",
+      "default": "./dist/space.js"
     }
   },
   "files": [

@@ -533,6 +533,7 @@ export type UiContribution =
     };
 export type SettingsSection = 'channels';
 export type DesktopCapability = 'keyMapping' | 'menuBarItems';
+export type RoomSpaceCapability = 'reliable' | 'datagram' | 'bulk';
 /**
  * A fixed committed source for continuation; no runtime or permission claim.
  */
@@ -6203,6 +6204,17 @@ export interface PackageEntries {
   hosts?: string[];
   ui?: boolean;
   composition?: boolean;
+  roomSpaces?: RoomSpaceSummary[];
+}
+/**
+ * Public room-space metadata safe to expose to UI pickers (never includes hostEntry).
+ */
+export interface RoomSpaceSummary {
+  id: string;
+  displayName: string;
+  description?: string;
+  defaultCompanionSpaces?: string[];
+  capabilities?: RoomSpaceCapability[];
 }
 export interface DeploymentReplace {
   expectedRevision: number;

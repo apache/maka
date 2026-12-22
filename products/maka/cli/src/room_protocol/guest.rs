@@ -312,6 +312,7 @@ impl Guest {
         let receiver = self.receiver()?;
         Ok(RoomHome {
             plugins: self.plugins.clone(),
+            space_hub: None,
             host,
             owner: receiver.run_owner()?,
             data: self.data.clone(),
@@ -2091,6 +2092,389 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
                 .map_err(|e| e.to_string())?;
             self.guest.notify_binding(id);
             Ok(resolved_agent)
+        })
+    }
+
+    fn space_connect<'a>(
+        &'a self,
+        id: &'a str,
+        space_id: &'a str,
+    ) -> BoxFuture<'a, StdResult<maka_agent_native::RemoteSpaceConnection, String>> {
+        Box::pin(async move {
+            let joined = self
+                .joined(id)
+                .await
+                .map_err(|e| e.to_string())?
+                .filter(|room| room.state == JoinedState::Active)
+                .ok_or_else(|| "Room not joined".to_owned())?;
+            let client = self.plugins(id).await.map_err(|e| e.to_string())?;
+            let member = maka_room_runtime::MemberId::new(id).map_err(str::to_owned)?;
+            let space = maka_room_runtime::SpaceId::new(space_id).map_err(str::to_owned)?;
+
+            let lane = client
+                .open(maka_room_runtime::OpenLane {
+                    room: joined.room_id.clone(),
+                    member: member.clone(),
+                    space: space.clone(),
+                    spec: maka_room_runtime::LaneSpec::Reliable {
+                        direction: maka_room_runtime::Direction::Duplex,
+                    },
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            let maka_remote_transport::mux::Lane::Reliable(reliable) = lane else {
+                return Err("Expected reliable lane from Home".into());
+            };
+            let (mut send, mut recv) = reliable.into_split();
+
+            let raw_manifest = recv
+                .read_frame(super::plugins::MAX_SPACE_RELIABLE_FRAME_BYTES)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("Home closed space lane before sending manifest")?;
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&raw_manifest).map_err(|e| e.to_string())?;
+            let ui_sha_hex = manifest
+                .get("uiSha256")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("Missing uiSha256 in Home space manifest")?
+                .to_owned();
+            let sha_bytes = hex::decode(&ui_sha_hex).map_err(|e| e.to_string())?;
+            let sha256: [u8; 32] = sha_bytes
+                .try_into()
+                .map_err(|_| "Invalid uiSha256 length in Home space manifest")?;
+            let capabilities: Vec<String> = manifest
+                .get("capabilities")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let asset_path = client
+                .fetch(maka_room_runtime::OpenLane {
+                    room: joined.room_id.clone(),
+                    member: member.clone(),
+                    space: space.clone(),
+                    spec: maka_room_runtime::LaneSpec::Bulk { sha256 },
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            let ui_source = tokio::fs::read_to_string(&asset_path)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let datagram = if capabilities.iter().any(|cap| cap == "datagram") {
+                match client
+                    .open(maka_room_runtime::OpenLane {
+                        room: joined.room_id.clone(),
+                        member: member.clone(),
+                        space: space.clone(),
+                        spec: maka_room_runtime::LaneSpec::Datagram,
+                    })
+                    .await
+                {
+                    Ok(maka_remote_transport::mux::Lane::Datagram(dg)) => Some(dg),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            let (cmd_tx, mut cmd_rx) =
+                tokio::sync::mpsc::unbounded_channel::<maka_agent_native::SpaceBridgeCommand>();
+            let (reliable_tx, reliable_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (datagram_tx, datagram_rx) = if datagram.is_some() {
+                let (tx, rx) = maka_agent_native::room_space::datagram_channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+
+            tokio::spawn(async move {
+                let dg_task = match (datagram, datagram_tx) {
+                    (Some(dg), Some(dg_in_tx)) => {
+                        let (dg_out_tx, mut dg_out_rx) =
+                            maka_agent_native::room_space::datagram_channel();
+                        let handle = tokio::spawn(async move {
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    out = dg_out_rx.recv() => match out {
+                                        Some(bytes) => { let _ = dg.send(&bytes); }
+                                        None => break,
+                                    },
+                                    incoming = dg.recv() => match incoming {
+                                        Ok(bytes) => {
+                                            if !dg_in_tx.send(bytes.to_vec()) {
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                            dg_in_tx.close();
+                        });
+                        Some((dg_out_tx, handle))
+                    }
+                    _ => None,
+                };
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        cmd = cmd_rx.recv() => match cmd {
+                            Some(maka_agent_native::SpaceBridgeCommand::Message(payload)) => {
+                                if let Ok(bytes) = serde_json::to_vec(&payload)
+                                    && send.write_frame(&bytes).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Some(maka_agent_native::SpaceBridgeCommand::Binary(bytes)) => {
+                                if let Some((ref tx, _)) = dg_task {
+                                    tx.send(bytes);
+                                }
+                            }
+                            None => break,
+                        },
+                        frame = recv.read_frame(super::plugins::MAX_SPACE_RELIABLE_FRAME_BYTES) => match frame {
+                            Ok(Some(raw)) => {
+                                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
+                                    && reliable_tx.send(val).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                send.reset();
+                recv.stop();
+                if let Some((tx, handle)) = dg_task {
+                    tx.close();
+                    handle.abort();
+                }
+            });
+
+            Ok(maka_agent_native::RemoteSpaceConnection {
+                ui_source,
+                content_hash: ui_sha_hex,
+                capabilities,
+                tx: maka_agent_native::SpaceBridgeTx { cmd: cmd_tx },
+                reliable_rx,
+                datagram_rx,
+            })
+        })
+    }
+
+    fn space_observe<'a>(
+        &'a self,
+        id: &'a str,
+        space_id: Option<&'a str>,
+        caller_session: &'a str,
+    ) -> BoxFuture<'a, StdResult<maka_agent_api::contract::RoomSpaceObserveOutput, String>> {
+        Box::pin(async move {
+            let joined = self
+                .joined(id)
+                .await
+                .map_err(|e| e.to_string())?
+                .filter(|room| room.state == JoinedState::Active)
+                .ok_or_else(|| "Room not joined".to_owned())?;
+            let resolved_space = match space_id {
+                Some(s) => s.to_owned(),
+                None => {
+                    let core =
+                        maka_agent_native::RoomNetwork::core(self, id, CoreRequest::Read).await?;
+                    core.layout.primary.as_str().to_owned()
+                }
+            };
+            let client = self.plugins(id).await.map_err(|e| e.to_string())?;
+            let lane = client
+                .open(maka_room_runtime::OpenLane {
+                    room: joined.room_id.clone(),
+                    member: maka_room_runtime::MemberId::new(id).map_err(str::to_owned)?,
+                    space: maka_room_runtime::SpaceId::new(&resolved_space)
+                        .map_err(str::to_owned)?,
+                    spec: maka_room_runtime::LaneSpec::Reliable {
+                        direction: maka_room_runtime::Direction::Duplex,
+                    },
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            let maka_remote_transport::mux::Lane::Reliable(reliable) = lane else {
+                return Err("Expected reliable lane from Home".into());
+            };
+            let (mut send, mut recv) = reliable.into_split();
+            let _ = recv
+                .read_frame(super::plugins::MAX_SPACE_RELIABLE_FRAME_BYTES)
+                .await
+                .map_err(|e| e.to_string())?;
+            let req = serde_json::json!({
+                "type": "agent_observe",
+                "sessionId": caller_session,
+            });
+            send.write_frame(&serde_json::to_vec(&req).map_err(|e| e.to_string())?)
+                .await
+                .map_err(|e| e.to_string())?;
+            loop {
+                let Some(raw) = recv
+                    .read_frame(super::plugins::MAX_SPACE_RELIABLE_FRAME_BYTES)
+                    .await
+                    .map_err(|e| e.to_string())?
+                else {
+                    return Err("Home closed space lane during observe".into());
+                };
+                let val: serde_json::Value =
+                    serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+                if val.get("type").and_then(serde_json::Value::as_str)
+                    != Some("agent_observe_result")
+                {
+                    continue;
+                }
+                if val.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+                    return Err(val
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("RoomSpaceObserve rejected by Home")
+                        .to_owned());
+                }
+                return Ok(maka_agent_api::contract::RoomSpaceObserveOutput {
+                    room_id: id.to_owned(),
+                    space_id: val
+                        .get("spaceId")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(&resolved_space)
+                        .to_owned(),
+                    seat_id: val
+                        .get("seatId")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    turn: val
+                        .get("turn")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    view: val.get("view").cloned().unwrap_or(serde_json::Value::Null),
+                    legal_actions: val
+                        .get("legalActions")
+                        .and_then(serde_json::Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                    events: val
+                        .get("events")
+                        .and_then(serde_json::Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                });
+            }
+        })
+    }
+
+    fn space_act<'a>(
+        &'a self,
+        id: &'a str,
+        space_id: Option<&'a str>,
+        caller_session: &'a str,
+        action: &'a str,
+        params: serde_json::Value,
+        turn: Option<&'a str>,
+    ) -> BoxFuture<'a, StdResult<maka_agent_api::contract::RoomSpaceActOutput, String>> {
+        Box::pin(async move {
+            let joined = self
+                .joined(id)
+                .await
+                .map_err(|e| e.to_string())?
+                .filter(|room| room.state == JoinedState::Active)
+                .ok_or_else(|| "Room not joined".to_owned())?;
+            let resolved_space = match space_id {
+                Some(s) => s.to_owned(),
+                None => {
+                    let core =
+                        maka_agent_native::RoomNetwork::core(self, id, CoreRequest::Read).await?;
+                    core.layout.primary.as_str().to_owned()
+                }
+            };
+            let client = self.plugins(id).await.map_err(|e| e.to_string())?;
+            let lane = client
+                .open(maka_room_runtime::OpenLane {
+                    room: joined.room_id.clone(),
+                    member: maka_room_runtime::MemberId::new(id).map_err(str::to_owned)?,
+                    space: maka_room_runtime::SpaceId::new(&resolved_space)
+                        .map_err(str::to_owned)?,
+                    spec: maka_room_runtime::LaneSpec::Reliable {
+                        direction: maka_room_runtime::Direction::Duplex,
+                    },
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            let maka_remote_transport::mux::Lane::Reliable(reliable) = lane else {
+                return Err("Expected reliable lane from Home".into());
+            };
+            let (mut send, mut recv) = reliable.into_split();
+            let _ = recv
+                .read_frame(super::plugins::MAX_SPACE_RELIABLE_FRAME_BYTES)
+                .await
+                .map_err(|e| e.to_string())?;
+            let req = serde_json::json!({
+                "type": "agent_act",
+                "sessionId": caller_session,
+                "action": action,
+                "params": params,
+                "turn": turn,
+            });
+            send.write_frame(&serde_json::to_vec(&req).map_err(|e| e.to_string())?)
+                .await
+                .map_err(|e| e.to_string())?;
+            loop {
+                let Some(raw) = recv
+                    .read_frame(super::plugins::MAX_SPACE_RELIABLE_FRAME_BYTES)
+                    .await
+                    .map_err(|e| e.to_string())?
+                else {
+                    return Err("Home closed space lane during act".into());
+                };
+                let val: serde_json::Value =
+                    serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+                if val.get("type").and_then(serde_json::Value::as_str) != Some("agent_act_result") {
+                    continue;
+                }
+                return Ok(maka_agent_api::contract::RoomSpaceActOutput {
+                    ok: val
+                        .get("ok")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                    room_id: id.to_owned(),
+                    space_id: val
+                        .get("spaceId")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(&resolved_space)
+                        .to_owned(),
+                    result: val.get("result").cloned(),
+                    error: val
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    code: val
+                        .get("code")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    turn: val
+                        .get("turn")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    view: val.get("view").cloned(),
+                    legal_actions: val
+                        .get("legalActions")
+                        .and_then(serde_json::Value::as_array)
+                        .cloned(),
+                });
+            }
         })
     }
 }

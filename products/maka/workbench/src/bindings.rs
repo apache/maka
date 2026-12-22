@@ -1362,6 +1362,17 @@ impl ApplicationHost {
         execute(owner, community::search(query, page, locale)).await
     }
 
+    pub async fn community_room_plugins(
+        this: Instance<Self>,
+        query: String,
+        page: u32,
+        locale: String,
+    ) -> Result<community::Page, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        execute(owner, community::search_room(query, page, locale)).await
+    }
+
     pub async fn community_plugin(
         this: Instance<Self>,
         repo: String,

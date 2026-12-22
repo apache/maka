@@ -20,6 +20,14 @@ export interface ClipboardEntry {
   dimensions?: string | null;
 }
 
+export interface CommunityRoomSpace {
+  id: string;
+  displayName: string;
+  description: string;
+  defaultCompanionSpaces: (string)[];
+  capabilities: (string)[];
+}
+
 export interface ComposerChange {
   value: string;
   count: number;
@@ -140,6 +148,7 @@ export interface Repository {
   category: string;
   title: string;
   version?: string | null;
+  roomSpaces: (CommunityRoomSpace)[];
 }
 
 /** A file pasted into a `RichEditor` with its bytes (an image, a screenshot). */
@@ -510,6 +519,7 @@ export declare class ApplicationHost {
   joinMakaServer(input: unknown): Promise<void>;
   leaveMakaServer(role: string): Promise<void>;
   communityPlugins(query: string, page: number, locale: string): Promise<Page>;
+  communityRoomPlugins(query: string, page: number, locale: string): Promise<Page>;
   communityPlugin(repo: string, locale: string): Promise<Repository>;
   exchangeRates(): Promise<ExchangeRates>;
   installedApplications(): Promise<(InstalledApplication)[]>;

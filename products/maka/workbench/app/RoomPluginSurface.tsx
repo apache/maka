@@ -28,7 +28,17 @@ import {
   type PluginSurfaceRef,
   type ViewStyle,
 } from 'nsh';
-import { Button, C, PILL, captionTextStyle, lineWidth, radius } from './ui';
+import {
+  ActionButton,
+  Button,
+  C,
+  PILL,
+  captionTextStyle,
+  controlStyle,
+  lineWidth,
+  quietFocusStyle,
+  radius,
+} from './ui';
 
 export type PluginSurfaceStatus = 'loading' | 'ready' | 'error';
 
@@ -159,11 +169,13 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
             props.onEscape ? (
               <Button
                 testID={`room-plugin-escape-${props.spaceId}`}
-                variant="ghost"
-                size="xs"
                 onPress={() => props.onEscape?.()}
+                style={controlStyle()}
+                focusStyle={quietFocusStyle()}
               >
-                {props.escapeLabel ?? 'Leave'}
+                <Text style={{ ...captionTextStyle, color: C.text }}>
+                  {props.escapeLabel ?? 'Leave'}
+                </Text>
               </Button>
             ) : null
           }
@@ -222,9 +234,11 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
                 <Text style={{ ...captionTextStyle, color: C.muted }}>{err}</Text>
                 {props.onEscape ? (
                   <View style={{ flexDirection: 'row', justifyContent: 'flex-end', paddingTop: 4 }}>
-                    <Button variant="secondary" size="xs" onPress={() => props.onEscape?.()}>
-                      {props.escapeLabel ?? 'Leave'}
-                    </Button>
+                    <ActionButton
+                      label={props.escapeLabel ?? 'Leave'}
+                      tone="default"
+                      onPress={() => props.onEscape?.()}
+                    />
                   </View>
                 ) : null}
               </View>
