@@ -163,7 +163,7 @@ pub(crate) fn encode(
                     // (as React Native).
                     ViewKind::InputAccessory => 0,
                     ViewKind::Canvas => 14,
-                    ViewKind::Native => 15,
+                    ViewKind::Native | ViewKind::PluginSurface => 15,
                 });
             }
             MountItem::Insert {
@@ -541,6 +541,10 @@ pub(crate) fn encode(
                 e.int(id as i32);
                 screen_config(&mut e, &config);
             }
+            MountItem::NativeProps {
+                props: NativeProps::PluginSurface(_),
+                ..
+            } => {}
             MountItem::NativeProps { id, props } => {
                 e.int(NATIVE_PROPS);
                 e.int(id as i32);
@@ -908,6 +912,8 @@ pub(crate) fn encode(
                     // the core rejects the calls first.
                     | Command::HostCall { .. }
                     | Command::HostPost { .. }
+                    | Command::PluginMessage(_)
+                    | Command::PluginBinary(_)
                     // No desktop web view controls (`Environment::webview_requests`):
                     // the core answers these first.
                     | Command::WebViewRequest(_)
@@ -1571,6 +1577,9 @@ fn native_props(e: &mut Encoded, p: &NativeProps) {
                 AudioSession::Playback => 1,
                 AudioSession::MixWithOthers => 2,
             });
+        }
+        NativeProps::PluginSurface(_) => {
+            unreachable!("PluginSurface NativeProps are skipped before emitting NATIVE_PROPS")
         }
     }
 }
@@ -2855,5 +2864,55 @@ mod tests {
         let reset_ints = ints_for(reset);
         assert_eq!(reset_ints[7], 0.0f32.to_bits() as i32);
         assert_eq!(*reset_ints.last().unwrap(), -1);
+    }
+
+    #[test]
+    fn plugin_surface_native_props_and_commands_preserve_batch_alignment() {
+        use nsh_core::{PluginSurfaceProps, ViewKind};
+
+        let encoded = encode(
+            MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::PluginSurface,
+                    },
+                    MountItem::NativeProps {
+                        id: 2,
+                        props: NativeProps::PluginSurface(Box::new(PluginSurfaceProps {
+                            source: Some("mount(() => {});".into()),
+                            ..PluginSurfaceProps::default()
+                        })),
+                    },
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::PluginMessage(serde_json::json!({"ping": 1})),
+                    },
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::PluginBinary(vec![1, 2, 3]),
+                    },
+                    MountItem::Create {
+                        id: 3,
+                        kind: ViewKind::View,
+                    },
+                ],
+            },
+            0,
+            &mut Default::default(),
+        );
+        let ints: Vec<i32> = encoded
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect();
+        // Expected aligned stream:
+        // [CREATE, 2, 15], (NativeProps skipped), [COMMAND, 2, -1], [COMMAND, 2, -1], [CREATE, 3, 0]
+        assert_eq!(
+            ints,
+            vec![CREATE, 2, 15, COMMAND, 2, -1, COMMAND, 2, -1, CREATE, 3, 0]
+        );
     }
 }

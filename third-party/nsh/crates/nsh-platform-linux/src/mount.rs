@@ -110,9 +110,10 @@ impl Mounter {
                     ViewKind::Input => crate::text_input::create(surface, &view),
                     ViewKind::Canvas => crate::canvas::create(&view),
                     ViewKind::Image => crate::image::create(&view),
-                    ViewKind::WebView | ViewKind::Video | ViewKind::Native => {
-                        crate::native::create(surface, &view)
-                    }
+                    ViewKind::WebView
+                    | ViewKind::Video
+                    | ViewKind::Native
+                    | ViewKind::PluginSurface => crate::native::create(surface, &view),
                     _ => {}
                 }
                 self.views.insert(*id, view);

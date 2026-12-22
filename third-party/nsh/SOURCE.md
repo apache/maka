@@ -269,6 +269,23 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   size, within the same bounds, without another download or app load event.
   Natural-size decodes keep Canvas crop coordinates intact when the raster
   fits the byte budget, even past the view-sized long-edge limit.
+- **Isolated `<PluginSurface>` sub-surfaces:** `nsh-core`, `nsh-js`,
+  `nsh-engine`, `nsh-platform-macos`, and `nsh-testing` provide a first-class
+  `<PluginSurface>` element that verifies optional SHA-256 `contentHash` and
+  compiles untrusted JS source off the UI thread (on the child engine thread)
+  into a bounded, content-addressed process-local bytecode cache (never
+  loading external bytecode), then executes it inside a dedicated sandboxed
+  QuickJS VM with enforced heap/stack/CPU limits, physically stripped
+  host/system modules and globals, and a frozen `SpaceBridge` primitive
+  (`postMessage`, `postBinary`, `onMessage`, `onBinary`) supporting zero-JSON
+  `Uint8Array` binary framing with bounded pre-copy validation and microtask
+  draining (`run_jobs`). Detaching (`Remove`) stops the child VM immediately
+  without waiting for JS GC, re-inserting (`Insert`) restarts cleanly from
+  retained props, and child `env.window` tracks each surface's own laid-out
+  bounds. `nsh-platform-ios` `SurfaceOptions::ui_sets` / `AppOptions::ui_sets`
+  allow selecting per-surface native registries so guest surfaces never
+  inherit host-private modules, and `nsh-platform-web` / `nsh-platform-android`
+  keep event and JNI batch encodings aligned.
 
 ## Maintenance and verification
 

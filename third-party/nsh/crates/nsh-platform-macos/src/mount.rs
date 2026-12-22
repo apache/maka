@@ -470,6 +470,7 @@ impl Mounter {
             }
         }
         crate::text_input::end_batch(surface);
+        crate::native::end_batch(surface, &self.views);
         release_later(surface, &self.released);
     }
 
@@ -534,9 +535,10 @@ impl Mounter {
                     ViewKind::Input => crate::text_input::create(surface, &view),
                     ViewKind::Canvas => crate::canvas::create(&view),
                     ViewKind::Image => crate::image::create(&view),
-                    ViewKind::WebView | ViewKind::Video | ViewKind::Native => {
-                        crate::native::create(surface, &view)
-                    }
+                    ViewKind::WebView
+                    | ViewKind::Video
+                    | ViewKind::Native
+                    | ViewKind::PluginSurface => crate::native::create(surface, &view),
                     _ => {}
                 }
                 self.views.insert(*id, view);
@@ -593,6 +595,7 @@ impl Mounter {
                 if let Some(view) = self.get(*id) {
                     crate::text_input::removing(surface, view);
                     crate::input::removed(surface, view);
+                    crate::native::removing_with_views(surface, view, &self.views);
                     // A removal animation detaches the view when it ends.
                     if !crate::transition::removing(surface, view, self.layout_animation.as_ref()) {
                         self.detach(surface, view);
@@ -719,6 +722,7 @@ impl Mounter {
                         }
                     }
                     ViewKind::Scroll => crate::scroll::resized(surface, view),
+                    ViewKind::PluginSurface => crate::native::plugin_resized(surface, view),
                     _ => {
                         crate::shader::resized(surface, view);
                         crate::gpu_view::resized(surface, view);
@@ -1130,6 +1134,8 @@ impl Mounter {
             | Command::StopLoading
             | Command::InjectJavaScript(_)
             | Command::PostMessage(_)
+            | Command::PluginMessage(_)
+            | Command::PluginBinary(_)
             | Command::SendInput(_)
             | Command::Load(_)
             | Command::WebViewRequest(_)

@@ -9634,6 +9634,7 @@ dependencies = [
  "oxc_sourcemap",
  "rustc-hash 2.1.3",
  "serde_json",
+ "sha2 0.11.2",
  "tokio",
  "ureq",
  "windows-sys 0.61.2",

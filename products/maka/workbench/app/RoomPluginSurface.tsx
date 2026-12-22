@@ -1,0 +1,305 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import {
+  PluginSurface,
+  Text,
+  View,
+  signal,
+  type Accessor,
+  type JSX,
+  type PluginSurfaceLimits,
+  type PluginSurfaceRef,
+  type ViewStyle,
+} from 'nsh';
+import { Button, C, PILL, captionTextStyle, lineWidth, radius } from './ui';
+
+export type PluginSurfaceStatus = 'loading' | 'ready' | 'error';
+
+export interface RoomPluginSurfaceProps {
+  /** Stable space instance identifier inside the room (e.g. `"poker"`). */
+  spaceId: string;
+  /** Human-readable label shown inside the host-owned trust capsule. */
+  title: string;
+  /** Optional package or capability tag displayed in the trust capsule. */
+  trustBadge?: string;
+  /** Untrusted JS source code compiled locally inside the guest sandbox. */
+  source: string;
+  /** Optional 64-hex SHA-256 digest (optional `sha256:` prefix); when non-empty, verified against `source` and used for local compilation caching. */
+  contentHash?: string;
+  /** Per-VM heap, stack, and CPU ceilings enforced by the NSH sandbox. */
+  limits?: PluginSurfaceLimits;
+  /** Ref forwarding `postMessage(json)` and `postBinary(Uint8Array)` to the plugin. */
+  surfaceRef?: PluginSurfaceRef | ((node: PluginSurfaceRef) => void);
+  /** Invoked once the sandboxed plugin finishes loading its initial tree. */
+  onReady?: () => void;
+  /** Invoked when the plugin calls `SpaceBridge.postMessage(data)`. */
+  onMessage?: (data: unknown) => void;
+  /** Invoked when the plugin calls `SpaceBridge.postBinary(bytes)`. */
+  onBinary?: (bytes: Uint8Array) => void;
+  /** Invoked when the plugin fails verification, throws, or trips sandbox limits. */
+  onError?: (message: string) => void;
+  /** Host-owned escape action (leave/close/reset space); unreachable by plugin code. */
+  onEscape?: () => void;
+  /** Label for the escape control (defaults to `"Leave"`). */
+  escapeLabel?: string;
+  /** Optional trailing controls rendered inside the host-owned capsule bar. */
+  capsuleActions?: JSX.Element;
+  style?: ViewStyle;
+  testID?: string;
+}
+
+/** Host-owned shell around `<PluginSurface>` with an unforgeable system escape
+ * and trust capsule rendered as a sibling above the clipped plugin viewport. */
+export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
+  const status = signal<PluginSurfaceStatus>('loading');
+  const errorMessage = signal<string | null>(null);
+
+  const handleReady = () => {
+    status.set('ready');
+    errorMessage.set(null);
+    props.onReady?.();
+  };
+
+  const handleError = (event: { message: string }) => {
+    status.set('error');
+    errorMessage.set(event.message);
+    props.onError?.(event.message);
+  };
+
+  const capsuleDotColor = () => {
+    const current = status();
+    if (current === 'ready') return C.accent;
+    if (current === 'error') return C.text;
+    return C.muted;
+  };
+
+  return (
+    <View
+      testID={props.testID ?? `room-plugin-surface-${props.spaceId}`}
+      style={{
+        flex: 1,
+        flexDirection: 'column',
+        backgroundColor: C.background,
+        overflow: 'hidden',
+        ...props.style,
+      }}
+    >
+      {/* System-owned capsule bar sits outside the clipped plugin viewport so
+          guest UI can never occlude, spoof, or hijack escape controls. */}
+      <View
+        testID={`room-plugin-capsule-${props.spaceId}`}
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          paddingHorizontal: 12,
+          paddingVertical: 6,
+          gap: 8,
+          backgroundColor: C.surface,
+          borderBottomWidth: lineWidth(),
+          borderBottomColor: C.line,
+        }}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1 }}>
+          <View
+            style={{
+              width: 7,
+              height: 7,
+              borderRadius: PILL,
+              backgroundColor: capsuleDotColor(),
+            }}
+          />
+          <Text
+            style={{
+              ...captionTextStyle,
+              color: C.text,
+              fontWeight: '600',
+            }}
+          >
+            {props.title}
+          </Text>
+          {() =>
+            props.trustBadge ? (
+              <View
+                style={{
+                  paddingHorizontal: 6,
+                  paddingVertical: 1,
+                  borderRadius: PILL,
+                  backgroundColor: C.raised,
+                  borderWidth: lineWidth(),
+                  borderColor: C.line,
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.muted }}>{props.trustBadge}</Text>
+              </View>
+            ) : null
+          }
+        </View>
+
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          {props.capsuleActions}
+          {() =>
+            props.onEscape ? (
+              <Button
+                testID={`room-plugin-escape-${props.spaceId}`}
+                variant="ghost"
+                size="xs"
+                onPress={() => props.onEscape?.()}
+              >
+                {props.escapeLabel ?? 'Leave'}
+              </Button>
+            ) : null
+          }
+        </View>
+      </View>
+
+      <View
+        testID={`room-plugin-stage-${props.spaceId}`}
+        style={{ flex: 1, overflow: 'hidden', position: 'relative' }}
+      >
+        <PluginSurface
+          ref={props.surfaceRef}
+          testID={`room-plugin-viewport-${props.spaceId}`}
+          source={props.source}
+          contentHash={props.contentHash}
+          limits={props.limits}
+          onReady={handleReady}
+          onMessage={props.onMessage}
+          onBinary={props.onBinary}
+          onError={handleError}
+          style={{ flex: 1, width: '100%', height: '100%' }}
+        />
+
+        {() => {
+          const err = errorMessage();
+          if (err === null) return null;
+          return (
+            <View
+              testID={`room-plugin-error-${props.spaceId}`}
+              style={{
+                position: 'absolute',
+                top: 0,
+                left: 0,
+                right: 0,
+                bottom: 0,
+                alignItems: 'center',
+                justifyContent: 'center',
+                padding: 20,
+                backgroundColor: C.background,
+              }}
+            >
+              <View
+                style={{
+                  maxWidth: 420,
+                  padding: 16,
+                  gap: 8,
+                  borderRadius: radius(10),
+                  backgroundColor: C.surface,
+                  borderWidth: lineWidth(),
+                  borderColor: C.line,
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.text, fontWeight: '600' }}>
+                  {props.title}
+                </Text>
+                <Text style={{ ...captionTextStyle, color: C.muted }}>{err}</Text>
+                {props.onEscape ? (
+                  <View style={{ flexDirection: 'row', justifyContent: 'flex-end', paddingTop: 4 }}>
+                    <Button variant="secondary" size="xs" onPress={() => props.onEscape?.()}>
+                      {props.escapeLabel ?? 'Leave'}
+                    </Button>
+                  </View>
+                ) : null}
+              </View>
+            </View>
+          );
+        }}
+      </View>
+    </View>
+  );
+}
+
+export interface SpaceSlotProps {
+  /** Primary space stage (e.g. a poker table or canvas app). */
+  primary: JSX.Element;
+  /** Optional companion space slot (e.g. collapsible Room Chat drawer). */
+  secondary?: JSX.Element;
+  /** Controls whether `secondary` is mounted alongside `primary`. */
+  secondaryVisible?: boolean | Accessor<boolean>;
+  /** Side or bottom placement for the secondary slot (default `"right"`). */
+  placement?: 'right' | 'bottom';
+  /** Width (for `"right"`) or height (for `"bottom"`) of the secondary slot, in points. */
+  secondaryExtent?: number;
+  style?: ViewStyle;
+  testID?: string;
+}
+
+/** Multi-space composition primitive for hosting a primary Room Space alongside
+ * a companion drawer/pane (such as Room Chat). */
+export function SpaceSlot(props: SpaceSlotProps): JSX.Element {
+  const placement = () => props.placement ?? 'right';
+  const extent = () => props.secondaryExtent ?? 340;
+  const showSecondary = () => {
+    if (!props.secondary) return false;
+    const visible = props.secondaryVisible;
+    if (typeof visible === 'function') return visible();
+    return visible ?? true;
+  };
+
+  return (
+    <View
+      testID={props.testID ?? 'room-space-slot'}
+      style={{
+        flex: 1,
+        flexDirection: placement() === 'right' ? 'row' : 'column',
+        overflow: 'hidden',
+        ...props.style,
+      }}
+    >
+      <View testID="room-space-slot-primary" style={{ flex: 1, overflow: 'hidden' }}>
+        {props.primary}
+      </View>
+      {() =>
+        showSecondary() ? (
+          <View
+            testID="room-space-slot-secondary"
+            style={
+              placement() === 'right'
+                ? {
+                    width: extent(),
+                    borderLeftWidth: lineWidth(),
+                    borderLeftColor: C.line,
+                    overflow: 'hidden',
+                  }
+                : {
+                    height: extent(),
+                    borderTopWidth: lineWidth(),
+                    borderTopColor: C.line,
+                    overflow: 'hidden',
+                  }
+            }
+          >
+            {props.secondary}
+          </View>
+        ) : null
+      }
+    </View>
+  );
+}

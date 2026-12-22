@@ -352,6 +352,8 @@ impl NativeState {
 enum Host {
     Video(VideoHost),
     Web(WebHost),
+    /// An isolated `<PluginSurface>` sub-surface.
+    PluginSurface(crate::plugin_surface::PluginSurfaceHost),
     /// A registered component; `None` until named, or when unknown.
     Component(Option<Box<dyn NativeComponent>>),
 }
@@ -370,7 +372,7 @@ impl Host {
                 Some((holder, Retained::from(unsafe { as_view(web) })))
             }
             Host::Video(host) => Some((host.view.clone(), host.shown.clone()?)),
-            Host::Component(_) => None,
+            Host::PluginSurface(_) | Host::Component(_) => None,
         }
     }
 
@@ -379,6 +381,7 @@ impl Host {
         match self {
             Host::Web(host) => host.is(view),
             Host::Video(host) => host.shown.as_deref().is_some_and(|v| std::ptr::eq(v, view)),
+            Host::PluginSurface(host) => host.is(view),
             Host::Component(_) => false,
         }
     }
@@ -397,6 +400,9 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             start_later(surface, view);
             let access = surface.native.access.borrow().clone();
             Host::Web(WebHost::new(surface, view, access))
+        }
+        ViewKind::PluginSurface => {
+            Host::PluginSurface(crate::plugin_surface::PluginSurfaceHost::new(surface, view))
         }
         _ => Host::Component(None),
     };
@@ -816,7 +822,11 @@ pub(crate) fn resized(view: &NshView) {
     if !matches!(
         s.kind,
         // An input's one hosted view is its pad (`crate::text_input`).
-        ViewKind::Video | ViewKind::WebView | ViewKind::Native | ViewKind::Input
+        ViewKind::Video
+            | ViewKind::WebView
+            | ViewKind::Native
+            | ViewKind::Input
+            | ViewKind::PluginSurface
     ) {
         return;
     }
@@ -846,6 +856,9 @@ fn apply_props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) {
             video.set(surface, p, base.as_ref());
         }
         (Some(Host::Web(web)), NativeProps::WebView(p)) => web.set(p),
+        (Some(Host::PluginSurface(plugin)), NativeProps::PluginSurface(p)) => {
+            plugin.set(p, view.state().frame.size);
+        }
         _ => log::debug!("native: props for a view of another kind"),
     }
 }
@@ -920,6 +933,26 @@ fn apply_command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
         Command::CaptureFrame { request, time } => {
             if let Some(Host::Video(video)) = surface.native.hosts.borrow().get(&view.id()) {
                 video.capture_frame(surface, request, *time);
+            }
+        }
+        Command::PluginMessage(data) => {
+            if let Some(Host::PluginSurface(plugin)) =
+                surface.native.hosts.borrow_mut().get_mut(&view.id())
+            {
+                if is_plugin_attached(view) {
+                    plugin.reconcile(true, view.state().frame.size);
+                }
+                plugin.send_message(data.clone());
+            }
+        }
+        Command::PluginBinary(bytes) => {
+            if let Some(Host::PluginSurface(plugin)) =
+                surface.native.hosts.borrow_mut().get_mut(&view.id())
+            {
+                if is_plugin_attached(view) {
+                    plugin.reconcile(true, view.state().frame.size);
+                }
+                plugin.send_binary(bytes.clone());
             }
         }
         Command::Native { name, args } => {
@@ -1439,7 +1472,98 @@ fn put_component(surface: &Surface, id: NodeId, component: Box<dyn NativeCompone
 }
 
 /// Hosts `native` in `view`, filling it ([`resized`] keeps it so).
-fn fill(view: &NshView, native: &NSView) {
+pub(crate) fn sync_plugin_environment(surface: &Surface, env: nsh_core::platform::Environment) {
+    for host in surface.native.hosts.borrow().values() {
+        if let Host::PluginSurface(plugin) = host {
+            plugin.sync_environment(env);
+        }
+    }
+}
+
+pub(crate) fn sync_plugin_tokens(surface: &Surface, tokens: Option<nsh_engine::Tokens>) {
+    for host in surface.native.hosts.borrow().values() {
+        if let Host::PluginSurface(plugin) = host {
+            plugin.sync_tokens(tokens.clone());
+        }
+    }
+}
+
+fn is_plugin_attached(view: &NshView) -> bool {
+    let mut at = Some(view.clone());
+    while let Some(v) = at {
+        if v.try_state()
+            .is_some_and(|s| s.modal_exiting || s.live.as_ref().is_some_and(|l| l.dying()))
+        {
+            return false;
+        }
+        if v.id() == nsh_core::ROOT_ID {
+            return true;
+        }
+        if v.kind() == ViewKind::Modal {
+            return v.ns().window().is_some() || v.has_parent();
+        }
+        at = v.parent_view();
+    }
+    false
+}
+
+/// Immediately stops any `<PluginSurface>` hosted inside `ancestor`'s AppKit
+/// view hierarchy (used when a modal starts or finishes a live fade-out).
+pub(crate) fn detach_plugins_in_subtree(surface: &Surface, ancestor: &NshView) {
+    let mut hosts = surface.native.hosts.borrow_mut();
+    for (&id, host) in hosts.iter_mut() {
+        if let Host::PluginSurface(plugin) = host
+            && (id == ancestor.id()
+                || crate::view::is_descendant(&plugin.container(), ancestor.ns()))
+        {
+            plugin.detach();
+        }
+    }
+}
+
+/// Immediately stops any `<PluginSurface>` on `view` or inside its subtree
+/// when `MountItem::Remove` fires (before any removal animation or JS GC).
+pub(crate) fn removing_with_views(
+    surface: &Surface,
+    view: &NshView,
+    views: &rustc_hash::FxHashMap<NodeId, NshView>,
+) {
+    let mut hosts = surface.native.hosts.borrow_mut();
+    for (&id, host) in hosts.iter_mut() {
+        if let Host::PluginSurface(plugin) = host {
+            let in_subtree = id == view.id()
+                || views
+                    .get(&id)
+                    .is_some_and(|child| child.is_within(view.ns()));
+            if in_subtree {
+                plugin.detach();
+            }
+        }
+    }
+}
+
+/// Reconciles all `<PluginSurface>` hosts against tree attachment, laid-out
+/// frames, and props at the end of a mount batch.
+pub(crate) fn end_batch(surface: &Surface, views: &rustc_hash::FxHashMap<NodeId, NshView>) {
+    let mut hosts = surface.native.hosts.borrow_mut();
+    for (&id, host) in hosts.iter_mut() {
+        if let Host::PluginSurface(plugin) = host {
+            let view = views.get(&id);
+            let attached = view.is_some_and(is_plugin_attached);
+            let size = view.map(|v| v.state().frame.size).unwrap_or_default();
+            plugin.reconcile(attached, size);
+        }
+    }
+}
+
+pub(crate) fn plugin_resized(surface: &Surface, view: &NshView) {
+    if let Some(Host::PluginSurface(plugin)) = surface.native.hosts.borrow_mut().get_mut(&view.id())
+    {
+        plugin.resized(view.state().frame.size);
+    }
+}
+
+pub(crate) fn fill(view: &NshView, native: &NSView) {
     let frame = view.state().frame;
     view.set_native(native, bounds(frame.size.width.0, frame.size.height.0));
 }

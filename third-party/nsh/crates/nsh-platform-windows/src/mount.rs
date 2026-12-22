@@ -209,9 +209,10 @@ impl Mounter {
                     ViewKind::Input => crate::text_input::create(surface, &view),
                     ViewKind::Canvas => crate::canvas::create(&view),
                     ViewKind::Image => crate::image::create(&view),
-                    ViewKind::WebView | ViewKind::Video | ViewKind::Native => {
-                        crate::native::create(surface, &view)
-                    }
+                    ViewKind::WebView
+                    | ViewKind::Video
+                    | ViewKind::Native
+                    | ViewKind::PluginSurface => crate::native::create(surface, &view),
                     _ => {}
                 }
                 self.views.insert(*id, view);
@@ -332,9 +333,10 @@ impl Mounter {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),
                     ViewKind::Scroll => crate::scroll::resized(surface, view),
                     ViewKind::Canvas if !same_size => view.changed(),
-                    ViewKind::WebView | ViewKind::Video | ViewKind::Native => {
-                        crate::native::resized(view)
-                    }
+                    ViewKind::WebView
+                    | ViewKind::Video
+                    | ViewKind::Native
+                    | ViewKind::PluginSurface => crate::native::resized(view),
                     ViewKind::Image => {
                         crate::shader::resized(view);
                         crate::image::resized(surface, view);

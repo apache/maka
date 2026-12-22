@@ -1540,7 +1540,7 @@ impl Mounter {
                         self.control.clone(),
                         self.access.clone(),
                     ))),
-                    ViewKind::Native => Native::Component(Box::new(
+                    ViewKind::Native | ViewKind::PluginSurface => Native::Component(Box::new(
                         crate::component::ComponentHost::new(NshView::new(self.mtm)),
                     )),
                     ViewKind::Video => Native::Video(Box::new(VideoHost::new(

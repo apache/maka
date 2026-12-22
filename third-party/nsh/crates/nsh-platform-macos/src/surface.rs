@@ -939,8 +939,7 @@ impl Surface {
         });
     }
 
-    /// Shows fatal app errors with `f` (development and terminal hosts).
-    #[cfg(any(feature = "dev", feature = "terminal"))]
+    /// Shows fatal app errors with `f` (development, terminal, and `<PluginSurface>` hosts).
     pub(crate) fn set_error_handler(&self, f: ErrorHandler) {
         *self.on_error.borrow_mut() = Some(f);
     }
@@ -958,6 +957,7 @@ impl Surface {
         self.set_raster_scale(f64::from(environment.pixel_ratio));
         if self.environment.replace(environment) != environment {
             self.control(|c| c.set_environment(environment));
+            crate::native::sync_plugin_environment(self, environment);
             crate::system::environment_applied(self);
         }
     }

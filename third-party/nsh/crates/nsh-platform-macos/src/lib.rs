@@ -57,6 +57,7 @@ mod navigation;
 mod net;
 mod panels;
 mod picker;
+mod plugin_surface;
 mod popup;
 mod presenting;
 mod screen_color;
