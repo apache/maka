@@ -814,7 +814,13 @@ pub struct TextViewCodeActionEvent {
 pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElement {
     let plugins = use_context::<MarkdownPlugins>().unwrap_or_default();
     let stream = super::stream::StreamController::new(props.markdown, props.stream_reveal);
-    let parsed = super::parse::document(props, stream.markdown, plugins.clone(), cx);
+    let parsed = super::parse::document(
+        props,
+        stream.markdown,
+        stream.has_backlog,
+        plugins.clone(),
+        cx,
+    );
     let source_document = parsed.document;
     let was_announced = std::cell::Cell::new(false);
     effect({
@@ -1970,7 +1976,7 @@ impl Cx {
                 return dynamic(move || {
                     let mut current = cx.refresh();
                     if !is_terminal()
-                        && cx.props.options.get().streaming
+                        && (cx.props.options.get().streaming || cx.stream.has_backlog.get())
                         && current.render_table_actions.is_none()
                         && let Some((columns, align)) = table_shape.get()
                     {
@@ -2003,8 +2009,11 @@ impl Cx {
                 let cx = self.clone();
                 let props = cx.props;
                 let typed_empty = cx.typed.is_empty();
+                let stream_backlog = cx.stream.has_backlog;
                 let list_shape = computed(move || {
-                    if is_terminal() || !props.options.with(|o| o.streaming) {
+                    if is_terminal()
+                        || !(props.options.with(|o| o.streaming) || stream_backlog.get())
+                    {
                         return None;
                     }
                     block.with(|b| match b {
@@ -2020,7 +2029,7 @@ impl Cx {
                     })
                 });
                 let should_defer = computed(move || {
-                    !props.options.get().streaming
+                    !(props.options.get().streaming || stream_backlog.get())
                         && !is_terminal()
                         && props.streaming_caret.get().is_none()
                         && typed_empty
@@ -3374,9 +3383,11 @@ impl Cx {
                 },
             ));
         let app_highlighter = self.highlighter.is_some();
+        let stream_backlog = self.stream.has_backlog;
         let streamed_code = computed(move || {
-            let built_in =
-                !is_terminal() && !app_highlighter && props.options.with(|o| o.streaming);
+            let built_in = !is_terminal()
+                && !app_highlighter
+                && (props.options.with(|o| o.streaming) || stream_backlog.get());
             if !built_in {
                 return None;
             }
@@ -6135,5 +6146,139 @@ mod tests {
         app.wait_for("label:Wrap code").unwrap();
         assert!(app.screen().selected("label:Wrap code").unwrap());
         assert!(!app.screen().shows("disclosed child"));
+    }
+
+    #[component]
+    fn StreamingFinishPreservesSource() -> impl IntoElement {
+        let streaming = signal(true);
+        let first = signal(None::<TextViewLinkTarget>);
+        let status = signal(String::from("ready"));
+        view()
+            .flex_col()
+            .child(
+                view()
+                    .test_id("finish")
+                    .h(px(30.0))
+                    .on_press(move || streaming.set(false)),
+            )
+            .child(view().test_id("check-old").h(px(30.0)).on_press(move || {
+                status.set(format!(
+                    "old {}",
+                    first
+                        .get_untracked()
+                        .is_some_and(|target| target.focus_native())
+                ))
+            }))
+            .child(text(move || status.get()))
+            .child(
+                text_view()
+                    .source_id("stream-msg")
+                    .markdown(
+                        "[keep](file.txt)
+
+<details><summary>Toggle</summary>
+
+inner
+
+</details>
+
+Middle
+
+42",
+                    )
+                    .options(move || MarkdownOptions {
+                        streaming: streaming.get(),
+                        ..MarkdownOptions::default()
+                    })
+                    .on_link_press(move |event: &TextViewLinkPressEvent| {
+                        let target = event.target.clone().expect("original Link capability");
+                        first.set(Some(target.clone()));
+                        status.set(format!("captured {}", target.focus_native()));
+                    }),
+            )
+    }
+
+    #[test]
+    fn streaming_finish_reveals_held_digits_without_replacing_source() {
+        use nsh_core::{Size, element::Root};
+        use nsh_testing::Headless;
+        let mut app = Headless::start(nsh_engine::EngineConfig {
+            viewport: Size::new(px(500.0), px(400.0)),
+            ..nsh_engine::EngineConfig::new(Root::of::<StreamingFinishPreservesSource>())
+        })
+        .unwrap();
+        app.wait_for("text:keep").unwrap();
+        assert!(!app.screen().shows("42"));
+        app.press("text:Toggle").unwrap();
+        app.wait_for("text:inner").unwrap();
+        app.press("text:keep").unwrap();
+        app.wait_for("captured true").unwrap();
+
+        app.press("id:finish").unwrap();
+        app.wait_for("text:42").unwrap();
+        assert!(app.screen().shows("inner"));
+        app.press("id:check-old").unwrap();
+        app.wait_for("old true").unwrap();
+    }
+
+    #[component]
+    fn StreamingDrainRepairsUntilDrained() -> impl IntoElement {
+        let streaming = signal(true);
+        let markdown = signal(SharedString::from("**Ready** "));
+        view()
+            .flex_col()
+            .child(
+                view()
+                    .test_id("append-and-finish")
+                    .h(px(30.0))
+                    .on_press(move || {
+                        markdown.set(
+                            "**Ready** **strongly emphasized phrase that drains across multiple frames**\n\n7"
+                                .into(),
+                        );
+                        streaming.set(false);
+                    }),
+            )
+            .child(
+                text_view()
+                    .source_id("drain-msg")
+                    .markdown(move || Some(markdown.get()))
+                    .options(move || MarkdownOptions {
+                        streaming: streaming.get(),
+                        ..MarkdownOptions::default()
+                    })
+                    .stream_reveal(move || {
+                        Some(crate::StreamReveal {
+                            active: streaming.get(),
+                            speed: 40.0,
+                            ..crate::StreamReveal::default()
+                        })
+                    }),
+            )
+    }
+
+    #[test]
+    fn stream_reveal_keeps_streaming_repair_until_backlog_drains() {
+        use nsh_core::{Size, element::Root};
+        use nsh_testing::Headless;
+        let mut config = nsh_engine::EngineConfig {
+            viewport: Size::new(px(500.0), px(400.0)),
+            ..nsh_engine::EngineConfig::new(Root::of::<StreamingDrainRepairsUntilDrained>())
+        };
+        config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+        let mut app = Headless::start(config).unwrap();
+        app.pause_clock().unwrap();
+        app.wait_for("text:Ready").unwrap();
+
+        app.press("id:append-and-finish").unwrap();
+        for _ in 0..15 {
+            app.run_for(std::time::Duration::from_millis(50)).unwrap();
+            let texts = app.screen().texts();
+            assert!(
+                texts.iter().all(|t| !t.contains("**")),
+                "streaming repair must stay active while backlog drains, got: {texts:?}"
+            );
+        }
+        app.wait_for("text:7").unwrap();
     }
 }

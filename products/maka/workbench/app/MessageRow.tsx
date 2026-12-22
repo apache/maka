@@ -432,12 +432,14 @@ export function MessageRow({
             if (expanded()) return '';
             const value = row();
             if (value.fragments && value.fragments[0]?.offset !== 0) return '';
-            const start = /\S[\s\S]{0,239}/u.exec(value.text)?.[0];
-            return start
-              ? TextView.plainText(TextView.parse(start, { streaming: true }))
-                  .replace(/\s+/g, ' ')
-                  .trim()
-              : '';
+            const match = /\S[\s\S]{0,239}/u.exec(value.text);
+            const start = match?.[0];
+            if (!start) return '';
+            const truncated = match.index + start.length < value.text.length;
+            const streaming = truncated || value.closedAt === null || Boolean(value.preview);
+            return TextView.plainText(TextView.parse(start, { streaming }))
+              .replace(/\s+/g, ' ')
+              .trim();
           });
           const original = computed<OriginalMessage | null>(() => {
             if (!expanded()) return null;
@@ -587,11 +589,17 @@ export function MessageRow({
         const text = computed(() => row().text);
         const thinking = () => row().field === 'thinking' || row().role === 'thinking';
         const firstLine = computed(() => (thinking() ? /\S[^\r\n]*/.exec(text()) : null));
-        const preview = computed(() =>
-          TextView.plainText(TextView.parse(firstLine()?.[0] ?? '', { streaming: true }))
+        const preview = computed(() => {
+          const line = firstLine();
+          if (!line) return '';
+          const value = row();
+          const streaming =
+            (value.closedAt === null || Boolean(value.preview)) &&
+            line.index + line[0].length >= text().length;
+          return TextView.plainText(TextView.parse(line[0], { streaming }))
             .replace(/\s+/g, ' ')
-            .trim(),
-        );
+            .trim();
+        });
         // A thought still being written passes through a short window under its
         // first line, unless the whole of it is open.
         const streamingThought = () => {
