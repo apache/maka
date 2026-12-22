@@ -19,6 +19,8 @@
 
 mod conpty;
 mod foreground;
+#[cfg(unix)]
+mod validate;
 
 mod windows_foreground;
 mod windows_restricted;
