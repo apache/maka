@@ -108,6 +108,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 - **iOS glass:** A positive `glassContainerSpacing` groups descendant glass effects in a UIKit glass container on iOS 26 and later. The spacing is the merge threshold in points, not a layout gap.
 - **iOS keyboard:** The iOS test agent also finds native controls in the
   active input accessory.
+  Programmatic Input selection leaves marked text and its caret alone, just
+  like insertion. Multiline replacements use UIKit’s own undo manager.
 - **iOS accessibility:** Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
 
 - **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL
