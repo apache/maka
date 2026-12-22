@@ -1143,6 +1143,9 @@ export function createRoomWorkspace(options: {
               <RoomTimeline
                 sessionId={id}
                 guest={guest}
+                guestLocalSessionId={
+                  guest ? () => joined().get(id)?.localSessionId ?? undefined : undefined
+                }
                 onGuestUnavailable={guest ? loadJoined : undefined}
                 localOwner={local && !guest}
                 host={host}
@@ -1481,6 +1484,7 @@ type RoomVisit =
 
 export function RoomTimeline(props: {
   guest?: JoinedRoom;
+  guestLocalSessionId?(): string | undefined;
   onGuestUnavailable?(): void;
   localOwner?: boolean;
   directory?: RoomDirectory;
@@ -2922,6 +2926,10 @@ export function RoomTimeline(props: {
       <If when={props.visible() && membersOpen()}>
         <RoomMembersModal
           guest={Boolean(guest)}
+          guestMode={guest?.mode}
+          guestLocalSessionId={props.guestLocalSessionId}
+          guestReadOnly={guest ? () => streamBroken() : undefined}
+          onGuestChanged={props.onGuestUnavailable}
           membershipId={guest?.membershipId}
           hostName={guest?.hostName}
           link={guest ? guestLink : undefined}

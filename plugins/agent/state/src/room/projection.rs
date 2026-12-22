@@ -73,6 +73,21 @@ pub enum RoomRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_title: Option<String>,
     },
+    UpdateAgentBinding {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_session_hint: Option<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfAgentBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -87,6 +102,8 @@ pub struct RoomProjection {
     pub before: Option<String>,
     pub after: Option<String>,
     pub pinned: Vec<ProjectedMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_agent: Option<SelfAgentBinding>,
     #[serde(skip)]
     pub attachment: Option<(String, AttachmentRef)>,
 }
@@ -220,7 +237,8 @@ impl RoomStore {
             | RoomRequest::React { .. }
             | RoomRequest::Edit { .. }
             | RoomRequest::Delete { .. }
-            | RoomRequest::UpdateMemberName { .. } => self.data.write(project).await,
+            | RoomRequest::UpdateMemberName { .. }
+            | RoomRequest::UpdateAgentBinding { .. } => self.data.write(project).await,
         }
     }
 }
@@ -248,11 +266,16 @@ impl Query for Project {
                 after: None,
                 items: Vec::new(),
                 pinned: Vec::new(),
+                self_agent: None,
                 attachment: Some((message_id, storage)),
             });
         }
+        let self_agent = (!member.chat_only).then_some(SelfAgentBinding {
+            session_hint: member.agent_session_hint,
+            title: member.agent,
+        });
         let active_roster = roster(db, &owner, room)?;
-        match self.request {
+        let mut view = match self.request {
             RoomRequest::State => RoomProjection::load_with_items(
                 db,
                 &owner,
@@ -264,7 +287,7 @@ impl Query for Project {
                 None,
                 None,
                 None,
-            ),
+            )?,
             RoomRequest::Page {
                 position,
                 through,
@@ -289,7 +312,7 @@ impl Query for Project {
                     Some(page.through),
                     page.before,
                     page.after,
-                )
+                )?
             }
             RoomRequest::Search { query, limit } => {
                 let messages = SearchQuery {
@@ -313,10 +336,12 @@ impl Query for Project {
                     None,
                     None,
                     None,
-                )
+                )?
             }
             _ => unreachable!(),
-        }
+        };
+        view.self_agent = self_agent;
+        Ok(view)
     }
 }
 
@@ -347,8 +372,45 @@ impl Statement for Project {
                 human_display_name.as_deref(),
                 agent_title.as_deref(),
             )?;
+            let updated = super::invite::authorize(db, &owner, &self.peer, &self.membership)?;
+            let self_agent = (!updated.chat_only).then_some(SelfAgentBinding {
+                session_hint: updated.agent_session_hint,
+                title: updated.agent,
+            });
             let members = roster(db, &owner, room)?;
-            let view = RoomProjection::load(db, &owner, room, member.title, members)?;
+            let mut view = RoomProjection::load(db, &owner, room, updated.title, members)?;
+            view.self_agent = self_agent;
+            return Ok(Prepared {
+                value: view,
+                changed,
+                notification: if changed {
+                    Notification::METADATA.with_sessions(Some(room.clone()))
+                } else {
+                    Notification::NONE
+                },
+            });
+        }
+        if let RoomRequest::UpdateAgentBinding {
+            agent_title,
+            agent_session_hint,
+        } = &self.request
+        {
+            let changed = super::invite::update_guest_agent_binding_tx(
+                db,
+                &owner,
+                room,
+                &self.membership,
+                agent_title.as_deref(),
+                agent_session_hint.as_deref(),
+            )?;
+            let updated = super::invite::authorize(db, &owner, &self.peer, &self.membership)?;
+            let self_agent = (!updated.chat_only).then_some(SelfAgentBinding {
+                session_hint: updated.agent_session_hint,
+                title: updated.agent,
+            });
+            let members = roster(db, &owner, room)?;
+            let mut view = RoomProjection::load(db, &owner, room, updated.title, members)?;
+            view.self_agent = self_agent;
             return Ok(Prepared {
                 value: view,
                 changed,
@@ -429,7 +491,11 @@ impl Statement for Project {
                 .execute(db)?,
             _ => unreachable!(),
         };
-        let view = RoomProjection::load_with_items(
+        let self_agent = (!member.chat_only).then_some(SelfAgentBinding {
+            session_hint: member.agent_session_hint,
+            title: member.agent,
+        });
+        let mut view = RoomProjection::load_with_items(
             db,
             &owner,
             room,
@@ -441,6 +507,7 @@ impl Statement for Project {
             None,
             None,
         )?;
+        view.self_agent = self_agent;
         Ok(Prepared {
             value: view,
             changed: prepared.changed,
@@ -927,6 +994,7 @@ impl RoomProjection {
             after,
             items: projected_items,
             pinned: projected_pinned,
+            self_agent: None,
             attachment: None,
         })
     }

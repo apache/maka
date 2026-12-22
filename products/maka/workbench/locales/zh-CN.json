@@ -4959,5 +4959,13 @@
   "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "旧链接已作废，但新的一次性链接未能送达。请重新签发以生成新的链接。",
   "Remove avatar": "清除头像",
   "Room owner": "房主",
-  "Avatar image must be 5 MiB or smaller.": "头像图片不能超过 5 MiB。"
+  "Avatar image must be 5 MiB or smaller.": "头像图片不能超过 5 MiB。",
+  "Add my Agent": "添加我的 Agent",
+  "Change Agent": "更换 Agent",
+  "Unbind Agent": "解绑 Agent",
+  "Change": "更换",
+  "Unbind": "解绑",
+  "Custom uses": "自定义使用次数",
+  "Enter a whole number between 1 and {max}.": "请输入 1 到 {max} 之间的整数。",
+  "Maximum is {max} uses.": "最多支持 {max} 次使用。"
 }

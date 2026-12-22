@@ -587,6 +587,7 @@ pub struct SessionStopOutput {
 pub enum SessionManageAction {
     CreateRoomInvite {
         mode: InviteMode,
+        #[schemars(range(min = 1, max = 1000))]
         max_uses: u32,
         expires_at_ms: u64,
     },

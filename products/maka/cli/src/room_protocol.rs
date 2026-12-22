@@ -147,6 +147,8 @@ pub enum RoomMemberEvent {
         op_id: Uuid,
         message_id: String,
         hop: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_session: Option<String>,
     },
     Routes(RoomRoutes),
 }
@@ -160,10 +162,12 @@ impl From<MemberEvent> for RoomMemberEvent {
                 op_id,
                 message_id,
                 hop,
+                target_session,
             } => Self::Wake {
                 op_id,
                 message_id,
                 hop,
+                target_session,
             },
         }
     }
@@ -687,9 +691,7 @@ impl RoomHome {
         max_uses: u32,
         expires_at_ms: u64,
     ) -> Result<String> {
-        if max_uses == 0 {
-            return Err("Invite must allow at least one use".into());
-        }
+        maka_agent_state::room::invite::validate_invite_max_uses(max_uses)?;
         let rooms = self.rooms();
         let title = rooms.shared_title(room_id).await?;
         let (ticket, uri) = RoomInvite::issue(

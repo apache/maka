@@ -4959,5 +4959,13 @@
   "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "이전 링크가 교체되었지만 새 일회용 링크를 전달받지 못했습니다. 새 링크를 다시 재발급해 주세요.",
   "Remove avatar": "아바타 삭제",
   "Room owner": "방 소유자",
-  "Avatar image must be 5 MiB or smaller.": "아바타 이미지는 5 MiB 이하여야 합니다."
+  "Avatar image must be 5 MiB or smaller.": "아바타 이미지는 5 MiB 이하여야 합니다.",
+  "Add my Agent": "내 Agent 추가",
+  "Change Agent": "Agent 변경",
+  "Unbind Agent": "Agent 연결 해제",
+  "Change": "변경",
+  "Unbind": "해제",
+  "Custom uses": "사용자 지정 사용 횟수",
+  "Enter a whole number between 1 and {max}.": "1에서 {max} 사이의 정수를 입력하세요.",
+  "Maximum is {max} uses.": "최대 {max}회까지 설정할 수 있습니다."
 }

@@ -11758,6 +11758,7 @@ export const contracts: {
                 type: 'integer',
                 format: 'uint32',
                 minimum: 1,
+                maximum: 1000,
               },
               expiresAtMs: {
                 type: 'integer',
@@ -52421,6 +52422,24 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'target'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'set_guest_agent',
+                      },
+                      localSessionId: {
+                        type: ['string', 'null'],
+                        default: null,
+                      },
+                      agentTitle: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind'],
+                  },
                 ],
               },
               AgentRoomAvatarTarget: {
@@ -52666,6 +52685,26 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['kind', 'target'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'guest_agent_updated',
+                  },
+                  membershipId: {
+                    type: 'string',
+                  },
+                  localSessionId: {
+                    type: ['string', 'null'],
+                  },
+                  agentTitle: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'membershipId'],
               },
             ],
             $defs: {
@@ -63036,7 +63075,8 @@ export const contracts: {
                       maxUses: {
                         type: 'integer',
                         format: 'uint32',
-                        minimum: 0,
+                        minimum: 1,
+                        maximum: 1000,
                       },
                       expiresAtMs: {
                         type: 'integer',
@@ -64816,6 +64856,26 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'target'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'guest_agent_updated',
+                      },
+                      membershipId: {
+                        type: 'string',
+                      },
+                      localSessionId: {
+                        type: ['string', 'null'],
+                      },
+                      agentTitle: {
+                        type: ['string', 'null'],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'membershipId'],
                   },
                 ],
               },

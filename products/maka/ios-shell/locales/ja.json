@@ -995,5 +995,20 @@
   "Relay": "リレー",
   "Change avatar": "アバターを変更",
   "Remove avatar": "アバターを削除",
-  "Avatar image must be 5 MiB or smaller.": "アバター画像は 5 MiB 以下にしてください。"
+  "Avatar image must be 5 MiB or smaller.": "アバター画像は 5 MiB 以下にしてください。",
+  "Add my Agent": "自分の Agent を追加",
+  "Change Agent": "Agent を変更",
+  "Unbind Agent": "Agent の連携を解除",
+  "Unbind {name}?": "{name} の連携を解除しますか？",
+  "Agent display name": "Agent の表示名",
+  "Local Baka": "ローカルの Baka",
+  "Uses": "使用回数",
+  "Single use": "1 回限り",
+  "Up to 10": "最大 10 回",
+  "Custom": "カスタム",
+  "Custom uses": "カスタム使用回数",
+  "{count} uses": "{count} 回使用",
+  "{uses} · 24 hours": "{uses} · 24 時間有効",
+  "Enter a whole number between 1 and {max}.": "1 から {max} までの整数を入力してください。",
+  "Maximum is {max} uses.": "最大 {max} 回まで指定できます。"
 }
