@@ -417,11 +417,7 @@ export function createPluginSettings(
       if (alive && reading === generation) loading.set(false);
     }
   };
-  const readGroupFields = async (
-    group: PluginEntryGroup,
-    source: DeploymentRef,
-    options?: { preserve?: boolean },
-  ) => {
+  const readGroupFields = async (group: PluginEntryGroup, source: DeploymentRef) => {
     const configurable = group.members.filter((member) => !member.structural);
     if (configurable.length === 0) {
       batch(() => {
@@ -432,7 +428,7 @@ export function createPluginSettings(
     }
     const reading = ++generation;
     batch(() => {
-      if (!options?.preserve) detailFields.set(null);
+      detailFields.set(null);
       loading.set(true);
     });
     try {
@@ -471,7 +467,7 @@ export function createPluginSettings(
         selected.set(retainedGroup?.primary ?? retained);
         loading.set(false);
       });
-      if (retainedGroup) await readGroupFields(retainedGroup, source, { preserve: true });
+      if (retainedGroup) await readGroupFields(retainedGroup, source);
       else detailFields.set(null);
     } catch (reason) {
       if (visible() && reading === generation) operations.report(reason);
@@ -1431,11 +1427,9 @@ export function createPluginSettings(
       checkingUpdate.set(null);
       updateFeedback.set(null);
       editor.set(null);
+      inventory.set(null);
+      detailFields.set(null);
       if (visible()) void load();
-      else {
-        inventory.set(null);
-        detailFields.set(null);
-      }
     },
     back,
     returnToRoot() {

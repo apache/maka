@@ -479,37 +479,37 @@ function PluginDetail(props: { owner: PluginSettingsOwner }) {
                 {(item) => (
                   <Each<SettingField> of={[item()]} key={(field) => field.key}>
                     {(row) => {
-                      const field = row();
-                      const isGroup = ['object', 'array'].includes(field.kind);
+                      const field = () => row();
+                      const isGroup = () => ['object', 'array'].includes(field().kind);
                       return (
                         <SettingsRow
-                          label={field.label}
+                          label={field().label}
                           description={
-                            isGroup
-                              ? field.kind === 'array'
+                            isGroup()
+                              ? field().kind === 'array'
                                 ? tr('List')
                                 : tr('Group')
-                              : field.editable
-                                ? settingCaption(field.value)
+                              : field().editable
+                                ? settingCaption(field().value)
                                 : tr('Read only or private')
                           }
                           accessibilityLabel={
-                            isGroup
-                              ? tr('Open plugin group {name}', { name: field.label })
-                              : tr('Edit plugin setting {name}', { name: field.label })
+                            isGroup()
+                              ? tr('Open plugin group {name}', { name: field().label })
+                              : tr('Edit plugin setting {name}', { name: field().label })
                           }
                           opens
-                          disabled={owner.disabled() || !field.editable}
+                          disabled={owner.disabled() || !field().editable}
                           onPress={
-                            isGroup
+                            isGroup()
                               ? inputAction(owner.group, {
                                   request: owner.action(),
-                                  key: field.key,
+                                  key: field().key,
                                   instance: targetInstance().instance,
                                 })
                               : inputAction(owner.edit, {
                                   request: owner.action(),
-                                  key: field.key,
+                                  key: field().key,
                                   instance: targetInstance().instance,
                                 })
                           }
