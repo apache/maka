@@ -31,6 +31,7 @@ import {
 } from 'nsh';
 import { ContextMenu, MenuItem, Tooltip } from 'nsh/base';
 import type { ComposerDropBounds } from '../../../../packages/plugin-sdk/src/composer-view.js';
+import { deriveBotChoiceViewportStrip } from './botChoicesCore';
 import type { ActiveWorker } from './botTranscriptCore';
 import {
   DEFAULT_VISIBLE_WORKER_PILLS,
@@ -39,6 +40,7 @@ import {
   workerLabel,
   workerStatus,
 } from './botWorkerStatus';
+import { BotChoiceViewportStrip, type BotChoiceViewportStripProps } from './ComposerDetails';
 import { createDropSession, DragGhostOverlay, dragSupported } from './dragDrop';
 import { Icon } from './Icon';
 import { AgentLoader } from './Loading';
@@ -128,6 +130,7 @@ export function BotWorkerPills(props: {
   canReference?(): boolean;
   measureDropTarget?(): Promise<ComposerDropBounds | null>;
   onDragOverTarget?(label: string | null): void;
+  choiceStrip?: BotChoiceViewportStripProps;
 }) {
   const expanded = signal(false);
   let suppressedPressId: string | null = null;
@@ -218,14 +221,22 @@ export function BotWorkerPills(props: {
   });
 
   const pinned = () => props.pinnedTemplates?.() ?? [];
-  const hasPills = () => pinned().length > 0 || props.workers().length > 0;
+  const hasChoicePill = computed(() => {
+    const cfg = props.choiceStrip;
+    if (!cfg) return false;
+    const snapshot = cfg.visibility();
+    if (!snapshot) return false;
+    return deriveBotChoiceViewportStrip(cfg.openChoices(), snapshot, cfg.lastFocusedKey?.() ?? null)
+      .visible;
+  });
+  const hasPills = () => pinned().length > 0 || hasChoicePill() || props.workers().length > 0;
   const canSendPinned = () => props.canSendPinnedTemplate?.() ?? true;
   const canInsertPinned = () => props.canInsertPinnedTemplate?.() ?? true;
   const pinnedSendBlockMessage = () => props.pinnedSendBlockMessage?.() ?? null;
   const barLabel = () => {
     const hasPinned = pinned().length > 0;
     const hasWorkers = props.workers().length > 0;
-    if (hasPinned && hasWorkers) return tr('Baka shortcuts and active tasks');
+    if (hasPinned && (hasWorkers || hasChoicePill())) return tr('Baka shortcuts and active tasks');
     if (hasPinned) return tr('Pinned prompt shortcuts');
     return tr('Active Baka tasks');
   };
@@ -426,7 +437,7 @@ export function BotWorkerPills(props: {
             );
           }}
         </Each>
-        <If when={pinned().length > 0 && visibleWorkers().length > 0}>
+        <If when={pinned().length > 0 && (hasChoicePill() || visibleWorkers().length > 0)}>
           <If
             when={platform.idiom === 'terminal'}
             else={
@@ -443,6 +454,14 @@ export function BotWorkerPills(props: {
           >
             <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>│</Text>
           </If>
+        </If>
+        <If when={Boolean(props.choiceStrip)}>
+          <BotChoiceViewportStrip
+            openChoices={() => props.choiceStrip!.openChoices()}
+            visibility={() => props.choiceStrip!.visibility()}
+            lastFocusedKey={() => props.choiceStrip!.lastFocusedKey?.() ?? null}
+            onJumpChoice={(choice) => props.choiceStrip!.onJumpChoice(choice)}
+          />
         </If>
         <Each of={visibleWorkers()} key={(worker) => worker.id}>
           {(worker) => {
