@@ -23,7 +23,11 @@ type GitStatusEntry = GitStatus['entries'][number];
 export function workingFileEntries(entries: readonly GitStatusEntry[]): GitStatusEntry[] {
   const rows = new Map<string, GitStatusEntry>();
   for (const entry of entries) {
-    if (!rows.has(entry.path.bytesBase64)) rows.set(entry.path.bytesBase64, entry);
+    const row = rows.get(entry.path.bytesBase64);
+    rows.set(
+      entry.path.bytesBase64,
+      row ? { ...row, digest: `${row.digest}+${entry.digest}` } : entry,
+    );
   }
   return [...rows.values()];
 }
