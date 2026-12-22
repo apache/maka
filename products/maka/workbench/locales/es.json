@@ -4732,6 +4732,7 @@
   "{count} waiting on you": "{count} pendientes de ti",
   "Open waiting task {title}": "Abrir tarea en espera {title}",
   "botChoice.pendingCount": "{count, plural, one {# elección pendiente} other {# elecciones pendientes}}",
+  "botChoice.pillCount": "Opciones·{count}",
   "Previous pending choice": "Elección pendiente anterior",
   "Next pending choice": "Siguiente elección pendiente",
   "Jump to pending choice": "Ir a la elección pendiente",

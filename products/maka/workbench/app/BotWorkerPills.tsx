@@ -31,6 +31,7 @@ import {
 } from 'nsh';
 import { ContextMenu, MenuItem, Tooltip } from 'nsh/base';
 import type { ComposerDropBounds } from '../../../../packages/plugin-sdk/src/composer-view.js';
+import { deriveBotChoiceViewportStrip, type BotChoiceViewportStripState } from './botChoicesCore';
 import type { ActiveWorker } from './botTranscriptCore';
 import {
   DEFAULT_VISIBLE_WORKER_PILLS,
@@ -39,6 +40,7 @@ import {
   workerLabel,
   workerStatus,
 } from './botWorkerStatus';
+import { BotChoiceViewportStrip, type BotChoiceViewportStripProps } from './ComposerDetails';
 import { createDropSession, DragGhostOverlay, dragSupported } from './dragDrop';
 import { Icon } from './Icon';
 import { AgentLoader } from './Loading';
@@ -61,6 +63,7 @@ import {
   motion,
   tooltipMotionProps,
   fontWeights,
+  isTouchIdiom,
   lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
@@ -131,6 +134,7 @@ export function BotWorkerPills(props: {
   canReference?(): boolean;
   measureDropTarget?(): Promise<ComposerDropBounds | null>;
   onDragOverTarget?(label: string | null): void;
+  choiceStrip?: BotChoiceViewportStripProps;
 }) {
   const expanded = signal(false);
   let suppressedPressId: string | null = null;
@@ -221,16 +225,50 @@ export function BotWorkerPills(props: {
   });
 
   const pinned = () => props.pinnedTemplates?.() ?? [];
-  const hasPills = () => pinned().length > 0 || props.workers().length > 0;
+  const choiceStripConfig = props.choiceStrip;
+  const choiceStripState = computed<BotChoiceViewportStripState>(() => {
+    if (!choiceStripConfig) {
+      return deriveBotChoiceViewportStrip([], {
+        inChatView: true,
+        loadedEntryKeys: new Set(),
+        visibleRowKeys: new Set(),
+      });
+    }
+    const snapshot = choiceStripConfig.visibility();
+    if (!snapshot) {
+      return deriveBotChoiceViewportStrip([], {
+        inChatView: true,
+        loadedEntryKeys: new Set(),
+        visibleRowKeys: new Set(),
+      });
+    }
+    return deriveBotChoiceViewportStrip(
+      choiceStripConfig.openChoices(),
+      snapshot,
+      choiceStripConfig.lastFocusedKey?.() ?? null,
+    );
+  });
+  const hasChoicePill = () => choiceStripState().visible;
+  const hasPills = () => pinned().length > 0 || hasChoicePill() || props.workers().length > 0;
   const canSendPinned = () => props.canSendPinnedTemplate?.() ?? true;
   const canInsertPinned = () => props.canInsertPinnedTemplate?.() ?? true;
   const pinnedSendBlockMessage = () => props.pinnedSendBlockMessage?.() ?? null;
+  const pillHeight = () => (platform.idiom === 'terminal' ? undefined : isTouchIdiom() ? 36 : 28);
   const barLabel = () => {
     const hasPinned = pinned().length > 0;
     const hasWorkers = props.workers().length > 0;
-    if (hasPinned && hasWorkers) return tr('Baka shortcuts and active tasks');
-    if (hasPinned) return tr('Pinned prompt shortcuts');
-    return tr('Active Baka tasks');
+    const hasChoice = hasChoicePill();
+    if (!hasChoice) {
+      if (hasPinned && hasWorkers) return tr('Baka shortcuts and active tasks');
+      if (hasPinned) return tr('Pinned prompt shortcuts');
+      return tr('Active Baka tasks');
+    }
+    if (!hasPinned && !hasWorkers) return tr('Jump to pending choice');
+    const parts: string[] = [];
+    if (hasPinned) parts.push(tr('Pinned prompt shortcuts'));
+    parts.push(tr('botChoice.pendingCount', { count: choiceStripState().openCount }));
+    if (hasWorkers) parts.push(tr('Active Baka tasks'));
+    return parts.join(' · ');
   };
 
   const hiddenCount = () => Math.max(0, props.workers().length - DEFAULT_VISIBLE_WORKER_PILLS);
@@ -382,7 +420,7 @@ export function BotWorkerPills(props: {
                   }
                 }}
                 style={{
-                  height: platform.idiom === 'terminal' ? undefined : 28,
+                  height: pillHeight(),
                   paddingHorizontal: platform.idiom === 'terminal' ? 6 : 10,
                   paddingVertical: platform.idiom === 'terminal' ? 2 : 0,
                   borderRadius: radius(platform.idiom === 'terminal' ? 6 : PILL),
@@ -434,7 +472,7 @@ export function BotWorkerPills(props: {
             );
           }}
         </Each>
-        <If when={pinned().length > 0 && visibleWorkers().length > 0}>
+        <If when={pinned().length > 0 && (hasChoicePill() || visibleWorkers().length > 0)}>
           <If
             when={platform.idiom === 'terminal'}
             else={
@@ -452,6 +490,15 @@ export function BotWorkerPills(props: {
             <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>│</Text>
           </If>
         </If>
+        {choiceStripConfig ? (
+          <BotChoiceViewportStrip
+            strip={choiceStripState}
+            openChoices={() => choiceStripConfig.openChoices()}
+            visibility={() => choiceStripConfig.visibility()}
+            lastFocusedKey={() => choiceStripConfig.lastFocusedKey?.() ?? null}
+            onJumpChoice={(choice) => choiceStripConfig.onJumpChoice(choice)}
+          />
+        ) : null}
         <Each of={visibleWorkers()} key={(worker) => worker.id}>
           {(worker) => {
             const initialId = worker().id;
@@ -554,7 +601,7 @@ export function BotWorkerPills(props: {
                   clearSuppressedPress(id);
                 }}
                 style={{
-                  height: platform.idiom === 'terminal' ? undefined : 28,
+                  height: pillHeight(),
                   paddingHorizontal: platform.idiom === 'terminal' ? 6 : 10,
                   paddingVertical: platform.idiom === 'terminal' ? 2 : 0,
                   borderRadius: radius(platform.idiom === 'terminal' ? 6 : PILL),
@@ -688,7 +735,7 @@ export function BotWorkerPills(props: {
             tooltip={textTooltip(toggleLabel)}
             onPress={() => expanded.set(!expanded())}
             style={{
-              height: platform.idiom === 'terminal' ? undefined : 28,
+              height: pillHeight(),
               paddingHorizontal: 10,
               paddingVertical: platform.idiom === 'terminal' ? 2 : 0,
               borderRadius: radius(platform.idiom === 'terminal' ? 6 : PILL),

@@ -4732,6 +4732,7 @@
   "{count} waiting on you": "{count} in attesa di te",
   "Open waiting task {title}": "Apri attività in attesa {title}",
   "botChoice.pendingCount": "{count, plural, one {# scelta in sospeso} other {# scelte in sospeso}}",
+  "botChoice.pillCount": "Scelte·{count}",
   "Previous pending choice": "Scelta in sospeso precedente",
   "Next pending choice": "Scelta in sospeso successiva",
   "Jump to pending choice": "Vai alla scelta in sospeso",

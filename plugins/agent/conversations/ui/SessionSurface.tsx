@@ -256,7 +256,6 @@ import {
   type ActiveWorker,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
 import { BotWorkerPills } from '../../../../products/maka/workbench/app/BotWorkerPills';
-import { BotChoiceViewportStrip } from '../../../../products/maka/workbench/app/ComposerDetails';
 import {
   botChoiceItemKey,
   createBotChoiceDispatcher,
@@ -4850,33 +4849,29 @@ export function createConversationUi(
                     };
                   }}
                   aboveTray={
-                    <View style={{ alignSelf: 'stretch' }}>
-                      <BotWorkerPills
-                        workers={activeBotWorkers}
-                        pinnedTemplates={pinnedBotTemplates}
-                        onActivatePinnedTemplate={activatePinnedPrompt}
-                        canSendPinnedTemplate={canSendPinnedPrompt}
-                        canInsertPinnedTemplate={canInsertPinnedPrompt}
-                        pinnedSendBlockMessage={pinnedSendBlockMessage}
-                        open={openBotWorker}
-                        reference={referenceBotWorker}
-                        canReference={() => Boolean(handle()?.editable())}
-                        measureDropTarget={referenceTarget.measure}
-                        onDragOverTarget={referenceTarget.highlight}
-                      />
-                      <BotChoiceViewportStrip
-                        openChoices={activeBotOpenChoices}
-                        visibility={() =>
-                          isBotSession() ? (handle()?.botChoiceVisibility?.() ?? null) : null
-                        }
-                        lastFocusedKey={() =>
-                          isBotSession() ? (handle()?.lastFocusedBotChoiceKey?.() ?? null) : null
-                        }
-                        onJumpChoice={(choice) => {
+                    <BotWorkerPills
+                      workers={activeBotWorkers}
+                      pinnedTemplates={pinnedBotTemplates}
+                      onActivatePinnedTemplate={activatePinnedPrompt}
+                      canSendPinnedTemplate={canSendPinnedPrompt}
+                      canInsertPinnedTemplate={canInsertPinnedPrompt}
+                      pinnedSendBlockMessage={pinnedSendBlockMessage}
+                      open={openBotWorker}
+                      reference={referenceBotWorker}
+                      canReference={() => Boolean(handle()?.editable())}
+                      measureDropTarget={referenceTarget.measure}
+                      onDragOverTarget={referenceTarget.highlight}
+                      choiceStrip={{
+                        openChoices: activeBotOpenChoices,
+                        visibility: () =>
+                          isBotSession() ? (handle()?.botChoiceVisibility?.() ?? null) : null,
+                        lastFocusedKey: () =>
+                          isBotSession() ? (handle()?.lastFocusedBotChoiceKey?.() ?? null) : null,
+                        onJumpChoice: (choice) => {
                           void handle()?.jumpToBotChoice?.(choice);
-                        }}
-                      />
-                    </View>
+                        },
+                      }}
+                    />
                   }
                   blocked={reloading}
                   active={() =>

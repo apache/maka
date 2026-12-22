@@ -4732,6 +4732,7 @@
   "{count} waiting on you": "응답 대기 중 {count}건",
   "Open waiting task {title}": "대기 중인 작업 {title} 열기",
   "botChoice.pendingCount": "{count, plural, other {선택 대기 #건}}",
+  "botChoice.pillCount": "선택 대기·{count}",
   "Previous pending choice": "이전 선택 대기",
   "Next pending choice": "다음 선택 대기",
   "Jump to pending choice": "선택 대기로 이동",

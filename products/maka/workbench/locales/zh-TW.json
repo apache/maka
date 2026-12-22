@@ -4732,6 +4732,7 @@
   "{count} waiting on you": "{count} 項待你處理",
   "Open waiting task {title}": "開啟等待處理的任務 {title}",
   "botChoice.pendingCount": "{count, plural, other {# 項待選擇}}",
+  "botChoice.pillCount": "待選擇·{count}",
   "Previous pending choice": "上一項待選擇",
   "Next pending choice": "下一項待選擇",
   "Jump to pending choice": "跳轉到待選擇項",
