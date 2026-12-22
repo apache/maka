@@ -115,8 +115,10 @@ export function renderInlineMarkdown(
   const enableWikilinks = options.enableWikilinks ?? false;
   // Tokenize raw inline constructs before HTML escaping so '&' in URLs is escaped once
   // and script/data URL schemes are rejected before emitting anchor or image tags.
+  // Code spans use CommonMark delimiters: a maximal backtick run and a closer of the
+  // same length, so spans the serializer writes with `` fences round-trip.
   const tokenRe =
-    /(`[^`]+`)|(!\[([^\]]*)\]\(([^)]+)\))|(\[([^\]]+)\]\(([^)]+)\))|(\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)/g;
+    /(`+)[\s\S]*?(?<!`)\1(?!`)|(!\[([^\]]*)\]\(([^)]+)\))|(\[([^\]]+)\]\(([^)]+)\))|(\[\[([^\]]+)\]\])|((?<!\\)\$(?!\$)([^\s$](?:[^$]*?[^\s$])?)\$)/g;
   let out = '';
   let lastIdx = 0;
   let match: RegExpExecArray | null = tokenRe.exec(raw);
@@ -125,7 +127,18 @@ export function renderInlineMarkdown(
       out += formatTextEmphases(raw.slice(lastIdx, match.index), paragraph);
     }
     if (match[1]) {
-      out += `<code>${escHtml(match[1].slice(1, -1).replaceAll('\n', ' '))}</code>`;
+      const delim = match[1].length;
+      let code = match[0].slice(delim, match[0].length - delim).replaceAll('\n', ' ');
+      if (
+        code.length >= 2 &&
+        code.startsWith(' ') &&
+        code.endsWith(' ') &&
+        code.slice(1, -1).trim().length > 0
+      ) {
+        // CommonMark strips one space from each end of a non-blank span.
+        code = code.slice(1, -1);
+      }
+      out += `<code>${escHtml(code)}</code>`;
     } else if (match[2]) {
       const alt = match[3] ?? '';
       const rawUrl = (match[4] ?? '').trim();

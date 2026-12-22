@@ -762,6 +762,30 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
   assert.ok(html.includes('<table><thead><tr><th>Col A</th><th>Col B</th></tr></thead>'));
 });
 
+test('buildNoteExportHtml keeps inline code spans containing backticks whole', () => {
+  const body = (markdown) => {
+    const html = buildNoteExportHtml({ markdown, title: 'T' });
+    return html.slice(html.indexOf('<body'), html.lastIndexOf('</body>'));
+  };
+  const chain = (text) =>
+    body(
+      serializeDocToMarkdown({
+        type: 'doc',
+        content: [
+          { type: 'paragraph', content: [{ type: 'text', text, marks: [{ type: 'code' }] }] },
+        ],
+      }),
+    );
+  // Save then export: the serializer writes a two-backtick span for backtick content.
+  assert.ok(chain('a`b').includes('<code>a`b</code>'), chain('a`b'));
+  assert.ok(!chain('a`b').includes('``'), chain('a`b'));
+  assert.ok(body('``a`b``\n').includes('<code>a`b</code>'), body('``a`b``\n'));
+  // A closer of equal length inside the content does not end the span early.
+  assert.ok(body('``a``b``\n').includes('<code>a</code>b'), body('``a``b``\n'));
+  // CommonMark strips one space from each end of a non-blank span.
+  assert.ok(body('`` `x ``\n').includes('<code>`x</code>'), body('`` `x ``\n'));
+  assert.ok(body('`npm run build`\n').includes('<code>npm run build</code>'));
+});
 test('buildNoteExportHtml renders hard line breaks and joins soft ones', () => {
   const body = (markdown) => {
     const html = buildNoteExportHtml({ markdown, title: 'T' });
