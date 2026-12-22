@@ -315,6 +315,62 @@ async fn chat_annotations_resolve_reopened_text_parts_through_model_stream() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_reported_inside_a_chat_stream_keeps_its_cause() {
+    let finish =
+        |reason| json!({"choices":[{"index":0,"delta":{"content":""},"finish_reason":reason}]});
+    let mut rate_limited = finish("error");
+    rate_limited["error"] = json!({"code":429,"message":"Rate limit exceeded"});
+    let mut overloaded = finish("error");
+    overloaded["choices"][0]["error"] = json!({"code":503,"message":"Provider is overloaded"});
+    let cases = [
+        // OpenRouter puts its optional error beside the choices or inside one.
+        (
+            rate_limited,
+            "provider failed (RateLimit): Rate limit exceeded",
+        ),
+        (
+            overloaded,
+            "provider failed (ProviderUnavailable): Provider is overloaded",
+        ),
+        (
+            finish("error"),
+            "provider failed (StreamTruncated): the model provider cut this response short (error)",
+        ),
+        (
+            json!({"error":{"code":503,"message":"The model is overloaded."}}),
+            "provider failed (ProviderUnavailable): The model is overloaded.",
+        ),
+        // Zhipu reports these as finish reasons.
+        (
+            finish("network_error"),
+            "provider failed (StreamTruncated): the model provider cut this response short (network_error)",
+        ),
+        (
+            finish("sensitive"),
+            "provider failed (Withheld): the model provider refused to return this response (sensitive)",
+        ),
+        (
+            finish("model_context_window_exceeded"),
+            "model input exceeds provider capacity (observed output: true)",
+        ),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let executor = ModelExecutor::new(Duration::from_secs(10)).unwrap();
+    for (last, expected) in cases {
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            body(&mut socket).await;
+            let text = json!({"choices":[{"index":0,"delta":{"content":"partial"}}]});
+            let stream = format!("data: {text}\n\ndata: {last}\n\ndata: [DONE]\n\n");
+            response(&mut socket, 200, &stream).await;
+        };
+        let (step, ()) = tokio::join!(collect(&executor, &url), serve);
+        assert_eq!(step.unwrap_err(), expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn usage_retreat_is_exact_once_and_shared_only_with_executor_clones() {
     use maka_mock_ai::{HttpErrorSpec, MockAiBuilder, TurnPlan};
 
