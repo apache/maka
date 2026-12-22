@@ -2760,6 +2760,22 @@ pub fn contract() -> Contract {
                     method::<SessionMetadataRead, SessionMetadataPage>(MethodMode::Subscription),
                 ),
                 (
+                    "roomSpaceObserve".into(),
+                    method::<RoomSpaceObserveInput, RoomSpaceObserveOutput>(MethodMode::Query),
+                ),
+                (
+                    "roomSpaceAct".into(),
+                    method::<RoomSpaceActInput, RoomSpaceActOutput>(MethodMode::Mutation),
+                ),
+                (
+                    "roomSpaceConnect".into(),
+                    method::<RoomSpaceConnectInput, RoomSpaceConnectFrame>(MethodMode::Subscription),
+                ),
+                (
+                    "roomSpaceSend".into(),
+                    method::<RoomSpaceSendInput, RoomSpaceSendOutput>(MethodMode::Query),
+                ),
+                (
                     "recall".into(),
                     method::<RecallQuery, RecallPage>(MethodMode::Subscription),
                 ),

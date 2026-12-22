@@ -122,8 +122,10 @@ impl EventLog {
                     tx.rollback()?;
                     return Ok(None);
                 }
+                let mut affected_rooms = Vec::new();
                 for target in &plan.remove {
                     fence(&tx, target, Action::Remove)?;
+                    affected_rooms.extend(super::rooms_containing_member(&tx, target)?);
                 }
                 for target in &plan.archive {
                     fence(&tx, target, Action::Archive)?;
@@ -136,6 +138,11 @@ impl EventLog {
                 commits
                     .for_sessions(plan.remove.iter().chain(&plan.archive).map(String::as_str))
                     .sessions_deactivated();
+                if !affected_rooms.is_empty() {
+                    commits
+                        .for_sessions(affected_rooms.iter().map(String::as_str))
+                        .metadata();
+                }
                 Ok(Some(RemoveFamilyResult::Accepted(plan)))
             })
             .await

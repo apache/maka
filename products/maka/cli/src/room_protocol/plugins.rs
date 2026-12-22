@@ -19,19 +19,24 @@
 
 use super::RoomHome;
 use futures_util::future::BoxFuture;
+use maka_agent_native::room_space::{RoomSpaceHub, SpaceSeatDescriptor};
+use maka_agent_state::room::RoomStore;
 use maka_remote_transport::{
     Result, RoomConnection,
-    mux::{Lane, RoomMux},
+    mux::{Lane, Offer, RoomMux},
 };
-use maka_room_runtime::{LaneSpec, OpenLane, PackageRef};
+use maka_room_runtime::{Direction, LaneSpec, OpenLane, PackageRef};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    io::{ErrorKind, Read},
+    io::{Cursor, ErrorKind, Read},
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 use tokio::{fs::File, io::AsyncWriteExt};
+
+pub(super) const MAX_SPACE_RELIABLE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 pub trait SpacePlugin: Send + Sync {
     fn accepts(&self, spec: LaneSpec) -> bool;
@@ -40,6 +45,314 @@ pub trait SpacePlugin: Send + Sync {
 }
 
 pub(super) type Plugins = Arc<RwLock<HashMap<(PackageRef, String), Arc<dyn SpacePlugin>>>>;
+
+async fn serve_hub_space(
+    hub: Arc<RoomSpaceHub>,
+    rooms: RoomStore,
+    peer: String,
+    open: OpenLane,
+    plugin_ref: (PackageRef, String),
+    mut lease: maka_agent_state::room::core::LaneLease,
+    offer: Offer,
+) -> Result<()> {
+    let (package, entry) = plugin_ref;
+    if let LaneSpec::Bulk { sha256 } = open.spec {
+        let Some(bytes) = hub.client_asset(package.as_str(), &entry, &sha256).await else {
+            return offer.deny().await;
+        };
+        let mut cursor = Cursor::new(bytes);
+        return tokio::select! {
+            biased;
+            result = lease.revoked() => Ok(result?),
+            result = offer.send_bulk(&mut cursor) => result,
+        };
+    }
+
+    let core = rooms.core(&open.room).await?;
+    let Some(binding) = core
+        .layout
+        .spaces
+        .iter()
+        .find(|space| space.id == open.space)
+        .cloned()
+    else {
+        return offer.deny().await;
+    };
+
+    let Ok(instance) = hub
+        .ensure_instance_monitored(&open.room, &binding, Some(rooms.clone()))
+        .await
+    else {
+        return offer.deny().await;
+    };
+
+    let display_name = core
+        .actors
+        .iter()
+        .find(|actor| actor.principal.member.as_str() == open.member.as_str())
+        .map(|actor| actor.name.clone())
+        .unwrap_or_else(|| open.member.as_str().to_owned());
+    let human_seat = SpaceSeatDescriptor {
+        seat_id: format!("guest:{}", open.member.as_str()),
+        actor_id: open.member.as_str().to_owned(),
+        member_id: open.member.as_str().to_owned(),
+        display_name,
+        kind: "human".into(),
+    };
+
+    match open.spec {
+        LaneSpec::Reliable {
+            direction: Direction::Duplex,
+        } => {
+            let lane = offer.accept().await?;
+            let Lane::Reliable(reliable) = lane else {
+                return Err("expected reliable lane".into());
+            };
+            let (mut send, mut recv) = reliable.into_split();
+            let ui_meta = instance.ui_metadata();
+            let manifest = json!({
+                "type": "space_manifest",
+                "uiSha256": hex::encode(ui_meta.ui_sha256),
+                "displayName": ui_meta.display_name,
+                "capabilities": ui_meta.capabilities,
+            });
+            let manifest_bytes = serde_json::to_vec(&manifest)?;
+            send.write_frame(&manifest_bytes).await?;
+
+            // Lazily join human_seat only when a UI frame arrives; Agent observe/act frames
+            // must never create a phantom human seat in the Space runtime.
+            let mut human_conn: Option<maka_agent_native::room_space::SpaceSeatConnection> = None;
+            let mut human_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Value>> = None;
+
+            let loop_res: Result<()> = async {
+                loop {
+                    let has_human_rx = human_rx.is_some();
+                    tokio::select! {
+                        biased;
+                        revoked = lease.revoked() => {
+                            send.reset();
+                            recv.stop();
+                            return Ok(revoked?);
+                        }
+                        _ = instance.retired() => {
+                            send.reset();
+                            recv.stop();
+                            return Ok(());
+                        }
+                        frame = recv.read_frame(MAX_SPACE_RELIABLE_FRAME_BYTES) => {
+                            let Some(raw) = frame? else { break };
+                            let msg: Value = match serde_json::from_slice(&raw) {
+                                Ok(v) => v,
+                                Err(_) => continue,
+                            };
+                            let kind = msg.get("type").and_then(Value::as_str).unwrap_or_default();
+                            match kind {
+                                "agent_observe" => {
+                                    let session_id = msg.get("sessionId").and_then(Value::as_str).unwrap_or_default();
+                                    let resp = handle_guest_agent_observe(
+                                        &rooms,
+                                        &peer,
+                                        &open,
+                                        &instance,
+                                        session_id,
+                                    ).await;
+                                    send.write_frame(&serde_json::to_vec(&resp)?).await?;
+                                }
+                                "agent_act" => {
+                                    let session_id = msg.get("sessionId").and_then(Value::as_str).unwrap_or_default();
+                                    let action = msg.get("action").and_then(Value::as_str).unwrap_or_default().to_owned();
+                                    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                                    let turn = msg.get("turn").and_then(Value::as_str).map(str::to_owned);
+                                    let resp = handle_guest_agent_act(
+                                        &rooms,
+                                        &peer,
+                                        &open,
+                                        &instance,
+                                        session_id,
+                                        action,
+                                        params,
+                                        turn,
+                                    ).await;
+                                    send.write_frame(&serde_json::to_vec(&resp)?).await?;
+                                }
+                                _ => {
+                                    if human_conn.is_none() {
+                                        let mut conn = instance
+                                            .connect_reliable_seat(human_seat.clone())
+                                            .await
+                                            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+                                        human_rx = conn.reliable_rx.take();
+                                        human_conn = Some(conn);
+                                    }
+                                    if let Some(ref conn) = human_conn
+                                        && let Err(err) = conn.send_message(msg).await
+                                    {
+                                        let err_frame = json!({
+                                            "type": "action_result",
+                                            "ok": false,
+                                            "error": err,
+                                        });
+                                        send.write_frame(&serde_json::to_vec(&err_frame)?).await?;
+                                    }
+                                }
+                            }
+                        }
+                        outbound = async {
+                            match human_rx.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => None,
+                            }
+                        }, if has_human_rx => {
+                            let Some(payload) = outbound else { break };
+                            send.write_frame(&serde_json::to_vec(&payload)?).await?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            .await;
+
+            if let Some(conn) = human_conn {
+                conn.close().await;
+            }
+            loop_res
+        }
+        LaneSpec::Datagram => {
+            let lane = offer.accept().await?;
+            let Lane::Datagram(datagram) = lane else {
+                return Err("expected datagram lane".into());
+            };
+            let mut conn = instance
+                .connect_datagram_seat(human_seat)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+            let mut datagram_rx = conn
+                .datagram_rx
+                .take()
+                .expect("datagram seat has datagram_rx");
+
+            let loop_res: Result<()> = async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        revoked = lease.revoked() => return Ok(revoked?),
+                        _ = instance.retired() => return Ok(()),
+                        incoming = datagram.recv() => {
+                            match incoming {
+                                Ok(bytes) => {
+                                    let _ = conn.send_datagram(bytes.to_vec()).await;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        outbound = datagram_rx.recv() => {
+                            let Some(bytes) = outbound else { break };
+                            let _ = datagram.send(&bytes);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            .await;
+
+            conn.close().await;
+            loop_res
+        }
+        _ => offer.deny().await,
+    }
+}
+
+async fn resolve_guest_agent_seat(
+    rooms: &RoomStore,
+    peer: &str,
+    open: &OpenLane,
+    session_id: &str,
+) -> std::result::Result<SpaceSeatDescriptor, String> {
+    let (principal, title) = rooms
+        .guest_agent_actor(peer, open.member.as_str(), session_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(SpaceSeatDescriptor {
+        seat_id: format!("{}:{}", principal.member.as_str(), principal.actor.as_str()),
+        actor_id: principal.actor.as_str().to_owned(),
+        member_id: principal.member.as_str().to_owned(),
+        display_name: title,
+        kind: "agent".into(),
+    })
+}
+
+async fn handle_guest_agent_observe(
+    rooms: &RoomStore,
+    peer: &str,
+    open: &OpenLane,
+    instance: &Arc<maka_agent_native::room_space::SpaceInstance>,
+    session_id: &str,
+) -> Value {
+    let seat = match resolve_guest_agent_seat(rooms, peer, open, session_id).await {
+        Ok(seat) => seat,
+        Err(err) => return json!({ "type": "agent_observe_result", "ok": false, "error": err }),
+    };
+    if let Err(err) = instance.ensure_seat_joined(&seat).await {
+        return json!({ "type": "agent_observe_result", "ok": false, "error": err });
+    }
+    let snapshot = match instance.observe_raw(&seat.seat_id).await {
+        Ok(Some(snap)) => snap,
+        Ok(None) => {
+            return json!({ "type": "agent_observe_result", "ok": false, "error": "Seat snapshot unavailable" });
+        }
+        Err(err) => return json!({ "type": "agent_observe_result", "ok": false, "error": err }),
+    };
+    let events: Vec<Value> = instance
+        .take_events(&seat.seat_id)
+        .into_iter()
+        .map(|ev| json!({ "kind": ev.name, "payload": ev.payload }))
+        .collect();
+    json!({
+        "type": "agent_observe_result",
+        "ok": true,
+        "spaceId": open.space.as_str(),
+        "seatId": seat.seat_id,
+        "turn": snapshot.get("turn").and_then(Value::as_str).unwrap_or_default(),
+        "view": snapshot.get("view").cloned().unwrap_or(Value::Null),
+        "legalActions": snapshot.get("legalActions").cloned().unwrap_or_else(|| json!([])),
+        "events": events,
+    })
+}
+
+async fn handle_guest_agent_act(
+    rooms: &RoomStore,
+    peer: &str,
+    open: &OpenLane,
+    instance: &Arc<maka_agent_native::room_space::SpaceInstance>,
+    session_id: &str,
+    action: String,
+    params: Value,
+    turn: Option<String>,
+) -> Value {
+    let seat = match resolve_guest_agent_seat(rooms, peer, open, session_id).await {
+        Ok(seat) => seat,
+        Err(err) => return json!({ "type": "agent_act_result", "ok": false, "error": err }),
+    };
+    if let Err(err) = instance.ensure_seat_joined(&seat).await {
+        return json!({ "type": "agent_act_result", "ok": false, "error": err });
+    }
+    let reply = match instance.act_raw(&seat, None, action, params, turn).await {
+        Ok(reply) => reply,
+        Err(err) => return json!({ "type": "agent_act_result", "ok": false, "error": err }),
+    };
+    let post = instance.observe_raw(&seat.seat_id).await.ok().flatten();
+    json!({
+        "type": "agent_act_result",
+        "ok": reply.get("ok").and_then(Value::as_bool).unwrap_or(false),
+        "spaceId": open.space.as_str(),
+        "result": reply.get("result").cloned(),
+        "error": reply.get("error").cloned(),
+        "code": reply.get("code").cloned(),
+        "turn": post.as_ref().and_then(|s| s.get("turn")).cloned().or_else(|| reply.get("currentTurn").cloned()),
+        "view": post.as_ref().and_then(|s| s.get("view")).cloned(),
+        "legalActions": post.as_ref().and_then(|s| s.get("legalActions")).cloned(),
+    })
+}
 
 impl RoomHome {
     pub fn register_plugin(
@@ -60,8 +373,9 @@ impl RoomHome {
             let peer = peer.clone();
             let rooms = self.rooms();
             let plugins = self.plugins.clone();
+            let hub = self.space_hub();
             async move {
-                let mut lease = match rooms.authorize_lane(peer, open.clone()).await {
+                let mut lease = match rooms.authorize_lane(peer.clone(), open.clone()).await {
                     Ok(lease) => lease,
                     Err(error)
                         if matches!(
@@ -75,6 +389,11 @@ impl RoomHome {
                 };
                 let plugin = plugins.read().unwrap().get(&lease.plugin).cloned();
                 let Some(plugin) = plugin else {
+                    if let Some(hub) = hub {
+                        let plugin_ref = lease.plugin.clone();
+                        return serve_hub_space(hub, rooms, peer, open, plugin_ref, lease, offer)
+                            .await;
+                    }
                     return offer.deny().await;
                 };
                 let mut active = None;

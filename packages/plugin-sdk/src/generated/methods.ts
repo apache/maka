@@ -5378,6 +5378,10 @@ export type SettingsAuthenticationProviderOutput_UsageAuthentication =
   | 'provider'
   | 'access_key'
   | 'team_access_key';
+export type DeploymentManagerRoomSpacesOutput_RoomSpaceCapability =
+  | 'reliable'
+  | 'datagram'
+  | 'bulk';
 /**
  * A finite transfer of one captured durable display. End installs it; these
  * parts never claim an original-output cursor or a parser continuation point.
@@ -7561,6 +7565,96 @@ export interface ServiceMethods {
         items: AgentRoomSearchOutput_AgentRoomSearchMatch[];
       };
     };
+    roomSpaceAct: {
+      mode: 'mutation';
+      input: {
+        roomId: string;
+        spaceId?: string | null;
+        action: string;
+        params?: {
+          [k: string]: unknown | undefined;
+        };
+        turn?: string | null;
+      };
+      output: {
+        ok: boolean;
+        roomId: string;
+        spaceId: string;
+        result?: unknown;
+        error?: string | null;
+        code?: string | null;
+        turn?: string | null;
+        view?: unknown;
+        legalActions?: unknown[] | null;
+      };
+    };
+    roomSpaceConnect: {
+      mode: 'subscription';
+      input: {
+        roomId: string;
+        spaceId: string;
+      };
+      output:
+        | {
+            kind: 'connected';
+            token: string;
+            roomId: string;
+            spaceId: string;
+            uiSource: string;
+            contentHash: string;
+            capabilities: string[];
+            isGuest: boolean;
+          }
+        | {
+            kind: 'message';
+            payload: unknown;
+          }
+        | {
+            kind: 'binary';
+            data: string;
+          }
+        | {
+            kind: 'error';
+            message: string;
+          }
+        | {
+            kind: 'closed';
+            reason?: string | null;
+          };
+    };
+    roomSpaceObserve: {
+      mode: 'query';
+      input: {
+        roomId: string;
+        spaceId?: string | null;
+      };
+      output: {
+        roomId: string;
+        spaceId: string;
+        seatId: string;
+        turn: string;
+        view: unknown;
+        legalActions: unknown[];
+        events?: unknown[];
+      };
+    };
+    roomSpaceSend: {
+      mode: 'query';
+      input:
+        | {
+            kind: 'message';
+            token: string;
+            payload: unknown;
+          }
+        | {
+            kind: 'binary';
+            token: string;
+            data: string;
+          };
+      output: {
+        ok: boolean;
+      };
+    };
     roomState: {
       mode: 'query';
       input: {
@@ -9587,6 +9681,14 @@ export interface ServiceMethods {
         document: Runtime.DeploymentDocument;
       };
       output: Runtime.ManagementResultForDeploymentRef;
+    };
+    roomSpaces: {
+      mode: 'query';
+      input: {};
+      output: {
+        source: DeploymentManagerRoomSpacesOutput_DeploymentRef;
+        packages: DeploymentManagerRoomSpacesOutput_InstalledRoomSpacePackage[];
+      };
     };
     setEnabled: {
       mode: 'mutation';
@@ -14077,6 +14179,46 @@ export interface SettingsAuthenticationProviderOutput_Method {
     [k: string]: unknown | undefined;
   };
   interactive: boolean;
+}
+export interface DeploymentManagerRoomSpacesOutput_DeploymentRef {
+  stateDomain: string;
+  deployment: string;
+  revision: number;
+}
+export interface DeploymentManagerRoomSpacesOutput_InstalledRoomSpacePackage {
+  package: DeploymentManagerRoomSpacesOutput_PackageRef;
+  version?: string | null;
+  presentation?: DeploymentManagerRoomSpacesOutput_PackagePresentation;
+  spaces: DeploymentManagerRoomSpacesOutput_RoomSpaceSummary[];
+}
+export interface DeploymentManagerRoomSpacesOutput_PackageRef {
+  id: string;
+  revision: string;
+}
+export interface DeploymentManagerRoomSpacesOutput_PackagePresentation {
+  displayName: string;
+  description: string;
+  icon?: string | null;
+  localizations?: {
+    [k: string]: DeploymentManagerRoomSpacesOutput_PackageDescription | undefined;
+  };
+}
+/**
+ * Author-provided copy for plugin discovery; never an authority declaration.
+ */
+export interface DeploymentManagerRoomSpacesOutput_PackageDescription {
+  displayName: string;
+  description: string;
+}
+/**
+ * Public room-space metadata safe to expose to UI pickers (never includes hostEntry).
+ */
+export interface DeploymentManagerRoomSpacesOutput_RoomSpaceSummary {
+  id: string;
+  displayName: string;
+  description?: string;
+  defaultCompanionSpaces?: string[];
+  capabilities?: DeploymentManagerRoomSpacesOutput_RoomSpaceCapability[];
 }
 export interface TerminalReadDisplayOutput_Metadata {
   size: TerminalReadDisplayOutput_TerminalSize;

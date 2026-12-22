@@ -54738,6 +54738,301 @@ export const contracts: {
           },
           resources: {},
         },
+        roomSpaceAct: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomSpaceActInput',
+            type: 'object',
+            properties: {
+              roomId: {
+                type: 'string',
+                minLength: 1,
+              },
+              spaceId: {
+                type: ['string', 'null'],
+              },
+              action: {
+                type: 'string',
+                minLength: 1,
+              },
+              params: {
+                default: {},
+              },
+              turn: {
+                type: ['string', 'null'],
+              },
+            },
+            additionalProperties: false,
+            required: ['roomId', 'action'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomSpaceActOutput',
+            type: 'object',
+            properties: {
+              ok: {
+                type: 'boolean',
+              },
+              roomId: {
+                type: 'string',
+              },
+              spaceId: {
+                type: 'string',
+              },
+              result: true,
+              error: {
+                type: ['string', 'null'],
+              },
+              code: {
+                type: ['string', 'null'],
+              },
+              turn: {
+                type: ['string', 'null'],
+              },
+              view: true,
+              legalActions: {
+                type: ['array', 'null'],
+                items: true,
+              },
+            },
+            additionalProperties: false,
+            required: ['ok', 'roomId', 'spaceId'],
+          },
+          resources: {},
+        },
+        roomSpaceConnect: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomSpaceConnectInput',
+            type: 'object',
+            properties: {
+              roomId: {
+                type: 'string',
+                minLength: 1,
+              },
+              spaceId: {
+                type: 'string',
+                minLength: 1,
+              },
+            },
+            additionalProperties: false,
+            required: ['roomId', 'spaceId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomSpaceConnectFrame',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'connected',
+                  },
+                  token: {
+                    type: 'string',
+                  },
+                  roomId: {
+                    type: 'string',
+                  },
+                  spaceId: {
+                    type: 'string',
+                  },
+                  uiSource: {
+                    type: 'string',
+                  },
+                  contentHash: {
+                    type: 'string',
+                  },
+                  capabilities: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  isGuest: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'kind',
+                  'token',
+                  'roomId',
+                  'spaceId',
+                  'uiSource',
+                  'contentHash',
+                  'capabilities',
+                  'isGuest',
+                ],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'message',
+                  },
+                  payload: true,
+                },
+                additionalProperties: false,
+                required: ['kind', 'payload'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'binary',
+                  },
+                  data: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'data'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'error',
+                  },
+                  message: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'message'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'closed',
+                  },
+                  reason: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind'],
+              },
+            ],
+          },
+          resources: {},
+        },
+        roomSpaceObserve: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomSpaceObserveInput',
+            type: 'object',
+            properties: {
+              roomId: {
+                type: 'string',
+                minLength: 1,
+              },
+              spaceId: {
+                type: ['string', 'null'],
+              },
+            },
+            additionalProperties: false,
+            required: ['roomId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomSpaceObserveOutput',
+            type: 'object',
+            properties: {
+              roomId: {
+                type: 'string',
+              },
+              spaceId: {
+                type: 'string',
+              },
+              seatId: {
+                type: 'string',
+              },
+              turn: {
+                type: 'string',
+              },
+              view: true,
+              legalActions: {
+                type: 'array',
+                items: true,
+              },
+              events: {
+                type: 'array',
+                items: true,
+                default: [],
+              },
+            },
+            additionalProperties: false,
+            required: ['roomId', 'spaceId', 'seatId', 'turn', 'view', 'legalActions'],
+          },
+          resources: {},
+        },
+        roomSpaceSend: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomSpaceSendInput',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'message',
+                  },
+                  token: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  payload: true,
+                },
+                additionalProperties: false,
+                required: ['kind', 'token', 'payload'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'binary',
+                  },
+                  token: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  data: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'token', 'data'],
+              },
+            ],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoomSpaceSendOutput',
+            type: 'object',
+            properties: {
+              ok: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['ok'],
+          },
+          resources: {},
+        },
         roomState: {
           mode: 'query',
           input: {
@@ -104759,8 +105054,49 @@ export const contracts: {
                     type: 'boolean',
                     default: false,
                   },
+                  roomSpaces: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/RoomSpaceSummary',
+                    },
+                  },
                 },
                 additionalProperties: false,
+              },
+              RoomSpaceSummary: {
+                description:
+                  'Public room-space metadata safe to expose to UI pickers (never includes hostEntry).',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  displayName: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  defaultCompanionSpaces: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  capabilities: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/RoomSpaceCapability',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'displayName'],
+              },
+              RoomSpaceCapability: {
+                type: 'string',
+                enum: ['reliable', 'datagram', 'bulk'],
               },
               ManagementRejection: {
                 type: 'string',
@@ -104939,8 +105275,49 @@ export const contracts: {
                     type: 'boolean',
                     default: false,
                   },
+                  roomSpaces: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/RoomSpaceSummary',
+                    },
+                  },
                 },
                 additionalProperties: false,
+              },
+              RoomSpaceSummary: {
+                description:
+                  'Public room-space metadata safe to expose to UI pickers (never includes hostEntry).',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  displayName: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  defaultCompanionSpaces: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  capabilities: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/RoomSpaceCapability',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'displayName'],
+              },
+              RoomSpaceCapability: {
+                type: 'string',
+                enum: ['reliable', 'datagram', 'bulk'],
               },
               ManagementRejection: {
                 type: 'string',
@@ -105112,8 +105489,49 @@ export const contracts: {
                     type: 'boolean',
                     default: false,
                   },
+                  roomSpaces: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/RoomSpaceSummary',
+                    },
+                  },
                 },
                 additionalProperties: false,
+              },
+              RoomSpaceSummary: {
+                description:
+                  'Public room-space metadata safe to expose to UI pickers (never includes hostEntry).',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  displayName: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  defaultCompanionSpaces: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  capabilities: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/RoomSpaceCapability',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'displayName'],
+              },
+              RoomSpaceCapability: {
+                type: 'string',
+                enum: ['reliable', 'datagram', 'bulk'],
               },
               ManagementRejection: {
                 type: 'string',
@@ -108362,6 +108780,168 @@ export const contracts: {
                   'instance_unavailable',
                   'parent_disabled',
                 ],
+              },
+            },
+          },
+          resources: {},
+        },
+        roomSpaces: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RoomSpacesRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'InstalledRoomSpaces',
+            type: 'object',
+            properties: {
+              source: {
+                $ref: '#/$defs/DeploymentRef',
+              },
+              packages: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/InstalledRoomSpacePackage',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['source', 'packages'],
+            $defs: {
+              DeploymentRef: {
+                type: 'object',
+                properties: {
+                  stateDomain: {
+                    type: 'string',
+                  },
+                  deployment: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['stateDomain', 'deployment', 'revision'],
+              },
+              InstalledRoomSpacePackage: {
+                type: 'object',
+                properties: {
+                  package: {
+                    $ref: '#/$defs/PackageRef',
+                  },
+                  version: {
+                    type: ['string', 'null'],
+                  },
+                  presentation: {
+                    $ref: '#/$defs/PackagePresentation',
+                    default: {
+                      displayName: '',
+                      description: '',
+                      localizations: {},
+                    },
+                  },
+                  spaces: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/RoomSpaceSummary',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['package', 'spaces'],
+              },
+              PackageRef: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'revision'],
+              },
+              PackagePresentation: {
+                type: 'object',
+                properties: {
+                  displayName: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: 'string',
+                  },
+                  icon: {
+                    type: ['string', 'null'],
+                  },
+                  localizations: {
+                    type: 'object',
+                    additionalProperties: {
+                      $ref: '#/$defs/PackageDescription',
+                    },
+                    default: {},
+                  },
+                },
+                additionalProperties: false,
+                required: ['displayName', 'description'],
+              },
+              PackageDescription: {
+                description:
+                  'Author-provided copy for plugin discovery; never an authority declaration.',
+                type: 'object',
+                properties: {
+                  displayName: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['displayName', 'description'],
+              },
+              RoomSpaceSummary: {
+                description:
+                  'Public room-space metadata safe to expose to UI pickers (never includes hostEntry).',
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  displayName: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  defaultCompanionSpaces: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  capabilities: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/RoomSpaceCapability',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'displayName'],
+              },
+              RoomSpaceCapability: {
+                type: 'string',
+                enum: ['reliable', 'datagram', 'bulk'],
               },
             },
           },

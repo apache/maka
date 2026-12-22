@@ -477,3 +477,354 @@ async fn plugin_connection_recovers_and_isolates_lane_and_room_failures() -> Res
     })
     .await?
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_zero_install_cas_host_entry_isolation_and_60hz_datagram() -> Result<()> {
+    timeout(Duration::from_secs(60), async {
+        let a = Sandbox::new().await?;
+        let b = Sandbox::new().await?;
+        let (host, store) = machine(&a).await;
+        let (guest_host, guest_store) = machine(&b).await;
+
+        let owner = RunOwner {
+            deployment: host.source().deployment,
+            namespace: serde_json::from_value(json!([Uuid::new_v4()]))?,
+        };
+        let data = store.data_writer()?;
+        let rooms = RoomStore::new(data.clone(), owner.clone());
+
+        let host_js = r#"
+function createSpace() {
+  let pot = 0;
+  let seq = 1;
+  const seats = new Map();
+  function snap(seat) {
+    return {
+      type: 'snapshot',
+      spaceId: 'poker',
+      seat: { ...seat, isSelf: true },
+      members: Array.from(seats.values()),
+      view: { pot, secretForSeat: 'card:' + seat.seatId },
+      legalActions: [{ action: 'bet' }],
+      turn: 't' + seq,
+    };
+  }
+  return {
+    __makaHostCall(op, arg) {
+      if (op === 'init') return { ok: true, hasDatagram: true, wakeupOn: [] };
+      if (op === 'join') {
+        seats.set(arg.seat.seatId, arg.seat);
+        const snapshots = {};
+        for (const s of seats.values()) snapshots[s.seatId] = snap(s);
+        return { snapshots, events: {}, datagrams: [], wake: [] };
+      }
+      if (op === 'observe') {
+        const s = seats.get(arg.seatId);
+        return s ? snap(s) : null;
+      }
+      if (op === 'act') {
+        pot += Number(arg.params?.amount || 0);
+        seq += 1;
+        const snapshots = {};
+        for (const s of seats.values()) snapshots[s.seatId] = snap(s);
+        return {
+          reply: { type: 'action_result', requestId: arg.requestId, ok: true, result: { pot } },
+          snapshots,
+          events: {},
+          datagrams: [],
+          wake: [],
+        };
+      }
+      if (op === 'datagram') {
+        const bytes = arg.bytes.slice();
+        bytes.push(0xaa);
+        return [{ recipients: [arg.seatId], bytes }];
+      }
+      if (op === 'leave') {
+        seats.delete(arg.seatId);
+        return { snapshots: {}, events: {}, datagrams: [], wake: [] };
+      }
+      throw new Error('bad op ' + op);
+    },
+  };
+}
+export default createSpace();
+"#;
+        let ui_js = "export default function PokerGuestSurface() { return 'ok'; }
+";
+        let manifest = json!({
+            "id": "m4n5ter.room-poker",
+            "displayName": "Texas Hold'em Poker",
+            "version": "0.1.0",
+            "roomSpaces": [{
+                "id": "poker",
+                "displayName": "Texas Hold'em",
+                "description": "Multiplayer poker",
+                "hostEntry": "dist/room.host.js",
+                "uiEntry": "dist/room.ui.js",
+                "defaultCompanionSpaces": ["maka.room.chat"],
+                "capabilities": ["reliable", "datagram"]
+            }]
+        });
+        let mut files = std::collections::BTreeMap::new();
+        files.insert("maka.extension.json".into(), serde_json::to_vec(&manifest)?);
+        files.insert("dist/room.host.js".into(), host_js.as_bytes().to_vec());
+        files.insert("dist/room.ui.js".into(), ui_js.as_bytes().to_vec());
+        let pkg = maka_packages::Package::new(files)?;
+
+        let hub = Arc::new(maka_agent_native::room_space::RoomSpaceHub::new(
+            store.clone(),
+            host.source().deployment,
+        ));
+        hub.register_package(pkg);
+
+        let home = RoomHome::new(host.clone(), data.clone(), owner).with_space_hub(hub.clone());
+        let guest = GuestRooms::new(guest_store.data_writer()?, b.root.clone());
+        guest.set_host(&guest_host);
+
+        let layout: RoomLayout = serde_json::from_value(json!({
+            "primary": "poker",
+            "bindings": [],
+            "spaces": [
+                {
+                    "id": "poker",
+                    "package": "m4n5ter.room-poker",
+                    "entry": "poker",
+                    "config": {},
+                    "authority": "home"
+                },
+                {
+                    "id": "chat",
+                    "package": "maka.room.chat",
+                    "entry": "main",
+                    "config": {},
+                    "authority": "home"
+                }
+            ]
+        }))?;
+        store
+            .create_session(
+                "poker-room",
+                "poker-room",
+                &json!({"title":"Poker","kind":"room"}),
+                1,
+            )
+            .await?;
+        data.write(rooms.create_with_layout("poker-room".into(), layout))
+            .await?;
+
+        let stop = CancellationToken::new();
+        let (routes, serving) = home.bind_direct(stop.clone()).await?;
+        let expires = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64 + 120_000;
+        let uri = home
+            .issue(
+                "poker-room",
+                "Home",
+                RoomMode::Collaborate,
+                routes,
+                1,
+                expires,
+            )
+            .await?;
+        let membership = guest.join(&uri, "GuestAda", None).await?;
+
+        // Guest connects with ZERO local installation and pulls uiEntry via Bulk CAS
+        let mut conn = guest
+            .space_connect(&membership, "poker")
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        assert_eq!(conn.ui_source, ui_js);
+        assert_eq!(
+            conn.content_hash,
+            hex::encode(Sha256::digest(ui_js.as_bytes()))
+        );
+
+        // Verify hostEntry SHA-256 is DENIED over Bulk CAS (never leaked to Guest)
+        let plugin_client = guest.plugins(&membership).await?;
+        let host_hash: [u8; 32] = Sha256::digest(host_js.as_bytes()).into();
+        let leaked = plugin_client
+            .fetch(OpenLane {
+                room: "poker-room".into(),
+                member: MemberId::new(&membership).unwrap(),
+                space: SpaceId::new("poker").unwrap(),
+                spec: LaneSpec::Bulk { sha256: host_hash },
+            })
+            .await;
+        assert!(
+            leaked.is_err(),
+            "Home must deny Bulk CAS requests for hostEntry"
+        );
+
+        // Reliable ready + action round-trip
+        conn.tx
+            .cmd
+            .send(maka_agent_native::SpaceBridgeCommand::Message(
+                json!({ "type": "ready" }),
+            ))?;
+        let initial = timeout(Duration::from_secs(5), conn.reliable_rx.recv())
+            .await?
+            .expect("initial snapshot");
+        assert_eq!(initial["type"], "snapshot");
+        assert_eq!(initial["view"]["pot"], 0);
+
+        conn.tx
+            .cmd
+            .send(maka_agent_native::SpaceBridgeCommand::Message(json!({
+                "type": "action",
+                "requestId": "req-1",
+                "action": "bet",
+                "params": { "amount": 75 },
+                "turn": "t1"
+            })))?;
+        let mut saw_pot_75 = false;
+        for _ in 0..4 {
+            let msg = timeout(Duration::from_secs(5), conn.reliable_rx.recv())
+                .await?
+                .expect("reliable response");
+            if msg["type"] == "snapshot" && msg["view"]["pot"] == 75 {
+                saw_pot_75 = true;
+                break;
+            }
+        }
+        assert!(saw_pot_75, "expected updated snapshot with pot=75");
+
+        // 60Hz raw binary Datagram passthrough (non-UTF8 bytes, zero JSON / SQLite)
+        for seq in 0u8..20u8 {
+            let raw = vec![0x80, 0xff, seq, 0x00, 0xfe];
+            conn.tx
+                .cmd
+                .send(maka_agent_native::SpaceBridgeCommand::Binary(raw))?;
+            let echoed = timeout(
+                Duration::from_secs(5),
+                conn.datagram_rx.as_mut().expect("datagram_rx").recv(),
+            )
+            .await?
+            .expect("echoed datagram");
+            assert_eq!(echoed, vec![0x80, 0xff, seq, 0x00, 0xfe, 0xaa]);
+        }
+
+        // R2: concurrent bidirectional large reliable frames (>64 KiB) never corrupt framing
+        let big_pad = "X".repeat(70 * 1024);
+        for i in 0..4 {
+            conn.tx
+                .cmd
+                .send(maka_agent_native::SpaceBridgeCommand::Message(json!({
+                    "type": "action",
+                    "requestId": format!("big-{i}"),
+                    "action": "bet",
+                    "params": { "amount": 1, "note": big_pad },
+                    "turn": format!("t{}", 2 + i)
+                })))?;
+        }
+        let mut saw_final_pot = false;
+        for _ in 0..12 {
+            let msg = timeout(Duration::from_secs(5), conn.reliable_rx.recv())
+                .await?
+                .expect("reliable response under large frames");
+            if msg["type"] == "snapshot" && msg["view"]["pot"] == 79 {
+                saw_final_pot = true;
+                break;
+            }
+        }
+        assert!(
+            saw_final_pot,
+            "expected all 4 large frames delivered cleanly without desync"
+        );
+
+        drop(conn);
+
+        // R5: Guest Agent Observe/Act on a fresh room must NOT create a phantom human seat
+        let layout_r5: RoomLayout = serde_json::from_value(json!({
+            "primary": "poker",
+            "bindings": [],
+            "spaces": [{
+                "id": "poker",
+                "package": "m4n5ter.room-poker",
+                "entry": "poker",
+                "config": {},
+                "authority": "home"
+            }]
+        }))?;
+        store
+            .create_session(
+                "poker-r5",
+                "poker-r5",
+                &json!({"title":"Poker R5","kind":"room"}),
+                1,
+            )
+            .await?;
+        data.write(rooms.create_with_layout("poker-r5".into(), layout_r5.clone()))
+            .await?;
+        let (routes_r5, serving_r5) = home.bind_direct(stop.clone()).await?;
+        let uri_r5 = home
+            .issue(
+                "poker-r5",
+                "Home",
+                RoomMode::Collaborate,
+                routes_r5,
+                1,
+                expires,
+            )
+            .await?;
+        guest_store
+            .create_session(
+                "guest-agent-sess",
+                "guest-agent-sess",
+                &json!({"title":"Guest Agent"}),
+                1,
+            )
+            .await?;
+        let membership_r5 = guest
+            .join(&uri_r5, "GuestAda", Some("guest-agent-sess".into()))
+            .await?;
+
+        let obs = maka_agent_native::RoomNetwork::space_observe(
+            &guest,
+            &membership_r5,
+            Some("poker"),
+            "guest-agent-sess",
+        )
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        assert!(
+            !obs.seat_id.starts_with("guest:"),
+            "Agent seat must be the bound agent, not phantom human: {}",
+            obs.seat_id
+        );
+        // Verify zero phantom human seat was created in the Space runtime
+        let r5_instance = hub
+            .ensure_instance("poker-r5", &layout_r5.spaces[0])
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        let seated = r5_instance.seated_ids();
+        assert_eq!(
+            seated,
+            vec![obs.seat_id.clone()],
+            "Guest agent observe must not create a phantom human seat: {seated:?}"
+        );
+        let act = maka_agent_native::RoomNetwork::space_act(
+            &guest,
+            &membership_r5,
+            Some("poker"),
+            "guest-agent-sess",
+            "bet",
+            json!({ "amount": 25 }),
+            Some(&obs.turn),
+        )
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        assert!(act.ok, "Guest agent act should succeed directly: {act:?}");
+        assert_eq!(
+            act.result.as_ref().and_then(|v| v.get("pot")),
+            Some(&json!(25))
+        );
+
+        stop.cancel();
+        let _ = serving.await;
+        let _ = serving_r5.await;
+        host.shutdown().await?;
+        guest_host.shutdown().await?;
+        Ok(())
+    })
+    .await?
+}

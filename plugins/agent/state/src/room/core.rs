@@ -181,7 +181,7 @@ pub(super) fn member_route(id: &str) -> String {
     format!("\0room/member/{id}")
 }
 
-fn space_route(room: &str, space: &SpaceId) -> String {
+pub fn space_route(room: &str, space: &SpaceId) -> String {
     format!("\0room/space/{}/{room}/{}", room.len(), space.as_str())
 }
 
@@ -249,6 +249,17 @@ impl RoomStore {
         let room = room.to_owned();
         self.data
             .query(Read(move |db: &Connection| snapshot(db, &owner, &room)))
+            .await
+    }
+
+    pub async fn active_core(&self, room: &str) -> Result<RoomCore, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let room = room.to_owned();
+        self.data
+            .query(Read(move |db: &Connection| {
+                ensure_room_writable(db, &owner, &room)?;
+                snapshot(db, &owner, &room)
+            }))
             .await
     }
 
@@ -360,7 +371,7 @@ pub(super) fn participant_id(kind: &str, room: &str, address: &str) -> String {
     format!("{kind}_{}", hex::encode(&digest[..16]))
 }
 
-pub(super) fn agent_id(room: &str, address: &str) -> String {
+pub fn agent_id(room: &str, address: &str) -> String {
     participant_id("agent", room, address)
 }
 
@@ -496,6 +507,40 @@ impl RoomStore {
                     .optional()?
                     .ok_or_else(|| invalid("Space is not mounted"))?;
                 Ok(serde_json::from_str(&raw)?)
+            }))
+            .await
+    }
+
+    pub async fn guest_agent_actor(
+        &self,
+        peer: &str,
+        membership: &str,
+        session: &str,
+    ) -> Result<(Principal, String), StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let (peer, membership, session) =
+            (peer.to_owned(), membership.to_owned(), session.to_owned());
+        self.data
+            .query(Read(move |db: &Connection| {
+                let guest = authorize(db, &owner, &peer, &membership)?;
+                if guest.chat_only {
+                    return Err(invalid("Chat-only memberships cannot act as an agent"));
+                }
+                let (actor_id, title): (String, String) = db
+                    .query_row(
+                        "SELECT actor_id, title FROM agent_room_actors WHERE membership_id=? AND session_hint=?",
+                        params![membership, session],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?
+                    .ok_or_else(|| invalid("Guest Agent is not bound to this Room membership"))?;
+                Ok((
+                    Principal {
+                        member: MemberId::new(membership).map_err(invalid)?,
+                        actor: ActorId::new(actor_id).map_err(invalid)?,
+                    },
+                    title,
+                ))
             }))
             .await
     }

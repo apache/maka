@@ -179,6 +179,11 @@ export function RoomHeaderControls(props: {
   pinned(): readonly AgentRoomMessage[];
   inspecting(): string | null;
   name(id: string): string;
+  spaceLabel?: () => string;
+  spacePluginActive?: () => boolean;
+  returnToSpaceLabel?: () => string | null;
+  onReturnToSpace?: () => void;
+  onOpenSpaces?: () => void;
   onOpenAgent(id: string): void;
   onOpenMembers(): void;
   onJump(messageId: string): void;
@@ -200,6 +205,82 @@ export function RoomHeaderControls(props: {
 
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+      <If when={Boolean(props.onReturnToSpace && props.returnToSpaceLabel?.())}>
+        <Button
+          testID="room-header-return-space"
+          accessibilityLabel={tr('Return to {space}', {
+            space: props.returnToSpaceLabel?.() ?? '',
+          })}
+          tooltip={textTooltip(() =>
+            tr('Return to {space}', { space: props.returnToSpaceLabel?.() ?? '' }),
+          )}
+          onPress={() => props.onReturnToSpace?.()}
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 5,
+            height: 24,
+            paddingHorizontal: 9,
+            marginRight: 4,
+            borderRadius: radius(PILL),
+            backgroundColor: stateLayer('selected'),
+            borderWidth: lineWidth(),
+            borderColor: C.accent,
+          }}
+          surface="filled"
+          fill={stateLayer('selected')}
+          focusStyle={quietFocusStyle()}
+        >
+          <Icon name="mosaic" size={12} color={C.accentText} />
+          <Text
+            style={{
+              ...captionTextStyle,
+              color: C.accentText,
+              fontWeight: fontWeights.medium,
+            }}
+          >
+            {tr('Return to {space}', { space: props.returnToSpaceLabel?.() ?? '' })}
+          </Text>
+        </Button>
+      </If>
+      <If when={Boolean(props.onOpenSpaces && props.spaceLabel)}>
+        <Button
+          testID="room-header-space-picker"
+          accessibilityLabel={tr('Room spaces')}
+          tooltip={textTooltip(() => tr('Room spaces'))}
+          onPress={() => props.onOpenSpaces?.()}
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 5,
+            height: 24,
+            paddingHorizontal: 9,
+            marginRight: 4,
+            borderRadius: radius(PILL),
+            backgroundColor: props.spacePluginActive?.() ? stateLayer('selected') : C.surface,
+            borderWidth: lineWidth(),
+            borderColor: props.spacePluginActive?.() ? C.accent : C.lineSoft,
+          }}
+          surface="filled"
+          fill={props.spacePluginActive?.() ? stateLayer('selected') : C.surface}
+          focusStyle={quietFocusStyle()}
+        >
+          <Icon
+            name={props.spacePluginActive?.() ? 'mosaic' : 'conversation'}
+            size={12}
+            color={props.spacePluginActive?.() ? C.accentText : C.secondary}
+          />
+          <Text
+            style={{
+              ...captionTextStyle,
+              color: props.spacePluginActive?.() ? C.accentText : C.text,
+              fontWeight: props.spacePluginActive?.() ? fontWeights.medium : fontWeights.regular,
+            }}
+          >
+            {props.spaceLabel?.() ?? tr('Chat')}
+          </Text>
+        </Button>
+      </If>
       <If when={guestLink()}>
         {(link) => (
           <Button

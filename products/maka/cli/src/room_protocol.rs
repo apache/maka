@@ -663,6 +663,7 @@ impl RoomGrantSource {
 #[derive(Clone)]
 pub struct RoomHome {
     plugins: plugins::Plugins,
+    space_hub: Option<Arc<maka_agent_native::room_space::RoomSpaceHub>>,
     receiver: Option<Arc<std::sync::RwLock<Option<RoomReceiver>>>>,
     host: Arc<Host>,
     data: DataWriter,
@@ -678,8 +679,20 @@ impl RoomHome {
             owner,
             receiver: None,
             plugins: Default::default(),
+            space_hub: None,
             grants: RoomGrantSource::default(),
         }
+    }
+
+    pub fn with_space_hub(mut self, hub: Arc<maka_agent_native::room_space::RoomSpaceHub>) -> Self {
+        self.space_hub = Some(hub);
+        self
+    }
+
+    pub(super) fn space_hub(&self) -> Option<Arc<maka_agent_native::room_space::RoomSpaceHub>> {
+        self.space_hub
+            .clone()
+            .or_else(|| self.receiver()?.space_hub().ok())
     }
 
     pub fn with_grants(mut self, grants: RoomGrantSource) -> Self {

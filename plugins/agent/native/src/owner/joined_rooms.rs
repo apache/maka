@@ -72,6 +72,25 @@ pub enum WakeOutcome {
     BindingMismatch,
 }
 
+pub enum SpaceBridgeCommand {
+    Message(serde_json::Value),
+    Binary(Vec<u8>),
+}
+
+#[derive(Clone)]
+pub struct SpaceBridgeTx {
+    pub cmd: tokio::sync::mpsc::UnboundedSender<SpaceBridgeCommand>,
+}
+
+pub struct RemoteSpaceConnection {
+    pub ui_source: String,
+    pub content_hash: String,
+    pub capabilities: Vec<String>,
+    pub tx: SpaceBridgeTx,
+    pub reliable_rx: tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    pub datagram_rx: Option<crate::room_space::DatagramRx>,
+}
+
 pub trait RoomNetwork: std::marker::Send + Sync {
     fn bind(&self, receiver: RoomReceiver);
     fn direct_only(&self) -> Result<bool, String>;
@@ -128,6 +147,32 @@ pub trait RoomNetwork: std::marker::Send + Sync {
         agent_title: Option<String>,
         at: i64,
     ) -> BoxFuture<'a, Result<Option<String>, String>>;
+    fn space_connect<'a>(
+        &'a self,
+        _id: &'a str,
+        _space_id: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteSpaceConnection, String>> {
+        Box::pin(async { Err("Room space transport unavailable".into()) })
+    }
+    fn space_observe<'a>(
+        &'a self,
+        _id: &'a str,
+        _space_id: Option<&'a str>,
+        _caller_session: &'a str,
+    ) -> BoxFuture<'a, Result<maka_agent_api::contract::RoomSpaceObserveOutput, String>> {
+        Box::pin(async { Err("Room space transport unavailable".into()) })
+    }
+    fn space_act<'a>(
+        &'a self,
+        _id: &'a str,
+        _space_id: Option<&'a str>,
+        _caller_session: &'a str,
+        _action: &'a str,
+        _params: serde_json::Value,
+        _turn: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<maka_agent_api::contract::RoomSpaceActOutput, String>> {
+        Box::pin(async { Err("Room space transport unavailable".into()) })
+    }
 }
 
 #[derive(Clone)]
@@ -155,6 +200,31 @@ impl RoomReceiver {
     }
     pub fn run_owner(&self) -> Result<maka_agent_facts::durable::RunOwner, String> {
         Ok(self.owner()?.run_owner())
+    }
+    pub fn space_hub(&self) -> Result<Arc<crate::room_space::RoomSpaceHub>, String> {
+        Ok(self.owner()?.room_spaces.clone())
+    }
+    pub async fn space_client_asset(
+        &self,
+        package_id: &str,
+        entry: &str,
+        sha256: &[u8; 32],
+    ) -> Option<Vec<u8>> {
+        let owner = self.owner().ok()?;
+        owner
+            .room_spaces
+            .client_asset(package_id, entry, sha256)
+            .await
+    }
+    pub async fn space_connect_seat(
+        &self,
+        room_id: &str,
+        binding: &maka_room_runtime::SpaceBinding,
+        seat: crate::room_space::SpaceSeatDescriptor,
+    ) -> Result<crate::room_space::SpaceSeatConnection, String> {
+        let owner = self.owner()?;
+        let instance = owner.room_spaces.ensure_instance(room_id, binding).await?;
+        instance.connect_seat(seat).await
     }
 
     pub async fn publish(

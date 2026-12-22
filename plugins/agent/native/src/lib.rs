@@ -31,9 +31,11 @@ mod model;
 mod model_time;
 mod owner;
 mod remote_inference;
+pub mod room_space;
 pub mod seat;
 pub use owner::joined_rooms::{
-    Publication, RoomJoinSource, RoomNetwork, RoomReceiver, WakeOutcome,
+    Publication, RemoteSpaceConnection, RoomJoinSource, RoomNetwork, RoomReceiver,
+    SpaceBridgeCommand, SpaceBridgeTx, WakeOutcome,
 };
 pub use owner::role_model_availability;
 mod service;
