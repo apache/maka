@@ -1948,6 +1948,13 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
         // (`preventScroll`): in place, as the pointer's focus asks.
         Command::Focus | Command::FocusInPlace => out.item("cmd").num(id).str("focus").end(),
         Command::Blur => out.item("cmd").num(id).str("blur").end(),
+        Command::SetPointerLock(locked) => {
+            out.item("cmd")
+                .num(id)
+                .str("pointerLock")
+                .bool(*locked)
+                .end();
+        }
         Command::ClearSelection => out.item("cmd").num(id).str("clearSelection").end(),
         Command::SelectAll => out.item("cmd").num(id).str("selectAll").end(),
         Command::ScrollTo { x, y, animated } => {
