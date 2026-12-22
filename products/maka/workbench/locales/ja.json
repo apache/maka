@@ -4989,5 +4989,8 @@
   "Return": "戻る",
   "Return to {space}": "{space} に戻る",
   "Connection to room space closed.": "ルームスペースへの接続が切断されました。",
-  "Room space is disconnected.": "ルームスペースは切断されています。"
+  "Room space is disconnected.": "ルームスペースは切断されています。",
+  "Exhausted": "使い切りました",
+  "Custom token limit": "トークン上限を指定",
+  "Enter a positive token count, e.g. 50M.": "正のトークン数を入力してください（例：50M）。"
 }

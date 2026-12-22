@@ -36,7 +36,8 @@ use maka_remote_pairing::{
     DeviceIdentity, DevicePublicKey, FLEET_GRANT_ROTATE_LEAD_SECS, ROOM_INVITE_GRANT_MAX_TTL_SECS,
     default_host_name,
     model_share::{
-        ModelShareInvite, ModelShareScopeSummary, ScopeSelectionMode, validate_share_note,
+        ModelShareGrant, ModelShareInvite, ModelShareScopeSummary, ScopeSelectionMode,
+        validate_share_note,
     },
     parse_peer_id, parse_relay_grant_exp_unix_secs,
     room_invite::RoomRoutes,
@@ -196,10 +197,8 @@ enum ShareStreamReq {
 enum RedeemWireResp {
     Ok {
         share_id: String,
-        provider_name: String,
-        note: String,
-        scope_summary: ModelShareScopeSummary,
-        grant_expires_at_ms: Option<u64>,
+        #[serde(flatten)]
+        grant: ModelShareGrant,
         routes: RoomRoutes,
     },
     Denied {
@@ -221,18 +220,9 @@ enum TerminalReason {
     rename_all_fields = "camelCase"
 )]
 enum ShareEvent {
-    Snapshot {
-        provider_name: String,
-        note: String,
-        scope_summary: ModelShareScopeSummary,
-        grant_expires_at_ms: Option<u64>,
-    },
-    Routes {
-        routes: RoomRoutes,
-    },
-    Revoked {
-        reason: TerminalReason,
-    },
+    Snapshot(ModelShareGrant),
+    Routes { routes: RoomRoutes },
+    Revoked { reason: TerminalReason },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -257,6 +247,8 @@ struct ShareRuntimeInner {
     note: String,
     invite_expires_at_ms: u64,
     grant_expires_at_ms: Option<u64>,
+    token_limit: Option<u64>,
+    tokens_used: u64,
     invite_expired_notified: bool,
     grant_expired_notified: bool,
     revoked: bool,
@@ -267,6 +259,27 @@ struct ShareRuntimeInner {
     active_channels: Vec<(u64, CancellationToken)>,
     active_events: usize,
     active_connections: Vec<(u64, RoomConnection)>,
+}
+
+impl ShareRuntimeInner {
+    fn execution_scope(&self) -> std::result::Result<&ShareScope, &'static str> {
+        if self.revoked {
+            return Err("model share has been revoked");
+        }
+        if !self.redeemed {
+            return Err("model share is not active");
+        }
+        match ModelShareSourceState::granted(
+            self.grant_expires_at_ms,
+            self.token_limit,
+            self.tokens_used,
+            now_ms(),
+        ) {
+            ModelShareSourceState::Expired => Err("model share has expired"),
+            ModelShareSourceState::Exhausted => Err("model share token budget exhausted"),
+            _ => Ok(&self.scope),
+        }
+    }
 }
 
 struct ConnectionGuard {
@@ -369,7 +382,8 @@ fn pending_invite_deadline_ms(invite_expires_at_ms: u64, grant_expires_at_ms: Op
 struct ShareRuntimeState {
     share_id: String,
     inner: Mutex<ShareRuntimeInner>,
-    changes: watch::Sender<u64>,
+    catalog_changes: watch::Sender<u64>,
+    snapshots: watch::Sender<()>,
 }
 
 impl ShareRuntimeState {
@@ -384,6 +398,8 @@ impl ShareRuntimeState {
                 note: record.note.clone(),
                 invite_expires_at_ms: record.invite_expires_at_ms,
                 grant_expires_at_ms: record.grant_expires_at_ms,
+                token_limit: record.token_limit,
+                tokens_used: record.tokens_used,
                 invite_expired_notified: record.redeemed_at_ms.is_none() && pending_deadline <= now,
                 grant_expired_notified: record.redeemed_at_ms.is_some()
                     && record.grant_expires_at_ms.is_some_and(|exp| exp <= now),
@@ -396,8 +412,14 @@ impl ShareRuntimeState {
                 active_events: 0,
                 active_connections: Vec::new(),
             }),
-            changes: watch::channel(0).0,
+            catalog_changes: watch::channel(0).0,
+            snapshots: watch::channel(()).0,
         })
+    }
+
+    fn notify_grant_changed(&self) {
+        self.catalog_changes.send_modify(|v| *v = v.wrapping_add(1));
+        self.snapshots.send_replace(());
     }
 
     fn sync_from_record(&self, record: &ModelShareRecord) {
@@ -408,6 +430,8 @@ impl ShareRuntimeState {
             inner.note = record.note.clone();
             inner.invite_expires_at_ms = record.invite_expires_at_ms;
             inner.grant_expires_at_ms = record.grant_expires_at_ms;
+            inner.token_limit = record.token_limit;
+            inner.tokens_used = record.tokens_used;
             inner.revoked = record.revoked_at_ms.is_some();
             inner.redeemed = record.redeemed_at_ms.is_some();
             inner.consumer_peer_id = record.consumer_peer_id.clone();
@@ -441,7 +465,7 @@ impl ShareRuntimeState {
         for token in to_cancel {
             token.cancel();
         }
-        self.changes.send_modify(|v| *v = v.wrapping_add(1));
+        self.notify_grant_changed();
     }
 
     fn cancel_all_and_mark_revoked(&self) -> Vec<RoomConnection> {
@@ -464,7 +488,7 @@ impl ShareRuntimeState {
         for token in tokens {
             token.cancel();
         }
-        self.changes.send_modify(|v| *v = v.wrapping_add(1));
+        self.notify_grant_changed();
         conns
     }
 
@@ -551,21 +575,22 @@ impl ShareRuntimeState {
         self.inner.lock().unwrap().active_events > 0
     }
 
-    fn redeem_reply_fields(
-        &self,
-    ) -> std::result::Result<(String, ModelShareScopeSummary, Option<u64>), &'static str> {
+    fn grant(&self, provider_name: String) -> std::result::Result<ModelShareGrant, TerminalReason> {
         let inner = self.inner.lock().unwrap();
         if inner.revoked {
-            return Err("model share has been revoked");
+            return Err(TerminalReason::Revoked);
         }
         if inner.grant_expires_at_ms.is_some_and(|exp| exp <= now_ms()) {
-            return Err("model share has expired");
+            return Err(TerminalReason::Expired);
         }
-        Ok((
-            inner.note.clone(),
-            summarize_scope(&inner.scope),
-            inner.grant_expires_at_ms,
-        ))
+        Ok(ModelShareGrant {
+            provider_name,
+            note: inner.note.clone(),
+            scope_summary: summarize_scope(&inner.scope),
+            grant_expires_at_ms: inner.grant_expires_at_ms,
+            token_limit: inner.token_limit,
+            tokens_used: inner.tokens_used,
+        })
     }
 
     fn authorize_peer(&self, peer_id: &str) -> std::result::Result<(), TerminalReason> {
@@ -583,22 +608,9 @@ impl ShareRuntimeState {
     }
 
     fn snapshot_event(&self, provider_name: String) -> ShareEvent {
-        let inner = self.inner.lock().unwrap();
-        if inner.revoked {
-            return ShareEvent::Revoked {
-                reason: TerminalReason::Revoked,
-            };
-        }
-        if inner.grant_expires_at_ms.is_some_and(|exp| exp <= now_ms()) {
-            return ShareEvent::Revoked {
-                reason: TerminalReason::Expired,
-            };
-        }
-        ShareEvent::Snapshot {
-            provider_name,
-            note: inner.note.clone(),
-            scope_summary: summarize_scope(&inner.scope),
-            grant_expires_at_ms: inner.grant_expires_at_ms,
+        match self.grant(provider_name) {
+            Ok(grant) => ShareEvent::Snapshot(grant),
+            Err(reason) => ShareEvent::Revoked { reason },
         }
     }
 
@@ -646,6 +658,7 @@ impl ShareRuntimeState {
 
 /// Wrapper implementing ModelShareLease with Arc<ShareRuntimeState> so Drop can unregister cleanly.
 struct ArcShareLease {
+    service: Arc<ModelShareService>,
     state: Arc<ShareRuntimeState>,
     transport_gate: Option<Arc<TransportExecutionGate>>,
 }
@@ -655,19 +668,40 @@ impl ModelShareLease for ArcShareLease {
         &self.state.share_id
     }
 
-    fn current_scope(&self) -> Option<ShareScope> {
-        let inner = self.state.inner.lock().unwrap();
-        if inner.revoked
-            || !inner.redeemed
-            || inner.grant_expires_at_ms.is_some_and(|exp| exp <= now_ms())
-        {
-            return None;
-        }
-        Some(inner.scope.clone())
+    fn current_scope(&self) -> std::result::Result<ShareScope, &'static str> {
+        self.state.inner.lock().unwrap().execution_scope().cloned()
     }
 
     fn subscribe_changes(&self) -> watch::Receiver<u64> {
-        self.state.changes.subscribe()
+        self.state.catalog_changes.subscribe()
+    }
+
+    fn record_tokens(&self, delta: u64) -> BoxFuture<'_, std::result::Result<(), String>> {
+        Box::pin(async move {
+            if delta == 0 {
+                return Ok(());
+            }
+            let mutation_lock = self.service.share_mutation_lock(self.share_id());
+            let _commit = mutation_lock.lock().await;
+            let (used, limit) = self
+                .service
+                .configuration
+                .record_model_share_tokens(self.state.share_id.clone(), delta)
+                .await
+                .map_err(|e| format!("failed to record model share usage: {e}"))?;
+            let exhausted = {
+                let mut inner = self.state.inner.lock().unwrap();
+                let previous = std::mem::replace(&mut inner.tokens_used, used);
+                limit.is_some_and(|cap| previous < cap && used >= cap)
+            };
+            if exhausted {
+                self.state.notify_grant_changed();
+            } else {
+                self.state.snapshots.send_replace(());
+            }
+            self.service.notify_ui();
+            Ok(())
+        })
     }
 
     fn register_execution(
@@ -683,16 +717,7 @@ impl ModelShareLease for ArcShareLease {
             None => None,
         };
         let mut inner = self.state.inner.lock().unwrap();
-        if inner.revoked {
-            return Err("model share has been revoked".into());
-        }
-        if inner.grant_expires_at_ms.is_some_and(|exp| exp <= now_ms()) {
-            return Err("model share has expired".into());
-        }
-        if !inner.redeemed {
-            return Err("model share is not active".into());
-        }
-        if !scope_allows_target(&inner.scope, &target) {
+        if !scope_allows_target(inner.execution_scope()?, &target) {
             return Err("requested model or external agent is outside share scope".into());
         }
         let id = inner.next_id;
@@ -1156,7 +1181,7 @@ impl ModelShareService {
                         for token in tokens {
                             token.cancel();
                         }
-                        state.changes.send_modify(|v| *v = v.wrapping_add(1));
+                        state.notify_grant_changed();
                         if !conns.is_empty() {
                             tokio::spawn(async move {
                                 tokio::time::sleep(REVOKED_ACK_TIMEOUT).await;
@@ -1286,14 +1311,12 @@ impl ModelShareService {
     }
 
     fn share_to_summary(&self, record: &ModelShareRecord, now: u64) -> ModelShareSummary {
-        let status = if record.is_revoked() {
-            ShareStatus::Revoked
-        } else if record.is_expired_at(now) {
-            ShareStatus::Expired
-        } else if record.redeemed_at_ms.is_some() {
-            ShareStatus::Active
-        } else {
-            ShareStatus::Pending
+        let status = match record.state_at(now) {
+            ModelShareSourceState::Pending => ShareStatus::Pending,
+            ModelShareSourceState::Active => ShareStatus::Active,
+            ModelShareSourceState::Revoked => ShareStatus::Revoked,
+            ModelShareSourceState::Expired => ShareStatus::Expired,
+            ModelShareSourceState::Exhausted => ShareStatus::Exhausted,
         };
         let connected = self
             .provider_states
@@ -1309,6 +1332,8 @@ impl ModelShareService {
             note: record.note.clone(),
             invite_expires_at_ms: record.invite_expires_at_ms,
             grant_expires_at_ms: record.grant_expires_at_ms,
+            token_limit: record.token_limit,
+            tokens_used: record.tokens_used,
             created_at_ms: record.created_at_ms,
             updated_at_ms: record.updated_at_ms,
             redeemed_at_ms: record.redeemed_at_ms,
@@ -1331,6 +1356,7 @@ impl ModelShareService {
             ModelShareSourceState::Active => SourceStatus::Active,
             ModelShareSourceState::Revoked => SourceStatus::Revoked,
             ModelShareSourceState::Expired => SourceStatus::Expired,
+            ModelShareSourceState::Exhausted => SourceStatus::Exhausted,
         };
         ModelShareSourceSummary {
             source_id: record.source_id.clone(),
@@ -1345,6 +1371,8 @@ impl ModelShareService {
             also_in_same_server: same_server_roots.contains(&record.provider_root_id),
             scope_summary: to_ui_scope_summary(&record.scope_summary),
             expires_at_ms: record.expires_at_ms,
+            token_limit: record.token_limit,
+            tokens_used: record.tokens_used,
             created_at_ms: record.created_at_ms,
             updated_at_ms: record.updated_at_ms,
             last_connected_at_ms: record.last_connected_at_ms,
@@ -1458,25 +1486,26 @@ impl ModelShareService {
                             state.sync_from_record(&record);
                             self.expiry_wake.notify_one();
                             self.notify_ui();
-                            Ok((record.share_id, state))
+                            Ok(state)
                         }
                         RedeemOutcome::Denied(reason) => Err(reason),
                     }
                 };
                 match committed {
-                    Ok((share_id, state)) => {
+                    Ok(state) => {
                         let routes = self.provider_member_routes(&host, &peer_id).await?;
-                        let resp = match state.redeem_reply_fields() {
-                            Ok((note, scope_summary, grant_expires_at_ms)) => RedeemWireResp::Ok {
+                        let resp = match state.grant(default_host_name()) {
+                            Ok(grant) => RedeemWireResp::Ok {
                                 share_id,
-                                provider_name: default_host_name(),
-                                note,
-                                scope_summary,
-                                grant_expires_at_ms,
+                                grant,
                                 routes,
                             },
                             Err(reason) => RedeemWireResp::Denied {
-                                reason: reason.to_owned(),
+                                reason: match reason {
+                                    TerminalReason::Revoked => "model share has been revoked",
+                                    TerminalReason::Expired => "model share has expired",
+                                }
+                                .into(),
                             },
                         };
                         room_send(&mut send, &resp).await?;
@@ -1550,7 +1579,8 @@ impl ModelShareService {
                 let _conn_guard = state.register_connection(connection);
                 let (_channel_guard, stream_cancel) = state.register_channel(&cancel);
                 let lease: Arc<dyn ModelShareLease> = Arc::new(ArcShareLease {
-                    state: state.clone(),
+                    service: self,
+                    state,
                     transport_gate,
                 });
                 let peer = RootStreamPeer::ModelShare {
@@ -1637,10 +1667,10 @@ impl ModelShareService {
         };
 
         // Subscribe before reading the initial snapshot so updates during handshake are never missed.
-        let mut share_changes = state.changes.subscribe();
+        let mut share_changes = state.snapshots.subscribe();
         let mut route_changes = self.grants.subscribe();
         let mut host_relays = host.subscribe_room_relays();
-        let _ = *share_changes.borrow_and_update();
+        share_changes.borrow_and_update();
         let initial_route_version = *route_changes.borrow_and_update();
         let _ = *host_relays.borrow_and_update();
 
@@ -1712,7 +1742,7 @@ impl ModelShareService {
                         if changed.is_err() {
                             break;
                         }
-                        let _ = *share_changes.borrow_and_update();
+                        share_changes.borrow_and_update();
                         let event = state.snapshot_event(default_host_name());
                         let is_terminal = matches!(event, ShareEvent::Revoked { .. });
                         room_send(&mut send, &event).await?;
@@ -1810,7 +1840,7 @@ impl ModelShareService {
         let source_id = record.source_id.clone();
         let initial_status = match record.state {
             ModelShareSourceState::Pending => ConnectionStatus::Connecting,
-            ModelShareSourceState::Active => {
+            ModelShareSourceState::Active | ModelShareSourceState::Exhausted => {
                 if record.expires_at_ms.is_some_and(|exp| exp <= now_ms()) {
                     ConnectionStatus::Expired
                 } else if routes_grants_all_expired(&record.routes, now_ms() / 1000) {
@@ -1828,14 +1858,14 @@ impl ModelShareService {
                 let mut guard = existing.lock().unwrap();
                 let had_healthy_link = guard.link.as_ref().is_some_and(|l| l.is_healthy());
                 guard.record = record.clone();
-                if record.state == ModelShareSourceState::Active && !had_healthy_link {
+                if record.state.follows_provider() && !had_healthy_link {
                     guard.status = initial_status;
                 }
                 guard.wake.clone()
             };
             drop(sources);
             wake.notify_one();
-            if record.state == ModelShareSourceState::Active {
+            if record.state.follows_provider() {
                 self.ensure_consumer_task(&source_id);
             }
             return;
@@ -1849,7 +1879,7 @@ impl ModelShareService {
         }));
         sources.insert(source_id.clone(), runtime);
         drop(sources);
-        if record.state == ModelShareSourceState::Active {
+        if record.state.follows_provider() {
             self.ensure_consumer_task(&source_id);
         }
     }
@@ -1965,7 +1995,7 @@ impl ModelShareService {
                                 FollowStep::Exit
                             }
                             ModelShareSourceState::Pending => FollowStep::WaitWake,
-                            ModelShareSourceState::Active => {
+                            ModelShareSourceState::Active | ModelShareSourceState::Exhausted => {
                                 let now = now_ms();
                                 if record.expires_at_ms.is_some_and(|exp| exp <= now) {
                                     // Cached expiry elapsed while offline; display Expired locally without writing
@@ -2110,9 +2140,7 @@ impl ModelShareService {
                         }
                         {
                             let mut guard = runtime.lock().unwrap();
-                            if guard.record.state == ModelShareSourceState::Active
-                                && guard.link.is_none()
-                            {
+                            if guard.record.state.follows_provider() && guard.link.is_none() {
                                 guard.status = if guard
                                     .record
                                     .expires_at_ms
@@ -2240,23 +2268,10 @@ impl ModelShareService {
                 }
             };
             match event {
-                ShareEvent::Snapshot {
-                    provider_name,
-                    note,
-                    scope_summary,
-                    grant_expires_at_ms,
-                } => {
-                    let now = now_ms();
+                ShareEvent::Snapshot(grant) => {
                     let updated = match self
                         .configuration
-                        .update_model_share_source_metadata(
-                            source_id.to_owned(),
-                            Some(provider_name),
-                            Some(note),
-                            Some(scope_summary),
-                            Some(grant_expires_at_ms),
-                            now,
-                        )
+                        .sync_model_share_source(source_id.to_owned(), grant, None, now_ms())
                         .await
                     {
                         Ok(Some(updated)) => updated,
@@ -2268,14 +2283,7 @@ impl ModelShareService {
                             return ConsumerEventsOutcome::Disconnected;
                         }
                     };
-                    if let Err(error) = self
-                        .configuration
-                        .touch_model_share_source_connected(source_id.to_owned(), now)
-                        .await
-                    {
-                        log::warn!("Failed to persist last_connected_at for {source_id}: {error}");
-                        return ConsumerEventsOutcome::Disconnected;
-                    }
+                    let active = updated.state == ModelShareSourceState::Active;
                     {
                         let mut guard = runtime.lock().unwrap();
                         guard.record = updated;
@@ -2284,10 +2292,10 @@ impl ModelShareService {
                     if room_send(&mut send, &()).await.is_err() {
                         return ConsumerEventsOutcome::Disconnected;
                     }
-                    if !online_announced {
-                        online_announced = true;
+                    if active && !online_announced {
                         let _ = self.online_tx.send(format!("share:{source_id}"));
                     }
+                    online_announced = active;
                     self.notify_ui();
                 }
                 ShareEvent::Routes { routes } => {
@@ -2481,6 +2489,11 @@ impl RootRouter for ModelShareService {
                 })?;
             let (share_id, link) = {
                 let guard = runtime.lock().unwrap();
+                if guard.record.state == ModelShareSourceState::Exhausted {
+                    return Err(RootCallError::Rejected(
+                        "model share token budget exhausted".into(),
+                    ));
+                }
                 if guard.record.state != ModelShareSourceState::Active {
                     return Err(RootCallError::Rejected(
                         "model share source is no longer active".into(),
@@ -2583,7 +2596,9 @@ impl ModelShareNetwork for ModelShareService {
                     let status = runtime_statuses.get(&record.source_id).copied().unwrap_or(
                         match record.state {
                             ModelShareSourceState::Pending => ConnectionStatus::Connecting,
-                            ModelShareSourceState::Active => ConnectionStatus::Offline,
+                            ModelShareSourceState::Active | ModelShareSourceState::Exhausted => {
+                                ConnectionStatus::Offline
+                            }
                             ModelShareSourceState::Revoked => ConnectionStatus::Revoked,
                             ModelShareSourceState::Expired => ConnectionStatus::Expired,
                         },
@@ -2639,6 +2654,8 @@ impl ModelShareNetwork for ModelShareService {
                 routes,
                 invite_expires_at_ms,
                 input.grant_expires_at_ms,
+                input.token_limit,
+                0,
                 now,
             )
             .map_err(|e| e.to_string())?;
@@ -2654,6 +2671,7 @@ impl ModelShareNetwork for ModelShareService {
                         note,
                         invite_expires_at_ms,
                         grant_expires_at_ms: input.grant_expires_at_ms,
+                        token_limit: input.token_limit,
                         created_at_ms: now,
                     })
                     .await
@@ -2718,6 +2736,8 @@ impl ModelShareNetwork for ModelShareService {
                 routes,
                 invite_expires_at_ms,
                 existing.grant_expires_at_ms,
+                existing.token_limit,
+                existing.tokens_used,
                 now,
             )
             .map_err(|e| e.to_string())?;
@@ -2763,6 +2783,9 @@ impl ModelShareNetwork for ModelShareService {
     ) -> BoxFuture<'_, std::result::Result<ModelShareSummary, String>> {
         Box::pin(async move {
             let now = now_ms();
+            if input.token_limit == Some(Some(0)) {
+                return Err("tokenLimit must be positive".into());
+            }
             if let Some(Some(exp)) = input.grant_expires_at_ms
                 && exp <= now
             {
@@ -2786,6 +2809,7 @@ impl ModelShareNetwork for ModelShareService {
                         input.scope,
                         note,
                         input.grant_expires_at_ms,
+                        input.token_limit,
                         now,
                     )
                     .await
@@ -2869,6 +2893,8 @@ impl ModelShareNetwork for ModelShareService {
                 scope_summary: to_ui_scope_summary(&invite.scope_summary),
                 invite_expires_at_ms: invite.invite_expires_at_ms,
                 grant_expires_at_ms: invite.grant_expires_at_ms,
+                token_limit: invite.token_limit,
+                tokens_used: invite.tokens_used,
                 expired: invite.is_expired_at(now),
                 is_self,
                 existing_source_id: existing.map(|r| r.source_id),
@@ -2909,6 +2935,8 @@ impl ModelShareNetwork for ModelShareService {
                     routes: invite.routes.clone(),
                     scope_summary: invite.scope_summary.clone(),
                     expires_at_ms: invite.grant_expires_at_ms,
+                    token_limit: invite.token_limit,
+                    tokens_used: invite.tokens_used,
                     now_ms: now,
                 })
                 .await
@@ -2980,45 +3008,25 @@ impl ModelShareNetwork for ModelShareService {
                 Self::dial_and_redeem(&identity, &invite).await
             };
 
-            let resp = redeem_res.map_err(|e| e.to_string())?;
-            let (provider_name, note, scope_summary, grant_expires_at_ms, member_routes) =
-                match resp {
-                    RedeemWireResp::Ok {
-                        share_id,
-                        provider_name,
-                        note,
-                        scope_summary,
-                        grant_expires_at_ms,
-                        routes,
-                    } => {
-                        if share_id != invite.share_id {
-                            return Err("provider returned mismatched shareId".into());
-                        }
-                        routes
-                            .validate_member(&local_pub)
-                            .map_err(|e| format!("provider returned invalid member routes: {e}"))?;
-                        (
-                            provider_name,
-                            note,
-                            scope_summary,
-                            grant_expires_at_ms,
-                            routes,
-                        )
+            let (grant, routes) = match redeem_res.map_err(|e| e.to_string())? {
+                RedeemWireResp::Ok {
+                    share_id,
+                    grant,
+                    routes,
+                } => {
+                    if share_id != invite.share_id {
+                        return Err("provider returned mismatched shareId".into());
                     }
-                    RedeemWireResp::Denied { reason } => return Err(reason),
-                };
-
+                    routes
+                        .validate_member(&local_pub)
+                        .map_err(|e| format!("provider returned invalid member routes: {e}"))?;
+                    (grant, routes)
+                }
+                RedeemWireResp::Denied { reason } => return Err(reason),
+            };
             let active = self
                 .configuration
-                .activate_model_share_source(
-                    pending.source_id.clone(),
-                    provider_name,
-                    note,
-                    member_routes,
-                    scope_summary,
-                    grant_expires_at_ms,
-                    now_ms(),
-                )
+                .sync_model_share_source(pending.source_id.clone(), grant, Some(routes), now_ms())
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or("model share source removed concurrently")?;
@@ -3140,6 +3148,7 @@ mod tests {
                 secret_hash: [0x11u8; 32],
                 invite_expires_at_ms: now + 60_000,
                 grant_expires_at_ms: None,
+                token_limit: None,
                 created_at_ms: now,
             })
             .await
@@ -3157,6 +3166,8 @@ mod tests {
                 },
                 scope_summary: summarize_scope(&scope),
                 expires_at_ms: None,
+                token_limit: None,
+                tokens_used: 0,
                 now_ms: now,
             })
             .await
@@ -3252,6 +3263,7 @@ mod tests {
                 secret_hash: [0x22u8; 32],
                 invite_expires_at_ms: now + EXPIRY_TTL.as_millis() as u64,
                 grant_expires_at_ms: None,
+                token_limit: None,
                 created_at_ms: now,
             })
             .await
@@ -3299,6 +3311,7 @@ mod tests {
                 secret_hash,
                 invite_expires_at_ms: now + 60_000,
                 grant_expires_at_ms: Some(now + EXPIRY_TTL.as_millis() as u64),
+                token_limit: None,
                 created_at_ms: now,
             })
             .await
@@ -3351,6 +3364,7 @@ mod tests {
             .expect("shares table must load even while sources table retries");
 
         let lease = ArcShareLease {
+            service: service.clone(),
             state: state.clone(),
             transport_gate: None,
         };

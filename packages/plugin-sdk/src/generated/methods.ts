@@ -4755,7 +4755,8 @@ export type SettingsConnectModelShareOutput_ModelShareSourceStatus =
   | 'pending'
   | 'active'
   | 'revoked'
-  | 'expired';
+  | 'expired'
+  | 'exhausted';
 export type SettingsConnectModelShareOutput_ModelShareConnectionStatus =
   | 'connecting'
   | 'online'
@@ -4830,7 +4831,8 @@ export type SettingsCreateModelShareInviteOutput_ModelShareStatus =
   | 'pending'
   | 'active'
   | 'revoked'
-  | 'expired';
+  | 'expired'
+  | 'exhausted';
 export type SettingsCreateModelShareInviteOutput_ModelShareScope =
   | {
       mode: 'none';
@@ -4871,7 +4873,8 @@ export type SettingsListModelSharesOutput_ModelShareStatus =
   | 'pending'
   | 'active'
   | 'revoked'
-  | 'expired';
+  | 'expired'
+  | 'exhausted';
 export type SettingsListModelSharesOutput_ModelShareScope =
   | {
       mode: 'none';
@@ -4900,7 +4903,8 @@ export type SettingsListModelSharesOutput_ModelShareSourceStatus =
   | 'pending'
   | 'active'
   | 'revoked'
-  | 'expired';
+  | 'expired'
+  | 'exhausted';
 export type SettingsListModelSharesOutput_ModelShareConnectionStatus =
   | 'connecting'
   | 'online'
@@ -4913,7 +4917,8 @@ export type SettingsReissueModelShareInviteOutput_ModelShareStatus =
   | 'pending'
   | 'active'
   | 'revoked'
-  | 'expired';
+  | 'expired'
+  | 'exhausted';
 export type SettingsReissueModelShareInviteOutput_ModelShareScope =
   | {
       mode: 'none';
@@ -5043,7 +5048,8 @@ export type SettingsUpdateModelShareOutput_ModelShareStatus =
   | 'pending'
   | 'active'
   | 'revoked'
-  | 'expired';
+  | 'expired'
+  | 'exhausted';
 export type SettingsUpdateModelShareOutput_ModelShareScope =
   | {
       mode: 'none';
@@ -5299,7 +5305,8 @@ export type SettingsWatchModelSharesOutput_ModelShareStatus =
   | 'pending'
   | 'active'
   | 'revoked'
-  | 'expired';
+  | 'expired'
+  | 'exhausted';
 export type SettingsWatchModelSharesOutput_ModelShareScope =
   | {
       mode: 'none';
@@ -5328,7 +5335,8 @@ export type SettingsWatchModelSharesOutput_ModelShareSourceStatus =
   | 'pending'
   | 'active'
   | 'revoked'
-  | 'expired';
+  | 'expired'
+  | 'exhausted';
 export type SettingsWatchModelSharesOutput_ModelShareConnectionStatus =
   | 'connecting'
   | 'online'
@@ -8842,6 +8850,8 @@ export interface ServiceMethods {
         alsoInSameServer: boolean;
         scopeSummary: SettingsConnectModelShareOutput_ModelShareScopeSummary;
         expiresAtMs?: number | null;
+        tokenLimit?: number | null;
+        tokensUsed: number;
         createdAtMs: number;
         updatedAtMs: number;
         lastConnectedAtMs?: number | null;
@@ -8900,6 +8910,7 @@ export interface ServiceMethods {
         note?: string | null;
         inviteTtlSecs?: number | null;
         grantExpiresAtMs?: number | null;
+        tokenLimit?: number | null;
       };
       output: {
         shareId: string;
@@ -8909,6 +8920,8 @@ export interface ServiceMethods {
         note: string;
         inviteExpiresAtMs: number;
         grantExpiresAtMs?: number | null;
+        tokenLimit?: number | null;
+        tokensUsed: number;
         createdAtMs: number;
         updatedAtMs: number;
         redeemedAtMs?: number | null;
@@ -8976,6 +8989,8 @@ export interface ServiceMethods {
         scopeSummary: SettingsPreviewModelShareOutput_ModelShareScopeSummary;
         inviteExpiresAtMs: number;
         grantExpiresAtMs?: number | null;
+        tokenLimit?: number | null;
+        tokensUsed: number;
         expired: boolean;
         isSelf: boolean;
         existingSourceId?: string | null;
@@ -9018,6 +9033,8 @@ export interface ServiceMethods {
         note: string;
         inviteExpiresAtMs: number;
         grantExpiresAtMs?: number | null;
+        tokenLimit?: number | null;
+        tokensUsed: number;
         createdAtMs: number;
         updatedAtMs: number;
         redeemedAtMs?: number | null;
@@ -9185,6 +9202,7 @@ export interface ServiceMethods {
          * Present with null clears expiry; omitted leaves expiry unchanged.
          */
         grantExpiresAtMs?: number | null;
+        tokenLimit?: number | null;
       };
       output: {
         shareId: string;
@@ -9194,6 +9212,8 @@ export interface ServiceMethods {
         note: string;
         inviteExpiresAtMs: number;
         grantExpiresAtMs?: number | null;
+        tokenLimit?: number | null;
+        tokensUsed: number;
         createdAtMs: number;
         updatedAtMs: number;
         redeemedAtMs?: number | null;
@@ -13480,6 +13500,8 @@ export interface SettingsListModelSharesOutput_ModelShareSummary {
   note: string;
   inviteExpiresAtMs: number;
   grantExpiresAtMs?: number | null;
+  tokenLimit?: number | null;
+  tokensUsed: number;
   createdAtMs: number;
   updatedAtMs: number;
   redeemedAtMs?: number | null;
@@ -13517,6 +13539,8 @@ export interface SettingsListModelSharesOutput_ModelShareSourceSummary {
   alsoInSameServer: boolean;
   scopeSummary: SettingsListModelSharesOutput_ModelShareScopeSummary;
   expiresAtMs?: number | null;
+  tokenLimit?: number | null;
+  tokensUsed: number;
   createdAtMs: number;
   updatedAtMs: number;
   lastConnectedAtMs?: number | null;
@@ -14037,6 +14061,8 @@ export interface SettingsWatchModelSharesOutput_ModelShareSummary {
   note: string;
   inviteExpiresAtMs: number;
   grantExpiresAtMs?: number | null;
+  tokenLimit?: number | null;
+  tokensUsed: number;
   createdAtMs: number;
   updatedAtMs: number;
   redeemedAtMs?: number | null;
@@ -14074,6 +14100,8 @@ export interface SettingsWatchModelSharesOutput_ModelShareSourceSummary {
   alsoInSameServer: boolean;
   scopeSummary: SettingsWatchModelSharesOutput_ModelShareScopeSummary;
   expiresAtMs?: number | null;
+  tokenLimit?: number | null;
+  tokensUsed: number;
   createdAtMs: number;
   updatedAtMs: number;
   lastConnectedAtMs?: number | null;

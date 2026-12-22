@@ -4989,5 +4989,8 @@
   "Return": "返回",
   "Return to {space}": "返回 {space}",
   "Connection to room space closed.": "与房间空间的连接已断开。",
-  "Room space is disconnected.": "房间空间已断开连接。"
+  "Room space is disconnected.": "房间空间已断开连接。",
+  "Exhausted": "已耗尽",
+  "Custom token limit": "自定义 Token 上限",
+  "Enter a positive token count, e.g. 50M.": "请输入正数，例如 50M。"
 }

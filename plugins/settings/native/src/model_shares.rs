@@ -57,6 +57,7 @@ pub enum ShareStatus {
     Active,
     Revoked,
     Expired,
+    Exhausted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -67,6 +68,7 @@ pub enum SourceStatus {
     Active,
     Revoked,
     Expired,
+    Exhausted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -95,6 +97,11 @@ pub struct ModelShareSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(max = 9_007_199_254_740_991u64))]
     pub grant_expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1u64, max = 9_007_199_254_740_991u64))]
+    pub token_limit: Option<u64>,
+    #[schemars(range(max = 9_007_199_254_740_991u64))]
+    pub tokens_used: u64,
     #[schemars(range(max = 9_007_199_254_740_991u64))]
     pub created_at_ms: u64,
     #[schemars(range(max = 9_007_199_254_740_991u64))]
@@ -132,6 +139,11 @@ pub struct ModelShareSourceSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(max = 9_007_199_254_740_991u64))]
     pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1u64, max = 9_007_199_254_740_991u64))]
+    pub token_limit: Option<u64>,
+    #[schemars(range(max = 9_007_199_254_740_991u64))]
+    pub tokens_used: u64,
     #[schemars(range(max = 9_007_199_254_740_991u64))]
     pub created_at_ms: u64,
     #[schemars(range(max = 9_007_199_254_740_991u64))]
@@ -180,6 +192,9 @@ pub struct CreateModelShareInput {
     #[serde(default)]
     #[schemars(range(max = 9_007_199_254_740_991u64))]
     pub grant_expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1u64, max = 9_007_199_254_740_991u64))]
+    pub token_limit: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -202,9 +217,23 @@ pub struct UpdateModelShareInput {
     #[serde(default)]
     pub note: Option<String>,
     /// Present with null clears expiry; omitted leaves expiry unchanged.
-    #[serde(default, deserialize_with = "deserialize_present_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
     #[schemars(with = "Option<Option<u64>>")]
     pub grant_expires_at_ms: Option<Option<u64>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    #[schemars(
+        with = "Option<Option<u64>>",
+        range(min = 1u64, max = 9_007_199_254_740_991u64)
+    )]
+    pub token_limit: Option<Option<u64>>,
 }
 
 fn deserialize_present_option<'de, D>(deserializer: D) -> Result<Option<Option<u64>>, D::Error>
@@ -251,6 +280,11 @@ pub struct ModelSharePreview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(max = 9_007_199_254_740_991u64))]
     pub grant_expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1u64, max = 9_007_199_254_740_991u64))]
+    pub token_limit: Option<u64>,
+    #[schemars(range(max = 9_007_199_254_740_991u64))]
+    pub tokens_used: u64,
     pub expired: bool,
     pub is_self: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -467,3 +467,19 @@ test('clearing connect URI resets previewing and submitConnect cancels debounced
   assert.equal(h.previewCalls.length, callsBefore);
   assert.equal(h.owner.connectDialog()?.connectError, 'connect rejected by remote');
 });
+
+test('editing preserves, replaces or clears a token cap independently of expiry', async (t) => {
+  const h = createTestHarness(t);
+  h.setActive(true);
+  const share = makeSummary({ tokenLimit: 500_000_000, grantExpiresAtMs: 2_000_000_000_000 });
+  for (const tokenPreset of ['keep', 'custom', 'unlimited']) {
+    h.owner.openEdit(share);
+    h.owner.updateDraft((d) => ({ ...d, tokenPreset, customTokens: '1.5B' }));
+    await h.owner.submitShareDialog();
+  }
+  const unchanged = { shareId: 'sh-1', scope: share.scope, note: 'Laptop' };
+  assert.deepEqual(
+    h.mutateCalls.map((call) => call.input),
+    [unchanged, { ...unchanged, tokenLimit: 1_500_000_000 }, { ...unchanged, tokenLimit: null }],
+  );
+});

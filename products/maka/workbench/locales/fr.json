@@ -4989,5 +4989,8 @@
   "Return": "Revenir",
   "Return to {space}": "Revenir à {space}",
   "Connection to room space closed.": "La connexion à l’espace du salon a été fermée.",
-  "Room space is disconnected.": "L’espace du salon est déconnecté."
+  "Room space is disconnected.": "L’espace du salon est déconnecté.",
+  "Exhausted": "Épuisé",
+  "Custom token limit": "Limite de tokens personnalisée",
+  "Enter a positive token count, e.g. 50M.": "Saisissez un nombre positif de tokens, par exemple 50M."
 }
