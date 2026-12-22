@@ -75,8 +75,11 @@ export function sanitizeExportImgSrc(
 
 export const ASTERISK_EMPHASIS_RE = /(?<!\*)\*(?![*\s])(.+?)(?<![*\s])\*(?!\*)/g;
 
-export function formatTextEmphases(raw: string): string {
+export function formatTextEmphases(raw: string, paragraph = false): string {
   let out = escHtml(raw);
+  if (paragraph) {
+    out = out.replace(/(?<! ) {2,}\n|(?<!\\)((?:\\\\)*)\\\n/g, '$1<br />').replaceAll('\n', ' ');
+  }
   out = out.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
   out = out.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/__(.+?)__/g, '<strong>$1</strong>');
@@ -103,7 +106,11 @@ export interface MarkdownHtmlOptions extends InlineMarkdownOptions {
 
 const EMPTY_ASSETS: ReadonlyMap<string, string> = new Map();
 
-export function renderInlineMarkdown(raw: string, options: InlineMarkdownOptions = {}): string {
+export function renderInlineMarkdown(
+  raw: string,
+  options: InlineMarkdownOptions = {},
+  paragraph = false,
+): string {
   const assets = options.assetDataUris ?? EMPTY_ASSETS;
   const enableWikilinks = options.enableWikilinks ?? false;
   // Tokenize raw inline constructs before HTML escaping so '&' in URLs is escaped once
@@ -115,10 +122,10 @@ export function renderInlineMarkdown(raw: string, options: InlineMarkdownOptions
   let match: RegExpExecArray | null = tokenRe.exec(raw);
   while (match !== null) {
     if (match.index > lastIdx) {
-      out += formatTextEmphases(raw.slice(lastIdx, match.index));
+      out += formatTextEmphases(raw.slice(lastIdx, match.index), paragraph);
     }
     if (match[1]) {
-      out += `<code>${escHtml(match[1].slice(1, -1))}</code>`;
+      out += `<code>${escHtml(match[1].slice(1, -1).replaceAll('\n', ' '))}</code>`;
     } else if (match[2]) {
       const alt = match[3] ?? '';
       const rawUrl = (match[4] ?? '').trim();
@@ -168,7 +175,7 @@ export function renderInlineMarkdown(raw: string, options: InlineMarkdownOptions
     match = tokenRe.exec(raw);
   }
   if (lastIdx < raw.length) {
-    out += formatTextEmphases(raw.slice(lastIdx));
+    out += formatTextEmphases(raw.slice(lastIdx), paragraph);
   }
   return out;
 }
@@ -439,7 +446,7 @@ export function renderMarkdownToHtml(markdown: string, options: MarkdownHtmlOpti
         paraLines.push(lines[i]!);
         i += 1;
       }
-      htmlParts.push(`<p>${renderInlineMarkdown(paraLines.join(' '), options)}</p>`);
+      htmlParts.push(`<p>${renderInlineMarkdown(paraLines.join('\n'), options, true)}</p>`);
     }
     return htmlParts.join('\n');
   };
