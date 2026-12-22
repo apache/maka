@@ -73,7 +73,8 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   raisedControlStyle,
-  selectedRowStyle,
+  sidebarSelectedRowStyle,
+  sidebarSelectedUsesSheet,
   stateLayer,
 } from './ui';
 import { createDropSession, DragGhostOverlay } from './dragDrop';
@@ -1789,7 +1790,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 ? { backgroundColor: 'transparent' }
                 : platform.idiom === 'terminal'
                   ? { backgroundColor: C.line }
-                  : selectedRowStyle()),
+                  : sidebarSelectedRowStyle()),
               height: navigationRowHeight(),
               flexDirection: 'row',
               gap: 8,
@@ -1798,7 +1799,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               alignItems: 'center',
               borderRadius: radius(CONTROL_RADIUS),
             }}
-            surface="subtle"
+            surface={botSelected() && sidebarSelectedUsesSheet() ? 'filled' : 'subtle'}
+            fill={C.sheet}
             focusStyle={
               platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
             }
@@ -1893,10 +1895,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     paddingHorizontal: 8,
                     borderRadius: radius(CONTROL_RADIUS),
                     ...(isBotWorkerSelected(worker())
-                      ? selectedRowStyle()
+                      ? sidebarSelectedRowStyle()
                       : { backgroundColor: 'transparent' }),
                   }}
-                  surface="subtle"
+                  surface={
+                    isBotWorkerSelected(worker()) && sidebarSelectedUsesSheet()
+                      ? 'filled'
+                      : 'subtle'
+                  }
+                  fill={C.sheet}
                   focusStyle={quietFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
@@ -1968,7 +1975,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 ? { backgroundColor: 'transparent' }
                 : platform.idiom === 'terminal'
                   ? { backgroundColor: C.line }
-                  : selectedRowStyle()),
+                  : sidebarSelectedRowStyle()),
               height: navigationRowHeight(),
               flexDirection: 'row',
               gap: 8,
@@ -1977,7 +1984,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               alignItems: 'center',
               borderRadius: radius(CONTROL_RADIUS),
             }}
-            surface="subtle"
+            surface={automationsSelected() && sidebarSelectedUsesSheet() ? 'filled' : 'subtle'}
+            fill={C.sheet}
             focusStyle={
               platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
             }
@@ -3740,7 +3748,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         ...(platform.idiom === 'terminal'
                           ? {}
                           : current()
-                            ? selectedRowStyle()
+                            ? sidebarSelectedRowStyle()
                             : {
                                 backgroundColor: props.beside?.().includes(key())
                                   ? stateLayer('selected')
@@ -3831,9 +3839,18 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                 : 'transparent',
                           }}
                           hoverStyle={
-                            platform.idiom === 'terminal' ? { backgroundColor: C.line } : undefined
+                            platform.idiom === 'terminal'
+                              ? { backgroundColor: C.line }
+                              : current() && sidebarSelectedUsesSheet()
+                                ? { backgroundColor: layered(C.sheet, 'hover') }
+                                : undefined
                           }
-                          activeStyle={{ backgroundColor: stateLayer('press') }}
+                          activeStyle={{
+                            backgroundColor:
+                              current() && sidebarSelectedUsesSheet()
+                                ? layered(C.sheet, 'press')
+                                : stateLayer('press'),
+                          }}
                           focusStyle={quietFocusStyle()}
                         >
                           <View

@@ -67,7 +67,7 @@ import {
 
 // The composer card's corner radius on the desktop. The strip sits on the
 // card's straight top edge, inside its rounded corners.
-const composerCorner = 24;
+const composerCorner = 14;
 
 export function ComposerDetails(props: {
   session: Pick<
@@ -84,6 +84,7 @@ export function ComposerDetails(props: {
     | 'dismissSend'
   >;
   statuses?(): readonly ComposerShelfStatus[];
+  onVisibleChange?(visible: boolean): void;
 }) {
   const session = props.session;
   const height = () => windowSize().height / 4;
@@ -381,8 +382,15 @@ export function ComposerDetails(props: {
     </Each>
   );
   const statuses = () => props.statuses?.() ?? [];
+  const visible = computed(() => available().length > 0 || statuses().length > 0);
+  effect(() => {
+    props.onVisibleChange?.(visible());
+  });
+  cleanup(() => {
+    props.onVisibleChange?.(false);
+  });
   return (
-    <If when={available().length > 0 || statuses().length > 0}>
+    <If when={visible()}>
       <ComposerShelf inset={composerCorner} accessibilityLabel={tr('Conversation details')}>
         <Each of={statuses()} key="index">
           {(item, index) => (
