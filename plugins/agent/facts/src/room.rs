@@ -400,6 +400,8 @@ pub struct RoomPage {
 pub struct RoomState {
     pub session_id: String,
     pub topic: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_display_name: Option<String>,
     pub members: Vec<RoomMember>,
     pub pinned: Vec<RoomMessage>,
 }

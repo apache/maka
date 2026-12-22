@@ -29,6 +29,7 @@ import {
   roomAuthorMember,
   guestMember,
   roomMemberId,
+  roomOwnerLabel,
 } from '../../../../workbench/app/roomMessage';
 import type { AgentRoomMessage } from '../../bridge';
 import { tr } from '../../locale';
@@ -247,12 +248,14 @@ export function RoomTranscriptItem(
   props: (
     | {
         membershipId: string;
+        hostName?: string;
         details?: never;
         change?: never;
         onPreview?: never;
       }
     | {
         membershipId?: never;
+        hostName?: never;
         details: MessageDetailsAction;
         change: (action: RoomAction) => void;
         onPreview: OnAttachmentPreview;
@@ -293,7 +296,9 @@ export function RoomTranscriptItem(
       );
       return formatGuestAgentName(author.displayName, owner) || tr('Guest agent');
     }
-    return id === 'human' ? tr('Room owner') : recipient(id);
+    return id === 'human'
+      ? roomOwnerLabel(props.members.get('human')?.title, props.hostName || tr('Room owner'))
+      : recipient(id);
   };
   const notices = computed(() => roomDeliveryNotices(props.message.deliveryStates));
   const noticeLabel = (notice: ReturnType<typeof roomDeliveryNotices>[number]) => {

@@ -147,6 +147,7 @@ import {
   guestMember,
   isOwnRoomMessage,
   roomMemberId,
+  roomOwnerLabel,
   qualifiedRoomSession,
   roomRootLabel,
   roomAvatarColor,
@@ -207,10 +208,12 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
       if (remote) {
         const p = participants().get(id);
         const title =
-          known().get(id)?.title ||
           (p ? (p.unavailable ? tr('Deleted session') : p.title) : '') ||
+          known().get(id)?.title ||
           tr('Untitled conversation');
-        return title + ' · ' + roomRootLabel(directory?.roots() ?? [], remote.rootId);
+        return (
+          title + ' · ' + (p?.rootName || roomRootLabel(directory?.roots() ?? [], remote.rootId))
+        );
       }
       const p = participants().get(id);
       if (p) return p.unavailable ? tr('Deleted session') : p.title;
@@ -1526,6 +1529,7 @@ export function RoomTimeline(props: {
 
   const messages = signal<AgentRoomMessage[]>([]);
   const topic = signal('');
+  const ownerDisplayName = signal<string | undefined>(undefined);
   const members = signal<AgentRoomMember[]>([]);
   const membersById = computed(() => new Map(members().map((m) => [roomMemberId(m), m])));
   const name = (id: string) => {
@@ -1534,8 +1538,23 @@ export function RoomTimeline(props: {
       guestAgent: tr('Guest agent'),
     });
     if (guestLabel) return guestLabel;
-    if (!guest) return props.name(id);
-    if (id === 'human') return guest.hostName;
+    if (!guest) {
+      if (id === 'human') return ownerDisplayName() || tr('You');
+      const local = membersById().get(id);
+      if (local) {
+        const title = local.unavailable ? tr('Deleted session') : local.title;
+        if (local.rootId) {
+          return (
+            title +
+            ' · ' +
+            (local.rootName || roomRootLabel(props.directory?.roots() ?? [], local.rootId))
+          );
+        }
+        return title;
+      }
+      return props.name(id);
+    }
+    if (id === 'human') return roomOwnerLabel(membersById().get('human')?.title, guest.hostName);
     return (membersById().get(id)?.title ?? tr('Deleted session')) + ' · ' + guest.hostName;
   };
   const pinnedMessages = signal<AgentRoomMessage[]>([]);
@@ -1743,6 +1762,7 @@ export function RoomTimeline(props: {
     if (!alive) return;
     batch(() => {
       topic.set(state.topic);
+      ownerDisplayName.set(state.ownerDisplayName ?? undefined);
       members.set(state.members);
       pinnedMessages.set(state.pinned);
     });
@@ -2826,6 +2846,7 @@ export function RoomTimeline(props: {
           workspacePath={props.workspacePath?.()}
           host={props.host}
           directory={props.directory}
+          ownerDisplayName={ownerDisplayName}
           name={name}
           members={members}
           searchSessions={props.searchSessions}

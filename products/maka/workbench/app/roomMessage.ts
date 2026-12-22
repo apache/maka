@@ -100,6 +100,11 @@ export function guestMember(id: string) {
   return /^(guest_human|guest_agent)_(.+)$/.exec(id);
 }
 
+export function roomOwnerLabel(memberTitle: string | null | undefined, fallback: string): string {
+  const trimmed = memberTitle?.trim();
+  return trimmed && trimmed !== 'Human' ? trimmed : fallback;
+}
+
 export function distinctGuestOwner(
   agentTitle: string,
   ownerName: string | null | undefined,

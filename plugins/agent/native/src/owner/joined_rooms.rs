@@ -986,9 +986,17 @@ impl Owner {
             .network()?
             .request(&binding.id, RoomRequest::State)
             .await?;
+        let owner_display_name = page
+            .members
+            .iter()
+            .find(|m| m.id == "human")
+            .map(|m| m.name.trim())
+            .filter(|name| !name.is_empty() && *name != "Human")
+            .map(str::to_owned);
         Ok(RoomStateView {
             session_id,
             topic: page.topic,
+            owner_display_name,
             pinned: projected_messages(&binding.root, page.pinned, &page.members),
             members: projected_members(page.members),
         })

@@ -32,6 +32,7 @@ import {
   formatRoomQuote,
   isGroupContinuation,
   roomInlineSegments,
+  roomOwnerLabel,
 } from '../app/roomMessage.ts';
 
 const REMOTE_ROOT = 'a'.repeat(64);
@@ -269,5 +270,54 @@ test('buildRoomMentionChoices filters duplicate guest Bakas by owner name', () =
       ['guest_agent_m1', 'Baka · Alice'],
       ['guest_agent_m2', 'Baka · Bob'],
     ],
+  );
+});
+
+test('roomOwnerLabel uses custom owner room nickname and falls back cleanly for legacy/default Human', () => {
+  assert.equal(roomOwnerLabel('Captain Wang', 'Mac Studio'), 'Captain Wang');
+  assert.equal(roomOwnerLabel('  Captain Wang  ', 'Mac Studio'), 'Captain Wang');
+  assert.equal(roomOwnerLabel('Human', 'Mac Studio'), 'Mac Studio');
+  assert.equal(roomOwnerLabel('   ', 'Mac Studio'), 'Mac Studio');
+  assert.equal(roomOwnerLabel(null, 'Mac Studio'), 'Mac Studio');
+  assert.equal(roomOwnerLabel(undefined, 'Room owner'), 'Room owner');
+});
+
+test('buildRoomMentionChoices resolves owner custom room nickname for Guest mentions', () => {
+  const members = [
+    {
+      sessionId: 'human',
+      title: 'Captain Wang',
+      workspacePath: '',
+      activity: 'idle',
+      pendingInteractions: 0,
+      archived: false,
+      unavailable: false,
+    },
+    {
+      sessionId: 'agent_1',
+      title: 'Architect Baka',
+      workspacePath: '',
+      activity: 'idle',
+      pendingInteractions: 0,
+      archived: false,
+      unavailable: false,
+    },
+  ];
+  const choices = buildRoomMentionChoices({
+    roomId: 'maka://root/abc/session/s_room',
+    members,
+    name: (id) =>
+      id === 'human'
+        ? roomOwnerLabel(members[0].title, 'Mac Studio')
+        : 'Architect Baka · Mac Studio',
+    sessions: [],
+    alreadyMentioned: new Set(),
+    query: 'captain',
+    allLabel: 'All room members',
+    allKeywords: ['all'],
+  });
+  assert.deepEqual(
+    choices.map((entry) => [entry.id, entry.title]),
+    [['human', 'Captain Wang']],
   );
 });

@@ -52272,6 +52272,27 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'membershipId'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'rename_member',
+                      },
+                      rootId: {
+                        type: ['string', 'null'],
+                      },
+                      sessionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      displayName: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId', 'displayName'],
+                  },
                 ],
               },
             },
@@ -52398,6 +52419,29 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['kind', 'membershipId', 'humanDisplayName'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'member_renamed',
+                  },
+                  rootId: {
+                    type: ['string', 'null'],
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                  displayName: {
+                    type: ['string', 'null'],
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId', 'title'],
               },
             ],
             $defs: {
@@ -53991,6 +54035,9 @@ export const contracts: {
               },
               topic: {
                 type: 'string',
+              },
+              ownerDisplayName: {
+                type: ['string', 'null'],
               },
               members: {
                 type: 'array',
@@ -64420,6 +64467,29 @@ export const contracts: {
                     },
                     additionalProperties: false,
                     required: ['kind', 'membershipId', 'humanDisplayName'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'member_renamed',
+                      },
+                      rootId: {
+                        type: ['string', 'null'],
+                      },
+                      sessionId: {
+                        type: 'string',
+                      },
+                      displayName: {
+                        type: ['string', 'null'],
+                      },
+                      title: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId', 'title'],
                   },
                 ],
               },

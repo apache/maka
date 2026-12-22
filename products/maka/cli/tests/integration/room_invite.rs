@@ -864,6 +864,137 @@ async fn room_cli_invite_join_leave() {
             .iter()
             .any(|m| m["sessionId"] == guest_id && m["title"] == "Lin")
     );
+
+    // Home renames a local Agent member and itself ("human") via roomManage; Guest sees updates
+    // in joined roomState and is rejected if it tries to call rename_member.
+    let home_bot = agent(
+        &home,
+        "create",
+        json!({
+            "kind": "agent",
+            "title": "Baka",
+            "labels": [],
+            "workspace": {"kind": "directory", "path": a.workspace}
+        }),
+    )
+    .await;
+    let home_bot_id = home_bot["session"]["id"].as_str().unwrap().to_owned();
+    let original_bot_title = "Baka".to_owned();
+    agent(
+        &home,
+        "roomManage",
+        json!({"sessionId": room, "action": {"kind": "add_members", "memberSessionIds": [&home_bot_id]}}),
+    )
+    .await;
+    let renamed_bot = agent(
+        &home,
+        "roomManage",
+        json!({
+            "sessionId": room,
+            "action": {"kind": "rename_member", "sessionId": &home_bot_id, "displayName": "Room Baka"}
+        }),
+    )
+    .await;
+    assert_eq!(renamed_bot["kind"], "member_renamed");
+    assert_eq!(renamed_bot["title"], "Room Baka");
+    assert_eq!(
+        agent(&home, "sessionRead", json!({"sessionId": &home_bot_id})).await["session"]["title"],
+        original_bot_title,
+        "rename_member must not mutate underlying session title"
+    );
+    let renamed_owner = agent(
+        &home,
+        "roomManage",
+        json!({
+            "sessionId": room,
+            "action": {"kind": "rename_member", "sessionId": "human", "displayName": "Host Captain"}
+        }),
+    )
+    .await;
+    assert_eq!(renamed_owner["kind"], "member_renamed");
+    assert_eq!(renamed_owner["title"], "Host Captain");
+    let home_after = agent(&home, "roomState", json!({"sessionId": room})).await;
+    assert_eq!(home_after["ownerDisplayName"], "Host Captain");
+    assert!(
+        home_after["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["sessionId"] == home_bot_id && m["title"] == "Room Baka")
+    );
+    let joined_room_uri = joined["sessionId"].as_str().unwrap();
+    let guest_after = agent(&guest, "roomState", json!({"sessionId": joined_room_uri})).await;
+    assert_eq!(guest_after["ownerDisplayName"], "Host Captain");
+    assert!(
+        guest_after["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["sessionId"] == "human" && m["title"] == "Host Captain")
+    );
+    assert!(
+        guest_after["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["title"] == "Room Baka")
+    );
+    // Guest must be rejected when attempting rename_member on either "human" or any agent.
+    for target in ["human", home_bot_id.as_str()] {
+        let mut call = guest
+            .call(
+                "agent",
+                "roomManage".into(),
+                json!({
+                    "sessionId": joined_room_uri,
+                    "action": {"kind": "rename_member", "sessionId": target, "displayName": "Hijack"}
+                }),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        call.start().await.unwrap();
+        let mut reply = call.receive().await.unwrap();
+        if let maka_host_runtime::application::transport::Reply::Prepared { .. } = reply {
+            reply = call.confirm(json!({"purpose": "room-test"})).await.unwrap();
+        }
+        let error_text = format!("{reply:?}");
+        assert!(
+            error_text.contains("Only renaming your own membership"),
+            "Guest must be rejected when calling rename_member for {target}, got: {error_text}"
+        );
+    }
+    // Clearing aliases with whitespace restores defaults on both Home and Guest views.
+    agent(
+        &home,
+        "roomManage",
+        json!({"sessionId": room, "action": {"kind": "rename_member", "sessionId": &home_bot_id, "displayName": "   "}}),
+    )
+    .await;
+    agent(
+        &home,
+        "roomManage",
+        json!({"sessionId": room, "action": {"kind": "rename_member", "sessionId": "human", "displayName": ""}}),
+    )
+    .await;
+    let home_cleared = agent(&home, "roomState", json!({"sessionId": room})).await;
+    assert!(home_cleared.get("ownerDisplayName").is_none());
+    assert!(
+        home_cleared["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["sessionId"] == home_bot_id && m["title"] == original_bot_title)
+    );
+    let guest_cleared = agent(&guest, "roomState", json!({"sessionId": joined_room_uri})).await;
+    assert!(guest_cleared.get("ownerDisplayName").is_none());
+    assert!(
+        guest_cleared["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["sessionId"] == "human" && m["title"] == "Human")
+    );
     let removed = agent(
         &home,
         "roomManage",
@@ -2733,6 +2864,109 @@ async fn room_join_custom_agent_name_and_live_rename() {
             .unwrap();
         assert_eq!(alice_from_bob.name, "Research Baka");
         assert_eq!(alice_from_bob.owner_name.as_deref(), Some("Alice Wu"));
+
+        // Home adds a local Agent, renames both local Agent and owner ("human"), and pushes live updates to Bob.
+        home_store
+            .create_session(
+                "s_home_baka",
+                "s_home_baka",
+                &json!({"title": "Baka", "incognito": false, "kind": "agent", "labels": [], "pinned": false}),
+                1000,
+            )
+            .await
+            .unwrap();
+        home_data
+            .write(home_rooms.add_members_statement(
+                "s_room".into(),
+                vec!["s_home_baka".into()],
+                UnixMillis(1001),
+            ))
+            .await
+            .unwrap();
+        let wm_after_add = bob_view.next().await.unwrap();
+        assert!(wm_after_add.revision > next_wm.revision);
+
+        home_data
+            .write(home_rooms.rename_member_statement(
+                "s_room".into(),
+                None,
+                "s_home_baka".into(),
+                "Host Architect".into(),
+            ))
+            .await
+            .unwrap();
+        let wm_after_local = bob_view.next().await.unwrap();
+        assert!(wm_after_local.revision > wm_after_add.revision);
+        let bob_seen_local = bob_client
+            .request(&bob_id, RoomRequest::State)
+            .await
+            .unwrap();
+        assert!(
+            bob_seen_local
+                .members
+                .iter()
+                .any(|m| m.name == "Host Architect"),
+            "Bob must receive live local agent room alias"
+        );
+        assert_eq!(
+            home_store
+                .get_session::<serde_json::Value>("s_home_baka")
+                .await
+                .unwrap()
+                .unwrap()
+                .configuration["title"],
+            json!("Baka")
+        );
+
+        home_data
+            .write(home_rooms.rename_member_statement(
+                "s_room".into(),
+                None,
+                "human".into(),
+                "Captain Home".into(),
+            ))
+            .await
+            .unwrap();
+        let wm_after_owner = bob_view.next().await.unwrap();
+        assert!(wm_after_owner.revision > wm_after_local.revision);
+        let bob_seen_owner = bob_client
+            .request(&bob_id, RoomRequest::State)
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_seen_owner
+                .members
+                .iter()
+                .find(|m| m.id == "human")
+                .unwrap()
+                .name,
+            "Captain Home"
+        );
+
+        home_data
+            .write(home_rooms.rename_member_statement(
+                "s_room".into(),
+                None,
+                "human".into(),
+                "".into(),
+            ))
+            .await
+            .unwrap();
+        let wm_after_clear = bob_view.next().await.unwrap();
+        assert!(wm_after_clear.revision > wm_after_owner.revision);
+        let bob_seen_cleared = bob_client
+            .request(&bob_id, RoomRequest::State)
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_seen_cleared
+                .members
+                .iter()
+                .find(|m| m.id == "human")
+                .unwrap()
+                .name,
+            "Human"
+        );
 
         // Verify JoinRoom RPC deserialization with and without agentDisplayName.
         let without_custom: maka_agent_api::contract::JoinRoom =
