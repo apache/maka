@@ -17,13 +17,13 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, reduceMotion, signal, Text, token, View } from 'nsh';
+import { cleanup, computed, effect, signal, Text, token, View } from 'nsh';
 import { approvalControls, approvalDetail, interactionBadge, interactionTitle } from '../approval';
 import { createApprovalDeck, type DeckFocus } from '../approvalDeck';
 import type { AgentInteractionRecord } from '../bridge';
 import { formatCount, tr } from '../locale';
 import { hapticSelection } from '../state/preferences';
-import { spacing, type } from '../theme/tokens';
+import { motion, spacing, type } from '../theme/tokens';
 import { ApprovalCard, ApprovalFeedback } from './ApprovalCard';
 import { Button } from './Button';
 import { Icon } from './Icon';
@@ -114,11 +114,8 @@ function DeckButton(props: { disabled: boolean; step: -1 | 1; move: (step: -1 | 
       accessibilityLabel={props.step === -1 ? tr('Previous request') : tr('Next request')}
       disabled={props.disabled}
       onPress={() => props.move(props.step)}
-      class={
-        reduceMotion()
-          ? 'active:opacity-70'
-          : 'active:opacity-70 active:scale-[0.96] transition duration-150'
-      }
+      pressScale="icon"
+      class={`active:opacity-70 transition-[opacity,transform] duration-${motion.release} motion-reduce:transition-none`}
       style={{
         width: spacing.rowMinHeight,
         height: spacing.rowMinHeight,

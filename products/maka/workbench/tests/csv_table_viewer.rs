@@ -26,6 +26,10 @@ use nsh_core::{
     prelude::px,
 };
 
+#[path = "fixtures/table_pointer.rs"]
+mod table_pointer;
+use table_pointer::{center, select_cell};
+
 #[nsh_core::element::class]
 struct CsvViewerTestHost;
 
@@ -194,10 +198,8 @@ fn csv_large_table_uses_pagination_window_and_scrolls_smoothly_in_quickjs() {
     app.type_text("label:Ask about these cells…", "Check")
         .unwrap();
     app.press("role:button[Send]").unwrap();
-    app.wait_for(
-        r#"text:send / Check / paged.csv · C601 · ["account"] · Preview values / 601 ["acct_600"]"#,
-    )
-    .unwrap();
+    app.wait_for(r#"text:send / Check / C601 · ["account"] · Preview values / 601 ["acct_600"]"#)
+        .unwrap();
     assert_eq!(background(&app), plain);
 
     app.press("text:acct_600").unwrap();
@@ -222,36 +224,41 @@ fn csv_large_table_uses_pagination_window_and_scrolls_smoothly_in_quickjs() {
     app.wait_for("role:button[Add to draft]").unwrap();
     assert_eq!(background(&app), marked);
     app.press("role:button[Add to draft]").unwrap();
-    app.wait_for(r#"text:insert /  / paged.csv · A,C · 601 · ["id","account"] · Preview values / 601 ["600","acct_600"]"#).unwrap();
+    app.wait_for(r#"text:insert /  / A,C · 601 · ["id","account"] · Preview values / 601 ["600","acct_600"]"#).unwrap();
 }
 
 #[test]
 fn csv_header_is_the_first_selectable_row_and_shares_the_workbook_toolbar() {
     let mut app = start_csv_viewer_app(Idiom::Desktop);
-    app.wait_for("role:cell[Region]").unwrap();
-    app.press("role:cell[Region]").unwrap();
+    let file = "role:button[Ask about this file]";
+    let floating = "role:button[Ask about sales.csv · A1]";
+    select_cell(&mut app, "label:CSV table", "text:Region");
     app.wait_for("text:Ask A1 ↵").unwrap();
+    assert_eq!(app.screen().count(floating).unwrap(), 1);
+    assert!(center(&app, floating).y > center(&app, file).y);
     app.press_key("shift+right").unwrap();
     app.press_key("shift+down").unwrap();
     app.wait_for("text:Ask A1:B2 ↵").unwrap();
-    let center = |selector| {
+    assert!(!app.screen().matches(floating).unwrap());
+    assert_eq!(
         app.screen()
-            .layout(selector)
-            .unwrap()
-            .unwrap()
-            .bounds
-            .center()
-    };
-    let source = center("role:tab[Source]");
-    let ask = center("text:Ask A1:B2 ↵");
-    let file = center("role:button[Ask about this file]");
-    let find = center("role:button[Find in file]");
+            .count("role:button[Ask about sales.csv · A1:B2]")
+            .unwrap(),
+        1
+    );
+    let source = center(&app, "role:tab[Source]");
+    let ask = center(&app, "text:Ask A1:B2 ↵");
+    let file = center(&app, file);
+    let find = center(&app, "role:button[Find in file]");
     assert!(source.x < ask.x && ask.x < file.x && file.x < find.x);
     assert_eq!(ask.y, file.y);
     app.press("text:Ask A1:B2 ↵").unwrap();
     app.wait_for("text:Quoted · A1:B2 · sales.csv").unwrap();
     app.press("role:button[Add to draft]").unwrap();
-    app.wait_for(r#"text:insert /  / sales.csv · A1:B2 · Preview values / 1 ["Region","Revenue"] / 2 ["APAC","1250"]"#).unwrap();
+    app.wait_for(
+        r#"text:insert /  / A1:B2 · Preview values / 1 ["Region","Revenue"] / 2 ["APAC","1250"]"#,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -270,7 +277,7 @@ fn csv_file_and_cell_questions_remain_independent() {
     app.press("role:button[Ask about this file]").unwrap();
     app.wait_for("text:Compare").unwrap();
     app.press("role:button[Add to draft]").unwrap();
-    app.wait_for(r#"text:insert / Compare / sales.csv · A2:B2 · ["Region","Revenue"] · Preview values / 2 ["APAC","1250"]"#).unwrap();
+    app.wait_for(r#"text:insert / Compare / A2:B2 · ["Region","Revenue"] · Preview values / 2 ["APAC","1250"]"#).unwrap();
 }
 
 #[test]
@@ -286,7 +293,7 @@ fn tsv_quotes_logical_records_with_displayed_headers_and_ragged_values() {
     app.press("text:Ask B2:C3 ↵").unwrap();
     app.wait_for("text:Quoted · B2:C3 · amounts.tsv").unwrap();
     app.press("role:button[Add to draft]").unwrap();
-    app.wait_for(r#"text:insert /  / amounts.tsv · B2:C3 · ["Amount","Amount"] · Preview values / 2 ["001","002"] / 3 ["003",""]"#).unwrap();
+    app.wait_for(r#"text:insert /  / B2:C3 · ["Amount","Amount"] · Preview values / 2 ["001","002"] / 3 ["003",""]"#).unwrap();
 }
 
 #[test]
@@ -306,7 +313,10 @@ fn csv_replacements_invalidate_the_quote_but_keep_unsent_text() {
     app.wait_for("text:Quoted · B2 · Unsaved preview values · sales.csv")
         .unwrap();
     app.press("role:button[Add to draft]").unwrap();
-    app.wait_for(r#"text:insert / Compare / sales.csv · B2 · ["Revenue"] · Unsaved preview values / 2 ["0007"]"#).unwrap();
+    app.wait_for(
+        r#"text:insert / Compare / B2 · ["Revenue"] · Unsaved preview values / 2 ["0007"]"#,
+    )
+    .unwrap();
 
     app.press("text:0007").unwrap();
     app.press_key("enter").unwrap();
@@ -319,7 +329,10 @@ fn csv_replacements_invalidate_the_quote_but_keep_unsent_text() {
     app.press("text:0007").unwrap();
     app.press_key("enter").unwrap();
     app.press("role:button[Add to draft]").unwrap();
-    app.wait_for(r#"text:insert / Keep after save / sales.csv · B2 · ["Revenue"] · Preview values / 2 ["0007"]"#).unwrap();
+    app.wait_for(
+        r#"text:insert / Keep after save / B2 · ["Revenue"] · Preview values / 2 ["0007"]"#,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -375,7 +388,7 @@ fn csv_table_renders_safely_in_terminal_idiom() {
     app.press_key("enter").unwrap();
     app.wait_for("role:button[Add to draft]").unwrap();
     app.press("role:button[Add to draft]").unwrap();
-    app.wait_for(r#"text:insert /  / sales.csv · A2 · ["Region"] · Preview values / 2 ["APAC"]"#)
+    app.wait_for(r#"text:insert /  / A2 · ["Region"] · Preview values / 2 ["APAC"]"#)
         .unwrap();
 }
 
@@ -390,8 +403,7 @@ fn csv_directory_hints_preserve_the_quote() {
     app.press("role:button[Sibling]").unwrap();
     app.wait_for("text:Sibling 1").unwrap();
     app.press("role:button[Add to draft]").unwrap();
-    let accepted =
-        r#"text:insert / Check / sales.csv · A2 · ["Region"] · Preview values / 2 ["APAC"]"#;
+    let accepted = r#"text:insert / Check / A2 · ["Region"] · Preview values / 2 ["APAC"]"#;
     app.wait_for(accepted).unwrap();
 }
 
@@ -503,7 +515,7 @@ fn external_csv_requires_the_same_file_before_delivery() {
     app.press("text:Item").unwrap();
     app.press_key("enter").unwrap();
     app.press("role:button[Add to draft]").unwrap();
-    let accepted = r#"text:insert /  / external.csv · A2 · ["Key"] · Preview values / 2 ["Item"]"#;
+    let accepted = r#"text:insert /  / A2 · ["Key"] · Preview values / 2 ["Item"]"#;
     app.wait_for(accepted).unwrap();
     app.press("text:10").unwrap();
     app.press_key("enter").unwrap();

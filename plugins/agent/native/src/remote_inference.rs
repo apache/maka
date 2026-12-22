@@ -23,9 +23,11 @@ pub(crate) mod protocol;
 
 use crate::owner::Owner;
 use maka_agent_api::contract::ModelChoice;
+use maka_agent_facts::configuration::policy::ShareScope;
 use maka_config::ConfigurationStore;
 use maka_host_runtime::application::{
-    PeerRootSummary, RootRouter, RootStreamPeer, RootStreamRegistration,
+    Attachments, ModelShareExecutionGuard, PeerRootSummary, RootCallError, RootRouter, RootStream,
+    RootStreamPeer, RootStreamRegistration, ShareTarget,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -41,6 +43,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub(crate) const MODEL_CHANNEL: &str = "agent.remote_model";
+pub(crate) const MODEL_CATALOG_CHANNEL: &str = "agent.remote_model_catalog";
 pub(crate) const EXTERNAL_CHANNEL: &str = "agent.remote_external";
 
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -76,6 +79,134 @@ impl PeerCatalog {
     }
 }
 
+/// Inference-only router combining directory/co-located peers with cross-server model share sources.
+/// Isolated from Host.root_router() so share sources never appear in SessionList or cross-root RPCs.
+pub(crate) struct InferenceRouter {
+    base: Option<Arc<dyn RootRouter>>,
+    shares: Option<Arc<dyn RootRouter>>,
+    online_tx: tokio::sync::broadcast::Sender<String>,
+}
+
+impl InferenceRouter {
+    pub(crate) fn combine(
+        base: Option<Arc<dyn RootRouter>>,
+        shares: Option<Arc<dyn RootRouter>>,
+    ) -> Option<Arc<dyn RootRouter>> {
+        match (base, shares) {
+            (None, None) => None,
+            (Some(base), None) => Some(base),
+            (base, Some(shares)) => {
+                let (online_tx, _) = tokio::sync::broadcast::channel(64);
+                if let Some(ref base) = base
+                    && let Some(mut rx) = base.subscribe_online()
+                {
+                    let tx = online_tx.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            match rx.recv().await {
+                                Ok(root) => {
+                                    let _ = tx.send(root);
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    continue;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    });
+                }
+                if let Some(mut rx) = shares.subscribe_online() {
+                    let tx = online_tx.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            match rx.recv().await {
+                                Ok(root) => {
+                                    let _ = tx.send(root);
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    continue;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    });
+                }
+                Some(Arc::new(Self {
+                    base,
+                    shares: Some(shares),
+                    online_tx,
+                }))
+            }
+        }
+    }
+}
+
+impl RootRouter for InferenceRouter {
+    fn peers(&self) -> Vec<PeerRootSummary> {
+        let mut peers = self.base.as_ref().map(|r| r.peers()).unwrap_or_default();
+        if let Some(shares) = &self.shares {
+            peers.extend(shares.peers());
+        }
+        peers
+    }
+
+    fn subscribe_online(&self) -> Option<tokio::sync::broadcast::Receiver<String>> {
+        Some(self.online_tx.subscribe())
+    }
+
+    fn call<'a>(
+        &'a self,
+        root: &'a str,
+        endpoint: &'a str,
+        method: &'a str,
+        input: serde_json::Value,
+        attachments: Attachments,
+        mutation: Option<Uuid>,
+    ) -> futures_util::future::BoxFuture<'a, Result<serde_json::Value, RootCallError>> {
+        if root.starts_with("share:") {
+            return Box::pin(async {
+                Err(RootCallError::Rejected(
+                    "cross-root RPC is not permitted on model share sources".into(),
+                ))
+            });
+        }
+        match &self.base {
+            Some(base) => base.call(root, endpoint, method, input, attachments, mutation),
+            None => Box::pin(async {
+                Err(RootCallError::Unavailable(
+                    "Root RPC router unavailable".into(),
+                ))
+            }),
+        }
+    }
+
+    fn open_stream<'a>(
+        &'a self,
+        root: &'a str,
+        channel: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<RootStream, RootCallError>> {
+        if root.starts_with("share:") {
+            match &self.shares {
+                Some(shares) => shares.open_stream(root, channel),
+                None => Box::pin(async {
+                    Err(RootCallError::Unavailable(
+                        "model share router unavailable".into(),
+                    ))
+                }),
+            }
+        } else {
+            match &self.base {
+                Some(base) => base.open_stream(root, channel),
+                None => Box::pin(async {
+                    Err(RootCallError::Unavailable(
+                        "peer Root router unavailable".into(),
+                    ))
+                }),
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RemoteInference {
     router: Option<Arc<dyn RootRouter>>,
@@ -95,6 +226,12 @@ impl RemoteInference {
 
     pub(crate) fn router(&self) -> Option<Arc<dyn RootRouter>> {
         self.router.clone()
+    }
+
+    pub(crate) fn subscribe_online(&self) -> Option<tokio::sync::broadcast::Receiver<String>> {
+        self.router
+            .as_ref()
+            .and_then(|router| router.subscribe_online())
     }
 
     pub(crate) fn peers(&self) -> Vec<PeerRootSummary> {
@@ -296,6 +433,115 @@ pub(crate) fn spawn_policy_cancel_guard(
     })
 }
 
+pub(crate) enum PeerExecutionGuard {
+    Server {
+        cancel: CancellationToken,
+        task: Option<tokio::task::JoinHandle<()>>,
+    },
+    ModelShare {
+        guard: ModelShareExecutionGuard,
+    },
+}
+
+impl PeerExecutionGuard {
+    pub(crate) fn token(&self) -> CancellationToken {
+        match self {
+            Self::Server { cancel, .. } => cancel.clone(),
+            Self::ModelShare { guard } => guard.token().clone(),
+        }
+    }
+
+    pub(crate) async fn finish(mut self) {
+        match &mut self {
+            Self::Server { cancel, task } => {
+                cancel.cancel();
+                if let Some(handle) = task.take() {
+                    let _ = handle.await;
+                }
+            }
+            Self::ModelShare { guard } => {
+                guard.token().cancel();
+            }
+        }
+    }
+}
+
+pub(crate) async fn resolve_peer_scope(
+    configuration: &ConfigurationStore,
+    peer: &RootStreamPeer,
+) -> Result<ShareScope, String> {
+    match peer {
+        RootStreamPeer::Server { co_located, .. } => {
+            let snapshot = configuration
+                .runtime_policy()
+                .await
+                .map_err(|_| "configuration unavailable on provider Host".to_owned())?;
+            Ok(snapshot
+                .policy
+                .remote_model_sharing
+                .effective_scope(*co_located))
+        }
+        RootStreamPeer::ModelShare { lease, .. } => lease
+            .current_scope()
+            .ok_or_else(|| "model share has been revoked or expired".to_owned()),
+    }
+}
+
+pub(crate) async fn admit_peer_execution(
+    configuration: &Arc<ConfigurationStore>,
+    peer: &RootStreamPeer,
+    target: ShareTarget,
+    parent_cancel: &CancellationToken,
+) -> Result<PeerExecutionGuard, String> {
+    match peer {
+        RootStreamPeer::Server { co_located, .. } => {
+            let policy_rx = configuration.subscribe_runtime_policy();
+            let snapshot = configuration
+                .runtime_policy()
+                .await
+                .map_err(|_| "configuration unavailable on provider Host".to_owned())?;
+            let scope = snapshot
+                .policy
+                .remote_model_sharing
+                .effective_scope(*co_located);
+            let (allowed, is_external, denied_msg) = match &target {
+                ShareTarget::Model {
+                    connection_id,
+                    model_id,
+                } => (
+                    scope.allows_model(connection_id, model_id),
+                    false,
+                    "remote model sharing is disabled on this Host",
+                ),
+                ShareTarget::External { runtime } => (
+                    scope.allows_external(runtime),
+                    true,
+                    "remote external agent sharing is disabled on this Host",
+                ),
+            };
+            if !allowed {
+                return Err(denied_msg.to_owned());
+            }
+            let exec_cancel = parent_cancel.child_token();
+            let task = spawn_policy_cancel_guard(
+                configuration.clone(),
+                policy_rx,
+                *co_located,
+                is_external,
+                exec_cancel.clone(),
+            );
+            Ok(PeerExecutionGuard::Server {
+                cancel: exec_cancel,
+                task: Some(task),
+            })
+        }
+        RootStreamPeer::ModelShare { lease, .. } => {
+            let guard = lease.register_execution(target, parent_cancel.child_token())?;
+            Ok(PeerExecutionGuard::ModelShare { guard })
+        }
+    }
+}
+
 /// Strip Inference Host upstream URLs (such as reqwest `for url (...)` suffixes) before returning
 /// diagnostics across host boundaries.
 pub(crate) fn sanitize_remote_error_message(raw: &str) -> String {
@@ -455,6 +701,31 @@ pub(crate) async fn write_blob<W: AsyncWrite + Unpin>(
     writer.write_u32(len).await?;
     writer.write_all(bytes).await?;
     writer.flush().await
+}
+
+pub(crate) async fn write_frame_cancellable<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &mut W,
+    value: &T,
+    cancel: &CancellationToken,
+) -> io::Result<()> {
+    let encoded = serde_json::to_vec(value)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    write_blob_cancellable(writer, &encoded, cancel).await
+}
+
+pub(crate) async fn write_blob_cancellable<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+    cancel: &CancellationToken,
+) -> io::Result<()> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "remote write cancelled",
+        )),
+        res = write_blob(writer, bytes) => res,
+    }
 }
 
 /// Stream a file of arbitrary size as 1 MiB blobs terminated by a 0-length sentinel blob.

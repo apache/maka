@@ -50,6 +50,7 @@ mod driver_executor_publication;
 mod driver_external_effects;
 mod external_recovery;
 pub(crate) mod joined_rooms;
+pub(crate) mod room_avatar;
 mod rooms;
 mod send;
 pub(crate) mod session_tools;
@@ -359,6 +360,7 @@ pub(crate) struct Owner {
         )>,
     >,
     image_generation_cache: std::sync::Mutex<Option<image_generation::CandidateCache>>,
+    pub(crate) room_avatar_cache: room_avatar::AvatarCache,
     codex_video_cache: Arc<video_view::CodexVideoUploadCache>,
     mcp: crate::mcp::Servers,
     mcp_projects: Arc<crate::mcp::Projects>,
@@ -578,7 +580,11 @@ impl Owner {
         // Match Codex's five-minute stream idle allowance for slow model steps.
         let mut models = ModelExecutor::for_source(Duration::from_secs(300), revision.clone())
             .map_err(|_| "agent_executor_unavailable")?;
-        if let Some(router) = context.root_router() {
+        let inference_router = crate::remote_inference::InferenceRouter::combine(
+            context.root_router(),
+            resources.model_share_router,
+        );
+        if let Some(router) = inference_router.clone() {
             models = models.with_remote_dispatcher(
                 crate::remote_inference::model::RemoteModelClient::new(router),
             );
@@ -602,11 +608,13 @@ impl Owner {
         let skills = skills::Library::select(&context, &settings, revision.clone())?;
         let decisions = decisions::Client::select(&context)?;
         let instruction_home = assistant::open_home(settings.assistant.as_ref())?;
-        let remote_inference = crate::remote_inference::RemoteInference::new(context.root_router());
-        let executors = crate::executor::Executors::capture(
+        let remote_inference =
+            crate::remote_inference::RemoteInference::new(inference_router.clone());
+        let executors = crate::executor::Executors::capture_with_router(
             &context,
             &settings.executors,
             settings.external.as_ref(),
+            inference_router.clone(),
         )?;
         let private_paths = resources.private_paths.into_iter().chain(
             resources
@@ -769,7 +777,7 @@ impl Owner {
             #[cfg(test)]
             observation: None,
             executor: models.clone(),
-            router: context.root_router(),
+            router: inference_router,
             inventory: Arc::new(crate::model::codex_inventory::Authority::new(
                 workers.clone(),
                 stop.clone(),
@@ -874,6 +882,7 @@ impl Owner {
             tool_catalog,
             selection_cache: std::sync::Mutex::new(Vec::new()),
             image_generation_cache: std::sync::Mutex::new(None),
+            room_avatar_cache: room_avatar::AvatarCache::default(),
             codex_video_cache: Arc::new(video_view::CodexVideoUploadCache::default()),
             mcp,
             mcp_projects,
@@ -1237,6 +1246,12 @@ impl Owner {
             return Ok(creation::PreparedCreation::Rejected(reason));
         }
         let is_room = purpose.is_room();
+        if let Some(layout) = &input.layout {
+            if !is_room {
+                return Err("Only Rooms have a layout".into());
+            }
+            layout.validate()?;
+        }
         if is_room && (input.role.is_some() || input.backend.is_some()) {
             return Err("agent_room_has_no_backend".into());
         }
@@ -1625,6 +1640,11 @@ impl Owner {
             caller_fence,
             worktree_pin,
             purpose,
+            is_room.then(|| {
+                input
+                    .layout
+                    .unwrap_or_else(maka_room_runtime::RoomLayout::chat)
+            }),
             move |binding| StoredSessionConfiguration {
                 incognito,
                 parent_session_id: parent_session_id.clone(),

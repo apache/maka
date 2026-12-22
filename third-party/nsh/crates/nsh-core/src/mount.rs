@@ -155,6 +155,8 @@ pub enum AudioSession {
 pub struct VideoProps {
     /// The video's URL (or `asset:/` URI).
     pub source: Option<Arc<str>>,
+    /// MIME and shared bytes captured when a live video object URL was set.
+    pub blob: Option<(Arc<str>, crate::ImageData)>,
     /// An image (URL or `asset:/` URI) shown while the video loads, until
     /// its first frame is ready.
     pub poster: Option<Arc<str>>,
@@ -182,6 +184,7 @@ impl Default for VideoProps {
     fn default() -> Self {
         Self {
             source: None,
+            blob: None,
             poster: None,
             audio_session: AudioSession::default(),
             paused: false,

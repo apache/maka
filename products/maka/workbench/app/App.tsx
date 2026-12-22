@@ -138,11 +138,11 @@ import {
 import { createHost, HostProvider, uiHost, type Output } from './host';
 import { resolveScopedCreateBackend } from './modelSelection';
 import { promptTemplates } from './promptTemplates';
-import { InteractionAction } from './InteractionComposer';
 import { registerDesktopLeaseSystemPermissionsOpener } from './desktopLeaseHost';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
 import { createPlugins } from './plugins/registry';
-import { PluginInstances } from './plugins/RuntimeView';
+import { RecallSearch, type RecallAnchor } from './RecallSearch';
+import { PluginInstances, registerPluginErrorRecovery } from './plugins/RuntimeView';
 import { MirrorBrowser } from './MirrorBrowser';
 import { ConnectComputer, RootEmptyState, WslActivationPanel } from './ComputerModals';
 import { SettingsComputerSwitcher, type WorkspaceBrowserFleet } from './ComputerFilterPopover';
@@ -151,6 +151,7 @@ import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
 import {
   resolveMultiComputerTargetRoot,
+  resolveSidebarSearch,
   selectBotOnRoot,
   type FleetMarkReadTarget,
 } from './sidebarMultiComputer';
@@ -485,9 +486,16 @@ function App(
       settingsPage.set(undefined);
     });
   };
-  const isLocalOnlySettingsPage = (page?: string) =>
-    platform.os !== 'web' &&
-    (page === 'system-permissions' || page === 'tray-menu' || page === quickToolsSettings);
+  const isLocalOnlySettingsPage = (page?: string) => {
+    if (platform.os === 'web') return false;
+    const pageId = page?.split('#')[0];
+    return (
+      pageId === 'system-permissions' ||
+      pageId === 'tray-menu' ||
+      pageId === 'dictation' ||
+      pageId === quickToolsSettings
+    );
+  };
   const activeSettingsRootId = computed<string | null>(() => {
     if (isLocalOnlySettingsPage(settingsPage())) return localRootId;
     const explicit = settingsRootId();
@@ -1027,14 +1035,18 @@ function App(
         : Storage.setItem(routeKey, JSON.stringify(next));
     void write.catch(reportRoots);
   };
-  const setSelection = (next: Selection) => {
+  const shellSearch = signal<string | null>(null);
+  const pendingRecall = signal<RecallAnchor | undefined>(undefined);
+  const setSelection = (next: Selection, anchor?: RecallAnchor) => {
     const current = untracked(selection);
+    pendingRecall.set(anchor);
     if (
       current.rootId === next.rootId &&
       current.kind === next.kind &&
       current.sessionId === next.sessionId
     )
       return;
+    shellSearch.set(null);
     selection.set(next);
     persistSelection(next);
   };
@@ -1509,6 +1521,7 @@ function App(
     isLatest: () => boolean,
     options?: {
       preserveStageOpen?: boolean;
+      anchor?: RecallAnchor;
       automations?: { rootId: string; sessionId: string | null } | null;
     },
   ) => {
@@ -1611,7 +1624,7 @@ function App(
         activatingBotWsl.set(null);
         if (next.kind === 'agent' && preferredSide() >= 0)
           preview()?.selectionConversation?.()?.dismiss();
-        setSelection(next);
+        setSelection(next, options?.anchor);
         if (changesRoot) {
           if (nextRoot?.kind === 'wsl') {
             const distro = nextRoot.wslDistro ?? null;
@@ -1676,21 +1689,21 @@ function App(
       });
     });
   }
-  const openScoped = async (ref: ScopedSessionRef) => {
+  const openScoped = async (ref: ScopedSessionRef, anchor?: RecallAnchor) => {
     const generation = ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
-    const opened = await switchSelection(ref, current);
+    const opened = await switchSelection(ref, current, { anchor });
     if (opened && current() && target()?.rootId !== ref.rootId) chooseTarget(ref.rootId);
     return opened;
   };
+  const computerTarget = () => ({
+    computerFilter: computerFilter(),
+    activeRootId: rootId(),
+    localRootId: platform.os === 'web' ? null : localRootId,
+    roots: roots(),
+  });
   const resolveFeatureTargetRoot = (explicitRootId?: string | null): string | null =>
-    explicitRootId ??
-    resolveMultiComputerTargetRoot({
-      computerFilter: computerFilter(),
-      activeRootId: rootId(),
-      localRootId: platform.os === 'web' ? null : localRootId,
-      roots: roots(),
-    });
+    explicitRootId ?? resolveMultiComputerTargetRoot(computerTarget());
   const openBotOn = (explicitRootId?: string | null) => {
     if (!alive || blocked()) return;
     const targetRootId = resolveFeatureTargetRoot(explicitRootId);
@@ -2412,6 +2425,26 @@ function App(
       shell.openSettings(undefined, 'system-permissions');
     }),
   );
+  cleanup(
+    registerPluginErrorRecovery({
+      isRemote: () =>
+        platform.os !== 'web' &&
+        (settingsOpened()
+          ? activeSettingsRootId() !== null && activeSettingsRootId() !== localRootId
+          : rootId() !== localRootId),
+      switchToLocal: () => {
+        if (settingsOpened()) {
+          applySettingsComputer(localRootId);
+        } else {
+          void showLocal();
+        }
+      },
+      canOpenSettings: () => !settingsOpened(),
+      openSettings: () => {
+        openSettingsFor(platform.os !== 'web' ? localRootId : defaultSettingsRootId());
+      },
+    }),
+  );
   let trayLauncherControls: {
     toggle(options?: TrayLauncherToggleOptions): void;
     launch(key: string): void;
@@ -2715,6 +2748,25 @@ function App(
       (target() ?? currentRoot())?.name,
     );
   const fleetMarkingRead = signal(false);
+  const resolveHost = async (targetRootId: string) => {
+    if (platform.os !== 'web' && targetRootId === localRootId) return appHost;
+    const scoped = await scopeRoot(targetRootId);
+    return createHost(scoped as unknown as typeof uiHost);
+  };
+  const searchConversations = () => {
+    const active = session();
+    const route = resolveSidebarSearch(computerTarget(), Boolean(active?.searchConversations));
+    switch (route.kind) {
+      case 'session':
+        return active!.searchConversations!();
+      case 'shell':
+        return shellSearch.set(route.rootId);
+      case 'mirror':
+        return serverSearch.set(true);
+      case 'unavailable':
+        return reportRoots(new UiError('The computer is unavailable.'));
+    }
+  };
   const fleet: WorkspaceBrowserFleet = {
     localRootId: platform.os === 'web' ? null : localRootId,
     activeRootId: rootId,
@@ -2752,9 +2804,9 @@ function App(
         'remote-access',
       );
     },
-    openSettingsOn: (root) => {
+    openSettingsOn: (root, page) => {
       if (isCompactViewport()) sidebarExpanded.set(false);
-      openSettingsFor(root.rootId);
+      openSettingsFor(root.rootId, undefined, page);
     },
     openRoomsOn: openRemoteRooms,
     openBotOn,
@@ -2774,6 +2826,17 @@ function App(
         { rootId: root.rootId, sessionId: null, kind: 'agent' },
         () => alive && !blocked() && navigationGeneration === generation,
       );
+    },
+    recall: {
+      search: searchConversations,
+      resolveHost,
+      open: openScoped,
+      takeAnchor(root, id) {
+        const anchor = pendingRecall();
+        if (!anchor || rootId() !== root || selected() !== id) return;
+        pendingRecall.set(undefined);
+        return anchor;
+      },
     },
     searchAcrossComputers: () => serverSearch.set(true),
     async confirmRemoteSessionRemoval(ref, current) {
@@ -2981,7 +3044,7 @@ function App(
     projectError: () => '',
     setScope: () => {},
     setFilter: (next: 'all' | 'archived' | 'needs_you') => webEmptyFilter.set(next),
-    setGroupedSessionsActive: () => {},
+    acquireGroupedSessions: () => () => {},
     loadMore: async () => 'complete' as const,
     refresh: async () => rootCatalog.refresh(),
   };
@@ -3003,7 +3066,7 @@ function App(
         create={async () => {}}
         newConversation={() => newConversationMulti()}
         settings={() => fleet.openRemoteSettings()}
-        search={() => serverSearch.set(true)}
+        search={searchConversations}
         changeSession={async () => {}}
         fleet={fleet}
       />
@@ -3554,6 +3617,13 @@ function App(
                           if (settingsHandle() === handle) settingsHandle.set(null);
                         };
                       },
+                      openSession: (sessionId: string) => {
+                        if (!sessionId.trim() || !alive || blocked()) return Promise.resolve(false);
+                        const targetRoot = activeSettingsRootId() ?? localRootId;
+                        if (!targetRoot) return Promise.resolve(false);
+                        void rootCatalog.refresh();
+                        return openSessionOn(targetRoot, sessionId, { kind: 'agent' });
+                      },
                       ...(ownerScope === 'other'
                         ? {}
                         : {
@@ -3707,37 +3777,48 @@ function App(
         />
       </If>
 
-      <If when={serverSearch()}>
-        <ModalDialog
-          size="form"
-          height={600}
-          dismissOnBackdrop
-          onCancel={() => serverSearch.set(false)}
-        >
-          <DialogHeader title={tr('Search across computers')} />
-          <MirrorBrowser
-            search
-            embedded
-            selection={() => null}
-            name={(id) => roots().find((root) => root.rootId === id)?.name ?? id}
-            open={(ref) => {
-              serverSearch.set(false);
-              void openScoped(ref);
-            }}
-          />
-          <DialogFooter>
-            <InteractionAction label={tr('Close')} onPress={() => serverSearch.set(false)} />
-          </DialogFooter>
-        </ModalDialog>
-      </If>
-      <HostProvider value={appHost}>
-        <RoomJoin
-          initialWorkspace={() => {
-            const current = checkout();
-            return current?.rootId === localRootId ? current.path : undefined;
+      <ModalDialog
+        open={serverSearch()}
+        size="form"
+        height={600}
+        dismissOnBackdrop
+        onCancel={() => serverSearch.set(false)}
+      >
+        <DialogHeader
+          title={tr('Search across computers')}
+          trailing={<DialogClose onPress={() => serverSearch.set(false)} />}
+        />
+        <MirrorBrowser
+          search
+          embedded
+          selection={() => null}
+          name={(id) => roots().find((root) => root.rootId === id)?.name ?? id}
+          open={(ref) => {
+            serverSearch.set(false);
+            void openScoped(ref);
           }}
-          defaultName={() => roots().find((root) => root.rootId === localRootId)?.name ?? ''}
-          open={(id) => openSessionOn(localRootId, id, { kind: 'room' })}
+        />
+      </ModalDialog>
+      <HostProvider value={appHost}>
+        <If when={shellSearch() !== null}>
+          <RecallSearch
+            fleet={fleet}
+            initialRootId={shellSearch()!}
+            origin={null}
+            open={(_, target) => openScoped(target.ref, target.anchor)}
+            close={() => shellSearch.set(null)}
+          />
+        </If>
+        <RoomJoin
+          roots={roots}
+          activeRootId={rootId}
+          localRootId={localRootId}
+          initialWorkspace={(targetRootId) => {
+            const current = checkout();
+            return current?.rootId === targetRootId ? current.path : undefined;
+          }}
+          resolveHost={resolveHost}
+          open={(targetRootId, id) => openSessionOn(targetRootId, id, { kind: 'room' })}
         />
         <Each of={picker() ? [picker()!] : []} key={(choice) => choice.instance}>
           {(choice) => {

@@ -35,15 +35,18 @@ import {
 } from 'nsh';
 import { Input, NavPage } from 'nsh/base';
 import {
+  formatGuestAgentName,
   formatRoomLatency,
   isOwnRoomMessage,
+  resolveGuestAgentOwner,
   roomAuthorMember,
+  roomOwnerLabel,
   type RoomLink,
 } from '../../../../workbench/app/roomMessage';
 import { watchHost, type AgentHistoryPage, type HistoryPosition } from '../../bridge';
 import { tr } from '../../locale';
 import { getDraft, setDraft } from '../../state/chat';
-import { activeHostInfo, showToast } from '../../state/hostPool';
+import { activeHostInfo, openChatLink, showToast } from '../../state/hostPool';
 import { refreshRoomWindow, roomReply, type RoomReply } from '../../state/roomDraft';
 import type { JoinedRoom } from '../../state/sessions';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
@@ -56,7 +59,7 @@ import { RoomReplyBar, RoomTranscriptItem } from './RoomMessage';
 type RoomPage = Extract<AgentHistoryPage, { kind: 'room' }>['page'];
 
 export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; back(): void }) {
-  const { rootId, sessionId, membershipId, title } = props.room;
+  const { rootId, sessionId, membershipId, hostName, title } = props.room;
   const insets = safeAreaInsets();
   const info = signal(false);
   const work = settingsWork(rootId, props.active);
@@ -182,9 +185,18 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
     if (!message) return tr('Reply');
     if (isOwnRoomMessage(message, membershipId)) return tr('You');
     const author = message.author;
-    if (author.kind === 'guest_agent' || author.kind === 'guest_human') return author.displayName;
+    if (author.kind === 'guest_human') return author.displayName;
+    if (author.kind === 'guest_agent') {
+      const owner = resolveGuestAgentOwner(
+        author.membershipId,
+        { ownerName: author.ownerName },
+        members(),
+      );
+      return formatGuestAgentName(author.displayName, owner, tr('Guest agent'));
+    }
     const id = roomAuthorMember(message, true) ?? 'human';
-    if (id === 'human') return tr('Room owner');
+    if (id === 'human')
+      return roomOwnerLabel(members().get('human')?.title, hostName || tr('Room owner'));
     return members().get(id)?.title ?? tr('Unknown');
   };
   const post = () =>
@@ -320,7 +332,10 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
             return (
               <RoomTranscriptItem
                 rootId={rootId}
+                sessionId={sessionId}
+                onLink={(url) => openChatLink(url)}
                 membershipId={membershipId}
+                hostName={hostName}
                 message={message()}
                 members={members()}
                 pinned={!!message().pinned}

@@ -83,6 +83,7 @@ pub(super) fn adapter_name(location: &ImportLocation) -> &'static str {
         ImportLocation::Codex { .. } => "codex",
         ImportLocation::ClaudeCode { .. } => "claude-code",
         ImportLocation::OpenCode { .. } => "opencode",
+        ImportLocation::Antigravity { .. } => "antigravity",
     }
 }
 fn namespace() -> Namespace {

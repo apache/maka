@@ -52,6 +52,7 @@ export interface MeasuredReorderTrack {
   readonly axis: ReorderAxis;
   readonly rect: RectBox;
   readonly slots: readonly ReorderSlotBox[];
+  readonly dropRect?: RectBox | null;
 }
 
 export interface ReorderProjection {
@@ -62,6 +63,8 @@ export interface ReorderProjection {
 
 export function pointInRect(point: DragPoint, rect: RectBox, margin = 0): boolean {
   return (
+    rect.width > 0 &&
+    rect.height > 0 &&
     point.pageX >= rect.left - margin &&
     point.pageX <= rect.left + rect.width + margin &&
     point.pageY >= rect.top - margin &&
@@ -94,7 +97,6 @@ export function hitDropTarget<T>(
   let bestPriority = -Infinity;
   let bestArea = Infinity;
   for (const target of targets) {
-    if (target.rect.width <= 0 || target.rect.height <= 0) continue;
     if (!pointInRect(point, target.rect, slop)) continue;
     const priority = target.priority ?? 0;
     const area = target.rect.width * target.rect.height;
@@ -310,11 +312,13 @@ export interface ReorderDragState<Id extends string> {
   readonly indicatorOffset: number;
   readonly hoveredSlotId: string | null;
   readonly insideTrack: boolean;
+  readonly overDropTarget: boolean;
 }
 
 export function createReorderCore<Id extends string>(callbacks: {
   onChange(state: ReorderDragState<Id> | null): void;
   onCommit(id: Id, targetIndex: number): void;
+  onDrop?(id: Id): void;
   alongMargin?: number;
   crossMargin?: number;
 }) {
@@ -330,32 +334,23 @@ export function createReorderCore<Id extends string>(callbacks: {
     measured: MeasuredReorderTrack | null;
   } | null = null;
 
-  const project = (point: DragPoint, track: MeasuredReorderTrack) =>
-    computeReorderProjection(
+  const project = (point: DragPoint, track: MeasuredReorderTrack) => {
+    if (callbacks.onDrop && track.dropRect && pointInRect(point, track.dropRect)) return 'drop';
+    return computeReorderProjection(
       point,
       track,
       callbacks.alongMargin ?? 32,
       callbacks.crossMargin ?? 56,
     );
+  };
 
   const emit = () => {
     if (!active) {
       callbacks.onChange(null);
       return;
     }
-    if (!active.measured) {
-      callbacks.onChange({
-        id: active.id,
-        label: active.label,
-        point: active.point,
-        targetIndex: active.initialIndex,
-        indicatorOffset: 0,
-        hoveredSlotId: null,
-        insideTrack: false,
-      });
-      return;
-    }
-    const p = project(active.point, active.measured);
+    const projection = active.measured && project(active.point, active.measured);
+    const p = projection === 'drop' ? null : projection;
     callbacks.onChange({
       id: active.id,
       label: active.label,
@@ -364,6 +359,7 @@ export function createReorderCore<Id extends string>(callbacks: {
       indicatorOffset: p ? p.indicatorOffset : 0,
       hoveredSlotId: p ? p.hoveredSlotId : null,
       insideTrack: p !== null,
+      overDropTarget: projection === 'drop',
     });
   };
 
@@ -374,7 +370,8 @@ export function createReorderCore<Id extends string>(callbacks: {
     callbacks.onChange(null);
     if (!measured.slots.length) return;
     const p = project(point, measured);
-    if (p) callbacks.onCommit(id, p.targetIndex);
+    if (p === 'drop') callbacks.onDrop?.(id);
+    else if (p) callbacks.onCommit(id, p.targetIndex);
   };
 
   const acceptMeasure = (

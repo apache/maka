@@ -1091,6 +1091,9 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn mounted_view_style(&self, key: Key) -> Box<ViewStyle> {
         let node = &self.nodes[key as usize];
         let mut style = node.mounted_view_style();
+        if self.class_env.reduce_motion {
+            crate::transition::reduce_motion(&mut style);
+        }
         if !node.is_overlay()
             && node
                 .layout
@@ -1721,14 +1724,23 @@ impl<M: TextEngine> Core<M> {
         if changed == 0 {
             return;
         }
-        let keys: Vec<Key> = self
+        let keys: Vec<_> = self
             .nodes
             .iter()
-            .filter(|(_, n)| n.classes.as_ref().is_some_and(|c| c.deps() & changed != 0))
-            .map(|(k, _)| k as Key)
+            .filter_map(|(k, n)| {
+                let classes = n.classes.as_ref().is_some_and(|c| c.deps() & changed != 0);
+                let motion = changed & deps::MOTION != 0
+                    && (n.view_style.transition.is_some() || n.view_style.animation.is_some());
+                (classes || motion).then_some((k as Key, classes, motion))
+            })
             .collect();
-        for key in keys {
-            self.restyle(key);
+        for (key, classes, motion) in keys {
+            if classes {
+                self.restyle(key);
+            }
+            if motion {
+                self.mark(key, dirty::VIEW);
+            }
         }
     }
 

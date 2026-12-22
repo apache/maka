@@ -284,7 +284,14 @@ impl Mounter {
             }
             MountItem::ViewStyle { id, style } => {
                 let Some(view) = self.get(*id) else { return };
-                let was_draw_extra = view.uses_draw_extra();
+                let allocation_extra = || {
+                    if view.uses_draw_extra() {
+                        None
+                    } else {
+                        view.state().live.as_ref().and_then(|live| live.extra())
+                    }
+                };
+                let old_extra = allocation_extra();
                 let old = std::mem::replace(&mut view.state_mut().style, style.clone());
                 crate::input::style_changed(view);
                 crate::transition::style_changed(surface, view, &old);
@@ -294,7 +301,7 @@ impl Mounter {
                 // Only a transform places the view anew (`size_allocate`);
                 // any other style (a hover background) only redraws it, so
                 // its siblings are not allocated again on every change.
-                let placed = was_draw_extra != view.uses_draw_extra() || {
+                let placed = old_extra != allocation_extra() || {
                     let s = &view.state().style;
                     s.transform != old.transform || s.transform_origin != old.transform_origin
                 };

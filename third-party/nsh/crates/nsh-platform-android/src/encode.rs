@@ -1451,28 +1451,21 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
     });
     // The duration a spring takes to settle; then the curve: 0 a cubic
     // Bézier's control points, 1 a spring's stiffness, damping and mass.
-    match s.transition.filter(|t| t.run_ms() > 0.0) {
-        Some(t) => {
-            e.int(t.properties.0 as i32);
-            e.float(t.run_ms());
-            e.float(t.delay);
-            let (curve, values) = match t.spring {
-                Some(spring) => (1, [spring.stiffness, spring.damping, spring.mass, 0.0]),
-                None => (0, t.easing),
-            };
-            e.int(curve);
-            for v in values {
-                e.float(v);
-            }
-        }
-        None => {
-            e.int(0);
-            e.float(0.0);
-            e.float(0.0);
-            e.int(0);
-            for _ in 0..4 {
-                e.float(0.0);
-            }
+    let tracks = s
+        .transitions()
+        .filter(|t| t.properties.0 != 0 && t.run_ms() + t.delay > 0.0);
+    e.int(tracks.clone().count() as i32);
+    for t in tracks {
+        e.int(t.properties.0 as i32);
+        e.float(t.run_ms());
+        e.float(t.delay);
+        let (curve, values) = match t.spring {
+            Some(spring) => (1, [spring.stiffness, spring.damping, spring.mass, 0.0]),
+            None => (0, t.easing),
+        };
+        e.int(curve);
+        for v in values {
+            e.float(v);
         }
     }
     match s.animation {

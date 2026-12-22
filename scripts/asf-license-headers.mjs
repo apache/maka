@@ -115,6 +115,7 @@ const coveredExtensions = new Map([
   ['.css', ['block']],
   ['.ftl', ['hash']],
   ['.html', ['html']],
+  ['.java', ['block']],
   ['.js', ['block']],
   ['.jsonc', ['slash']],
   ['.md', ['html']],
@@ -260,7 +261,9 @@ export const exclusionRules = [
     id: 'generated-files',
     justification:
       'Mechanically derived from a generator in this repository. A hand-written header would be reverted by the next regeneration; the generators themselves carry the header.',
-    matches: isOneOf('Cargo.lock', 'third-party/termina/Cargo.lock'),
+    matches: (path) =>
+      isOneOf('Cargo.lock', 'third-party/termina/Cargo.lock')(path) ||
+      isUnder('products/maka/workbench/.nsh/types', '.d.ts')(path),
   },
   {
     id: 'verbatim-runtime-payloads',

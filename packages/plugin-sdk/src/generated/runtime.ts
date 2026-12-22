@@ -1859,6 +1859,7 @@ export type UsageToolStatus = 'success' | 'error' | 'unknown';
  * Breakdown selected for a bounded summary page.
  */
 export type UsageGroup = 'byProvider' | 'byModel' | 'byTool';
+export type UsageToolScope = 'all' | 'provider' | 'cell' | 'external';
 export type SettingsPricingResult =
   | {
       kind: 'updated';
@@ -2796,6 +2797,14 @@ export type AgentSessionListScope =
   | {
       kind: 'grouped';
     };
+export type SpaceId = string;
+export type PackageRef2 = string;
+export type AuthorityPlacement =
+  | ('home' | 'peer')
+  | {
+      delegated: ProviderRef;
+    };
+export type ProviderRef = string;
 /**
  * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
  */
@@ -2839,6 +2848,13 @@ export type AgentGoalChange =
       tokenBudget?: number | null;
       start: boolean;
       approval: AgentGoalApproval;
+    }
+  | {
+      kind: 'edit';
+      sessionId: string;
+      goalId: string;
+      revision: number;
+      objective: string;
     }
   | {
       kind: 'control';
@@ -3615,6 +3631,10 @@ export type AgentImportLocation =
       kind: 'open_code';
       path: string;
       database: string;
+    }
+  | {
+      kind: 'antigravity';
+      path: string;
     };
 export type AgentImportRecordKind = 'user' | 'assistant' | 'tool_call' | 'tool_result' | 'note';
 export type AgentImportChange =
@@ -5042,6 +5062,7 @@ export type AgentRoomAuthor =
       kind: 'guest_agent';
       membershipId: string;
       displayName: string;
+      ownerName?: string | null;
     };
 export type AgentDeliveryPage =
   | {
@@ -5601,6 +5622,10 @@ export type AgentAttachmentImageSource =
       kind: 'room';
       messageId: string;
       attachmentIndex: number;
+    }
+  | {
+      kind: 'room_avatar';
+      avatarId: string;
     }
   | {
       kind: 'uploaded';
@@ -7375,6 +7400,7 @@ export interface SettingsUsagePage {
 }
 export interface UsageModelAttempt {
   requestId: string;
+  admissionSequence: number;
   origin: UsageOrigin;
   sessionId?: string | null;
   binding?: ModelBinding | null;
@@ -7532,11 +7558,13 @@ export interface UsageToolSummary {
 }
 export interface UsageGroupCursor {
   group: UsageGroup;
+  toolScope?: UsageToolScope;
   key?: string | null;
 }
 export interface SettingsUsageSummaryRead {
   range: SettingsUsageRange;
   group: UsageGroup;
+  toolScope?: UsageToolScope;
   cursor: UsageGroupCursor | null;
 }
 export interface PricingUpdate {
@@ -8311,10 +8339,8 @@ export interface AgentCreate {
    * Immutable memory privacy boundary; descendants inherit it.
    */
   incognito?: boolean;
-  /**
-   * Rooms receive messages without running a model. Their mentions address Agent sessions.
-   */
   kind?: AgentSessionKind;
+  layout?: RoomLayout | null;
   /**
    * Apply a file-driven Agent Role by slug at creation.
    */
@@ -8346,6 +8372,26 @@ export interface AgentCreate {
   title: string;
   labels: string[];
   workspace: AgentWorkspaceSelection;
+}
+export interface RoomLayout {
+  primary: SpaceId;
+  spaces: SpaceBinding[];
+  bindings: ServiceBinding[];
+  [k: string]: unknown | undefined;
+}
+export interface SpaceBinding {
+  id: SpaceId;
+  package: PackageRef2;
+  entry: string;
+  config: unknown;
+  authority: AuthorityPlacement;
+  [k: string]: unknown | undefined;
+}
+export interface ServiceBinding {
+  consumer: SpaceId;
+  service: string;
+  provider: SpaceId;
+  [k: string]: unknown | undefined;
 }
 export interface AgentGoalRead {
   sessionId: string;
@@ -9848,10 +9894,17 @@ export interface HistoryFoldedWork {
   messages: number;
   imageCount: number;
   images: HistoryWorkImage[];
+  slept?: boolean;
+  reportedWorker?: string | null;
+  reportedAttachments?: HistoryReportedAttachment[];
 }
 export interface HistoryWorkImage {
   position: HistoryRowAddress;
   image?: number | null;
+}
+export interface HistoryReportedAttachment {
+  attachmentId: string;
+  sessionId: string;
 }
 export interface HistoryWorkGroup {
   end: Cursor;
@@ -9882,6 +9935,9 @@ export interface HistoryWorkGroup {
   messages: number;
   imageCount: number;
   images: HistoryWorkImage[];
+  slept?: boolean;
+  reportedWorker?: string | null;
+  reportedAttachments?: HistoryReportedAttachment[];
 }
 export interface HistoryToolCall {
   /**
@@ -9980,6 +10036,7 @@ export interface AgentRoomMember {
   rootName?: string | null;
   sessionId: string;
   title: string;
+  ownerName?: string | null;
   roleName?: string | null;
   roleSlug?: string | null;
   workspacePath: string;
@@ -9988,6 +10045,7 @@ export interface AgentRoomMember {
   archived?: boolean;
   unavailable?: boolean;
   addedAt?: number | null;
+  avatarId?: string | null;
 }
 export interface AgentHistorySearch {
   sessionId: string;

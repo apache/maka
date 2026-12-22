@@ -117,6 +117,11 @@ static MIGRATIONS: &[Migration] = &[
         "computer risk",
         include_str!("../migrations/0015_computer_risk.sql"),
     ),
+    Migration::sql(
+        16,
+        "cross-server model shares",
+        include_str!("../migrations/0016_model_shares.sql"),
+    ),
 ];
 
 pub(crate) fn unsigned(value: i64) -> Result<u64> {

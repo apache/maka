@@ -727,31 +727,33 @@ export function Terminal(props: {
         />
       </If>
 
-      <If when={confirmation() && model.canStop()}>
-        <ModalDialog size="alert" onCancel={() => confirmation.set(false)}>
-          <DialogHeader
-            title={tr('Stop this agent command?')}
-            detail={`${result().cmd}\n${tr('The agent sees it as stopped and may start it again.')}`}
+      <ModalDialog
+        open={confirmation() && model.canStop()}
+        size="alert"
+        onCancel={() => confirmation.set(false)}
+      >
+        <DialogHeader
+          title={tr('Stop this agent command?')}
+          detail={`${result().cmd}\n${tr('The agent sees it as stopped and may start it again.')}`}
+        />
+        <DialogFooter>
+          <SettingsButton
+            label={tr('Cancel')}
+            tone="quiet"
+            autoFocus
+            onPress={() => confirmation.set(false)}
           />
-          <DialogFooter>
-            <SettingsButton
-              label={tr('Cancel')}
-              tone="quiet"
-              autoFocus
-              onPress={() => confirmation.set(false)}
-            />
-            <SettingsButton
-              label={tr('Stop process')}
-              accessibilityLabel={tr('Confirm stop terminal process')}
-              tone="danger"
-              onPress={() => {
-                confirmation.set(false);
-                void model.stop();
-              }}
-            />
-          </DialogFooter>
-        </ModalDialog>
-      </If>
+          <SettingsButton
+            label={tr('Stop process')}
+            accessibilityLabel={tr('Confirm stop terminal process')}
+            tone="danger"
+            onPress={() => {
+              confirmation.set(false);
+              void model.stop();
+            }}
+          />
+        </DialogFooter>
+      </ModalDialog>
     </View>
   );
 }

@@ -31,7 +31,10 @@ mod model;
 mod model_time;
 mod owner;
 mod remote_inference;
-pub use owner::joined_rooms::{Publication, RoomJoinSource, RoomNetwork, RoomReceiver};
+pub mod seat;
+pub use owner::joined_rooms::{
+    Publication, RoomJoinSource, RoomNetwork, RoomReceiver, WakeOutcome,
+};
 pub use owner::role_model_availability;
 mod service;
 mod source_path;
@@ -78,6 +81,7 @@ pub fn provide_with_pricing(
 #[derive(Clone, Default)]
 pub struct Resources {
     pub rooms: Option<Arc<dyn RoomNetwork>>,
+    pub model_share_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
     pub configuration_root: Option<Arc<maka_event_log::root::RootOwner>>,
     /// Host-owned directories that managed tools must never read or write.
     pub private_paths: Vec<std::path::PathBuf>,

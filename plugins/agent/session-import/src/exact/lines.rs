@@ -17,10 +17,10 @@
  * under the License.
  */
 
-use crate::{Error, Fingerprint};
-use maka_capabilities::filesystem::{PinnedFile, PinnedReader, ReadRange};
+use crate::{Error, Fingerprint, jsonl};
+use maka_capabilities::filesystem::{PinnedFile, PinnedReader};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 pub(crate) struct Row {
@@ -34,11 +34,17 @@ pub(crate) struct Rows {
 }
 impl Rows {
     pub fn new(file: &PinnedFile) -> Self {
+        Self::open(file, false)
+    }
+    pub fn new_zstd(file: &PinnedFile) -> Self {
+        Self::open(file, true)
+    }
+    fn open(file: &PinnedFile, allow_zstd: bool) -> Self {
         let (sender, receiver) = mpsc::channel(2);
         let file = file.clone();
         let length = file.info().length;
         let task = tokio::spawn(async move {
-            file.with_reader(move |reader| Ok(scan(reader, length, sender)))
+            file.with_reader(move |reader| Ok(scan(reader, length, allow_zstd, sender)))
                 .await?
         });
         Self { receiver, task }
@@ -54,30 +60,21 @@ impl Rows {
 fn scan(
     reader: &mut PinnedReader<'_>,
     length: u64,
+    allow_zstd: bool,
     sender: mpsc::Sender<Row>,
 ) -> Result<Fingerprint, Error> {
-    let mut digest = Sha256::new();
     let mut pending = Vec::new();
-    let mut offset = 0;
     let mut number = 0;
-    loop {
-        let page = reader.read(ReadRange {
-            offset,
-            limit: 64 * 1024,
-        })?;
-        digest.update(&page.bytes);
-        for segment in page.bytes.split_inclusive(|byte| *byte == b'\n') {
+    let digest = jsonl::stream_chunks(reader, allow_zstd, |bytes| {
+        for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
             pending.extend_from_slice(segment);
             if segment.last() == Some(&b'\n') {
                 number += 1;
                 emit(std::mem::take(&mut pending), number, false, &sender)?;
             }
         }
-        match page.next_offset {
-            Some(next) => offset = next,
-            None => break,
-        }
-    }
+        Ok(())
+    })?;
     let incomplete_tail = if pending.is_empty() {
         false
     } else {

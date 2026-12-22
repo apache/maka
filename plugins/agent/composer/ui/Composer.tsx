@@ -293,7 +293,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       historyCursor.set(null);
     }
   });
-  const stepHistory = (direction: -1 | 1) => {
+  const historyEditor = () => {
     const owner = props.session();
     const current = predictionEditor();
     if (
@@ -308,35 +308,37 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       listening()
     )
       return;
+    return { owner, node: current.node };
+  };
+  if (platform.os !== 'web')
+    effect(() => {
+      const current = historyEditor();
+      if (current?.owner.promptHistory?.().length)
+        return current.node.bindKey('ctrl+r', () => completion.openHistory(current.owner));
+    });
+  const stepHistory = (direction: -1 | 1) => {
+    const owner = historyEditor()?.owner;
+    if (!owner) return;
     const entries = owner.promptHistory?.() ?? [];
-    const next = stepPromptHistory(entries, historyCursor(), owner.draft(), direction);
+    const recovered = direction === -1 ? completion.clearedDraft(owner) : null;
+    const next =
+      recovered === null
+        ? stepPromptHistory(entries, historyCursor(), owner.draft(), direction)
+        : { text: recovered, cursor: null };
     if (!next) return;
     completion.suppress(owner, next.text);
     owner.changeDraft(next.text);
     historyCursor.set(next.cursor);
   };
   effect(() => {
-    const owner = props.session();
-    const current = predictionEditor();
-    if (
-      !owner ||
-      current?.owner !== owner ||
-      !props.active() ||
-      props.blocked?.() ||
-      !owner.editable() ||
-      hasOpenModalSurface() ||
-      completion.composing() ||
-      completion.opened() !== null ||
-      listening()
-    )
-      return;
+    const current = historyEditor();
+    if (!current) return;
+    const owner = current.owner;
     const entries = owner.promptHistory?.() ?? [];
-    const dirs = promptHistoryDirections(
-      entries,
-      historyCursor(),
-      owner.draft(),
-      editorSelection(),
-    );
+    const dirs =
+      completion.clearedDraft(owner) !== null
+        ? { up: true, down: false }
+        : promptHistoryDirections(entries, historyCursor(), owner.draft(), editorSelection());
     const unbind: (() => void)[] = [];
     if (dirs.up) unbind.push(current.node.bindKey('up', () => stepHistory(-1), { repeat: true }));
     if (dirs.down)

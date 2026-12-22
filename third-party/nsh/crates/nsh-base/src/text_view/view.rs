@@ -814,7 +814,13 @@ pub struct TextViewCodeActionEvent {
 pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElement {
     let plugins = use_context::<MarkdownPlugins>().unwrap_or_default();
     let stream = super::stream::StreamController::new(props.markdown, props.stream_reveal);
-    let parsed = super::parse::document(props, stream.markdown, plugins.clone(), cx);
+    let parsed = super::parse::document(
+        props,
+        stream.markdown,
+        stream.has_backlog,
+        plugins.clone(),
+        cx,
+    );
     let source_document = parsed.document;
     let was_announced = std::cell::Cell::new(false);
     effect({
@@ -1970,7 +1976,7 @@ impl Cx {
                 return dynamic(move || {
                     let mut current = cx.refresh();
                     if !is_terminal()
-                        && cx.props.options.get().streaming
+                        && (cx.props.options.get().streaming || cx.stream.has_backlog.get())
                         && current.render_table_actions.is_none()
                         && let Some((columns, align)) = table_shape.get()
                     {
@@ -2003,8 +2009,11 @@ impl Cx {
                 let cx = self.clone();
                 let props = cx.props;
                 let typed_empty = cx.typed.is_empty();
+                let stream_backlog = cx.stream.has_backlog;
                 let list_shape = computed(move || {
-                    if is_terminal() || !props.options.with(|o| o.streaming) {
+                    if is_terminal()
+                        || !(props.options.with(|o| o.streaming) || stream_backlog.get())
+                    {
                         return None;
                     }
                     block.with(|b| match b {
@@ -2020,7 +2029,7 @@ impl Cx {
                     })
                 });
                 let should_defer = computed(move || {
-                    !props.options.get().streaming
+                    !(props.options.get().streaming || stream_backlog.get())
                         && !is_terminal()
                         && props.streaming_caret.get().is_none()
                         && typed_empty
@@ -2423,7 +2432,7 @@ impl Cx {
 
     fn list_static_item(
         &self,
-        (ordered, start, loose): (bool, u32, bool),
+        (ordered, start, loose, indent): (bool, u32, bool, ListIndent),
         item: &ListItem,
         i: usize,
         total: usize,
@@ -2516,7 +2525,10 @@ impl Cx {
             if task {
                 v.gap(px(8.0)).ps(px(1.5))
             } else {
-                v.ps(px(LIST_INDENT))
+                match indent {
+                    ListIndent::Static(indent) => v.ps(px(indent)),
+                    ListIndent::Reactive(indent) => v.ps(move || px(indent.get())),
+                }
             }
         });
         self.part(row, Part::ListItem)
@@ -2526,7 +2538,7 @@ impl Cx {
 
     fn list_static_rows(
         &self,
-        shape: (bool, u32, bool),
+        (ordered, start, loose): (bool, u32, bool),
         items: &[ListItem],
         key: &str,
         tail: bool,
@@ -2534,10 +2546,11 @@ impl Cx {
     ) -> Vec<View> {
         let total = items.len();
         let depth = self.list_depth.get();
+        let indent = ListIndent::Static(list_indent(ordered, start, total));
         range
             .map(|i| {
                 self.list_static_item(
-                    shape,
+                    (ordered, start, loose, indent),
                     &items[i],
                     i,
                     total,
@@ -2609,6 +2622,17 @@ impl Cx {
                 })
             }
         });
+        let indent = computed(move || {
+            block.with(|b| match b {
+                Block::List {
+                    ordered,
+                    start,
+                    items,
+                    ..
+                } => list_indent(*ordered, *start, items.len()),
+                _ => LIST_INDENT,
+            })
+        });
         let key = key.to_owned();
         let depth = self.list_depth.get();
         let cx = self.clone();
@@ -2640,7 +2664,7 @@ impl Cx {
                             item_cx.caret_placed.set(false);
                         }
                         let el = item_cx.list_static_item(
-                            shape,
+                            (shape.0, shape.1, shape.2, ListIndent::Reactive(indent)),
                             &r.item,
                             r.index,
                             r.index + 1,
@@ -2783,7 +2807,7 @@ impl Cx {
                     view()
                         .flex_col()
                         .gap(px(ITEM_GAP))
-                        .ps(px(LIST_INDENT))
+                        .ps(px(list_indent(ordered, start, items.len())))
                         .children(rows)
                         .child(probe)
                         .into_element(),
@@ -2803,6 +2827,17 @@ impl Cx {
             _ => unreachable!(),
         });
         let ordered = matches!(block.get_untracked(), Block::List { ordered: true, .. });
+        let indent = computed(move || {
+            block.with(|b| match b {
+                Block::List {
+                    ordered,
+                    start,
+                    items,
+                    ..
+                } => list_indent(*ordered, *start, items.len()),
+                _ => LIST_INDENT,
+            })
+        });
         let kind = if ordered {
             Part::OrderedList
         } else {
@@ -2885,7 +2920,7 @@ impl Cx {
                         } else if task {
                             v.gap(px(8.0)).ps(px(1.5))
                         } else {
-                            v.ps(px(LIST_INDENT))
+                            v.ps(move || px(indent.get()))
                         }
                     });
                     cx.part(row, Part::ListItem)
@@ -2963,7 +2998,8 @@ impl Cx {
                 self.parts(marker, &parts).into_element()
             }
             None if terminal => {
-                let digits = (start as usize + total.saturating_sub(1)).to_string().len();
+                let digits =
+                    decimal_digits((start as usize).saturating_add(total.saturating_sub(1)));
                 let marker = if ordered {
                     format!("{:>digits$}. ", start as usize + index)
                 } else {
@@ -3032,13 +3068,14 @@ impl Cx {
                 // out of text selection and pointer hit-testing so drags
                 // across the indent or past an item's end never capture
                 // the marker.
+                let marker_box = MARKER_BOX.max(list_indent(ordered, start, index + 1));
                 let marker = self
                     .chrome(text(marker))
                     .absolute()
                     .top(px(0.0))
                     .end(relative(1.0))
-                    .w(px(MARKER_BOX))
-                    .pe(px(6.0))
+                    .w(px(marker_box))
+                    .pe(px(MARKER_GAP))
                     .text_end()
                     .pointer_events(PointerEvents::None)
                     .text_color(move || theme().muted_foreground);
@@ -3374,9 +3411,11 @@ impl Cx {
                 },
             ));
         let app_highlighter = self.highlighter.is_some();
+        let stream_backlog = self.stream.has_backlog;
         let streamed_code = computed(move || {
-            let built_in =
-                !is_terminal() && !app_highlighter && props.options.with(|o| o.streaming);
+            let built_in = !is_terminal()
+                && !app_highlighter
+                && (props.options.with(|o| o.streaming) || stream_backlog.get());
             if !built_in {
                 return None;
             }
@@ -4541,7 +4580,7 @@ impl Cx {
             };
             let wrapper = match flow {
                 ImageFlow::Block(width) => wrapper.w(move || width.get()),
-                ImageFlow::Inline(_) => wrapper,
+                ImageFlow::Inline(_) => wrapper.max_w(relative(1.0)),
             };
             return wrapper
                 .on_press(press)
@@ -5204,10 +5243,36 @@ const BLOCK_GAP: f32 = BODY_SIZE * 0.75;
 const ITEM_GAP: f32 = BODY_SIZE * 0.25;
 /// The indent of list items, their markers in it (1.4em).
 const LIST_INDENT: f32 = BODY_SIZE * 1.4;
-/// The width of the box a list marker is right-aligned in, before the
-/// content (its overflow reaches left of the indent, as numbers past 9 do
-/// in a browser).
+// Extra leading indent per digit past single-digit ordered markers so wide
+// numbers stay inside x >= 0 when parent-viewport virtualization clips cells.
+const ORDERED_DIGIT_STEP: f32 = BODY_SIZE * 0.7;
+const MARKER_GAP: f32 = 6.0;
+/// Minimum width of the box a list marker is right-aligned in before content.
 const MARKER_BOX: f32 = BODY_SIZE * 3.0;
+
+#[derive(Clone, Copy)]
+enum ListIndent {
+    Static(f32),
+    Reactive(Memo<f32>),
+}
+
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn list_indent(ordered: bool, start: u32, total: usize) -> f32 {
+    if !ordered {
+        return LIST_INDENT;
+    }
+    let last = (start as usize).saturating_add(total.saturating_sub(1));
+    let extra = decimal_digits(last).saturating_sub(1);
+    LIST_INDENT + extra as f32 * ORDERED_DIGIT_STEP
+}
 /// The size of a task item's box.
 const TASK_BOX: f32 = 15.0;
 /// The size of an alert's icon.
@@ -6135,5 +6200,139 @@ mod tests {
         app.wait_for("label:Wrap code").unwrap();
         assert!(app.screen().selected("label:Wrap code").unwrap());
         assert!(!app.screen().shows("disclosed child"));
+    }
+
+    #[component]
+    fn StreamingFinishPreservesSource() -> impl IntoElement {
+        let streaming = signal(true);
+        let first = signal(None::<TextViewLinkTarget>);
+        let status = signal(String::from("ready"));
+        view()
+            .flex_col()
+            .child(
+                view()
+                    .test_id("finish")
+                    .h(px(30.0))
+                    .on_press(move || streaming.set(false)),
+            )
+            .child(view().test_id("check-old").h(px(30.0)).on_press(move || {
+                status.set(format!(
+                    "old {}",
+                    first
+                        .get_untracked()
+                        .is_some_and(|target| target.focus_native())
+                ))
+            }))
+            .child(text(move || status.get()))
+            .child(
+                text_view()
+                    .source_id("stream-msg")
+                    .markdown(
+                        "[keep](file.txt)
+
+<details><summary>Toggle</summary>
+
+inner
+
+</details>
+
+Middle
+
+42",
+                    )
+                    .options(move || MarkdownOptions {
+                        streaming: streaming.get(),
+                        ..MarkdownOptions::default()
+                    })
+                    .on_link_press(move |event: &TextViewLinkPressEvent| {
+                        let target = event.target.clone().expect("original Link capability");
+                        first.set(Some(target.clone()));
+                        status.set(format!("captured {}", target.focus_native()));
+                    }),
+            )
+    }
+
+    #[test]
+    fn streaming_finish_reveals_held_digits_without_replacing_source() {
+        use nsh_core::{Size, element::Root};
+        use nsh_testing::Headless;
+        let mut app = Headless::start(nsh_engine::EngineConfig {
+            viewport: Size::new(px(500.0), px(400.0)),
+            ..nsh_engine::EngineConfig::new(Root::of::<StreamingFinishPreservesSource>())
+        })
+        .unwrap();
+        app.wait_for("text:keep").unwrap();
+        assert!(!app.screen().shows("42"));
+        app.press("text:Toggle").unwrap();
+        app.wait_for("text:inner").unwrap();
+        app.press("text:keep").unwrap();
+        app.wait_for("captured true").unwrap();
+
+        app.press("id:finish").unwrap();
+        app.wait_for("text:42").unwrap();
+        assert!(app.screen().shows("inner"));
+        app.press("id:check-old").unwrap();
+        app.wait_for("old true").unwrap();
+    }
+
+    #[component]
+    fn StreamingDrainRepairsUntilDrained() -> impl IntoElement {
+        let streaming = signal(true);
+        let markdown = signal(SharedString::from("**Ready** "));
+        view()
+            .flex_col()
+            .child(
+                view()
+                    .test_id("append-and-finish")
+                    .h(px(30.0))
+                    .on_press(move || {
+                        markdown.set(
+                            "**Ready** **strongly emphasized phrase that drains across multiple frames**\n\n7"
+                                .into(),
+                        );
+                        streaming.set(false);
+                    }),
+            )
+            .child(
+                text_view()
+                    .source_id("drain-msg")
+                    .markdown(move || Some(markdown.get()))
+                    .options(move || MarkdownOptions {
+                        streaming: streaming.get(),
+                        ..MarkdownOptions::default()
+                    })
+                    .stream_reveal(move || {
+                        Some(crate::StreamReveal {
+                            active: streaming.get(),
+                            speed: 40.0,
+                            ..crate::StreamReveal::default()
+                        })
+                    }),
+            )
+    }
+
+    #[test]
+    fn stream_reveal_keeps_streaming_repair_until_backlog_drains() {
+        use nsh_core::{Size, element::Root};
+        use nsh_testing::Headless;
+        let mut config = nsh_engine::EngineConfig {
+            viewport: Size::new(px(500.0), px(400.0)),
+            ..nsh_engine::EngineConfig::new(Root::of::<StreamingDrainRepairsUntilDrained>())
+        };
+        config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+        let mut app = Headless::start(config).unwrap();
+        app.pause_clock().unwrap();
+        app.wait_for("text:Ready").unwrap();
+
+        app.press("id:append-and-finish").unwrap();
+        for _ in 0..15 {
+            app.run_for(std::time::Duration::from_millis(50)).unwrap();
+            let texts = app.screen().texts();
+            assert!(
+                texts.iter().all(|t| !t.contains("**")),
+                "streaming repair must stay active while backlog drains, got: {texts:?}"
+            );
+        }
+        app.wait_for("text:7").unwrap();
     }
 }

@@ -23,6 +23,7 @@ import type {
   AgentFileCandidates,
   AgentQueue,
   AgentExecution,
+  AgentGoalDetail,
   AgentGoalView,
   GoalControl,
   RunId,
@@ -199,6 +200,7 @@ export interface ComposerGoal {
   pending(): boolean;
   error(): string;
   create(objective: string, tokenBudget: number | null): Promise<boolean>;
+  edit(expected: AgentGoalDetail, objective: string): Promise<boolean>;
   change(action: GoalControl, budget?: { tokenBudget: number | null }): Promise<boolean>;
 }
 

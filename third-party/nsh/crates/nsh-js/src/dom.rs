@@ -2583,6 +2583,12 @@ fn set_prop(
     if let Ok(Some(Op::SetProp { prop, .. })) = &mut decoded {
         // A `blob:` URL's bytes are in this VM: they go with the source.
         crate::web::blob::resolve_image_source(cx, prop);
+        if tag == Some(Tag::Video)
+            && dom(cx).os() == Os::Ios
+            && let nsh_core::Prop::Native(src @ nsh_core::NativeProp::Src(_)) = prop
+        {
+            crate::web::blob::resolve_video_source(cx, src);
+        }
     }
     // A native component's prop that was an animated value and is not any
     // more is unbound first (its new value is sent, not kept for later).

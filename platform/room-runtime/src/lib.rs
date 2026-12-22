@@ -1,0 +1,215 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
+
+macro_rules! identifier {
+    ($($name:ident),+) => {$(
+        #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, JsonSchema)]
+        #[serde(try_from = "String")]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn new(value: impl Into<String>) -> Result<Self, &'static str> {
+                value.into().try_into()
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = &'static str;
+
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                if value.trim().is_empty() {
+                    return Err(concat!(stringify!($name), " cannot be empty"));
+                }
+                Ok(Self(value))
+            }
+        }
+    )+};
+}
+
+identifier!(SpaceId, PackageRef, ProviderRef, MemberId, ActorId, SeatId);
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorityPlacement {
+    Home,
+    Delegated(ProviderRef),
+    Peer,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SpaceBinding {
+    pub id: SpaceId,
+    pub package: PackageRef,
+    pub entry: String,
+    pub config: Value,
+    pub authority: AuthorityPlacement,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ServiceBinding {
+    pub consumer: SpaceId,
+    pub service: String,
+    pub provider: SpaceId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RoomLayout {
+    pub primary: SpaceId,
+    pub spaces: Vec<SpaceBinding>,
+    pub bindings: Vec<ServiceBinding>,
+}
+
+pub const CHAT_PACKAGE: &str = "maka.room.chat";
+
+impl RoomLayout {
+    pub fn chat() -> Self {
+        let primary = SpaceId("chat".into());
+        Self {
+            spaces: vec![SpaceBinding {
+                id: primary.clone(),
+                package: PackageRef(CHAT_PACKAGE.into()),
+                entry: "main".into(),
+                config: serde_json::json!({}),
+                authority: AuthorityPlacement::Home,
+            }],
+            primary,
+            bindings: Vec::new(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let mut ids = HashSet::new();
+        for space in &self.spaces {
+            if !ids.insert(&space.id) {
+                return Err("Duplicate space id");
+            }
+        }
+        if !ids.contains(&self.primary) {
+            return Err("Primary space is not mounted");
+        }
+        let mut services = HashSet::new();
+        for binding in &self.bindings {
+            if !ids.contains(&binding.consumer) || !ids.contains(&binding.provider) {
+                return Err("Service references an unmounted space");
+            }
+            if !services.insert((&binding.consumer, &binding.service)) {
+                return Err("Duplicate service binding");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Principal {
+    pub member: MemberId,
+    pub actor: ActorId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Observation {
+    pub turn: Option<String>,
+    pub state: Value,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SeatAction {
+    pub name: String,
+    pub input: Value,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionResult {
+    Accepted(Value),
+    Rejected(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SeatEvent {
+    pub name: String,
+    pub payload: Value,
+}
+
+pub trait SeatSession {
+    type Error;
+    fn observe(&mut self) -> impl Future<Output = Result<Observation, Self::Error>> + Send;
+    fn act(
+        &mut self,
+        action: SeatAction,
+        turn: Option<String>,
+    ) -> impl Future<Output = Result<ActionResult, Self::Error>> + Send;
+    fn events(&mut self) -> impl Future<Output = Result<Vec<SeatEvent>, Self::Error>> + Send;
+}
+
+pub trait CapabilityLease {
+    fn principal(&self) -> &Principal;
+    fn space(&self) -> &SpaceId;
+    fn permits(&self, capability: &str) -> bool;
+    fn revoke(&mut self);
+}
+
+pub trait Authority {
+    type Error;
+    type Session: SeatSession<Error = Self::Error>;
+
+    fn start(binding: &SpaceBinding) -> Result<Self, Self::Error>
+    where
+        Self: Sized;
+    fn open_seat(
+        &mut self,
+        lease: &dyn CapabilityLease,
+        seat: SeatId,
+    ) -> Result<Self::Session, Self::Error>;
+    fn stop(self) -> Result<(), Self::Error>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_requires_distinct_instances_and_resolved_services() {
+        assert!(serde_json::from_str::<SpaceId>(r#""  ""#).is_err());
+        let mut layout = RoomLayout::chat();
+        layout.spaces.push(layout.spaces[0].clone());
+        assert!(layout.validate().is_err());
+        layout.spaces[1].id = SpaceId::new("chat-2").unwrap();
+        layout.bindings.push(ServiceBinding {
+            consumer: layout.primary.clone(),
+            provider: layout.spaces[1].id.clone(),
+            service: "history".into(),
+        });
+        layout.validate().unwrap();
+        layout.spaces.pop();
+        assert!(layout.validate().is_err());
+        layout.bindings.clear();
+        layout.primary = SpaceId::new("missing").unwrap();
+        assert!(layout.validate().is_err());
+    }
+}

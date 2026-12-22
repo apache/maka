@@ -26,17 +26,41 @@ use maka_agent_api::contract::{
     InviteMode, RoomInviteCreated, RoomInvitePreview, RoomJoined, RoomLink, RoomLinkKind,
     RoomWatermark,
 };
-use maka_agent_native::RoomJoinSource;
-use maka_agent_state::room::guest::{
-    ActiveMembership, BeginJoin, Change, Completion, Deny, Home, Joined, JoinedRoom, JoinedState,
-    Resume, Settle, Update, room_uri,
+use maka_agent_native::{RoomJoinSource, WakeOutcome};
+use maka_agent_state::room::{
+    guest::{
+        ActiveMembership, BeginJoin, BindableAgent, Change, Completion, Deny, Home, Joined,
+        JoinedRoom, JoinedState, LeavingMembership, Resume, Settle, UnsettledWakeSessions, Update,
+        room_uri,
+    },
+    invite::validate_display_name,
 };
-use maka_remote_pairing::DeviceIdentity;
+use maka_remote_pairing::{DeviceIdentity, DevicePublicKey};
 use std::result::Result as StdResult;
-use std::sync::{OnceLock, RwLock, Weak};
+use std::sync::{
+    OnceLock, RwLock, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{collections::HashMap, path::PathBuf, sync::Mutex, time::Duration};
 use tokio::sync::OnceCell;
 use tokio_util::task::AbortOnDropHandle;
+
+const NEUTRAL_RECOVERY_AGENT_TITLE: &str = "Agent";
+
+fn classify_bindable_agent(result: StdResult<String, maka_event_log::StoreError>) -> Result<bool> {
+    match result {
+        Ok(_) => Ok(true),
+        Err(maka_event_log::StoreError::SessionNotFound) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn public_recovery_title(home_title: Option<&str>) -> String {
+    home_title
+        .and_then(|title| validate_display_name(title).ok())
+        .unwrap_or(NEUTRAL_RECOVERY_AGENT_TITLE)
+        .to_owned()
+}
 
 fn selected_room_link(conn: &RoomConnection) -> Option<RoomLink> {
     let metrics = room_link_metrics(conn)?;
@@ -188,22 +212,108 @@ async fn pump_room_watch<R, P, F>(
 
 struct Link {
     routes: RoomRoutes,
-    client: OnceCell<(PeerEndpoint, RoomClient)>,
+    local_peer: DevicePublicKey,
+    endpoint: PeerEndpoint,
+    client: RoomClient,
+    in_flight: Arc<tokio::sync::RwLock<()>>,
+    closing: AtomicBool,
+}
+
+enum FollowOutcome {
+    Done,
+    Reconnect,
+}
+
+async fn next_room_event(mut events: Events) -> (Events, Result<RoomMemberEvent>) {
+    let result = events.next().await;
+    (events, result)
+}
+
+type SharedDialOutcome = StdResult<(Arc<Link>, RoomClient), String>;
+
+struct InFlightDial {
+    target: Option<(String, RoomRoutes)>,
+    outcome: tokio::sync::watch::Sender<Option<SharedDialOutcome>>,
+}
+
+struct InFlightDialGuard {
+    dials: Arc<Mutex<HashMap<String, Arc<InFlightDial>>>>,
+    key: String,
+    entry: Arc<InFlightDial>,
+}
+
+impl Drop for InFlightDialGuard {
+    fn drop(&mut self) {
+        let mut dials = self.dials.lock().unwrap();
+        if dials
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.entry))
+        {
+            dials.remove(&self.key);
+        }
+    }
+}
+
+type RoomJoinKey = (String, String, String);
+
+struct RoomJoinGuard {
+    locks: Arc<Mutex<HashMap<RoomJoinKey, Weak<tokio::sync::Mutex<()>>>>>,
+    key: RoomJoinKey,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for RoomJoinGuard {
+    fn drop(&mut self) {
+        // Release the mutex guard (and its strong Arc) before pruning the map entry.
+        drop(self.guard.take());
+        let mut locks = self.locks.lock().unwrap();
+        if locks
+            .get(&self.key)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            locks.remove(&self.key);
+        }
+    }
 }
 
 struct Guest {
     receiver: Arc<RwLock<Option<RoomReceiver>>>,
     host: OnceLock<Weak<Host>>,
+    grants: RoomGrantSource,
     direct: OnceCell<(RoomRoutes, AbortOnDropHandle<Result<()>>)>,
+    direct_listener: OnceLock<Weak<crate::direct_listener::DirectAlpnListener>>,
     stop: tokio_util::sync::CancellationToken,
     data: DataWriter,
     root: PathBuf,
     links: Mutex<HashMap<String, Arc<Link>>>,
+    in_flight_dials: Arc<Mutex<HashMap<String, Arc<InFlightDial>>>>,
+    join_locks: Arc<Mutex<HashMap<RoomJoinKey, Weak<tokio::sync::Mutex<()>>>>>,
+    binding_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    binding_watches: Mutex<HashMap<String, watch::Sender<u64>>>,
+    pending_intents: Mutex<HashMap<String, Option<String>>>,
 }
 
 impl Drop for Guest {
     fn drop(&mut self) {
         self.stop.cancel();
+    }
+}
+
+impl Guest {
+    fn home(&self) -> Result<RoomHome> {
+        let host = self
+            .host
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or("Room Host unavailable")?;
+        let receiver = self.receiver()?;
+        Ok(RoomHome {
+            host,
+            owner: receiver.run_owner()?,
+            data: self.data.clone(),
+            receiver: Some(self.receiver.clone()),
+            grants: self.grants.clone(),
+        })
     }
 }
 
@@ -219,11 +329,18 @@ impl GuestRooms {
             guest: Arc::new(Guest {
                 receiver: Default::default(),
                 host: Default::default(),
+                grants: RoomGrantSource::default(),
                 direct: Default::default(),
+                direct_listener: OnceLock::new(),
                 stop: tokio_util::sync::CancellationToken::new(),
                 data,
                 root,
                 links: Default::default(),
+                in_flight_dials: Default::default(),
+                join_locks: Default::default(),
+                binding_locks: Default::default(),
+                binding_watches: Default::default(),
+                pending_intents: Default::default(),
             }),
             subscriptions: Default::default(),
         }
@@ -236,20 +353,80 @@ impl GuestRooms {
             .expect("Host bound once");
     }
 
+    pub fn set_direct_listener(&self, listener: &Arc<crate::direct_listener::DirectAlpnListener>) {
+        let _ = self.guest.direct_listener.set(Arc::downgrade(listener));
+        let guest_v2 = Arc::downgrade(&self.guest);
+        let guest_v1 = Arc::downgrade(&self.guest);
+        listener.register(maka_remote_transport::ROOM_ALPN_V2, move |conn| {
+            let guest_weak = guest_v2.clone();
+            async move {
+                let Some(guest) = guest_weak.upgrade() else {
+                    conn.close(0u32.into(), b"shutting down");
+                    return Ok(());
+                };
+                guest.home()?.serve(conn).await
+            }
+        });
+        listener.register(maka_remote_transport::ROOM_ALPN, move |conn| {
+            let guest_weak = guest_v1.clone();
+            async move {
+                let Some(guest) = guest_weak.upgrade() else {
+                    conn.close(0u32.into(), b"shutting down");
+                    return Ok(());
+                };
+                guest.home()?.serve(conn).await
+            }
+        });
+    }
+
+    pub fn set_local_relay_secrets(&self, relays: &[Relay]) {
+        self.guest.grants.set_local_relays(relays);
+    }
+
+    pub fn set_server_relays(&self, relays: &[Relay]) {
+        self.guest.grants.set_server_relays(relays);
+    }
+
+    pub fn set_server_room_relays(
+        &self,
+        mapping: Option<(String, Vec<RelayEndpoint>)>,
+        authenticated: bool,
+    ) {
+        self.guest
+            .grants
+            .set_server_room_relays(mapping, authenticated);
+    }
+
+    pub fn builtin_external_room_relays(&self) -> Option<Vec<RelayEndpoint>> {
+        self.guest.grants.builtin_external_room_relays()
+    }
+
+    pub fn map_server_room_relays(&self, routes: &[RelayEndpoint]) -> Vec<RelayEndpoint> {
+        self.guest.grants.map_server_room_relays(routes)
+    }
+
+    pub fn set_joined_server(&self, server: Option<(MakaServerClient, String)>) {
+        self.guest.grants.set_joined_server(server);
+    }
+
+    pub async fn announce_relays_before_stop(
+        &self,
+        local_relays: Option<&[Relay]>,
+        server_relays: Option<&[Relay]>,
+        next_endpoints: Vec<RelayEndpoint>,
+    ) {
+        self.guest
+            .grants
+            .announce_relays_before_stop(local_relays, server_relays, next_endpoints)
+            .await;
+    }
+
+    pub fn grants(&self) -> RoomGrantSource {
+        self.guest.grants.clone()
+    }
+
     pub fn home(&self) -> Result<RoomHome> {
-        let guest = &self.guest;
-        let host = guest
-            .host
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or("Room Host unavailable")?;
-        let receiver = guest.receiver()?;
-        Ok(RoomHome {
-            host,
-            owner: receiver.run_owner()?,
-            data: guest.data.clone(),
-            receiver: Some(guest.receiver.clone()),
-        })
+        self.guest.home()
     }
 
     pub async fn joined(&self, id: &str) -> Result<Option<JoinedRoom>> {
@@ -271,30 +448,49 @@ impl GuestRooms {
                 room: invite.room_id.clone(),
             })
             .await?;
-        let (title, session_id, membership_id) = if let Some((id, title)) = existing {
-            (
-                title,
-                Some(room_uri(&invite.home_root_id, &invite.room_id)),
-                Some(id),
-            )
-        } else {
-            if invite.expires_at_ms <= now_ms() {
-                return Err(maka_remote_pairing::PairingError::Expired.into());
-            }
-            let endpoint =
-                PeerEndpoint::bind_room(&DeviceIdentity::generate()?, &invite.routes).await?;
-            let result = async {
-                let client = RoomClient(
-                    endpoint
-                        .connect_room(&invite.home_peer_id, &invite.routes)
-                        .await?,
-                );
-                client.preview(uri).await
-            }
-            .await;
-            endpoint.close().await;
-            (result?, None, None)
-        };
+        let (title, session_id, membership_id, needs_route_refresh) =
+            if let Some((id, title)) = existing {
+                let needs_refresh = if invite.expires_at_ms <= now_ms() {
+                    false
+                } else if let Some(room) = self.joined(&id).await? {
+                    let current_routes = serde_json::from_str::<RoomRoutes>(&room.routes_json).ok();
+                    let endpoints_differ = current_routes
+                        .as_ref()
+                        .is_none_or(|cur| !cur.same_route_endpoints(&invite.routes));
+                    let missing_grants = invite.routes.has_grants()
+                        && current_routes.as_ref().is_none_or(|cur| !cur.has_grants());
+                    let link_unhealthy = room
+                        .key_file
+                        .as_deref()
+                        .is_none_or(|key| self.guest.live_link(key).is_none());
+                    endpoints_differ || missing_grants || link_unhealthy
+                } else {
+                    false
+                };
+                (
+                    title,
+                    Some(room_uri(&invite.home_root_id, &invite.room_id)),
+                    Some(id),
+                    needs_refresh,
+                )
+            } else {
+                if invite.expires_at_ms <= now_ms() {
+                    return Err(maka_remote_pairing::PairingError::Expired.into());
+                }
+                let endpoint =
+                    PeerEndpoint::bind_room(&DeviceIdentity::generate()?, &invite.routes).await?;
+                let result = async {
+                    let client = RoomClient(
+                        endpoint
+                            .connect_room(&invite.home_peer_id, &invite.routes)
+                            .await?,
+                    );
+                    client.preview(uri).await
+                }
+                .await;
+                endpoint.close().await;
+                (result?, None, None, false)
+            };
         Ok(RoomInvitePreview {
             title,
             host_name: invite.host_name,
@@ -308,6 +504,7 @@ impl GuestRooms {
             expires_at_ms: invite.expires_at_ms,
             membership_id,
             session_id,
+            needs_route_refresh,
         })
     }
 
@@ -317,8 +514,20 @@ impl GuestRooms {
         name: &str,
         local_session_id: Option<String>,
     ) -> Result<String> {
+        self.join_with_agent_name(uri, name, local_session_id, None)
+            .await
+    }
+
+    pub async fn join_with_agent_name(
+        &self,
+        uri: &str,
+        name: &str,
+        local_session_id: Option<String>,
+        agent_display_name: Option<String>,
+    ) -> Result<String> {
         let invite = RoomInvite::parse(uri, now_ms())?;
-        self.join_invite(invite, uri, name, local_session_id).await
+        self.join_invite(invite, uri, name, local_session_id, agent_display_name)
+            .await
     }
 
     async fn join_invite(
@@ -327,12 +536,55 @@ impl GuestRooms {
         uri: &str,
         name: &str,
         local_session_id: Option<String>,
+        agent_display_name: Option<String>,
     ) -> Result<String> {
+        let local_session_id = local_session_id
+            .as_deref()
+            .map(validate_pairing_name)
+            .transpose()?
+            .map(str::to_owned);
+        let custom_agent_title = match agent_display_name.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                if local_session_id.is_none() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Agent display name requires a bound Agent session",
+                    )
+                    .into());
+                }
+                Some(validate_pairing_name(raw)?.to_owned())
+            }
+            _ => None,
+        };
+        let human_display_name = validate_pairing_name(name)?.to_owned();
         let home = Home {
             peer_id: invite.home_peer_id,
             root_id: invite.home_root_id,
         };
-        let join = self
+        // Never persist short-lived RoomInvite grants to SQLite; Redeem returns the
+        // durable peer-bound RoomMember routes persisted on activation.
+        let pending_routes = invite.routes.stripped_grants();
+        let pending_routes_json = serde_json::to_string(&pending_routes)?;
+        let _room_join_guard = self.guest.lock_room_join(&home, &invite.room_id).await;
+        if let Some(leaving_id) = self
+            .guest
+            .data
+            .query(LeavingMembership {
+                home: home.clone(),
+                room: invite.room_id.clone(),
+            })
+            .await?
+        {
+            if let Some(session_id) = local_session_id.as_deref() {
+                self.guest
+                    .data
+                    .query(BindableAgent(session_id.to_owned()))
+                    .await?;
+            }
+            self.supersede_leaving_room(&leaving_id, &home, &invite.routes)
+                .await?;
+        }
+        let mut join = self
             .guest
             .data
             .write(BeginJoin {
@@ -342,28 +594,151 @@ impl GuestRooms {
                 room_title: invite.room_title,
                 home_name: invite.host_name,
                 mode: invite.mode.as_str().into(),
-                routes_json: serde_json::to_string(&invite.routes)?,
-                local_session_id: local_session_id
-                    .as_deref()
-                    .map(validate_pairing_name)
-                    .transpose()?
-                    .map(str::to_owned),
-                human_display_name: validate_pairing_name(name)?.to_owned(),
+                routes_json: pending_routes_json,
+                local_session_id,
+                human_display_name,
                 at: now_ms() as i64,
             })
             .await?;
+        if let (Some(agent), Some(custom_title)) = (&mut join.agent, custom_agent_title) {
+            agent.title = custom_title;
+        }
         let id = if let Some(id) = join.membership_id {
+            let existing = self.joined(&id).await?;
+            let current_routes = existing
+                .as_ref()
+                .and_then(|room| serde_json::from_str::<RoomRoutes>(&room.routes_json).ok());
+            let endpoints_differ = current_routes
+                .as_ref()
+                .is_none_or(|cur| !cur.same_route_endpoints(&invite.routes));
+            let missing_grants = invite.routes.has_grants()
+                && current_routes.as_ref().is_none_or(|cur| !cur.has_grants());
+            let needs_refresh = endpoints_differ
+                || missing_grants
+                || self.guest.live_link(&join.key_file).is_none();
+            if needs_refresh {
+                let _guard = self.guest.lock_exclusive_dial(&join.key_file).await;
+                if endpoints_differ
+                    || missing_grants
+                    || self.guest.live_link(&join.key_file).is_none()
+                {
+                    // If a healthy link to this Home is already open, query authoritative routes
+                    // over it first so a stale invite cannot tear down an active shared link.
+                    let refreshed_from_live = if let Some((link, _inflight)) =
+                        self.guest.live_link_in_flight(&join.key_file).await
+                    {
+                        if link.client.is_v2() {
+                            match link.client.refresh_routes(&id).await {
+                                Ok(routes) if !routes.relays.is_empty() => {
+                                    routes.validate_member(&link.local_peer)?;
+                                    self.guest
+                                        .update(
+                                            &id,
+                                            Change::Routes(serde_json::to_string(&routes)?),
+                                        )
+                                        .await?;
+                                    if Guest::link_needs_rebind(&link, &routes) {
+                                        self.subscriptions.lock().unwrap().remove(&id);
+                                    }
+                                    true
+                                }
+                                Err(error) if error.is::<super::Denied>() => return Err(error),
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !refreshed_from_live {
+                        self.guest.drop_cached_link_now(&join.key_file).await;
+                        let path = self.guest.root.join(&join.key_file);
+                        let identity = tokio::task::spawn_blocking(move || {
+                            DeviceIdentity::load_or_create(&path)
+                        })
+                        .await??;
+                        let local_pub = identity.public_key();
+                        let bootstrap_ep =
+                            PeerEndpoint::bind_room(&identity, &invite.routes).await?;
+                        let refreshed: Result<Option<RoomRoutes>> = async {
+                            let client = RoomClient(
+                                bootstrap_ep
+                                    .connect_room(&home.peer_id, &invite.routes)
+                                    .await?,
+                            );
+                            if client.is_v2() {
+                                Ok(Some(client.refresh_routes(&id).await?))
+                            } else {
+                                Ok(None)
+                            }
+                        }
+                        .await;
+                        bootstrap_ep.close().await;
+                        let next_routes = match refreshed? {
+                            Some(routes) if !routes.relays.is_empty() => {
+                                routes.validate_member(&local_pub)?;
+                                routes
+                            }
+                            _ => pending_routes,
+                        };
+                        self.guest
+                            .update(&id, Change::Routes(serde_json::to_string(&next_routes)?))
+                            .await?;
+                        self.subscriptions.lock().unwrap().remove(&id);
+                    }
+                }
+            }
             id
         } else {
-            let (_link, client) = self
-                .guest
-                .link(&join.key_file, &home.peer_id, invite.routes)
-                .await?;
-            let result = client
-                .redeem(uri, &join.join_id, &join.human_display_name, join.agent)
-                .await;
-            let id = match result {
-                Ok(id) => id,
+            let (local_pub, result) = if let Some((link, _inflight)) =
+                self.guest.live_link_in_flight(&join.key_file).await
+            {
+                (
+                    link.local_peer,
+                    link.client
+                        .redeem(uri, &join.join_id, &join.human_display_name, join.agent)
+                        .await,
+                )
+            } else {
+                let _guard = self.guest.lock_exclusive_dial(&join.key_file).await;
+                if let Some((link, _inflight)) =
+                    self.guest.live_link_in_flight(&join.key_file).await
+                {
+                    (
+                        link.local_peer,
+                        link.client
+                            .redeem(uri, &join.join_id, &join.human_display_name, join.agent)
+                            .await,
+                    )
+                } else {
+                    self.guest.drop_cached_link_now(&join.key_file).await;
+                    let path = self.guest.root.join(&join.key_file);
+                    let identity =
+                        tokio::task::spawn_blocking(move || DeviceIdentity::load_or_create(&path))
+                            .await??;
+                    let local_pub = identity.public_key();
+                    let bootstrap_ep = PeerEndpoint::bind_room(&identity, &invite.routes).await?;
+                    let result = async {
+                        let client = RoomClient(
+                            bootstrap_ep
+                                .connect_room(&home.peer_id, &invite.routes)
+                                .await?,
+                        );
+                        client
+                            .redeem(uri, &join.join_id, &join.human_display_name, join.agent)
+                            .await
+                    }
+                    .await;
+                    // Always close the bootstrap RoomInvite endpoint before subscribing with
+                    // the durable RoomMember grant so iroh-relay never sees two overlapping
+                    // registrations for the same guest identity.
+                    bootstrap_ep.close().await;
+                    (local_pub, result)
+                }
+            };
+            let response = match result {
+                Ok(response) => response,
                 Err(error) => {
                     if error.is::<super::Denied>() {
                         let key = self.guest.data.write(Deny(join.join_id)).await?;
@@ -372,22 +747,91 @@ impl GuestRooms {
                     return Err(error);
                 }
             };
+            let routes_json = match response.routes {
+                Some(routes) => {
+                    routes.validate_member(&local_pub)?;
+                    Some(serde_json::to_string(&routes)?)
+                }
+                None => None,
+            };
             self.guest
-                .update(&id, Change::Activate(join.join_id))
+                .update(
+                    &response.membership_id,
+                    Change::Activate {
+                        join_id: join.join_id,
+                        routes_json,
+                    },
+                )
                 .await?;
-            id
+            response.membership_id
         };
         self.subscribe(id.clone());
         Ok(id)
     }
 
-    pub async fn connection(&self, id: &str) -> Result<RoomClient> {
+    async fn active_link(&self, id: &str) -> Result<(Arc<Link>, RoomClient)> {
         let room = self
             .joined(id)
             .await?
             .filter(|room| room.state == JoinedState::Active)
             .ok_or("inactive room membership")?;
-        Ok(self.guest.open(&room).await?.1)
+        self.guest.open(&room).await
+    }
+
+    async fn active_link_in_flight(
+        &self,
+        id: &str,
+    ) -> Result<(RoomClient, tokio::sync::OwnedRwLockReadGuard<()>)> {
+        let room = self
+            .joined(id)
+            .await?
+            .filter(|room| room.state == JoinedState::Active)
+            .ok_or("inactive room membership")?;
+        let (_link, client, guard) = self.guest.open_in_flight(&room).await?;
+        Ok((client, guard))
+    }
+
+    pub async fn connection(&self, id: &str) -> Result<RoomClient> {
+        Ok(self.active_link(id).await?.1)
+    }
+
+    async fn supersede_leaving_room(
+        &self,
+        old_id: &str,
+        home: &Home,
+        fresh_routes: &RoomRoutes,
+    ) -> Result<()> {
+        const SUPERSEDE_LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
+        let lock = self.guest.binding_lock(old_id);
+        let _guard = lock.lock().await;
+        let room = self.joined(old_id).await?;
+        let Some(room) = room else {
+            self.guest.drop_binding_state(old_id);
+            return Ok(());
+        };
+        if room.state != JoinedState::Leaving {
+            if room.state == JoinedState::Revoked {
+                self.guest.drop_binding_state(old_id);
+            }
+            return Ok(());
+        }
+        // Only abort background follow after taking binding_lock so a racing finish_leave
+        // that already committed revoke finishes cleanup(key) before we proceed.
+        self.subscriptions.lock().unwrap().remove(old_id);
+        if let Some(key_file) = room.key_file.as_deref() {
+            self.guest
+                .best_effort_leave_via_routes(
+                    old_id,
+                    key_file,
+                    &home.peer_id,
+                    fresh_routes,
+                    SUPERSEDE_LEAVE_TIMEOUT,
+                )
+                .await;
+        }
+        let result = self.guest.cleanup(self.guest.revoke(old_id).await?).await;
+        self.guest.drop_binding_state(old_id);
+        result
     }
 
     async fn begin_leave(&self, id: &str) -> Result<()> {
@@ -397,7 +841,11 @@ impl GuestRooms {
     }
 
     pub async fn leave(&self, id: &str) -> Result<()> {
-        self.begin_leave(id).await?;
+        {
+            let lock = self.guest.binding_lock(id);
+            let _guard = lock.lock().await;
+            self.begin_leave(id).await?;
+        }
         let room = self.joined(id).await?.ok_or("unknown room membership")?;
         if room.state == JoinedState::Revoked {
             return Ok(());
@@ -426,10 +874,18 @@ impl GuestRooms {
             let owner = Arc::downgrade(&self.subscriptions);
             AbortOnDropHandle::new(tokio::spawn(async move {
                 let mut delay = Duration::from_secs(1);
-                while let Err(error) = guest.follow(&id, &mut delay).await {
-                    log::warn!("Room membership {id} disconnected: {error}");
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(60));
+                loop {
+                    match guest.follow(&id, &mut delay).await {
+                        Ok(FollowOutcome::Done) => break,
+                        Ok(FollowOutcome::Reconnect) => {
+                            delay = Duration::from_secs(1);
+                        }
+                        Err(error) => {
+                            log::warn!("Room membership {id} disconnected: {error}");
+                            tokio::time::sleep(delay).await;
+                            delay = (delay * 2).min(Duration::from_secs(60));
+                        }
+                    }
                 }
                 if let Some(subscriptions) = owner.upgrade() {
                     subscriptions.lock().unwrap().remove(&id);
@@ -440,6 +896,43 @@ impl GuestRooms {
 }
 
 impl Guest {
+    async fn wait_for_dial_slot(
+        mut rx: tokio::sync::watch::Receiver<Option<SharedDialOutcome>>,
+    ) -> Option<SharedDialOutcome> {
+        loop {
+            if let Some(result) = rx.borrow().clone() {
+                return Some(result);
+            }
+            if rx.changed().await.is_err() {
+                return rx.borrow().clone();
+            }
+        }
+    }
+
+    async fn lock_exclusive_dial(&self, key: &str) -> InFlightDialGuard {
+        loop {
+            let rx = {
+                let mut dials = self.in_flight_dials.lock().unwrap();
+                if let Some(existing) = dials.get(key) {
+                    existing.outcome.subscribe()
+                } else {
+                    let (outcome, _) = tokio::sync::watch::channel(None);
+                    let entry = Arc::new(InFlightDial {
+                        target: None,
+                        outcome,
+                    });
+                    dials.insert(key.to_owned(), entry.clone());
+                    return InFlightDialGuard {
+                        dials: self.in_flight_dials.clone(),
+                        key: key.to_owned(),
+                        entry,
+                    };
+                }
+            };
+            let _ = Self::wait_for_dial_slot(rx).await;
+        }
+    }
+
     fn receiver(&self) -> Result<RoomReceiver> {
         self.receiver
             .read()
@@ -448,55 +941,225 @@ impl Guest {
             .ok_or_else(|| "Agent unavailable".into())
     }
 
+    fn link_is_healthy(link: &Link) -> bool {
+        !link.closing.load(Ordering::Acquire)
+            && link.client.0.close_reason().is_none()
+            && !link.endpoint.is_closed()
+            && !link.endpoint.has_relay_auth_denied()
+    }
+
+    fn live_link(&self, key: &str) -> Option<Arc<Link>> {
+        let links = self.links.lock().unwrap();
+        let link = links.get(key)?;
+        Self::link_is_healthy(link).then(|| link.clone())
+    }
+
+    async fn live_link_in_flight(
+        &self,
+        key: &str,
+    ) -> Option<(Arc<Link>, tokio::sync::OwnedRwLockReadGuard<()>)> {
+        loop {
+            let link = self.live_link(key)?;
+            let guard = link.in_flight.clone().read_owned().await;
+            if Self::link_is_healthy(&link) {
+                return Some((link, guard));
+            }
+            drop(guard);
+        }
+    }
+
+    async fn drop_cached_link_now(&self, key: &str) {
+        let old = self.links.lock().unwrap().remove(key);
+        if let Some(old) = old {
+            old.closing.store(true, Ordering::Release);
+            old.endpoint.close().await;
+        }
+    }
+
+    fn link_is_reusable(link: &Link, routes: &RoomRoutes, next_relays: &[Relay]) -> bool {
+        let now_secs = now_ms() / 1000;
+        link.routes.same_route_endpoints(routes)
+            && Self::link_is_healthy(link)
+            && !link.endpoint.grant_needs_rotation(now_secs, next_relays)
+    }
+
+    fn link_needs_rebind(link: &Link, latest_routes: &RoomRoutes) -> bool {
+        if !link.routes.same_route_endpoints(latest_routes) || !Self::link_is_healthy(link) {
+            return true;
+        }
+        let Ok(next_relays) = PeerEndpoint::room_relays(latest_routes) else {
+            return false;
+        };
+        if !link
+            .endpoint
+            .grant_needs_rotation(now_ms() / 1000, &next_relays)
+        {
+            return false;
+        }
+        // Defer planned 7-day rotation whenever a Room RPC or attachment transfer is active.
+        link.in_flight.try_write().is_ok()
+    }
+
     async fn link(
         &self,
         key: &str,
         peer: &str,
         routes: RoomRoutes,
     ) -> Result<(Arc<Link>, RoomClient)> {
-        let (link, replaced) = {
-            let mut links = self.links.lock().unwrap();
-            if let Some(link) = links.get(key)
-                && link.routes == routes
-                && link
-                    .client
-                    .get()
-                    .is_none_or(|(_, c)| c.0.close_reason().is_none())
-            {
-                (link.clone(), None)
-            } else {
-                let link = Arc::new(Link {
-                    routes,
-                    client: OnceCell::new(),
-                });
-                let old = links.insert(key.to_owned(), link.clone());
-                (link, old)
+        let next_relays = PeerEndpoint::room_relays(&routes)?;
+        loop {
+            if let Some(link) = {
+                let links = self.links.lock().unwrap();
+                links
+                    .get(key)
+                    .filter(|link| Self::link_is_reusable(link, &routes, &next_relays))
+                    .cloned()
+            } {
+                let client = link.client.clone();
+                return Ok((link, client));
             }
-        };
-        if let Some(old) = replaced
-            && let Some((endpoint, _)) = old.client.get()
-        {
-            endpoint.close().await;
-        }
-        let (_, client) = link
-            .client
-            .get_or_try_init(|| async {
-                let path = self.root.join(key);
-                let identity =
-                    tokio::task::spawn_blocking(move || DeviceIdentity::load_or_create(&path))
-                        .await??;
-                let endpoint = PeerEndpoint::bind_room(&identity, &link.routes).await?;
-                match endpoint.connect_room(peer, &link.routes).await {
-                    Ok(connection) => Result::Ok((endpoint, RoomClient(connection))),
-                    Err(error) => {
-                        endpoint.close().await;
-                        Err(error)
+
+            enum DialRole {
+                Leader(InFlightDialGuard),
+                Waiter {
+                    same_target: bool,
+                    rx: tokio::sync::watch::Receiver<Option<SharedDialOutcome>>,
+                },
+            }
+
+            let role = {
+                let mut dials = self.in_flight_dials.lock().unwrap();
+                if let Some(link) = {
+                    let links = self.links.lock().unwrap();
+                    links
+                        .get(key)
+                        .filter(|link| Self::link_is_reusable(link, &routes, &next_relays))
+                        .cloned()
+                } {
+                    let client = link.client.clone();
+                    return Ok((link, client));
+                }
+                if let Some(existing) = dials.get(key) {
+                    let same_target = existing
+                        .target
+                        .as_ref()
+                        .is_some_and(|(p, r)| p == peer && r == &routes);
+                    DialRole::Waiter {
+                        same_target,
+                        rx: existing.outcome.subscribe(),
+                    }
+                } else {
+                    let (outcome, _) = tokio::sync::watch::channel(None);
+                    let entry = Arc::new(InFlightDial {
+                        target: Some((peer.to_owned(), routes.clone())),
+                        outcome,
+                    });
+                    dials.insert(key.to_owned(), entry.clone());
+                    DialRole::Leader(InFlightDialGuard {
+                        dials: self.in_flight_dials.clone(),
+                        key: key.to_owned(),
+                        entry,
+                    })
+                }
+            };
+
+            match role {
+                DialRole::Waiter { same_target, rx } => {
+                    let outcome = Self::wait_for_dial_slot(rx).await;
+                    if same_target && let Some(result) = outcome {
+                        return result.map_err(Into::into);
                     }
                 }
-            })
-            .await?;
-        let client = client.clone();
+                DialRole::Leader(guard) => {
+                    let result = self.dial_and_cache_link(key, peer, routes).await;
+                    let shared = match &result {
+                        Ok(pair) => Ok(pair.clone()),
+                        Err(error) => Err(error.to_string()),
+                    };
+                    let entry = guard.entry.clone();
+                    drop(guard);
+                    let _ = entry.outcome.send(Some(shared));
+                    return result;
+                }
+            }
+        }
+    }
+
+    async fn dial_and_cache_link(
+        &self,
+        key: &str,
+        peer: &str,
+        routes: RoomRoutes,
+    ) -> Result<(Arc<Link>, RoomClient)> {
+        let path = self.root.join(key);
+        let identity =
+            tokio::task::spawn_blocking(move || DeviceIdentity::load_or_create(&path)).await??;
+        let local_peer = identity.public_key();
+        routes.validate_member(&local_peer)?;
+
+        // Always close the previous PeerEndpoint before binding a replacement for the same
+        // guest identity so iroh-relay never evicts the new registration. Planned 7-day
+        // rotation skips if any Room RPC/attachment is in flight and otherwise holds the
+        // write guard across cache removal and endpoint.close().
+        let existing = self.links.lock().unwrap().get(key).cloned();
+        if let Some(old) = existing {
+            let planned_rotation =
+                old.routes.same_route_endpoints(&routes) && Self::link_is_healthy(&old);
+            if planned_rotation {
+                match old.in_flight.clone().try_write_owned() {
+                    Ok(_drain_guard) => {
+                        old.closing.store(true, Ordering::Release);
+                        self.links.lock().unwrap().remove(key);
+                        old.endpoint.close().await;
+                    }
+                    Err(_) => {
+                        let client = old.client.clone();
+                        return Ok((old, client));
+                    }
+                }
+            } else {
+                old.closing.store(true, Ordering::Release);
+                self.links.lock().unwrap().remove(key);
+                old.endpoint.close().await;
+            }
+        }
+
+        let endpoint = PeerEndpoint::bind_room(&identity, &routes).await?;
+        let connection = match endpoint.connect_room(peer, &routes).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                endpoint.close().await;
+                return Err(error);
+            }
+        };
+        let client = RoomClient(connection);
+        let link = Arc::new(Link {
+            routes,
+            local_peer,
+            endpoint,
+            client: client.clone(),
+            in_flight: Arc::new(tokio::sync::RwLock::new(())),
+            closing: AtomicBool::new(false),
+        });
+        self.links
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), link.clone());
         Ok((link, client))
+    }
+
+    async fn open_in_flight(
+        &self,
+        room: &JoinedRoom,
+    ) -> Result<(Arc<Link>, RoomClient, tokio::sync::OwnedRwLockReadGuard<()>)> {
+        loop {
+            let (link, client) = self.open(room).await?;
+            let guard = link.in_flight.clone().read_owned().await;
+            if !link.closing.load(Ordering::Acquire) {
+                return Ok((link, client, guard));
+            }
+            drop(guard);
+        }
     }
 
     async fn open(&self, room: &JoinedRoom) -> Result<(Arc<Link>, RoomClient)> {
@@ -520,14 +1183,181 @@ impl Guest {
             .await?)
     }
 
+    async fn lock_room_join(&self, home: &Home, room_id: &str) -> RoomJoinGuard {
+        let key = (
+            home.peer_id.clone(),
+            home.root_id.clone(),
+            room_id.to_owned(),
+        );
+        let lock = {
+            let mut locks = self.join_locks.lock().unwrap();
+            locks.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(key.clone(), Arc::downgrade(&fresh));
+                fresh
+            })
+        };
+        let guard = lock.lock_owned().await;
+        RoomJoinGuard {
+            locks: self.join_locks.clone(),
+            key,
+            guard: Some(guard),
+        }
+    }
+
+    fn binding_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.binding_locks
+            .lock()
+            .unwrap()
+            .entry(id.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    fn subscribe_binding(&self, id: &str) -> watch::Receiver<u64> {
+        let mut watches = self.binding_watches.lock().unwrap();
+        watches
+            .entry(id.to_owned())
+            .or_insert_with(|| watch::channel(0).0)
+            .subscribe()
+    }
+
+    fn notify_binding(&self, id: &str) {
+        if let Some(tx) = self.binding_watches.lock().unwrap().get(id) {
+            tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    fn set_pending_intent(&self, id: &str, session_id: Option<String>) {
+        self.pending_intents
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), session_id);
+    }
+
+    fn pending_intent(&self, id: &str) -> Option<Option<String>> {
+        self.pending_intents.lock().unwrap().get(id).cloned()
+    }
+
+    fn clear_pending_intent(&self, id: &str) {
+        self.pending_intents.lock().unwrap().remove(id);
+    }
+
+    fn drop_binding_state(&self, id: &str) {
+        if let Some(tx) = self.binding_watches.lock().unwrap().remove(id) {
+            tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+        self.pending_intents.lock().unwrap().remove(id);
+        self.binding_locks.lock().unwrap().remove(id);
+    }
+
+    async fn is_bindable_agent(&self, session_id: &str) -> Result<bool> {
+        classify_bindable_agent(self.data.query(BindableAgent(session_id.to_owned())).await)
+    }
+
+    async fn align_binding_with_home(&self, id: &str, client: &RoomClient) -> Result<()> {
+        let lock = self.binding_lock(id);
+        let _guard = lock.lock().await;
+        let Some(joined) = self.data.query(Joined(id.to_owned())).await? else {
+            self.clear_pending_intent(id);
+            return Ok(());
+        };
+        if joined.state != JoinedState::Active || joined.mode != "collaborate" {
+            self.clear_pending_intent(id);
+            return Ok(());
+        }
+        let self_agent = match client.self_agent(id).await {
+            Ok(binding) => binding,
+            Err(error) if error.is::<super::Denied>() => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let Some(self_agent) = self_agent else {
+            return Ok(());
+        };
+        let home_bound = self_agent.title.is_some();
+        let home_hint = self_agent
+            .title
+            .as_ref()
+            .and(self_agent.session_hint.as_ref())
+            .cloned();
+
+        if let Some(intent) = self.pending_intent(id) {
+            if home_hint == intent && (intent.is_some() || !home_bound) {
+                let target_valid = match intent.as_deref() {
+                    Some(session_id) => self.is_bindable_agent(session_id).await?,
+                    None => true,
+                };
+                if target_valid {
+                    let changed = joined.local_session_id != intent;
+                    if changed {
+                        self.update(id, Change::LocalSession(intent)).await?;
+                    }
+                    self.clear_pending_intent(id);
+                    if changed {
+                        self.notify_binding(id);
+                    }
+                    return Ok(());
+                }
+            }
+            self.clear_pending_intent(id);
+        }
+
+        let local = joined.local_session_id;
+        let matches_home = match (&local, home_bound, &home_hint) {
+            (None, false, None) => true,
+            (Some(local_id), true, Some(hint)) => local_id == hint,
+            (Some(_), true, None) => true,
+            _ => false,
+        };
+        if matches_home {
+            return Ok(());
+        }
+
+        let (next_title, next_hint) = match local.as_deref() {
+            Some(session_id) => {
+                if self.is_bindable_agent(session_id).await? {
+                    (
+                        Some(public_recovery_title(self_agent.title.as_deref())),
+                        Some(session_id.to_owned()),
+                    )
+                } else {
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        };
+        match client
+            .request(
+                id,
+                RoomRequest::UpdateAgentBinding {
+                    agent_title: next_title,
+                    agent_session_hint: next_hint.clone(),
+                },
+            )
+            .await
+        {
+            Ok(_) => {
+                if next_hint != local {
+                    self.update(id, Change::LocalSession(next_hint)).await?;
+                    self.notify_binding(id);
+                }
+                Ok(())
+            }
+            Err(error) if error.is::<super::Denied>() => {
+                log::debug!("Room {id} rejected binding alignment: {error}");
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn revoke(&self, id: &str) -> Result<Option<String>> {
+        self.update(id, Change::Revoke).await
+    }
+
     async fn cleanup(&self, key: Option<String>) -> Result<()> {
         if let Some(key) = key {
-            let old = self.links.lock().unwrap().remove(&key);
-            if let Some(old) = old
-                && let Some((endpoint, _)) = old.client.get()
-            {
-                endpoint.close().await;
-            }
+            self.drop_cached_link_now(&key).await;
             let path = self.root.join(key);
             if let Err(error) = tokio::fs::remove_file(&path).await
                 && error.kind() != std::io::ErrorKind::NotFound
@@ -538,85 +1368,383 @@ impl Guest {
         Ok(())
     }
 
-    async fn finish_leave(&self, id: &str, room: &JoinedRoom) -> Result<()> {
-        let (_link, client) = self.open(room).await?;
-        match client.leave(id).await {
-            Ok(()) => {}
-            Err(error) if error.is::<super::Denied>() => {}
-            Err(error) => return Err(error),
+    async fn best_effort_leave_on_link(
+        id: &str,
+        client: &RoomClient,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        match tokio::time::timeout_at(deadline, client.leave(id)).await {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) if error.is::<super::Denied>() => {
+                log::debug!("Home already rejected leaving room membership {id}: {error}");
+                true
+            }
+            Ok(Err(error)) => {
+                log::warn!("Best-effort leave for {id} on cached link failed: {error}");
+                false
+            }
+            Err(_) => {
+                log::warn!("Best-effort leave for {id} on cached link timed out");
+                false
+            }
         }
-        self.cleanup(self.update(id, Change::Revoke).await?).await
     }
 
-    async fn follow(&self, id: &str, delay: &mut Duration) -> Result<()> {
+    async fn best_effort_leave_via_routes(
+        &self,
+        id: &str,
+        key_file: &str,
+        home_peer_id: &str,
+        routes: &RoomRoutes,
+        budget: Duration,
+    ) {
+        let deadline = tokio::time::Instant::now() + budget;
+        if let Some((link, _inflight)) = self.live_link_in_flight(key_file).await {
+            if Self::best_effort_leave_on_link(id, &link.client, deadline).await
+                || Self::link_is_healthy(&link)
+            {
+                return;
+            }
+        }
+        let _dial_guard =
+            match tokio::time::timeout_at(deadline, self.lock_exclusive_dial(key_file)).await {
+                Ok(guard) => guard,
+                Err(_) => {
+                    log::warn!("Best-effort leave for {id} timed out waiting for dial slot");
+                    return;
+                }
+            };
+        if let Some((link, _inflight)) = self.live_link_in_flight(key_file).await {
+            let _ = Self::best_effort_leave_on_link(id, &link.client, deadline).await;
+            return;
+        }
+        self.drop_cached_link_now(key_file).await;
+        let path = self.root.join(key_file);
+        let identity = match tokio::task::spawn_blocking(move || DeviceIdentity::load(&path)).await
+        {
+            Ok(Ok(identity)) => identity,
+            Ok(Err(error)) => {
+                log::debug!(
+                    "Skipping best-effort leave for {id}: guest identity key unavailable ({error})"
+                );
+                return;
+            }
+            Err(error) => {
+                log::warn!("Skipping best-effort leave for {id}: key load task failed ({error})");
+                return;
+            }
+        };
+        let bootstrap_ep =
+            match tokio::time::timeout_at(deadline, PeerEndpoint::bind_room(&identity, routes))
+                .await
+            {
+                Ok(Ok(ep)) => ep,
+                Ok(Err(error)) => {
+                    log::warn!("Best-effort leave for {id} failed to bind endpoint: {error}");
+                    return;
+                }
+                Err(_) => {
+                    log::warn!("Best-effort leave for {id} timed out binding endpoint");
+                    return;
+                }
+            };
+        let leave_result = tokio::time::timeout_at(deadline, async {
+            let client = RoomClient(bootstrap_ep.connect_room(home_peer_id, routes).await?);
+            client.leave(id).await
+        })
+        .await;
+        bootstrap_ep.close().await;
+        match leave_result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) if error.is::<super::Denied>() => {
+                log::debug!("Home already rejected leaving room membership {id}: {error}");
+            }
+            Ok(Err(error)) => {
+                log::warn!("Best-effort leave for {id} over fresh invite routes failed: {error}");
+            }
+            Err(_) => {
+                log::warn!("Best-effort leave for {id} over fresh invite routes timed out");
+            }
+        }
+    }
+
+    async fn finish_leave(&self, id: &str, room: &JoinedRoom) -> Result<()> {
+        {
+            let (_link, client, _inflight) = self.open_in_flight(room).await?;
+            match client.leave(id).await {
+                Ok(()) => {}
+                Err(error) if error.is::<super::Denied>() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let lock = self.binding_lock(id);
+        let _guard = lock.lock().await;
+        let result = self.cleanup(self.revoke(id).await?).await;
+        self.drop_binding_state(id);
+        result
+    }
+
+    async fn follow(&self, id: &str, delay: &mut Duration) -> Result<FollowOutcome> {
+        let mut binding_rx = self.subscribe_binding(id);
         let room = self
             .data
             .query(Joined(id.to_owned()))
             .await?
             .ok_or("unknown room membership")?;
         match room.state {
-            JoinedState::Revoked => return Ok(()),
+            JoinedState::Revoked => {
+                self.drop_binding_state(id);
+                return Ok(FollowOutcome::Done);
+            }
             JoinedState::Leaving => {
-                return self.finish_leave(id, &room).await;
+                self.finish_leave(id, &room).await?;
+                return Ok(FollowOutcome::Done);
             }
             JoinedState::Active => {}
         }
-        let (_link, client) = self.open(&room).await?;
-        let Some(session) = room.local_session_id else {
-            return self.consume(id, delay, &client).await;
+        let (link, client) = self.open(&room).await?;
+        if room.mode == "collaborate" {
+            self.align_binding_with_home(id, &client).await?;
+        }
+        let room = self
+            .data
+            .query(Joined(id.to_owned()))
+            .await?
+            .ok_or("unknown room membership")?;
+        if room.state != JoinedState::Active {
+            return Ok(FollowOutcome::Reconnect);
+        }
+        let mut bound_session: Option<String> = None;
+        let mut watched: HashMap<String, maka_event_log::SessionSubscription> = HashMap::new();
+        let sync_watched = |latest: &JoinedRoom,
+                            bound: &mut Option<String>,
+                            watched: &mut HashMap<String, maka_event_log::SessionSubscription>,
+                            unsettled: Vec<String>|
+         -> Result<()> {
+            *bound = latest.local_session_id.clone();
+            let mut desired: HashSet<String> = HashSet::new();
+            if let Some(session) = latest.local_session_id.as_ref() {
+                desired.insert(session.clone());
+            }
+            for session in unsettled {
+                desired.insert(session);
+            }
+            watched.retain(|session, _| desired.contains(session));
+            for session in desired {
+                if !watched.contains_key(&session) {
+                    watched.insert(session.clone(), self.data.subscribe_session(&session)?);
+                }
+            }
+            Ok(())
         };
-        let mut changes = self.data.subscribe_session(&session)?;
+        let initial_unsettled = if room.mode == "collaborate" {
+            self.data.query(UnsettledWakeSessions(id.into())).await?
+        } else {
+            Vec::new()
+        };
+        sync_watched(&room, &mut bound_session, &mut watched, initial_unsettled)?;
         let completions = async {
             loop {
-                while let Some((op_id, terminal)) = self.data.query(Completion(id.into())).await? {
-                    client
-                        .call::<()>(Stream::Complete {
-                            membership_id: id.into(),
-                            op_id,
-                            terminal,
-                        })
-                        .await?;
-                    self.data.write(Settle(id.into(), op_id)).await?;
+                if !watched.is_empty() {
+                    let mut settled_any = false;
+                    while let Some((op_id, terminal)) =
+                        self.data.query(Completion(id.into())).await?
+                    {
+                        {
+                            let _inflight = link.in_flight.read().await;
+                            if link.closing.load(Ordering::Acquire) {
+                                return Ok(FollowOutcome::Reconnect);
+                            }
+                            client
+                                .call::<()>(Stream::Complete {
+                                    membership_id: id.into(),
+                                    op_id,
+                                    terminal,
+                                })
+                                .await?;
+                        }
+                        self.data.write(Settle(id.into(), op_id)).await?;
+                        settled_any = true;
+                    }
+                    if settled_any && watched.len() > usize::from(bound_session.is_some()) {
+                        let Some(latest) = self.data.query(Joined(id.to_owned())).await? else {
+                            return Ok(FollowOutcome::Done);
+                        };
+                        if latest.state != JoinedState::Active {
+                            return Ok(FollowOutcome::Reconnect);
+                        }
+                        let unsettled = if latest.mode == "collaborate" {
+                            self.data.query(UnsettledWakeSessions(id.into())).await?
+                        } else {
+                            Vec::new()
+                        };
+                        sync_watched(&latest, &mut bound_session, &mut watched, unsettled)?;
+                    }
                 }
-                changes.changed().await?;
+                tokio::select! {
+                    changed = binding_rx.changed() => {
+                        if changed.is_err() {
+                            return Ok(FollowOutcome::Reconnect);
+                        }
+                        if self.pending_intent(id).is_some() {
+                            let _inflight = link.in_flight.read().await;
+                            if link.closing.load(Ordering::Acquire) {
+                                return Ok(FollowOutcome::Reconnect);
+                            }
+                            self.align_binding_with_home(id, &client).await?;
+                        }
+                        let Some(latest) = self.data.query(Joined(id.to_owned())).await? else {
+                            return Ok(FollowOutcome::Done);
+                        };
+                        if latest.state != JoinedState::Active {
+                            return Ok(FollowOutcome::Reconnect);
+                        }
+                        let unsettled = if latest.mode == "collaborate" {
+                            self.data.query(UnsettledWakeSessions(id.into())).await?
+                        } else {
+                            Vec::new()
+                        };
+                        sync_watched(&latest, &mut bound_session, &mut watched, unsettled)?;
+                    }
+                    changed = async {
+                        let futs: Vec<_> = watched
+                            .values_mut()
+                            .map(|sub| Box::pin(sub.changed()))
+                            .collect();
+                        let (result, _, _) = futures_util::future::select_all(futs).await;
+                        result
+                    }, if !watched.is_empty() => {
+                        changed?;
+                    }
+                }
             }
         };
-        tokio::select! {
-            result=self.consume(id,delay,&client)=>result,
-            result=completions=>result,
+        let outcome = tokio::select! {
+            result = self.consume(id, delay, &link, &client) => result,
+            result = completions => result,
+        };
+        match outcome {
+            Err(error) if error.is::<super::Denied>() => {
+                let key = self.revoke(id).await?;
+                self.cleanup(key).await?;
+                self.drop_binding_state(id);
+                Ok(FollowOutcome::Done)
+            }
+            other => other,
         }
     }
 
-    async fn consume(&self, id: &str, delay: &mut Duration, client: &RoomClient) -> Result<()> {
-        let mut events = client.events(id).await?;
+    async fn consume(
+        &self,
+        id: &str,
+        delay: &mut Duration,
+        link: &Arc<Link>,
+        client: &RoomClient,
+    ) -> Result<FollowOutcome> {
+        const ROTATION_CHECK: Duration = Duration::from_secs(3600);
+        let events = client.events(id).await?;
+        let mut latest_routes = link.routes.clone();
+        let mut rotation_tick = tokio::time::interval(ROTATION_CHECK);
+        rotation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        rotation_tick.tick().await;
+
+        // Pin the in-flight frame read across rotation ticks because room_recv is not cancel-safe.
+        let mut next_event = Box::pin(next_room_event(events));
         loop {
-            let event = events.next().await?;
-            match event {
-                MemberEvent::Wake {
-                    op_id,
-                    message_id,
-                    hop,
-                } => {
-                    self.receiver()?.wake(id, op_id, message_id, hop).await?;
-                    events.ack().await?;
-                }
-                MemberEvent::Title(title) => {
-                    self.update(id, Change::Title(title)).await?;
-                    events.ack().await?;
-                }
-                MemberEvent::Revoked => {
-                    let key = self.update(id, Change::Revoke).await?;
-                    let ack = async {
-                        events.ack().await?;
-                        events.0.reader_mut().read_to_end(0).await?;
-                        Result::Ok(())
+            tokio::select! {
+                (mut events, event) = &mut next_event => {
+                    let event = event?;
+                    match event {
+                        RoomMemberEvent::Wake {
+                            op_id,
+                            message_id,
+                            hop,
+                            target_session,
+                        } => {
+                            let outcome = self
+                                .receiver()?
+                                .wake(id, op_id, message_id.clone(), hop, target_session.clone())
+                                .await?;
+                            match outcome {
+                                WakeOutcome::Delivered => {
+                                    events.ack().await?;
+                                }
+                                WakeOutcome::BindingMismatch => {
+                                    self.align_binding_with_home(id, client).await?;
+                                    let retry = self
+                                        .receiver()?
+                                        .wake(id, op_id, message_id, hop, target_session.clone())
+                                        .await?;
+                                    match retry {
+                                        WakeOutcome::Delivered => {
+                                            events.ack().await?;
+                                        }
+                                        WakeOutcome::BindingMismatch => {
+                                            if let Some(self_agent) = client.self_agent(id).await? {
+                                                let home_bound = self_agent.title.is_some();
+                                                let home_hint = self_agent
+                                                    .title
+                                                    .as_ref()
+                                                    .and(self_agent.session_hint.as_ref());
+                                                let stale_wake = !home_bound
+                                                    || (target_session.is_some()
+                                                        && home_hint.map(String::as_str)
+                                                            != target_session.as_deref());
+                                                if stale_wake {
+                                                    return Ok(FollowOutcome::Reconnect);
+                                                }
+                                            }
+                                            return Err(
+                                                "Room wake target session does not match local binding"
+                                                    .into(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        RoomMemberEvent::Title(title) => {
+                            self.update(id, Change::Title(title)).await?;
+                            events.ack().await?;
+                        }
+                        RoomMemberEvent::Routes(next_routes) => {
+                            next_routes.validate_member(&link.local_peer)?;
+                            self.update(id, Change::Routes(serde_json::to_string(&next_routes)?))
+                                .await?;
+                            events.ack().await?;
+                            latest_routes = next_routes;
+                            if Self::link_needs_rebind(link, &latest_routes) {
+                                return Ok(FollowOutcome::Reconnect);
+                            }
+                        }
+                        RoomMemberEvent::Revoked => {
+                            let key = self.revoke(id).await?;
+                            let ack = async {
+                                events.ack().await?;
+                                events.io.reader_mut().read_to_end(0).await?;
+                                Result::Ok(())
+                            }
+                            .await;
+                            self.cleanup(key).await?;
+                            self.drop_binding_state(id);
+                            ack?;
+                            return Ok(FollowOutcome::Done);
+                        }
                     }
-                    .await;
-                    self.cleanup(key).await?;
-                    return ack;
+                    *delay = Duration::from_secs(1);
+                    next_event.set(next_room_event(events));
+                }
+                _ = rotation_tick.tick() => {
+                    if let Some(room) = self.data.query(Joined(id.to_owned())).await?
+                        && let Ok(persisted) = serde_json::from_str::<RoomRoutes>(&room.routes_json)
+                    {
+                        latest_routes = persisted;
+                    }
+                    if Self::link_needs_rebind(link, &latest_routes) {
+                        return Ok(FollowOutcome::Reconnect);
+                    }
                 }
             }
-            *delay = Duration::from_secs(1);
         }
     }
 }
@@ -629,8 +1757,7 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         Ok(self
             .home()
             .map_err(|e| e.to_string())?
-            .host
-            .room_relays()
+            .effective_room_relays()
             .is_empty())
     }
     fn preview<'a>(&'a self, uri: &'a str) -> BoxFuture<'a, StdResult<RoomInvitePreview, String>> {
@@ -672,12 +1799,11 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         request: RoomRequest,
     ) -> BoxFuture<'a, StdResult<RoomProjection, String>> {
         Box::pin(async move {
-            self.connection(id)
+            let (client, _inflight) = self
+                .active_link_in_flight(id)
                 .await
-                .map_err(|e| e.to_string())?
-                .request(id, request)
-                .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            client.request(id, request).await.map_err(|e| e.to_string())
         })
     }
     fn publish<'a>(
@@ -687,9 +1813,11 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         bytes: Vec<u8>,
     ) -> BoxFuture<'a, StdResult<String, String>> {
         Box::pin(async move {
-            self.connection(id)
+            let (client, _inflight) = self
+                .active_link_in_flight(id)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            client
                 .publish(id, post, bytes)
                 .await
                 .map_err(|e| e.to_string())
@@ -702,10 +1830,29 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         file: &'a str,
     ) -> BoxFuture<'a, StdResult<(String, Vec<u8>), String>> {
         Box::pin(async move {
-            self.connection(id)
+            let (client, _inflight) = self
+                .active_link_in_flight(id)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            client
                 .read_attachment(id, message, file)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+    fn set_avatar<'a>(
+        &'a self,
+        id: &'a str,
+        agent: bool,
+        bytes: Option<Vec<u8>>,
+    ) -> BoxFuture<'a, StdResult<Option<String>, String>> {
+        Box::pin(async move {
+            let (client, _inflight) = self
+                .active_link_in_flight(id)
+                .await
+                .map_err(|e| e.to_string())?;
+            client
+                .set_avatar(id, agent, bytes)
                 .await
                 .map_err(|e| e.to_string())
         })
@@ -715,6 +1862,7 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         uri: &'a str,
         name: &'a str,
         session: Option<String>,
+        agent_display_name: Option<String>,
         source: RoomJoinSource,
     ) -> BoxFuture<'a, StdResult<RoomJoined, String>> {
         Box::pin(async move {
@@ -727,7 +1875,7 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
             }
             let session_id = room_uri(&invite.home_root_id, &invite.room_id);
             let membership_id = self
-                .join_invite(invite, uri, name, session)
+                .join_invite(invite, uri, name, session, agent_display_name)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(RoomJoined {
@@ -752,24 +1900,31 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
     ) -> BoxFuture<'a, StdResult<RoomInviteCreated, String>> {
         Box::pin(async move {
             let home = self.home().map_err(|e| e.to_string())?;
-            let relays = home.host.room_relays();
+            let relays = home.effective_room_relays();
             let routes = if relays.is_empty() {
-                let (routes, _) = self
-                    .guest
-                    .direct
-                    .get_or_try_init(|| async {
-                        let (routes, handle) =
-                            home.bind_direct(self.guest.stop.child_token()).await?;
-                        Result::Ok((routes, AbortOnDropHandle::new(handle)))
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                routes.clone()
-            } else {
-                RoomRoutes {
-                    relays,
-                    direct_addrs: Vec::new(),
+                if let Some(shared) = self.guest.direct_listener.get().and_then(Weak::upgrade) {
+                    shared
+                        .ensure_routes(&home.host)
+                        .await
+                        .map_err(|e| e.to_string())?
+                } else {
+                    let (routes, _) = self
+                        .guest
+                        .direct
+                        .get_or_try_init(|| async {
+                            let (routes, handle) =
+                                home.bind_direct(self.guest.stop.child_token()).await?;
+                            Result::Ok((routes, AbortOnDropHandle::new(handle)))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    routes.clone()
                 }
+            } else {
+                home.grants
+                    .mint_invite_routes(relays, Vec::new(), expires)
+                    .await
+                    .map_err(|e| e.to_string())?
             };
             let mode = match mode {
                 InviteMode::Collaborate => RoomMode::Collaborate,
@@ -792,6 +1947,118 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
                 uri,
                 direct_only: ticket.routes.relays.is_empty(),
             })
+        })
+    }
+    fn core<'a>(
+        &'a self,
+        id: &'a str,
+        request: CoreRequest,
+    ) -> BoxFuture<'a, StdResult<maka_agent_facts::room::RoomCore, String>> {
+        Box::pin(async move {
+            let lock = self.guest.binding_lock(id);
+            let _guard = match request {
+                CoreRequest::Read => None,
+                _ => Some(lock.lock().await),
+            };
+            let (client, _inflight) = self
+                .active_link_in_flight(id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let change = match &request {
+                CoreRequest::Read => None,
+                CoreRequest::Attach { session_id, .. } => Some(Change::Attach(session_id.clone())),
+                CoreRequest::Detach { session_id } => Some(Change::Detach(session_id.clone())),
+            };
+            let core = client
+                .call(Stream::Core {
+                    membership_id: id.into(),
+                    request,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(change) = change {
+                self.guest
+                    .update(id, change)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.guest.notify_binding(id);
+            }
+            Ok(core)
+        })
+    }
+
+    fn update_guest_agent<'a>(
+        &'a self,
+        id: &'a str,
+        local_session_id: Option<String>,
+        agent_title: Option<String>,
+        at: i64,
+    ) -> BoxFuture<'a, StdResult<Option<String>, String>> {
+        Box::pin(async move {
+            let lock = self.guest.binding_lock(id);
+            let guard = lock.lock().await;
+            let joined = self
+                .joined(id)
+                .await
+                .map_err(|e| e.to_string())?
+                .filter(|room| room.state == JoinedState::Active)
+                .ok_or_else(|| "Room not joined".to_owned())?;
+            if joined.mode != "collaborate" {
+                return Err("Chat-only rooms cannot bind an agent".into());
+            }
+            let (client, inflight) = self
+                .active_link_in_flight(id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let projected = match client
+                .request(
+                    id,
+                    RoomRequest::UpdateAgentBinding {
+                        agent_title,
+                        agent_session_hint: local_session_id.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(projected) => {
+                    self.guest.clear_pending_intent(id);
+                    projected
+                }
+                Err(error) => {
+                    if !error.is::<super::Denied>() {
+                        self.guest.set_pending_intent(id, local_session_id.clone());
+                        drop(inflight);
+                        drop(guard);
+                        self.guest.notify_binding(id);
+                    }
+                    return Err(error.to_string());
+                }
+            };
+            let resolved_agent = if local_session_id.is_some() {
+                let agent_key = format!("guest_agent_{id}");
+                let name = projected
+                    .members
+                    .iter()
+                    .find(|m| m.id == agent_key)
+                    .map(|m| m.name.clone())
+                    .ok_or_else(|| {
+                        "Updated agent membership missing from Room projection".to_owned()
+                    })?;
+                Some(name)
+            } else {
+                None
+            };
+            self.guest
+                .data
+                .write(Update {
+                    membership_id: id.to_owned(),
+                    change: Change::LocalSession(local_session_id),
+                    at,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            self.guest.notify_binding(id);
+            Ok(resolved_agent)
         })
     }
 }
@@ -900,5 +2167,21 @@ mod tests {
         drop(writer);
         let _ = rx.recv().await;
         pump.await.unwrap();
+    }
+
+    #[test]
+    fn classify_bindable_agent_propagates_storage_errors_and_only_maps_not_found() {
+        assert!(classify_bindable_agent(Ok("Private Title".into())).unwrap());
+        assert!(
+            !classify_bindable_agent(Err(maka_event_log::StoreError::SessionNotFound)).unwrap()
+        );
+        assert!(classify_bindable_agent(Err(maka_event_log::StoreError::WriterBusy)).is_err());
+    }
+
+    #[test]
+    fn public_recovery_title_never_uses_local_session_title() {
+        assert_eq!(public_recovery_title(Some("Public Bot")), "Public Bot");
+        assert_eq!(public_recovery_title(Some("  ")), "Agent");
+        assert_eq!(public_recovery_title(None), "Agent");
     }
 }

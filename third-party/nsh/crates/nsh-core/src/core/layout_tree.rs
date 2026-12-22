@@ -1482,6 +1482,41 @@ impl<C> LayoutTree<C> {
         };
         compute_root_layout(&mut view, root, available);
     }
+
+    /// Lays out `root` within `available` at definite `width`, restoring its
+    /// own `style` afterward so an auto-width root capped by `max-width` gives
+    /// percentage-sized descendants a definite containing width.
+    pub(crate) fn compute_layout_with_width<M>(
+        &mut self,
+        root: NodeId,
+        width: f32,
+        available: Size<AvailableSpace>,
+        measure: M,
+    ) where
+        M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
+    {
+        let n = &mut self.nodes[key(root)];
+        let mut style = Style::clone(&n.style);
+        style.size.width = taffy::Dimension::length(width);
+        let reads = std::mem::replace(&mut n.reads_parent, reads_parent(&style));
+        let own = std::mem::replace(&mut n.style, Rc::new(style));
+        n.clear_cache();
+        let mut view = View {
+            tree: self,
+            measure,
+            framed: false,
+        };
+        compute_root_layout(&mut view, root, available);
+        let n = &mut self.nodes[key(root)];
+        n.reads_parent = reads;
+        n.style = own;
+        // Keep `cache.laid_out` so `dirty(root)` stays false, while dropping
+        // the synthetic-width answers so later passes under `own` cannot hit
+        // them.
+        n.last = None;
+        n.measured = None;
+        n.cache.clear_measures();
+    }
 }
 
 /// Taffy's flexbox, with a container's main size as CSS's shrink-to-fit

@@ -5758,7 +5758,7 @@
 			let closedByUser = false;
 			const tick = signal(0);
 			const close = (reason) => {
-				props.onCancel?.();
+				props.onCancel?.({ reason });
 				if (props[{
 					backdropPress: "closeOnBackdropPress",
 					swipe: "closeOnSwipe",

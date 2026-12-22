@@ -49,7 +49,9 @@ export type TurnNavigationItem = {
 export type NavigationLandmarkInput = Pick<
   AgentHistoryLandmark,
   'turnId' | 'importedTurn' | 'order' | 'position' | 'lastPosition' | 'label' | 'origin'
->;
+> & {
+  roomReply?: AgentHistoryLandmark['roomReply'];
+};
 
 export type NavigationRowInput = Pick<
   Row,
@@ -72,6 +74,8 @@ export type BuildTurnNavigationItemsInput = {
   userRows: Iterable<NavigationRowInput>;
   /** Loaded rows grouped by `historyTurnKey`, used in Bot view to place non-human SendUser turns. */
   rowsByTurn?: ReadonlyMap<string, readonly NavigationRowInput[]>;
+  /** Active reading surface (`'chat'` omits Room-only reply landmarks skipped by Bot Chat). */
+  reading?: 'chat' | 'trajectory';
   /** Active Bot view mode (`'bot'` enables standalone non-human SendUser reply items). */
   botView: BotIdentity;
   /** Visible `SendUser` messages for a given turn key (only consulted when `botView === 'bot'`). */
@@ -145,6 +149,8 @@ export function buildTurnNavigationItems(
     if (item.origin != null) {
       if (!isBotView) continue;
       const messages = input.botMessagesForTurn?.(turnKey) ?? [];
+      if (input.reading !== 'trajectory' && item.roomReply != null && messages.length === 0)
+        continue;
       const label =
         messages.length > 0
           ? botReplyNavigationLabel(messages) || normalizeNavigationLabel(item.label)

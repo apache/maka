@@ -93,7 +93,10 @@
   "title.Clipboard History": "剪貼簿歷史",
   "title.Commands": "命令",
   "title.Compact conversation": "壓縮對話上下文",
+  "title.Configure MCP servers": "設定 MCP 伺服器",
   "title.Connections & models": "連線與模型",
+  "title.Copy reply": "複製回覆",
+  "title.Copy the latest reply or use /copy N to count back": "複製最新回覆，或用 /copy N 複製倒數第 N 則回覆",
   "title.Current diff": "目前差異",
   "title.Dictation": "語音聽寫",
   "title.Discord": "Discord",
@@ -109,6 +112,8 @@
   "title.List notes": "列出筆記",
   "title.Manage a Goal, or start one with /goal followed by an objective": "管理目標，或輸入 /goal 加目標內容直接開始",
   "title.MCP servers": "MCP 伺服器",
+  "title.Manage agent roles": "管理代理程式角色",
+  "title.Manage installed skills": "管理已安裝的技能",
   "title.Memory": "記憶",
   "title.Models": "模型",
   "title.Network": "網路",
@@ -126,6 +131,7 @@
   "title.Reset interface scale to 100%": "重設介面縮放為 100%",
   "title.Resume a conversation": "繼續對話",
   "title.Return to the newest messages": "返回最新訊息",
+  "title.Review and manage saved memories": "檢視和管理已儲存的記憶",
   "title.Roles": "角色",
   "title.Screenshot": "截圖",
   "title.Scroll the whole conversation": "捲動整個對話",
@@ -155,5 +161,6 @@
   "title.Browser": "瀏覽器",
   "title.Open Browser": "開啟內建瀏覽器",
   "title.Open the built-in Stage web browser": "開啟右側 Stage 內建瀏覽器",
-  "title.Open in Browser": "在瀏覽器中開啟"
+  "title.Open in Browser": "在瀏覽器中開啟",
+  "title.Import": "匯入"
 }

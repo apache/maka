@@ -702,3 +702,573 @@ fn registered_root_ids_convert_to_uri_root_ids_with_explicit_validation() {
         assert!(RegisteredRootId::try_from(address).is_err());
     }
 }
+
+#[tokio::test]
+async fn server_connection_rebinds_away_from_short_ttl_server_join_and_reconnects_after_relay_restart()
+ {
+    use maka_remote_client::{RelayEndpoint, ServerConnection, ServerEnrollment};
+    use maka_remote_pairing::{
+        FLEET_GRANT_BUCKET_SECS, FLEET_GRANT_MIN_TTL_SECS, RelayGrantError, RelayGrantScope,
+        RelaySecret,
+    };
+    use maka_remote_transport::{
+        Relay, ServerProfile,
+        maka_server::{InviteRequest, InviteRole, MakaServer},
+        server::{RelayServer, RelayTls},
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let state = tempfile::tempdir().unwrap();
+        let root_secret = "b1-rebind-private-relay-root-secret";
+        let secret = RelaySecret::new(root_secret).unwrap();
+        let tls = RelayTls::self_signed(vec!["localhost".into()]).unwrap();
+        let relay = RelayServer::bind(
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Some(&tls),
+            Some(root_secret),
+        )
+        .await
+        .unwrap();
+        let relay_addr = relay.https_addr().unwrap();
+        let route = RelayEndpoint {
+            url: format!("https://localhost:{}/", relay_addr.port()),
+            quic_port: None,
+            cert_sha256: relay.cert_sha256().map(hex::encode),
+        };
+        let configured = Relay::new(&route, None, Some(root_secret.into())).unwrap();
+        let (server, _ready) =
+            MakaServer::bind_with_control_relays(server_options(&state), &[configured])
+                .await
+                .unwrap();
+
+        // Issue a device invite and replace its ServerJoin grant with a 2-second grant signed by
+        // the same relay root secret (since invite ttl_secs has a 60s server minimum) so the
+        // initial ServerJoin grant genuinely expires before the relay restarts.
+        let invite = server
+            .inviter()
+            .create_invite(InviteRequest {
+                role: InviteRole::Device,
+                label: Some("short-ttl-device".into()),
+                ttl_secs: 60,
+                max_uses: 1,
+                control: false,
+            })
+            .await
+            .unwrap();
+        let mut profile = invite.profile.expect("control relay profile");
+        let now_issue = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let join_grant = secret
+            .mint_grant(RelayGrantScope::ServerJoin, None, now_issue + 2)
+            .unwrap();
+        profile
+            .relay_grants
+            .insert(route.url.clone(), join_grant.clone());
+
+        let device = DeviceIdentity::generate().unwrap();
+        let file = state.path().join("device.server.json");
+        let connection = ServerConnection::enroll(
+            &file,
+            &device,
+            ServerEnrollment {
+                server_url: profile.locator().unwrap(),
+                server_urls: Vec::new(),
+                invite_token: invite.token,
+                cert_sha256: None,
+                device_name: "ShortTtlDesktop".into(),
+                allow_insecure_http: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Persisted profile must already be upgraded to a 29-30d peer-bound Fleet grant.
+        let saved: Value = serde_json::from_slice(&tokio::fs::read(&file).await.unwrap()).unwrap();
+        let saved_profile: ServerProfile =
+            serde_json::from_value(saved["serverProfile"].clone()).unwrap();
+        let fleet_grant = &saved_profile.relay_grants[&route.url];
+        assert_ne!(fleet_grant, &join_grant);
+        let now_before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let verified = secret
+            .verify_grant(fleet_grant, &device.public_key(), now_before)
+            .expect("valid Fleet grant");
+        assert_eq!(verified.scope, RelayGrantScope::Fleet);
+        assert_eq!(verified.sub, Some(device.public_key()));
+        let ttl = verified.exp_unix_secs.saturating_sub(now_before);
+        assert!(
+            (FLEET_GRANT_MIN_TTL_SECS..=FLEET_GRANT_MIN_TTL_SECS + FLEET_GRANT_BUCKET_SECS)
+                .contains(&ttl),
+            "unexpected Fleet grant TTL: {ttl}s"
+        );
+
+        // Wait until the original ServerJoin grant has definitely expired.
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        let now_expired = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(
+            secret.verify_grant(&join_grant, &device.public_key(), now_expired),
+            Err(RelayGrantError::Expired)
+        );
+
+        // Restart the relay on the exact same socket/TLS/secret to sever live WebSocket connections
+        // and force the live ServerConnection's ActiveRelayActor to redial.
+        relay.shutdown().await.unwrap();
+        let restarted_relay =
+            RelayServer::bind(None, Some(relay_addr), None, Some(&tls), Some(root_secret))
+                .await
+                .unwrap();
+
+        // The SAME live ServerConnection (no reload) must reconnect using the 30-day Fleet grant.
+        let mut recovered = false;
+        for _ in 0..80 {
+            if connection.directory().await.is_ok() {
+                recovered = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+        assert!(
+            recovered,
+            "live ServerConnection failed to reconnect with Fleet grant after ServerJoin expiry and relay restart"
+        );
+
+        drop(connection);
+        server.shutdown().await.unwrap();
+        restarted_relay.shutdown().await.unwrap();
+    })
+    .await
+    .expect("B1 short TTL ServerJoin rebind and relay restart test timed out");
+}
+
+#[tokio::test]
+async fn expired_fleet_grant_recovers_via_pinned_https_and_rejects_unauthenticated_http() {
+    use maka_remote_client::{RelayEndpoint, ServerConnection, ServerEnrollment};
+    use maka_remote_pairing::{RelayGrantScope, RelaySecret};
+    use maka_remote_transport::{
+        Relay, ServerProfile,
+        maka_server::{InviteRequest, InviteRole, MakaServer},
+        server::{RelayServer, RelayTls},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    tokio::time::timeout(std::time::Duration::from_secs(25), async {
+        let state = tempfile::tempdir().unwrap();
+        let root_secret = "b2-expired-fleet-failover-root-secret";
+        let secret = RelaySecret::new(root_secret).unwrap();
+        let tls = RelayTls::self_signed(vec!["localhost".into()]).unwrap();
+        let relay = RelayServer::bind(
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Some(&tls),
+            Some(root_secret),
+        )
+        .await
+        .unwrap();
+        let route = RelayEndpoint {
+            url: format!("https://localhost:{}/", relay.https_addr().unwrap().port()),
+            quic_port: None,
+            cert_sha256: relay.cert_sha256().map(hex::encode),
+        };
+        let configured = Relay::new(&route, None, Some(root_secret.into())).unwrap();
+
+        // Bind Server A with a real pinned HTTPS API.
+        let mut opts = server_options(&state);
+        opts.api_https = Some("127.0.0.1:0".parse().unwrap());
+        opts.api_http = None;
+        let (server, ready) = MakaServer::bind_with_control_relays(opts, &[configured])
+            .await
+            .unwrap();
+        let https_api_url = format!("https://{}/", ready.api_https_addr.unwrap());
+        let server_pin = ready.cert_sha256.clone().expect("Server A leaf TLS pin");
+
+        // Spin up a rogue local plaintext HTTP Server B on 127.0.0.1 that returns 401 on any call
+        // to simulate another local Maka Server trying to steal credentials or trigger false 401.
+        let rogue_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rogue_http_url = format!("http://{}/", rogue_listener.local_addr().unwrap());
+        let rogue_hits = Arc::new(AtomicUsize::new(0));
+        let rogue_hits_bg = rogue_hits.clone();
+        let rogue_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = rogue_listener.accept().await else {
+                    break;
+                };
+                rogue_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let invite = server
+            .inviter()
+            .create_invite(InviteRequest {
+                role: InviteRole::Device,
+                label: Some("failover-device".into()),
+                ttl_secs: 300,
+                max_uses: 1,
+                control: false,
+            })
+            .await
+            .unwrap();
+        let profile = invite.profile.expect("control relay profile");
+        let device = DeviceIdentity::generate().unwrap();
+        let file = state.path().join("failover.server.json");
+
+        // 1. Supply rogue plaintext HTTP + pinned HTTPS; plaintext HTTP must be filtered out while
+        // pinned HTTPS is retained for authenticated recovery.
+        let enrolled = ServerConnection::enroll(
+            &file,
+            &device,
+            ServerEnrollment {
+                server_url: profile.locator().unwrap(),
+                server_urls: vec![rogue_http_url.clone(), https_api_url.clone()],
+                invite_token: invite.token,
+                cert_sha256: Some(server_pin.clone()),
+                device_name: "FailoverDevice".into(),
+                allow_insecure_http: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(enrolled.candidate_urls(), vec![https_api_url.clone()]);
+        drop(enrolled);
+
+        // Simulate a device offline >30 days by overwriting its persisted Fleet grant with an expired one.
+        let expired_grant = secret
+            .mint_grant(RelayGrantScope::Fleet, Some(device.public_key()), 1)
+            .unwrap();
+        let mut disk: Value =
+            serde_json::from_slice(&tokio::fs::read(&file).await.unwrap()).unwrap();
+        disk["serverProfile"]["relayGrants"][&route.url] = json!(expired_grant);
+
+        // 2. Inject rogue plaintext HTTP and unpinned loopback HTTPS directly onto disk without a pin:
+        // neither may be contacted; Server A's grant must not be wiped by rogue Server B.
+        let mut rogue_only = disk.clone();
+        rogue_only["certSha256"] = Value::Null;
+        rogue_only["serverUrls"] = json!([rogue_http_url, https_api_url]);
+        tokio::fs::write(&file, serde_json::to_vec(&rogue_only).unwrap())
+            .await
+            .unwrap();
+        let rogue_loaded = ServerConnection::load_with_identity(&file, Some(&device))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rogue_loaded.candidate_urls().is_empty());
+        let rogue_err = rogue_loaded
+            .directory()
+            .await
+            .err()
+            .expect("unauthenticated HTTP/unpinned loopback HTTPS must not be used");
+        assert!(
+            matches!(rogue_err, ServerReadError::RelayGrantExpired),
+            "expected RelayGrantExpired without authenticated HTTPS fallback, got: {rogue_err:?}"
+        );
+        assert_eq!(
+            rogue_hits.load(Ordering::SeqCst),
+            0,
+            "rogue local plaintext HTTP server must never be probed or sent credentials"
+        );
+        drop(rogue_loaded);
+
+        // 3. Restore Server A's TLS leaf pin: directory() must fail over to pinned HTTPS,
+        // obtain a fresh 29-30d Fleet grant, and persist it so subsequent relay-only loads succeed.
+        tokio::fs::write(&file, serde_json::to_vec(&disk).unwrap())
+            .await
+            .unwrap();
+        let loaded = ServerConnection::load_with_identity(&file, Some(&device))
+            .await
+            .unwrap()
+            .unwrap();
+        let _dir = loaded
+            .directory()
+            .await
+            .expect("pinned HTTPS failover must recover expired Fleet grant");
+        drop(loaded);
+
+        let healed: Value = serde_json::from_slice(&tokio::fs::read(&file).await.unwrap()).unwrap();
+        let healed_profile: ServerProfile =
+            serde_json::from_value(healed["serverProfile"].clone()).unwrap();
+        let healed_grant = &healed_profile.relay_grants[&route.url];
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(
+            secret
+                .verify_grant(healed_grant, &device.public_key(), now_secs)
+                .unwrap()
+                .scope,
+            RelayGrantScope::Fleet
+        );
+
+        // Strip HTTPS candidates so the next load strictly uses the healed 30-day Fleet grant over relay.
+        let mut relay_only_disk = healed.clone();
+        relay_only_disk["serverUrls"] = json!([]);
+        tokio::fs::write(&file, serde_json::to_vec(&relay_only_disk).unwrap())
+            .await
+            .unwrap();
+        let relay_reloaded = ServerConnection::load_with_identity(&file, Some(&device))
+            .await
+            .unwrap()
+            .unwrap();
+        relay_reloaded
+            .directory()
+            .await
+            .expect("healed Fleet grant must work over relay without HTTPS candidates");
+        drop(relay_reloaded);
+
+        // 4. Legacy server.json with serverProfile but no relayGrants key still deserializes cleanly.
+        let mut legacy = relay_only_disk;
+        legacy["serverProfile"]
+            .as_object_mut()
+            .unwrap()
+            .remove("relayGrants");
+        tokio::fs::write(&file, serde_json::to_vec(&legacy).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            ServerConnection::load_with_identity(&file, Some(&device))
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        rogue_task.abort();
+        server.shutdown().await.unwrap();
+        relay.shutdown().await.unwrap();
+    })
+    .await
+    .expect("B2 expired Fleet grant failover test timed out");
+}
+
+#[tokio::test]
+async fn https_to_relay_handoff_reuses_healthy_g0_endpoint_after_g1_rotation_without_preempting_active_link()
+ {
+    use maka_remote_client::{RelayEndpoint, ServerConnection, ServerEnrollment};
+    use maka_remote_pairing::{FLEET_GRANT_MIN_TTL_SECS, RelayGrantScope, RelaySecret};
+    use maka_remote_transport::{
+        HOST_ALPN, PeerEndpoint, Relay, ServerProfile,
+        maka_server::{InviteRequest, InviteRole, MakaServer},
+        server::{RelayServer, RelayTls},
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(25), async {
+        let state = tempfile::tempdir().unwrap();
+        let root_secret = "r4-https-to-relay-reuse-secret";
+        let secret = RelaySecret::new(root_secret).unwrap();
+        let tls = RelayTls::self_signed(vec!["localhost".into()]).unwrap();
+        let relay = RelayServer::bind(
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+            None,
+            Some(&tls),
+            Some(root_secret),
+        )
+        .await
+        .unwrap();
+        let route = RelayEndpoint {
+            url: format!("https://localhost:{}/", relay.https_addr().unwrap().port()),
+            quic_port: None,
+            cert_sha256: relay.cert_sha256().map(hex::encode),
+        };
+        let configured = Relay::new(&route, None, Some(root_secret.into())).unwrap();
+
+        let mut opts = server_options(&state);
+        opts.api_https = Some("127.0.0.1:0".parse().unwrap());
+        opts.api_http = None;
+        // Advertise an unresolvable LAN hostname in /health so shutting down proxy_listener
+        // cuts all HTTPS reachability while keeping MakaServer alive on the control relay.
+        opts.advertise_host = Some("lan.invalid".into());
+        opts.credentials =
+            Some(RelayTls::self_signed(vec!["127.0.0.1".into(), "lan.invalid".into()]).unwrap());
+        let (server, ready) =
+            MakaServer::bind_with_control_relays(opts, &[configured])
+                .await
+                .unwrap();
+        let upstream_https = ready.api_https_addr.unwrap();
+        let server_pin = ready.cert_sha256.clone().expect("Server leaf TLS pin");
+
+        // Transparent TCP forwarder in front of Server's pinned HTTPS listener so we can simulate
+        // leaving the LAN (shutting down HTTPS reachability) while Server stays alive on the relay.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_https_url = format!("https://{}/", proxy_listener.local_addr().unwrap());
+        let proxy_cancel = tokio_util::sync::CancellationToken::new();
+        let proxy_stop = proxy_cancel.clone();
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = proxy_stop.cancelled() => break,
+                    accepted = proxy_listener.accept() => {
+                        let Ok((mut inbound, _)) = accepted else { break; };
+                        let conn_stop = proxy_stop.clone();
+                        tokio::spawn(async move {
+                            if let Ok(mut outbound) = tokio::net::TcpStream::connect(upstream_https).await {
+                                tokio::select! {
+                                    () = conn_stop.cancelled() => {}
+                                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        let invite = server
+            .inviter()
+            .create_invite(InviteRequest {
+                role: InviteRole::Device,
+                label: Some("roaming-desktop".into()),
+                ttl_secs: 300,
+                max_uses: 1,
+                control: false,
+            })
+            .await
+            .unwrap();
+        let profile = invite.profile.expect("control relay profile");
+        let device = DeviceIdentity::generate().unwrap();
+        let file = state.path().join("roaming.server.json");
+        let enrolled = ServerConnection::enroll(
+            &file,
+            &device,
+            ServerEnrollment {
+                server_url: profile.locator().unwrap(),
+                server_urls: vec![proxy_https_url.clone()],
+                invite_token: invite.token,
+                cert_sha256: Some(server_pin),
+                device_name: "RoamingDesktop".into(),
+                allow_insecure_http: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        drop(enrolled);
+
+        // Seed disk with a healthy G0 (28 days left, well outside the 7d rotation window) that
+        // differs from the Server's current 29-30d G1 bucket, then load Desktop on relay.
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let g0 = secret
+            .mint_grant(
+                RelayGrantScope::Fleet,
+                Some(device.public_key()),
+                now_secs + FLEET_GRANT_MIN_TTL_SECS - 24 * 3600,
+            )
+            .unwrap();
+        let mut disk: Value =
+            serde_json::from_slice(&tokio::fs::read(&file).await.unwrap()).unwrap();
+        disk["serverProfile"]["relayGrants"][&route.url] = json!(g0);
+        tokio::fs::write(&file, serde_json::to_vec(&disk).unwrap())
+            .await
+            .unwrap();
+
+        let conn = ServerConnection::load_with_identity(&file, Some(&device))
+            .await
+            .unwrap()
+            .unwrap();
+        let ep_g0 = conn.relay_endpoint().expect("bound G0 endpoint");
+
+        // Open a real active relay-only QUIC data link on ep_g0 to a peer Host on the same relay.
+        let host_id = DeviceIdentity::generate().unwrap();
+        let host_grant = secret
+            .mint_grant(
+                RelayGrantScope::Fleet,
+                Some(host_id.public_key()),
+                now_secs + FLEET_GRANT_MIN_TTL_SECS,
+            )
+            .unwrap();
+        let host_relay = Relay::new(&route, None, Some(host_grant)).unwrap();
+        let host_ep = Arc::new(PeerEndpoint::bind_alpn(&host_id, &[host_relay], true, vec![HOST_ALPN.to_vec()]).await.unwrap());
+        let host_accept = tokio::spawn({
+            let host_ep = host_ep.clone();
+            async move {
+                let incoming = host_ep.accept().await.expect("incoming peer conn");
+                let peer_conn = incoming.await.expect("handshake");
+                // Echo two independent bidirectional streams: one before roam, one after HTTPS->relay handoff.
+                for _ in 0..2 {
+                    let (mut send, mut recv) = peer_conn.accept_bi().await.expect("accept bi");
+                    let msg = recv.read_to_end(64).await.expect("read bi");
+                    send.write_all(&msg).await.expect("write bi");
+                    send.finish().expect("finish bi");
+                    let _ = send.stopped().await;
+                }
+            }
+        });
+        let active_link = ep_g0
+            .connect_route(&host_id.public_key(), &route)
+            .await
+            .expect("open active data link over G0 endpoint");
+        {
+            use tokio::io::AsyncReadExt;
+            let mut stream = active_link.open_bi().await.unwrap();
+            stream.write_all(b"before-roam").await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf, b"before-roam");
+        }
+
+        // 1. Enter LAN -> switch control plane to pinned HTTPS, keeping ep_g0 alive for active_link.
+        assert!(conn.reprobe_fastest().await);
+        assert!(conn.relay_endpoint().is_none());
+        assert!(!ep_g0.is_closed(), "switching control to HTTPS must not close shared active ep_g0");
+
+        // 2. Fetch directory over pinned HTTPS -> Server rotates grant to newer G1 (G1 != G0).
+        conn.directory().await.expect("directory over pinned HTTPS");
+        let after_g1: Value = serde_json::from_slice(&tokio::fs::read(&file).await.unwrap()).unwrap();
+        let saved_profile: ServerProfile =
+            serde_json::from_value(after_g1["serverProfile"].clone()).unwrap();
+        assert_ne!(
+            saved_profile.relay_grants[&route.url], g0,
+            "directory over HTTPS must persist rotated G1 grant"
+        );
+
+        // 3. Leave LAN -> shut down pinned HTTPS proxy so next directory() must fail over back to relay.
+        proxy_cancel.cancel();
+        let _ = proxy_task.await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        conn.directory()
+            .await
+            .expect("HTTPS -> relay failover must succeed");
+        let ep_after = conn
+            .relay_endpoint()
+            .expect("relay endpoint after handoff");
+        assert!(
+            Arc::ptr_eq(&ep_g0, &ep_after),
+            "HTTPS -> relay handoff must reuse healthy G0 endpoint instead of self-preempting after G1 rotation"
+        );
+
+        // 4. Prove active_link over ep_g0 is still alive and passes traffic (zero relay preemption).
+        {
+            use tokio::io::AsyncReadExt;
+            let mut stream = active_link.open_bi().await.unwrap();
+            stream.write_all(b"after-handoff").await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf, b"after-handoff");
+        }
+        host_accept.await.unwrap();
+
+        drop(active_link);
+        host_ep.close().await;
+        drop(conn);
+        ep_g0.close().await;
+        server.shutdown().await.unwrap();
+        relay.shutdown().await.unwrap();
+    })
+    .await
+    .expect("R4 HTTPS -> relay reuse test timed out");
+}

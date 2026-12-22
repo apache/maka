@@ -121,6 +121,20 @@ impl Command {
                     let preview: Value =
                         query(host, "agent", "previewRoomInvite", json!({"uri": uri})).await?;
                     if let Some(id) = preview.get("sessionId") {
+                        if preview
+                            .get("needsRouteRefresh")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            let name = name.unwrap_or_else(maka_remote_pairing::default_host_name);
+                            return mutate(
+                                host,
+                                "agent",
+                                "joinRoom",
+                                json!({"uri": uri, "name": name}),
+                            )
+                            .await;
+                        }
                         return Ok(
                             json!({"sessionId": id, "membershipId": preview["membershipId"]}),
                         );

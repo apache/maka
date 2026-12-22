@@ -218,21 +218,25 @@ export function createWorkspaceFiles(
     return { items: content(''), files, notes };
   });
   const filtering = () => !!query().trim();
+  function resolveFile(id: string) {
+    const sessionId = options.sessionId();
+    return sessionId && options.active() && (filtering() ? resultFiles() : browse().files).has(id)
+      ? { sessionId, path: { bytesBase64: id } }
+      : null;
+  }
   function open(id: string) {
-    const sid = options.sessionId();
-    if (!sid || !options.active() || !(filtering() ? resultFiles() : browse().files).has(id))
-      return;
-    const path = { bytesBase64: id };
+    const target = resolveFile(id);
+    if (!target) return;
     options.openFile({
-      sessionId: sid,
-      path,
-      parent: parentPathOf(path),
-      title: host.pathLabel(path),
+      ...target,
+      parent: parentPathOf(target.path),
+      title: host.pathLabel(target.path),
     });
   }
   return {
     sessionId: options.sessionId,
     query,
+    resolveFile,
     open,
     actions(entry: TreeEntry) {
       return treeFileActions(

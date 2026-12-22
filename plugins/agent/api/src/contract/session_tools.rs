@@ -587,6 +587,7 @@ pub struct SessionStopOutput {
 pub enum SessionManageAction {
     CreateRoomInvite {
         mode: InviteMode,
+        #[schemars(range(min = 1, max = 1000))]
         max_uses: u32,
         expires_at_ms: u64,
     },
@@ -594,9 +595,15 @@ pub enum SessionManageAction {
         invite_id: String,
     },
     LeaveRoom,
+    RoomReadCore,
+    RoomDetachGuestAgent {
+        local_session_id: String,
+    },
     JoinRoom {
         uri: String,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_display_name: Option<String>,
     },
     Update {
         #[serde(default)]

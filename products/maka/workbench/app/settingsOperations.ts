@@ -324,7 +324,18 @@ export function createSettingsOperations(host: Host) {
                 await notifyRecovered(original, value, afterKnown);
                 continue;
               }
-              if (original.endpoint === 'settings' && original.method === 'storageCleanup') {
+              if (
+                original.endpoint === 'settings' &&
+                [
+                  'storageCleanup',
+                  'createModelShareInvite',
+                  'reissueModelShareInvite',
+                  'updateModelShare',
+                  'revokeModelShare',
+                  'connectModelShare',
+                  'removeModelShareSource',
+                ].includes(original.method)
+              ) {
                 await notifyRecovered(original, value, afterKnown);
                 continue;
               }

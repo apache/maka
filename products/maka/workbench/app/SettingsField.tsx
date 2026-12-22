@@ -44,12 +44,13 @@ type SettingsInputProps = {
   placeholder?: string;
 };
 
-const inputStyle = (disabled?: boolean) => ({
+export const settingsFieldInputStyle = (disabled?: boolean) => ({
   borderWidth: lineWidth(),
   borderColor: C.line,
   borderRadius: inputBorderRadius(),
   backgroundColor: C.background,
   color: disabled ? C.muted : C.text,
+  placeholderColor: C.muted,
   paddingHorizontal: 12,
   paddingVertical: 4,
   ...inputTextStyle,
@@ -74,7 +75,7 @@ export function SettingsEditor(props: SettingsInputProps) {
       autoCapitalize="none"
       autoCorrect={false}
       style={{
-        ...inputStyle(props.disabled),
+        ...settingsFieldInputStyle(props.disabled),
         flex: 1,
         minHeight: inputTextStyle.lineHeight + 2 * (compact() ? 4 : 8) + 2,
       }}
@@ -116,9 +117,8 @@ export function SettingsField(
         autoCapitalize="none"
         autoCorrect={false}
         style={{
-          ...inputStyle(props.disabled),
+          ...settingsFieldInputStyle(props.disabled),
           ...(props.error ? { borderColor: C.danger } : {}),
-          placeholderColor: C.muted,
           height: 32,
         }}
         focusStyle={{ borderColor: C.accent }}

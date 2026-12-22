@@ -62,7 +62,7 @@ export function ScopePills(props: {
                 accessibilityState={{ selected: active() }}
                 hitSlop={{ top: 4, bottom: 4 }}
                 onPress={() => props.onSelect(item().id)}
-                class="active:opacity-75 transition-colors duration-150"
+                class="active:opacity-75 transition-colors duration-150 motion-reduce:transition-none"
                 style={{
                   minHeight: 36,
                   paddingHorizontal: 14,

@@ -350,23 +350,25 @@ export function PersonalTerminals(props: {
 export function TerminalCloseConfirmDialog(props: { model: TerminalsModel }) {
   const model = props.model;
   return (
-    <If when={Boolean(model.pendingCloseConfirm())}>
-      <ModalDialog size="alert" onCancel={model.cancelPendingClose}>
-        <DialogHeader
-          title={tr('Close running terminal?')}
-          detail={tr('A command is still running in this terminal pane.')}
+    <ModalDialog
+      open={Boolean(model.pendingCloseConfirm())}
+      size="alert"
+      onCancel={model.cancelPendingClose}
+    >
+      <DialogHeader
+        title={tr('Close running terminal?')}
+        detail={tr('A command is still running in this terminal pane.')}
+      />
+      <DialogFooter>
+        <SettingsButton
+          label={tr('Cancel')}
+          tone="quiet"
+          autoFocus
+          onPress={model.cancelPendingClose}
         />
-        <DialogFooter>
-          <SettingsButton
-            label={tr('Cancel')}
-            tone="quiet"
-            autoFocus
-            onPress={model.cancelPendingClose}
-          />
-          <SettingsButton label={tr('Close')} tone="danger" onPress={model.confirmPendingClose} />
-        </DialogFooter>
-      </ModalDialog>
-    </If>
+        <SettingsButton label={tr('Close')} tone="danger" onPress={model.confirmPendingClose} />
+      </DialogFooter>
+    </ModalDialog>
   );
 }
 

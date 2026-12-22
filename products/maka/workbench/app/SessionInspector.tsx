@@ -63,6 +63,7 @@ import {
   C,
   captionTextStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingElevation,
   floatingStyle,
   fontSizes,
@@ -933,6 +934,7 @@ export function SessionInspector(props: {
                   align="end"
                   offset={4}
                   margin={8}
+                  {...dropdownMotionProps('bottom', 'end')}
                   popupStyle={{ ...floatingStyle(), width: 184 }}
                   trigger={
                     <Button

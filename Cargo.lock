@@ -6776,6 +6776,7 @@ dependencies = [
  "maka-goal",
  "maka-host-runtime",
  "maka-plugin-core",
+ "maka-room-runtime",
  "maka-sandbox",
  "maka-scheduler",
  "maka-skills",
@@ -6856,6 +6857,7 @@ dependencies = [
  "maka-i18n-build",
  "maka-plugin-core",
  "maka-provider-protocol",
+ "maka-room-runtime",
  "maka-sandbox",
  "regress",
  "ropey",
@@ -6919,6 +6921,7 @@ dependencies = [
  "maka-process",
  "maka-processes-native",
  "maka-providers",
+ "maka-room-runtime",
  "maka-sandbox",
  "maka-scheduler",
  "maka-session-import",
@@ -6982,6 +6985,7 @@ dependencies = [
  "maka-event-log",
  "maka-plugin-core",
  "maka-provider-protocol",
+ "maka-room-runtime",
  "maka-sandbox",
  "maka-session-state",
  "regex",
@@ -7003,18 +7007,21 @@ dependencies = [
 name = "maka-app-client"
 version = "0.4.0"
 dependencies = [
+ "futures-util",
  "libsqlite3-sys",
  "maka-agent-facts",
  "maka-capabilities",
  "maka-host-runtime",
  "maka-plugin-core",
  "maka-remote-client",
+ "maka-remote-transport",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "sqlx",
  "tempfile",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tracing",
  "uuid",
@@ -8124,6 +8131,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
+ "tracing",
  "uuid",
 ]
 
@@ -8165,6 +8173,7 @@ dependencies = [
  "maka-host-runtime",
  "maka-packages",
  "maka-remote-pairing",
+ "n0-error",
  "netdev",
  "rcgen",
  "reqwest",
@@ -8185,6 +8194,15 @@ dependencies = [
  "url",
  "uuid",
  "x509-parser",
+]
+
+[[package]]
+name = "maka-room-runtime"
+version = "0.4.0"
+dependencies = [
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -8277,6 +8295,7 @@ dependencies = [
  "tokio-util",
  "unicode-normalization",
  "uuid",
+ "zstd 0.14.5",
 ]
 
 [[package]]

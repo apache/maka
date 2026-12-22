@@ -105,6 +105,7 @@ import {
   documentTargets,
   extractArtifactAttachmentMentions,
   extractDocumentAssetMentions,
+  extractFoldedWorkerReportSummaries,
   extractHistoryAttachmentMentions,
   extractWorkerReportSummary,
   isActiveStreamingRow,
@@ -170,6 +171,7 @@ import {
   advanceWorkMetadataThrough,
   applyWorkTailThought,
   hasTextPrefix,
+  hasCompleteBody,
   sameHistoryRow,
   compareHistoryOrder,
   historyTurnKey,
@@ -179,6 +181,7 @@ import {
   rootEventSequence,
   historyFollowPosition,
   historyFollowTail,
+  roomOnlyTurns,
   compareRows,
   HistoryRows,
   PendingToolSettlements,
@@ -189,6 +192,7 @@ import {
   groupStepsFollowCursor,
   senderSession,
   isReplyWithActions,
+  recentReplyTarget,
   stableRowId,
   replaceHistoryMetadata,
   pruneConversationWindowStates,
@@ -300,6 +304,8 @@ import { BotRestart } from '../../../../products/maka/workbench/app/BotRestart';
 import { sameValue } from '../../../shared/value';
 import { SessionAutomationsBadge } from '../../../../products/maka/workbench/app/Automations';
 import { DiscoveryPanel } from '../../../../products/maka/workbench/app/DiscoveryPanel';
+import { pickFallbackNativeModel } from '../../../../products/maka/workbench/app/discoveryCore';
+import { readSettingsModels } from '../../../../products/maka/workbench/app/settingsModels';
 import {
   botOutlineSources,
   quoteBotMessage,
@@ -336,6 +342,7 @@ import {
   botSelectionId,
   historySelectionId,
   isBotMessageExportable,
+  recentBotReply,
   isHistoryRowExportable,
   parseBotSelectionId,
   parseHistorySelectionId,
@@ -344,6 +351,7 @@ import {
   createMessageBatchExportController,
   MessageSelectionBar,
 } from '../../../../products/maka/workbench/app/MessageSelectionBar';
+import { formatBotMessagePlainText } from '../../../../products/maka/workbench/app/botChoicesCore';
 import type { BotTranscriptMessage } from '../../../../products/maka/workbench/app/botTranscript';
 import { InlineSections, MarkdownToc } from '../../../../products/maka/workbench/app/MarkdownToc';
 import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
@@ -352,8 +360,14 @@ import { compactTranscriptSize } from '../../../../products/maka/workbench/app/Q
 import { FinalActions } from '../../../../products/maka/workbench/app/FinalActions';
 import { SideNotes } from '../../../../products/maka/workbench/app/SideQuestionCard';
 import {
+  readOriginal,
+  reportClipboardError,
+  writeClipboardText,
+} from '../../../../products/maka/workbench/app/MessageCopy';
+import {
   MessageEdit,
   MessageEditor,
+  RegenerateInFork,
   TurnRetry,
   type InlineEdit,
 } from '../../../../products/maka/workbench/app/MessageEdit';
@@ -515,6 +529,7 @@ export type ConversationHandle = Omit<
   captureScrollPosition(): Promise<void>;
   focus(): void;
   /** A null target follows the current live turn; `reload` reads the tail again. */
+  copyReply(argument?: string): Promise<boolean>;
   jumpLatest(turnId: string | null, reload?: boolean): void;
   navigateAdjacentTurn(direction: -1 | 1): void;
   refresh(): Promise<any>;
@@ -566,22 +581,13 @@ type ConversationProps = {
   /** Real split-pane opener (never a replace-in-place fallback). */
   openBeside?(sessionId: string): void;
   besideSessionIds?(): readonly string[];
-  /**
-   * Edit and resend a user message, or regenerate a reply (desktop): fork before
-   * the turn with its text, which the fork sends when `send` is set.
-   */
-  edit?(
-    action: Extract<SessionAction, { kind: 'fork' }>,
-    text: string,
-    send: boolean,
-  ): Promise<boolean>;
+  regenerate?(action: Extract<SessionAction, { kind: 'fork' }>, text: string): Promise<boolean>;
   /** The message this conversation was opened to send, before `takePrefill` takes it. */
   firstMessage?(): {
     text: string;
     quotes?: readonly QuoteRef[];
     files?: readonly { name: string; bytes: number; image?: boolean }[];
   } | null;
-  /** Text for an empty draft once it loads, taken once (a fork made to edit or regenerate). */
   takePrefill?(available: boolean): {
     text: string;
     send: boolean;
@@ -701,15 +707,6 @@ export function Conversation(props: ConversationProps) {
         return openingUserMessage(turn, turnId, null);
     }
     return openingUserMessage(turn, turnId, historyWindow()?.before);
-  };
-  const opensTurn = (row: Row) => {
-    const first = loadedOpening(historyTurnKey(row));
-    return (
-      first !== null &&
-      first.position !== undefined &&
-      row.position !== undefined &&
-      sameHistoryRow(first.position, row.position)
-    );
   };
   const overlay = new TranscriptOverlay();
   const transient = signal(overlay.snapshot());
@@ -2004,6 +2001,7 @@ export function Conversation(props: ConversationProps) {
     const showWork = !(botChat && props.compact);
     const result: DisplayEntry[] = [];
     const summaries = new Set<string>();
+    const hiddenRoomTurns = roomOnlyTurns(section.rowsById.values());
     // Until the Host has said whether this is the Bot, assume it is: showing the model's
     // own text on the Bot's Chat would publish internal output, while a short blank on an
     // ordinary conversation only delays it. Reading a Bot never becomes visible by failing.
@@ -2051,10 +2049,13 @@ export function Conversation(props: ConversationProps) {
           (row) =>
             (row.position === undefined || row.position.kind === 'live') &&
             row.turnId === turnId &&
-            row.tool?.call?.name === 'sleep',
+            (row.tool?.call?.name === 'sleep' ||
+              row.work?.slept === true ||
+              row.foldedWork?.slept === true),
         );
         if (
           turn &&
+          bot.outboxStatus() === 'ready' &&
           botTurnEnding({
             finished,
             outcome: turnOutcome(turn),
@@ -2120,6 +2121,13 @@ export function Conversation(props: ConversationProps) {
         flushSources();
         citationTurn = turnId;
       }
+      if (
+        turnId !== undefined &&
+        hiddenRoomTurns.has(turnId) &&
+        row?.role !== 'compaction' &&
+        (!botChat || bot.forTurn(turnId).length === 0)
+      )
+        continue;
       if (botChat && turnId !== openTurn) {
         speak();
         openTurn = turnId;
@@ -2340,6 +2348,7 @@ export function Conversation(props: ConversationProps) {
       landmarks: landmarks(),
       userRows: history.userRows.values(),
       rowsByTurn: history.byTurn,
+      reading: reading(),
       botView: view,
       botMessagesForTurn: botTurns ? (turnKey) => botTurns.get(turnKey) ?? [] : undefined,
       onInvalidLandmark: () => {
@@ -2821,9 +2830,29 @@ export function Conversation(props: ConversationProps) {
     if (!current.missingAttachments.size) attachmentMetadataFailed.set(false);
   };
   const chatHistoryView = (): HistoryListView =>
-    platform.idiom !== 'terminal' && reading() === 'chat' && botView() !== 'bot'
-      ? 'chat'
-      : 'conversation';
+    platform.idiom !== 'terminal' && reading() === 'chat' ? 'chat' : 'conversation';
+  const rowStartTimestamp = (row: Pick<Row, 'timestamp' | 'timing'>): number | null => {
+    const ts = typeof row.timestamp === 'number' ? row.timestamp : null;
+    const started = typeof row.timing?.startedAt === 'number' ? row.timing.startedAt : null;
+    if (ts !== null && started !== null) return Math.min(ts, started);
+    return ts ?? started;
+  };
+  const syncBotOutboxCoverage = () => {
+    if (botView() !== 'bot') return;
+    let oldest: number | null = null;
+    for (const row of historyRows().ordered) {
+      const start = rowStartTimestamp(row);
+      if (start !== null && (oldest === null || start < oldest)) {
+        oldest = start;
+      }
+    }
+    if (oldest !== null) void bot.ensureCoveredBefore(oldest);
+  };
+  effect(() => {
+    if (stableBotView() === 'bot') {
+      untracked(() => syncBotOutboxCoverage());
+    }
+  });
   const history = async (
     through: number | null,
     position: HistoryPosition,
@@ -2953,6 +2982,7 @@ export function Conversation(props: ConversationProps) {
         )
           loadTurnWork(key);
       }
+      syncBotOutboxCoverage();
       if (subscription && page.after === null && latestKnown > page.through)
         void follow().catch(report);
       return true;
@@ -3268,6 +3298,7 @@ export function Conversation(props: ConversationProps) {
     acceptReadState(observed.session, observed.through);
     latestKnown = Math.max(latestKnown, observed.through);
     if (observed.session.revision >= sessionRevision()) {
+      const nextBackend = observed.session.backend ?? observed.rememberedBackend ?? null;
       batch(() => {
         sessionRevision.set(observed.session.revision);
         title.set(observed.session.title);
@@ -3275,7 +3306,7 @@ export function Conversation(props: ConversationProps) {
         archived.set(observed.session.archived);
         workspace.set(observed.session.workspace.path);
         permissions.observe(observed.session);
-        backend.set(observed.session.backend ?? observed.rememberedBackend ?? null);
+        if (!sameBackend(backend(), nextBackend)) backend.set(nextBackend);
       });
     }
     readLandmarks(observed.through);
@@ -3333,7 +3364,7 @@ export function Conversation(props: ConversationProps) {
         refreshFrom = null;
         const currentWindow = historyWindow();
         if (currentWindow?.after === null) {
-          const tail = historyFollowTail(rows(), owner.view);
+          const tail = historyFollowTail(rows(), owner.view, botView() !== 'ordinary');
           const changedRows = [...executorTextChanges].flatMap((id) => {
             const row = historyRows().byMessage.get(id);
             return row && row !== tail && row.position?.kind === 'live' ? [row] : [];
@@ -4131,6 +4162,7 @@ export function Conversation(props: ConversationProps) {
             historyWindow.set({ ...current, [direction]: page[direction] });
             publishHistory(page.chunks, page.through, direction === 'before');
           });
+          if (direction === 'before') syncBotOutboxCoverage();
           if (historyWindow()?.after === null && latestKnown > page.through) {
             if (direction === 'after' && page.after === null) reconcilePendingOnTail = true;
             void follow().catch(report);
@@ -4224,7 +4256,8 @@ export function Conversation(props: ConversationProps) {
   };
   const revealRow = (row: Row) => {
     const id = stableRowId(row);
-    if (botView() !== 'ordinary' && botChatHidesRow(row)) {
+    const isBotChat = botView() !== 'ordinary';
+    const revealInTrajectory = () => {
       const previous = reading();
       innerReader.set(null);
       reading.set('trajectory');
@@ -4234,10 +4267,22 @@ export function Conversation(props: ConversationProps) {
         throw new UiError('The original message is not available in this conversation.');
       }
       jumpTrajectoryEntry(key);
+    };
+    if (isBotChat && botChatHidesRow(row)) {
+      revealInTrajectory();
+      return;
+    }
+    const rowTurn = historyTurnKey(row);
+    if (
+      rowTurn !== undefined &&
+      row.role !== 'compaction' &&
+      roomOnlyTurns(historyRows().byTurn.get(rowTurn) ?? [row]).has(rowTurn) &&
+      (!isBotChat || bot.forTurn(rowTurn).length === 0)
+    ) {
+      revealInTrajectory();
       return;
     }
     reading.set('chat');
-    const rowTurn = historyTurnKey(row);
     if (rowTurn !== undefined) {
       const turn = projectedTurn(rowTurn);
       if (turn) unfoldTurn(turn);
@@ -4388,6 +4433,11 @@ export function Conversation(props: ConversationProps) {
     };
     navigation.set(target);
     try {
+      const isNavActive = () => alive && navigation() === target;
+      const botLoad =
+        botView() === 'bot' && item.botReply && bot.forTurn(item.turnKey).length === 0
+          ? bot.ensureTurnLoaded(item.turnKey, { isActive: isNavActive })
+          : null;
       if (
         !(await resetHistory(
           position,
@@ -4396,11 +4446,25 @@ export function Conversation(props: ConversationProps) {
             if (!page.chunks.some((chunk) => historyTurnKey(chunk) === item.turnKey))
               throw new UiError('This turn is no longer available.');
           },
-          () => navigation() === target,
+          isNavActive,
         ))
       )
         return;
-      if (navigation() !== target) return;
+      if (botLoad) {
+        await botLoad;
+      } else if (botView() === 'bot' && bot.forTurn(item.turnKey).length === 0) {
+        let targetStart: number | null = null;
+        for (const row of historyRows().byTurn.get(item.turnKey) ?? []) {
+          const start = rowStartTimestamp(row);
+          if (start !== null && (targetStart === null || start < targetStart)) {
+            targetStart = start;
+          }
+        }
+        if (targetStart !== null) {
+          await bot.ensureCoveredBefore(targetStart, { isActive: isNavActive });
+        }
+      }
+      if (!isNavActive()) return;
       if (chapter) turnToc.jumpTo(chapter, item.turnKey);
       else if (reading() === 'trajectory') jumpTrajectoryTurn(item.turnKey);
       else {
@@ -4636,6 +4700,32 @@ export function Conversation(props: ConversationProps) {
     return {
       model: nativeModelSelection(backend),
       thinkingLevel: backend.thinkingLevel ?? null,
+    };
+  };
+  const discoverySelection = async () => {
+    const observed = await observe();
+    if (!alive) return null;
+    const backend = observed.session.backend ?? observed.rememberedBackend;
+    if (backend?.kind === 'model') {
+      const resolved = await host.query('agent', 'model', { backend });
+      if (!alive) return null;
+      if (resolved.kind !== 'ready')
+        throw new UiError('Model unavailable: {model}. Choose another model.', {
+          model: backend.modelId,
+        });
+      return {
+        model: nativeModelSelection(backend),
+        thinkingLevel: backend.thinkingLevel ?? null,
+      };
+    }
+    const catalog = await readSettingsModels(host, () => alive);
+    if (!alive || !catalog) return null;
+    const fallback = pickFallbackNativeModel(catalog);
+    if (!fallback)
+      throw new UiError('Add a native API model connection in Models settings to run discovery.');
+    return {
+      model: fallback.selection,
+      thinkingLevel: null,
     };
   };
   // Goal iterations run on the conversation's own source, native model or external Agent.
@@ -5694,35 +5784,23 @@ export function Conversation(props: ConversationProps) {
       return;
     void send(text, expectedBackend, false, delivery);
   };
-  const sendExternalPrompt = (
-    input: string | { text?: string; quotes?: QuoteRef[] },
-  ): ExternalPromptSendResult => {
-    const text = typeof input === 'string' ? input : (input.text ?? '');
-    const externalQuotes = (typeof input === 'string' ? [] : (input.quotes ?? [])).filter((q) =>
-      q.text.trim(),
-    );
-    if (!alive || pendingStop !== null || (!text.trim() && externalQuotes.length === 0))
-      return 'blocked';
-    if (externalQuotes.length > 16) {
-      notice.set(tr('Too many quotes'));
-      return 'reported';
-    }
-    if (sendBlock()) {
-      notice.set(
-        uiMessage(
-          'This message was not sent. Your draft is kept; check the status below before trying again.',
-        ),
-      );
-      return 'reported';
-    }
-    const delivery: 'steer' | 'queue' = 'steer';
-    if (modelLoading(delivery)) return 'blocked';
+  const submitExternalPrompt = (
+    text: string,
+    externalQuotes: QuoteRef[],
+  ): { kind: 'blocked' | 'reported'; reason: UiText } | null => {
+    if (!alive || (!text.trim() && externalQuotes.length === 0))
+      return { kind: 'blocked', reason: uiMessage('Could not send the message.') };
+    if (pendingStop !== null) return { kind: 'blocked', reason: uiMessage('Stopping…') };
+    if (externalQuotes.length > 16) return { kind: 'reported', reason: tr('Too many quotes') };
+    const block = sendBlock();
+    if (block) return { kind: 'reported', reason: block.message };
+    const delivery = 'steer';
+    if (modelLoading(delivery)) return { kind: 'blocked', reason: uiMessage('Loading models…') };
     let selected: ReturnType<typeof sendSelection>;
     try {
       selected = sendSelection(delivery, backend() ?? undefined);
     } catch (reason) {
-      report(reason, 'Could not send the message.');
-      return 'reported';
+      return { kind: 'reported', reason: errorText(reason, 'Could not send the message.') };
     }
     const savedComposerEdit: ComposerDraftEdit = {
       text: draft(),
@@ -5746,8 +5824,19 @@ export function Conversation(props: ConversationProps) {
     heldDraft = savedComposerEdit;
     holding = true;
     error.set('');
-    if (props.compact) list?.scrollToEnd({ animated: false });
     void freezeSend(frozen);
+    return null;
+  };
+  const sendExternalPrompt: ConversationHandle['sendExternalPrompt'] = (input) => {
+    const failure = submitExternalPrompt(
+      typeof input === 'string' ? input : (input.text ?? ''),
+      typeof input === 'string' ? [] : (input.quotes ?? []).filter((q) => q.text.trim()),
+    );
+    if (failure) {
+      if (failure.kind === 'reported') notice.set(failure.reason);
+      return failure.kind;
+    }
+    if (props.compact) list?.scrollToEnd({ animated: false });
     return 'sent';
   };
   const connected = () => transcriptStatus() === 'live' && !props.connectionLost();
@@ -6053,23 +6142,40 @@ export function Conversation(props: ConversationProps) {
     );
   };
 
-  const recordWorkerReportRow = (row: Row, coverage?: RowTextCoverage): string | undefined => {
-    const turnKey = historyTurnKey(row);
-    recordTurnFallback(turnKey, row.position, row.metadataThrough ?? latestKnown, row.field);
-    if (turnKey === undefined) return undefined;
-    const summary = extractWorkerReportSummary(row, coverage);
-    if (!summary) return undefined;
+  const recordWorkerReportSummaries = (
+    turnKey: string | undefined,
+    summaries: readonly WorkerReportSummary[],
+  ): string | undefined => {
+    if (turnKey === undefined || summaries.length === 0) return undefined;
     let bucket = workerReportsByTurn.get(turnKey);
     if (!bucket) {
       bucket = new Map();
       workerReportsByTurn.set(turnKey, bucket);
     }
-    const existing = bucket.get(row.key);
-    if (!existing || isMoreCompleteCoverage(existing.coverage, summary.coverage)) {
-      bucket.set(row.key, summary);
-      return turnKey;
+    let updated = false;
+    for (const summary of summaries) {
+      const existing = bucket.get(summary.key);
+      if (
+        !existing ||
+        isMoreCompleteCoverage(existing.coverage, summary.coverage) ||
+        existing.attachmentIds.join(',') !== summary.attachmentIds.join(',')
+      ) {
+        bucket.set(summary.key, summary);
+        updated = true;
+      }
     }
-    return undefined;
+    return updated ? turnKey : undefined;
+  };
+
+  const recordWorkerReportRow = (row: Row, coverage?: RowTextCoverage): string | undefined => {
+    const turnKey = historyTurnKey(row);
+    recordTurnFallback(turnKey, row.position, row.metadataThrough ?? latestKnown, row.field);
+    if (turnKey === undefined) return undefined;
+    const summaries: WorkerReportSummary[] = [];
+    const raw = extractWorkerReportSummary(row, coverage);
+    if (raw) summaries.push(raw);
+    summaries.push(...extractFoldedWorkerReportSummaries(row));
+    return recordWorkerReportSummaries(turnKey, summaries);
   };
 
   type BotWindowCoverage = {
@@ -6442,8 +6548,20 @@ export function Conversation(props: ConversationProps) {
           const page = await history(fence, position, 'chat');
           if (!current) return;
           fence = page.through;
+          const foldedAffectedBotTurns = new Set<string>();
           for (const chunk of page.chunks) {
-            recordTurnFallback(historyTurnKey(chunk), chunk.position, fence, chunk.field);
+            const chunkTurn = historyTurnKey(chunk);
+            recordTurnFallback(chunkTurn, chunk.position, fence, chunk.field);
+            if (view === 'bot' && (chunk.work || chunk.foldedWork)) {
+              const foldedSummaries = extractFoldedWorkerReportSummaries({
+                key: historyRowKey(chunk.position, chunk.work ? 'work' : chunk.field),
+                metadataThrough: fence,
+                work: chunk.work,
+                foldedWork: chunk.foldedWork,
+              });
+              const updatedTurn = recordWorkerReportSummaries(chunkTurn, foldedSummaries);
+              if (updatedTurn !== undefined) foldedAffectedBotTurns.add(updatedTurn);
+            }
           }
           const pageChanged = mergeHistoryPage(
             page.chunks.filter(
@@ -6458,36 +6576,36 @@ export function Conversation(props: ConversationProps) {
             true,
             fence,
           );
-          if (pageChanged.length > 0) {
-            const pageReady: Row[] = [];
-            for (const row of pageChanged) {
-              if (rowTextCoverage(row).complete) {
-                pendingScanRows.delete(row.key);
-                pageReady.push(row);
-              } else {
-                pendingScanRows.set(row.key, row);
-              }
+          const pageReady: Row[] = [];
+          for (const row of pageChanged) {
+            if (rowTextCoverage(row).complete) {
+              pendingScanRows.delete(row.key);
+              pageReady.push(row);
+            } else {
+              pendingScanRows.set(row.key, row);
             }
-            if (pageReady.length > 0) {
-              const affectedBotTurns = new Set<string>();
-              assetIndex.batch(
-                () => {
+          }
+          if (pageReady.length > 0 || foldedAffectedBotTurns.size > 0) {
+            const affectedBotTurns = new Set<string>(foldedAffectedBotTurns);
+            assetIndex.batch(
+              () => {
+                if (pageReady.length > 0) {
                   upsertRowsIntoAssetIndex(pageReady, botChat, ws, { affectedBotTurns });
-                  if (view === 'bot' && affectedBotTurns.size > 0) {
-                    const known = historyRows();
-                    const coverage = buildBotWindowCoverage(known);
-                    for (const turn of affectedBotTurns) {
-                      const messages = bot.forTurn(turn);
-                      if (messages.length > 0) {
-                        syncBotTurn(turn, messages, known, ws, coverage);
-                      }
+                }
+                if (view === 'bot' && affectedBotTurns.size > 0) {
+                  const known = historyRows();
+                  const coverage = buildBotWindowCoverage(known);
+                  for (const turn of affectedBotTurns) {
+                    const messages = bot.forTurn(turn);
+                    if (messages.length > 0) {
+                      syncBotTurn(turn, messages, known, ws, coverage);
                     }
                   }
-                },
-                { deferPublish: true },
-              );
-              scanPublisher.afterPage();
-            }
+                }
+              },
+              { deferPublish: true },
+            );
+            scanPublisher.afterPage();
           }
           if (page.before === null) break;
           position = { kind: 'before', cursor: page.before };
@@ -7258,6 +7376,7 @@ export function Conversation(props: ConversationProps) {
         row.role === 'user' &&
         row.field === 'body' &&
         !row.origin &&
+        hasCompleteBody(row) &&
         row.text.trim().length > 0
       ) {
         const prev = merged.at(-1);
@@ -7271,6 +7390,53 @@ export function Conversation(props: ConversationProps) {
       if (status.state !== 'failed' && status.text.trim().length > 0) texts.push(status.text);
     }
     return dedupePromptHistory(texts);
+  });
+  const replyPageLimit = 24;
+  const botReplyText = async (ordinal: number, current: () => boolean) => {
+    const find = recentBotReply(ordinal);
+    let before: number | undefined;
+    for (let i = 0; i < replyPageLimit; i++) {
+      const page = await host.query('agent', 'botOutbox', {
+        sessionId,
+        ...(before === undefined ? { tail: true } : { before }),
+      });
+      if (!current() || !page.isBot) return null;
+      const message = find(page.messages);
+      if (message) return formatBotMessagePlainText(message);
+      if (page.nextBefore == null || (before !== undefined && page.nextBefore >= before)) break;
+      before = page.nextBefore;
+    }
+    return null;
+  };
+  const assistantReplyText = async (ordinal: number, current: () => boolean) => {
+    const find = recentReplyTarget(ordinal);
+    let position: HistoryPosition = { kind: 'tail' };
+    let fence: number | null = null;
+    for (let i = 0; i < replyPageLimit; i++) {
+      const page = await history(fence, position, 'chat');
+      if (!current()) return null;
+      fence = page.through;
+      const target = find(page.chunks);
+      if (target)
+        return readOriginal(
+          host,
+          {
+            sessionId,
+            through: fence,
+            role: 'assistant',
+            position: target,
+            key: historyRowKey(target),
+          },
+          current,
+        );
+      if (!page.before) break;
+      position = { kind: 'before', cursor: page.before };
+    }
+    return null;
+  };
+  let copyRequest = 0;
+  effect(() => {
+    if (!props.visible()) copyRequest++;
   });
   const ownHandle: ConversationHandle = {
     navigateAdjacentTurn,
@@ -7445,6 +7611,36 @@ export function Conversation(props: ConversationProps) {
         state.list.focus();
       } else list?.focus();
     },
+    async copyReply(argument) {
+      const request = ++copyRequest;
+      let view: ReturnType<typeof botView> | undefined;
+      const current = () =>
+        alive &&
+        props.visible() &&
+        request === copyRequest &&
+        (view === undefined || view === botView());
+      try {
+        const ordinal = argument ? Number(argument) : 1;
+        if (argument && (!/^[1-9]\d*$/.test(argument) || !Number.isSafeInteger(ordinal)))
+          throw new UiError('Use /copy or /copy followed by a positive integer.');
+        await bot.whenIdentified;
+        if (!current()) return false;
+        view = botView();
+        if (view === 'unknown') throw new UiError('Conversation history is unavailable');
+        const text =
+          view === 'bot'
+            ? await botReplyText(ordinal, current)
+            : await assistantReplyText(ordinal, current);
+        if (!current()) return false;
+        if (text === null) throw new UiError('No matching reply found in recent messages.');
+        await writeClipboardText(text);
+        if (current()) toast.show({ id: 'message.copy', tone: 'info', message: tr('Copied') });
+        return true;
+      } catch (reason) {
+        if (current()) reportClipboardError(reason);
+        return false;
+      }
+    },
     jumpLatest(turnId, reload = false) {
       if (!alive) return;
       cancelPendingRestore();
@@ -7542,7 +7738,25 @@ export function Conversation(props: ConversationProps) {
     )
       return null;
     const tail = rows().findLast((row) => row.messageId === observed.tailMessageId);
-    if (!tail?.position) return null;
+    if (!tail?.position) {
+      // A Room-only tail turn is skipped in Chat view; acknowledge once the visible tail is on screen.
+      if (
+        reading() !== 'chat' ||
+        innerReader() !== null ||
+        historyBelow() ||
+        (botView() !== 'ordinary' && bot.outboxStatus() !== 'ready')
+      )
+        return null;
+      const entries = display();
+      if (entries.length > 0 && !visibleRows().has(entries.at(-1)!.key)) return null;
+      return {
+        kind: 'row' as const,
+        observed,
+        exposure,
+        messageId: observed.tailMessageId,
+        identity: historyIdentity,
+      };
+    }
     const id = stableRowId(tail);
     const entry = display().find((item) =>
       item.kind === 'row'
@@ -7898,7 +8112,13 @@ export function Conversation(props: ConversationProps) {
       ) {
         return [];
       }
-      return [{ keyPrefix: '', text: row.text, streaming: true }];
+      return [
+        {
+          keyPrefix: '',
+          text: row.text,
+          streaming: row.closedAt === null || Boolean(row.preview),
+        },
+      ];
     },
     scrollToRow: (rowKey) => {
       const index = displayKeys().indexOf(rowKey);
@@ -8602,16 +8822,14 @@ export function Conversation(props: ConversationProps) {
                   comment={commentDraft}
                   side={sideActions}
                   extra={
-                    platform.idiom !== 'terminal' && props.edit ? (
-                      <MessageEdit
-                        regenerate
+                    platform.idiom !== 'terminal' && props.regenerate ? (
+                      <RegenerateInFork
                         menuOnly={props.compact}
                         row={() => loadedOpening(historyTurnKey(row()))}
                         sessionId={sessionId}
                         through={() => latestKnown}
                         menu={menu}
-                        opensTurn={() => true}
-                        edit={props.edit!}
+                        regenerate={props.regenerate!}
                       />
                     ) : undefined
                   }
@@ -8638,32 +8856,36 @@ export function Conversation(props: ConversationProps) {
                     )
               }
               editMessage={
-                platform.idiom !== 'terminal' && props.edit
+                platform.idiom !== 'terminal' && !props.side
                   ? (row, ownerKey, menu) => (
                       <MessageEdit
+                        archived={archived}
                         menuOnly={props.compact}
                         row={row}
                         ownerKey={ownerKey}
                         sessionId={sessionId}
                         through={() => latestKnown}
                         menu={menu}
-                        opensTurn={() => opensTurn(row())}
-                        edit={props.edit!}
-                        inline={rowState(initial.rowId).edit}
+                        inline={rowState(initial.rowId).edit!}
                       />
                     )
                   : undefined
               }
               messageEditor={
-                platform.idiom !== 'terminal' && props.edit
+                platform.idiom !== 'terminal' && !props.side
                   ? (row, ownerKey) => (
                       <MessageEditor
                         row={row}
                         ownerKey={ownerKey}
                         sessionId={sessionId}
                         through={() => latestKnown}
-                        opensTurn={() => opensTurn(row())}
-                        edit={props.edit!}
+                        correct={(text, quote) => {
+                          if (!props.visible()) return uiMessage('Could not send the message.');
+                          const failure = submitExternalPrompt(text, [quote]);
+                          if (failure) return failure.reason;
+                          ownHandle.jumpLatest(null);
+                          return null;
+                        }}
                         state={rowState(initial.rowId).edit!}
                       />
                     )
@@ -8841,7 +9063,7 @@ export function Conversation(props: ConversationProps) {
               <DiscoveryPanel
                 host={host}
                 sessionId={sessionId}
-                selection={() => selection()}
+                selection={() => discoverySelection()}
                 openWorker={openWorker}
                 chooseModel={() => props.chooseModel?.()}
               />
@@ -9322,6 +9544,7 @@ export function Conversation(props: ConversationProps) {
                 />
               ) : (
                 <TrajectoryInspector
+                  senders={senders}
                   row={() => currentRow(selected.rowId)!}
                   rowId={selected.rowId}
                   timing={() => trajectoryData()?.toolTiming.get(selected.rowId)}

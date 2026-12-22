@@ -30,14 +30,15 @@ use maka_agent_api::contract::{
     WorkspaceSelection,
 };
 use maka_agent_facts::accounting::{
-    Activity, ActivityKind, ActivityStatus, Group, ModelTotals, Origin, Pending, Selection,
+    Activity, ActivityKind, Group, ModelAttempt, ModelTotals, Origin, Outcome, Pending, Selection,
+    ToolScope, ToolSummary, ToolTotals,
 };
 use maka_agent_facts::configuration::policy::ChatDefaults;
 use maka_agent_facts::configuration::validation::MAX_SAFE_INTEGER;
 use maka_agent_facts::durable::{RunId, StepId, Terminal};
 use maka_agent_facts::execution::ThinkingLevel;
 use maka_agent_ports::session::history::Role;
-use maka_agent_state::usage::{UsageActivityCursor, UsageFence};
+use maka_agent_state::usage::{UsageActivityCursor, UsageFence, UsageGroupCursor};
 use maka_app_client::{Client, Journal, Mutation, Subscription, SubscriptionEvent};
 use maka_capabilities::call::Attachments;
 use maka_host_runtime::application::host::Client as HostClient;
@@ -73,12 +74,64 @@ struct GuestRunRequest {
     max_steps: Option<NonZeroU32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CellToolUsage {
+    pub totals: ToolTotals,
+    pub by_tool: Vec<ToolSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ModelCallRecord {
+    pub request_id: String,
+    pub origin: Origin,
+    pub session_id: Option<String>,
+    pub model_id: String,
+    pub outcome: Outcome,
+    pub started_at: f64,
+    pub completed_at: f64,
+    pub duration_ms: Option<f64>,
+    pub input_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+}
+
+impl From<ModelAttempt> for ModelCallRecord {
+    fn from(attempt: ModelAttempt) -> Self {
+        let duration_ms = (attempt.outcome != Outcome::Unknown).then(|| attempt.latency_ms());
+        Self {
+            request_id: attempt.request_id,
+            origin: attempt.origin,
+            session_id: attempt.session_id,
+            model_id: attempt.model_id,
+            outcome: attempt.outcome,
+            started_at: attempt.started_at,
+            completed_at: attempt.completed_at,
+            duration_ms,
+            input_tokens: attempt.usage.input_tokens,
+            cache_read_tokens: attempt.usage.cache_read_tokens,
+            cache_write_tokens: attempt.usage.cache_write_tokens,
+            output_tokens: attempt.usage.output_tokens,
+            reasoning_tokens: attempt.usage.reasoning_tokens,
+            cost_usd: attempt.cost_usd,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GuestEvidence {
     pub steps_observed: u32,
     pub execution: Execution,
     pub host_usage: UsageReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_tools: Option<CellToolUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_calls: Option<Vec<ModelCallRecord>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -572,12 +625,17 @@ async fn run_session_with_client(
             Duration::from_millis(250)
         };
         let host_usage = query_settled_usage_summary(client, settle_timeout).await?;
-        let missing_success_usage =
-            scan_success_usage_attempts(client, run_id, &host_usage.through, &mut step_ids).await?;
+        let cell_tools = query_cell_tool_usage(client, &host_usage.through).await?;
+        let (missing_success_usage, model_calls) =
+            collect_model_usage_attempts(client, run_id, &host_usage.through, &mut step_ids)
+                .await?;
+
         let evidence = Box::new(GuestEvidence {
             steps_observed: u32::try_from(step_ids.len()).unwrap_or(u32::MAX),
             execution,
             host_usage,
+            cell_tools: Some(cell_tools),
+            model_calls: Some(model_calls),
         });
         let outcome = match (terminal, observed) {
             (Terminal::Failed, _) => {
@@ -900,41 +958,122 @@ async fn query_settled_usage_summary(
     let deadline = tokio::time::Instant::now() + settle_timeout;
     let mut poll = tokio::time::interval(Duration::from_millis(50));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        let report: UsageReport = query_typed(
-            client,
-            "settings",
-            "usageSummary",
-            json!({
-                "range": {
-                    "from": 0.0,
-                    "to": MAX_SAFE_INTEGER as f64,
-                    "sessionId": Value::Null,
-                    "through": Value::Null,
-                },
-                "group": Group::ByModel,
-                "cursor": Value::Null,
-            }),
-        )
-        .await?;
+    let mut report = loop {
+        let report =
+            query_usage_summary_page(client, Group::ByTool, ToolScope::Provider, None, None)
+                .await?;
         if (report.summary.pending.models == 0 && report.summary.pending.tools == 0)
             || tokio::time::Instant::now() >= deadline
         {
-            return Ok(report);
+            break report;
         }
         poll.tick().await;
+    };
+    drain_usage_by_tool_pages(client, &mut report, ToolScope::Provider).await?;
+    let mut cursor = None;
+    loop {
+        let page = query_usage_summary_page(
+            client,
+            Group::ByModel,
+            ToolScope::Provider,
+            Some(&report.through),
+            cursor,
+        )
+        .await?;
+        if page.summary.by_model.is_empty() && page.next_cursor.is_some() {
+            return Err(
+                "settings.usageSummary returned empty byModel page before terminal cursor".into(),
+            );
+        }
+        report.summary.by_model.extend(page.summary.by_model);
+        let Some(next_cursor) = page.next_cursor else {
+            break;
+        };
+        cursor = Some(next_cursor);
     }
+    Ok(report)
 }
 
-async fn scan_success_usage_attempts(
+async fn query_cell_tool_usage(
+    client: &Client,
+    through_fence: &UsageFence,
+) -> Result<CellToolUsage, String> {
+    let mut report = query_usage_summary_page(
+        client,
+        Group::ByTool,
+        ToolScope::Cell,
+        Some(through_fence),
+        None,
+    )
+    .await?;
+    drain_usage_by_tool_pages(client, &mut report, ToolScope::Cell).await?;
+    Ok(CellToolUsage {
+        totals: report.summary.tools,
+        by_tool: report.summary.by_tool,
+    })
+}
+
+async fn drain_usage_by_tool_pages(
+    client: &Client,
+    report: &mut UsageReport,
+    tool_scope: ToolScope,
+) -> Result<(), String> {
+    while let Some(cursor) = report.next_cursor.take() {
+        let next_page = query_usage_summary_page(
+            client,
+            Group::ByTool,
+            tool_scope,
+            Some(&report.through),
+            Some(cursor),
+        )
+        .await?;
+        if next_page.summary.by_tool.is_empty() {
+            return Err(
+                "settings.usageSummary returned empty byTool page before terminal cursor".into(),
+            );
+        }
+        report.summary.by_tool.extend(next_page.summary.by_tool);
+        report.next_cursor = next_page.next_cursor;
+    }
+    Ok(())
+}
+
+async fn query_usage_summary_page(
+    client: &Client,
+    group: Group,
+    tool_scope: ToolScope,
+    through: Option<&UsageFence>,
+    cursor: Option<UsageGroupCursor>,
+) -> Result<UsageReport, String> {
+    query_typed(
+        client,
+        "settings",
+        "usageSummary",
+        json!({
+            "range": {
+                "from": 0.0,
+                "to": MAX_SAFE_INTEGER as f64,
+                "sessionId": Value::Null,
+                "through": through,
+            },
+            "group": group,
+            "toolScope": tool_scope,
+            "cursor": cursor,
+        }),
+    )
+    .await
+}
+
+async fn collect_model_usage_attempts(
     client: &Client,
     run_id: RunId,
     through_fence: &UsageFence,
     step_ids: &mut BTreeSet<StepId>,
-) -> Result<(u64, u64), String> {
+) -> Result<((u64, u64), Vec<ModelCallRecord>), String> {
     let mut cursor: Option<UsageActivityCursor> = None;
     let mut input_missing = 0u64;
     let mut output_missing = 0u64;
+    let mut calls = Vec::new();
     loop {
         let page: UsagePage = query_typed(
             client,
@@ -949,15 +1088,21 @@ async fn scan_success_usage_attempts(
                 },
                 "selection": Selection {
                     kind: Some(ActivityKind::Model),
-                    status: Some(ActivityStatus::Success),
+                    status: None,
                     search: String::new(),
                 },
                 "cursor": cursor,
             }),
         )
         .await?;
-        for item in &page.attempts {
-            if let Activity::Model(attempt) = item {
+        if page.next_cursor.is_some() && page.attempts.is_empty() {
+            return Err("settings.usage returned empty page before terminal cursor".into());
+        }
+        for item in page.attempts {
+            let Activity::Model(attempt) = item else {
+                continue;
+            };
+            if attempt.outcome == Outcome::Success {
                 if attempt.usage.input_tokens.is_none() {
                     input_missing += 1;
                 }
@@ -972,12 +1117,26 @@ async fn scan_success_usage_attempts(
                     step_ids.insert(link.step);
                 }
             }
+            calls.push((attempt.admission_sequence, ModelCallRecord::from(attempt)));
         }
         if page.next_cursor.is_none() {
-            return Ok((input_missing, output_missing));
+            break;
         }
         cursor = page.next_cursor;
     }
+
+    let is_auxiliary = |call: &ModelCallRecord| matches!(call.origin, Origin::Auxiliary { .. });
+    calls.sort_by(|(sequence_a, a), (sequence_b, b)| {
+        a.started_at
+            .total_cmp(&b.started_at)
+            .then_with(|| is_auxiliary(a).cmp(&is_auxiliary(b)))
+            .then_with(|| sequence_a.cmp(sequence_b))
+            .then_with(|| a.request_id.cmp(&b.request_id))
+    });
+    Ok((
+        (input_missing, output_missing),
+        calls.into_iter().map(|(_, call)| call).collect(),
+    ))
 }
 
 fn settle_usage(

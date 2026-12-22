@@ -79,6 +79,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     ],
     sideViewing: (id) => sides().some((pane) => pane.viewing(id)),
     command: (id) => invokeFocusedConversation([views, ...sides()], id),
+    fileDropTarget: (sessionId) => owner(sessionId)?.fileDropTarget() ?? null,
     selectionAskMode: (sessionId) =>
       owner(sessionId)?.selectionAskMode() ??
       (rooms().some((room) => room.id === sessionId) ? 'roomDraft' : 'unavailable'),
@@ -267,9 +268,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       'workspace',
       'models',
       'settings',
+      'memory',
+      'skills',
+      'mcp',
+      'roles',
       'files',
       'compact',
       'goal',
+      'copy',
       'latest',
       'history-focus',
       'activity-focus',

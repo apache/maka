@@ -61,6 +61,7 @@ pub(crate) use sql::{
     capture_at, captured_tool_call, check_bytes, source_content_at, sources_at, validate_cut,
     validate_cut_resolved,
 };
+pub(crate) use sql::{history_missing_tail, repair_history, session_has_facts};
 
 pub use maka_agent_facts::history_snapshot::HistoryCut;
 pub use metrics::{
@@ -230,6 +231,20 @@ pub struct SessionHistory {
 struct HistoryNamespace {
     owner: RunOwner,
     session: String,
+}
+
+pub(crate) fn rebuild_history_owner(
+    c: &Connection,
+    owner_json: &str,
+    session: &str,
+) -> Result<(), StoreError> {
+    let owner: RunOwner = serde_json::from_str(owner_json)?;
+    let history = HistoryNamespace {
+        owner,
+        session: session.to_owned(),
+    };
+    sql::rebuild(c, &history)?;
+    Ok(())
 }
 
 pub struct LiveObservation {

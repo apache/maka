@@ -1076,6 +1076,9 @@ impl Owner {
                         .as_ref()
                         .map(|s| s.members.as_slice())
                         .unwrap_or(&[]),
+                    room_state
+                        .as_ref()
+                        .and_then(|s| s.owner_display_name.as_deref()),
                 );
                 let items = matches
                     .into_iter()
@@ -1093,7 +1096,18 @@ impl Owner {
                     .page(session_id.clone(), through, pos, 48)
                     .await
                     .map_err(|e| humanize_agent_error(e.to_string()))?;
-                let names = participant_name_map(&page.participants);
+                let mut names = participant_name_map(
+                    &page.participants,
+                    room_state
+                        .as_ref()
+                        .and_then(|s| s.owner_display_name.as_deref()),
+                );
+                if let Some(st) = room_state.as_ref() {
+                    names.extend(participant_name_map(
+                        &st.members,
+                        st.owner_display_name.as_deref(),
+                    ));
+                }
                 let items = page
                     .items
                     .into_iter()
@@ -1194,9 +1208,13 @@ impl Owner {
                     summary.title, summary.workspace_path
                 ));
                 let rooms = self.rooms()?;
-                if let Ok(state) = rooms.state(session_id).await {
+                let room_state = rooms.state(session_id).await.ok();
+                if let Some(state) = room_state.as_ref() {
                     if !state.topic.is_empty() {
                         out.push_str(&format!("Topic: {}\n", state.topic));
+                    }
+                    if let Some(owner_name) = state.owner_display_name.as_deref() {
+                        out.push_str(&format!("Room owner: {owner_name}\n"));
                     }
                     if !state.members.is_empty() {
                         let roster: Vec<String> = state
@@ -1262,7 +1280,18 @@ impl Owner {
                     .page(session_id.to_owned(), Some(pinned_through), position, 48)
                     .await
                     .map_err(|e| humanize_agent_error(e.to_string()))?;
-                let names = participant_name_map(&page.participants);
+                let mut names = participant_name_map(
+                    &page.participants,
+                    room_state
+                        .as_ref()
+                        .and_then(|s| s.owner_display_name.as_deref()),
+                );
+                if let Some(st) = room_state.as_ref() {
+                    names.extend(participant_name_map(
+                        &st.members,
+                        st.owner_display_name.as_deref(),
+                    ));
+                }
                 let entries: Vec<RoomPostEntry> = page
                     .items
                     .into_iter()
@@ -1606,6 +1635,7 @@ impl Owner {
 
         self.create_for_session_tool(
             Create {
+                layout: None,
                 host_capabilities: input.host_capabilities,
                 incognito: false,
                 kind,
@@ -1737,7 +1767,12 @@ impl Owner {
         operation: &RecoveryRef,
         scope: &Scope,
     ) -> Result<NativeMutation<SessionManageOutput>, String> {
-        if let SessionManageAction::JoinRoom { uri, name } = input.action {
+        if let SessionManageAction::JoinRoom {
+            uri,
+            name,
+            agent_display_name,
+        } = input.action
+        {
             let RoomJoined {
                 session_id,
                 membership_id,
@@ -1747,6 +1782,7 @@ impl Owner {
                         uri,
                         name,
                         session_id: input.session_id,
+                        agent_display_name,
                     },
                     joined_rooms::RoomJoinSource::SessionManage,
                     scope,
@@ -1999,6 +2035,28 @@ impl Owner {
                     }
                 })
             }
+            SessionManageAction::RoomReadCore => self
+                .room_manage_mapped(
+                    RoomManage {
+                        session_id,
+                        action: RoomManageAction::ReadCore,
+                    },
+                    scope,
+                    |result| SessionManageOutput::RoomUpdated { result },
+                )
+                .await
+                .map_err(humanize_agent_error),
+            SessionManageAction::RoomDetachGuestAgent { local_session_id } => self
+                .room_manage_mapped(
+                    RoomManage {
+                        session_id,
+                        action: RoomManageAction::DetachGuestAgent { local_session_id },
+                    },
+                    scope,
+                    |result| SessionManageOutput::RoomUpdated { result },
+                )
+                .await
+                .map_err(humanize_agent_error),
             SessionManageAction::RoomTopic { topic } => self
                 .room_manage_mapped(
                     RoomManage {
@@ -2092,18 +2150,34 @@ impl Owner {
     }
 }
 
-fn participant_name_map(members: &[RoomMember]) -> std::collections::HashMap<String, String> {
-    members
-        .iter()
-        .map(|m| {
-            let label = if m.unavailable {
-                format!("{} (deleted)", m.title)
-            } else {
-                m.title.clone()
-            };
-            (m.session_id.clone(), label)
-        })
-        .collect()
+fn participant_name_map(
+    members: &[RoomMember],
+    owner_display_name: Option<&str>,
+) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::with_capacity(members.len() + 1);
+    if let Some(name) = owner_display_name
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        map.insert("human".to_owned(), name.to_owned());
+    }
+    for m in members {
+        let base =
+            maka_agent_facts::room::format_guest_agent_label(&m.title, m.owner_name.as_deref());
+        let label = if m.unavailable {
+            format!("{base} (deleted)")
+        } else {
+            base
+        };
+        if let Some(root_id) = &m.root_id {
+            map.insert(
+                format!("maka://root/{root_id}/session/{}", m.session_id),
+                label.clone(),
+            );
+        }
+        map.insert(m.session_id.clone(), label);
+    }
+    map
 }
 
 fn fact_to_room_post_entry(
@@ -2111,12 +2185,32 @@ fn fact_to_room_post_entry(
     names: &std::collections::HashMap<String, String>,
 ) -> RoomPostEntry {
     let author_name = match &m.author {
-        RoomAuthor::GuestHuman { display_name, .. }
-        | RoomAuthor::GuestAgent { display_name, .. } => Some(display_name.clone()),
+        RoomAuthor::Human => Some(
+            names
+                .get("human")
+                .cloned()
+                .unwrap_or_else(|| "Human".to_owned()),
+        ),
+        RoomAuthor::GuestHuman { display_name, .. } => Some(display_name.clone()),
+        RoomAuthor::GuestAgent {
+            display_name,
+            owner_name,
+            ..
+        } => Some(maka_agent_facts::room::format_guest_agent_label(
+            display_name,
+            owner_name.as_deref(),
+        )),
         RoomAuthor::Session { execution } => names
             .get(&execution.session_id)
             .cloned()
             .or_else(|| Some(execution.session_id.clone())),
+        RoomAuthor::Remote {
+            root_id,
+            session_id,
+        } => names
+            .get(&format!("maka://root/{root_id}/session/{session_id}"))
+            .cloned()
+            .or_else(|| Some(m.author.to_string())),
         author => Some(author.to_string()),
     };
     let attachments = m
@@ -2202,11 +2296,24 @@ fn format_room_post_markdown(
 ) -> String {
     let mut out = String::new();
     let author = match &post.author {
+        RoomAuthor::Human => post
+            .author_name
+            .clone()
+            .unwrap_or_else(|| "Human".to_owned()),
         RoomAuthor::Session { execution } => match &post.author_name {
             Some(name) if name != &execution.session_id => {
                 format!("{name} ({})", execution.session_id)
             }
             _ => format!("Agent {}", execution.session_id),
+        },
+        RoomAuthor::Remote {
+            root_id,
+            session_id,
+        } => match &post.author_name {
+            Some(name) if name != &post.author.to_string() => {
+                format!("{name} (maka://root/{root_id}/session/{session_id})")
+            }
+            _ => post.author.to_string(),
         },
         author => author.to_string(),
     };
@@ -2272,13 +2379,18 @@ fn format_room_post_markdown(
                     .actors
                     .iter()
                     .map(|a| match a {
-                        RoomActor::Human => "Human".to_owned(),
-                        RoomActor::GuestHuman { membership_id } => {
-                            format!("Guest human ({membership_id})")
-                        }
-                        RoomActor::GuestAgent { membership_id } => {
-                            format!("Guest agent ({membership_id})")
-                        }
+                        RoomActor::Human => names
+                            .get("human")
+                            .cloned()
+                            .unwrap_or_else(|| "Human".to_owned()),
+                        RoomActor::GuestHuman { membership_id } => names
+                            .get(&format!("guest_human_{membership_id}"))
+                            .cloned()
+                            .unwrap_or_else(|| format!("Guest human ({membership_id})")),
+                        RoomActor::GuestAgent { membership_id } => names
+                            .get(&format!("guest_agent_{membership_id}"))
+                            .cloned()
+                            .unwrap_or_else(|| format!("Guest agent ({membership_id})")),
                         RoomActor::Session { session_id } => names
                             .get(session_id)
                             .cloned()

@@ -26,6 +26,10 @@ pub struct PeerRootSummary {
     pub root_id: String,
     pub name: String,
     pub online: bool,
+    /// When this peer is an explicit model-share source, carries the provider's
+    /// underlying Root ID for picker deduplication only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underlying_root_id: Option<String>,
 }
 
 /// An explicit Root route captured by a trusted embedding. The implementation
@@ -79,11 +83,106 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> R
 
 pub type RootStream = Box<dyn RootStreamIo>;
 
-/// Authenticated peer Root identity delivered to a registered Root stream handler.
+/// Target capability requested by a remote inference stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RootStreamPeer {
-    pub root_id: String,
-    pub co_located: bool,
+pub enum ShareTarget {
+    Model {
+        connection_id: String,
+        model_id: String,
+    },
+    External {
+        runtime: String,
+    },
+}
+
+/// RAII handle binding a live remote inference execution to a model share's runtime state.
+pub struct ModelShareExecutionGuard {
+    token: tokio_util::sync::CancellationToken,
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ModelShareExecutionGuard {
+    pub fn new(
+        token: tokio_util::sync::CancellationToken,
+        on_drop: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self {
+            token,
+            on_drop: Some(Box::new(on_drop)),
+        }
+    }
+
+    pub fn token(&self) -> &tokio_util::sync::CancellationToken {
+        &self.token
+    }
+}
+
+impl Drop for ModelShareExecutionGuard {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.on_drop.take() {
+            cleanup();
+        }
+    }
+}
+
+/// Live authorization owner for a single cross-server model share on the provider Host.
+pub trait ModelShareLease: Send + Sync {
+    fn share_id(&self) -> &str;
+
+    /// Current authoritative scope if the share is active and unexpired; None if revoked or expired.
+    fn current_scope(&self) -> Option<maka_agent_facts::configuration::policy::ShareScope>;
+
+    /// Change counter watch driving catalog updates (never relied on for hard execution cancellation).
+    fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64>;
+
+    /// Atomically verify admission against the live share state and register a cancellable execution.
+    fn register_execution(
+        &self,
+        target: ShareTarget,
+        parent_cancel: tokio_util::sync::CancellationToken,
+    ) -> std::result::Result<ModelShareExecutionGuard, String>;
+}
+
+/// Authenticated peer identity delivered to a registered Root stream handler.
+#[derive(Clone)]
+pub enum RootStreamPeer {
+    Server {
+        root_id: String,
+        co_located: bool,
+    },
+    ModelShare {
+        share_id: String,
+        lease: Arc<dyn ModelShareLease>,
+    },
+}
+
+impl std::fmt::Debug for RootStreamPeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Server {
+                root_id,
+                co_located,
+            } => f
+                .debug_struct("RootStreamPeer::Server")
+                .field("root_id", root_id)
+                .field("co_located", co_located)
+                .finish(),
+            Self::ModelShare { share_id, .. } => f
+                .debug_struct("RootStreamPeer::ModelShare")
+                .field("share_id", share_id)
+                .finish(),
+        }
+    }
+}
+
+impl RootStreamPeer {
+    /// Stable provider-side isolation key for conversation caches, external sessions, and scratch dirs.
+    pub fn isolation_key(&self) -> String {
+        match self {
+            Self::Server { root_id, .. } => root_id.clone(),
+            Self::ModelShare { share_id, .. } => format!("share:{share_id}"),
+        }
+    }
 }
 
 pub type RootStreamHandler = Arc<

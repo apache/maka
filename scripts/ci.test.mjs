@@ -21,7 +21,15 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  lstatSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
@@ -224,6 +232,24 @@ test('a shared input plans the maintained platform jobs rather than silently nar
       plan.workers.some((worker) => worker.id === id),
       id,
     );
+  }
+});
+
+test('distribution changes select native builds and the packaging contract suite', () => {
+  for (const path of [
+    '.github/workflows/build-release-artifacts.yml',
+    '.github/actions/build-distribution-target/action.yml',
+    'scripts/rust/build-cli.mjs',
+    'scripts/rust/package-nightly.mjs',
+  ]) {
+    const { suites } = createPlan({
+      root,
+      changes: [path],
+      metadata: {},
+      revision: 'test',
+      baseline: 'base',
+    });
+    assert.ok(suites.tooling && suites['native-build'] && suites['macos-host'], path);
   }
 });
 
@@ -690,7 +716,7 @@ test('NSH native failures do not mask browser compilation or independent checks'
   assert.deepEqual(calls.at(-1).args, ['--test', `${web}/mouse-browser.test.mjs`]);
 });
 
-test('CI setup installs release tools and stages V8 archives via GitHub API with digest checks and 504 retries', async () => {
+test('CI setup installs release tools and stages V8 archives via GitHub API with digest checks and 504 retries', async (t) => {
   const execAsync = promisify(execFile);
   const sha256 = (bytes) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
   const cpu = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
@@ -707,15 +733,15 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
       : process.platform === 'linux'
         ? `${cpu}-unknown-linux-musl`
         : `${cpu}-pc-windows-msvc`;
-  const v8Target = `${cpu}-${
+  const hostTarget = `${cpu}-${
     { darwin: 'apple-darwin', linux: 'unknown-linux-gnu', win32: 'pc-windows-msvc' }[
       process.platform
     ]
   }`;
   const v8AssetName =
     process.platform === 'win32'
-      ? `rusty_v8_simdutf_release_${v8Target}.lib.gz`
-      : `librusty_v8_simdutf_release_${v8Target}.a.gz`;
+      ? `rusty_v8_simdutf_release_${hostTarget}.lib.gz`
+      : `librusty_v8_simdutf_release_${hostTarget}.a.gz`;
 
   const workspaceDir = mkdtempSync(join(tmpdir(), 'maka-ci-api-setup-'));
   const makeTarGz = (entries) => {
@@ -739,6 +765,11 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
   const v8Archive = Buffer.from('prebuilt-v8-static-library-payload');
   const v8Bytes = gzipSync(v8Archive);
 
+  const forgeTar = makeTarGz({
+    [`bin/forge${exeSuffix}`]: 'forge-binary-payload',
+    'manifest.json': JSON.stringify({ version: 'v0.2.3', rustc_toolchain: '1.100.1' }),
+  });
+  let corruptForge = true;
   let corruptNextest = false;
   let transient504Remaining = 1;
   let apiHits = 0;
@@ -754,6 +785,25 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
     ) {
       transient504Remaining--;
       res.writeHead(504).end('Gateway Time-out');
+      return;
+    }
+    if (req.url === '/repos/0xtlt/forge/releases/latest') {
+      res.end(
+        JSON.stringify({
+          assets: [
+            {
+              name: `forge-v0.2.3-${hostTarget}.tar.gz`,
+              url: `${baseUrl}/repos/0xtlt/forge/releases/assets/4`,
+              digest: sha256(forgeTar),
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === '/repos/0xtlt/forge/releases/assets/4') {
+      assert.equal(req.headers.accept, 'application/octet-stream');
+      res.end(corruptForge ? Buffer.from('corrupted') : forgeTar);
       return;
     }
     if (req.url === '/repos/EmbarkStudios/cargo-deny/releases/latest') {
@@ -840,8 +890,8 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
     'version = 4\n\n[[package]]\nname = "v8"\nversion = "150.4.0"\n',
   );
   const setupScript = fileURLToPath(new URL('./ci/setup.mjs', import.meta.url));
-  const runSetup = (action, extraEnv = {}) =>
-    execAsync(process.execPath, [setupScript, action], {
+  const runSetup = (action, extraEnv = {}, nodeArgs = []) =>
+    execAsync(process.execPath, [...nodeArgs, setupScript, action], {
       cwd: workspaceDir,
       env: {
         ...process.env,
@@ -855,6 +905,67 @@ test('CI setup installs release tools and stages V8 archives via GitHub API with
     });
 
   try {
+    await t.test(
+      'Forge rejects a corrupt download and exposes the verified binary as Cargo',
+      async () => {
+        const env = {
+          TMPDIR: workspaceDir,
+          TEMP: workspaceDir,
+          TMP: workspaceDir,
+          GITHUB_PATH: join(workspaceDir, 'github-path'),
+          GITHUB_ENV: join(workspaceDir, 'github-env'),
+          RUST_TARGETS: '',
+        };
+        const preload = `
+          import childProcess from 'node:child_process';
+          import { syncBuiltinESMExports } from 'node:module';
+          import assert from 'node:assert/strict';
+          const { spawn } = childProcess;
+          childProcess.spawn = (cmd, args, options) => {
+            if (cmd !== 'rustup') return spawn(cmd, args, options);
+            if (args[0] === 'toolchain') {
+              assert.deepEqual(args.slice(1, 3), ['install', '1.100.1']);
+              assert.ok(!args.includes('--target'));
+              return spawn(process.execPath, ['-e', ''], options);
+            }
+            assert.deepEqual(args, ['which', '--toolchain', '1.100.1', 'cargo']);
+            return spawn(process.execPath, ['-e', 'console.log("real-cargo")'], options);
+          };
+          syncBuiltinESMExports();
+        `;
+        const install = () =>
+          runSetup('forge', env, [
+            '--import',
+            'data:text/javascript,' + encodeURIComponent(preload),
+          ]);
+        await assert.rejects(install(), /Digest mismatch/);
+        assert.ok(!existsSync(env.GITHUB_PATH) && !existsSync(env.GITHUB_ENV));
+
+        corruptForge = false;
+        await install();
+        const bin = readFileSync(env.GITHUB_PATH, 'utf8').trim();
+        const cargo = join(bin, `cargo${exeSuffix}`);
+        const forge = join(bin, `forge${exeSuffix}`);
+        assert.equal(readFileSync(cargo, 'utf8'), 'forge-binary-payload');
+        assert.equal(
+          lstatSync(cargo, { bigint: true }).ino,
+          lstatSync(forge, { bigint: true }).ino,
+        );
+        assert.deepEqual(
+          new Set(readFileSync(env.GITHUB_ENV, 'utf8').trim().split('\n')),
+          new Set([
+            'RUSTUP_TOOLCHAIN=1.100.1',
+            `FORGE_HOME=${dirname(bin)}`,
+            'FORGE_CARGO=real-cargo',
+            'MAKA_CI_FORGE_VERSION=v0.2.3',
+            'FORGE_NO_LLVM_FALLBACK=1',
+            'FORGE_THREADS=1',
+            ...(process.platform === 'win32' ? ['FORGE_EXPERIMENTAL_WINDOWS=1'] : []),
+          ]),
+        );
+      },
+    );
+
     await runSetup('tools', { MAKA_CI_ROLE: 'tooling', MAKA_CI_WORKSPACE: 'root' });
     assert.equal(
       readFileSync(join(cargoHome, 'bin', `cargo-deny${exeSuffix}`), 'utf8'),
@@ -1246,6 +1357,31 @@ test('fast PR check runs formatting, ASF headers, migration lock, i18n, oracle g
   assert.ok(testArgs.includes('scripts/ci/comment-hygiene.test.mjs'));
 });
 
+test('pure-TS PR typecheck covers plugin-sdk, bundle, and workbench/UI plugins without cargo', async () => {
+  const calls = [];
+  const exec = executor(root, {}, { run: async (exe, args) => calls.push({ exe, args }) });
+  await exec.check('typecheck-ts');
+  assert.deepEqual(calls, [
+    { exe: process.execPath, args: ['scripts/ui-button-imports.mjs'] },
+    {
+      exe: process.execPath,
+      args: [
+        'node_modules/typescript/bin/tsc',
+        '-p',
+        'packages/plugin-sdk/tsconfig.acceptance.json',
+      ],
+    },
+    {
+      exe: process.execPath,
+      args: ['node_modules/typescript/bin/tsc', '-p', 'products/maka/bundle/tsconfig.json'],
+    },
+    {
+      exe: process.execPath,
+      args: ['node_modules/typescript/bin/tsc', '-p', 'products/maka/workbench/tsconfig.json'],
+    },
+  ]);
+});
+
 test('scheduled CI events plan full validation across all maintained workers', {
   skip: !existsSync(join(root, '.git')) && 'planning reads the Git revision of a checkout',
 }, async () => {
@@ -1272,6 +1408,7 @@ test('shared history and Room changes select iOS without selecting it for unrela
     return plan.suites.root?.filter.includes('package(=maka-ios-shell)') ?? false;
   };
   assert.ok(selectsIos('history.ts'));
+  assert.ok(selectsIos('queueOrder.ts'));
   assert.ok(selectsIos('roomMessage.ts'));
   assert.ok(selectsIos('skillTokenText.ts'));
   assert.equal(selectsIos('Conversation.tsx'), false);

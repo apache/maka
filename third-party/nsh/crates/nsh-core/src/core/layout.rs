@@ -998,6 +998,21 @@ impl<M: TextEngine> Core<M> {
             .compute_layout_with_measure(root, available, measure);
     }
 
+    /// Lays out the tree under `root` within `available` at definite `width`.
+    pub(super) fn layout_root_with_width(
+        &mut self,
+        root: LayoutId,
+        width: f32,
+        available: taffy::Size<AvailableSpace>,
+    ) {
+        if self.text_engine.prepares_in_batches() {
+            self.prepare_new_texts(&[root]);
+        }
+        let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
+        self.layout
+            .compute_layout_with_width(root, width, available, measure);
+    }
+
     /// Lays out the relayout boundaries a change inside made dirty
     /// (`LayoutTree::relayout_boundaries`), returning those laid out on
     /// their own: their subtrees' frames are new.

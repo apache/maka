@@ -93,7 +93,7 @@ test('formatShellLabel builds dynamic process · shortDir labels', () => {
     formatShellLabel({
       oscTitle: 'cargo test',
       cwd: '/Users/m4n5ter/maka',
-      command: 'exec "$SHELL" -l',
+      command: '"/bin/zsh" -l',
     }),
     { label: 'cargo test · maka', tooltip: 'cargo test\n/Users/m4n5ter/maka' },
   );
@@ -101,20 +101,33 @@ test('formatShellLabel builds dynamic process · shortDir labels', () => {
     formatShellLabel({
       oscTitle: 'm4n5ter@mac: ~/maka',
       cwd: '/Users/m4n5ter/maka',
-      command: '/bin/zsh -l',
+      command: '"/bin/zsh" -l',
     }),
     { label: 'zsh · maka', tooltip: '/Users/m4n5ter/maka' },
   );
   assert.deepEqual(
     formatShellLabel({
-      oscTitle: 'm4n5ter@M4n5terdeMacBook-Pro:~/maka-stage-terminal-canvas/products/maka/workbench',
-      cwd: '/Users/m4n5ter/maka-stage-terminal-canvas/products/maka/workbench',
+      oscTitle: 'm4n5ter@M4N5TER: ~',
+      cwd: '/home/m4n5ter',
+      command: '"/bin/bash" -l',
+    }),
+    { label: 'bash · ~', tooltip: '/home/m4n5ter' },
+  );
+  assert.deepEqual(
+    formatShellLabel({
+      oscTitle: 'user@host:/srv/app',
+      cwd: '/srv/app',
+      command: '"/bin/sh" -l',
+    }),
+    { label: 'sh · app', tooltip: '/srv/app' },
+  );
+  assert.deepEqual(
+    formatShellLabel({
+      oscTitle: 'm4n5ter@M4N5TER: ~',
+      cwd: '/home/m4n5ter',
       command: 'exec "$SHELL" -l',
     }),
-    {
-      label: 'zsh · workbench',
-      tooltip: '/Users/m4n5ter/maka-stage-terminal-canvas/products/maka/workbench',
-    },
+    { label: 'shell · ~', tooltip: '/home/m4n5ter' },
   );
 });
 
@@ -205,9 +218,17 @@ test('formatShellLabel and shortDirName handle Windows shells, paths, and OSC ti
     formatShellLabel({
       oscTitle: '',
       cwd: 'C:\\Users\\alice',
-      command: '%ComSpec%',
+      command: '"C:\\Windows\\System32\\cmd.exe" /d /q',
     }),
     { label: 'cmd · ~', tooltip: 'C:\\Users\\alice' },
+  );
+  assert.deepEqual(
+    formatShellLabel({
+      oscTitle: '',
+      cwd: 'C:\\Users\\alice',
+      command: '%ComSpec% /d /q',
+    }),
+    { label: 'shell · ~', tooltip: 'C:\\Users\\alice' },
   );
 });
 

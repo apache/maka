@@ -20,13 +20,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  encodeImportSettingsPage,
   formatImportBytes,
   formatImportToolPreview,
   groupImportEntries,
   importEntryKey,
+  importToolDefaultPathHint,
+  importToolSpec,
   joinImportPath,
   mergeCatalogItems,
+  parseImportSettingsPage,
+  parseProbedImportTools,
   probeDefaultImportSources,
+  serializeProbedImportTools,
 } from '../app/importConversationCore.ts';
 
 test('joinImportPath joins POSIX and Windows paths cleanly', () => {
@@ -131,7 +137,11 @@ test('groupImportEntries buckets items into today, yesterday, this_week, earlier
 test('probeDefaultImportSources registers existing tools and rolls back OpenCode when database is missing', async () => {
   let revision = 0;
   let saved = [];
-  const existingDirs = new Set(['/Users/test/.claude', '/Users/test/.local/share/opencode']);
+  const existingDirs = new Set([
+    '/Users/test/.claude',
+    '/Users/test/.local/share/opencode',
+    '/Users/test/.gemini/antigravity',
+  ]);
   const client = {
     async importDirectories(input) {
       if (input.kind === 'roots') {
@@ -177,8 +187,10 @@ test('probeDefaultImportSources registers existing tools and rolls back OpenCode
   };
 
   const result = await probeDefaultImportSources(client, 0, () => true);
-  assert.equal(result.sources.length, 1);
-  assert.equal(result.sources[0].location.kind, 'claude_code');
+  assert.deepEqual(
+    result.sources.map((s) => s.location.kind),
+    ['claude_code', 'antigravity'],
+  );
   assert.equal(formatImportBytes(512), '512 B');
   assert.equal(formatImportBytes(15360), '15 KB');
 });
@@ -335,4 +347,99 @@ test('formatImportToolPreview unwraps serde envelopes and degrades gracefully on
 
   const truncated = formatImportToolPreview('tool_result', '{"format":"text","value":"cut off');
   assert.equal(truncated.body, '{"format":"text","value":"cut off');
+});
+
+test('encodeImportSettingsPage and parseImportSettingsPage round-trip targets safely', () => {
+  assert.equal(encodeImportSettingsPage(), 'imports');
+  assert.deepEqual(parseImportSettingsPage('imports'), {});
+  assert.equal(encodeImportSettingsPage({ section: 'sources' }), 'imports#sources');
+  assert.deepEqual(parseImportSettingsPage('imports#sources'), { section: 'sources' });
+
+  const encoded = encodeImportSettingsPage({
+    cwd: 'C:\\Users\\dev\\repo',
+    workspacePath: 'C:\\Users\\dev\\repo',
+  });
+  assert.equal(encoded.split('#')[0], 'imports');
+  assert.deepEqual(parseImportSettingsPage(encoded), {
+    cwd: 'C:\\Users\\dev\\repo',
+    workspacePath: 'C:\\Users\\dev\\repo',
+  });
+
+  assert.equal(parseImportSettingsPage('storage'), null);
+  assert.deepEqual(parseImportSettingsPage('imports#not-valid-json'), {});
+  assert.equal(importToolDefaultPathHint(importToolSpec('antigravity')), '~/.gemini/antigravity');
+  assert.equal(importToolDefaultPathHint(importToolSpec('open_code')), '~/.local/share/opencode');
+});
+
+test('probeDefaultImportSources incrementally discovers newly supported tools without re-adding skipped tools', async () => {
+  let revision = 2;
+  let saved = [
+    {
+      id: 'src-claude',
+      name: 'Claude Code',
+      location: { kind: 'claude_code', path: '/Users/test/.claude' },
+      path: '/Users/test/.claude',
+    },
+  ];
+  const probedPaths = [];
+
+  const client = {
+    async importDirectories(input) {
+      if (input.kind === 'roots') {
+        return { kind: 'roots', roots: [{ name: 'test', path: '/Users/test' }] };
+      }
+      probedPaths.push(input.path);
+      if (input.path === '/Users/test/.codex' || input.path === '/Users/test/.gemini/antigravity') {
+        return {
+          kind: 'children',
+          directory: { name: 'dir', path: input.path },
+          children: [],
+          after: null,
+        };
+      }
+      throw new Error('missing');
+    },
+    async imports() {
+      return { kind: 'sources', revision, sources: saved };
+    },
+    async mutate(input) {
+      if (input.kind === 'save_source') {
+        revision += 1;
+        saved = [
+          ...saved,
+          {
+            id: 'src-' + revision,
+            name: input.name,
+            location: input.location,
+            path: input.location.path,
+          },
+        ];
+        return { kind: 'sources', revision, sources: saved };
+      }
+      return { kind: 'invalid' };
+    },
+  };
+
+  // User already has Claude Code and previously removed Codex (so Codex is in skipTools),
+  // while Antigravity is newly added and has never been probed yet.
+  const result = await probeDefaultImportSources(client, revision, () => true, {
+    existingSources: saved,
+    skipTools: new Set(['claude_code', 'codex']),
+  });
+  assert.equal(result.probed, true);
+  assert.deepEqual(
+    result.sources.map((s) => s.location.kind),
+    ['claude_code', 'antigravity'],
+  );
+  assert.deepEqual(probedPaths, [
+    '/Users/test/.local/share/opencode',
+    '/Users/test/.gemini/antigravity',
+  ]);
+
+  const parsed = parseProbedImportTools(
+    serializeProbedImportTools(['claude_code', 'antigravity', 'claude_code']),
+  );
+  assert.deepEqual([...parsed], ['claude_code', 'antigravity']);
+  assert.deepEqual([...parseProbedImportTools('not-json')], []);
+  assert.deepEqual([...parseProbedImportTools('["unknown","codex"]')], ['codex']);
 });

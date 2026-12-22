@@ -106,6 +106,24 @@ pub struct ExternalServerStatus {
     pub cert_sha256: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftServer {
+    pub left: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAccessUpdateReceipt {
+    #[serde(flatten)]
+    pub config: RemoteAccessConfig,
+    pub applied_live: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_overrides: Option<CliOverrides>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BuiltinServerInviteRole {
@@ -315,14 +333,14 @@ impl BuiltinServerStatus {
 pub enum RemoteAccessCommand {
     Update {
         update: RemoteAccessUpdate,
-        reply: oneshot::Sender<Result<RemoteAccessConfig>>,
+        reply: oneshot::Sender<Result<RemoteAccessUpdateReceipt>>,
     },
     Join {
         request: JoinServer,
         reply: oneshot::Sender<Result<JoinedServer>>,
     },
     LeaveServer {
-        reply: oneshot::Sender<Result<()>>,
+        reply: oneshot::Sender<Result<LeftServer>>,
     },
     UpdateBuiltinServer {
         config: BuiltinServerConfig,
@@ -353,13 +371,27 @@ impl RemoteAccessControl {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Runtime {
     supervisor: OnceLock<SupervisorChannel>,
     directory_refresh: Notify,
     directory_generation: AtomicU64,
+    room_relays_watch: watch::Sender<u64>,
     server_roster: Mutex<Option<ServerRoster>>,
     state: Mutex<RuntimeState>,
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        let (room_relays_watch, _) = watch::channel(0);
+        Self {
+            supervisor: OnceLock::new(),
+            directory_refresh: Notify::new(),
+            directory_generation: AtomicU64::new(0),
+            room_relays_watch,
+            server_roster: Mutex::new(None),
+            state: Mutex::new(RuntimeState::default()),
+        }
+    }
 }
 
 struct SupervisorChannel {
@@ -718,6 +750,9 @@ impl Host {
             }
             if path.is_ok_and(|relays| !relays.is_empty()) {
                 self.remote_access.directory_refresh.notify_one();
+                self.remote_access
+                    .room_relays_watch
+                    .send_modify(|v| *v = v.wrapping_add(1));
             }
         }
     }
@@ -764,6 +799,9 @@ impl Host {
         if refresh {
             self.remote_access.directory_refresh.notify_one();
         }
+        self.remote_access
+            .room_relays_watch
+            .send_modify(|v| *v = v.wrapping_add(1));
         Ok(())
     }
 
@@ -784,6 +822,22 @@ impl Host {
             }
         }
         relays
+    }
+
+    pub fn subscribe_room_relays(&self) -> watch::Receiver<u64> {
+        self.remote_access.room_relays_watch.subscribe()
+    }
+
+    pub fn manual_room_relays(&self) -> Vec<RelayEndpoint> {
+        self.remote_access
+            .state
+            .lock()
+            .unwrap()
+            .paths
+            .get(&PathSource::ManualPublic)
+            .and_then(|p| p.as_ref().ok())
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn room_relays(&self) -> Vec<RelayEndpoint> {
@@ -925,10 +979,19 @@ impl Host {
         Ok(())
     }
 
+    pub fn external_server_status(&self) -> Option<ExternalServerStatus> {
+        self.remote_access
+            .state
+            .lock()
+            .unwrap()
+            .external_server
+            .clone()
+    }
+
     pub(super) async fn request_remote_access_update(
         &self,
         update: RemoteAccessUpdate,
-    ) -> Result<RemoteAccessConfig> {
+    ) -> Result<RemoteAccessUpdateReceipt> {
         let apply = &self
             .remote_access
             .supervisor
@@ -962,7 +1025,7 @@ impl Host {
             .map_err(|_| "remote access transport stopped before completing enrollment")?
     }
 
-    pub(super) async fn request_server_leave(&self) -> Result<()> {
+    pub(super) async fn request_server_leave(&self) -> Result<LeftServer> {
         let apply = &self
             .remote_access
             .supervisor

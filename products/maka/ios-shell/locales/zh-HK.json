@@ -1,4 +1,9 @@
 {
+  "Show details for this message": "顯示此訊息的詳情",
+  "Hide details for this message": "隱藏此訊息的詳情",
+  "Show message details": "顯示訊息詳情",
+  "Hide message details": "隱藏訊息詳情",
+  "Could not mark conversations as read.": "無法將對話標為已讀。",
   "Baka workspace is unavailable. Check your home folder or restart Baka, then retry.": "Baka 工作區不可用。請檢查主目錄或重啟 Baka 後重試。",
   "Can’t reach Maka Server": "暫時無法連接至 Maka Server",
   "Access key ID": "存取密鑰 ID",
@@ -29,7 +34,6 @@
   "Connection failed": "連接失敗",
   "Connection is unavailable": "無法連接",
   "Connection timed out": "連接超時",
-  "Could not confirm whether the message was sent. Check the conversation or queue before retrying.": "無法確認訊息是否已傳送，重試前請先查看對話記錄或隊列。",
   "Could not refresh the goal.": "無法重新載入目標。",
   "Could not save the proxy password.": "無法儲存代理密碼。",
   "Could not sync chats": "無法同步對話",
@@ -138,5 +142,6 @@
   "No available projects": "沒有可用的項目",
   "Already in this project: {count}": "已在此項目中：{count} 項",
   "The project directory is unavailable.": "項目目錄無法使用。",
-  "You may not receive notifications when Maka is in the background or disconnected.": "Maka 在背景運作或連線中斷時，你可能收不到通知。"
+  "You may not receive notifications when Maka is in the background or disconnected.": "Maka 在背景運作或連線中斷時，你可能收不到通知。",
+  "Avatar image must be 5 MiB or smaller.": "頭像圖片不可超過 5 MiB。"
 }

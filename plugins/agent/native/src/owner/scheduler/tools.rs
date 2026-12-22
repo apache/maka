@@ -1242,19 +1242,19 @@ mod tests {
     async fn scheduled_task_get_update_defaults_sorted_list_and_ui_delete_retract() {
         let long_key = format!("pr-snap:{}", "y".repeat(320));
         let script_task: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
-        let wait_ui_delete = Arc::new(tokio::sync::Notify::new());
+        let ui_hold = Arc::new(tokio::sync::Barrier::new(2));
         let ui_stale_wakes = Arc::new(AtomicUsize::new(0));
 
         let long_key_cb = long_key.clone();
         let script_task_cb = script_task.clone();
-        let wait_ui_delete_cb = wait_ui_delete.clone();
+        let ui_hold_cb = ui_hold.clone();
         let ui_stale_wakes_cb = ui_stale_wakes.clone();
 
         let script = Arc::new(Script::default());
         let mock = mock_ai(script, move |_, request, _| {
             let long_key = long_key_cb.clone();
             let script_task = script_task_cb.clone();
-            let wait_ui_delete = wait_ui_delete_cb.clone();
+            let ui_hold = ui_hold_cb.clone();
             let ui_stale_wakes = ui_stale_wakes_cb.clone();
             let user = last_user(&request).to_owned();
             let step = tools_after_last_user(&request);
@@ -1302,10 +1302,8 @@ mod tests {
                                         "title": "One-shot finished",
                                         "intentBody": "ONCE-DONE-FIRED",
                                         "delivery": "followup",
-                                        "schedule": {
-                                            "kind": "once",
-                                            "runAt": now_ms() + 1_200
-                                        }
+                                        "maxFires": 1,
+                                        "schedule": { "kind": "script", "source": "return true;" }
                                     }
                                 }),
                             )
@@ -1421,7 +1419,8 @@ mod tests {
                     };
                 }
                 if user == "hold-for-ui-delete" {
-                    wait_ui_delete.notified().await;
+                    ui_hold.wait().await;
+                    ui_hold.wait().await;
                     return reply("released");
                 }
                 reply("ok")
@@ -1438,7 +1437,6 @@ mod tests {
         fx.wait_done(&session, &first).await;
         let (script_id, _) = script_task.lock().await.clone().expect("script task");
 
-        // Wait until the script watcher has fired & settled and the one-shot task has completed.
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let page = fx
@@ -1466,7 +1464,10 @@ mod tests {
         let inspect = fx.send(&session, json!("inspect-update-list")).await;
         fx.wait_done(&session, &inspect).await;
 
-        // Verify UI ScheduleChange::Delete atomically retracts a queued pendingFire in one SQLite transaction.
+        let hold = fx.send(&session, json!("hold-for-ui-delete")).await;
+        tokio::time::timeout(Duration::from_secs(10), ui_hold.wait())
+            .await
+            .expect("session should enter the held turn before scheduling");
         let obs = fx.query("observe", json!({ "sessionId": session })).await;
         let s = &obs["session"];
         let created = fx
@@ -1480,7 +1481,13 @@ mod tests {
                         "task": {
                             "title": "UI pending delete",
                             "intentBody": "UI-STALE-PENDING",
-                            "schedule": { "kind": "once", "runAt": now_ms() + 1_200 },
+                            "maxFires": 1,
+                            "schedule": {
+                                "kind": "script",
+                                "source": "return true;",
+                                "startAt": 0,
+                                "everySeconds": 1
+                            },
                             "effect": {
                                 "kind": "session",
                                 "delivery": "followup",
@@ -1506,7 +1513,6 @@ mod tests {
         let ui_task_id = created["taskId"].as_str().unwrap().to_owned();
         let ui_rev = created["revision"].as_u64().unwrap();
 
-        let hold = fx.send(&session, json!("hold-for-ui-delete")).await;
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let got = fx
@@ -1550,10 +1556,9 @@ mod tests {
             .await;
         assert!(detail_after["detail"].is_null(), "{detail_after}");
 
-        wait_ui_delete.notify_one();
+        ui_hold.wait().await;
         fx.wait_done(&session, &hold).await;
         fx.wait_idle(&session).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             ui_stale_wakes.load(Ordering::SeqCst),
             0,

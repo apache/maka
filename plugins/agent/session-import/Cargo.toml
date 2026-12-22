@@ -41,6 +41,7 @@ thiserror.workspace = true
 tokio.workspace = true
 unicode-normalization = "0.1.26"
 uuid.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

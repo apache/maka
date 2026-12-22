@@ -18,8 +18,25 @@
  */
 
 use crate::{durable::ExecutionIdentity, input::MessageInput};
+use maka_room_runtime::{Principal, RoomLayout};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const ROOM_AVATAR_ID_PREFIX: &str = "room_avatar_";
+
+pub fn is_valid_room_avatar_id(id: &str) -> bool {
+    id.strip_prefix(ROOM_AVATAR_ID_PREFIX).is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+pub fn room_avatar_id(encoded_bytes: &[u8]) -> String {
+    format!(
+        "{ROOM_AVATAR_ID_PREFIX}{}",
+        hex::encode(Sha256::digest(encoded_bytes))
+    )
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
@@ -48,6 +65,8 @@ pub enum RoomAuthor {
     GuestAgent {
         membership_id: String,
         display_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_name: Option<String>,
     },
 }
 
@@ -68,8 +87,36 @@ impl std::fmt::Display for RoomAuthor {
             Self::GuestAgent {
                 membership_id,
                 display_name,
-            } => write!(f, "Guest agent {display_name:?} ({membership_id})"),
+                owner_name,
+            } => match distinct_guest_owner(display_name, owner_name.as_deref()) {
+                Some(owner) => write!(
+                    f,
+                    "Guest agent {display_name:?} · {owner} ({membership_id})"
+                ),
+                None => write!(f, "Guest agent {display_name:?} ({membership_id})"),
+            },
         }
+    }
+}
+
+pub fn distinct_guest_owner<'a>(title: &str, owner_name: Option<&'a str>) -> Option<&'a str> {
+    let owner = owner_name?.trim();
+    if owner.is_empty() {
+        return None;
+    }
+    let title = title.trim();
+    if !title.is_empty() && owner.to_lowercase() == title.to_lowercase() {
+        return None;
+    }
+    Some(owner)
+}
+
+pub fn format_guest_agent_label(title: &str, owner_name: Option<&str>) -> String {
+    let trimmed = title.trim();
+    match distinct_guest_owner(trimmed, owner_name) {
+        Some(owner) if !trimmed.is_empty() => format!("{trimmed} · {owner}"),
+        Some(owner) => owner.to_owned(),
+        None => title.to_owned(),
     }
 }
 
@@ -249,6 +296,8 @@ pub struct RoomMember {
     pub session_id: String,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_slug: Option<String>,
@@ -262,6 +311,8 @@ pub struct RoomMember {
     pub unavailable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_id: Option<String>,
 }
 
 impl RoomMember {
@@ -269,6 +320,7 @@ impl RoomMember {
         Self {
             session_id,
             title,
+            owner_name: None,
             added_at,
             root_id: None,
             root_name: None,
@@ -279,7 +331,21 @@ impl RoomMember {
             pending_interactions: 0,
             archived: false,
             unavailable: false,
+            avatar_id: None,
         }
+    }
+
+    pub fn with_owner_name(mut self, owner_name: Option<String>) -> Self {
+        self.owner_name = owner_name.and_then(|name| {
+            let trimmed = name.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        self
+    }
+
+    pub fn with_avatar_id(mut self, avatar_id: Option<String>) -> Self {
+        self.avatar_id = avatar_id.filter(|id| is_valid_room_avatar_id(id));
+        self
     }
 }
 
@@ -359,6 +425,10 @@ pub struct RoomPage {
 pub struct RoomState {
     pub session_id: String,
     pub topic: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_avatar_id: Option<String>,
     pub members: Vec<RoomMember>,
     pub pinned: Vec<RoomMessage>,
 }
@@ -368,4 +438,18 @@ pub struct RoomState {
 pub struct RoomSearchMatch {
     pub message: RoomMessage,
     pub snippet: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ActorProfile {
+    pub principal: Principal,
+    pub name: String,
+    pub avatar_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoomCore {
+    pub layout: RoomLayout,
+    pub actors: Vec<ActorProfile>,
 }

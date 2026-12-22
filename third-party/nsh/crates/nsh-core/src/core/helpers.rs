@@ -90,12 +90,20 @@ pub(super) fn apply_native(control: &mut NativeProps, prop: NativeProp) {
         (NativeProps::WebView(p), P::UrlSchemes(v)) => p.url_schemes = v,
         (NativeProps::WebView(p), P::DeferDownloads(v)) => p.defer_downloads = v,
         (NativeProps::Video(p), P::Source(v)) => {
+            p.blob = None;
             p.source = match v {
                 crate::WebSource::Uri(uri) => Some(uri),
                 _ => None,
             }
         }
-        (NativeProps::Video(p), P::Src(v)) => p.source = v,
+        (NativeProps::Video(p), P::Src(v)) => {
+            p.source = v;
+            p.blob = None;
+        }
+        (NativeProps::Video(p), P::VideoBlob(url, mime, data)) if url.starts_with("blob:") => {
+            p.source = Some(url);
+            p.blob = Some((mime, data));
+        }
         (NativeProps::Video(p), P::Poster(v)) => p.poster = v,
         (NativeProps::Video(p), P::Paused(v)) => p.paused = v,
         (NativeProps::Video(p), P::Muted(v)) => p.muted = v,

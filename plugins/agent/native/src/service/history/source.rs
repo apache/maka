@@ -83,8 +83,28 @@ pub(super) struct Cache {
     completed: std::collections::BTreeMap<RunId, Option<CompletedWork>>,
     folded_work: std::collections::BTreeMap<RunId, wire::FoldedWork>,
     pub chat: bool,
+    pub bot_history: bool,
+    pub include_thinking: bool,
+    pub transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
+    #[cfg(test)]
+    pub loaded_canonical_items: usize,
 }
 impl Cache {
+    pub(super) fn new(
+        chat: bool,
+        bot_history: bool,
+        include_thinking: bool,
+        transcript_filter: maka_agent_state::session_history::source_tree::TranscriptFilter,
+    ) -> Self {
+        Self {
+            chat,
+            bot_history,
+            include_thinking,
+            transcript_filter,
+            ..Self::default()
+        }
+    }
+
     fn evict_tools(&mut self, keep: Option<&ToolScope>) {
         let mut excess = self.tools.len().saturating_sub(MAX_CACHED_TOOLS);
         if excess != 0 {
@@ -134,6 +154,185 @@ pub(super) fn snapshot_id(
         | wire::HistoryRowAddress::Imported { snapshot, .. } => Some(*snapshot),
     }
 }
+async fn work_images(
+    tree: &SourceTree,
+    data: &data::DataSource,
+    sources: &[wire::HistoryRowAddress],
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<wire::WorkImage>, String> {
+    let mut images = Vec::new();
+    for position in sources {
+        let SourceItem::Canonical(image) = tree
+            .item(position)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            continue;
+        };
+        if let Some((content, count, _)) = stream::media_metadata_from(data, &image, stop).await? {
+            if content {
+                images.push(wire::WorkImage {
+                    position: position.clone(),
+                    image: None,
+                });
+            }
+            images.extend(
+                (count.saturating_sub(4)..count).map(|index| wire::WorkImage {
+                    position: position.clone(),
+                    image: Some(index),
+                }),
+            );
+        }
+    }
+    let retained = images.len().saturating_sub(4);
+    images.drain(..retained);
+    Ok(images)
+}
+
+fn is_completed_work_group_anchor(row: &QualifiedRow, cache: &Cache, allow_folded: bool) -> bool {
+    if !cache.chat || !allow_folded {
+        return false;
+    }
+    let Some(run) = row.run else {
+        return false;
+    };
+    let Some(Some(work)) = cache.completed.get(&run) else {
+        return false;
+    };
+    let Some(group) = &work.group else {
+        return false;
+    };
+    matches!(
+        row.address,
+        wire::HistoryRowAddress::Live {
+            sequence,
+            item_index,
+            ..
+        } if sequence == group.first_sequence && item_index == group.first_ordinal
+    )
+}
+
+fn parse_stored_role(role: &str) -> wire::Role {
+    serde_json::from_str::<wire::Role>(role).unwrap_or(wire::Role::ToolCall)
+}
+
+async fn synthesize_completed_work_group(
+    tree: &SourceTree,
+    qualified: &QualifiedRow,
+    run: RunId,
+    work: CompletedWork,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<wire::Chunk, String> {
+    let group = work
+        .group
+        .expect("completed work group anchor must have group metadata");
+    let data = tree
+        .source_for_path(qualified.address.path(), snapshot_id(&qualified.address))
+        .await
+        .map_err(|error| error.to_string())?;
+    let source = data
+        .run_source(run)
+        .await
+        .map_err(|error| error.to_string())?;
+    let timing = timing(&data, &source, stop).await?;
+    let images = work_images(tree, &data, &work.image_sources, stop).await?;
+    let mut ordered_kinds: Vec<((u64, u64), wire::WorkKind)> = Vec::new();
+    if let Some(ord) = group.first_thought_order {
+        ordered_kinds.push((ord, wire::WorkKind::Thought));
+    }
+    if let Some(ord) = group.first_tool_order {
+        ordered_kinds.push((ord, wire::WorkKind::Tool { presentation: None }));
+    }
+    if let Some(ord) = group.first_message_order {
+        ordered_kinds.push((ord, wire::WorkKind::Message));
+    }
+    ordered_kinds.sort_by_key(|(ord, _)| *ord);
+    let kinds: Vec<wire::WorkKind> = ordered_kinds.into_iter().map(|(_, kind)| kind).collect();
+    let last = if group.last_tool_use_id.is_some() {
+        wire::WorkKind::Tool { presentation: None }
+    } else if group.last_internal {
+        wire::WorkKind::Thought
+    } else if group.last_role == "\"user\"" {
+        wire::WorkKind::Message
+    } else {
+        kinds.last().cloned().unwrap_or(wire::WorkKind::Message)
+    };
+    let end = wire::Cursor {
+        field: if group.last_internal {
+            wire::HistoryField::Thinking
+        } else {
+            wire::HistoryField::Body
+        },
+        position: wire::HistoryRowAddress::Live {
+            sequence: group.last_sequence,
+            fact: group.last_fact,
+            item_index: group.last_ordinal,
+        },
+        offset: 0,
+    };
+    let work_group = wire::WorkGroup {
+        end,
+        kinds,
+        last,
+        last_call: None,
+        last_thought: None,
+        first_tool_use_id: group.first_tool_use_id,
+        last_tool_use_id: group.last_tool_use_id,
+        last_tool_presentation: None,
+        thoughts: work.thoughts,
+        tools: work.tools,
+        messages: work.messages,
+        image_count: work.image_count,
+        images,
+        slept: work.slept,
+        reported_worker: work.reported_worker,
+        reported_attachments: work
+            .reported_attachments
+            .into_iter()
+            .map(|(attachment_id, session_id)| wire::ReportedAttachment {
+                attachment_id,
+                session_id,
+            })
+            .collect(),
+    };
+    Ok(wire::Chunk {
+        position: qualified.address.clone(),
+        order: qualified.order.clone(),
+        model_part: None,
+        source_citation: false,
+        citation: None,
+        citation_anchor: None,
+        has_references: false,
+        quotes: Vec::new(),
+        recommendations: None,
+        final_output: false,
+        reply_info: None,
+        final_answer: false,
+        model: None,
+        origin: None,
+        compaction: None,
+        timing: Some(timing),
+        folded_work: None,
+        work: Some(Box::new(work_group)),
+        field: if group.first_internal {
+            wire::HistoryField::Thinking
+        } else {
+            wire::HistoryField::Body
+        },
+        imported_turn: None,
+        message_id: None,
+        run_id: Some(run),
+        turn_id: Some(source.spec.turn_id),
+        timestamp: Some(group.first_at),
+        role: parse_stored_role(&group.first_role),
+        offset: 0,
+        total_bytes: 0,
+        text: String::new(),
+        tool: None,
+        attachments: Vec::new(),
+    })
+}
+
 async fn completed_work(
     tree: &SourceTree,
     address: &wire::HistoryRowAddress,
@@ -155,7 +354,12 @@ async fn completed_work(
         entry.insert(
             if matches!(original.spec.backend, BackendSpec::Model { .. }) {
                 source
-                    .completed_work(run, &original.spec.turn_id)
+                    .completed_work(
+                        run,
+                        &original.spec.turn_id,
+                        cache.bot_history,
+                        cache.include_thinking,
+                    )
                     .await
                     .map_err(|error| error.to_string())?
             } else {
@@ -297,45 +501,30 @@ async fn project_item(
                 media::describe_source(&data, item, &mut row, stop).await?;
             }
             row.chunk.timing = cache.timing.clone();
-            if let Some(work) = completed {
+            if let Some(work) = completed
+                && work.group.is_none()
+            {
                 let run = item.recorded.run;
                 if let std::collections::btree_map::Entry::Vacant(entry) =
                     cache.folded_work.entry(run)
                 {
-                    let mut images = Vec::new();
-                    for position in work.image_sources {
-                        let SourceItem::Canonical(image) = tree
-                            .item(&position)
-                            .await
-                            .map_err(|error| error.to_string())?
-                        else {
-                            continue;
-                        };
-                        if let Some((content, count, _)) =
-                            stream::media_metadata_from(&data, &image, stop).await?
-                        {
-                            if content {
-                                images.push(wire::WorkImage {
-                                    position: position.clone(),
-                                    image: None,
-                                });
-                            }
-                            images.extend((count.saturating_sub(4)..count).map(|index| {
-                                wire::WorkImage {
-                                    position: position.clone(),
-                                    image: Some(index),
-                                }
-                            }));
-                        }
-                    }
-                    let retained = images.len().saturating_sub(4);
-                    images.drain(..retained);
+                    let images = work_images(tree, &data, &work.image_sources, stop).await?;
                     entry.insert(wire::FoldedWork {
                         thoughts: work.thoughts,
                         messages: work.messages,
                         tools: work.tools,
                         image_count: work.image_count,
                         images,
+                        slept: work.slept,
+                        reported_worker: work.reported_worker,
+                        reported_attachments: work
+                            .reported_attachments
+                            .into_iter()
+                            .map(|(attachment_id, session_id)| wire::ReportedAttachment {
+                                attachment_id,
+                                session_id,
+                            })
+                            .collect(),
                     });
                 }
                 row.chunk.folded_work = Some(cache.folded_work[&run].clone());
@@ -527,6 +716,7 @@ async fn scan_step_group(
         )
         .await?
         .pop()
+        .and_then(WindowRow::into_selected)
     {
         edge = (row.row.chunk.position, row.row.chunk.order);
     }
@@ -595,6 +785,24 @@ pub(super) async fn selected(
 }
 // Recall positions include inspectable receipts that are not transcript entries.
 // Scan past them rather than returning an empty page before the actual history ends.
+pub(super) enum WindowRow {
+    Selected(Selected),
+    Work(wire::Chunk),
+}
+impl WindowRow {
+    pub(super) fn position(&self) -> &wire::HistoryRowAddress {
+        match self {
+            Self::Selected(row) => &row.row.chunk.position,
+            Self::Work(chunk) => &chunk.position,
+        }
+    }
+    pub(super) fn into_selected(self) -> Option<Selected> {
+        match self {
+            Self::Selected(row) => Some(row),
+            Self::Work(_) => None,
+        }
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Shape<'a> {
     Rows,
@@ -629,7 +837,7 @@ pub(super) fn window<'a>(
     turn: Option<RunRows>,
     shape: Shape<'a>,
     stop: &'a tokio_util::sync::CancellationToken,
-) -> BoxFuture<'a, Result<Vec<Selected>, String>> {
+) -> BoxFuture<'a, Result<Vec<WindowRow>, String>> {
     // Group backfill polls a second scan while the first is suspended. Keep
     // each scan's state out of its caller's future.
     Box::pin(async move {
@@ -671,7 +879,11 @@ async fn scan_window(
     turn: Option<RunRows>,
     shape: Shape<'_>,
     stop: &tokio_util::sync::CancellationToken,
-) -> Result<Vec<Selected>, String> {
+) -> Result<Vec<WindowRow>, String> {
+    if cache.include_thinking != include_thinking {
+        cache.completed.clear();
+        cache.include_thinking = include_thinking;
+    }
     let origin = anchor.clone();
     let mut bound = anchor;
     let boundary = match shape {
@@ -679,8 +891,8 @@ async fn scan_window(
         _ => None,
     };
     let mut exclude_anchor = boundary.is_some();
-    let mut rows = Vec::new();
-    let mut folded = None;
+    let mut rows: Vec<WindowRow> = Vec::new();
+    let mut folded: Option<(RunId, Option<ModelAttemptId>, Option<(u64, u64)>)> = None;
     let mut first = true;
     let mut may_backfill = origin.is_some();
     let mut steps_turn = boundary.map(|(turn, _)| turn.clone());
@@ -694,14 +906,25 @@ async fn scan_window(
                 start: if first { start } else { None },
             }),
             Some(selection) => Some(selection),
-            None => folded.map(|(run, attempt)| RunRows::Folded { run, attempt }),
+            None => folded.map(|(run, attempt, anchor_step)| RunRows::Folded {
+                run,
+                attempt,
+                anchor_step,
+            }),
         };
         let page_size = match shape {
             Shape::Groups { .. } => 32,
             _ => limit.saturating_add(1).min(32) as u32,
         };
         let mut positions = tree
-            .transcript_positions(bound.clone(), reverse, include_thinking, page_size, filter)
+            .transcript_positions(
+                bound.clone(),
+                reverse,
+                include_thinking,
+                page_size,
+                filter,
+                cache.transcript_filter.clone(),
+            )
             .await
             .map_err(|error| error.to_string())?;
         first = false;
@@ -726,22 +949,94 @@ async fn scan_window(
         if cache.chat && boundary.is_none() {
             for (index, row) in positions.iter().enumerate() {
                 let Some(run) = row.run else { continue };
-                if let Some(work) = completed_work(tree, &row.address, run, cache).await?
-                    && Some((run, work.attempt)) != folded
-                {
-                    seek = Some((index, row.address.clone(), (run, work.attempt)));
-                    break;
+                if let Some(work) = completed_work(tree, &row.address, run, cache).await? {
+                    let target = (
+                        run,
+                        work.group.is_none().then_some(work.attempt),
+                        work.group
+                            .as_ref()
+                            .map(|group| (group.first_sequence, group.first_ordinal)),
+                    );
+                    if Some(target) != folded {
+                        let seek_addr = if !reverse
+                            && matches!(shape, Shape::Groups { cursor: false })
+                            && let Some(group) = &work.group
+                            && let wire::HistoryRowAddress::Live {
+                                sequence,
+                                item_index,
+                                ..
+                            } = &row.address
+                            && (*sequence, *item_index)
+                                > (group.first_sequence, group.first_ordinal)
+                        {
+                            wire::HistoryRowAddress::Live {
+                                sequence: group.first_sequence,
+                                fact: group.first_fact,
+                                item_index: group.first_ordinal,
+                            }
+                        } else {
+                            row.address.clone()
+                        };
+                        seek = Some((index, seek_addr, target));
+                        break;
+                    }
                 }
             }
             if let Some((index, ..)) = &seek {
                 positions.truncate(*index);
             }
         }
-        let mut loaded = load_page(tree, &positions, cache, stop).await?;
+        let load_positions: Vec<QualifiedRow> = positions
+            .iter()
+            .filter(|row| !is_completed_work_group_anchor(row, cache, boundary.is_none()))
+            .cloned()
+            .collect();
+        let mut loaded = load_page(tree, &load_positions, cache, stop).await?;
         let mut batch_steps = Vec::new();
         let mut hit_boundary = false;
         let mut positions = positions.into_iter().peekable();
         while let Some(qualified) = positions.next() {
+            if is_completed_work_group_anchor(&qualified, cache, boundary.is_none()) {
+                let run = qualified.run.expect("completed work run");
+                let work = cache
+                    .completed
+                    .get(&run)
+                    .and_then(|entry| entry.as_ref())
+                    .cloned()
+                    .expect("completed work entry");
+                let chunk = Box::pin(synthesize_completed_work_group(
+                    tree, &qualified, run, work, stop,
+                ))
+                .await?;
+                if let Shape::Groups { cursor } = shape {
+                    let key = turn_key(&chunk);
+                    if cursor {
+                        if origin.as_ref() == Some(&chunk.position) {
+                            if reverse {
+                                skip_turn = Some(key);
+                            }
+                            continue;
+                        }
+                        if skip_turn.as_ref().is_some_and(|turn| *turn == key) {
+                            continue;
+                        }
+                    }
+                    skip_turn = None;
+                    if let Some((_, members, extend)) = pending.take() {
+                        append_group(tree, members, reverse, extend, cache, stop, &mut rows)
+                            .await?;
+                        if rows.len() >= limit {
+                            return Ok(rows);
+                        }
+                    }
+                }
+                rows.push(WindowRow::Work(chunk));
+                may_backfill = false;
+                if rows.len() >= limit {
+                    return Ok(rows);
+                }
+                continue;
+            }
             let item = take_item(tree, &qualified, positions.peek(), &mut loaded, stop).await?;
             let tool_superseded = if let SourceItem::Canonical(canonical) = &item {
                 if !projection::visible(&canonical.recorded.fact) {
@@ -771,7 +1066,7 @@ async fn scan_window(
             if !row.row.visible
                 || (!include_thinking && row.row.chunk.field == wire::HistoryField::Thinking)
                 || (matches!(qualified.address, wire::HistoryRowAddress::Live { .. })
-                    && folded.is_some_and(|(run, _)| qualified.run == Some(run))
+                    && folded.is_some_and(|(run, ..)| qualified.run == Some(run))
                     && row.row.chunk.role == wire::Role::Assistant
                     && !row.row.chunk.final_output)
             {
@@ -779,7 +1074,7 @@ async fn scan_window(
             }
             let step = step(&row.row.chunk);
             match shape {
-                Shape::Rows => rows.push(row),
+                Shape::Rows => rows.push(WindowRow::Selected(row)),
                 Shape::GroupMembers { boundary } => {
                     let key = turn_key(&row.row.chunk);
                     if !step || *steps_turn.get_or_insert_with(|| key.clone()) != key {
@@ -788,12 +1083,12 @@ async fn scan_window(
                     if let Some((_, target)) = boundary {
                         let reached = row.row.chunk.order == *target;
                         rows.clear();
-                        rows.push(row);
+                        rows.push(WindowRow::Selected(row));
                         if reached {
                             return Ok(rows);
                         }
                     } else {
-                        rows.push(row);
+                        rows.push(WindowRow::Selected(row));
                     }
                 }
                 Shape::Steps => {
@@ -817,7 +1112,7 @@ async fn scan_window(
                     if !keep_step_in_group(tree, &mut row, extent, &key, cache, stop).await? {
                         continue;
                     }
-                    rows.push(row);
+                    rows.push(WindowRow::Selected(row));
                 }
                 Shape::Groups { cursor } => {
                     if step {
@@ -836,18 +1131,8 @@ async fn scan_window(
                         skip_turn = None;
                         if pending.as_ref().is_some_and(|(turn, ..)| *turn != key) {
                             let (_, members, extend) = pending.take().expect("pending group");
-                            rows.extend(
-                                group(
-                                    tree,
-                                    members,
-                                    reverse,
-                                    extend,
-                                    include_thinking,
-                                    cache,
-                                    stop,
-                                )
-                                .await?,
-                            );
+                            append_group(tree, members, reverse, extend, cache, stop, &mut rows)
+                                .await?;
                             if rows.len() >= limit {
                                 return Ok(rows);
                             }
@@ -861,23 +1146,13 @@ async fn scan_window(
                     }
                     skip_turn = None;
                     if let Some((_, members, extend)) = pending.take() {
-                        rows.extend(
-                            group(
-                                tree,
-                                members,
-                                reverse,
-                                extend,
-                                include_thinking,
-                                cache,
-                                stop,
-                            )
-                            .await?,
-                        );
+                        append_group(tree, members, reverse, extend, cache, stop, &mut rows)
+                            .await?;
                         if rows.len() >= limit {
                             return Ok(rows);
                         }
                     }
-                    rows.push(row);
+                    rows.push(WindowRow::Selected(row));
                 }
             }
             may_backfill = false;
@@ -893,7 +1168,7 @@ async fn scan_window(
         }
         for (mut row, extent, key) in batch_steps {
             if keep_step_in_group(tree, &mut row, extent, &key, cache, stop).await? {
-                rows.push(row);
+                rows.push(WindowRow::Selected(row));
                 if rows.len() >= limit {
                     return Ok(rows);
                 }
@@ -910,18 +1185,7 @@ async fn scan_window(
         }
         if !full {
             if let Some((_, members, extend)) = pending.take() {
-                rows.extend(
-                    group(
-                        tree,
-                        members,
-                        reverse,
-                        extend,
-                        include_thinking,
-                        cache,
-                        stop,
-                    )
-                    .await?,
-                );
+                append_group(tree, members, reverse, extend, cache, stop, &mut rows).await?;
             }
             return Ok(rows);
         }
@@ -967,32 +1231,35 @@ fn step(chunk: &wire::Chunk) -> bool {
     }
 }
 /// A scan that began inside a group also reads the group's rows behind its origin.
-async fn group(
+async fn append_group(
     tree: &SourceTree,
     mut members: Vec<Selected>,
     reverse: bool,
     extend: bool,
-    include_thinking: bool,
     cache: &mut Cache,
     stop: &tokio_util::sync::CancellationToken,
-) -> Result<Option<Selected>, String> {
+    rows: &mut Vec<WindowRow>,
+) -> Result<(), String> {
     if extend {
         let from = members[0].row.chunk.position.clone();
         if reverse && members[0].tool_superseded {
             members.remove(0);
         }
-        let mut more = window(
+        let mut more: Vec<Selected> = window(
             tree,
             Some(from.clone()),
             !reverse,
-            include_thinking,
+            cache.include_thinking,
             usize::MAX,
             cache,
             None,
             Shape::GroupMembers { boundary: None },
             stop,
         )
-        .await?;
+        .await?
+        .into_iter()
+        .filter_map(WindowRow::into_selected)
+        .collect();
         if more
             .first()
             .is_some_and(|row| row.row.chunk.position == from)
@@ -1026,7 +1293,10 @@ async fn group(
         }
         let _ = is_empty_thinking(member, stop).await?;
     }
-    Ok(summarize(members))
+    if let Some(row) = summarize(members) {
+        rows.push(WindowRow::Selected(row));
+    }
+    Ok(())
 }
 pub(super) fn thought_tail(body: &TextBody) -> Option<String> {
     const LAST_THOUGHT_TAIL_BYTES: usize = 3072;
@@ -1198,6 +1468,48 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
         } else {
             0
         };
+    let slept = tools
+        .iter()
+        .any(|tool| tool.call.as_ref().is_some_and(|call| call.name == "sleep"));
+    let mut reported_worker: Option<String> = None;
+    let mut reported_attachments: Vec<wire::ReportedAttachment> = Vec::new();
+    let mut seen_attachments = std::collections::BTreeSet::<(String, String)>::new();
+    for member in &members {
+        use maka_agent_facts::message::MessageOrigin;
+        let chunk = &member.row.chunk;
+        if chunk.role != wire::Role::User || chunk.field != wire::HistoryField::Body {
+            continue;
+        }
+        let Some(origin) = chunk.origin.as_ref() else {
+            continue;
+        };
+        let sender = match origin {
+            MessageOrigin::BotWorker { session_id }
+            | MessageOrigin::DiscoveryReport { session_id }
+            | MessageOrigin::SessionCompletion { session_id, .. } => {
+                if reported_worker.is_none() {
+                    reported_worker = Some(session_id.clone());
+                }
+                session_id.as_str()
+            }
+            MessageOrigin::Session { execution, .. } => execution.session_id.as_str(),
+            _ => continue,
+        };
+        if let projection::Body::Text(body) = &member.row.body {
+            let text = body.to_string();
+            for attachment_id in
+                maka_agent_state::session_history::source_tree::extract_attachment_ids(&text)
+            {
+                let pair = (attachment_id, sender.to_owned());
+                if seen_attachments.insert(pair.clone()) {
+                    reported_attachments.push(wire::ReportedAttachment {
+                        attachment_id: pair.0,
+                        session_id: pair.1,
+                    });
+                }
+            }
+        }
+    }
     let work = wire::WorkGroup {
         end: wire::Cursor {
             field: end.field,
@@ -1233,6 +1545,9 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
             .count() as u64,
         image_count,
         images,
+        slept,
+        reported_worker,
+        reported_attachments,
     };
     let first = members.into_iter().nth(first)?;
     let mut chunk = first.row.chunk;
@@ -1421,6 +1736,10 @@ async fn load_page(
             .canonical_items_in_segment(&path, snapshot, sequences.into_iter().collect())
             .await
             .map_err(|error| error.to_string())?;
+        #[cfg(test)]
+        {
+            cache.loaded_canonical_items += items.len();
+        }
         let segment = (path, snapshot);
         for item in items
             .values()

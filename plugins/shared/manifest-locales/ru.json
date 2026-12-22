@@ -93,7 +93,10 @@
   "title.Clipboard History": "История буфера обмена",
   "title.Commands": "Команды",
   "title.Compact conversation": "Сжать диалог",
+  "title.Configure MCP servers": "Настройка серверов MCP",
   "title.Connections & models": "Подключения и модели",
+  "title.Copy reply": "Копировать ответ",
+  "title.Copy the latest reply or use /copy N to count back": "Копировать последний ответ или ввести /copy N для отсчёта с конца",
   "title.Current diff": "Текущий diff",
   "title.Dictation": "Диктовка",
   "title.Discord": "Discord",
@@ -109,6 +112,8 @@
   "title.List notes": "Список заметок",
   "title.Manage a Goal, or start one with /goal followed by an objective": "Управляйте целью или запустите новую командой /goal с описанием задачи",
   "title.MCP servers": "Серверы MCP",
+  "title.Manage agent roles": "Управление ролями агентов",
+  "title.Manage installed skills": "Управление установленными навыками",
   "title.Memory": "Память",
   "title.Models": "Модели",
   "title.Network": "Сеть",
@@ -126,6 +131,7 @@
   "title.Reset interface scale to 100%": "Сбросить масштаб интерфейса на 100%",
   "title.Resume a conversation": "Продолжить диалог",
   "title.Return to the newest messages": "Вернуться к самым новым сообщениям",
+  "title.Review and manage saved memories": "Просмотр и управление сохранёнными воспоминаниями",
   "title.Roles": "Роли",
   "title.Screenshot": "Снимок экрана",
   "title.Scroll the whole conversation": "Прокручивать весь диалог",
@@ -155,5 +161,6 @@
   "title.Browser": "Браузер",
   "title.Open Browser": "Открыть браузер",
   "title.Open the built-in Stage web browser": "Открыть встроенный веб-браузер Stage",
-  "title.Open in Browser": "Открыть в браузере"
+  "title.Open in Browser": "Открыть в браузере",
+  "title.Import": "Импорт"
 }
