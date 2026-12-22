@@ -1228,6 +1228,35 @@ export interface PluginSurfaceProps extends Omit<ViewProps, "children" | "ref">,
 export declare const PluginSurface: (props: PluginSurfaceProps) => JSX.Element;
 
 
+/** Error emitted by a `<GpuCanvas>` validation or shader error scope. */
+export interface GpuCanvasErrorEvent {
+  command: string;
+  id?: string | null;
+  message: string;
+}
+
+/** Command batch submitted to a `<GpuCanvas>`. */
+export interface GpuCanvasCommandBatch {
+  seq?: number;
+  ops: readonly Record<string, unknown>[];
+}
+
+export interface GpuCanvasProps extends Omit<ViewProps, "ref"> {
+  ref?: ViewRef | ((node: ViewRef) => void);
+  /** Command batch or array of raw wgpu commands (createShaderModule, createBuffer, createRenderPipeline, createComputePipeline, createBindGroup, submitFrame, ...). */
+  commands?: GpuCanvasCommandBatch | readonly Record<string, unknown>[] | null;
+  /** Re-render on every display frame while true. */
+  animating?: boolean;
+  /** Invoked when a shader compilation, pipeline, or pass validation error is caught inside wgpu error scopes. */
+  onError?: (error: GpuCanvasErrorEvent) => void;
+  /** Invoked when the renderer emits a frame event. */
+  onFrame?: (info: Record<string, unknown>) => void;
+}
+
+/** An unrestricted wgpu GPU surface running custom WGSL vertex, fragment, and compute pipelines with optional Depth32Float depth testing on NSH's dedicated render thread. */
+export declare const GpuCanvas: (props: GpuCanvasProps) => JSX.Element;
+
+
 /** Space available along one axis of the surface. */
 export type SizeClass = "compact" | "regular";
 

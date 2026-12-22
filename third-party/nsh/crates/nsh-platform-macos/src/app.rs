@@ -1175,6 +1175,7 @@ define_class!(
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
+            crate::pointer_lock::unlock_all();
             dispatch2::DispatchQueue::main().exec_async(move || {
                 crate::popup::resign_key_unfocused();
                 sync_running_active();

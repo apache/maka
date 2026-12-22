@@ -289,6 +289,8 @@ pub(crate) const REFS: &[(&str, Option<&str>, &str, &[&str])] = &[
             "measure",
             "reveal",
             "animateLayout",
+            "requestPointerLock",
+            "exitPointerLock",
         ],
     ),
     (

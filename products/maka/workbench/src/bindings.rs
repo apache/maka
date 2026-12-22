@@ -256,6 +256,7 @@ pub struct ApplicationHost {
     owner: Arc<Owner>,
     client: ApplicationClient,
     initial_session: Option<String>,
+    web_mounts: maka_plugin_core::space_web::SpaceWebMountScope<'static>,
 }
 
 #[derive(Clone)]
@@ -480,6 +481,7 @@ impl Bindings {
 
     /// Native objects own subscriptions; the launcher owns calls and durable recovery.
     pub fn registry(&self, initial_session: Option<String>) -> Registry {
+        register_space_web_scheme();
         // Start one fleet resilience watcher per top-level desktop owner (guarded by take_reconnect_rx).
         if self.owner.desktop_owner.is_none()
             && let Some(mut reconnect_rx) = self.owner.fleet.take_reconnect_rx()
@@ -565,6 +567,7 @@ impl Bindings {
                 owner: owner.clone(),
                 client: ApplicationClient::Root,
                 initial_session: initial_session.clone(),
+                web_mounts: maka_plugin_core::space_web::SpaceWebMountScope::global(),
             })
         })
     }
@@ -627,6 +630,23 @@ struct WorkbenchLocales;
 impl WorkbenchLocales {
     pub fn read(&self, locale: String) -> Option<String> {
         crate::locales::read(&locale)
+    }
+}
+
+fn register_space_web_scheme() {
+    if let Ok(scheme) = nsh_core::web_resource::WebUrlScheme::new(
+        maka_plugin_core::space_web::SPACE_WEB_SCHEME,
+        |request| match maka_plugin_core::space_web::global_space_web_assets()
+            .resolve_url(request.url())
+        {
+            Ok(asset) => request.respond(nsh_core::web_resource::WebResource::new(
+                asset.mime_type,
+                asset.bytes,
+            )),
+            Err(_) => request.fail(),
+        },
+    ) {
+        nsh_core::web_resource::register_global_url_scheme(scheme);
     }
 }
 
@@ -929,6 +949,7 @@ impl ApplicationHost {
             owner: scoped,
             client: ApplicationClient::Root,
             initial_session: None,
+            web_mounts: maka_plugin_core::space_web::SpaceWebMountScope::global(),
         }))
     }
 
@@ -1389,6 +1410,35 @@ impl ApplicationHost {
         let owner = this.with(|host| host.owner.clone());
         drop(this);
         execute(owner, community::search_room(query, page, locale)).await
+    }
+
+    pub fn register_space_web_assets(
+        &self,
+        space_id: String,
+        entry_path: String,
+        files: JsonValue,
+    ) -> Result<String, String> {
+        register_space_web_scheme();
+        let Some(map) = files.as_object() else {
+            return Err(
+                "space web assets must be an object mapping relative paths to base64 strings"
+                    .into(),
+            );
+        };
+        let mut decoded = std::collections::BTreeMap::new();
+        for (path, value) in map {
+            let Some(b64) = value.as_str() else {
+                return Err(format!("space web asset {path} must be a base64 string"));
+            };
+            let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
+                .map_err(|e| format!("invalid base64 for space web asset {path}: {e}"))?;
+            decoded.insert(path.clone(), bytes);
+        }
+        self.web_mounts.register(&space_id, &entry_path, decoded)
+    }
+
+    pub fn unregister_space_web_assets(&self, mount_id: String) {
+        self.web_mounts.unregister(&mount_id);
     }
 
     pub async fn community_plugin(

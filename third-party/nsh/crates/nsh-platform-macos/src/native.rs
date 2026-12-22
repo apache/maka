@@ -3008,7 +3008,11 @@ impl WebHost {
     /// else its first props configure applies to a made web view: the
     /// message handler here, scripts and preferences in [`Self::set`].
     fn adopt(&mut self, p: &WebProps) -> bool {
-        if self.config.is_some() || p.incognito || !p.url_schemes.is_empty() {
+        if self.config.is_some()
+            || p.incognito
+            || !p.url_schemes.is_empty()
+            || nsh_core::web_resource::has_global_url_schemes()
+        {
             return false;
         }
         let Some(view) = self.holder.load().and_then(|v| NshView::from_ns(&v)) else {
@@ -3076,8 +3080,9 @@ impl WebHost {
                 // Made on first use; the `WKWebView` would otherwise.
                 let _: Option<Retained<AnyObject>> = msg_send![&config, websiteDataStore];
                 let _: Option<Retained<AnyObject>> = msg_send![&config, processPool];
+                let schemes = nsh_core::web_resource::merged_url_schemes(&p.url_schemes);
                 self.schemes =
-                    nsh_platform_apple::web_scheme::serve(handler.mtm(), &config, &p.url_schemes);
+                    nsh_platform_apple::web_scheme::serve(handler.mtm(), &config, &schemes);
                 let content: Retained<AnyObject> = msg_send![&config, userContentController];
                 let _: () = msg_send![
                     &content,

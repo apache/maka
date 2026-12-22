@@ -21,13 +21,19 @@ import {
   PluginSurface,
   Text,
   View,
+  WebView,
   signal,
   type Accessor,
   type JSX,
   type PluginSurfaceLimits,
   type PluginSurfaceRef,
   type ViewStyle,
+  type WebViewRef,
 } from 'nsh';
+import {
+  parseWebViewToHostEnvelope,
+  type SpaceUiRuntime,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import {
   ActionButton,
   Button,
@@ -50,14 +56,26 @@ export interface RoomPluginSurfaceProps {
   title: string;
   /** Optional package or capability tag displayed in the trust capsule. */
   trustBadge?: string;
-  /** Untrusted JS source code compiled locally inside the guest sandbox. */
+  /** Subtle, non-blocking badge shown for non-built-in community plugins. */
+  communityBadge?: string;
+  /** Client UI runtime: `"nsh"` (default `<PluginSurface>`) or `"webview"` (`<WebView>`). */
+  uiRuntime?: SpaceUiRuntime;
+  /** Untrusted JS source code compiled locally inside the guest sandbox (NSH runtime). */
   source: string;
+  /** Custom scheme URL (`maka-space://<spaceId>/<entry>`) for WebView runtime. */
+  webUrl?: string;
+  /** Pre-content-load bootstrap script injecting `window.SpaceBridge` for WebView runtime. */
+  webBridgeScript?: string;
   /** Optional 64-hex SHA-256 digest (optional `sha256:` prefix); when non-empty, verified against `source` and used for local compilation caching. */
   contentHash?: string;
   /** Per-VM heap, stack, and CPU ceilings enforced by the NSH sandbox. */
   limits?: PluginSurfaceLimits;
-  /** Ref forwarding `postMessage(json)` and `postBinary(Uint8Array)` to the plugin. */
+  /** Ref forwarding `postMessage(json)` and `postBinary(Uint8Array)` to the NSH plugin. */
   surfaceRef?: PluginSurfaceRef | ((node: PluginSurfaceRef) => void);
+  /** Ref forwarding `postMessage(string)` to the WebView plugin. */
+  webViewRef?: WebViewRef | ((node: WebViewRef) => void);
+  /** Invoked when a WebView plugin starts loading or reloading its document. */
+  onLoadStart?: () => void;
   /** Invoked once the sandboxed plugin finishes loading its initial tree. */
   onReady?: () => void;
   /** Invoked when the plugin calls `SpaceBridge.postMessage(data)`. */
@@ -147,6 +165,23 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
             {props.title}
           </Text>
           {() =>
+            props.communityBadge ? (
+              <View
+                testID={`room-plugin-community-badge-${props.spaceId}`}
+                style={{
+                  paddingHorizontal: 6,
+                  paddingVertical: 1,
+                  borderRadius: PILL,
+                  backgroundColor: C.raised,
+                  borderWidth: lineWidth(),
+                  borderColor: C.line,
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.muted }}>{props.communityBadge}</Text>
+              </View>
+            ) : null
+          }
+          {() =>
             props.trustBadge ? (
               <View
                 style={{
@@ -187,19 +222,50 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
         testID={`room-plugin-stage-${props.spaceId}`}
         style={{ flex: 1, overflow: 'hidden', position: 'relative' }}
       >
-        <PluginSurface
-          ref={props.surfaceRef}
-          mediaScope={props.mediaScope}
-          testID={`room-plugin-viewport-${props.spaceId}`}
-          source={props.source}
-          contentHash={props.contentHash}
-          limits={props.limits}
-          onReady={handleReady}
-          onMessage={props.onMessage}
-          onBinary={props.onBinary}
-          onError={handleError}
-          style={{ flex: 1, width: '100%', height: '100%' }}
-        />
+        {() =>
+          props.uiRuntime === 'webview' && props.webUrl ? (
+            <WebView
+              ref={props.webViewRef}
+              testID={`room-plugin-webview-${props.spaceId}`}
+              src={props.webUrl}
+              incognito
+              injectedJavaScriptBeforeContentLoaded={props.webBridgeScript}
+              onLoadStart={() => {
+                status.set('loading');
+                props.onLoadStart?.();
+              }}
+              onMessage={(ev) => {
+                const parsed = parseWebViewToHostEnvelope(ev.data);
+                if (!parsed) return;
+                if (parsed.kind === 'ready') {
+                  handleReady();
+                } else if (parsed.kind === 'message') {
+                  props.onMessage?.(parsed.payload);
+                } else if (parsed.kind === 'binary') {
+                  props.onBinary?.(parsed.bytes);
+                }
+              }}
+              onError={(ev) =>
+                handleError({ message: ev.message || 'WebView plugin surface failed to load' })
+              }
+              style={{ flex: 1, width: '100%', height: '100%' }}
+            />
+          ) : (
+            <PluginSurface
+              ref={props.surfaceRef}
+              mediaScope={props.mediaScope}
+              testID={`room-plugin-viewport-${props.spaceId}`}
+              source={props.source}
+              contentHash={props.contentHash}
+              limits={props.limits}
+              onReady={handleReady}
+              onMessage={props.onMessage}
+              onBinary={props.onBinary}
+              onError={handleError}
+              style={{ flex: 1, width: '100%', height: '100%' }}
+            />
+          )
+        }
 
         {() => {
           const err = errorMessage();

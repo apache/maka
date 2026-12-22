@@ -54829,6 +54829,38 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
+                    const: 'asset',
+                  },
+                  path: {
+                    type: 'string',
+                  },
+                  sha256: {
+                    type: 'string',
+                  },
+                  data: {
+                    type: 'string',
+                  },
+                  chunkIndex: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                    default: 0,
+                  },
+                  chunkCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                    default: 1,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'path', 'sha256', 'data'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
                     const: 'connected',
                   },
                   token: {
@@ -54857,6 +54889,16 @@ export const contracts: {
                   },
                   mediaSocket: {
                     type: ['string', 'null'],
+                  },
+                  uiRuntime: {
+                    $ref: '#/$defs/RoomSpaceUiRuntime',
+                  },
+                  uiEntry: {
+                    type: ['string', 'null'],
+                  },
+                  isCommunity: {
+                    type: 'boolean',
+                    default: false,
                   },
                 },
                 additionalProperties: false,
@@ -54926,6 +54968,25 @@ export const contracts: {
                 required: ['kind'],
               },
             ],
+            $defs: {
+              RoomSpaceUiRuntime: {
+                description: "UI runtime hosting a Room Space's client surface.",
+                oneOf: [
+                  {
+                    description:
+                      'Sandboxed NSH QuickJS/TSX `<PluginSurface>` (default; backwards-compatible).',
+                    type: 'string',
+                    const: 'nsh',
+                  },
+                  {
+                    description:
+                      'Multi-file HTML/JS/WASM/WebGL `<WebView>` served over `maka-space://<spaceId>/...`.',
+                    type: 'string',
+                    const: 'webview',
+                  },
+                ],
+              },
+            },
           },
           resources: {},
         },
@@ -105214,6 +105275,9 @@ export const contracts: {
                     type: 'string',
                     default: '',
                   },
+                  uiRuntime: {
+                    $ref: '#/$defs/RoomSpaceUiRuntime',
+                  },
                   defaultCompanionSpaces: {
                     type: 'array',
                     items: {
@@ -105229,6 +105293,23 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'displayName'],
+              },
+              RoomSpaceUiRuntime: {
+                description: "UI runtime hosting a Room Space's client surface.",
+                oneOf: [
+                  {
+                    description:
+                      'Sandboxed NSH QuickJS/TSX `<PluginSurface>` (default; backwards-compatible).',
+                    type: 'string',
+                    const: 'nsh',
+                  },
+                  {
+                    description:
+                      'Multi-file HTML/JS/WASM/WebGL `<WebView>` served over `maka-space://<spaceId>/...`.',
+                    type: 'string',
+                    const: 'webview',
+                  },
+                ],
               },
               RoomSpaceCapability: {
                 type: 'string',
@@ -105435,6 +105516,9 @@ export const contracts: {
                     type: 'string',
                     default: '',
                   },
+                  uiRuntime: {
+                    $ref: '#/$defs/RoomSpaceUiRuntime',
+                  },
                   defaultCompanionSpaces: {
                     type: 'array',
                     items: {
@@ -105450,6 +105534,23 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'displayName'],
+              },
+              RoomSpaceUiRuntime: {
+                description: "UI runtime hosting a Room Space's client surface.",
+                oneOf: [
+                  {
+                    description:
+                      'Sandboxed NSH QuickJS/TSX `<PluginSurface>` (default; backwards-compatible).',
+                    type: 'string',
+                    const: 'nsh',
+                  },
+                  {
+                    description:
+                      'Multi-file HTML/JS/WASM/WebGL `<WebView>` served over `maka-space://<spaceId>/...`.',
+                    type: 'string',
+                    const: 'webview',
+                  },
+                ],
               },
               RoomSpaceCapability: {
                 type: 'string',
@@ -105649,6 +105750,9 @@ export const contracts: {
                     type: 'string',
                     default: '',
                   },
+                  uiRuntime: {
+                    $ref: '#/$defs/RoomSpaceUiRuntime',
+                  },
                   defaultCompanionSpaces: {
                     type: 'array',
                     items: {
@@ -105664,6 +105768,23 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'displayName'],
+              },
+              RoomSpaceUiRuntime: {
+                description: "UI runtime hosting a Room Space's client surface.",
+                oneOf: [
+                  {
+                    description:
+                      'Sandboxed NSH QuickJS/TSX `<PluginSurface>` (default; backwards-compatible).',
+                    type: 'string',
+                    const: 'nsh',
+                  },
+                  {
+                    description:
+                      'Multi-file HTML/JS/WASM/WebGL `<WebView>` served over `maka-space://<spaceId>/...`.',
+                    type: 'string',
+                    const: 'webview',
+                  },
+                ],
               },
               RoomSpaceCapability: {
                 type: 'string',
@@ -109059,6 +109180,9 @@ export const contracts: {
                     type: 'string',
                     default: '',
                   },
+                  uiRuntime: {
+                    $ref: '#/$defs/RoomSpaceUiRuntime',
+                  },
                   defaultCompanionSpaces: {
                     type: 'array',
                     items: {
@@ -109074,6 +109198,23 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'displayName'],
+              },
+              RoomSpaceUiRuntime: {
+                description: "UI runtime hosting a Room Space's client surface.",
+                oneOf: [
+                  {
+                    description:
+                      'Sandboxed NSH QuickJS/TSX `<PluginSurface>` (default; backwards-compatible).',
+                    type: 'string',
+                    const: 'nsh',
+                  },
+                  {
+                    description:
+                      'Multi-file HTML/JS/WASM/WebGL `<WebView>` served over `maka-space://<spaceId>/...`.',
+                    type: 'string',
+                    const: 'webview',
+                  },
+                ],
               },
               RoomSpaceCapability: {
                 type: 'string',

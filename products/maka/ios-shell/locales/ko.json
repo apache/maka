@@ -1034,5 +1034,6 @@
   "Return": "돌아가기",
   "Return to {space}": "{space}(으)로 돌아가기",
   "Connection to room space closed.": "룸 스페이스 연결이 종료되었습니다.",
-  "Room space is disconnected.": "룸 스페이스 연결이 끊어졌습니다."
+  "Room space is disconnected.": "룸 스페이스 연결이 끊어졌습니다.",
+  "Community plugin": "커뮤니티 플러그인"
 }

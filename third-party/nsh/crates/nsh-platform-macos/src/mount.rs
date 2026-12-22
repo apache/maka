@@ -604,6 +604,7 @@ impl Mounter {
             }
             MountItem::Delete { id } => {
                 self.terminal_windows.remove(id);
+                crate::pointer_lock::unlock_node(surface, *id);
                 crate::file_drop::deleted(surface, *id);
                 crate::input::deleted(surface, *id);
                 if let Some(view) = self.views.remove(id) {
@@ -1127,6 +1128,9 @@ impl Mounter {
                 if let Some(view) = view {
                     surface.selection.area.select_in(surface, view);
                 }
+            }
+            Command::SetPointerLock(locked) => {
+                crate::pointer_lock::set(surface, id, *locked);
             }
             Command::Reload
             | Command::GoBack

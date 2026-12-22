@@ -4994,5 +4994,6 @@
   "Custom token limit": "Límite de tokens personalizado",
   "Enter a positive token count, e.g. 50M.": "Introduce una cantidad positiva de tokens, por ejemplo, 50M.",
   "Share your microphone with this room?": "¿Compartir tu micrófono con esta sala?",
-  "Share your camera with this room?": "¿Compartir tu cámara con esta sala?"
+  "Share your camera with this room?": "¿Compartir tu cámara con esta sala?",
+  "Community plugin": "Complemento de la comunidad"
 }

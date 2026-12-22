@@ -32,7 +32,10 @@ use maka_event_log::RootStore;
 use maka_host_runtime::application::Context;
 use maka_js_runtime::plugin::{Limits, Module, Vm};
 use maka_packages::Package;
-use maka_plugin_core::package::{RoomSpaceCapability, RoomSpaceSummary};
+use maka_plugin_core::{
+    package::{RoomSpaceCapability, RoomSpaceSummary, RoomSpaceUiRuntime},
+    space_web::{is_community_space_package, normalize_space_asset_path, split_web_entry_root},
+};
 use maka_room_runtime::{
     ActionResult, Authority, CHAT_PACKAGE, CapabilityLease, Observation, Principal, SeatAction,
     SeatEvent, SeatId, SeatSession, SpaceBinding, SpaceId,
@@ -41,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -94,12 +97,59 @@ pub struct SpaceSeatDescriptor {
     pub kind: String,
 }
 
+/// Multiple of 3 bytes (1.5 MiB) so non-final base64 chunks contain no `=` padding
+/// and can be concatenated directly without decode/re-encode memory amplification.
+pub const SPACE_ASSET_CHUNK_BYTES: usize = 3 * 512 * 1024;
+
+fn connected_ui_source(ui_runtime: RoomSpaceUiRuntime, ui_source: String) -> String {
+    match ui_runtime {
+        RoomSpaceUiRuntime::Nsh => ui_source,
+        RoomSpaceUiRuntime::Webview => String::new(),
+    }
+}
+
+pub fn build_asset_frames(
+    path: &str,
+    bytes: &[u8],
+    sha256_hex: &str,
+    chunk_size: usize,
+) -> Vec<RoomSpaceConnectFrame> {
+    let chunk_size = chunk_size.max(1);
+    if bytes.is_empty() {
+        return vec![RoomSpaceConnectFrame::Asset {
+            path: path.to_owned(),
+            sha256: sha256_hex.to_owned(),
+            data: String::new(),
+            chunk_index: 0,
+            chunk_count: 1,
+        }];
+    }
+    let chunk_count = bytes.len().div_ceil(chunk_size) as u32;
+    bytes
+        .chunks(chunk_size)
+        .enumerate()
+        .map(|(idx, chunk)| RoomSpaceConnectFrame::Asset {
+            path: path.to_owned(),
+            sha256: sha256_hex.to_owned(),
+            data: BASE64.encode(chunk),
+            chunk_index: idx as u32,
+            chunk_count,
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct ResolvedSpaceAssets {
     pub summary: RoomSpaceSummary,
     pub host_source: String,
     pub ui_bytes: Vec<u8>,
     pub ui_sha256: [u8; 32],
+    pub ui_runtime: RoomSpaceUiRuntime,
+    pub ui_entry: String,
+    pub ui_assets: Arc<BTreeMap<String, Arc<[u8]>>>,
+    pub ui_asset_hashes: Arc<BTreeMap<String, [u8; 32]>>,
+    pub ui_assets_by_sha256: Arc<HashMap<[u8; 32], Arc<[u8]>>>,
+    pub is_community: bool,
 }
 
 impl ResolvedSpaceAssets {
@@ -125,6 +175,10 @@ impl ResolvedSpaceAssets {
 pub struct SpaceUiMetadata {
     pub ui_bytes: Vec<u8>,
     pub ui_sha256: [u8; 32],
+    pub ui_runtime: RoomSpaceUiRuntime,
+    pub ui_entry: String,
+    pub ui_asset_hashes: BTreeMap<String, [u8; 32]>,
+    pub is_community: bool,
     pub display_name: String,
     pub capabilities: Vec<String>,
 }
@@ -148,6 +202,11 @@ pub struct SpaceSeatConnection {
     pub seat: SpaceSeatDescriptor,
     pub ui_bytes: Vec<u8>,
     pub ui_sha256: [u8; 32],
+    pub ui_runtime: RoomSpaceUiRuntime,
+    pub ui_entry: String,
+    pub ui_assets: Arc<BTreeMap<String, Arc<[u8]>>>,
+    pub ui_asset_hashes: Arc<BTreeMap<String, [u8; 32]>>,
+    pub is_community: bool,
     pub display_name: String,
     pub capabilities: Vec<String>,
     pub reliable_rx: Option<mpsc::UnboundedReceiver<Value>>,
@@ -256,7 +315,7 @@ pub struct SpaceInstance {
     pub media: Option<maka_room_media::MediaHub>,
     audience: Mutex<Option<u64>>,
     binding: SpaceBinding,
-    assets: ResolvedSpaceAssets,
+    assets: Arc<ResolvedSpaceAssets>,
     vm: Vm,
     module: Module,
     export_path: Vec<String>,
@@ -314,7 +373,7 @@ impl SpaceInstance {
     async fn start(
         room_id: &str,
         binding: SpaceBinding,
-        assets: ResolvedSpaceAssets,
+        assets: Arc<ResolvedSpaceAssets>,
     ) -> Result<Arc<Self>, String> {
         let vm = Vm::pure(Limits::default()).map_err(|e| format!("space VM failed: {e}"))?;
         let module_name = format!("{}:{}.js", binding.package.as_str(), binding.entry);
@@ -427,6 +486,10 @@ impl SpaceInstance {
         SpaceUiMetadata {
             ui_bytes: self.assets.ui_bytes.clone(),
             ui_sha256: self.assets.ui_sha256,
+            ui_runtime: self.assets.ui_runtime,
+            ui_entry: self.assets.ui_entry.clone(),
+            ui_asset_hashes: self.assets.ui_asset_hashes.as_ref().clone(),
+            is_community: self.assets.is_community,
             display_name: self.assets.summary.display_name.clone(),
             capabilities: self.assets.capabilities_strings(),
         }
@@ -617,6 +680,11 @@ impl SpaceInstance {
             seat,
             ui_bytes: self.assets.ui_bytes.clone(),
             ui_sha256: self.assets.ui_sha256,
+            ui_runtime: self.assets.ui_runtime,
+            ui_entry: self.assets.ui_entry.clone(),
+            ui_assets: Arc::clone(&self.assets.ui_assets),
+            ui_asset_hashes: Arc::clone(&self.assets.ui_asset_hashes),
+            is_community: self.assets.is_community,
             display_name: self.assets.summary.display_name.clone(),
             capabilities: self.assets.capabilities_strings(),
             reliable_rx,
@@ -903,11 +971,58 @@ fn extract_assets_from_package(
         .ok_or_else(|| format!("missing room space uiEntry: {}", space.ui_entry))?
         .to_vec();
     let ui_sha256: [u8; 32] = Sha256::digest(&ui_bytes).into();
+    let is_community = is_community_space_package(&package.manifest().id);
+
+    let (ui_entry, ui_assets, ui_asset_hashes, ui_assets_by_sha256) = match space.ui_runtime {
+        RoomSpaceUiRuntime::Nsh => (
+            space.ui_entry.clone(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            HashMap::new(),
+        ),
+        RoomSpaceUiRuntime::Webview => {
+            let (root_prefix, entry_rel) = split_web_entry_root(&space.ui_entry)?;
+            let mut assets: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+            let mut hashes = BTreeMap::new();
+            let mut by_sha: HashMap<[u8; 32], Arc<[u8]>> = HashMap::new();
+            for (file_path, bytes) in package.files() {
+                if file_path == &space.host_entry || file_path == maka_packages::MANIFEST_FILE {
+                    continue;
+                }
+                let Some(rel) = file_path.strip_prefix(&root_prefix) else {
+                    continue;
+                };
+                if let Ok(norm) = normalize_space_asset_path(rel) {
+                    let hash: [u8; 32] = Sha256::digest(bytes).into();
+                    let shared: Arc<[u8]> = Arc::from(bytes.as_slice());
+                    by_sha.entry(hash).or_insert_with(|| Arc::clone(&shared));
+                    assets.insert(norm.clone(), shared);
+                    hashes.insert(norm, hash);
+                }
+            }
+            if !assets.contains_key(&entry_rel) {
+                let shared: Arc<[u8]> = Arc::from(ui_bytes.as_slice());
+                by_sha
+                    .entry(ui_sha256)
+                    .or_insert_with(|| Arc::clone(&shared));
+                assets.insert(entry_rel.clone(), shared);
+                hashes.insert(entry_rel.clone(), ui_sha256);
+            }
+            (entry_rel, assets, hashes, by_sha)
+        }
+    };
+
     Ok(Some(ResolvedSpaceAssets {
         summary: space.into(),
         host_source,
         ui_bytes,
         ui_sha256,
+        ui_runtime: space.ui_runtime,
+        ui_entry,
+        ui_assets: Arc::new(ui_assets),
+        ui_asset_hashes: Arc::new(ui_asset_hashes),
+        ui_assets_by_sha256: Arc::new(ui_assets_by_sha256),
+        is_community,
     }))
 }
 
@@ -925,10 +1040,13 @@ impl Drop for BridgeLease<'_> {
     }
 }
 
+type ResolvedCacheKey = (String, String, String);
+
 pub struct RoomSpaceHub {
     store: Arc<RootStore>,
     deployment: Uuid,
     override_packages: RwLock<Vec<Package>>,
+    resolved_cache: RwLock<HashMap<ResolvedCacheKey, std::sync::Weak<ResolvedSpaceAssets>>>,
     instances: Mutex<HashMap<(String, String), InstanceSlot>>,
     bridges: Mutex<HashMap<String, mpsc::UnboundedSender<SpaceBridgeCommand>>>,
 }
@@ -939,23 +1057,59 @@ impl RoomSpaceHub {
             store,
             deployment,
             override_packages: RwLock::new(Vec::new()),
+            resolved_cache: RwLock::new(HashMap::new()),
             instances: Mutex::new(HashMap::new()),
             bridges: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn register_package(&self, package: Package) {
+        let pkg_id = package.manifest().id.clone();
         let mut list = self.override_packages.write().unwrap();
         let pkg_ref = package.application_ref();
         list.retain(|existing| existing.application_ref() != pkg_ref);
         list.push(package);
+        drop(list);
+        self.resolved_cache
+            .write()
+            .unwrap()
+            .retain(|(id, _, _), _| id != &pkg_id);
+    }
+
+    fn extract_assets_cached(
+        &self,
+        package: &Package,
+        entry: &str,
+    ) -> Result<Option<Arc<ResolvedSpaceAssets>>, String> {
+        let key = (
+            package.manifest().id.clone(),
+            package.digest().to_owned(),
+            entry.to_owned(),
+        );
+        if let Some(hit) = self
+            .resolved_cache
+            .read()
+            .unwrap()
+            .get(&key)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            return Ok(Some(hit));
+        }
+        let Some(extracted) = extract_assets_from_package(package, entry)? else {
+            return Ok(None);
+        };
+        let shared = Arc::new(extracted);
+        let mut cache = self.resolved_cache.write().unwrap();
+        cache.retain(|_, weak| weak.strong_count() > 0);
+        cache.insert(key, Arc::downgrade(&shared));
+        Ok(Some(shared))
     }
 
     pub async fn resolve_assets(
         &self,
         package_id: &str,
         entry: &str,
-    ) -> Result<ResolvedSpaceAssets, String> {
+    ) -> Result<Arc<ResolvedSpaceAssets>, String> {
         self.resolve_assets_with_revision(package_id, entry, None)
             .await
     }
@@ -965,7 +1119,7 @@ impl RoomSpaceHub {
         package_id: &str,
         entry: &str,
         pinned_revision: Option<&str>,
-    ) -> Result<ResolvedSpaceAssets, String> {
+    ) -> Result<Arc<ResolvedSpaceAssets>, String> {
         let mut candidates: Vec<(usize, Package)> = Vec::new();
         {
             let overrides = self.override_packages.read().unwrap();
@@ -1015,7 +1169,7 @@ impl RoomSpaceHub {
         });
 
         for (_, pkg) in candidates {
-            if let Some(assets) = extract_assets_from_package(&pkg, entry)? {
+            if let Some(assets) = self.extract_assets_cached(&pkg, entry)? {
                 return Ok(assets);
             }
         }
@@ -1024,12 +1178,47 @@ impl RoomSpaceHub {
         ))
     }
 
+    fn lookup_cached_asset_by_sha(
+        assets: &ResolvedSpaceAssets,
+        sha256: &[u8; 32],
+    ) -> Option<Vec<u8>> {
+        if &assets.ui_sha256 == sha256 {
+            return Some(assets.ui_bytes.clone());
+        }
+        assets
+            .ui_assets_by_sha256
+            .get(sha256)
+            .map(|bytes| bytes.as_ref().to_vec())
+    }
+
     pub async fn client_asset(
         &self,
         package_id: &str,
         entry: &str,
         sha256: &[u8; 32],
     ) -> Option<Vec<u8>> {
+        let mut saw_expired = false;
+        {
+            let cache = self.resolved_cache.read().unwrap();
+            for ((pkg_id, _, cached_entry), weak) in cache.iter() {
+                let Some(assets) = weak.upgrade() else {
+                    saw_expired = true;
+                    continue;
+                };
+                if pkg_id == package_id
+                    && cached_entry == entry
+                    && let Some(bytes) = Self::lookup_cached_asset_by_sha(&assets, sha256)
+                {
+                    return Some(bytes);
+                }
+            }
+        }
+        if saw_expired {
+            self.resolved_cache
+                .write()
+                .unwrap()
+                .retain(|_, weak| weak.strong_count() > 0);
+        }
         // Check all installed revisions of package_id so an active room pinned to an older revision still serves its exact hash.
         let mut packages = Vec::new();
         {
@@ -1052,10 +1241,10 @@ impl RoomSpaceHub {
             }
         }
         for pkg in packages {
-            if let Ok(Some(assets)) = extract_assets_from_package(&pkg, entry)
-                && &assets.ui_sha256 == sha256
+            if let Ok(Some(assets)) = self.extract_assets_cached(&pkg, entry)
+                && let Some(bytes) = Self::lookup_cached_asset_by_sha(&assets, sha256)
             {
-                return Some(assets.ui_bytes);
+                return Some(bytes);
             }
         }
         None
@@ -1737,6 +1926,19 @@ impl Owner {
                     }
                 };
                 let bridge = self.room_spaces.insert_bridge(remote.tx);
+                for (path, bytes) in &remote.ui_assets {
+                    let sha256 = hex::encode(Sha256::digest(bytes));
+                    for frame in build_asset_frames(path, bytes, &sha256, SPACE_ASSET_CHUNK_BYTES) {
+                        if context
+                            .emit(serde_json::to_value(frame).map_err(|e| e.to_string())?)
+                            .await
+                            .is_err()
+                        {
+                            drop(bridge);
+                            return Ok(());
+                        }
+                    }
+                }
                 let emit_result = context
                     .emit(
                         serde_json::to_value(RoomSpaceConnectFrame::Connected {
@@ -1747,10 +1949,13 @@ impl Owner {
                                 .and_then(maka_room_media::Client::media_socket),
                             room_id: input.room_id.clone(),
                             space_id: input.space_id.clone(),
-                            ui_source: remote.ui_source,
+                            ui_source: connected_ui_source(remote.ui_runtime, remote.ui_source),
                             content_hash: remote.content_hash,
                             capabilities: remote.capabilities,
                             is_guest,
+                            ui_runtime: remote.ui_runtime,
+                            ui_entry: remote.ui_entry,
+                            is_community: remote.is_community,
                         })
                         .map_err(|e| e.to_string())?,
                     )
@@ -1811,8 +2016,12 @@ impl Owner {
             kind: "human".into(),
         };
         let mut conn = instance.connect_seat(seat).await?;
-        let ui_source = String::from_utf8(conn.ui_bytes.clone())
-            .map_err(|_| "Room space uiEntry must be valid UTF-8")?;
+        let ui_source = if matches!(conn.ui_runtime, RoomSpaceUiRuntime::Webview) {
+            String::new()
+        } else {
+            String::from_utf8(conn.ui_bytes.clone())
+                .map_err(|_| "Room space uiEntry must be valid UTF-8")?
+        };
         let content_hash = hex::encode(conn.ui_sha256);
         let capabilities = conn.capabilities.clone();
 
@@ -1826,6 +2035,30 @@ impl Owner {
             .room_spaces
             .insert_bridge(SpaceBridgeTx { cmd: cmd_tx, media });
 
+        for (path, bytes) in conn.ui_assets.iter() {
+            let sha256 = conn
+                .ui_asset_hashes
+                .get(path)
+                .map(hex::encode)
+                .unwrap_or_else(|| hex::encode(Sha256::digest(bytes.as_ref())));
+            for frame in build_asset_frames(path, bytes.as_ref(), &sha256, SPACE_ASSET_CHUNK_BYTES)
+            {
+                if context
+                    .emit(serde_json::to_value(frame).map_err(|e| e.to_string())?)
+                    .await
+                    .is_err()
+                {
+                    drop(bridge);
+                    conn.close().await;
+                    return Ok(());
+                }
+            }
+        }
+        let ui_entry = if matches!(conn.ui_runtime, RoomSpaceUiRuntime::Webview) {
+            Some(conn.ui_entry.clone())
+        } else {
+            None
+        };
         if context
             .emit(
                 serde_json::to_value(RoomSpaceConnectFrame::Connected {
@@ -1840,6 +2073,9 @@ impl Owner {
                     content_hash,
                     capabilities,
                     is_guest: false,
+                    ui_runtime: conn.ui_runtime,
+                    ui_entry,
+                    is_community: conn.is_community,
                 })
                 .map_err(|e| e.to_string())?,
             )
@@ -1964,6 +2200,12 @@ mod tests {
             summary: serde_json::from_value(json!({"id":"arena","displayName":"Arena"})).unwrap(),
             ui_bytes: vec![],
             ui_sha256: [0; 32],
+            ui_runtime: RoomSpaceUiRuntime::Nsh,
+            ui_entry: "ui.js".into(),
+            ui_assets: Arc::new(BTreeMap::new()),
+            ui_asset_hashes: Arc::new(BTreeMap::new()),
+            ui_assets_by_sha256: Arc::new(HashMap::new()),
+            is_community: true,
             host_source: r#"
                 let target = 1, position = 0, samples = 0;
                 export default {
@@ -1989,7 +2231,9 @@ mod tests {
             "#
             .into(),
         };
-        let host = SpaceInstance::start("room", binding, assets).await.unwrap();
+        let host = SpaceInstance::start("room", binding, Arc::new(assets))
+            .await
+            .unwrap();
         let seat = SpaceSeatDescriptor {
             seat_id: "bot".into(),
             actor_id: "bot".into(),
@@ -2016,5 +2260,198 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn extracts_multi_file_webview_space_assets_and_excludes_host_entry() {
+        let manifest = serde_json::json!({
+            "id": "community.three-arena",
+            "version": "1.0.0",
+            "roomSpaces": [{
+                "id": "arena",
+                "displayName": "3D Arena",
+                "hostEntry": "dist/host.js",
+                "uiEntry": "web/index.html",
+                "uiRuntime": "webview",
+                "capabilities": ["reliable", "datagram", "bulk"]
+            }]
+        });
+        let files = BTreeMap::from([
+            (
+                maka_packages::MANIFEST_FILE.to_owned(),
+                serde_json::to_vec(&manifest).unwrap(),
+            ),
+            ("dist/host.js".to_owned(), b"export default {};".to_vec()),
+            (
+                "web/index.html".to_owned(),
+                b"<!doctype html><script type=module src='./main.mjs'></script>".to_vec(),
+            ),
+            ("web/main.mjs".to_owned(), b"console.log('ready');".to_vec()),
+            (
+                "web/assets/hero.glb".to_owned(),
+                b"glTF\x02\x00\x00\x00".to_vec(),
+            ),
+            (
+                "web/assets/game.wasm".to_owned(),
+                vec![0x00, 0x61, 0x73, 0x6d],
+            ),
+            ("outside/secret.txt".to_owned(), b"secret".to_vec()),
+        ]);
+        let package = Package::new(files).unwrap();
+        let assets = extract_assets_from_package(&package, "arena")
+            .unwrap()
+            .expect("arena space present");
+
+        assert_eq!(assets.ui_runtime, RoomSpaceUiRuntime::Webview);
+        assert_eq!(assets.ui_entry, "index.html");
+        assert!(assets.is_community);
+        assert!(assets.ui_assets.contains_key("index.html"));
+        assert!(assets.ui_assets.contains_key("main.mjs"));
+        assert!(assets.ui_assets.contains_key("assets/hero.glb"));
+        assert!(assets.ui_assets.contains_key("assets/game.wasm"));
+        assert!(!assets.ui_assets.contains_key("dist/host.js"));
+        assert!(!assets.ui_assets.contains_key("outside/secret.txt"));
+        assert_eq!(
+            assets.ui_asset_hashes.get("assets/game.wasm"),
+            Some(&Sha256::digest([0x00, 0x61, 0x73, 0x6d]).into())
+        );
+        let wasm_sha: [u8; 32] = Sha256::digest([0x00, 0x61, 0x73, 0x6d]).into();
+        assert_eq!(
+            assets
+                .ui_assets_by_sha256
+                .get(&wasm_sha)
+                .map(|b| b.as_ref()),
+            Some([0x00, 0x61, 0x73, 0x6d].as_slice())
+        );
+    }
+
+    #[test]
+    fn large_webview_asset_chunks_under_transport_frame_limit_and_reassembles() {
+        assert_eq!(SPACE_ASSET_CHUNK_BYTES % 3, 0);
+        let total_len: usize = 13 * 1024 * 1024 + 137;
+        let payload: Vec<u8> = (0..total_len)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+
+        let frames = build_asset_frames(
+            "assets/world.wasm",
+            &payload,
+            &expected_sha,
+            SPACE_ASSET_CHUNK_BYTES,
+        );
+        let expected_chunks = total_len.div_ceil(SPACE_ASSET_CHUNK_BYTES) as u32;
+        assert_eq!(frames.len(), expected_chunks as usize);
+
+        let mut concat_b64 = String::new();
+        for (idx, frame) in frames.iter().enumerate() {
+            let wire = serde_json::to_vec(frame).unwrap();
+            assert!(
+                wire.len() < 4 * 1024 * 1024,
+                "chunk {idx} wire frame too large: {} bytes",
+                wire.len()
+            );
+            match frame {
+                RoomSpaceConnectFrame::Asset {
+                    path,
+                    sha256,
+                    data,
+                    chunk_index,
+                    chunk_count,
+                } => {
+                    assert_eq!(path, "assets/world.wasm");
+                    assert_eq!(sha256, &expected_sha);
+                    assert_eq!(*chunk_index, idx as u32);
+                    assert_eq!(*chunk_count, expected_chunks);
+                    if idx + 1 < frames.len() {
+                        assert!(
+                            !data.ends_with('='),
+                            "non-final chunk must not carry base64 padding"
+                        );
+                        assert_eq!(data.len() % 4, 0);
+                    }
+                    concat_b64.push_str(data);
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        let reassembled = BASE64.decode(&concat_b64).unwrap();
+        assert_eq!(reassembled, payload);
+        assert_eq!(hex::encode(Sha256::digest(&reassembled)), expected_sha);
+    }
+
+    #[test]
+    fn webview_connected_frame_omits_ui_source_to_avoid_frame_limit() {
+        let huge_html = "<html>".to_owned() + &"a".repeat(16 * 1024 * 1024) + "</html>";
+        assert_eq!(
+            connected_ui_source(RoomSpaceUiRuntime::Webview, huge_html),
+            ""
+        );
+        assert_eq!(
+            connected_ui_source(RoomSpaceUiRuntime::Nsh, "export default 1;".into()),
+            "export default 1;"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolved_cache_weak_entries_reclaim_after_strong_arc_drop() {
+        let manifest = serde_json::json!({
+            "id": "community.weak-cache-test",
+            "version": "1.0.0",
+            "roomSpaces": [{
+                "id": "arena",
+                "displayName": "Arena",
+                "hostEntry": "host.js",
+                "uiEntry": "web/index.html",
+                "uiRuntime": "webview"
+            }]
+        });
+        let package = Package::new(BTreeMap::from([
+            (
+                maka_packages::MANIFEST_FILE.to_owned(),
+                serde_json::to_vec(&manifest).unwrap(),
+            ),
+            ("host.js".to_owned(), b"export default {};".to_vec()),
+            ("web/index.html".to_owned(), b"<!doctype html>".to_vec()),
+        ]))
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner_root = Arc::new(
+            maka_event_log::root::RootOwner::create(
+                &dir.path().join("root"),
+                &maka_event_log::root::RootNamespaces {
+                    ownership: dir.path().join("owners"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(
+            RootStore::open(owner_root, maka_event_log::ROOT_MIGRATIONS)
+                .await
+                .unwrap(),
+        );
+        let hub = RoomSpaceHub::new(store, Uuid::new_v4());
+        let first = hub
+            .extract_assets_cached(&package, "arena")
+            .unwrap()
+            .unwrap();
+        let second = hub
+            .extract_assets_cached(&package, "arena")
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(hub.resolved_cache.read().unwrap().len(), 1);
+
+        drop(first);
+        drop(second);
+        assert!(
+            hub.resolved_cache
+                .read()
+                .unwrap()
+                .values()
+                .all(|w| w.upgrade().is_none())
+        );
     }
 }

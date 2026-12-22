@@ -1900,42 +1900,97 @@ impl SpaceClient {
                     .collect()
             })
             .unwrap_or_default();
+        let ui_runtime = match manifest
+            .get("uiRuntime")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("webview") => maka_plugin_core::package::RoomSpaceUiRuntime::Webview,
+            _ => maka_plugin_core::package::RoomSpaceUiRuntime::Nsh,
+        };
+        let ui_entry = manifest
+            .get("uiEntry")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let is_community = manifest
+            .get("isCommunity")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
 
-        let ui_source = match &client {
-            SpaceClient::Guest(client) => {
-                let asset_path = client
-                    .fetch(maka_room_runtime::OpenLane {
-                        room: room.to_owned(),
-                        member: member.clone(),
-                        space: space.clone(),
-                        spec: maka_room_runtime::LaneSpec::Bulk { sha256 },
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                tokio::fs::read_to_string(asset_path)
-                    .await
-                    .map_err(|e| e.to_string())?
-            }
-            SpaceClient::Local(home) => {
-                let hub = home.space_hub().ok_or("Room space hub unavailable")?;
-                let core = home
-                    .rooms()
-                    .active_core(room)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let binding = core
-                    .layout
-                    .spaces
-                    .iter()
-                    .find(|b| b.id == space)
-                    .ok_or("Space unmounted")?;
-                let bytes = hub
-                    .client_asset(binding.package.as_str(), &binding.entry, &sha256)
-                    .await
-                    .ok_or("Missing local space UI")?;
-                String::from_utf8(bytes).map_err(|e| e.to_string())?
+        let fetch_asset_bytes = |target_sha: [u8; 32]| {
+            let client = &client;
+            let member = member.clone();
+            let space = space.clone();
+            async move {
+                match client {
+                    SpaceClient::Guest(client) => {
+                        let asset_path = client
+                            .fetch(maka_room_runtime::OpenLane {
+                                room: room.to_owned(),
+                                member,
+                                space,
+                                spec: maka_room_runtime::LaneSpec::Bulk { sha256: target_sha },
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        tokio::fs::read(asset_path).await.map_err(|e| e.to_string())
+                    }
+                    SpaceClient::Local(home) => {
+                        let hub = home.space_hub().ok_or("Room space hub unavailable")?;
+                        let core = home
+                            .rooms()
+                            .active_core(room)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let binding = core
+                            .layout
+                            .spaces
+                            .iter()
+                            .find(|b| b.id == space)
+                            .ok_or("Space unmounted")?;
+                        hub.client_asset(binding.package.as_str(), &binding.entry, &target_sha)
+                            .await
+                            .ok_or_else(|| "Missing local space UI".to_owned())
+                    }
+                }
             }
         };
+
+        let ui_source_bytes = fetch_asset_bytes(sha256).await?;
+        let ui_source = String::from_utf8(ui_source_bytes.clone()).map_err(|e| e.to_string())?;
+        let mut ui_assets = std::collections::BTreeMap::new();
+        if matches!(
+            ui_runtime,
+            maka_plugin_core::package::RoomSpaceUiRuntime::Webview
+        ) {
+            if let Some(map) = manifest
+                .get("uiAssets")
+                .and_then(serde_json::Value::as_object)
+            {
+                for (raw_path, hash_val) in map {
+                    let norm_path =
+                        maka_plugin_core::space_web::normalize_space_asset_path(raw_path)?;
+                    let Some(hash_hex) = hash_val.as_str() else {
+                        return Err(format!("Invalid sha256 for web asset: {norm_path}"));
+                    };
+                    let decoded = hex::decode(hash_hex).map_err(|e| e.to_string())?;
+                    let asset_sha: [u8; 32] = decoded
+                        .try_into()
+                        .map_err(|_| format!("Invalid sha256 length for web asset: {norm_path}"))?;
+                    let bytes = if asset_sha == sha256 {
+                        ui_source_bytes.clone()
+                    } else {
+                        fetch_asset_bytes(asset_sha).await?
+                    };
+                    ui_assets.insert(norm_path, bytes);
+                }
+            }
+            if let Some(ref entry_rel) = ui_entry
+                && let Ok(norm) = maka_plugin_core::space_web::normalize_space_asset_path(entry_rel)
+                && !ui_assets.contains_key(&norm)
+            {
+                ui_assets.insert(norm, ui_source_bytes);
+            }
+        }
 
         let datagram = if capabilities.iter().any(|cap| cap == "datagram") {
             match client
@@ -2060,6 +2115,10 @@ impl SpaceClient {
             ui_source,
             content_hash: ui_sha_hex,
             capabilities,
+            ui_runtime,
+            ui_entry,
+            ui_assets,
+            is_community,
             tx: maka_agent_native::SpaceBridgeTx { cmd: cmd_tx, media },
             reliable_rx,
             datagram_rx,

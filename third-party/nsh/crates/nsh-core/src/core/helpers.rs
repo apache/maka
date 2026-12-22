@@ -570,6 +570,7 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
                 | C::PostMessage { .. }
                 | C::PluginMessage(_)
                 | C::PluginBinary(_)
+                | C::SetPointerLock(_)
                 | C::SendInput { .. }
                 | C::SetJsResponder { .. }
                 | C::ClearJsResponder

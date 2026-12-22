@@ -53,7 +53,7 @@ maka-workspace-api.workspace = true
 maka-settings-native.workspace = true
 maka-ui-support.workspace = true
 nsh-core.workspace = true
-nsh-engine = { workspace = true, features = ["net"] }
+nsh-engine = { workspace = true, features = ["net", "shader"] }
 nsh-base.workspace = true
 reqwest = { workspace = true, features = ["multipart"] }
 tempfile.workspace = true

@@ -131,9 +131,18 @@ async fn serve_hub_space(
             };
             let (mut send, mut recv) = reliable.into_split();
             let ui_meta = instance.ui_metadata();
+            let ui_assets_json: serde_json::Map<String, Value> = ui_meta
+                .ui_asset_hashes
+                .iter()
+                .map(|(path, hash)| (path.clone(), Value::String(hex::encode(hash))))
+                .collect();
             let manifest = json!({
                 "type": "space_manifest",
                 "uiSha256": hex::encode(ui_meta.ui_sha256),
+                "uiRuntime": ui_meta.ui_runtime.as_str(),
+                "uiEntry": ui_meta.ui_entry,
+                "uiAssets": ui_assets_json,
+                "isCommunity": ui_meta.is_community,
                 "displayName": ui_meta.display_name,
                 "capabilities": ui_meta.capabilities,
             });

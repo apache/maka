@@ -4994,5 +4994,6 @@
   "Custom token limit": "自定义 Token 上限",
   "Enter a positive token count, e.g. 50M.": "请输入正数，例如 50M。",
   "Share your microphone with this room?": "允许向房间共享麦克风吗？",
-  "Share your camera with this room?": "允许向房间共享摄像头吗？"
+  "Share your camera with this room?": "允许向房间共享摄像头吗？",
+  "Community plugin": "社区插件"
 }

@@ -15,7 +15,11 @@
 //! [`crate::MountItem::ComponentPropSlots`]; the renderer arrives with
 //! [`crate::MountItem::GpuView`].
 
-use std::{any::Any, fmt, sync::Arc};
+use std::{
+    any::Any,
+    fmt,
+    sync::{Arc, OnceLock, RwLock},
+};
 
 /// The renderer used by `MediaSurface`.
 pub const MEDIA_SURFACE: &str = "nsh/media-surface";
@@ -53,6 +57,30 @@ impl fmt::Debug for GpuSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("GpuSource")
     }
+}
+
+static BUILTIN_RENDERERS: OnceLock<RwLock<Vec<(&'static str, GpuSource)>>> = OnceLock::new();
+
+/// Registers a process-wide built-in GPU renderer (such as `nsh/gpu-canvas`).
+pub fn register_builtin_renderer(name: &'static str, source: GpuSource) {
+    let list = BUILTIN_RENDERERS.get_or_init(|| RwLock::new(Vec::new()));
+    let mut guard = list.write().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, existing)) = guard.iter_mut().find(|(n, _)| *n == name) {
+        *existing = source;
+    } else {
+        guard.push((name, source));
+    }
+}
+
+/// Looks up a process-wide built-in GPU renderer registered via
+/// [`register_builtin_renderer`].
+pub fn builtin_renderer(name: &str) -> Option<GpuSource> {
+    let list = BUILTIN_RENDERERS.get()?;
+    let guard = list.read().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, src)| src.clone())
 }
 
 /// The web backend's GPU views (`wasm32`): no render thread, so they run on

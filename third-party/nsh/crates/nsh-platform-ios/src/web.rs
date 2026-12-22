@@ -550,8 +550,8 @@ impl WebHost {
             if p.zoomable {
                 let _: () = msg_send![&config, setIgnoresViewportScaleLimits: Bool::YES];
             }
-            self.schemes =
-                nsh_platform_apple::web_scheme::serve(handler.mtm(), &config, &p.url_schemes);
+            let schemes = nsh_core::web_resource::merged_url_schemes(&p.url_schemes);
+            self.schemes = nsh_platform_apple::web_scheme::serve(handler.mtm(), &config, &schemes);
             let content: Retained<AnyObject> = msg_send![&config, userContentController];
             let _: () = msg_send![&content, addScriptMessageHandler: &**handler, name: &*NSString::from_str("nsh")];
             let alloc: Allocated<AnyObject> = msg_send![class(c"WKWebView"), alloc];

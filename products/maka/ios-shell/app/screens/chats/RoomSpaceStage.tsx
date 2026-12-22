@@ -30,10 +30,21 @@ import {
   token,
   untracked,
   View,
+  WebView,
   type JSX,
   type PluginSurfaceLimits,
   type PluginSurfaceRef,
+  type WebViewRef,
 } from 'nsh';
+import {
+  SpaceAssetAssembler,
+  buildSpaceWebUrl,
+  buildWebViewSpaceBridgeScript,
+  encodeHostToWebViewBinary,
+  encodeHostToWebViewMessage,
+  parseWebViewToHostEnvelope,
+  type SpaceUiRuntime,
+} from '../../../../../../packages/plugin-sdk/src/index.js';
 import {
   CHAT_PACKAGE,
   decodeBase64Bytes,
@@ -51,7 +62,7 @@ import {
   type RoomSpaceBinding,
 } from '../../../../workbench/app/roomSpacesCore';
 import type { ServiceMethods } from '../../../../../../packages/plugin-sdk/src/generated/methods';
-import { watchHost } from '../../bridge';
+import { registerSpaceWebAssets, unregisterSpaceWebAssets, watchHost } from '../../bridge';
 import { currentLocale, tr } from '../../locale';
 import { activeHostInfo, showToast } from '../../state/hostPool';
 import { settingsRpc } from '../../state/settings/rpc';
@@ -76,10 +87,16 @@ export function IosRoomPluginSurface(props: {
   spaceId: string;
   title: string;
   trustBadge?: string;
+  communityBadge?: string;
+  uiRuntime?: SpaceUiRuntime;
   source: string;
+  webUrl?: string;
+  webBridgeScript?: string;
   contentHash?: string;
   limits?: PluginSurfaceLimits;
   surfaceRef?: (node: PluginSurfaceRef) => void;
+  webViewRef?: (node: WebViewRef) => void;
+  onLoadStart?: () => void;
   onReady?: () => void;
   onMessage?: (data: unknown) => void;
   onBinary?: (bytes: Uint8Array) => void;
@@ -159,6 +176,21 @@ export function IosRoomPluginSurface(props: {
           >
             {props.title}
           </Text>
+          <If when={Boolean(props.communityBadge)}>
+            <View
+              testID={`ios-room-plugin-community-badge-${props.spaceId}`}
+              style={{
+                paddingHorizontal: 6,
+                paddingVertical: 2,
+                borderRadius: 999,
+                backgroundColor: token('inline-card'),
+              }}
+            >
+              <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                {props.communityBadge}
+              </Text>
+            </View>
+          </If>
           <If when={Boolean(props.trustBadge)}>
             <View
               style={{
@@ -200,17 +232,49 @@ export function IosRoomPluginSurface(props: {
       </View>
 
       <View style={{ flex: 1, overflow: 'hidden', position: 'relative' }}>
-        <PluginSurface
-          ref={props.surfaceRef}
-          source={props.source}
-          contentHash={props.contentHash}
-          limits={props.limits}
-          onReady={handleReady}
-          onMessage={props.onMessage}
-          onBinary={props.onBinary}
-          onError={handleError}
-          style={{ flex: 1 }}
-        />
+        <If
+          when={props.uiRuntime === 'webview' && Boolean(props.webUrl)}
+          else={
+            <PluginSurface
+              ref={props.surfaceRef}
+              source={props.source}
+              contentHash={props.contentHash}
+              limits={props.limits}
+              onReady={handleReady}
+              onMessage={props.onMessage}
+              onBinary={props.onBinary}
+              onError={handleError}
+              style={{ flex: 1 }}
+            />
+          }
+        >
+          <WebView
+            ref={props.webViewRef}
+            testID={`ios-room-plugin-webview-${props.spaceId}`}
+            src={props.webUrl!}
+            incognito
+            injectedJavaScriptBeforeContentLoaded={props.webBridgeScript}
+            onLoadStart={() => {
+              status.set('loading');
+              props.onLoadStart?.();
+            }}
+            onMessage={(ev) => {
+              const parsed = parseWebViewToHostEnvelope(ev.data);
+              if (!parsed) return;
+              if (parsed.kind === 'ready') {
+                handleReady();
+              } else if (parsed.kind === 'message') {
+                props.onMessage?.(parsed.payload);
+              } else if (parsed.kind === 'binary') {
+                props.onBinary?.(parsed.bytes);
+              }
+            }}
+            onError={(ev) =>
+              handleError({ message: ev.message || 'WebView plugin surface failed to load' })
+            }
+            style={{ flex: 1 }}
+          />
+        </If>
 
         <If when={status() === 'loading'}>
           <View
@@ -280,36 +344,65 @@ export function IosRoomSpaceStage(props: {
   const rpc = settingsRpc(props.rootId);
   const generation = computed(() => activeHostInfo(props.rootId)?.generation);
   const uiSource = signal<string | null>(null);
+  const uiRuntime = signal<SpaceUiRuntime>('nsh');
+  const webUrl = signal<string | undefined>(undefined);
+  const webBridgeScript = signal<string | undefined>(undefined);
   const contentHash = signal<string | undefined>(undefined);
   const spaceToken = signal<string | null>(null);
   const isGuest = signal(false);
+  const isCommunity = signal(false);
   const connectError = signal<string | null>(null);
   const retrySeq = signal(0);
   const surfaceReady = signal(false);
   let surfaceRef: PluginSurfaceRef | null = null;
+  let webViewRef: WebViewRef | null = null;
   let queuedMessages: unknown[] = [];
   let queuedBinaries: Uint8Array[] = [];
 
+  const deliverMessage = (payload: unknown): boolean => {
+    if (!surfaceReady()) return false;
+    if (untracked(uiRuntime) === 'webview') {
+      if (!webViewRef) return false;
+      webViewRef.postMessage(encodeHostToWebViewMessage(payload));
+      return true;
+    }
+    if (!surfaceRef) return false;
+    surfaceRef.postMessage(payload);
+    return true;
+  };
+
+  const deliverBinary = (bytes: Uint8Array): boolean => {
+    if (!surfaceReady()) return false;
+    if (untracked(uiRuntime) === 'webview') {
+      if (!webViewRef) return false;
+      webViewRef.postMessage(encodeHostToWebViewBinary(bytes));
+      return true;
+    }
+    if (!surfaceRef) return false;
+    surfaceRef.postBinary(bytes);
+    return true;
+  };
+
   const flushQueued = () => {
-    const ref = surfaceRef;
-    if (!ref || !surfaceReady()) return;
+    if (!surfaceReady()) return;
+    if (untracked(uiRuntime) === 'webview' ? !webViewRef : !surfaceRef) return;
     const msgs = queuedMessages;
     queuedMessages = [];
     for (const payload of msgs) {
-      ref.postMessage(payload);
+      deliverMessage(payload);
     }
     const bins = queuedBinaries;
     queuedBinaries = [];
     for (const bytes of bins) {
-      ref.postBinary(bytes);
+      deliverBinary(bytes);
     }
   };
 
   // Push host locale initially and whenever the user switches iOS app language.
   effect(() => {
     const locale = currentLocale();
-    if (!surfaceReady() || !surfaceRef) return;
-    surfaceRef.postMessage({ type: 'host_context', locale });
+    if (!surfaceReady()) return;
+    deliverMessage({ type: 'host_context', locale });
   });
 
   effect(() => {
@@ -320,10 +413,23 @@ export function IosRoomSpaceStage(props: {
     if (!props.active() || lifecycle() !== 'active' || connection === undefined || !spaceId) return;
 
     let disposed = false;
+    let mountGen = 0;
+    let registeredWebMountId: string | null = null;
+    const assetAssembler = new SpaceAssetAssembler();
+    const releaseRegisteredMount = () => {
+      if (!registeredWebMountId) return;
+      const toRelease = registeredWebMountId;
+      registeredWebMountId = null;
+      void unregisterSpaceWebAssets(toRelease).catch(() => {});
+    };
     batch(() => {
       uiSource.set(null);
+      uiRuntime.set('nsh');
+      webUrl.set(undefined);
+      webBridgeScript.set(undefined);
       contentHash.set(undefined);
       spaceToken.set(null);
+      isCommunity.set(false);
       connectError.set(null);
       surfaceReady.set(false);
     });
@@ -332,30 +438,99 @@ export function IosRoomSpaceStage(props: {
 
     const onFrame = (frame: RoomSpaceConnectFrame) => {
       if (disposed) return;
-      if (frame.kind === 'connected') {
+      if (frame.kind === 'asset') {
+        try {
+          assetAssembler.push({
+            path: frame.path,
+            data: frame.data,
+            chunkIndex: frame.chunkIndex,
+            chunkCount: frame.chunkCount,
+          });
+        } catch (cause) {
+          mountGen += 1;
+          connectError.set(cause instanceof Error ? cause.message : String(cause));
+        }
+      } else if (frame.kind === 'connected') {
+        const runtime: SpaceUiRuntime = frame.uiRuntime === 'webview' ? 'webview' : 'nsh';
+        const community = Boolean(frame.isCommunity);
+        if (runtime === 'webview') {
+          const entry = frame.uiEntry || 'index.html';
+          let stagedAssets: Record<string, string>;
+          try {
+            stagedAssets = assetAssembler.finalize();
+          } catch (cause) {
+            assetAssembler.clear();
+            mountGen += 1;
+            connectError.set(cause instanceof Error ? cause.message : String(cause));
+            return;
+          }
+          assetAssembler.clear();
+          if (!Object.hasOwn(stagedAssets, entry) && frame.uiSource) {
+            stagedAssets[entry] = encodeBase64Bytes(new TextEncoder().encode(frame.uiSource));
+          }
+          const myGen = ++mountGen;
+          const script = buildWebViewSpaceBridgeScript({
+            locale: untracked(currentLocale),
+            spaceId,
+            roomId,
+            runtime: 'webview',
+            isCommunity: community,
+          });
+          void registerSpaceWebAssets(spaceId, entry, stagedAssets)
+            .then(({ mountId }) => {
+              if (disposed || myGen !== mountGen) {
+                void unregisterSpaceWebAssets(mountId).catch(() => {});
+                return;
+              }
+              releaseRegisteredMount();
+              registeredWebMountId = mountId;
+              const url = buildSpaceWebUrl(mountId, entry);
+              batch(() => {
+                spaceToken.set(frame.token);
+                uiRuntime.set('webview');
+                webUrl.set(url);
+                webBridgeScript.set(script);
+                uiSource.set(frame.uiSource);
+                contentHash.set(frame.contentHash);
+                isGuest.set(Boolean(frame.isGuest));
+                isCommunity.set(community);
+                connectError.set(null);
+              });
+            })
+            .catch((cause) => {
+              if (!disposed && myGen === mountGen) {
+                connectError.set(cause instanceof Error ? cause.message : String(cause));
+              }
+            });
+          return;
+        }
+        mountGen += 1;
+        releaseRegisteredMount();
         batch(() => {
           spaceToken.set(frame.token);
+          uiRuntime.set('nsh');
+          webUrl.set(undefined);
+          webBridgeScript.set(undefined);
           uiSource.set(frame.uiSource);
           contentHash.set(frame.contentHash);
           isGuest.set(Boolean(frame.isGuest));
+          isCommunity.set(community);
           connectError.set(null);
         });
       } else if (frame.kind === 'message') {
-        if (surfaceRef && surfaceReady()) {
-          surfaceRef.postMessage(frame.payload);
-        } else {
+        if (!deliverMessage(frame.payload)) {
           queuedMessages.push(frame.payload);
         }
       } else if (frame.kind === 'binary') {
         const bytes = decodeBase64Bytes(frame.data);
-        if (surfaceRef && surfaceReady()) {
-          surfaceRef.postBinary(bytes);
-        } else {
+        if (!deliverBinary(bytes)) {
           queuedBinaries.push(bytes);
         }
       } else if (frame.kind === 'error') {
+        mountGen += 1;
         connectError.set(frame.message);
       } else if (frame.kind === 'closed') {
+        mountGen += 1;
         batch(() => {
           spaceToken.set(null);
           connectError.set(frame.reason ?? tr('Connection to room space closed.'));
@@ -365,6 +540,7 @@ export function IosRoomSpaceStage(props: {
 
     const onError = (cause: unknown) => {
       if (disposed) return;
+      mountGen += 1;
       batch(() => {
         spaceToken.set(null);
         connectError.set(cause instanceof Error ? cause.message : String(cause));
@@ -373,6 +549,7 @@ export function IosRoomSpaceStage(props: {
 
     const onEnd = () => {
       if (disposed) return;
+      mountGen += 1;
       batch(() => {
         spaceToken.set(null);
         if (!connectError()) {
@@ -395,7 +572,9 @@ export function IosRoomSpaceStage(props: {
     );
     cleanup(() => {
       disposed = true;
+      mountGen += 1;
       stop();
+      releaseRegisteredMount();
     });
   });
 
@@ -407,7 +586,7 @@ export function IosRoomSpaceStage(props: {
       (payload as { type?: unknown }).type === 'action'
     ) {
       const requestId = (payload as { requestId?: unknown }).requestId;
-      surfaceRef?.postMessage({
+      deliverMessage({
         type: 'action_result',
         ...(typeof requestId === 'string' ? { requestId } : {}),
         ok: false,
@@ -495,12 +674,21 @@ export function IosRoomSpaceStage(props: {
           spaceId={props.spaceId}
           title={props.title}
           trustBadge={isGuest() ? tr('Guest CAS') : undefined}
+          communityBadge={isCommunity() ? tr('Community plugin') : undefined}
+          uiRuntime={uiRuntime()}
           source={uiSource()!}
+          webUrl={webUrl()}
+          webBridgeScript={webBridgeScript()}
           contentHash={contentHash()}
           surfaceRef={(node) => {
             surfaceRef = node;
             flushQueued();
           }}
+          webViewRef={(node) => {
+            webViewRef = node;
+            flushQueued();
+          }}
+          onLoadStart={() => surfaceReady.set(false)}
           onReady={() => {
             surfaceReady.set(true);
             flushQueued();

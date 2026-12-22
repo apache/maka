@@ -3574,6 +3574,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         let access = resources.access;
         // The app is laid out in its own points: the platform's divided by
         // the UI scale (`Core::set_ui_scale`).
+        #[cfg(feature = "shader")]
+        nsh_gpu::register_builtin_gpu_canvas();
         let app_env = config.environment.at_ui_scale();
         let mut core = Core::new(text_engine.clone(), config.viewport / app_env.ui_scale);
         core.set_ui_scale(app_env.ui_scale);
