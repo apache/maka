@@ -17,6 +17,14 @@
  * under the License.
  */
 
+import type {
+  AudioLevel,
+  MediaTrack,
+  RoomMedia,
+  SpaceMediaCommand,
+  SpaceMediaEvent,
+} from './rtc.js';
+
 export type MemberRole = 'seat' | 'audience';
 
 export type SpaceSeatKind = 'human' | 'agent';
@@ -113,6 +121,9 @@ export interface SpaceDefinition<
 }
 
 export type SpaceHostToGuestMessage<View = unknown> =
+  | { type: 'media_result'; requestId: string; result: unknown }
+  | { type: 'media_result'; requestId: string; error: string }
+  | { type: 'media_event'; event: SpaceMediaEvent }
   | {
       type: 'snapshot';
       spaceId: string;
@@ -145,6 +156,7 @@ export type SpaceHostToGuestMessage<View = unknown> =
 
 export type SpaceGuestToHostMessage =
   | { type: 'ready' }
+  | { type: 'media'; requestId: string; command: SpaceMediaCommand }
   | {
       type: 'action';
       requestId?: string;
@@ -777,6 +789,8 @@ export interface SpaceClientActionResult {
   currentTurn?: string;
 }
 
+let mediaSequence = 0;
+
 export class SpaceClientBridge<View = unknown> {
   private readonly bridge: GlobalSpaceBridge;
   private readonly snapshotListeners = new Set<
@@ -793,6 +807,10 @@ export class SpaceClientBridge<View = unknown> {
   >();
   private readonly binaryListeners = new Set<(bytes: Uint8Array) => void>();
   private readonly pending = new Map<string, (result: SpaceClientActionResult) => void>();
+  private readonly mediaRequests = new Map<string, (result: unknown, error?: string) => void>();
+  private readonly levels = new Set<(event: AudioLevel) => void>();
+  private readonly tracks = new Set<(tracks: MediaTrack[]) => void>();
+  private disposed = false;
   private lastSnapshot: Extract<SpaceHostToGuestMessage<View>, { type: 'snapshot' }> | null = null;
   private lastHostContext: Extract<SpaceHostToGuestMessage<View>, { type: 'host_context' }> | null =
     null;
@@ -816,6 +834,21 @@ export class SpaceClientBridge<View = unknown> {
 
   private handleMessage(raw: unknown): void {
     if (!isPlainRecord(raw) || typeof raw.type !== 'string') return;
+    if (raw.type === 'media_result' && typeof raw.requestId === 'string') {
+      const finish = this.mediaRequests.get(raw.requestId);
+      this.mediaRequests.delete(raw.requestId);
+      finish?.(raw.result, typeof raw.error === 'string' ? raw.error : undefined);
+      return;
+    }
+    if (raw.type === 'media_event') {
+      const event = raw.event as SpaceMediaEvent;
+      if (event.type === 'audioLevel') {
+        for (const listener of this.levels) listener(event);
+      } else if (event.type === 'tracksChanged') {
+        for (const listener of this.tracks) listener(event.tracks);
+      }
+      return;
+    }
     if (raw.type === 'snapshot') {
       const snap = raw as Extract<SpaceHostToGuestMessage<View>, { type: 'snapshot' }>;
       this.lastSnapshot = snap;
@@ -851,6 +884,47 @@ export class SpaceClientBridge<View = unknown> {
       for (const listener of this.actionResultListeners) listener(res);
     }
   }
+
+  private requestMedia<T>(command: SpaceMediaCommand): Promise<T> {
+    if (this.disposed) return Promise.reject(new Error('Space client disposed'));
+    const requestId = `media_${++mediaSequence}`;
+    return new Promise<T>((resolve, reject) => {
+      this.mediaRequests.set(requestId, (result, error) => {
+        if (error !== undefined) reject(new Error(error));
+        else resolve(result as T);
+      });
+      try {
+        this.bridge.postMessage({
+          type: 'media',
+          requestId,
+          command,
+        } satisfies SpaceGuestToHostMessage);
+      } catch (error) {
+        this.mediaRequests.delete(requestId);
+        reject(error);
+      }
+    });
+  }
+
+  readonly media: RoomMedia = {
+    listMicrophones: () => this.requestMedia({ op: 'listMicrophones' }),
+    publishTrack: (kind, ...[deviceId]) =>
+      this.requestMedia(
+        kind === 'audio' ? { op: 'publishTrack', kind, deviceId } : { op: 'publishTrack', kind },
+      ),
+    unpublishTrack: (trackId) => this.requestMedia({ op: 'unpublishTrack', trackId }),
+    setTrackMuted: (trackId, muted) => this.requestMedia({ op: 'setTrackMuted', trackId, muted }),
+    subscribeTrack: (trackId) => this.requestMedia({ op: 'subscribeTrack', trackId }),
+    listTracks: () => this.requestMedia({ op: 'listTracks' }),
+    onAudioLevel: (listener) => {
+      this.levels.add(listener);
+      return () => this.levels.delete(listener);
+    },
+    onTracksChanged: (listener) => {
+      this.tracks.add(listener);
+      return () => this.tracks.delete(listener);
+    },
+  };
 
   ready(): void {
     const msg: SpaceGuestToHostMessage = { type: 'ready' };
@@ -931,6 +1005,11 @@ export class SpaceClientBridge<View = unknown> {
   }
 
   dispose(): void {
+    this.disposed = true;
+    for (const finish of this.mediaRequests.values()) finish(undefined, 'Space client disposed');
+    this.mediaRequests.clear();
+    this.levels.clear();
+    this.tracks.clear();
     this.unsubMessage?.();
     this.unsubBinary?.();
     this.snapshotListeners.clear();

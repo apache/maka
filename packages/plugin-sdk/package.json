@@ -16,6 +16,10 @@
     "./space": {
       "types": "./dist/space.d.ts",
       "default": "./dist/space.js"
+    },
+    "./rtc": {
+      "types": "./dist/rtc.d.ts",
+      "default": "./dist/rtc.js"
     }
   },
   "files": [

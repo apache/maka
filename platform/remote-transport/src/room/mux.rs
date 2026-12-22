@@ -37,6 +37,9 @@ use tokio::{
     task::JoinSet,
 };
 
+mod media;
+pub use media::{MediaLane, write_media_input, write_media_update};
+
 pub const AUDIENCE_ALPN: &str = "maka-room/audience/1";
 pub const DELEGATED_ALPN: &str = "maka-room/delegated/1";
 
@@ -244,6 +247,7 @@ pub enum AudienceFrame {
     Snapshot(Bytes),
     Event(Bytes),
     Datagram(Bytes),
+    Media(maka_room_media::MediaUpdate),
 }
 
 const MAX_PUBLIC_FRAME: usize = 4 * 1024 * 1024;
@@ -253,6 +257,7 @@ impl AudienceFrame {
         let (tag, payload) = match self {
             Self::Snapshot(bytes) => (0, bytes),
             Self::Event(bytes) => (1, bytes),
+            Self::Media(_) => return Err("use the audience media stream".into()),
             Self::Datagram(bytes) => return Ok(connection.send_datagram(bytes)?),
         };
         if payload.len() > MAX_PUBLIC_FRAME {
@@ -269,6 +274,7 @@ impl AudienceFrame {
 pub struct AudienceStream {
     connection: RoomConnection,
     reliable: ReliableRecv,
+    media: Option<ReliableRecv>,
     _join: Option<RoomSendStream>,
 }
 
@@ -283,12 +289,14 @@ impl AudienceStream {
                 home: false,
                 frame: FrameReader::default(),
             },
+            media: None,
             _join: None,
         }
     }
 
     pub async fn recv(&mut self) -> Result<AudienceFrame> {
         tokio::select! {
+            update = media::receive_audience(&self.connection, &mut self.media) => Ok(AudienceFrame::Media(update?)),
             data = self.connection.read_datagram() => Ok(AudienceFrame::Datagram(data?)),
             frame = self.reliable.read_frame(MAX_PUBLIC_FRAME + 1) => {
                 let bytes = Bytes::from(frame?.ok_or("publication closed")?);
@@ -360,7 +368,7 @@ pub enum Lane {
 
 enum Route {
     Datagram(async_channel::Sender<Bytes>),
-    Bulk(oneshot::Sender<RoomRecvStream>),
+    Incoming(oneshot::Sender<RoomRecvStream>),
 }
 
 enum Command {
@@ -622,7 +630,7 @@ impl RoomMux {
             return Err("bulk must stay on Home".into());
         };
         let (tx, rx) = oneshot::channel();
-        let _registration = self.register(offer.id, Route::Bulk(tx)).await?;
+        let _registration = self.register(offer.id, Route::Incoming(tx)).await?;
         offer.send.write_all(&header(offer.id)?).await?;
         tokio::select! {
             stream = rx => {
@@ -726,6 +734,7 @@ impl Offer {
                 }))
             }
             LaneSpec::Bulk { .. } => Err("use bulk transfer".into()),
+            LaneSpec::Media => Err("use media lane".into()),
         }
     }
 }
@@ -752,16 +761,14 @@ async fn dispatch(
             }
             accepted = connection.accept_uni() => {
                 let mut stream = accepted?;
-                if home.is_none() {
-                    incoming.push(async move {
-                        let id = read_id(&mut stream).await?;
-                        Result::Ok((id, stream))
-                    });
-                }
+                incoming.push(async move {
+                    let id = read_id(&mut stream).await?;
+                    Result::Ok((id, stream))
+                });
             }
             Some(result) = incoming.next() => {
-                if let Ok((id, stream)) = result && matches!(routes.get(&id), Some(Route::Bulk(_)))
-                    && let Some(Route::Bulk(tx)) = routes.remove(&id) {
+                if let Ok((id, stream)) = result && matches!(routes.get(&id), Some(Route::Incoming(_)))
+                    && let Some(Route::Incoming(tx)) = routes.remove(&id) {
                     let _ = tx.send(stream);
                 }
             }

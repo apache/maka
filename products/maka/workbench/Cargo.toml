@@ -48,6 +48,7 @@ maka-i18n.workspace = true
 maka-plugin-core.workspace = true
 maka-packages.workspace = true
 maka-process.workspace = true
+maka-room-media.workspace = true
 maka-workspace-api.workspace = true
 maka-settings-native.workspace = true
 maka-ui-support.workspace = true

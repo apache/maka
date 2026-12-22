@@ -94,6 +94,19 @@ async fn serve_hub_space(
         return offer.deny().await;
     };
 
+    if open.spec == LaneSpec::Media {
+        let (Some(media), None) = (&instance.media, &offer.agent_session) else {
+            return offer.deny().await;
+        };
+        let seat = media.seat(open.member.as_str().to_owned());
+        return tokio::select! {
+            biased;
+            revoked = lease.revoked() => Ok(revoked?),
+            _ = instance.retired() => Ok(()),
+            result = offer.serve_media(seat) => result,
+        };
+    }
+
     let display_name = core
         .actors
         .iter()
@@ -398,6 +411,9 @@ impl RoomHome {
                     Err(error) => return Err(error.into()),
                 };
                 match &lease.binding.authority {
+                    AuthorityPlacement::Delegated(_) if open.spec == LaneSpec::Media => {
+                        return offer.deny().await;
+                    }
                     AuthorityPlacement::Peer => return offer.deny().await,
                     AuthorityPlacement::Delegated(_)
                         if !matches!(open.spec, LaneSpec::Bulk { .. }) =>
@@ -452,6 +468,10 @@ pub struct PluginClient {
 impl PluginClient {
     pub async fn open(&self, open: OpenLane) -> Result<Lane> {
         self.mux.open(open).await
+    }
+
+    pub async fn media(&self, open: OpenLane) -> Result<maka_remote_transport::mux::MediaLane> {
+        self.mux.media(open).await
     }
 
     pub async fn fetch(&self, open: OpenLane) -> Result<PathBuf> {

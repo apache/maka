@@ -117,6 +117,12 @@ pub(super) fn apply_native(control: &mut NativeProps, prop: NativeProp) {
         (NativeProps::PluginSurface(p), P::PluginSource(v)) => p.source = v,
         (NativeProps::PluginSurface(p), P::ContentHash(v)) => p.content_hash = v,
         (NativeProps::PluginSurface(p), P::PluginLimits(v)) => p.limits = v.unwrap_or_default(),
+        (NativeProps::PluginSurface(p), P::MediaScope(scope)) => {
+            p.media = scope.filter(|s| !s.is_empty()).and_then(|scope| {
+                let resolve = crate::element::engine_context::<crate::gpu::PluginMediaResolver>()?;
+                Some(resolve(&scope))
+            });
+        }
         _ => {}
     }
 }

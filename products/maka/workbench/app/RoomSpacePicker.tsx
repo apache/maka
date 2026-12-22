@@ -32,15 +32,18 @@ import {
 } from 'nsh';
 import { Checkbox } from 'nsh/base';
 import { host as nativeHost } from 'maka/host';
+import type { SpaceMediaCommand } from '../../../../packages/plugin-sdk/src/rtc.js';
 import type { Host } from './host';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { RoomPluginSurface } from './RoomPluginSurface';
+import { SettingsSelect } from './SettingsPage';
 import { Input } from './Workbench';
 import { currentLocale, tr } from './locale';
 import {
   CHAT_PACKAGE,
+  createRoomMediaDispatcher,
   decodeBase64Bytes,
   encodeBase64Bytes,
   hasChatSpace,
@@ -51,6 +54,7 @@ import {
   toggleCompanionChatInLayout,
   unmountSpaceFromLayout,
   type InstalledRoomSpaceOption,
+  type MediaPrompt,
   type RoomLayout,
 } from './roomSpacesCore';
 import type { CommunityPluginRepo } from './pluginSettingsState';
@@ -206,6 +210,10 @@ export function RoomSpaceStage(props: {
   const uiSource = signal<string | null>(null);
   const contentHash = signal<string | undefined>(undefined);
   const token = signal<string | null>(null);
+  const dispatchRoomMedia = createRoomMediaDispatcher();
+  const mediaPrompt = signal<(MediaPrompt & { finish(allowed: boolean): void }) | null>(null);
+  const microphone = signal('');
+  let mediaEnabled = false;
   const isGuest = signal(false);
   const connectError = signal<string | null>(null);
   const retrySeq = signal(0);
@@ -213,6 +221,29 @@ export function RoomSpaceStage(props: {
   let surfaceRef: PluginSurfaceRef | null = null;
   let queuedMessages: unknown[] = [];
   let queuedBinaries: Uint8Array[] = [];
+  let subscription: { close(): Promise<void> } | null = null;
+
+  const disconnect = () => {
+    token.set(null);
+    untracked(mediaPrompt)?.finish(false);
+    const closing = subscription;
+    subscription = null;
+    if (closing) void closing.close().catch((reason) => console.error(reason));
+  };
+
+  const forwardMediaEvents = async (activeToken: string) => {
+    try {
+      while (untracked(token) === activeToken) {
+        const event = await nativeHost.nextMediaEvent(activeToken);
+        if (event === null || untracked(token) !== activeToken) return;
+        surfaceRef?.postMessage({ type: 'media_event', event });
+      }
+    } catch (reason) {
+      if (untracked(token) !== activeToken) return;
+      connectError.set(reason instanceof Error ? reason.message : String(reason));
+      disconnect();
+    }
+  };
 
   const flushQueued = () => {
     const ref = surfaceRef;
@@ -241,7 +272,6 @@ export function RoomSpaceStage(props: {
     const spaceId = props.spaceId;
     void retrySeq();
     let active = true;
-    let sub: { next(): Promise<unknown>; close(): Promise<void> } | null = null;
     batch(() => {
       uiSource.set(null);
       contentHash.set(undefined);
@@ -262,7 +292,7 @@ export function RoomSpaceStage(props: {
           await stream.close().catch(() => {});
           return;
         }
-        sub = stream;
+        subscription = stream;
         let closedReason: string | null = null;
         while (active) {
           const frame = await stream.next();
@@ -272,6 +302,7 @@ export function RoomSpaceStage(props: {
             break;
           }
           if (frame.kind === 'connected') {
+            mediaEnabled = frame.capabilities.includes('media');
             batch(() => {
               token.set(frame.token);
               uiSource.set(frame.uiSource);
@@ -280,6 +311,8 @@ export function RoomSpaceStage(props: {
               connectError.set(null);
             });
           } else if (frame.kind === 'message') {
+            const type = (frame.payload as { type?: unknown } | null)?.type;
+            if (type === 'media_event' || type === 'media_result') continue;
             if (surfaceRef && surfaceReady()) {
               surfaceRef.postMessage(frame.payload);
             } else {
@@ -293,7 +326,8 @@ export function RoomSpaceStage(props: {
               queuedBinaries.push(bytes);
             }
           } else if (frame.kind === 'error') {
-            connectError.set(frame.message);
+            closedReason = frame.message;
+            break;
           } else if (frame.kind === 'closed') {
             closedReason = frame.reason ?? tr('Connection to room space closed.');
             break;
@@ -301,7 +335,7 @@ export function RoomSpaceStage(props: {
         }
         if (active) {
           batch(() => {
-            token.set(null);
+            disconnect();
             if (!connectError()) {
               connectError.set(closedReason ?? tr('Connection to room space closed.'));
             }
@@ -310,7 +344,7 @@ export function RoomSpaceStage(props: {
       } catch (reason) {
         if (active) {
           batch(() => {
-            token.set(null);
+            disconnect();
             connectError.set(reason instanceof Error ? reason.message : String(reason));
           });
         }
@@ -319,11 +353,47 @@ export function RoomSpaceStage(props: {
 
     cleanup(() => {
       active = false;
-      const closing = sub;
-      sub = null;
-      if (closing) void closing.close().catch(() => {});
+      disconnect();
     });
   });
+
+  const handleMedia = async (
+    activeToken: string,
+    requestId: string,
+    command: SpaceMediaCommand,
+  ) => {
+    const reply = (fields: { result: unknown } | { error: string }) => {
+      if (untracked(token) === activeToken) {
+        surfaceRef?.postMessage({ type: 'media_result', requestId, ...fields });
+      }
+    };
+    const send = (command: SpaceMediaCommand) => {
+      if (untracked(token) !== activeToken) throw new Error(tr('Room space is disconnected.'));
+      return nativeHost.roomMedia(activeToken, command);
+    };
+    try {
+      if (!mediaEnabled) throw new Error('Room space does not support media');
+      const result = await dispatchRoomMedia(command, send, (prompt) => {
+        if (untracked(token) !== activeToken) throw new Error(tr('Room space is disconnected.'));
+        if (prompt.selected && !prompt.devices?.some(({ id }) => id === prompt.selected)) {
+          throw new Error(tr('Selected microphone (disconnected)'));
+        }
+        microphone.set(prompt.selected ?? '');
+        return new Promise((resolve) => {
+          mediaPrompt.set({
+            ...prompt,
+            finish(allowed) {
+              resolve(allowed ? untracked(microphone) : null);
+              mediaPrompt.set(null);
+            },
+          });
+        });
+      });
+      reply({ result });
+    } catch (error) {
+      reply({ error: error instanceof Error ? error.message : String(error) });
+    }
+  };
 
   const notifyActionFailure = (payload: unknown, message: string) => {
     if (
@@ -350,6 +420,17 @@ export function RoomSpaceStage(props: {
       connectError.set(msg);
       return;
     }
+    const request = payload as {
+      type?: unknown;
+      requestId?: unknown;
+      command?: SpaceMediaCommand;
+    } | null;
+    if (request?.type === 'media') {
+      if (typeof request.requestId === 'string' && request.command) {
+        void handleMedia(activeToken, request.requestId, request.command);
+      }
+      return;
+    }
     void props.host
       .query('agent', 'roomSpaceSend', {
         kind: 'message',
@@ -357,9 +438,11 @@ export function RoomSpaceStage(props: {
         payload,
       })
       .catch((reason) => {
+        if (untracked(token) !== activeToken) return;
         const msg = reason instanceof Error ? reason.message : String(reason);
         notifyActionFailure(payload, msg);
         connectError.set(msg);
+        disconnect();
       });
   };
 
@@ -443,6 +526,7 @@ export function RoomSpaceStage(props: {
       >
         <RoomPluginSurface
           spaceId={props.spaceId}
+          mediaScope={token() ?? undefined}
           title={props.title}
           trustBadge={isGuest() ? tr('Guest CAS') : tr('Host')}
           source={uiSource() ?? ''}
@@ -454,10 +538,16 @@ export function RoomSpaceStage(props: {
           onReady={() => {
             surfaceReady.set(true);
             flushQueued();
+            const activeToken = untracked(token);
+            if (mediaEnabled && activeToken) void forwardMediaEvents(activeToken);
             handleGuestMessage({ type: 'ready' });
           }}
           onMessage={handleGuestMessage}
           onBinary={handleGuestBinary}
+          onError={(message) => {
+            connectError.set(message);
+            disconnect();
+          }}
           onEscape={props.onEscape}
           escapeLabel={props.hasChatDrawer ? tr('Back to chat') : tr('Close')}
           capsuleActions={
@@ -471,6 +561,47 @@ export function RoomSpaceStage(props: {
             ) : undefined
           }
         />
+      </If>
+      <If when={mediaPrompt()}>
+        {(prompt) => (
+          <ModalDialog size="alert" role="alertdialog" onCancel={() => prompt().finish(false)}>
+            <DialogHeader
+              title={
+                prompt().kind === 'audio'
+                  ? tr('Share your microphone with this room?')
+                  : tr('Share your camera with this room?')
+              }
+              detail={props.title}
+              wrapTitle
+            />
+            <If when={prompt().devices}>
+              {(devices) => (
+                <SettingsSelect
+                  flush
+                  label={tr('Microphone')}
+                  value={microphone()}
+                  choices={[
+                    { value: '', title: tr('Follow system input') },
+                    ...devices().map(({ id, name }) => ({ value: id, title: name })),
+                  ]}
+                  change={(value) => microphone.set(value)}
+                />
+              )}
+            </If>
+            <DialogFooter>
+              <ActionButton
+                label={tr('Deny')}
+                tone="default"
+                onPress={() => prompt().finish(false)}
+              />
+              <ActionButton
+                label={tr('Allow once')}
+                tone="primary"
+                onPress={() => prompt().finish(true)}
+              />
+            </DialogFooter>
+          </ModalDialog>
+        )}
       </If>
     </View>
   );

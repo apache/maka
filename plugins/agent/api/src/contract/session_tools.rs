@@ -849,6 +849,8 @@ pub enum RoomSpaceConnectFrame {
         content_hash: String,
         capabilities: Vec<String>,
         is_guest: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_socket: Option<String>,
     },
     Message {
         payload: serde_json::Value,

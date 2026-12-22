@@ -1689,6 +1689,8 @@ export interface PluginSurfaceHostProps {
   contentHash?: string;
   /** Per-VM memory, stack, and CPU time ceilings. */
   limits?: PluginSurfaceLimits;
+  /** Parent-only media scope resolved by the embedding host for this plugin instance. */
+  mediaScope?: string;
   /** The plugin surface failed to compile, verify, or execute (including memory or CPU budget exhaustion). */
   onError?: (e: { message: string }) => void;
   /** The first frame for the current source was drawn, or the plugin surface finished loading its source. */

@@ -56,6 +56,9 @@ use nsh_core::{
 };
 pub use wgpu;
 
+mod media;
+pub use media::{MediaFrame, media_renderer};
+
 #[cfg(target_arch = "wasm32")]
 mod web;
 

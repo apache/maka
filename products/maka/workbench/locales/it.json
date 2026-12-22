@@ -4992,5 +4992,7 @@
   "Room space is disconnected.": "Lo spazio della stanza è disconnesso.",
   "Exhausted": "Esaurito",
   "Custom token limit": "Limite di token personalizzato",
-  "Enter a positive token count, e.g. 50M.": "Inserisci un numero positivo di token, ad esempio 50M."
+  "Enter a positive token count, e.g. 50M.": "Inserisci un numero positivo di token, ad esempio 50M.",
+  "Share your microphone with this room?": "Condividere il microfono con questa stanza?",
+  "Share your camera with this room?": "Condividere la videocamera con questa stanza?"
 }

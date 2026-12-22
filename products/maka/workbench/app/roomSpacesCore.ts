@@ -18,10 +18,14 @@
  */
 
 import type {
+  MediaTrack,
+  Microphone,
+  SpaceMediaCommand,
   RoomLayout as SdkRoomLayout,
   SpaceBinding as SdkSpaceBinding,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Host, Output } from './host';
+import { createSerialQueue } from './roomMessage.ts';
 
 export const CHAT_PACKAGE = 'maka.room.chat';
 export const CHAT_SPACE_ID = 'chat';
@@ -266,6 +270,35 @@ export async function installCommunityRoomPlugin(
   return {
     packageId: installed.value.package.id,
     spaces: (installed.value.entries?.roomSpaces ?? []).map((s: { id: string }) => s.id),
+  };
+}
+
+export interface MediaPrompt {
+  kind: MediaTrack['kind'];
+  devices?: Microphone[];
+  selected?: string;
+}
+
+export function createRoomMediaDispatcher() {
+  const approve = createSerialQueue();
+  return async (
+    command: SpaceMediaCommand,
+    send: (command: SpaceMediaCommand) => Promise<unknown>,
+    confirm: (prompt: MediaPrompt) => Promise<string | null>,
+  ): Promise<unknown> => {
+    if (command.op !== 'publishTrack') return send(command);
+    const selection = await approve(async () => {
+      if (command.kind === 'video') return confirm({ kind: 'video' });
+      if (command.kind !== 'audio') throw new Error('Unknown media kind');
+      const devices = (await send({ op: 'listMicrophones' })) as Microphone[];
+      return confirm({ kind: 'audio', devices, selected: command.deviceId });
+    });
+    if (selection === null) throw new Error('Room media capture denied');
+    return send(
+      command.kind === 'audio'
+        ? { op: 'publishTrack', kind: 'audio', deviceId: selection || undefined }
+        : { op: 'publishTrack', kind: 'video' },
+    );
   };
 }
 

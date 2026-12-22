@@ -55,6 +55,7 @@ iroh = { version = "=1.6.0", default-features = false, features = ["tls-aws-lc-r
 iroh-relay = { version = "=1.6.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier"] }
 maka-host-runtime = { workspace = true, optional = true }
 maka-remote-pairing.workspace = true
+maka-room-media.workspace = true
 maka-room-runtime.workspace = true
 bytes = "1.12.2"
 async-channel = "2.5.0"

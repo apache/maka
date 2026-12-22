@@ -18,8 +18,7 @@
  */
 
 use super::{
-    ApplicationClient, ApplicationHost, OriginalMutation, Owner, ScopedSubscription,
-    SubscriptionKind, execute,
+    ApplicationClient, ApplicationHost, OriginalMutation, Owner, ScopedSubscription, execute, video,
 };
 use maka_app_client::Client;
 use maka_plugin_core::{
@@ -385,18 +384,24 @@ impl UiScope {
         let subscription = execute(services.owner.clone(), async move {
             let (client, endpoint) = services.resolve(&locator).await?;
             let was_retired = client.binding_retired();
-            let subscription = match client.subscribe(&endpoint, &method, input.clone()).await {
-                Ok(subscription) => subscription,
-                Err(_) if !was_retired && client.binding_retired() => {
-                    let (fresh, endpoint) = services.resolve(&locator).await?;
-                    fresh.subscribe(&endpoint, &method, input).await?
-                }
-                Err(error) => return Err(error),
-            };
+            let kind =
+                video::subscription_kind(&services.owner, &client, &endpoint, &method).await?;
+            let (subscription, kind) =
+                match client.subscribe(&endpoint, &method, input.clone()).await {
+                    Ok(subscription) => (subscription, kind),
+                    Err(_) if !was_retired && client.binding_retired() => {
+                        let (fresh, endpoint) = services.resolve(&locator).await?;
+                        let kind =
+                            video::subscription_kind(&services.owner, &fresh, &endpoint, &method)
+                                .await?;
+                        (fresh.subscribe(&endpoint, &method, input).await?, kind)
+                    }
+                    Err(error) => return Err(error),
+                };
             Ok(ScopedSubscription {
                 owner: services.owner.clone(),
                 subscription: Arc::new(subscription),
-                kind: SubscriptionKind::Events,
+                kind,
             })
         })
         .await?;

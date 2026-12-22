@@ -54855,6 +54855,9 @@ export const contracts: {
                   isGuest: {
                     type: 'boolean',
                   },
+                  mediaSocket: {
+                    type: ['string', 'null'],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -105229,7 +105232,7 @@ export const contracts: {
               },
               RoomSpaceCapability: {
                 type: 'string',
-                enum: ['reliable', 'datagram', 'bulk'],
+                enum: ['reliable', 'datagram', 'bulk', 'media'],
               },
               ManagementRejection: {
                 type: 'string',
@@ -105450,7 +105453,7 @@ export const contracts: {
               },
               RoomSpaceCapability: {
                 type: 'string',
-                enum: ['reliable', 'datagram', 'bulk'],
+                enum: ['reliable', 'datagram', 'bulk', 'media'],
               },
               ManagementRejection: {
                 type: 'string',
@@ -105664,7 +105667,7 @@ export const contracts: {
               },
               RoomSpaceCapability: {
                 type: 'string',
-                enum: ['reliable', 'datagram', 'bulk'],
+                enum: ['reliable', 'datagram', 'bulk', 'media'],
               },
               ManagementRejection: {
                 type: 'string',
@@ -109074,7 +109077,7 @@ export const contracts: {
               },
               RoomSpaceCapability: {
                 type: 'string',
-                enum: ['reliable', 'datagram', 'bulk'],
+                enum: ['reliable', 'datagram', 'bulk', 'media'],
               },
             },
           },

@@ -619,6 +619,8 @@ export declare class ApplicationHost {
   query(endpoint: string, method: string, input: unknown): Promise<unknown>;
   /** Read the platform UI catalog and publish its immutable package locators. */
   readUi(input: unknown): Promise<unknown>;
+  roomMedia(token: string, command: unknown): Promise<unknown>;
+  nextMediaEvent(token: string): Promise<unknown>;
   /** Return an owned generic subscription, with no second handle table. */
   subscribe(endpoint: string, method: string, input: unknown): Promise<ScopedSubscription>;
   /** Keep the original Agent file stream with its typed native collector. */

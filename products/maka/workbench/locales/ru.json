@@ -4992,5 +4992,7 @@
   "Room space is disconnected.": "Пространство комнаты отключено.",
   "Exhausted": "Исчерпано",
   "Custom token limit": "Свой лимит токенов",
-  "Enter a positive token count, e.g. 50M.": "Введите положительное число токенов, например 50M."
+  "Enter a positive token count, e.g. 50M.": "Введите положительное число токенов, например 50M.",
+  "Share your microphone with this room?": "Включить микрофон для участников этой комнаты?",
+  "Share your camera with this room?": "Включить камеру для участников этой комнаты?"
 }

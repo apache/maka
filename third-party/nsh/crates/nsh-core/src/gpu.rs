@@ -17,6 +17,12 @@
 
 use std::{any::Any, fmt, sync::Arc};
 
+/// The renderer used by `MediaSurface`.
+pub const MEDIA_SURFACE: &str = "nsh/media-surface";
+
+/// Resolves a parent-owned plugin media scope into a renderer for that child.
+pub type PluginMediaResolver = Box<dyn Fn(&str) -> GpuSource + Send + Sync>;
+
 /// What makes a GPU view's renderer: opaque to the core, made and read by
 /// `nsh-gpu`. Cheap to clone; two sources are equal when they are the
 /// same one.
@@ -40,6 +46,8 @@ impl PartialEq for GpuSource {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
+
+impl Eq for GpuSource {}
 
 impl fmt::Debug for GpuSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

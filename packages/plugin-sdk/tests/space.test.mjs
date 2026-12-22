@@ -324,6 +324,55 @@ test('onDatagram passes raw binary frames and SpaceClientBridge bridges messages
   client.dispose();
 });
 
+test('room media routes replies and events independently of actions and binary data', async () => {
+  const requests = [];
+  let receive;
+  const space = createSpaceClient({
+    postMessage: (request) => requests.push(request),
+    postBinary: () => assert.fail('media commands must stay on the control plane'),
+    onMessage: (handler) => {
+      receive = handler;
+    },
+    onBinary() {},
+  });
+  const { media } = space;
+  const track = {
+    trackId: 'a2eb31c6-059c-44d4-8ddc-72faf9caef95',
+    kind: 'audio',
+    owner: 'home',
+    muted: false,
+  };
+  const published = media.publishTrack('audio', 'mic-1');
+  const listed = media.listTracks();
+  const [publish, list] = requests;
+  assert.equal(publish.type, 'media');
+  assert.deepEqual(publish.command, { op: 'publishTrack', kind: 'audio', deviceId: 'mic-1' });
+  receive({ type: 'action_result', requestId: publish.requestId, ok: true });
+  receive({ type: 'media_result', requestId: list.requestId, result: [] });
+  receive({ type: 'media_result', requestId: publish.requestId, result: track });
+  assert.deepEqual(await listed, []);
+  assert.deepEqual(await published, track);
+
+  const events = [];
+  const stop = media.onAudioLevel((event) => events.push(event));
+  media.onTracksChanged((tracks) => events.push(tracks));
+  const level = { type: 'audioLevel', trackId: track.trackId, level: 0.6 };
+  receive({ type: 'media_event', event: level });
+  stop();
+  receive({ type: 'media_event', event: level });
+  receive({ type: 'media_event', event: { type: 'tracksChanged', tracks: [track] } });
+  assert.deepEqual(events, [level, [track]]);
+
+  const resume = media.setTrackMuted(track.trackId, false);
+  receive({ type: 'media_result', requestId: requests.at(-1).requestId, error: 'capture denied' });
+  await assert.rejects(resume, /capture denied/);
+  const pending = media.subscribeTrack(track.trackId);
+  space.dispose();
+  await assert.rejects(pending, /disposed/);
+  await assert.rejects(media.publishTrack('video'), /disposed/);
+  assert.equal(requests.length, 4);
+});
+
 test('binary policy consumes the last accepted command in a separate realm', () => {
   const create = () =>
     defineSpace({

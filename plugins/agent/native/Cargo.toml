@@ -24,6 +24,7 @@ publish.workspace = true
 
 [dependencies]
 maka-packages.workspace = true
+maka-room-media.workspace = true
 maka-room-runtime.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 async-channel = "2.5.0"
