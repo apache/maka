@@ -1,0 +1,64 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+#import <UIKit/UIKit.h>
+
+typedef void (^MakaPasteReply)(NSString *);
+
+@interface MakaPairingPasteView : UIView
+@property(nonatomic, copy) MakaPasteReply reply;
+@property(nonatomic) NSUInteger request;
+@end
+
+@implementation MakaPairingPasteView
+- (void)pasteItemProviders:(NSArray<NSItemProvider *> *)providers {
+    NSItemProvider *provider = providers.firstObject;
+    Class type = [provider canLoadObjectOfClass:NSString.class] ? NSString.class : NSURL.class;
+    if (![provider canLoadObjectOfClass:type]) return;
+
+    NSUInteger request = ++self.request;
+    self.reply(nil);
+    __weak MakaPairingPasteView *weakView = self;
+    [provider loadObjectOfClass:type completionHandler:^(id<NSItemProviderReading> item, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MakaPairingPasteView *view = weakView;
+            if (!view.window || view.request != request) return;
+            if (error || !item) {
+                NSLog(@"Pairing paste failed: %@ %ld", error.domain, (long)error.code);
+                return;
+            }
+            view.reply(type == NSURL.class ? [(NSURL *)item absoluteString] : (NSString *)item);
+        });
+    }];
+}
+@end
+
+UIView *maka_pairing_paste(MakaPasteReply reply) NS_RETURNS_RETAINED {
+    MakaPairingPasteView *view = [MakaPairingPasteView new];
+    view.reply = reply;
+    view.pasteConfiguration = [[UIPasteConfiguration alloc] initWithTypeIdentifiersForAcceptingClass:NSString.class];
+    [view.pasteConfiguration addTypeIdentifiersForAcceptingClass:NSURL.class];
+    if (@available(iOS 16.0, *)) {
+        UIPasteControl *control = [[UIPasteControl alloc] initWithFrame:view.bounds];
+        control.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        control.target = view;
+        [view addSubview:control];
+    }
+    return view;
+}
