@@ -30,23 +30,14 @@ import {
   type LiveActivityInput,
 } from '../bridge';
 import { connectedHosts, hostConnectionState, isBootstrapped, savedHosts } from './hostPool';
-import { catalogInput, readCatalog } from './sessionCatalog';
+import { readCatalog } from './sessionCatalog';
+import { liveActivityModel, type ActivityHost } from './liveActivityModel';
 
-type Snapshot = { running: number; waiting: number; observedAt: number; revision: string };
-type Host = {
-  rootId: string;
-  generation: number;
-  sequence: number;
-  snapshot?: Snapshot;
-  stop?: HostWatch;
-};
-
-const hosts = new Map<string, Host>();
+const model = liveActivityModel();
+const watches = new Map<ActivityHost, HostWatch>();
 let started = false;
 let watchId = 0;
-let saved: Map<string, boolean> | undefined;
 let send = Promise.resolve();
-let lastPublished: string | undefined;
 
 function submit(input: LiveActivityInput) {
   send = send
@@ -56,55 +47,24 @@ function submit(input: LiveActivityInput) {
     });
 }
 
-function publish() {
-  const connected = connectedHosts().filter(({ connection }) => hasAgentEndpoint(connection));
-  if (!connected.length) return;
-  const snapshots = connected.map(({ host, connection }) => {
-    const entry = hosts.get(host.rootId);
-    return entry?.generation === connection.generation ? entry.snapshot : undefined;
-  });
-  if (snapshots.some((snapshot) => !snapshot)) return;
-  const complete = snapshots as Snapshot[];
-  const directory = hostSnapshot()?.server;
-  const partial =
-    (directory != null && directory.sync !== 'ready') ||
-    [...(saved?.keys() ?? [])].some(
-      (rootId) => !connected.some(({ host }) => host.rootId === rootId),
-    );
-  const running = complete.reduce((sum, item) => sum + item.running, 0);
-  const waiting = complete.reduce((sum, item) => sum + item.waiting, 0);
-  const observedAt = Math.min(...complete.map((item) => item.observedAt));
-  if (partial && running + waiting === 0) return;
-  if (Date.now() / 1000 - observedAt >= 300) return;
-  const key = `${running}:${waiting}:${observedAt}:${partial}`;
-  if (lastPublished === key) return;
-  lastPublished = key;
-  submit({ kind: 'update', running, waiting, observedAt, partial });
+function connected() {
+  return connectedHosts()
+    .filter(({ connection }) => hasAgentEndpoint(connection))
+    .map(({ host, connection }) => ({ rootId: host.rootId, generation: connection.generation }));
 }
 
-function receive(host: Host, page: AgentSessionPage) {
-  if (hosts.get(host.rootId) !== host) return;
-  if (host.snapshot?.revision === page.revision) return;
-  const sequence = ++host.sequence;
-  host.snapshot = undefined;
-  const current = () => hosts.get(host.rootId) === host && host.sequence === sequence;
+function publish() {
+  const output = model.publish(connected(), hostSnapshot()?.server?.sync, Date.now() / 1000);
+  if (output) submit(output);
+}
+
+function receive(host: ActivityHost, page: AgentSessionPage) {
+  const request = model.receive(host, page.revision);
+  if (!request) return;
+  const current = () => model.current(request);
   void readCatalog(host.rootId, 'active', current, { kind: 'head', page }).then(
     (catalog) => {
-      if (!catalog || !current() || catalog.after !== null) return;
-      let running = 0;
-      let waiting = 0;
-      for (const session of catalog.sessions) {
-        if (session.incognito || session.archived) continue;
-        if (session.activity === 'waiting') waiting++;
-        else if (session.activity === 'working') running++;
-      }
-      host.snapshot = {
-        running,
-        waiting,
-        observedAt: Date.now() / 1000,
-        revision: catalog.revision,
-      };
-      publish();
+      if (model.complete(request, catalog, Date.now() / 1000)) publish();
     },
     (cause) => {
       if (current()) console.warn('Could not read active conversations for Live Activity', cause);
@@ -116,75 +76,52 @@ export function startLiveActivityStore() {
   if (started) return;
   started = true;
   onWatchAvailability((available) => {
-    for (const host of hosts.values()) host.stop?.setAvailable(available);
+    for (const watch of watches.values()) watch.setAvailable(available);
   });
   effect(() => {
-    if (!liveActivityAvailable() || !isBootstrapped()) return;
-    const all = savedHosts();
-    const connected = connectedHosts().filter(({ connection }) => hasAgentEndpoint(connection));
-    const directory = hostSnapshot()?.server;
-    const authoritativeDirectory = directory == null || directory.sync === 'ready';
-    const nextSaved = new Map(
-      all.map((host) => [host.rootId, !!(host.mirrored || host.ephemeral)]),
-    );
-    const removed =
-      saved &&
-      [...saved].some(
-        ([rootId, mirrored]) => !nextSaved.has(rootId) && (!mirrored || authoritativeDirectory),
-      );
-    if (saved && !authoritativeDirectory) {
-      for (const [rootId, mirrored] of saved) {
-        if (mirrored && !nextSaved.has(rootId)) nextSaved.set(rootId, mirrored);
-      }
-    }
-    saved = nextSaved;
+    const enabled = liveActivityAvailable() && isBootstrapped();
+    const all = enabled ? savedHosts() : undefined;
+    const active = enabled ? connected() : undefined;
+    const directory = enabled ? hostSnapshot()?.server : undefined;
     const revoked =
-      directory?.sync === 'accessDenied' ||
-      all.some(({ rootId }) => {
-        const state = hostConnectionState(rootId);
-        return (
-          state.status === 'error' &&
-          ['accessDenied', 'serverRevoked', 'serverNotAuthorized', 'localAccessBlocked'].includes(
-            state.serverConnectFailure ?? '',
-          )
-        );
-      });
-    if (removed || revoked || (all.length === 0 && authoritativeDirectory)) {
-      lastPublished = undefined;
-      submit({ kind: 'clear' });
-    }
-    const generations = new Map(
-      connected.map(({ host, connection }) => [host.rootId, connection.generation]),
+      !!all &&
+      (directory?.sync === 'accessDenied' ||
+        all.some(({ rootId }) => {
+          const state = hostConnectionState(rootId);
+          return (
+            state.status === 'error' &&
+            ['accessDenied', 'serverRevoked', 'serverNotAuthorized', 'localAccessBlocked'].includes(
+              state.serverConnectFailure ?? '',
+            )
+          );
+        }));
+    const plan = model.reconcile(
+      all && active
+        ? { saved: all, connected: active, directory: directory?.sync, revoked }
+        : undefined,
     );
-    for (const [rootId, host] of hosts) {
-      if (generations.get(rootId) === host.generation && !removed && !revoked) continue;
-      hosts.delete(rootId);
-      host.stop?.();
+    if (!plan) return;
+    if (plan.clear) submit({ kind: 'clear' });
+    for (const host of plan.stop) {
+      watches.get(host)?.();
+      watches.delete(host);
     }
-    if (revoked) return;
-    for (const {
-      host: { rootId },
-      connection: { generation },
-    } of connected) {
-      if (hosts.has(rootId)) continue;
-      const entry: Host = { rootId, generation, sequence: 0 };
-      hosts.set(rootId, entry);
-      entry.stop = untracked(() =>
+    if (plan.revoked) return;
+    for (const { host, input } of plan.start) {
+      const watch = untracked(() =>
         watchHost<AgentSessionPage>(
-          rootId,
-          generation,
-          'live-activity:' + rootId + ':' + ++watchId,
+          host.rootId,
+          host.generation,
+          'live-activity:' + host.rootId + ':' + ++watchId,
           'catalog',
-          catalogInput('active'),
-          (page) => receive(entry, page),
+          input,
+          (page) => receive(host, page),
           (cause) => {
-            if (hosts.get(rootId) !== entry) return;
-            entry.sequence++;
-            entry.snapshot = undefined;
-            console.warn('Live Activity catalog subscription failed', cause);
+            if (model.fail(host)) console.warn('Live Activity catalog subscription failed', cause);
           },
         ),
       );
+      watches.set(host, watch);
     }
     untracked(publish);
   });
