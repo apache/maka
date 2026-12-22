@@ -63,6 +63,22 @@ test('splitFrontmatter, title extraction, and status updates skip fenced live bl
   assert.equal(splitFrontmatter(updated).body, '# Heading\nBody');
   assert.equal(joinFrontmatter(null, '# Plain'), '# Plain');
 });
+test('title and wiki-link extraction close a fence only on a matching fence', () => {
+  for (const [open, inner] of [
+    ['~~~md', '```'],
+    ['````md', '```'],
+    ['```md', '~~~'],
+  ]) {
+    const close = open.replace('md', '');
+    const md = `${open}\n${inner}\n# Fake\n[[Ghost]]\n${close}\n# Real\n[[Target]]\n`;
+    assert.equal(extractDocumentTitle(md, 'Fallback'), 'Real', md);
+    assert.deepEqual(extractWikiLinks(md), ['Target'], md);
+  }
+  assert.equal(
+    extractDocumentTitle('---\ntitle: Meta\n---\n~~~\n```\n# Fake\n~~~\n# Real\n'),
+    'Meta',
+  );
+});
 
 test('hydrateLiveBlocks and dehydrateLiveBlocks round-trip all 6 live blocks cleanly', () => {
   const doc = {

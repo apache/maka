@@ -118,18 +118,28 @@ export interface DiffSummary {
   highlights: DiffHighlightRange[];
 }
 
+function fencedLineTracker(): (line: string) => boolean {
+  let fence: string | null = null;
+  return (line) => {
+    const run = /^(`{3,}|~{3,})(.*)$/.exec(line.trim());
+    if (fence === null) {
+      fence = run?.[1] ?? null;
+      return fence !== null;
+    }
+    if (run && run[1]![0] === fence[0] && run[1]!.length >= fence.length && !run[2]!.trim()) {
+      fence = null;
+    }
+    return true;
+  };
+}
+
 /** Extract all unique [[WikiLink]] target names from a Markdown document (skipping fenced blocks). */
 export function extractWikiLinks(markdown: string): string[] {
   const { body } = splitFrontmatter(markdown);
   const found = new Set<string>();
-  let inFence = false;
+  const inFence = fencedLineTracker();
   for (const line of body.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
+    if (inFence(line)) continue;
     const re = /\[\[([^\]|\r\n]+?)(?:\|[^\]\r\n]+?)?\]\]/g;
     let match: RegExpExecArray | null;
     while ((match = re.exec(line)) !== null) {
@@ -145,15 +155,11 @@ export function extractDocumentTitle(markdown: string, fallback = 'Untitled'): s
   const meta = parseFrontmatterMeta(markdown);
   if (meta.title) return meta.title;
   const { body } = splitFrontmatter(markdown);
-  let inFence = false;
+  const inFence = fencedLineTracker();
   let firstPlain = '';
   for (const rawLine of body.split(/\r?\n/)) {
     const line = rawLine.trim();
-    if (line.startsWith('```') || line.startsWith('~~~')) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence || !line) continue;
+    if (inFence(line) || !line) continue;
     const heading = /^#{1,6}\s+(.+)$/.exec(line);
     if (heading) return heading[1].trim().slice(0, 80);
     if (!firstPlain) firstPlain = line.slice(0, 80);
