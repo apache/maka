@@ -100,14 +100,28 @@ export const scopedBots = computed(() =>
         hasAgentEndpoint(connection) &&
         (selectedScopeRootId() === null || selectedScopeRootId() === host.rootId),
     )
-    .map(({ host }) => {
+    .map(({ host, connection }) => {
       const outbox = botsByHost()[host.rootId];
       const session = outbox?.sessionId
         ? findScopedSession(host.rootId, outbox.sessionId)
         : undefined;
-      return { host, outbox, session };
+      return { host, generation: connection.generation, outbox, session };
     }),
 );
+
+export async function markHostBotRead(target: {
+  rootId: string;
+  generation: number;
+  sessionId: string;
+  through?: number;
+  messageId?: string | null;
+}) {
+  const { rootId, generation, sessionId, through, messageId } = target;
+  await Promise.all([
+    through && hostMutate('agent', 'markBotRead', { sessionId, through }, { rootId, generation }),
+    messageId && markSessionRead(rootId, generation, sessionId, messageId),
+  ]);
+}
 
 export async function openHostBot(rootId: string, hostName: string): Promise<ScopedSession> {
   const result = await hostMutate<ServiceMethods['agent']['openBot']['output']>(

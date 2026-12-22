@@ -681,6 +681,8 @@
   "Unknown · Incomplete usage": "未知 · 用量不完整",
   "Unlimited": "不限",
   "Unpin": "取消置頂",
+  "Mark as read": "標為已讀",
+  "Could not mark conversations as read.": "無法將對話標示為已讀。",
   "Unread": "未讀",
   "Update": "更新",
   "Updating goal…": "正在更新目標…",

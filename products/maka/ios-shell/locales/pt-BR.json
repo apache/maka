@@ -681,6 +681,8 @@
   "Unknown · Incomplete usage": "Desconhecido · Dados de uso incompletos",
   "Unlimited": "Sem limite",
   "Unpin": "Desafixar",
+  "Mark as read": "Marcar como lida",
+  "Could not mark conversations as read.": "Não foi possível marcar as conversas como lidas.",
   "Unread": "Não lidas",
   "Update": "Atualizar",
   "Updating goal…": "Atualizando meta…",
