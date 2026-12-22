@@ -31,6 +31,7 @@ import {
   formatInlineRoleMention,
   formatRoomQuote,
   isGroupContinuation,
+  resolveRoomTimelineInitialSurface,
   roomInlineSegments,
   roomOwnerLabel,
 } from '../app/roomMessage.ts';
@@ -319,5 +320,81 @@ test('buildRoomMentionChoices resolves owner custom room nickname for Guest ment
   assert.deepEqual(
     choices.map((entry) => [entry.id, entry.title]),
     [['human', 'Captain Wang']],
+  );
+});
+
+test('resolveRoomTimelineInitialSurface preserves failure across auto-reconnect until ready', () => {
+  assert.deepEqual(
+    resolveRoomTimelineInitialSurface({
+      ready: false,
+      showLoading: false,
+      connecting: true,
+      error: '',
+      updatingApp: false,
+    }),
+    { kind: 'none' },
+  );
+
+  assert.deepEqual(
+    resolveRoomTimelineInitialSurface({
+      ready: false,
+      showLoading: true,
+      connecting: true,
+      error: '',
+      updatingApp: false,
+    }),
+    { kind: 'loading' },
+  );
+
+  assert.deepEqual(
+    resolveRoomTimelineInitialSurface({
+      ready: false,
+      showLoading: false,
+      connecting: false,
+      error: 'room connection timed out after 15s',
+      updatingApp: false,
+    }),
+    {
+      kind: 'error',
+      message: 'room connection timed out after 15s',
+      reconnecting: false,
+    },
+  );
+
+  assert.deepEqual(
+    resolveRoomTimelineInitialSurface({
+      ready: false,
+      showLoading: true,
+      connecting: true,
+      error: 'room connection timed out after 15s',
+      updatingApp: false,
+    }),
+    {
+      kind: 'error',
+      message: 'room connection timed out after 15s',
+      reconnecting: true,
+    },
+  );
+
+  assert.deepEqual(
+    resolveRoomTimelineInitialSurface({
+      ready: false,
+      showLoading: true,
+      connecting: true,
+      error: 'room connection timed out after 15s',
+      updatingApp: true,
+    }),
+    { kind: 'loading' },
+  );
+
+  assert.deepEqual(
+    resolveRoomTimelineInitialSurface({
+      ready: true,
+      showLoading: false,
+      connecting: false,
+      error: 'room connection timed out after 15s',
+      updatingApp: false,
+    }),
+    { kind: 'none' },
   );
 });

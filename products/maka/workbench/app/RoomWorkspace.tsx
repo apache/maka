@@ -140,6 +140,7 @@ import {
 import {
   roomDayKey,
   applyRoomWatchUpdate,
+  resolveRoomTimelineInitialSurface,
   createSerialQueue,
   isSameDayGroupContinuation,
   formatGuestMemberLabel,
@@ -1567,7 +1568,21 @@ export function RoomTimeline(props: {
   const ready = signal(false);
   const showTimelineLoading = delayed(() => !ready(), LOADING_DELAY_MS);
   const error = signal('');
+  const connecting = signal(false);
   const streamBroken = signal(false);
+  const initialSurface = computed(() =>
+    resolveRoomTimelineInitialSurface({
+      ready: ready(),
+      showLoading: showTimelineLoading(),
+      connecting: connecting(),
+      error: error(),
+      updatingApp: appUpdater.isInstalling(),
+    }),
+  );
+  const initialError = computed(() => {
+    const surface = initialSurface();
+    return surface.kind === 'error' ? surface : null;
+  });
   const guestLink = signal<RoomLink | null>(null);
   const loadingEarlier = signal(false);
   const loadingNewer = signal(false);
@@ -2135,18 +2150,20 @@ export function RoomTimeline(props: {
 
   let immediateRetry = true;
   const start = async (force = false) => {
+    if (connecting()) return;
+    if (stream && !force) return;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = undefined;
     }
-    if (stream) {
-      if (!force) return;
-      await closeStream();
-    }
-    error.set('');
-    streamBroken.set(false);
+    connecting.set(true);
     let retryNow = false;
+    let retryDelayMs: number | null = null;
     try {
+      if (stream) {
+        await closeStream();
+      }
+      if (!alive) return;
       // Subscribe and capture the baseline watch revision BEFORE reading history so any edit or
       // retraction committed around the initial read emits a newer revision on this same stream.
       const opened = guest
@@ -2246,13 +2263,22 @@ export function RoomTimeline(props: {
         const [page] = await Promise.all([loadInitialPage(), loadState(), boundaryReady]);
         if (!alive) return true;
         if (!pendingRestore) initialScrollDone = true;
-        publish(page, 'replace');
+        batch(() => {
+          publish(page, 'replace');
+          error.set('');
+          streamBroken.set(false);
+        });
         watchState.revision = first.revision;
         await settleVisitLocked();
         return true;
       });
       if (!initialOk && alive) throw new Error(tr('Live updates ended.'));
       if (!alive) return;
+      batch(() => {
+        error.set('');
+        streamBroken.set(false);
+        connecting.set(false);
+      });
       reconnectBackoff = 1000;
       for (;;) {
         const update = await opened.next();
@@ -2283,17 +2309,23 @@ export function RoomTimeline(props: {
           streamBroken.set(true);
           guestLink.set(null);
           if (guest) props.onGuestUnavailable?.();
-          const waitMs = reconnectBackoff;
+          retryDelayMs = reconnectBackoff;
           reconnectBackoff = Math.min(reconnectBackoff * 2, 10_000);
-          reconnectTimer = setTimeout(() => {
-            if (alive) void start(true);
-          }, waitMs);
         }
       }
     } finally {
       await closeStream();
+      connecting.set(false);
     }
-    if (retryNow && alive) void start(true);
+    if (!alive) return;
+    if (retryNow) {
+      void start(true);
+    } else if (retryDelayMs !== null) {
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined;
+        if (alive) void start(true);
+      }, retryDelayMs);
+    }
   };
   void start();
 
@@ -2574,10 +2606,24 @@ export function RoomTimeline(props: {
               </Button>
             </If>
 
-            <If when={showTimelineLoading()}>
+            <If when={initialSurface().kind === 'loading'}>
               <View style={{ padding: 24, alignItems: 'center' }}>
                 <LoadingIndicator />
               </View>
+            </If>
+
+            <If when={initialError() !== null}>
+              <RegionEmptyError
+                tone="danger"
+                title={initialError()?.message ?? ''}
+                detail={initialError()?.reconnecting ? tr('Reconnecting…') : undefined}
+                action={{
+                  label: tr('Retry'),
+                  disabled: connecting(),
+                  onPress: () => void start(true),
+                }}
+                style={{ paddingVertical: 72 }}
+              />
             </If>
 
             <If when={ready() && messages().length === 0 && visibleSending() === null}>
@@ -2784,14 +2830,16 @@ export function RoomTimeline(props: {
         members={members}
         waitingMembers={waitingMembers}
         promptHistory={promptHistory}
-        streamError={() => (appUpdater.isInstalling() ? '' : error())}
+        streamError={() => (ready() && !appUpdater.isInstalling() ? error() : '')}
         retryStream={() => {
-          error.set('');
-          if (streamBroken()) void start(true);
-          else
+          if (streamBroken()) {
+            void start(true);
+          } else {
+            error.set('');
             void refresh().catch((reason) => {
               if (alive) error.set(reasonText(reason));
             });
+          }
         }}
         name={name}
         resolveNames={props.resolveNames}
