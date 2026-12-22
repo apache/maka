@@ -26,6 +26,7 @@ use maka_agent_api::contract::{
     InviteMode, RoomInviteCreated, RoomInvitePreview, RoomJoined, RoomLink, RoomLinkKind,
     RoomWatermark,
 };
+use maka_agent_native::room_space::NetworkSeat;
 use maka_agent_native::{RoomJoinSource, WakeOutcome};
 use maka_agent_state::room::{
     guest::{
@@ -796,6 +797,57 @@ impl GuestRooms {
             .ok_or("inactive room membership")?;
         let (_link, client, guard) = self.guest.open_in_flight(&room).await?;
         Ok((client, guard))
+    }
+
+    async fn agent_lane(
+        &self,
+        target: NetworkSeat,
+        caller: &str,
+    ) -> Result<(String, String, maka_remote_transport::mux::Reliable)> {
+        use maka_room_runtime::{Direction, LaneSpec, MemberId, OpenLane, SpaceId};
+        let (client, room, member, space) = match target {
+            NetworkSeat::Guest { membership, space } => {
+                let joined = self
+                    .joined(&membership)
+                    .await?
+                    .filter(|room| room.state == JoinedState::Active)
+                    .ok_or("Room not joined")?;
+                let space = match space {
+                    Some(id) => SpaceId::new(id)?,
+                    None => {
+                        maka_agent_native::RoomNetwork::core(self, &membership, CoreRequest::Read)
+                            .await?
+                            .layout
+                            .primary
+                    }
+                };
+                (
+                    SpaceClient::Guest(self.plugins(&membership).await?),
+                    joined.room_id,
+                    membership,
+                    space,
+                )
+            }
+            NetworkSeat::Delegated { room, space } => {
+                (SpaceClient::Local(self.home()?), room, "home".into(), space)
+            }
+        };
+        let open = OpenLane {
+            room: room.clone(),
+            member: MemberId::new(&member)?,
+            space: space.clone(),
+            spec: LaneSpec::Reliable {
+                direction: Direction::Duplex,
+            },
+        };
+        let (id, lane) = match client {
+            SpaceClient::Guest(client) => (member, client.mux.open_for(open, Some(caller)).await?),
+            SpaceClient::Local(home) => (room, home.open_local_for(open, Some(caller)).await?),
+        };
+        let maka_remote_transport::mux::Lane::Reliable(stream) = lane else {
+            return Err("Expected reliable space lane".into());
+        };
+        Ok((id, space.as_str().to_owned(), stream))
     }
 
     pub async fn plugins(&self, id: &str) -> Result<PluginClient> {
@@ -1782,6 +1834,216 @@ impl Guest {
     }
 }
 
+enum SpaceClient {
+    Guest(PluginClient),
+    Local(RoomHome),
+}
+
+impl SpaceClient {
+    async fn open(
+        &self,
+        open: maka_room_runtime::OpenLane,
+    ) -> Result<maka_remote_transport::mux::Lane> {
+        match self {
+            Self::Guest(client) => client.open(open).await,
+            Self::Local(home) => home.open_local_lane(open).await,
+        }
+    }
+
+    async fn connect(
+        self,
+        room: &str,
+        id: &str,
+        space_id: &str,
+    ) -> StdResult<maka_agent_native::RemoteSpaceConnection, String> {
+        let client = self;
+        let member = maka_room_runtime::MemberId::new(id).map_err(str::to_owned)?;
+        let space = maka_room_runtime::SpaceId::new(space_id).map_err(str::to_owned)?;
+        let lane = client
+            .open(maka_room_runtime::OpenLane {
+                room: room.to_owned(),
+                member: member.clone(),
+                space: space.clone(),
+                spec: maka_room_runtime::LaneSpec::Reliable {
+                    direction: maka_room_runtime::Direction::Duplex,
+                },
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let maka_remote_transport::mux::Lane::Reliable(reliable) = lane else {
+            return Err("Expected reliable lane from Home".into());
+        };
+        let (mut send, mut recv) = reliable.into_split();
+
+        let raw_manifest = recv
+            .read_frame(super::plugins::MAX_SPACE_RELIABLE_FRAME_BYTES)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("Home closed space lane before sending manifest")?;
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&raw_manifest).map_err(|e| e.to_string())?;
+        let ui_sha_hex = manifest
+            .get("uiSha256")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("Missing uiSha256 in Home space manifest")?
+            .to_owned();
+        let sha_bytes = hex::decode(&ui_sha_hex).map_err(|e| e.to_string())?;
+        let sha256: [u8; 32] = sha_bytes
+            .try_into()
+            .map_err(|_| "Invalid uiSha256 length in Home space manifest")?;
+        let capabilities: Vec<String> = manifest
+            .get("capabilities")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let ui_source = match &client {
+            SpaceClient::Guest(client) => {
+                let asset_path = client
+                    .fetch(maka_room_runtime::OpenLane {
+                        room: room.to_owned(),
+                        member: member.clone(),
+                        space: space.clone(),
+                        spec: maka_room_runtime::LaneSpec::Bulk { sha256 },
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tokio::fs::read_to_string(asset_path)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+            SpaceClient::Local(home) => {
+                let hub = home.space_hub().ok_or("Room space hub unavailable")?;
+                let core = home
+                    .rooms()
+                    .active_core(room)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let binding = core
+                    .layout
+                    .spaces
+                    .iter()
+                    .find(|b| b.id == space)
+                    .ok_or("Space unmounted")?;
+                let bytes = hub
+                    .client_asset(binding.package.as_str(), &binding.entry, &sha256)
+                    .await
+                    .ok_or("Missing local space UI")?;
+                String::from_utf8(bytes).map_err(|e| e.to_string())?
+            }
+        };
+
+        let datagram = if capabilities.iter().any(|cap| cap == "datagram") {
+            match client
+                .open(maka_room_runtime::OpenLane {
+                    room: room.to_owned(),
+                    member: member.clone(),
+                    space: space.clone(),
+                    spec: maka_room_runtime::LaneSpec::Datagram,
+                })
+                .await
+            {
+                Ok(maka_remote_transport::mux::Lane::Datagram(dg)) => Some(dg),
+                Ok(_) => return Err("Expected datagram lane".into()),
+                Err(e) => return Err(e.to_string()),
+            }
+        } else {
+            None
+        };
+
+        let (cmd_tx, mut cmd_rx) =
+            tokio::sync::mpsc::unbounded_channel::<maka_agent_native::SpaceBridgeCommand>();
+        let (reliable_tx, reliable_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (datagram_tx, datagram_rx) = if datagram.is_some() {
+            let (tx, rx) = maka_agent_native::room_space::datagram_channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
+        tokio::spawn(async move {
+            let dg_task = match (datagram, datagram_tx) {
+                (Some(dg), Some(dg_in_tx)) => {
+                    let (dg_out_tx, mut dg_out_rx) =
+                        maka_agent_native::room_space::datagram_channel();
+                    let handle = tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                biased;
+                                out = dg_out_rx.recv() => match out {
+                                    Some(bytes) => { let _ = dg.send(&bytes); }
+                                    None => break,
+                                },
+                                incoming = dg.recv() => match incoming {
+                                    Ok(bytes) => {
+                                        if !dg_in_tx.send(bytes.to_vec()) {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        dg_in_tx.close();
+                    });
+                    Some((dg_out_tx, handle))
+                }
+                _ => None,
+            };
+
+            loop {
+                tokio::select! {
+                    biased;
+                    cmd = cmd_rx.recv() => match cmd {
+                        Some(maka_agent_native::SpaceBridgeCommand::Message(payload)) => {
+                            if let Ok(bytes) = serde_json::to_vec(&payload)
+                                && send.write_frame(&bytes).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Some(maka_agent_native::SpaceBridgeCommand::Binary(bytes)) => {
+                            if let Some((ref tx, _)) = dg_task {
+                                tx.send(bytes);
+                            }
+                        }
+                        None => break,
+                    },
+                    frame = recv.read_frame(super::plugins::MAX_SPACE_RELIABLE_FRAME_BYTES) => match frame {
+                        Ok(Some(raw)) => {
+                            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
+                                && reliable_tx.send(val).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            send.reset();
+            recv.stop();
+            if let Some((tx, handle)) = dg_task {
+                tx.close();
+                handle.abort();
+            }
+        });
+
+        Ok(maka_agent_native::RemoteSpaceConnection {
+            ui_source,
+            content_hash: ui_sha_hex,
+            capabilities,
+            tx: maka_agent_native::SpaceBridgeTx { cmd: cmd_tx },
+            reliable_rx,
+            datagram_rx,
+        })
+    }
+}
+
 impl maka_agent_native::RoomNetwork for GuestRooms {
     fn bind(&self, receiver: RoomReceiver) {
         *self.guest.receiver.write().unwrap() = Some(receiver);
@@ -2095,6 +2357,19 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
         })
     }
 
+    fn delegated_space_connect<'a>(
+        &'a self,
+        room: &'a str,
+        space_id: &'a str,
+    ) -> BoxFuture<'a, StdResult<maka_agent_native::RemoteSpaceConnection, String>> {
+        Box::pin(async move {
+            let home = self.home().map_err(|e| e.to_string())?;
+            SpaceClient::Local(home)
+                .connect(room, "home", space_id)
+                .await
+        })
+    }
+
     fn space_connect<'a>(
         &'a self,
         id: &'a str,
@@ -2108,207 +2383,22 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
                 .filter(|room| room.state == JoinedState::Active)
                 .ok_or_else(|| "Room not joined".to_owned())?;
             let client = self.plugins(id).await.map_err(|e| e.to_string())?;
-            let member = maka_room_runtime::MemberId::new(id).map_err(str::to_owned)?;
-            let space = maka_room_runtime::SpaceId::new(space_id).map_err(str::to_owned)?;
-
-            let lane = client
-                .open(maka_room_runtime::OpenLane {
-                    room: joined.room_id.clone(),
-                    member: member.clone(),
-                    space: space.clone(),
-                    spec: maka_room_runtime::LaneSpec::Reliable {
-                        direction: maka_room_runtime::Direction::Duplex,
-                    },
-                })
+            SpaceClient::Guest(client)
+                .connect(&joined.room_id, id, space_id)
                 .await
-                .map_err(|e| e.to_string())?;
-            let maka_remote_transport::mux::Lane::Reliable(reliable) = lane else {
-                return Err("Expected reliable lane from Home".into());
-            };
-            let (mut send, mut recv) = reliable.into_split();
-
-            let raw_manifest = recv
-                .read_frame(super::plugins::MAX_SPACE_RELIABLE_FRAME_BYTES)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or("Home closed space lane before sending manifest")?;
-            let manifest: serde_json::Value =
-                serde_json::from_slice(&raw_manifest).map_err(|e| e.to_string())?;
-            let ui_sha_hex = manifest
-                .get("uiSha256")
-                .and_then(serde_json::Value::as_str)
-                .ok_or("Missing uiSha256 in Home space manifest")?
-                .to_owned();
-            let sha_bytes = hex::decode(&ui_sha_hex).map_err(|e| e.to_string())?;
-            let sha256: [u8; 32] = sha_bytes
-                .try_into()
-                .map_err(|_| "Invalid uiSha256 length in Home space manifest")?;
-            let capabilities: Vec<String> = manifest
-                .get("capabilities")
-                .and_then(serde_json::Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let asset_path = client
-                .fetch(maka_room_runtime::OpenLane {
-                    room: joined.room_id.clone(),
-                    member: member.clone(),
-                    space: space.clone(),
-                    spec: maka_room_runtime::LaneSpec::Bulk { sha256 },
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-            let ui_source = tokio::fs::read_to_string(&asset_path)
-                .await
-                .map_err(|e| e.to_string())?;
-
-            let datagram = if capabilities.iter().any(|cap| cap == "datagram") {
-                match client
-                    .open(maka_room_runtime::OpenLane {
-                        room: joined.room_id.clone(),
-                        member: member.clone(),
-                        space: space.clone(),
-                        spec: maka_room_runtime::LaneSpec::Datagram,
-                    })
-                    .await
-                {
-                    Ok(maka_remote_transport::mux::Lane::Datagram(dg)) => Some(dg),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-
-            let (cmd_tx, mut cmd_rx) =
-                tokio::sync::mpsc::unbounded_channel::<maka_agent_native::SpaceBridgeCommand>();
-            let (reliable_tx, reliable_rx) = tokio::sync::mpsc::unbounded_channel();
-            let (datagram_tx, datagram_rx) = if datagram.is_some() {
-                let (tx, rx) = maka_agent_native::room_space::datagram_channel();
-                (Some(tx), Some(rx))
-            } else {
-                (None, None)
-            };
-
-            tokio::spawn(async move {
-                let dg_task = match (datagram, datagram_tx) {
-                    (Some(dg), Some(dg_in_tx)) => {
-                        let (dg_out_tx, mut dg_out_rx) =
-                            maka_agent_native::room_space::datagram_channel();
-                        let handle = tokio::spawn(async move {
-                            loop {
-                                tokio::select! {
-                                    biased;
-                                    out = dg_out_rx.recv() => match out {
-                                        Some(bytes) => { let _ = dg.send(&bytes); }
-                                        None => break,
-                                    },
-                                    incoming = dg.recv() => match incoming {
-                                        Ok(bytes) => {
-                                            if !dg_in_tx.send(bytes.to_vec()) {
-                                                break;
-                                            }
-                                        }
-                                        Err(_) => break,
-                                    }
-                                }
-                            }
-                            dg_in_tx.close();
-                        });
-                        Some((dg_out_tx, handle))
-                    }
-                    _ => None,
-                };
-
-                loop {
-                    tokio::select! {
-                        biased;
-                        cmd = cmd_rx.recv() => match cmd {
-                            Some(maka_agent_native::SpaceBridgeCommand::Message(payload)) => {
-                                if let Ok(bytes) = serde_json::to_vec(&payload)
-                                    && send.write_frame(&bytes).await.is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Some(maka_agent_native::SpaceBridgeCommand::Binary(bytes)) => {
-                                if let Some((ref tx, _)) = dg_task {
-                                    tx.send(bytes);
-                                }
-                            }
-                            None => break,
-                        },
-                        frame = recv.read_frame(super::plugins::MAX_SPACE_RELIABLE_FRAME_BYTES) => match frame {
-                            Ok(Some(raw)) => {
-                                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
-                                    && reliable_tx.send(val).is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-                }
-                send.reset();
-                recv.stop();
-                if let Some((tx, handle)) = dg_task {
-                    tx.close();
-                    handle.abort();
-                }
-            });
-
-            Ok(maka_agent_native::RemoteSpaceConnection {
-                ui_source,
-                content_hash: ui_sha_hex,
-                capabilities,
-                tx: maka_agent_native::SpaceBridgeTx { cmd: cmd_tx },
-                reliable_rx,
-                datagram_rx,
-            })
         })
     }
 
     fn space_observe<'a>(
         &'a self,
-        id: &'a str,
-        space_id: Option<&'a str>,
+        target: NetworkSeat,
         caller_session: &'a str,
     ) -> BoxFuture<'a, StdResult<maka_agent_api::contract::RoomSpaceObserveOutput, String>> {
         Box::pin(async move {
-            let joined = self
-                .joined(id)
-                .await
-                .map_err(|e| e.to_string())?
-                .filter(|room| room.state == JoinedState::Active)
-                .ok_or_else(|| "Room not joined".to_owned())?;
-            let resolved_space = match space_id {
-                Some(s) => s.to_owned(),
-                None => {
-                    let core =
-                        maka_agent_native::RoomNetwork::core(self, id, CoreRequest::Read).await?;
-                    core.layout.primary.as_str().to_owned()
-                }
-            };
-            let client = self.plugins(id).await.map_err(|e| e.to_string())?;
-            let lane = client
-                .open(maka_room_runtime::OpenLane {
-                    room: joined.room_id.clone(),
-                    member: maka_room_runtime::MemberId::new(id).map_err(str::to_owned)?,
-                    space: maka_room_runtime::SpaceId::new(&resolved_space)
-                        .map_err(str::to_owned)?,
-                    spec: maka_room_runtime::LaneSpec::Reliable {
-                        direction: maka_room_runtime::Direction::Duplex,
-                    },
-                })
+            let (id, resolved_space, reliable) = self
+                .agent_lane(target, caller_session)
                 .await
                 .map_err(|e| e.to_string())?;
-            let maka_remote_transport::mux::Lane::Reliable(reliable) = lane else {
-                return Err("Expected reliable lane from Home".into());
-            };
             let (mut send, mut recv) = reliable.into_split();
             let _ = recv
                 .read_frame(super::plugins::MAX_SPACE_RELIABLE_FRAME_BYTES)
@@ -2378,44 +2468,17 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
 
     fn space_act<'a>(
         &'a self,
-        id: &'a str,
-        space_id: Option<&'a str>,
+        target: NetworkSeat,
         caller_session: &'a str,
         action: &'a str,
         params: serde_json::Value,
         turn: Option<&'a str>,
     ) -> BoxFuture<'a, StdResult<maka_agent_api::contract::RoomSpaceActOutput, String>> {
         Box::pin(async move {
-            let joined = self
-                .joined(id)
-                .await
-                .map_err(|e| e.to_string())?
-                .filter(|room| room.state == JoinedState::Active)
-                .ok_or_else(|| "Room not joined".to_owned())?;
-            let resolved_space = match space_id {
-                Some(s) => s.to_owned(),
-                None => {
-                    let core =
-                        maka_agent_native::RoomNetwork::core(self, id, CoreRequest::Read).await?;
-                    core.layout.primary.as_str().to_owned()
-                }
-            };
-            let client = self.plugins(id).await.map_err(|e| e.to_string())?;
-            let lane = client
-                .open(maka_room_runtime::OpenLane {
-                    room: joined.room_id.clone(),
-                    member: maka_room_runtime::MemberId::new(id).map_err(str::to_owned)?,
-                    space: maka_room_runtime::SpaceId::new(&resolved_space)
-                        .map_err(str::to_owned)?,
-                    spec: maka_room_runtime::LaneSpec::Reliable {
-                        direction: maka_room_runtime::Direction::Duplex,
-                    },
-                })
+            let (id, resolved_space, reliable) = self
+                .agent_lane(target, caller_session)
                 .await
                 .map_err(|e| e.to_string())?;
-            let maka_remote_transport::mux::Lane::Reliable(reliable) = lane else {
-                return Err("Expected reliable lane from Home".into());
-            };
             let (mut send, mut recv) = reliable.into_split();
             let _ = recv
                 .read_frame(super::plugins::MAX_SPACE_RELIABLE_FRAME_BYTES)

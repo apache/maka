@@ -72,7 +72,7 @@ pub enum LaneSpec {
     Bulk { sha256: [u8; 32] },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OpenLane {
     pub room: String,
     pub member: MemberId,
@@ -80,13 +80,20 @@ pub struct OpenLane {
     pub spec: LaneSpec,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutePlan {
     Home,
+    Delegated {
+        peer_id: ProviderRef,
+        routes: maka_remote_pairing::room_invite::RoomRoutes,
+        alpn: String,
+        grant_token: String,
+        expires_at: u64,
+    },
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LaneGrant {
     pub id: LaneId,
     pub route: RoutePlan,

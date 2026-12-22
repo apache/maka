@@ -35,6 +35,8 @@ use tokio::{
     task::JoinSet,
 };
 
+pub const DELEGATED_ALPN: &str = "maka-room/delegated/1";
+
 fn header(id: LaneId) -> Result<Bytes> {
     let (width, prefix) = match id.0 {
         0..64 => (1, 0),
@@ -91,6 +93,12 @@ impl Reliable {
             return Err("receive-only lane".into());
         }
         Ok(self.send.write_all(bytes).await?)
+    }
+
+    pub async fn finish(&mut self) -> Result<()> {
+        self.send.finish()?;
+        self.send.stopped().await?;
+        Ok(())
     }
 
     pub fn reset(&mut self) {
@@ -293,11 +301,21 @@ impl Drop for Registration {
 
 #[derive(Clone)]
 pub struct RoomMux {
+    endpoint: Option<Arc<PeerEndpoint>>,
     connection: RoomConnection,
     commands: mpsc::UnboundedSender<Command>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LaneRequest<T> {
+    #[serde(flatten)]
+    lane: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_session: Option<String>,
+}
+
 pub struct Offer {
+    pub agent_session: Option<String>,
     mux: RoomMux,
     id: LaneId,
     send: RoomSendStream,
@@ -316,6 +334,10 @@ impl RoomMux {
         let connection = endpoint
             .connect_routes_alpn(peer, routes, ROOM_ALPN_V3)
             .await?;
+        Ok(Self::client(connection, Some(Arc::new(endpoint.clone()))))
+    }
+
+    fn client(connection: RoomConnection, endpoint: Option<Arc<PeerEndpoint>>) -> Self {
         let (commands, rx) = mpsc::unbounded_channel();
         let guest = connection.clone();
         tokio::spawn(async move {
@@ -323,10 +345,11 @@ impl RoomMux {
                 log::debug!("Room plugin connection ended: {error}");
             }
         });
-        Ok(Self {
+        Self {
+            endpoint,
             connection,
             commands,
-        })
+        }
     }
 
     pub async fn serve<F, Fut>(connection: RoomConnection, handler: F) -> Result<()>
@@ -336,6 +359,7 @@ impl RoomMux {
     {
         let (commands, rx) = mpsc::unbounded_channel();
         let mux = Self {
+            endpoint: None,
             connection: connection.clone(),
             commands,
         };
@@ -350,6 +374,31 @@ impl RoomMux {
         .await
     }
 
+    pub async fn single_offer(connection: RoomConnection) -> Result<(OpenLane, Offer)> {
+        let (send, recv) = connection.accept_bi().await?;
+        Self::client(connection, None).read_offer(send, recv).await
+    }
+
+    async fn read_offer(
+        self,
+        send: RoomSendStream,
+        mut recv: RoomRecvStream,
+    ) -> Result<(OpenLane, Offer)> {
+        let LaneRequest {
+            lane,
+            agent_session,
+        }: LaneRequest<OpenLane> = room_recv_limited(&mut recv, 1024 * 1024).await?;
+        let offer = Offer {
+            mux: self,
+            id: LaneId(recv.id().index()),
+            send,
+            recv,
+            spec: lane.spec,
+            agent_session,
+        };
+        Ok((lane, offer))
+    }
+
     async fn register(&self, id: LaneId, route: Route) -> Result<Registration> {
         let (tx, rx) = oneshot::channel();
         self.commands.send(Command::Register(id, route, tx))?;
@@ -358,39 +407,105 @@ impl RoomMux {
         Ok(registration)
     }
 
-    async fn request(&self, open: &OpenLane) -> Result<Offer> {
+    async fn request(
+        &self,
+        open: &OpenLane,
+        agent_session: Option<&str>,
+    ) -> Result<(Offer, RoutePlan)> {
         let (mut send, mut recv) = self.connection.open_bi().await?;
-        room_send(&mut send, open).await?;
-        let LaneGrant {
-            id,
-            route: RoutePlan::Home,
-        } = room_recv_limited::<_, Option<LaneGrant>>(&mut recv, 1024)
-            .await?
-            .ok_or("Room plugin lane denied")?;
+        room_send(
+            &mut send,
+            &LaneRequest {
+                lane: open,
+                agent_session: agent_session.map(str::to_owned),
+            },
+        )
+        .await?;
+        let LaneGrant { id, route } =
+            room_recv_limited::<_, Option<LaneGrant>>(&mut recv, 1024 * 1024)
+                .await?
+                .ok_or("Room plugin lane denied")?;
         if id.0 != recv.id().index() {
             return Err("lane grant does not match stream".into());
         }
-        Ok(Offer {
-            mux: self.clone(),
-            id,
-            send,
-            recv,
-            spec: open.spec,
-        })
+        Ok((
+            Offer {
+                agent_session: None,
+                mux: self.clone(),
+                id,
+                send,
+                recv,
+                spec: open.spec,
+            },
+            route,
+        ))
     }
 
     pub async fn open(&self, open: OpenLane) -> Result<Lane> {
+        self.open_for(open, None).await
+    }
+
+    pub async fn open_for(&self, open: OpenLane, agent_session: Option<&str>) -> Result<Lane> {
         if matches!(open.spec, LaneSpec::Bulk { .. }) {
             return Err("use bulk transfer".into());
         }
-        self.request(&open).await?.establish(false).await
+        let (offer, route) = self.request(&open, agent_session).await?;
+        match route {
+            RoutePlan::Home => offer.establish(false).await,
+            route => {
+                Self::open_delegated(
+                    self.endpoint.as_deref().ok_or("nested delegation")?,
+                    open,
+                    route,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn open_delegated(
+        endpoint: &PeerEndpoint,
+        open: OpenLane,
+        route: RoutePlan,
+    ) -> Result<Lane> {
+        let RoutePlan::Delegated {
+            peer_id,
+            routes,
+            alpn,
+            grant_token,
+            ..
+        } = route
+        else {
+            return Err("missing delegated route".into());
+        };
+        if alpn != DELEGATED_ALPN {
+            return Err("unsupported delegated ALPN".into());
+        }
+        routes.validate()?;
+        let connection = endpoint
+            .connect_delegated(peer_id.as_str(), &routes, alpn.as_bytes())
+            .await?;
+        let (mut send, mut recv) = connection.open_bi().await?;
+        room_send(&mut send, &grant_token).await?;
+        send.finish()?;
+        if !room_recv_limited::<_, bool>(&mut recv, 5).await? {
+            return Err("delegated grant denied".into());
+        }
+        let mux = Self::client(connection, None);
+        let (offer, route) = mux.request(&open, None).await?;
+        if !matches!(route, RoutePlan::Home) {
+            return Err("nested delegation".into());
+        }
+        offer.establish(false).await
     }
 
     pub async fn bulk(&self, open: OpenLane) -> Result<RoomRecvStream> {
         let LaneSpec::Bulk { .. } = open.spec else {
             return Err("expected bulk lane".into());
         };
-        let mut offer = self.request(&open).await?;
+        let (mut offer, RoutePlan::Home) = self.request(&open, None).await? else {
+            return Err("bulk must stay on Home".into());
+        };
         let (tx, rx) = oneshot::channel();
         let _registration = self.register(offer.id, Route::Bulk(tx)).await?;
         offer.send.write_all(&header(offer.id)?).await?;
@@ -406,9 +521,18 @@ impl RoomMux {
 }
 
 impl Offer {
+    pub async fn redirect(mut self, route: RoutePlan) -> Result<()> {
+        room_send(&mut self.send, &Some(LaneGrant { id: self.id, route })).await?;
+        Ok(self.send.finish()?)
+    }
+
     pub async fn deny(mut self) -> Result<()> {
         room_send(&mut self.send, &None::<LaneGrant>).await?;
-        Ok(self.send.finish()?)
+        self.send.finish()?;
+        if self.mux.connection.alpn() == DELEGATED_ALPN.as_bytes() {
+            self.send.stopped().await?;
+        }
+        Ok(())
     }
 
     async fn grant(&mut self) -> Result<()> {
@@ -502,15 +626,13 @@ async fn dispatch(
     loop {
         tokio::select! {
             accepted = connection.accept_bi() => {
-                let (send, mut recv) = accepted?;
+                let (send, recv) = accepted?;
                 let Some((mux, handler)) = &home else { continue };
                 let mux = mux.clone();
                 let handler = handler.clone();
-                let id = LaneId(recv.id().index());
                 tasks.spawn(async move {
-                    let open: OpenLane = room_recv_limited(&mut recv, 1024 * 1024).await?;
-                    let spec = open.spec;
-                    handler(open, Offer { mux, id, send, recv, spec }).await
+                    let (open, offer) = mux.read_offer(send, recv).await?;
+                    handler(open, offer).await
                 });
             }
             accepted = connection.accept_uni() => {

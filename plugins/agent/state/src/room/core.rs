@@ -22,7 +22,9 @@ use super::{
     *,
 };
 use maka_agent_facts::room::{ActorProfile, RoomCore};
-use maka_room_runtime::{ActorId, MemberId, OpenLane, PackageRef, Principal, RoomLayout, SpaceId};
+use maka_room_runtime::{
+    ActorId, MemberId, OpenLane, Principal, RoomLayout, SpaceBinding, SpaceId,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -186,7 +188,7 @@ pub fn space_route(room: &str, space: &SpaceId) -> String {
 }
 
 pub struct LaneLease {
-    pub plugin: (PackageRef, String),
+    pub binding: SpaceBinding,
     room: maka_event_log::SessionSubscription,
     member: maka_event_log::SessionSubscription,
     space: maka_event_log::SessionSubscription,
@@ -208,6 +210,18 @@ impl RoomStore {
         peer: String,
         open: OpenLane,
     ) -> Result<LaneLease, StoreError> {
+        self.lane_lease(Some(peer), open).await
+    }
+
+    pub async fn local_lane(&self, open: OpenLane) -> Result<LaneLease, StoreError> {
+        self.lane_lease(None, open).await
+    }
+
+    async fn lane_lease(
+        &self,
+        peer: Option<String>,
+        open: OpenLane,
+    ) -> Result<LaneLease, StoreError> {
         let room = self.data.subscribe_session_deactivation(&open.room)?;
         let member = self
             .data
@@ -216,28 +230,34 @@ impl RoomStore {
             .data
             .subscribe_session(&space_route(&open.room, &open.space))?;
         let owner = serde_json::to_string(&self.owner)?;
-        let plugin = self
+        let binding = self
             .data
             .query(Read(move |db: &Connection| {
-                let guest = authorize(db, &owner, &peer, open.member.as_str())?;
-                if guest.room != open.room || guest.chat_only {
-                    return Err(StoreError::SessionNotFound);
+                if let Some(peer) = peer {
+                    let guest = authorize(db, &owner, &peer, open.member.as_str())?;
+                    if guest.room != open.room || guest.chat_only {
+                        return Err(StoreError::SessionNotFound);
+                    }
+                } else {
+                    ensure_room_writable(db, &owner, &open.room)?;
+                    if open.member.as_str() != "home" {
+                        return Err(StoreError::SessionNotFound);
+                    }
                 }
-                let (package, entry): (String, String) = db
+                let raw: String = db
                     .query_row(
-                        "SELECT value->>'package',value->>'entry'
-                     FROM agent_room_spaces, json_each(spaces)
-                     WHERE owner=? AND room=? AND value->>'id'=? AND value->>'authority'='home'",
-                        params![owner, guest.room, open.space.as_str()],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        "SELECT value FROM agent_room_spaces, json_each(spaces)
+                 WHERE owner=? AND room=? AND value->>'id'=?",
+                        params![owner, open.room, open.space.as_str()],
+                        |row| row.get(0),
                     )
                     .optional()?
                     .ok_or(StoreError::SessionNotFound)?;
-                Ok((PackageRef::new(package).map_err(invalid)?, entry))
+                Ok(serde_json::from_str(&raw)?)
             }))
             .await?;
         Ok(LaneLease {
-            plugin,
+            binding,
             room,
             member,
             space,

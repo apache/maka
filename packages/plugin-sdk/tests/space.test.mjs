@@ -323,3 +323,44 @@ test('onDatagram passes raw binary frames and SpaceClientBridge bridges messages
 
   client.dispose();
 });
+
+test('binary policy consumes the last accepted command in a separate realm', () => {
+  const create = () =>
+    defineSpace({
+      initialState: () => ({ target: 1, position: 0 }),
+      projectForSeat: (state) => ({
+        view: { ...state },
+        legalActions: [{ action: 'aim' }],
+        turn: '1',
+      }),
+      actions: {
+        aim: {
+          handle(state, _seat, input) {
+            state.target = input.target;
+          },
+        },
+      },
+      policyParams: (state) => ({ target: state.target }),
+      onBinaryTick(state, action) {
+        if (action.length) state.position = action[0];
+        return new Uint8Array([state.position]);
+      },
+      onPolicyTick: (bytes, params) => new Uint8Array([bytes[0] + params.target]),
+    });
+  const host = create();
+  const policy = create();
+  assert.deepEqual(host.__makaHostCall('init', {}).policyParams, { target: 1 });
+  const seat = { seatId: 'bot', memberId: 'm', actorId: 'a', kind: 'agent', displayName: 'Bot' };
+  host.__makaHostCall('join', { seat });
+  const result = host.__makaHostCall('act', {
+    seatId: 'bot',
+    action: 'aim',
+    params: { target: 7 },
+    turn: '1',
+  });
+  assert.deepEqual(result.policyParams, { target: 7 });
+  policy.__makaSetPolicyParams(result.policyParams);
+  const action = policy.__makaPolicyTick(host.__makaBinaryTick(new Uint8Array()));
+  assert.deepEqual(host.__makaBinaryTick(action), new Uint8Array([7]));
+  assert.equal(host.__makaHostCall('observe', { seatId: 'bot' }).view.position, 7);
+});

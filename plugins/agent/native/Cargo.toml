@@ -26,6 +26,7 @@ publish.workspace = true
 maka-packages.workspace = true
 maka-room-runtime.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+async-channel = "2.5.0"
 asyncband = { workspace = true, features = ["completion"] }
 thiserror.workspace = true
 rusqlite.workspace = true

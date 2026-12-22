@@ -41,13 +41,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -55,81 +55,32 @@ const MAX_DATAGRAM_QUEUE_LEN: usize = 64;
 
 /// Bounded drop-oldest binary queue for 60Hz datagrams.
 #[derive(Clone)]
-pub struct DatagramTx {
-    inner: Arc<DatagramQueueInner>,
-}
+pub struct DatagramTx(async_channel::Sender<Vec<u8>>);
 
-pub struct DatagramRx {
-    inner: Arc<DatagramQueueInner>,
-}
-
-struct DatagramQueueInner {
-    queue: Mutex<VecDeque<Vec<u8>>>,
-    notify: Notify,
-    closed: AtomicBool,
-}
+pub struct DatagramRx(async_channel::Receiver<Vec<u8>>);
 
 pub fn datagram_channel() -> (DatagramTx, DatagramRx) {
-    let inner = Arc::new(DatagramQueueInner {
-        queue: Mutex::new(VecDeque::with_capacity(MAX_DATAGRAM_QUEUE_LEN)),
-        notify: Notify::new(),
-        closed: AtomicBool::new(false),
-    });
-    (
-        DatagramTx {
-            inner: inner.clone(),
-        },
-        DatagramRx { inner },
-    )
+    let (tx, rx) = async_channel::bounded(MAX_DATAGRAM_QUEUE_LEN);
+    (DatagramTx(tx), DatagramRx(rx))
 }
 
 impl DatagramTx {
     pub fn send(&self, bytes: Vec<u8>) -> bool {
-        if self.inner.closed.load(Ordering::Acquire) {
-            return false;
-        }
-        {
-            let mut q = self.inner.queue.lock().unwrap();
-            if q.len() >= MAX_DATAGRAM_QUEUE_LEN {
-                q.pop_front();
-            }
-            q.push_back(bytes);
-        }
-        self.inner.notify.notify_one();
-        true
+        self.0.force_send(bytes).is_ok()
     }
 
     pub fn is_closed(&self) -> bool {
-        self.inner.closed.load(Ordering::Acquire)
+        self.0.is_closed()
     }
 
     pub fn close(&self) {
-        self.inner.closed.store(true, Ordering::Release);
-        self.inner.notify.notify_one();
+        self.0.close();
     }
 }
 
 impl DatagramRx {
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
-        loop {
-            let notified = self.inner.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(item) = self.inner.queue.lock().unwrap().pop_front() {
-                return Some(item);
-            }
-            if self.inner.closed.load(Ordering::Acquire) {
-                return None;
-            }
-            notified.await;
-        }
-    }
-}
-
-impl Drop for DatagramRx {
-    fn drop(&mut self) {
-        self.inner.closed.store(true, Ordering::Release);
-        self.inner.notify.notify_one();
+        self.0.recv().await.ok()
     }
 }
 
@@ -292,6 +243,7 @@ pub struct SpaceInstance {
     vm: Vm,
     module: Module,
     export_path: Vec<String>,
+    policy: Option<tokio::sync::watch::Sender<Value>>,
     has_datagram: bool,
     retired: CancellationToken,
     call_lock: AsyncMutex<()>,
@@ -305,6 +257,39 @@ impl Drop for SpaceInstance {
     fn drop(&mut self) {
         self.retired.cancel();
         self.vm.terminate("space instance dropped");
+    }
+}
+
+async fn run_policy(
+    host: Module,
+    source: String,
+    namespace: String,
+    mut params: tokio::sync::watch::Receiver<Value>,
+) -> Result<(), maka_js_runtime::plugin::Error> {
+    use std::time::Duration;
+    let vm = Vm::pure(Limits::default())?;
+    let policy = vm.load("space-policy.mjs".into(), source)?;
+    policy.ready().await?;
+    let sample = format!("{namespace}.__makaBinaryTick");
+    let tick = format!("{namespace}.__makaPolicyTick");
+    let mut clock = tokio::time::interval(Duration::from_secs_f64(1.0 / 60.0));
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut action = Vec::new();
+    params.mark_changed();
+    loop {
+        clock.tick().await;
+        if params.has_changed().unwrap_or(false) {
+            let next = params.borrow_and_update().clone();
+            policy
+                .call(
+                    vec![namespace.clone(), "__makaSetPolicyParams".into()],
+                    vec![next],
+                )
+                .await?;
+        }
+        let slice = Duration::from_millis(4);
+        let state = host.call_binary_with_slice(&sample, action, slice).await?;
+        action = policy.call_binary_with_slice(&tick, state, slice).await?;
     }
 }
 
@@ -329,7 +314,7 @@ impl SpaceInstance {
             "spaceId": binding.id.as_str(),
             "config": binding.config,
         });
-        let (export_path, init_result) = match module
+        let (export_path, init_result): (Vec<String>, _) = match module
             .call(
                 vec!["default".into(), "__makaHostCall".into()],
                 vec![json!("init"), init_payload.clone()],
@@ -358,6 +343,26 @@ impl SpaceInstance {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+        let retired = CancellationToken::new();
+        let policy = init_result.get("policyParams").map(|params| {
+            let (tx, rx) = tokio::sync::watch::channel(params.clone());
+            let source = assets.host_source.clone();
+            let namespace = export_path[0].clone();
+            let host = module.clone();
+            let stop = retired.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = stop.cancelled() => {},
+                    result = run_policy(host, source, namespace, rx) => {
+                        if let Err(error) = result {
+                            tracing::warn!(%error, "Space policy disabled");
+                        }
+                    }
+                }
+            });
+            tx
+        });
+
         Ok(Arc::new(Self {
             binding,
             assets,
@@ -365,7 +370,8 @@ impl SpaceInstance {
             module,
             export_path,
             has_datagram,
-            retired: CancellationToken::new(),
+            retired,
+            policy,
             call_lock: AsyncMutex::new(()),
             next_sub_id: AtomicU64::new(1),
             subscribers: Mutex::new(Vec::new()),
@@ -411,10 +417,15 @@ impl SpaceInstance {
         if self.is_retired() {
             return Err("space instance retired".into());
         }
-        self.module
+        let result = self
+            .module
             .call(self.export_path.clone(), vec![json!(op), payload])
             .await
-            .map_err(|e| format!("space host error ({op}): {e}"))
+            .map_err(|e| format!("space host error ({op}): {e}"))?;
+        if let (Some(policy), Some(params)) = (&self.policy, result.get("policyParams")) {
+            policy.send_replace(params.clone());
+        }
+        Ok(result)
     }
 
     async fn host_call(&self, op: &str, payload: Value) -> Result<Value, String> {
@@ -1376,16 +1387,49 @@ fn find_space_binding<'a>(
     Ok(binding)
 }
 
+pub enum NetworkSeat {
+    Guest {
+        membership: String,
+        space: Option<String>,
+    },
+    Delegated {
+        room: String,
+        space: SpaceId,
+    },
+}
+
+enum AgentRoute {
+    Hosted(AgentSeat<HubSeatSession, ScopedSeatLease>),
+    Network(NetworkSeat),
+}
+
 impl Owner {
     async fn resolve_agent_seat(
         &self,
         room_id: &str,
         space_id: Option<&str>,
         caller_session: &str,
-    ) -> Result<AgentSeat<HubSeatSession, ScopedSeatLease>, String> {
+        context: &Context,
+    ) -> Result<AgentRoute, String> {
+        if let Ok(joined) = self.joined_room(room_id, context.scope()).await {
+            return Ok(AgentRoute::Network(NetworkSeat::Guest {
+                membership: joined.id,
+                space: space_id.map(str::to_owned),
+            }));
+        }
         let rooms = self.rooms()?;
         let core = rooms.core(room_id).await.map_err(|e| e.to_string())?;
         let binding = find_space_binding(&core.layout, space_id)?.clone();
+
+        if matches!(
+            binding.authority,
+            maka_room_runtime::AuthorityPlacement::Delegated(_)
+        ) {
+            return Ok(AgentRoute::Network(NetworkSeat::Delegated {
+                room: room_id.to_owned(),
+                space: binding.id,
+            }));
+        }
 
         let expected_actor_id = maka_agent_state::room::core::agent_id(room_id, caller_session);
         let principal = Principal {
@@ -1431,6 +1475,7 @@ impl Owner {
             &mut authority,
         )
         .await
+        .map(AgentRoute::Hosted)
     }
 
     pub(crate) async fn room_space_observe(
@@ -1444,19 +1489,17 @@ impl Owner {
             .agent()
             .map(|exec| exec.session_id.as_str())
             .ok_or("RoomSpaceObserve requires an active Agent session")?;
-        if let Ok(joined) = self.joined_room(&input.room_id, context.scope()).await {
-            let network = self.network()?;
-            let mut out = network
-                .space_observe(&joined.id, input.space_id.as_deref(), caller)
-                .await?;
-            // Preserve the caller's qualified Room URI so Observe -> Act round-trips cleanly.
-            out.room_id = input.room_id;
-            return Ok(out);
-        }
-
-        let mut seat = self
-            .resolve_agent_seat(&input.room_id, input.space_id.as_deref(), caller)
-            .await?;
+        let mut seat = match self
+            .resolve_agent_seat(&input.room_id, input.space_id.as_deref(), caller, context)
+            .await?
+        {
+            AgentRoute::Hosted(seat) => seat,
+            AgentRoute::Network(target) => {
+                let mut out = self.network()?.space_observe(target, caller).await?;
+                out.room_id = input.room_id;
+                return Ok(out);
+            }
+        };
         let obs = match seat.observe().await {
             Ok(obs) => obs,
             Err(err) => {
@@ -1509,25 +1552,26 @@ impl Owner {
             .agent()
             .map(|exec| exec.session_id.as_str())
             .ok_or("RoomSpaceAct requires an active Agent session")?;
-        if let Ok(joined) = self.joined_room(&input.room_id, context.scope()).await {
-            let network = self.network()?;
-            let mut out = network
-                .space_act(
-                    &joined.id,
-                    input.space_id.as_deref(),
-                    caller,
-                    &input.action,
-                    input.params,
-                    input.turn.as_deref(),
-                )
-                .await?;
-            out.room_id = input.room_id;
-            return Ok(out);
-        }
-
-        let mut seat = self
-            .resolve_agent_seat(&input.room_id, input.space_id.as_deref(), caller)
-            .await?;
+        let mut seat = match self
+            .resolve_agent_seat(&input.room_id, input.space_id.as_deref(), caller, context)
+            .await?
+        {
+            AgentRoute::Hosted(seat) => seat,
+            AgentRoute::Network(target) => {
+                let mut out = self
+                    .network()?
+                    .space_act(
+                        target,
+                        caller,
+                        &input.action,
+                        input.params,
+                        input.turn.as_deref(),
+                    )
+                    .await?;
+                out.room_id = input.room_id;
+                return Ok(out);
+            }
+        };
         let outcome = match seat
             .act(
                 SeatAction {
@@ -1606,72 +1650,95 @@ impl Owner {
         input: RoomSpaceConnectInput,
         context: Context,
     ) -> Result<(), String> {
-        if let Ok(joined) = self.joined_room(&input.room_id, context.scope()).await {
-            let network = self.network()?;
-            let mut remote = network.space_connect(&joined.id, &input.space_id).await?;
-            let token = self.room_spaces.insert_bridge(remote.tx.clone());
-            let emit_result = context
-                .emit(
-                    serde_json::to_value(RoomSpaceConnectFrame::Connected {
-                        token: token.clone(),
-                        room_id: input.room_id.clone(),
-                        space_id: input.space_id.clone(),
-                        ui_source: remote.ui_source,
-                        content_hash: remote.content_hash,
-                        capabilities: remote.capabilities,
-                        is_guest: true,
-                    })
-                    .map_err(|e| e.to_string())?,
-                )
-                .await;
-            if emit_result.is_err() {
+        let joined = self.joined_room(&input.room_id, context.scope()).await.ok();
+        let local = if joined.is_none() {
+            let rooms = self.rooms()?;
+            let core = rooms
+                .active_core(&input.room_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let binding = find_space_binding(&core.layout, Some(&input.space_id))?.clone();
+            Some((rooms, binding))
+        } else {
+            None
+        };
+        let (rooms, binding) = match local {
+            Some((rooms, binding))
+                if binding.authority == maka_room_runtime::AuthorityPlacement::Home =>
+            {
+                (rooms, binding)
+            }
+            _ => {
+                let network = self.network()?;
+                let is_guest = joined.is_some();
+                let mut remote = match joined {
+                    Some(joined) => network.space_connect(&joined.id, &input.space_id).await?,
+                    None => {
+                        network
+                            .delegated_space_connect(&input.room_id, &input.space_id)
+                            .await?
+                    }
+                };
+                let token = self.room_spaces.insert_bridge(remote.tx.clone());
+                let emit_result = context
+                    .emit(
+                        serde_json::to_value(RoomSpaceConnectFrame::Connected {
+                            token: token.clone(),
+                            room_id: input.room_id.clone(),
+                            space_id: input.space_id.clone(),
+                            ui_source: remote.ui_source,
+                            content_hash: remote.content_hash,
+                            capabilities: remote.capabilities,
+                            is_guest,
+                        })
+                        .map_err(|e| e.to_string())?,
+                    )
+                    .await;
+                if emit_result.is_err() {
+                    self.room_spaces.remove_bridge(&token);
+                    return Ok(());
+                }
+                let mut datagram_open = remote.datagram_rx.is_some();
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = context.scope().cancellation.cancelled() => break,
+                        msg = remote.reliable_rx.recv() => match msg {
+                            Some(payload) => {
+                                if context.emit(serde_json::to_value(RoomSpaceConnectFrame::Message { payload }).unwrap()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        },
+                        bin = async {
+                            match remote.datagram_rx.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => None,
+                            }
+                        }, if datagram_open => match bin {
+                            Some(bytes) => {
+                                let data = BASE64.encode(bytes);
+                                if context.emit(serde_json::to_value(RoomSpaceConnectFrame::Binary { data }).unwrap()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => {
+                                datagram_open = false;
+                            }
+                        },
+                    }
+                }
                 self.room_spaces.remove_bridge(&token);
+                let _ = context
+                    .emit(
+                        serde_json::to_value(RoomSpaceConnectFrame::Closed { reason: None })
+                            .unwrap(),
+                    )
+                    .await;
                 return Ok(());
             }
-            let mut datagram_open = remote.datagram_rx.is_some();
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = context.scope().cancellation.cancelled() => break,
-                    msg = remote.reliable_rx.recv() => match msg {
-                        Some(payload) => {
-                            if context.emit(serde_json::to_value(RoomSpaceConnectFrame::Message { payload }).unwrap()).await.is_err() {
-                                break;
-                            }
-                        }
-                        None => break,
-                    },
-                    bin = async {
-                        match remote.datagram_rx.as_mut() {
-                            Some(rx) => rx.recv().await,
-                            None => None,
-                        }
-                    }, if datagram_open => match bin {
-                        Some(bytes) => {
-                            let data = BASE64.encode(bytes);
-                            if context.emit(serde_json::to_value(RoomSpaceConnectFrame::Binary { data }).unwrap()).await.is_err() {
-                                break;
-                            }
-                        }
-                        None => {
-                            datagram_open = false;
-                        }
-                    },
-                }
-            }
-            self.room_spaces.remove_bridge(&token);
-            let _ = context
-                .emit(serde_json::to_value(RoomSpaceConnectFrame::Closed { reason: None }).unwrap())
-                .await;
-            return Ok(());
-        }
-
-        let rooms = self.rooms()?;
-        let core = rooms
-            .active_core(&input.room_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        let binding = find_space_binding(&core.layout, Some(&input.space_id))?.clone();
+        };
         let instance = self
             .room_spaces
             .ensure_instance_monitored(&input.room_id, &binding, Some(rooms))
@@ -1813,5 +1880,74 @@ impl Owner {
                 Ok(RoomSpaceSendOutput { ok: true })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn policy_uses_commander_updates_and_runaway_leaves_host_responsive() {
+        let binding = serde_json::from_value(json!({
+            "id":"arena", "package":"test.game", "entry":"main", "config":{}, "authority":"home"
+        }))
+        .unwrap();
+        let assets = ResolvedSpaceAssets {
+            summary: serde_json::from_value(json!({"id":"arena","displayName":"Arena"})).unwrap(),
+            ui_bytes: vec![],
+            ui_sha256: [0; 32],
+            host_source: r#"
+                let target = 1, position = 0, samples = 0;
+                export default {
+                    __makaHostCall(op, input) {
+                        if (op === "init") return {policyParams:{target}};
+                        if (op === "observe") return {target, position, samples};
+                        if (op === "act") {
+                            target = input.params.target;
+                            return {reply:{ok:true}, policyParams:{target}};
+                        }
+                    },
+                    __makaBinaryTick(action) {
+                        samples++;
+                        if (action.length) position = action[0];
+                        return new Uint8Array([position]);
+                    },
+                    __makaSetPolicyParams(params) { target = params.target; return null; },
+                    __makaPolicyTick(state) {
+                        if (target === 99) while (true) {}
+                        return new Uint8Array([target + 1]);
+                    }
+                };
+            "#
+            .into(),
+        };
+        let host = SpaceInstance::start("room", binding, assets).await.unwrap();
+        let seat = SpaceSeatDescriptor {
+            seat_id: "bot".into(),
+            actor_id: "bot".into(),
+            member_id: "home".into(),
+            display_name: "Commander".into(),
+            kind: "agent".into(),
+        };
+        let command =
+            |target| host.act_raw(&seat, None, "aim".into(), json!({"target":target}), None);
+        let observe = || async { host.observe_raw("bot").await.unwrap().unwrap() };
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            for target in [1, 6] {
+                assert_eq!(command(target).await.unwrap()["ok"], true);
+                while observe().await["position"] != target + 1 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            assert_eq!(command(99).await.unwrap()["ok"], true);
+            host.policy.as_ref().unwrap().closed().await;
+            assert_eq!(command(4).await.unwrap()["ok"], true);
+            let snapshot = observe().await;
+            assert_eq!(snapshot["target"], 4);
+            assert_eq!(snapshot["position"], 7);
+        })
+        .await
+        .unwrap();
     }
 }

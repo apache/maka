@@ -39,6 +39,7 @@ use maka_remote_pairing::{
 use rustls::pki_types::ServerName;
 use std::{
     collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -194,12 +195,30 @@ pub(crate) fn validate_bearer(token: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct PeerEndpoint {
     pub(crate) endpoint: Endpoint,
     pub(crate) local_key: DevicePublicKey,
+    delegated: Arc<Mutex<Vec<Weak<DelegatedEndpoint>>>>,
+    relay_only: bool,
     routes: BTreeMap<RelayUrl, RelayEndpoint>,
     relay_map: RelayMap,
     min_grant_exp_unix_secs: Option<u64>,
+}
+
+struct DelegatedEndpoint {
+    routes: RoomRoutes,
+    bound: tokio::sync::OnceCell<PeerEndpoint>,
+}
+
+impl Drop for DelegatedEndpoint {
+    fn drop(&mut self) {
+        if let Some(endpoint) = self.bound.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move { endpoint.close().await });
+        }
+    }
 }
 
 impl PeerEndpoint {
@@ -301,6 +320,8 @@ impl PeerEndpoint {
         let min_grant_exp_unix_secs = relays.iter().filter_map(Relay::grant_exp_unix_secs).min();
         Ok(Self {
             endpoint: builder.bind().await?,
+            delegated: Default::default(),
+            relay_only,
             local_key: identity.public_key(),
             routes,
             relay_map: map,
@@ -339,6 +360,57 @@ impl PeerEndpoint {
             cursor = current.source();
         }
         false
+    }
+
+    pub(crate) async fn connect_delegated(
+        &self,
+        peer: &str,
+        routes: &RoomRoutes,
+        alpn: &[u8],
+    ) -> Result<Connection> {
+        if (!self.relay_only || !routes.relays.is_empty())
+            && routes
+                .relays
+                .iter()
+                .all(|route| self.has_route(&route.endpoint))
+        {
+            return self.connect_routes_alpn(peer, routes, alpn).await;
+        }
+        // iroh relays deactivate the previous client when the same EndpointId registers twice.
+        let temporary = {
+            let mut endpoints = self.delegated.lock().unwrap();
+            endpoints.retain(|endpoint| endpoint.strong_count() != 0);
+            endpoints
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|endpoint| {
+                    endpoint.routes.relays == routes.relays
+                        && endpoint.routes.direct_addrs.is_empty() == routes.direct_addrs.is_empty()
+                })
+                .unwrap_or_else(|| {
+                    let endpoint = Arc::new(DelegatedEndpoint {
+                        routes: routes.clone(),
+                        bound: tokio::sync::OnceCell::new(),
+                    });
+                    endpoints.push(Arc::downgrade(&endpoint));
+                    endpoint
+                })
+        };
+        let endpoint = temporary
+            .bound
+            .get_or_try_init(|| async {
+                let identity =
+                    DeviceIdentity::from_secret(self.endpoint.secret_key().to_bytes().into());
+                Self::bind_room(&identity, routes).await
+            })
+            .await?;
+        let connection = endpoint.connect_routes_alpn(peer, routes, alpn).await?;
+        let closed = connection.weak_handle().closed();
+        tokio::spawn(async move {
+            closed.await;
+            drop(temporary);
+        });
+        Ok(connection)
     }
 
     pub async fn connect_routes_alpn(
@@ -1063,7 +1135,7 @@ pub(crate) fn export_sas(
 #[cfg(feature = "host")]
 use maka_host_runtime::application::host::{Channel, Client, OpenChannel, PeerPairingReceipt};
 #[cfg(feature = "host")]
-use std::{io, sync::Arc};
+use std::io;
 
 #[cfg(feature = "host")]
 impl PeerConnection {
