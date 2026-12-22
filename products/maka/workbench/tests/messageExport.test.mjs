@@ -201,6 +201,82 @@ test('formatMessagesAsMarkdown and formatMessagesAsPlainText handle single and m
   assert.equal(formatMessagesAsPlainText([]), '');
 });
 
+test('exports preserve operators and identifiers alongside strong emphasis', () => {
+  const text = 'x ** 2 + y ** 2 = **r²** and 文件__name__2 = __key__';
+  const messages = [exportMessageFromHistoryRow({ key: 'row-1', role: 'assistant', text })];
+  assert.equal(markdownToPlainText(text), 'x ** 2 + y ** 2 = r² and 文件__name__2 = key');
+  const html = buildMessageExportHtml(messages).replaceAll('&#42;', '*').replaceAll('&#95;', '_');
+  assert.ok(
+    html.includes('x ** 2 + y ** 2 = <strong>r²</strong> and 文件__name__2 = <strong>key</strong>'),
+  );
+});
+
+test('plain text preserves adjacent bold text and avoids duplicating a link URL', () => {
+  const url = 'https://example.org/file__name__id';
+  assert.equal(markdownToPlainText('__Work__[bench](local.md)'), 'Workbench');
+  assert.equal(markdownToPlainText(`[${url}](${url})`), url);
+  assert.equal(
+    markdownToPlainText('[https://example.org/a\\_b](https://example.org/a\\_b)'),
+    'https://example.org/a_b',
+  );
+});
+
+test('plain text closes bold text before a link or image label', () => {
+  const url = 'https://example.org/api';
+  assert.equal(markdownToPlainText(`**Related (**[API](${url}))`), `Related (API (${url}))`);
+  assert.equal(markdownToPlainText('__See (__![logo](logo.png))'), 'See (logo)');
+  assert.equal(
+    markdownToPlainText('__Open app_config (__![icon](img.png))'),
+    'Open app_config (icon)',
+  );
+  assert.equal(
+    markdownToPlainText(`关联：**参考 [v2](manual) (**[API](${url}))`),
+    `关联：参考 v2 (API (${url}))`,
+  );
+  assert.equal(markdownToPlainText('**[**API**](api.md) and **CLI****'), 'API and CLI');
+});
+
+test('strong markers around links keep literal labels, paths and URL characters', () => {
+  const url = 'https://example.org/__docs';
+  assert.equal(
+    markdownToPlainText(`[__](${url}) and (__[guide](local.md)__)`),
+    `__ (${url}) and (guide)`,
+  );
+  assert.equal(markdownToPlainText('Check **/*.md (**[docs](local.md)**)'), 'Check **/*.md (docs)');
+  assert.equal(markdownToPlainText('Read (**[**API**](local.md)**)'), 'Read (API)');
+});
+
+test('strong markers in a link label cannot consume the destination', () => {
+  const url = 'https://example.org/__docs';
+  const text = `See [__dirname and file__name: __important__](${url}).`;
+  assert.equal(markdownToPlainText(text), `See __dirname and file__name: important (${url}).`);
+  const messages = [exportMessageFromHistoryRow({ key: 'row-1', role: 'assistant', text })];
+  const html = buildMessageExportHtml(messages).replaceAll('&#95;', '_');
+  assert.ok(
+    html.includes(`<a href="${url}">__dirname and file__name: <strong>important</strong></a>`),
+  );
+});
+
+test('plain text keeps formatting characters in exported link and image URLs', () => {
+  const url = 'https://example.org/file__name/**/a_b_c/~~old~~';
+  assert.equal(markdownToPlainText(`[**docs**](${url})`), `docs (${url})`);
+  assert.equal(markdownToPlainText(`[${url}](${url})`), url);
+  assert.equal(markdownToPlainText(`![](${url})`), url);
+});
+
+test('unmatched markers leave later bold words intact without losing paired markers', () => {
+  assert.equal(
+    markdownToPlainText('Check x ** 2 and **/*.md in **docs**'),
+    'Check x ** 2 and **/*.md in docs',
+  );
+  assert.equal(markdownToPlainText('__Review the __API__ docs__'), 'Review the API docs');
+  assert.equal(markdownToPlainText('Type **(**, then **x**.'), 'Type (, then x.');
+  assert.equal(
+    markdownToPlainText('Use (__dirname and __filename) in __Node__'),
+    'Use (__dirname and __filename) in Node',
+  );
+});
+
 test('exports preserve spaced asterisks alongside emphasis', () => {
   const text = 'Volume: 2 * 3 * 4 = *24*';
   const messages = [exportMessageFromHistoryRow({ key: 'row-1', role: 'assistant', text })];

@@ -19,6 +19,8 @@
 
 import {
   ASTERISK_EMPHASIS_RE,
+  LITERAL_STRONG_MARKER_RE,
+  protectStrongOpeners,
   escHtml,
   renderMarkdownToHtml,
 } from '../../../../plugins/shared/markdownHtml.ts';
@@ -279,13 +281,16 @@ function stripInlineMarkdown(raw: string): string {
     stashed.push(value);
     return `${open}${idx}${close}`;
   };
+  // A link can repeat its destination as its label. Equal escapes need equal placeholders.
+  const literals: Record<string, string> = {};
+  const literal = (value: string) => (literals[value] ??= stash(value));
 
   let text = '';
   let i = 0;
   while (i < raw.length) {
     const ch = raw[i]!;
     if (ch === '\\' && i + 1 < raw.length && ESCAPABLE_MARKDOWN_CHAR.test(raw[i + 1]!)) {
-      text += stash(raw[i + 1]!);
+      text += literal(raw[i + 1]!);
       i += 2;
       continue;
     }
@@ -326,20 +331,39 @@ function stripInlineMarkdown(raw: string): string {
     i += 1;
   }
 
+  text = text.replace(LITERAL_STRONG_MARKER_RE, literal);
+  text = text.replace(/(?<=\[)(?:\*\*|__)(?=\]\()/g, literal);
+  // In **Related (**[API](docs)), dropping the brackets turns a closer into an opener.
+  // Keep links opaque while pairing these markers so a URL like /__docs cannot open a pair.
+  if (/\p{Ps}(?:\*\*|__)(?=!?\[)/u.test(text)) {
+    const links: string[] = [];
+    const token = '[' + open + ']';
+    text = text.replace(/!?\[[^\]]*\]\([^)]+\)/g, (link) => {
+      links.push(link);
+      return token;
+    });
+    text = text.replace(
+      /(?<=^|[\s\p{P}])(?<![*_])(\*\*|__)(?!\s|\/\*)((?:(?!\1).)*\p{Ps})\1(?=\[)/gu,
+      '$2',
+    );
+    let next = 0;
+    text = text.replaceAll(token, () => links[next++]!);
+  }
+  const literalUrl = (url: string) => url.replace(/[*_~]+/g, literal);
   text = text.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m, alt: string, url: string) => {
     const cleanAlt = alt.trim();
     if (cleanAlt) return cleanAlt;
     const cleanUrl = url.trim();
-    return /^https?:\/\//i.test(cleanUrl) ? cleanUrl : '';
+    return /^https?:\/\//i.test(cleanUrl) ? literalUrl(cleanUrl) : '';
   });
   text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label: string, url: string) => {
     const cleanLabel = label.trim();
     const cleanUrl = url.trim();
-    if (/^https?:\/\//i.test(cleanUrl) && cleanUrl !== cleanLabel) {
-      return `${cleanLabel} (${cleanUrl})`;
-    }
-    return cleanLabel;
+    if (!/^https?:\/\//i.test(cleanUrl)) return cleanLabel;
+    const destination = literalUrl(cleanUrl);
+    return cleanUrl === cleanLabel ? destination : `${cleanLabel} (${destination})`;
   });
+  text = protectStrongOpeners(text, literal);
   text = text.replace(/\*\*\*(.+?)\*\*\*/g, '$1');
   text = text.replace(/\*\*(.+?)\*\*/g, '$1');
   text = text.replace(/__(.+?)__/g, '$1');
