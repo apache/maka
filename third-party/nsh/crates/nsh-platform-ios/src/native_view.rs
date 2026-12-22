@@ -1364,6 +1364,10 @@ impl NshView {
         self.ivars().props.borrow().selectable_view
     }
 
+    pub(crate) fn detect_selection_data(&self) -> bool {
+        self.ivars().props.borrow().detect_selection_data
+    }
+
     /// The app's items of the view's selection menu (`selectionMenu`).
     pub(crate) fn selection_menu(&self) -> std::sync::Arc<[nsh_core::desktop::MenuItem]> {
         self.ivars().props.borrow().selection_menu.clone()

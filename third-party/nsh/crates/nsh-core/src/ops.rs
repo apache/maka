@@ -4546,6 +4546,9 @@ pub enum Prop {
     /// inputs keep their keys. Omitting it restores `"none"`.
     #[prop(js = "captureKeys", reset = Prop::KeyCapture(crate::KeyCapture::None))]
     KeyCapture(crate::KeyCapture),
+    /// Expand long presses in a selectable view to detected phone numbers, email addresses, dates and addresses.
+    #[prop(ios = "detectSelectionData")]
+    DetectSelectionData(bool),
     /// `selectable` of a view: the texts in it share one selection, as a
     /// browser page's do ([`crate::selection`]); texts with
     /// `selectable={false}` stay out of it, a selectable view inside

@@ -808,6 +808,7 @@ export function MessageRow({
                               const plain = (
                                 <View
                                   ref={(node) => selection.bindArea('plain', node)}
+                                  ios={{ detectSelectionData: true }}
                                   selectable
                                   onSelectionChange={(event) =>
                                     selection.set(event.text, 'plain', {

@@ -283,6 +283,7 @@ export function RoomMessageRow(props: {
     bodyMenu(
       <View
         ref={(node) => selection.bindArea('body', node)}
+        ios={{ detectSelectionData: true }}
         selectable
         onSelectionChange={(event) => selection.set(event.text, 'body')}
       >
