@@ -23,6 +23,21 @@ import {
   type GlobalSpaceBridge,
   type SpaceSeat,
 } from '@maka-agent/plugin-sdk';
+import {
+  type AudioTrack,
+  type VideoTrack,
+  createSpaceClient as createRtcClient,
+} from '@maka-agent/plugin-sdk/rtc';
+
+export async function publish(bridge: GlobalSpaceBridge) {
+  const { media } = createRtcClient(bridge);
+  const [microphone] = await media.listMicrophones();
+  const audio: AudioTrack = await media.publishTrack('audio', microphone?.id);
+  const video: VideoTrack = await media.publishTrack('video');
+  // @ts-expect-error Microphone IDs only apply to audio tracks.
+  await media.publishTrack('video', microphone.id);
+  return { audio, video };
+}
 
 interface CounterState {
   count: number;

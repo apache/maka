@@ -216,11 +216,15 @@ impl PluginSurfaceHost {
                 ready_control.dispatch_event(ready_id, EventKind::Ready, EventPayload::None);
             });
             let env = child_environment(parent.environment.get(), self.size);
+            let mut registry = nsh_base::registry();
+            if let Some(media) = &props.media {
+                registry.gpu_renderer_source(nsh_core::gpu::MEDIA_SURFACE, media.clone());
+            }
             match nsh_engine::plugin_surface::prepare_plugin_surface(
                 props,
                 self.size,
                 env,
-                vec![nsh_base::registry()],
+                vec![registry],
                 bridge,
                 Some(on_ready),
             ) {

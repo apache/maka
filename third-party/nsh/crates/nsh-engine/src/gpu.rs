@@ -1431,6 +1431,63 @@ mod tests {
     }
 
     #[test]
+    fn media_surface_fits_mirrors_and_clears_when_the_track_changes() {
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        let source = nsh_gpu::renderer_source(|| {
+            nsh_gpu::media_renderer(|track, _| {
+                let row = match track {
+                    "left" => [RED, RED, BLUE, BLUE],
+                    "right" => [BLUE, BLUE, RED, RED],
+                    _ => unreachable!(),
+                };
+                move || {
+                    Some(nsh_gpu::MediaFrame::new(
+                        4,
+                        2,
+                        1,
+                        row.as_flattened().repeat(2),
+                    ))
+                }
+            })
+        });
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        views.set(1, Some(source));
+        views.set_props(1, &[("trackId".into(), Some("left".into()))]);
+        views.set_size(1, size(px(4.0), px(4.0)), 1.0);
+        if !wait_for_frame(&mut views) {
+            return;
+        }
+        let pixel = |views: &GpuViews, x: usize, y: usize| {
+            views
+                .with_frame(1, |f| {
+                    let offset = y * f.stride as usize + x * 4;
+                    <[u8; 4]>::try_from(&f.pixels[offset..offset + 4]).unwrap()
+                })
+                .unwrap()
+        };
+        assert_eq!(pixel(&views, 0, 0), [0; 4]);
+        assert_eq!(pixel(&views, 0, 1), RED);
+        assert_eq!(pixel(&views, 3, 1), BLUE);
+        views.set_props(
+            1,
+            &[
+                ("fit".into(), Some("cover".into())),
+                ("mirror".into(), Some(true.into())),
+            ],
+        );
+        assert!(wait_for_frame(&mut views));
+        assert_eq!(pixel(&views, 0, 0), BLUE);
+        assert_eq!(pixel(&views, 3, 3), RED);
+        views.set_props(1, &[("trackId".into(), Some("right".into()))]);
+        assert!(wait_for_frame(&mut views));
+        assert_eq!(pixel(&views, 0, 0), RED);
+        views.set_props(1, &[("trackId".into(), None)]);
+        assert!(wait_for_frame(&mut views));
+        assert_eq!(pixel(&views, 0, 0), [0; 4]);
+    }
+
+    #[test]
     fn a_view_renders_its_props_on_the_render_thread() {
         let mut views = GpuViews::new(PixelFormat::Rgba);
         let (source, frames) = fill();

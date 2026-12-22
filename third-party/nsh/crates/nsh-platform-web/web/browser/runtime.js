@@ -371,6 +371,7 @@ export function createBrowserHost(player) {
         namespaces.set("nsh/android", { ...mobile, isAvailable: false });
         namespaces.set("nsh/ios", { ...mobile, isAvailable: false });
         namespaces.set("nsh", nsh);
+        namespaces.set("nsh/rtc", { MediaSurface: nsh.MediaSurface });
         namespaces.set("nsh/web", page.exports);
         namespaces.set("nsh:rt", dom.rt);
         // Development bundles import it for `__nsh_hot`, the global their

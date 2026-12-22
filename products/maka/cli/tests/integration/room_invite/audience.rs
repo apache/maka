@@ -29,10 +29,16 @@ use maka_event_log::connection::Query;
 use maka_remote_pairing::DeviceIdentity;
 use maka_remote_transport::{
     PeerEndpoint, Result,
-    mux::{AUDIENCE_ALPN, AudienceFrame, AudienceJoin, AudienceStream, Bytes, RoomMux},
+    mux::{
+        AUDIENCE_ALPN, AudienceFrame, AudienceJoin, AudienceStream, Bytes, RoomMux,
+        write_media_input,
+    },
     room_recv_limited, room_send,
 };
-use maka_room_runtime::{Direction, RoomLayout, RoutePlan, SpaceId};
+use maka_room_media::{
+    MediaFrame, MediaInput, MediaKind, MediaPacket, MediaTrackId, MediaUpdate, Track,
+};
+use maka_room_runtime::{Direction, LaneSpec, MemberId, OpenLane, RoomLayout, RoutePlan, SpaceId};
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Instant,
@@ -235,14 +241,11 @@ async fn receive(mut viewer: AudienceStream) -> Result<(AudienceStream, Vec<Inst
     ))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn edge_fanout_one_home_to_100_read_only_viewers() -> Result<()> {
-    timeout(Duration::from_secs(60), scenario()).await?
-}
-
-async fn scenario() -> Result<()> {
-    let sandbox = Sandbox::new().await?;
-    let (host, store) = machine(&sandbox).await;
+async fn arena(
+    host: &Arc<Host>,
+    store: &Arc<RootStore>,
+    capabilities: [&str; 2],
+) -> Result<(RoomHome, Arc<RoomSpaceHub>, RoomStore, RoomLayout)> {
     let owner = RunOwner {
         deployment: host.source().deployment,
         namespace: serde_json::from_value(json!([Uuid::new_v4()]))?,
@@ -254,7 +257,7 @@ async fn scenario() -> Result<()> {
         "id": "test.arena", "displayName": "Arena", "version":"0.1.0",
         "roomSpaces": [{
             "id":"match", "displayName":"Match", "hostEntry":"host.js", "uiEntry":"ui.js",
-            "capabilities":["reliable","datagram"]
+            "capabilities":capabilities
         }]
     });
     let js = br#"export default {__makaHostCall(op) {
@@ -281,6 +284,44 @@ async fn scenario() -> Result<()> {
         .await?;
     data.write(rooms.create_with_layout("arena".into(), layout.clone()))
         .await?;
+    Ok((home, hub, rooms, layout))
+}
+
+fn serve_edge(
+    home: &DeviceIdentity,
+    edge: &DeviceIdentity,
+    endpoint: PeerEndpoint,
+) -> (tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+    let fanout = Arc::new(EdgeFanoutHub::new(home.public_key(), edge.public_key()));
+    let publishers = Arc::new(AtomicUsize::new(0));
+    let seen = publishers.clone();
+    let listener = tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        while let Some(incoming) = endpoint.accept().await {
+            let fanout = fanout.clone();
+            let seen = seen.clone();
+            tasks.spawn(async move {
+                let connection = incoming.await?;
+                if connection.alpn() == EDGE_ALPNS[0] {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+                fanout.serve(connection).await
+            });
+        }
+    });
+    (listener, publishers)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn edge_fanout_one_home_to_100_read_only_viewers() -> Result<()> {
+    timeout(Duration::from_secs(60), scenario()).await?
+}
+
+async fn scenario() -> Result<()> {
+    let sandbox = Sandbox::new().await?;
+    let (host, store) = machine(&sandbox).await;
+    let (home, hub, rooms, layout) = arena(&host, &store, ["reliable", "datagram"]).await?;
+    let data = store.data_writer()?;
     let edge = DeviceIdentity::generate()?;
     let endpoint = PeerEndpoint::bind_direct(&edge, EDGE_ALPNS.map(<[u8]>::to_vec).into()).await?;
     let addr = endpoint.addr();
@@ -326,26 +367,7 @@ async fn scenario() -> Result<()> {
             }
         );
     }
-    let fanout = Arc::new(EdgeFanoutHub::new(
-        host.device_identity().public_key(),
-        edge.public_key(),
-    ));
-    let publishers = Arc::new(AtomicUsize::new(0));
-    let seen = publishers.clone();
-    let listener = tokio::spawn(async move {
-        let mut tasks = tokio::task::JoinSet::new();
-        while let Some(incoming) = endpoint.accept().await {
-            let fanout = fanout.clone();
-            let seen = seen.clone();
-            tasks.spawn(async move {
-                let connection = incoming.await?;
-                if connection.alpn() == EDGE_ALPNS[0] {
-                    seen.fetch_add(1, Ordering::SeqCst);
-                }
-                fanout.serve(connection).await
-            });
-        }
-    });
+    let (listener, publishers) = serve_edge(host.device_identity(), &edge, endpoint);
     let mut feed = publish().await?;
     let instance = hub.ensure_instance("arena", &layout.spaces[0]).await?;
     assert!(publish().await.is_err());
@@ -465,6 +487,222 @@ async fn scenario() -> Result<()> {
     timeout(Duration::from_secs(2), after.closed()).await?;
     drop(endpoints);
     listener.abort();
+    host.shutdown().await?;
+    Ok(())
+}
+
+async fn reject_audience_media(route: RoutePlan, packet: MediaPacket) -> Result<()> {
+    let RoutePlan::EdgeFanout {
+        routes,
+        peer_id,
+        grant_token,
+        ..
+    } = route
+    else {
+        panic!("expected edge route")
+    };
+    let probe = PeerEndpoint::bind_room(&DeviceIdentity::generate()?, &routes).await?;
+    let conn = probe
+        .connect_routes_alpn(peer_id.as_str(), &routes, AUDIENCE_ALPN.as_bytes())
+        .await?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+    room_send(
+        &mut send,
+        &AudienceJoin {
+            grant_token,
+            direction: Direction::FromHome,
+        },
+    )
+    .await?;
+    assert!(room_recv_limited::<_, bool>(&mut recv, 5).await?);
+    let mut stream = conn.open_uni().await?;
+    write_media_input(&mut stream, MediaInput::Packet(packet)).await?;
+    let reason = timeout(Duration::from_secs(2), conn.closed())
+        .await
+        .expect("edge did not close on audience media");
+    let ConnectionError::ApplicationClosed(close) = reason else {
+        panic!("unexpected close on audience media: {reason:?}");
+    };
+    assert_eq!(close.error_code.into_inner(), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn media_from_two_guests_to_20_viewers() -> Result<()> {
+    timeout(Duration::from_secs(60), media_scenario()).await?
+}
+
+async fn media_scenario() -> Result<()> {
+    let sandbox = Sandbox::new().await?;
+    let (host, store) = machine(&sandbox).await;
+    let (home, hub, _, layout) = arena(&host, &store, ["reliable", "media"]).await?;
+    let stop = CancellationToken::new();
+    let (routes, serving) = home.bind_direct(stop.clone()).await?;
+    let expires = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64 + 120_000;
+    let uri = home
+        .issue("arena", "Home", RoomMode::Collaborate, routes, 2, expires)
+        .await?;
+    let join = async |sandbox: &Sandbox, name: &str| -> Result<_> {
+        let (guest_host, store) = machine(sandbox).await;
+        let guest = GuestRooms::new(store.data_writer()?, sandbox.root.clone());
+        guest.set_host(&guest_host);
+        let owner = guest.join(&uri, name, None).await?;
+        let lane = guest
+            .plugins(&owner)
+            .await?
+            .media(OpenLane {
+                room: "arena".into(),
+                member: MemberId::new(&owner)?,
+                space: SpaceId::new("match")?,
+                spec: LaneSpec::Media,
+            })
+            .await?;
+        let track = |kind| Track {
+            track_id: MediaTrackId::new(),
+            owner: owner.clone(),
+            kind,
+            muted: false,
+        };
+        Ok((
+            guest_host,
+            guest,
+            lane,
+            [track(MediaKind::Audio), track(MediaKind::Video)],
+        ))
+    };
+    let a = Sandbox::new().await?;
+    let b = Sandbox::new().await?;
+    let ((alice, _a, mut first, a_tracks), (bob, _b, mut second, b_tracks)) =
+        tokio::try_join!(join(&a, "Alice"), join(&b, "Bob"),)?;
+    assert_ne!(a_tracks[0].owner, b_tracks[0].owner);
+
+    let edge = DeviceIdentity::generate()?;
+    let endpoint = PeerEndpoint::bind_direct(&edge, EDGE_ALPNS.map(<[u8]>::to_vec).into()).await?;
+    let routes = RoomRoutes::from_endpoints(vec![], endpoint.addr().ip_addrs().copied().collect());
+    let (listener, publishers) = serve_edge(host.device_identity(), &edge, endpoint);
+    let mut feed = home
+        .publish_edge(
+            "arena",
+            SpaceId::new("match")?,
+            edge.public_key(),
+            routes.clone(),
+        )
+        .await?;
+    let route = feed.audience_route()?;
+    let mut viewers = try_join_all((0..20).map(|_| async {
+        let endpoint = PeerEndpoint::bind_room(&DeviceIdentity::generate()?, &routes).await?;
+        let viewer = RoomMux::audience_join(&endpoint, route.clone()).await?;
+        Result::Ok((endpoint, viewer))
+    }))
+    .await?;
+    let instance = hub.ensure_instance("arena", &layout.spaces[0]).await?;
+    expect_count(&instance, Some(20)).await;
+    assert_eq!(publishers.load(Ordering::SeqCst), 1);
+
+    let publish = |track: &Track| MediaInput::Publish {
+        track_id: track.track_id,
+        kind: track.kind,
+    };
+    for i in 0..2 {
+        tokio::try_join!(
+            first.send(publish(&a_tracks[i])),
+            second.send(publish(&b_tracks[i]))
+        )?;
+    }
+    let mut tracks = [a_tracks.clone(), b_tracks.clone()].concat();
+    tracks.sort_by_key(|t| t.track_id);
+    try_join_all(viewers.iter_mut().map(async |(_, viewer)| {
+        loop {
+            let AudienceFrame::Media(MediaUpdate::Tracks(mut current)) = viewer.recv().await?
+            else {
+                panic!("expected media tracks")
+            };
+            if current.len() < 4 {
+                assert!(current.iter().all(|t| tracks.contains(t)));
+                continue;
+            }
+            current.sort_by_key(|t| t.track_id);
+            assert_eq!(current, tracks);
+            return Result::Ok(());
+        }
+    }))
+    .await?;
+
+    let packets = |tracks: &[Track; 2], value: u8| {
+        [
+            MediaPacket::new(
+                tracks[0].track_id,
+                7,
+                140_000,
+                MediaFrame::Pcm(Bytes::from([value, 0xa5].repeat(320))),
+            ),
+            MediaPacket::new(
+                tracks[1].track_id,
+                9,
+                300_000,
+                MediaFrame::Rgba {
+                    width: 160,
+                    height: 120,
+                    rgba: Bytes::from([value, 0x34, 0x56, 0xff].repeat(160 * 120)),
+                },
+            ),
+        ]
+    };
+    let a_packets = packets(&a_tracks, 0x5a);
+    let b_packets = packets(&b_tracks, 0x12);
+    for i in 0..2 {
+        tokio::try_join!(
+            first.send(MediaInput::Packet(a_packets[i].clone())),
+            second.send(MediaInput::Packet(b_packets[i].clone()))
+        )?;
+    }
+    try_join_all(viewers.iter_mut().map(async |(_, viewer)| {
+        let mut expected = [a_packets.clone(), b_packets.clone()].concat();
+        while !expected.is_empty() {
+            let AudienceFrame::Media(MediaUpdate::Packet(packet)) = viewer.recv().await? else {
+                panic!("expected media packet")
+            };
+            let index = expected
+                .iter()
+                .position(|p| p.header.track_id == packet.header.track_id)
+                .expect("duplicate or unknown track");
+            assert_eq!(packet, expected.swap_remove(index));
+        }
+        Result::Ok(())
+    }))
+    .await?;
+
+    for ended in &b_tracks {
+        second
+            .send(MediaInput::Unpublish {
+                track_id: ended.track_id,
+            })
+            .await?;
+        tracks.retain(|track| track.track_id != ended.track_id);
+        timeout(
+            Duration::from_secs(2),
+            try_join_all(viewers.iter_mut().map(async |(_, viewer)| {
+                let AudienceFrame::Media(MediaUpdate::Tracks(mut current)) = viewer.recv().await?
+                else {
+                    panic!("expected end of track")
+                };
+                current.sort_by_key(|track| track.track_id);
+                assert_eq!(current, tracks);
+                Result::Ok(())
+            })),
+        )
+        .await
+        .expect("unpublish did not reach all viewers")?;
+    }
+    reject_audience_media(route, a_packets[0].clone()).await?;
+
+    drop(viewers);
+    drop(feed);
+    listener.abort();
+    stop.cancel();
+    serving.await??;
+    alice.shutdown().await?;
+    bob.shutdown().await?;
     host.shutdown().await?;
     Ok(())
 }

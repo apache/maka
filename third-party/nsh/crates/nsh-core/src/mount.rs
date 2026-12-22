@@ -208,6 +208,8 @@ pub struct PluginSurfaceProps {
     pub source: Option<String>,
     /// Optional content digest used as the local compilation cache key and integrity check.
     pub content_hash: Option<String>,
+    /// The scoped renderer resolved by the parent engine.
+    pub media: Option<crate::gpu::GpuSource>,
     /// Per-VM heap, stack, and CPU limits.
     pub limits: crate::space_bridge::PluginSurfaceLimits,
 }

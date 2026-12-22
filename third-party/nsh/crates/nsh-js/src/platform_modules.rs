@@ -551,6 +551,37 @@ pub(crate) const VIDEO_TYPES: &str = r#"export interface VideoProps extends Omit
 }
 "#;
 
+pub(crate) const RTC_EXPORTS: &[Item] = &[(
+    "MediaSurface",
+    Export::Value(media_surface),
+    Ts::value(
+        "Displays a native video track under its children. Without a track the view is transparent.",
+        "(props: MediaSurfaceProps) => JSX.Element",
+    ),
+)];
+
+fn media_surface(cx: *mut JsContext) -> JsValue {
+    use crate::web::js::{V, string};
+
+    let Ok(name) = string(cx, nsh_core::gpu::MEDIA_SURFACE) else {
+        return qjs::JS_EXCEPTION;
+    };
+    let spec = serde_json::json!({ "props": ["trackId", "fit", "mirror"] });
+    let Ok(spec) = V::checked(cx, crate::host::json_to_js(cx, &spec)) else {
+        return qjs::JS_EXCEPTION;
+    };
+    make_gpu_view(cx, name.raw(), spec.raw())
+}
+
+pub(crate) const RTC_TYPES: &str = r#"export interface MediaSurfaceProps extends ViewProps {
+  trackId: string;
+  /** Center crop to fill the view, or show the whole frame (default). */
+  fit?: "cover" | "contain";
+  /** Flip the video horizontally. */
+  mirror?: boolean;
+}
+"#;
+
 /// `nsh`'s `PluginSurface`: an isolated sub-surface running its own sandboxed QuickJS VM.
 pub(crate) const PLUGIN_SURFACE_EXPORTS: &[Item] = &[(
     "PluginSurface",
@@ -594,8 +625,11 @@ unsafe extern "C" fn gpu_view(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1), qjs::JS_TRUE];
-    native(cx, render_native, 1, &mut data)
+    make_gpu_view(cx, arg(argc, argv, 0), arg(argc, argv, 1))
+}
+
+fn make_gpu_view(cx: *mut JsContext, name: JsValue, spec: JsValue) -> JsValue {
+    native(cx, render_native, 1, &mut [name, spec, qjs::JS_TRUE])
 }
 
 /// The strings of array `spec[key]`; `None` (an exception pending) when

@@ -533,7 +533,7 @@ export type UiContribution =
     };
 export type SettingsSection = 'channels';
 export type DesktopCapability = 'keyMapping' | 'menuBarItems';
-export type RoomSpaceCapability = 'reliable' | 'datagram' | 'bulk';
+export type RoomSpaceCapability = 'reliable' | 'datagram' | 'bulk' | 'media';
 /**
  * A fixed committed source for continuation; no runtime or permission claim.
  */

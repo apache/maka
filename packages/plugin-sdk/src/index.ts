@@ -36,6 +36,8 @@ export { configurations } from './configurations.js';
 export type * from './workbench.js';
 export type * from './stage.js';
 export { defineUiViewContract } from './workbench.js';
+export * as rtc from './rtc.js';
+export type * from './rtc.js';
 export {
   SpaceClientBridge,
   SpaceHostRuntime,

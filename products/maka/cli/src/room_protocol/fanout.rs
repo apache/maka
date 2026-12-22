@@ -28,6 +28,7 @@ use maka_remote_transport::{
     mux::{AUDIENCE_ALPN, AudienceFrame, AudienceJoin, AudienceStream, Bytes, SendDatagramError},
     room_recv_limited, room_send,
 };
+use maka_room_media::{MediaFeed, MediaSubscription};
 use maka_room_runtime::{
     AuthorityPlacement, Direction, LaneSpec, MemberId, MemberRole, OpenLane, ProviderRef,
     RoutePlan, SpaceId,
@@ -191,6 +192,7 @@ impl RoomHome {
         };
         let connection = pending.expect("registered publication has a connection");
         let link = connection.clone();
+        let media = instance.media.as_ref().map(|hub| hub.audience());
         tokio::spawn(async move {
             let counts = async {
                 loop {
@@ -201,6 +203,12 @@ impl RoomHome {
             let result: Result<()> = tokio::select! {
                 revoked = lease.revoked() => revoked.map_err(Into::into),
                 _ = instance.retired() => Ok(()),
+                result = async {
+                    match media {
+                        Some(media) => forward_media(&link, media).await,
+                        None => std::future::pending().await,
+                    }
+                } => result,
                 result = counts => result,
             };
             if let Err(error) = result {
@@ -222,7 +230,20 @@ impl RoomHome {
 
 type Key = (String, SpaceId);
 
+async fn forward_media(connection: &RoomConnection, mut media: MediaSubscription) -> Result<()> {
+    let Some(first) = media.recv().await else {
+        return Ok(());
+    };
+    let mut stream = connection.open_uni().await?;
+    maka_remote_transport::mux::write_media_update(&mut stream, first).await?;
+    while let Some(update) = media.recv().await {
+        maka_remote_transport::mux::write_media_update(&mut stream, update).await?;
+    }
+    Ok(())
+}
+
 struct Feed {
+    media: MediaFeed,
     publisher: String,
     snapshot: Mutex<Option<AudienceFrame>>,
     reliable: broadcast::Sender<AudienceFrame>,
@@ -329,6 +350,7 @@ impl EdgeFanoutHub {
     ) -> Result<()> {
         let (count, mut reports) = watch::channel(AudienceCount(0));
         let feed = Arc::new(Feed {
+            media: MediaFeed::default(),
             publisher,
             snapshot: Mutex::default(),
             reliable: broadcast::Sender::new(RELIABLE_CAPACITY),
@@ -355,6 +377,10 @@ impl EdgeFanoutHub {
                 loop {
                     let frame = input.recv().await?;
                     match frame {
+                        AudienceFrame::Media(update) => {
+                            feed.media.send(update);
+                            continue;
+                        }
                         AudienceFrame::Datagram(bytes) => {
                             let _ = feed.datagrams.send(bytes);
                             continue;
@@ -400,10 +426,12 @@ impl Feed {
             (current.clone(), self.reliable.subscribe())
         };
         let mut datagrams = self.datagrams.subscribe();
+        let media = self.media.subscribe();
         room_send(&mut send, &true).await?;
         self.count.send_modify(|n| n.0 += 1);
         let _viewer = Viewer(self);
         tokio::select! {
+            result = forward_media(connection, media) => result,
             result = async {
                 let mut cached = snapshot;
                 loop {

@@ -82,6 +82,7 @@ pub enum Direction {
 pub enum LaneSpec {
     Reliable { direction: Direction },
     Datagram,
+    Media,
     Bulk { sha256: [u8; 32] },
 }
 

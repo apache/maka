@@ -74,6 +74,7 @@ members = [
     "platform/remote-client",
     "platform/operation-id",
     "platform/remote-pairing",
+    "platform/room-media",
     "platform/room-runtime",
     "platform/remote-transport",
     "platform/host-js",
@@ -118,6 +119,7 @@ nsh-platform-linux = { path = "third-party/nsh/crates/nsh-platform-linux", defau
 nsh-core = { path = "third-party/nsh/crates/nsh-core" }
 nsh-system-controls = "0.2.0"
 nsh-engine = { path = "third-party/nsh/crates/nsh-engine" }
+nsh-gpu = { path = "third-party/nsh/crates/nsh-gpu" }
 nsh-js = { path = "third-party/nsh/crates/nsh-js" }
 nsh-platform-tui = { path = "third-party/nsh/crates/nsh-platform-tui" }
 nsh-platform-windows = { path = "third-party/nsh/crates/nsh-platform-windows", default-features = false, features = ["js", "svg", "updater", "websocket", "zlib", "crypto", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "webview", "media"] }
@@ -194,6 +196,7 @@ maka-providers = { path = "plugins/agent/providers" }
 maka-host-runtime = { path = "platform/host-runtime" }
 maka-remote-client = { path = "platform/remote-client" }
 maka-operation-id = { path = "platform/operation-id" }
+maka-room-media = { path = "platform/room-media" }
 maka-room-runtime = { path = "platform/room-runtime" }
 maka-remote-pairing = { path = "platform/remote-pairing" }
 maka-remote-transport = { path = "platform/remote-transport" }

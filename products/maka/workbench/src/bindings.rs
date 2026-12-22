@@ -53,6 +53,7 @@ mod terminal_rows;
 mod terminal_view;
 mod ui_services;
 mod uploads;
+mod video;
 
 pub use mutation::OriginalMutation;
 pub use permission_window::{PermissionGuide, SystemPermissionWindow};
@@ -75,6 +76,7 @@ use std::{
 use tokio::runtime::Handle;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
+use video::RoomVideo;
 
 const AGENT: &str = "agent";
 const EDITOR: &str = "composer";
@@ -237,6 +239,8 @@ struct Owner {
         StdMutex<Option<tokio::sync::mpsc::UnboundedSender<SystemPermissionWindow>>>,
     pdf_viewer_url: tokio::sync::OnceCell<String>,
     media_viewer: tokio::sync::OnceCell<Arc<media_viewer::MediaServer>>,
+    video_frames: maka_room_media::VideoFrameStore,
+    pub media: maka_room_media::DesktopMedia,
 }
 struct Scope {
     owner: Arc<Owner>,
@@ -317,10 +321,13 @@ impl ApplicationClient {
         endpoint: String,
         method: String,
         input: JsonValue,
-    ) -> Result<Subscription, String> {
+    ) -> Result<(Subscription, SubscriptionKind), String> {
         self.read(owner, |client| {
             let (endpoint, method, input) = (endpoint.clone(), method.clone(), input.clone());
-            async move { client.subscribe(&endpoint, &method, input).await }
+            async move {
+                let kind = video::subscription_kind(owner, &client, &endpoint, &method).await?;
+                Ok((client.subscribe(&endpoint, &method, input).await?, kind))
+            }
         })
         .await
     }
@@ -408,8 +415,14 @@ impl Bindings {
                 permission_windows: Default::default(),
                 pdf_viewer_url: tokio::sync::OnceCell::new(),
                 media_viewer: tokio::sync::OnceCell::new(),
+                video_frames: Default::default(),
+                media: maka_room_media::DesktopMedia::default(),
             }),
         }
+    }
+
+    pub fn video_frames(&self) -> maka_room_media::VideoFrameStore {
+        self.owner.video_frames.clone()
     }
 
     pub fn attach_ssh_onboarding(&self, provider: Arc<dyn SshOnboarding>) {
@@ -698,11 +711,12 @@ async fn execute<T: Send + 'static>(
         .map_err(|error| format!("Host task failed: {error}"))?
 }
 
+static AGENT_CONTRACT: LazyLock<Contract> = LazyLock::new(maka_agent_api::contract);
+
 // Validate the exact typed method, including its nominal service identity.
 // An unrelated added method must not invalidate an existing Host's unchanged
 // methods. Host output validation still checks the captured actual descriptor.
 fn require_contract(endpoint: &str, method: &str, actual: &Contract) -> Result<(), String> {
-    static AGENT_CONTRACT: LazyLock<Contract> = LazyLock::new(maka_agent_api::contract);
     static TERMINAL_CONTRACT: LazyLock<Contract> =
         LazyLock::new(maka_workspace_api::terminal::contract);
     static SETTINGS_CONTRACT: LazyLock<Contract> =
@@ -1259,19 +1273,23 @@ impl ApplicationHost {
             .parse::<RootId>()
             .map_err(|error| error.to_string())?;
         let subscription = execute(owner.clone(), async move {
-            let subscription = if root_id.as_str() == owner.client().source().state_domain {
-                ApplicationClient::Root
+            let (subscription, video) = if root_id.as_str() == owner.client().source().state_domain
+            {
+                let (subscription, kind) = ApplicationClient::Root
                     .subscribe(&owner, endpoint, method, input)
-                    .await?
-                    .into()
+                    .await?;
+                (subscription.into(), kind.video().cloned())
             } else {
-                owner
+                let subscription = owner
                     .fleet
                     .root(&root_id)?
                     .subscribe(&endpoint, &method, input)
-                    .await?
+                    .await?;
+                let video = (endpoint == AGENT && method == "roomSpaceConnect")
+                    .then_some(RoomVideo::Remote);
+                (subscription, video)
             };
-            Ok(RootSubscription::new(owner, subscription))
+            Ok(RootSubscription::new(owner, subscription, video))
         })
         .await?;
         Ok(Instance::new(subscription))
@@ -2348,6 +2366,31 @@ impl ApplicationHost {
         execute(owner.clone(), async move { owner.read_ui(input).await }).await
     }
 
+    pub async fn room_media(
+        this: Instance<Self>,
+        token: String,
+        command: JsonValue,
+    ) -> Result<JsonValue, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        execute(owner.clone(), async move {
+            owner.media.command(&token, command).await
+        })
+        .await
+    }
+
+    pub async fn next_media_event(
+        this: Instance<Self>,
+        token: String,
+    ) -> Result<JsonValue, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        execute(owner.clone(), async move {
+            owner.media.next_event(&token).await
+        })
+        .await
+    }
+
     /// Return an owned generic subscription, with no second handle table.
     pub async fn subscribe(
         this: Instance<Self>,
@@ -2358,11 +2401,11 @@ impl ApplicationHost {
         let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
         drop(this);
         let subscription = execute(owner.clone(), async move {
-            let subscription = source.subscribe(&owner, endpoint, method, input).await?;
+            let (subscription, kind) = source.subscribe(&owner, endpoint, method, input).await?;
             Ok(ScopedSubscription {
                 owner,
                 subscription: Arc::new(subscription),
-                kind: SubscriptionKind::Events,
+                kind,
             })
         })
         .await?;
@@ -3084,14 +3127,27 @@ pub struct ScopedSubscription {
 }
 enum SubscriptionKind {
     Events,
+    RoomSpace(RoomVideo),
     File {
         source: Option<maka_agent_api::contract::FileRead>,
         client: ApplicationClient,
     },
 }
 
+impl SubscriptionKind {
+    fn video(&self) -> Option<&RoomVideo> {
+        match self {
+            Self::RoomSpace(video) => Some(video),
+            _ => None,
+        }
+    }
+}
+
 impl Drop for ScopedSubscription {
     fn drop(&mut self) {
+        if let Some(video) = self.kind.video() {
+            video.close();
+        }
         let subscription = self.subscription.clone();
         let _ = self.owner.spawn(async move { subscription.close().await });
         // Once task admission closes, Client.close owns final session cleanup.
@@ -3107,7 +3163,7 @@ impl ScopedSubscription {
                 SubscriptionKind::File { source, client } => {
                     source.take().map(|source| (source, client.clone()))
                 }
-                SubscriptionKind::Events => None,
+                SubscriptionKind::Events | SubscriptionKind::RoomSpace(_) => None,
             };
             (item.owner.clone(), item.subscription.clone(), source)
         });
@@ -3132,22 +3188,40 @@ impl ScopedSubscription {
         if this.with(|item| matches!(item.kind, SubscriptionKind::File { .. })) {
             return Err("Consume file subscriptions with readFile".into());
         }
-        let (owner, subscription) =
-            this.with(|item| (item.owner.clone(), item.subscription.clone()));
+        let (owner, subscription, video) = this.with(|item| {
+            (
+                item.owner.clone(),
+                item.subscription.clone(),
+                item.kind.video().cloned(),
+            )
+        });
         drop(this);
-        execute(owner, async move {
-            match subscription.next().await? {
-                Some(SubscriptionEvent::Item(value) | SubscriptionEvent::Finished(value)) => {
-                    Ok(value)
-                }
-                None => Ok(JsonValue::Null),
+        execute(owner.clone(), async move {
+            let event = subscription.next().await;
+            if let Some(video) = &video
+                && !matches!(&event, Ok(Some(SubscriptionEvent::Item(_))))
+            {
+                video.close();
             }
+            let mut value = match event? {
+                Some(SubscriptionEvent::Item(value) | SubscriptionEvent::Finished(value)) => value,
+                None => JsonValue::Null,
+            };
+            if let Some(video) = video {
+                video.observe(&owner, &mut value)?;
+            }
+            Ok(value)
         })
         .await
     }
 
     /// Close this original subscription without releasing unknown physical work.
     pub async fn close(this: Instance<Self>) -> Result<(), String> {
+        this.with(|item| {
+            if let Some(video) = item.kind.video() {
+                video.close();
+            }
+        });
         let (owner, subscription) =
             this.with(|item| (item.owner.clone(), item.subscription.clone()));
         drop(this);

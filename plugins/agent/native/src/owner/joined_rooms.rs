@@ -80,6 +80,7 @@ pub enum SpaceBridgeCommand {
 #[derive(Clone)]
 pub struct SpaceBridgeTx {
     pub cmd: tokio::sync::mpsc::UnboundedSender<SpaceBridgeCommand>,
+    pub media: Option<maka_room_media::Client>,
 }
 
 pub struct RemoteSpaceConnection {

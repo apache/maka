@@ -1205,6 +1205,18 @@ export interface VideoProps extends Omit<ViewProps, "children" | "ref">, VideoHo
 export declare const Video: (props: VideoProps) => JSX.Element;
 
 
+export interface MediaSurfaceProps extends ViewProps {
+  trackId: string;
+  /** Center crop to fill the view, or show the whole frame (default). */
+  fit?: "cover" | "contain";
+  /** Flip the video horizontally. */
+  mirror?: boolean;
+}
+
+/** Displays a native video track under its children. Without a track the view is transparent. */
+export declare const MediaSurface: (props: MediaSurfaceProps) => JSX.Element;
+
+
 export type { PluginSurfaceLimits, SpaceBridge };
 
 export interface PluginSurfaceProps extends Omit<ViewProps, "children" | "ref">, PluginSurfaceHostProps {

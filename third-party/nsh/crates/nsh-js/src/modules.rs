@@ -99,9 +99,7 @@ pub(crate) type Item = (&'static str, Export, Ts);
 pub(crate) struct NativeModule {
     pub(crate) name: &'static str,
     pub(crate) exports: &'static [Item],
-    /// The sources whose exports this one serves too (`moved_to`), kept by
-    /// area: `nsh` serves the primitives (`nsh/list`, `nsh/image`, ...), the
-    /// environment (`nsh/device`), ...; no app imports a source.
+    /// Modules whose exports this one also serves, including private sources.
     pub(crate) also: &'static [&'static str],
     /// The module that serves this one's exports (`nsh`): it is no module
     /// apps import, only the source of those exports and their types.
@@ -456,6 +454,7 @@ const NSH_SOURCES: &[&str] = &[
     "nsh/canvas",
     "nsh/webview",
     "nsh/video",
+    "nsh/rtc",
     "nsh/plugin_surface",
     "nsh/device",
     "nsh/accessibility",
@@ -539,6 +538,13 @@ pub(crate) const MODULES: &[NativeModule] = &[
         also: MOBILE_SOURCES,
         moved_to: None,
         types: "",
+    },
+    NativeModule {
+        name: "nsh/rtc",
+        exports: platform_modules::RTC_EXPORTS,
+        also: &[],
+        moved_to: None,
+        types: decl!(platform_modules::RTC_TYPES),
     },
     NativeModule {
         name: "nsh/web",
@@ -988,7 +994,7 @@ impl ModuleTable {
             .find(|m| m.name == name && m.moved_to.is_none())
         {
             found = true;
-            let shared = m.moved_to.is_some();
+            let shared = MODULES.iter().any(|parent| parent.also.contains(&m.name));
             out.extend(m.exports.iter().map(|&(n, e, _)| {
                 let made = if shared {
                     Made::Shared(m.name, e)

@@ -34,6 +34,7 @@ arcstr@1.2.0		X										X							X
 arraydeque@0.5.1		X										X							
 arrayref@0.3.9				X															
 arrayvec@0.7.8		X										X							
+ash@0.38.0+1.3.281		X										X							
 ashpd@0.13.13												X							
 asn1-rs-derive@0.6.0		X										X							
 asn1-rs-impl@0.2.0		X										X							
@@ -75,10 +76,12 @@ base64@0.23.1		X										X
 base64ct@1.8.3		X										X							
 bincode@1.3.3												X							
 bindgen@0.72.1					X														
+bit-set@0.10.0		X										X							
 bit-set@0.11.1		X										X							
 bit-set@0.8.0		X										X							
 bit-vec@0.10.2		X										X							
 bit-vec@0.8.0		X										X							
+bit-vec@0.9.1		X										X							
 bitflags@1.3.2		X										X							
 bitflags@2.13.2		X										X							
 bitvec@1.1.1												X							
@@ -144,6 +147,7 @@ cmake@0.1.58		X										X
 cmov@0.5.4		X										X							
 cobs@0.3.0		X										X							
 codepage@0.1.3		X										X							
+codespan-reporting@0.13.1		X																	
 collection_literals@1.0.3												X							
 color_quant@1.1.0												X							
 colorchoice@1.0.5		X										X							
@@ -239,6 +243,7 @@ dirs@5.0.1		X										X
 dirs@7.0.0		X										X							
 dispatch2@0.3.1		X										X							X
 displaydoc@0.2.7		X										X							
+dlib@0.5.3												X							
 document-features@0.2.12		X										X							
 dom_query@0.30.0												X							
 dom_smoothie@0.20.0												X							
@@ -403,13 +408,17 @@ gix-worktree@0.60.0		X										X
 gix-zlib@0.4.1		X										X							
 gix@0.91.0		X										X							
 gjson@0.8.1												X							
+gl_generator@0.14.0		X																	
 glib-macros@0.22.9												X							
 glib-sys@0.22.9												X							
 glib@0.22.10												X							
 glob@0.3.4		X										X							
 globset@0.4.22												X						X	
 globwalk@0.8.1												X							
+glow@0.17.0		X										X							X
+glutin_wgl_sys@0.6.1		X																	
 gobject-sys@0.22.9												X							
+gpu-allocator@0.28.0		X										X							
 granit-parser@1.3.0		X										X							
 graphene-rs@0.22.8												X							
 graphene-sys@0.22.9												X							
@@ -527,6 +536,8 @@ kasuari@0.4.13		X										X
 keccak@0.2.2		X										X							
 keyring-core@1.0.1		X										X							
 keyring@4.2.0		X										X							
+khronos_api@3.1.0		X																	
+khronos-egl@6.0.0		X										X							
 kqueue-sys@1.1.2												X							
 kqueue@1.2.1												X							
 kurbo@0.13.1		X										X							
@@ -606,6 +617,7 @@ maka-python-runtime@0.4.0		X
 maka-remote-client@0.4.0		X																	
 maka-remote-pairing@0.4.0		X																	
 maka-remote-transport@0.4.0		X																	
+maka-room-media@0.4.0		X																	
 maka-room-runtime@0.4.0		X																	
 maka-sandbox@0.4.0		X																	
 maka-scheduler@0.4.0		X																	
@@ -668,6 +680,8 @@ n0-error-macros@1.0.3		X										X
 n0-error@1.0.3		X										X							
 n0-future@0.3.2		X										X							
 n0-watcher@1.0.1		X										X							
+naga-types@30.0.2		X										X							
+naga@30.0.2		X										X							
 native-tls@0.2.18		X										X							
 netdev@0.48.1												X							
 netlink-packet-core@0.9.0												X							
@@ -698,6 +712,7 @@ nsh-bundler@0.10.0		X
 nsh-core@0.10.0		X																	
 nsh-engine@0.10.0		X																	
 nsh-extra@0.10.0		X																	
+nsh-gpu@0.10.0		X																	
 nsh-i18n@0.10.0		X																	
 nsh-js@0.10.0		X																	
 nsh-macros@0.10.0		X																	
@@ -853,6 +868,7 @@ plist@1.10.4												X
 png@0.18.1		X										X							
 pnp@0.12.12				X															
 polling@3.11.0		X										X							
+pollster@0.4.0		X										X							
 poly1305@0.9.1		X										X							
 polycool@0.4.0		X										X							
 polyval@0.7.3		X										X							
@@ -864,6 +880,7 @@ potential_utf@0.1.6																X
 powerfmt@0.2.1		X										X							
 ppv-lite86@0.2.21		X										X							
 precomputed-hash@0.1.1												X							
+presser@0.3.1		X										X							
 prettyplease@0.2.37		X										X							
 primefield@0.14.0		X										X							
 primeorder@0.14.0		X										X							
@@ -871,6 +888,7 @@ proc-macro-crate@3.5.0		X										X
 proc-macro-utils@0.10.0		X										X							
 proc-macro2@1.0.107		X										X							
 prodash@31.0.1												X							
+profiling@1.0.18		X										X							
 psm@0.1.32		X										X							
 pxfm@0.1.30		X			X														
 quantette@0.6.0		X										X							
@@ -897,6 +915,7 @@ rand_xoshiro@0.8.1		X										X
 rand@0.10.3		X										X							
 rand@0.8.5		X										X							
 rand@0.9.5		X										X							
+range-alloc@0.1.5		X										X							
 ratatui-core@0.1.2												X							
 ratatui-crossterm@0.1.2												X							
 ratatui-widgets@0.3.2												X							
@@ -906,6 +925,8 @@ ratex-layout@0.1.15												X
 ratex-lexer@0.1.15												X							
 ratex-parser@0.1.15												X							
 ratex-types@0.1.15												X							
+raw-window-handle@0.6.2		X										X							X
+raw-window-metal@1.1.0		X										X							
 rayon-core@1.13.0		X										X							
 rayon@1.12.0		X										X							
 rcgen@0.14.10		X										X							
@@ -925,6 +946,7 @@ regress@0.12.0		X										X
 relative-path@2.0.3		X										X							
 reloadable-core@0.1.0												X							
 reloadable-state@0.1.0												X							
+renderdoc-sys@1.1.0		X										X							
 reqwest@0.13.5		X										X							
 resb@0.1.2																X			
 resvg@0.48.1		X										X							
@@ -975,6 +997,7 @@ rust-i18n-macro@4.2.4												X
 rust-i18n-support@4.2.4												X							
 rust-i18n@4.2.4												X							
 rustc_version@0.4.1		X										X							
+rustc-hash@1.1.0		X										X							
 rustc-hash@2.1.3		X										X							
 rusticata-macros@4.1.0		X										X							
 rustix-linux-procfs@0.1.1		X	X									X							
@@ -1062,6 +1085,7 @@ speedate@0.18.0												X
 spez@0.1.2				X															
 spin@0.10.1												X							
 spin@0.9.9												X							
+spirv@0.4.0+sdk-1.4.341.0		X																	
 spki@0.8.1		X										X							
 sponge-cursor@0.1.0		X										X							
 sqlx-core@0.9.1		X										X							
@@ -1249,6 +1273,13 @@ webview2-com-macros@0.8.1												X
 webview2-com-sys@0.39.1												X							
 webview2-com@0.39.1												X							
 weezl@0.1.12		X										X							
+wgpu-core-deps-apple@30.0.2		X										X							
+wgpu-core-deps-windows-linux-android@30.0.2		X										X							
+wgpu-core@30.0.2		X										X							
+wgpu-hal@30.0.2		X										X							
+wgpu-naga-bridge@30.0.2		X										X							
+wgpu-types@30.0.2		X										X							
+wgpu@30.0.2		X										X							
 which@6.0.3												X							
 which@8.0.6												X							
 wide@1.7.1		X										X							X

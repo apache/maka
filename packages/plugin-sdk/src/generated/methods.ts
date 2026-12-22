@@ -5389,7 +5389,8 @@ export type SettingsAuthenticationProviderOutput_UsageAuthentication =
 export type DeploymentManagerRoomSpacesOutput_RoomSpaceCapability =
   | 'reliable'
   | 'datagram'
-  | 'bulk';
+  | 'bulk'
+  | 'media';
 /**
  * A finite transfer of one captured durable display. End installs it; these
  * parts never claim an original-output cursor or a parser continuation point.
@@ -7612,6 +7613,7 @@ export interface ServiceMethods {
             contentHash: string;
             capabilities: string[];
             isGuest: boolean;
+            mediaSocket?: string | null;
           }
         | {
             kind: 'message';

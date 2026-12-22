@@ -124,6 +124,7 @@ pub enum RoomSpaceCapability {
     Reliable,
     Datagram,
     Bulk,
+    Media,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

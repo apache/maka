@@ -115,6 +115,7 @@ impl ResolvedSpaceAssets {
                 RoomSpaceCapability::Reliable => "reliable".into(),
                 RoomSpaceCapability::Datagram => "datagram".into(),
                 RoomSpaceCapability::Bulk => "bulk".into(),
+                RoomSpaceCapability::Media => "media".into(),
             })
             .collect()
     }
@@ -252,6 +253,7 @@ impl Drop for AudienceCounter {
 }
 
 pub struct SpaceInstance {
+    pub media: Option<maka_room_media::MediaHub>,
     audience: Mutex<Option<u64>>,
     binding: SpaceBinding,
     assets: ResolvedSpaceAssets,
@@ -380,6 +382,11 @@ impl SpaceInstance {
 
         Ok(Arc::new(Self {
             binding,
+            media: assets
+                .summary
+                .capabilities
+                .contains(&RoomSpaceCapability::Media)
+                .then(maka_room_media::MediaHub::default),
             assets,
             vm,
             module,
@@ -906,12 +913,24 @@ fn extract_assets_from_package(
 
 type InstanceSlot = Arc<AsyncMutex<Option<Arc<SpaceInstance>>>>;
 
+struct BridgeLease<'a> {
+    hub: &'a RoomSpaceHub,
+    token: String,
+    media: Option<maka_room_media::Client>,
+}
+
+impl Drop for BridgeLease<'_> {
+    fn drop(&mut self) {
+        self.hub.bridges.lock().unwrap().remove(&self.token);
+    }
+}
+
 pub struct RoomSpaceHub {
     store: Arc<RootStore>,
     deployment: Uuid,
     override_packages: RwLock<Vec<Package>>,
     instances: Mutex<HashMap<(String, String), InstanceSlot>>,
-    bridges: Mutex<HashMap<String, SpaceBridgeTx>>,
+    bridges: Mutex<HashMap<String, mpsc::UnboundedSender<SpaceBridgeCommand>>>,
 }
 
 impl RoomSpaceHub {
@@ -1275,18 +1294,18 @@ impl RoomSpaceHub {
         }
     }
 
-    pub fn insert_bridge(&self, bridge: SpaceBridgeTx) -> String {
+    fn insert_bridge(&self, tx: SpaceBridgeTx) -> BridgeLease<'_> {
         let token = Uuid::new_v4().to_string();
-        self.bridges.lock().unwrap().insert(token.clone(), bridge);
-        token
+        self.bridges.lock().unwrap().insert(token.clone(), tx.cmd);
+        BridgeLease {
+            hub: self,
+            token,
+            media: tx.media,
+        }
     }
 
-    pub fn get_bridge(&self, token: &str) -> Option<SpaceBridgeTx> {
+    fn get_bridge(&self, token: &str) -> Option<mpsc::UnboundedSender<SpaceBridgeCommand>> {
         self.bridges.lock().unwrap().get(token).cloned()
-    }
-
-    pub fn remove_bridge(&self, token: &str) {
-        self.bridges.lock().unwrap().remove(token);
     }
 }
 
@@ -1717,11 +1736,15 @@ impl Owner {
                             .await?
                     }
                 };
-                let token = self.room_spaces.insert_bridge(remote.tx.clone());
+                let bridge = self.room_spaces.insert_bridge(remote.tx);
                 let emit_result = context
                     .emit(
                         serde_json::to_value(RoomSpaceConnectFrame::Connected {
-                            token: token.clone(),
+                            token: bridge.token.clone(),
+                            media_socket: bridge
+                                .media
+                                .as_ref()
+                                .and_then(maka_room_media::Client::media_socket),
                             room_id: input.room_id.clone(),
                             space_id: input.space_id.clone(),
                             ui_source: remote.ui_source,
@@ -1733,7 +1756,6 @@ impl Owner {
                     )
                     .await;
                 if emit_result.is_err() {
-                    self.room_spaces.remove_bridge(&token);
                     return Ok(());
                 }
                 let mut datagram_open = remote.datagram_rx.is_some();
@@ -1767,7 +1789,7 @@ impl Owner {
                         },
                     }
                 }
-                self.room_spaces.remove_bridge(&token);
+                drop(bridge);
                 let _ = context
                     .emit(
                         serde_json::to_value(RoomSpaceConnectFrame::Closed { reason: None })
@@ -1795,14 +1817,23 @@ impl Owner {
         let capabilities = conn.capabilities.clone();
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-        let token = self
+        let media = instance
+            .media
+            .as_ref()
+            .map(|hub| hub.client("home".into()))
+            .transpose()?;
+        let bridge = self
             .room_spaces
-            .insert_bridge(SpaceBridgeTx { cmd: cmd_tx });
+            .insert_bridge(SpaceBridgeTx { cmd: cmd_tx, media });
 
         if context
             .emit(
                 serde_json::to_value(RoomSpaceConnectFrame::Connected {
-                    token: token.clone(),
+                    token: bridge.token.clone(),
+                    media_socket: bridge
+                        .media
+                        .as_ref()
+                        .and_then(maka_room_media::Client::media_socket),
                     room_id: input.room_id.clone(),
                     space_id: input.space_id.clone(),
                     ui_source,
@@ -1815,7 +1846,7 @@ impl Owner {
             .await
             .is_err()
         {
-            self.room_spaces.remove_bridge(&token);
+            drop(bridge);
             conn.close().await;
             return Ok(());
         }
@@ -1874,7 +1905,7 @@ impl Owner {
             }
         }
 
-        self.room_spaces.remove_bridge(&token);
+        drop(bridge);
         conn.close().await;
         let _ = context
             .emit(
@@ -1898,7 +1929,6 @@ impl Owner {
                     .get_bridge(&token)
                     .ok_or("Room space session is not connected")?;
                 bridge
-                    .cmd
                     .send(SpaceBridgeCommand::Message(payload))
                     .map_err(|_| "Room space session closed")?;
                 Ok(RoomSpaceSendOutput { ok: true })
@@ -1912,7 +1942,6 @@ impl Owner {
                     .decode(data)
                     .map_err(|_| "Invalid base64 binary payload")?;
                 bridge
-                    .cmd
                     .send(SpaceBridgeCommand::Binary(bytes))
                     .map_err(|_| "Room space session closed")?;
                 Ok(RoomSpaceSendOutput { ok: true })

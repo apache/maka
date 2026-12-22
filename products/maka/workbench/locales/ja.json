@@ -4992,5 +4992,7 @@
   "Room space is disconnected.": "ルームスペースは切断されています。",
   "Exhausted": "使い切りました",
   "Custom token limit": "トークン上限を指定",
-  "Enter a positive token count, e.g. 50M.": "正のトークン数を入力してください（例：50M）。"
+  "Enter a positive token count, e.g. 50M.": "正のトークン数を入力してください（例：50M）。",
+  "Share your microphone with this room?": "このルームでマイクの音声を共有しますか？",
+  "Share your camera with this room?": "このルームでカメラの映像を共有しますか？"
 }

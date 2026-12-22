@@ -4789,6 +4789,9 @@ pub enum NativeProp {
     /// `limits` (`<PluginSurface>`): per-VM memory, stack, and CPU time ceilings.
     #[prop(js = "limits", on = PLUGIN_SURFACE)]
     PluginLimits(Option<crate::space_bridge::PluginSurfaceLimits>),
+    /// Parent-only media scope resolved by the embedding host for this plugin instance.
+    #[prop(js = "mediaScope", on = PLUGIN_SURFACE)]
+    MediaScope(Option<String>),
 }
 
 /// A static subtree decoded once and created whole by each

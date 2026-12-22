@@ -45,6 +45,7 @@ export type PluginSurfaceStatus = 'loading' | 'ready' | 'error';
 export interface RoomPluginSurfaceProps {
   /** Stable space instance identifier inside the room (e.g. `"poker"`). */
   spaceId: string;
+  mediaScope?: string;
   /** Human-readable label shown inside the host-owned trust capsule. */
   title: string;
   /** Optional package or capability tag displayed in the trust capsule. */
@@ -188,6 +189,7 @@ export function RoomPluginSurface(props: RoomPluginSurfaceProps): JSX.Element {
       >
         <PluginSurface
           ref={props.surfaceRef}
+          mediaScope={props.mediaScope}
           testID={`room-plugin-viewport-${props.spaceId}`}
           source={props.source}
           contentHash={props.contentHash}

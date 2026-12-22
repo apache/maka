@@ -1955,6 +1955,29 @@ impl SpaceClient {
             None
         };
 
+        let media = if capabilities.iter().any(|cap| cap == "media") {
+            let SpaceClient::Guest(client) = &client else {
+                return Err("Room media requires Home authority".into());
+            };
+            let lane = client
+                .media(maka_room_runtime::OpenLane {
+                    room: room.to_owned(),
+                    member,
+                    space,
+                    spec: maka_room_runtime::LaneSpec::Media,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            let (media, port) = maka_room_media::Client::seat()?;
+            tokio::spawn(async move {
+                if let Err(error) = lane.drive(port).await {
+                    log::debug!("Room media lane closed: {error}");
+                }
+            });
+            Some(media)
+        } else {
+            None
+        };
         let (cmd_tx, mut cmd_rx) =
             tokio::sync::mpsc::unbounded_channel::<maka_agent_native::SpaceBridgeCommand>();
         let (reliable_tx, reliable_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2037,7 +2060,7 @@ impl SpaceClient {
             ui_source,
             content_hash: ui_sha_hex,
             capabilities,
-            tx: maka_agent_native::SpaceBridgeTx { cmd: cmd_tx },
+            tx: maka_agent_native::SpaceBridgeTx { cmd: cmd_tx, media },
             reliable_rx,
             datagram_rx,
         })

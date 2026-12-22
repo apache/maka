@@ -23,6 +23,7 @@ import {
   CHAT_PACKAGE,
   CHAT_SPACE_ID,
   buildInitialRoomLayout,
+  createRoomMediaDispatcher,
   decodeBase64Bytes,
   defaultChatLayout,
   encodeBase64Bytes,
@@ -34,6 +35,66 @@ import {
   toggleCompanionChatInLayout,
   unmountSpaceFromLayout,
 } from '../app/roomSpacesCore.ts';
+
+test('only the parent can authorize media capture and select the shared microphone', async () => {
+  const dispatchRoomMedia = createRoomMediaDispatcher();
+  const calls = [];
+  const send = async (command) => {
+    if (command.op === 'listMicrophones') return [{ id: 'desk', name: 'Desk microphone' }];
+    calls.push(command);
+  };
+  const prompts = [];
+  const deny = async ({ kind }) => {
+    prompts.push(kind);
+    return null;
+  };
+  for (const command of [
+    { op: 'publishTrack', kind: 'audio', approved: true },
+    { op: 'publishTrack', kind: 'video', approved: true },
+  ]) {
+    await assert.rejects(dispatchRoomMedia(command, send, deny), /denied/);
+  }
+  assert.deepEqual(prompts, ['audio', 'video']);
+  assert.deepEqual(calls, []);
+  await dispatchRoomMedia(
+    { op: 'publishTrack', kind: 'audio', deviceId: 'guest-choice' },
+    send,
+    async ({ devices }) => devices[0].id,
+  );
+  assert.deepEqual(calls, [{ op: 'publishTrack', kind: 'audio', deviceId: 'desk' }]);
+});
+
+test('publication approvals are FIFO while mute and unmute bypass the prompt', async () => {
+  const dispatch = createRoomMediaDispatcher();
+  const mic = Promise.withResolvers();
+  const camera = Promise.withResolvers();
+  const prompts = [];
+  const calls = [];
+  const send = async (command) => {
+    if (command.op === 'listMicrophones') return [];
+    calls.push(command);
+  };
+  const confirm = ({ kind }) => {
+    prompts.push(kind);
+    return kind === 'audio' ? mic.promise : camera.promise;
+  };
+  const audio = dispatch({ op: 'publishTrack', kind: 'audio' }, send, confirm);
+  const video = dispatch({ op: 'publishTrack', kind: 'video' }, send, confirm);
+  for (const muted of [true, false]) {
+    await dispatch({ op: 'setTrackMuted', trackId: 'live', muted }, send, confirm);
+  }
+  assert.deepEqual(prompts, ['audio']);
+  assert.deepEqual(calls, [
+    { op: 'setTrackMuted', trackId: 'live', muted: true },
+    { op: 'setTrackMuted', trackId: 'live', muted: false },
+  ]);
+  mic.resolve(null);
+  await assert.rejects(audio, /denied/);
+  assert.deepEqual(prompts, ['audio', 'video']);
+  camera.resolve('');
+  await video;
+  assert.deepEqual(calls.slice(2), [{ op: 'publishTrack', kind: 'video' }]);
+});
 
 const pokerOption = {
   packageId: 'm4n5ter.room-poker',
