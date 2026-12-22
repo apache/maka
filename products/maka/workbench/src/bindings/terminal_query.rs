@@ -265,6 +265,11 @@ pub(super) fn logical_line_range(view: View<'_>, line: usize) -> (GridPos, GridP
     )
 }
 
+// Treat both Greek lowercase sigmas alike without losing the grid's per-cell offsets.
+fn search_lowercase(ch: char) -> std::char::ToLowercase {
+    (if ch == 'ς' { 'σ' } else { ch }).to_lowercase()
+}
+
 pub(super) fn search_grid(view: View<'_>, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
     if query.is_empty() {
         return Vec::new();
@@ -272,7 +277,7 @@ pub(super) fn search_grid(view: View<'_>, query: &str, case_sensitive: bool) -> 
     let needle = if case_sensitive {
         query.to_owned()
     } else {
-        query.to_lowercase()
+        query.chars().flat_map(search_lowercase).collect()
     };
     if needle.is_empty() {
         return Vec::new();
@@ -309,7 +314,7 @@ pub(super) fn search_grid(view: View<'_>, query: &str, case_sensitive: bool) -> 
             for c in &lt.cells {
                 let b0 = lowered.len();
                 for ch in lt.text[c.byte_start..c.byte_end].chars() {
-                    for lc in ch.to_lowercase() {
+                    for lc in search_lowercase(ch) {
                         lowered.push(lc);
                     }
                 }
@@ -774,6 +779,31 @@ mod tests {
                 end_col: 5
             }
         );
+    }
+    #[test]
+    fn case_insensitive_search_finds_copied_greek_capitals() {
+        let s = screen_with("ΟΣ 世界 ος\r\nCARGO", 40, 4);
+        let at = |line, start_col, end_col| SearchMatch {
+            line,
+            start_col,
+            end_col,
+        };
+        let greek = vec![at(0, 0, 2), at(0, 8, 10)];
+        assert_eq!(search_grid(View::Live(&s), "ΟΣ", false), greek);
+        assert_eq!(search_grid(View::Live(&s), "οσ", false), greek);
+        assert_eq!(search_grid(View::Live(&s), "ος", false), greek);
+        assert_eq!(search_grid(View::Live(&s), "ΟΣ", true), vec![at(0, 0, 2)]);
+        assert_eq!(search_grid(View::Live(&s), "ος", true), vec![at(0, 8, 10)]);
+        assert_eq!(search_grid(View::Live(&s), "οσ", true), vec![]);
+        assert_eq!(
+            search_grid(View::Live(&s), "世界", false),
+            vec![at(0, 3, 7)]
+        );
+        assert_eq!(
+            search_grid(View::Live(&s), "cargo", false),
+            vec![at(1, 0, 5)]
+        );
+        assert_eq!(search_grid(View::Live(&s), "cargo", true), vec![]);
     }
 
     #[test]
