@@ -1268,6 +1268,10 @@ impl Guest {
     async fn align_binding_with_home(&self, id: &str, client: &RoomClient) -> Result<()> {
         let lock = self.binding_lock(id);
         let _guard = lock.lock().await;
+        self.align_binding_with_home_locked(id, client).await
+    }
+
+    async fn align_binding_with_home_locked(&self, id: &str, client: &RoomClient) -> Result<()> {
         let Some(joined) = self.data.query(Joined(id.to_owned())).await? else {
             self.clear_pending_intent(id);
             return Ok(());
@@ -1981,6 +1985,20 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
                 .active_link_in_flight(id)
                 .await
                 .map_err(|e| e.to_string())?;
+            let detaches_default = if let CoreRequest::Detach { session_id } = &request {
+                if self.guest.pending_intent(id).is_some() {
+                    self.guest
+                        .align_binding_with_home_locked(id, &client)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                self.joined(id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|room| room.local_session_id.as_ref() == Some(session_id))
+            } else {
+                false
+            };
             let change = match &request {
                 CoreRequest::Read => None,
                 CoreRequest::Attach { session_id, .. } => Some(Change::Attach(session_id.clone())),
@@ -1991,16 +2009,25 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
                     membership_id: id.into(),
                     request,
                 })
-                .await
-                .map_err(|e| e.to_string())?;
-            if let Some(change) = change {
-                self.guest
-                    .update(id, change)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                .await;
+            let Some(change) = change else {
+                return core.map_err(|e| e.to_string());
+            };
+            let result = match core {
+                Ok(core) => self.guest.update(id, change).await.map(|_| core),
+                Err(error) => Err(error),
+            };
+            let needs_alignment = detaches_default
+                && result
+                    .as_ref()
+                    .is_err_and(|error| !error.is::<super::Denied>());
+            if needs_alignment {
+                self.guest.set_pending_intent(id, None);
+            }
+            if result.is_ok() || needs_alignment {
                 self.guest.notify_binding(id);
             }
-            Ok(core)
+            result.map_err(|e| e.to_string())
         })
     }
 

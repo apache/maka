@@ -4845,6 +4845,7 @@ async fn stale_reads_never_overwrite_guest_binding_and_immediate_post_join_bind_
 async fn guest_agent_update_response_loss_and_restart_convergence_prevent_hol_livelock() {
     use crate::{bot_watch::save_connection, host_support::Host as Process};
     use maka_agent_facts::durable::Terminal;
+    use maka_agent_state::room::core::CoreRequest;
     use maka_agent_state::room::invite::{AgentHint, Redemption};
     use maka_cli::room_protocol::{JoinResponse, RoomMemberEvent};
     use maka_event_log::connection::Query;
@@ -5051,6 +5052,31 @@ async fn guest_agent_update_response_loss_and_restart_convergence_prevent_hol_li
                                             let _ = io.shutdown().await;
                                         }
                                     }
+                                }
+                                Some("core") => {
+                                    let membership_id = req["membershipId"].as_str().unwrap();
+                                    let request: CoreRequest =
+                                        serde_json::from_value(req["request"].clone()).unwrap();
+                                    let is_detach = matches!(request, CoreRequest::Detach { .. });
+                                    let core = rooms
+                                        .guest_core(&peer, membership_id, request)
+                                        .await
+                                        .map_err(|_| ());
+                                    if core.is_ok() && is_detach {
+                                        if drop_flag.swap(false, Ordering::SeqCst) {
+                                            conn_clone.close(
+                                                1u32.into(),
+                                                b"simulated response drop after commit",
+                                            );
+                                            return;
+                                        }
+                                        if drop_stream_flag.swap(false, Ordering::SeqCst) {
+                                            let _ = io.shutdown().await;
+                                            return;
+                                        }
+                                    }
+                                    let _ = room_send(&mut io, &core).await;
+                                    let _ = io.shutdown().await;
                                 }
                                 Some("events") => {
                                     let membership_id = req["membershipId"].as_str().unwrap();
@@ -5584,6 +5610,72 @@ async fn guest_agent_update_response_loss_and_restart_convergence_prevent_hol_li
             wake_after_stream_drop_settled,
             "Wake after single-stream alignment must settle cleanly"
         );
+
+        for disconnect in [false, true] {
+            let bound = agent(
+                &guest_third,
+                "roomManage",
+                json!({
+                    "sessionId": joined_uri,
+                    "action": {
+                        "kind": "set_guest_agent",
+                        "localSessionId": session_b,
+                        "agentTitle": "Beta Rebound"
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(bound["localSessionId"], session_b);
+            let connections_before_detach = accepted_conns.load(Ordering::SeqCst);
+            if disconnect {
+                drop_next_update_response.store(true, Ordering::SeqCst);
+            } else {
+                drop_next_update_stream_only.store(true, Ordering::SeqCst);
+            }
+            agent_reply(
+                &guest_third,
+                "roomManage",
+                json!({
+                    "sessionId": joined_uri,
+                    "action": {
+                        "kind": "detach_guest_agent",
+                        "localSessionId": session_b
+                    }
+                }),
+            )
+            .await
+            .expect_err("the detach reply was lost after Home committed");
+
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    let joined_rooms = agent(&guest_third, "joinedRooms", json!({})).await;
+                    let local = joined_rooms["rooms"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|room| room["membershipId"] == member_id)
+                        .expect("the Guest should still be a Room member");
+                    if local.get("localSessionId").is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("Guest must clear the default binding after losing the detach reply");
+            assert_eq!(
+                home_data
+                    .query(HomeMemberBinding(member_id.clone()))
+                    .await
+                    .unwrap(),
+                (None, None),
+                "alignment must not restore the detached default on Home"
+            );
+            assert_eq!(
+                accepted_conns.load(Ordering::SeqCst) > connections_before_detach,
+                disconnect
+            );
+        }
 
         stop.cancel();
         let _ = server.await;
