@@ -43,6 +43,7 @@ import {
   type ViewRef,
   untracked,
 } from 'nsh';
+import { iosAttachments } from 'maka/host';
 import { Input, MenuButton, NavPage, TextView, type MenuButtonItem } from 'nsh/base';
 import { hasLiquidGlass, InputAccessoryView } from 'nsh/mobile';
 import { codeBlockOpen, Markdown } from '../../CodeBlockModal';
@@ -890,6 +891,25 @@ export function ChatScreen(
     picker() === null &&
     !attachments?.picking() &&
     !drop?.review();
+
+  const scanTextAvailable = signal(false);
+  effect(() => {
+    if (!props.active() || lifecycle() !== 'active') {
+      scanTextAvailable.set(false);
+      return;
+    }
+    let current = true;
+    cleanup(() => {
+      current = false;
+    });
+    void iosAttachments.scanTextAvailable().then(
+      (available) => {
+        if (current) scanTextAvailable.set(available);
+      },
+      (cause) => console.warn('Could not check text scanning availability', cause),
+    );
+  });
+  const canScanText = () => scanTextAvailable() && !composing() && !sideDraft?.busy();
 
   const members = computed(
     () => new Map(ctrl.roomState()?.members.map((member) => [roomMemberId(member), member])),
@@ -3151,6 +3171,13 @@ export function ChatScreen(
       }) as const;
     const composerItems = (): MenuButtonItem[] => {
       const items = attachments ? attachmentPickerItems(attachments) : [];
+      if (scanTextAvailable())
+        items.push({
+          id: 'scanText',
+          label: tr('Scan Text'),
+          icon: 'text.viewfinder',
+          disabled: !composerAvailable() || !canScanText(),
+        });
       if (canReconnect() && primaryAction().kind !== 'reconnect')
         items.unshift({ id: 'reconnect', label: tr('Reconnect'), icon: 'arrow.clockwise' });
       if (hasChatSettings())
@@ -4115,7 +4142,7 @@ export function ChatScreen(
               <MenuButton
                 testID="chat-composer-actions"
                 accessibilityLabel={
-                  ctrl.isRoom() && !compact() && hostOnline()
+                  ctrl.isRoom() && !compact() && hostOnline() && !scanTextAvailable()
                     ? tr('Add attachments')
                     : tr('Composer actions')
                 }
@@ -4124,6 +4151,8 @@ export function ChatScreen(
                   if (!composerAvailable() || dictation.active()) return;
                   closeSearch();
                   if (id === 'reconnect' && canReconnect()) void connectSavedHost(rootId);
+                  else if (id === 'scanText' && canScanText())
+                    inputRef?.command('captureTextFromCamera');
                   else if (id === 'dictate') dictation.start();
                   else if (id === 'commands') suggestions.trigger('/');
                   else if (id === 'templates') openPicker();

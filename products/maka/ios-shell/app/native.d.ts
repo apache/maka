@@ -25,6 +25,7 @@ import 'nsh';
 
 declare module 'nsh' {
   interface InputRef {
+    command(name: 'captureTextFromCamera'): void;
     command(name: 'appendParagraph', text: string): void;
   }
 }
@@ -48,6 +49,7 @@ declare module 'maka/host' {
       dispose(): void;
     } | null;
     share(blobUrl: string, name: string): Promise<void>;
+    scanTextAvailable(): Promise<boolean>;
     scanAvailable(): Promise<boolean>;
     scanDocument(): Promise<File | null>;
     cancelScan(): void;

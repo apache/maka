@@ -2098,6 +2098,24 @@ impl Input {
         &self.container
     }
 
+    pub(crate) fn capture_text_from_camera(&self) {
+        let view = self.editor_view();
+        if !self.config.as_ref().is_some_and(|c| c.editable)
+            || marked_text(view).is_some()
+            || view.window().is_none()
+            || (!view.isFirstResponder() && !view.becomeFirstResponder())
+        {
+            return;
+        }
+        // SAFETY: iOS 15's standard edit action accepts a nil sender. UIKit
+        // owns the live selection and delivers the result through UIKeyInput.
+        unsafe {
+            if view.canPerformAction_withSender(sel!(captureTextFromCamera:), None) {
+                view.captureTextFromCamera(None);
+            }
+        }
+    }
+
     /// A single UIKit edit against the live document, independent of the
     /// selection and any value still in flight between UIKit and JS.
     pub(crate) fn append_paragraph(&self, text: &str) {
