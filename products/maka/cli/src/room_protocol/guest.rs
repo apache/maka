@@ -1266,12 +1266,12 @@ impl Guest {
             self.clear_pending_intent(id);
             return Ok(());
         }
-        let state = match client.request(id, RoomRequest::State).await {
-            Ok(state) => state,
+        let self_agent = match client.self_agent(id).await {
+            Ok(binding) => binding,
             Err(error) if error.is::<super::Denied>() => return Ok(()),
             Err(error) => return Err(error),
         };
-        let Some(self_agent) = state.self_agent else {
+        let Some(self_agent) = self_agent else {
             return Ok(());
         };
         let home_bound = self_agent.title.is_some();
@@ -1680,9 +1680,7 @@ impl Guest {
                                             events.ack().await?;
                                         }
                                         WakeOutcome::BindingMismatch => {
-                                            let state =
-                                                client.request(id, RoomRequest::State).await?;
-                                            if let Some(self_agent) = state.self_agent {
+                                            if let Some(self_agent) = client.self_agent(id).await? {
                                                 let home_bound = self_agent.title.is_some();
                                                 let home_hint = self_agent
                                                     .title
@@ -1951,6 +1949,44 @@ impl maka_agent_native::RoomNetwork for GuestRooms {
             })
         })
     }
+    fn core<'a>(
+        &'a self,
+        id: &'a str,
+        request: CoreRequest,
+    ) -> BoxFuture<'a, StdResult<maka_agent_facts::room::RoomCore, String>> {
+        Box::pin(async move {
+            let lock = self.guest.binding_lock(id);
+            let _guard = match request {
+                CoreRequest::Read => None,
+                _ => Some(lock.lock().await),
+            };
+            let (client, _inflight) = self
+                .active_link_in_flight(id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let change = match &request {
+                CoreRequest::Read => None,
+                CoreRequest::Attach { session_id, .. } => Some(Change::Attach(session_id.clone())),
+                CoreRequest::Detach { session_id } => Some(Change::Detach(session_id.clone())),
+            };
+            let core = client
+                .call(Stream::Core {
+                    membership_id: id.into(),
+                    request,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(change) = change {
+                self.guest
+                    .update(id, change)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.guest.notify_binding(id);
+            }
+            Ok(core)
+        })
+    }
+
     fn update_guest_agent<'a>(
         &'a self,
         id: &'a str,

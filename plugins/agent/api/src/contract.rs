@@ -372,9 +372,10 @@ pub struct Create {
     /// Immutable memory privacy boundary; descendants inherit it.
     #[serde(default)]
     pub incognito: bool,
-    /// Rooms receive messages without running a model. Their mentions address Agent sessions.
     #[serde(default)]
     pub kind: SessionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<maka_room_runtime::RoomLayout>,
     /// Apply a file-driven Agent Role by slug at creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<crate::role::RoleSlug>,
@@ -2128,6 +2129,17 @@ pub struct RoomSearchResult {
 )]
 #[schemars(rename = "AgentRoomManageAction")]
 pub enum RoomManageAction {
+    ReadCore,
+    SetLayout {
+        layout: maka_room_runtime::RoomLayout,
+    },
+    AttachGuestAgent {
+        local_session_id: String,
+        agent_title: Option<String>,
+    },
+    DetachGuestAgent {
+        local_session_id: String,
+    },
     SetTopic {
         topic: String,
     },
@@ -2248,6 +2260,12 @@ pub struct RoomManage {
 )]
 #[schemars(rename = "AgentRoomManageResult")]
 pub enum RoomManageResult {
+    Core {
+        core: maka_agent_facts::room::RoomCore,
+    },
+    LayoutUpdated {
+        layout: maka_room_runtime::RoomLayout,
+    },
     TopicUpdated {
         topic: String,
     },

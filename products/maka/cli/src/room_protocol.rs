@@ -25,6 +25,7 @@ use maka_agent_facts::{
 };
 use maka_agent_native::{Publication, RoomReceiver};
 pub use maka_agent_state::room::{
+    core::{CoreRequest, SelfAgentBinding},
     invite::{AgentHint, MemberEvent, Watermark},
     projection::{RoomProjection, RoomRequest},
 };
@@ -95,7 +96,13 @@ enum Stream {
     View {
         membership_id: String,
     },
+    Core {
+        membership_id: String,
+        request: CoreRequest,
+    },
     Request {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        binding_only: bool,
         membership_id: String,
         request: RoomRequest,
     },
@@ -119,6 +126,11 @@ enum Stream {
     Routes {
         membership_id: String,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+struct BindingReply {
+    self_agent: Option<SelfAgentBinding>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -1079,9 +1091,25 @@ impl RoomHome {
                 )
                 .await
             }
+            Stream::Core {
+                membership_id,
+                request,
+            } => reply(io, rooms.guest_core(peer, &membership_id, request).await).await,
+            Stream::Request {
+                membership_id,
+                request: RoomRequest::State,
+                binding_only: true,
+            } => {
+                let result = rooms
+                    .self_agent(peer, &membership_id)
+                    .await
+                    .map(|self_agent| BindingReply { self_agent });
+                reply(io, result).await
+            }
             Stream::Request {
                 membership_id,
                 request,
+                binding_only: _,
             } => {
                 let request = match (request, self.receiver()) {
                     (
@@ -1432,8 +1460,21 @@ impl RoomClient {
         })
         .await
     }
+    async fn self_agent(&self, id: &str) -> Result<Option<SelfAgentBinding>> {
+        // Older v1/v2 peers ignore bindingOnly and include self_agent in their full reply.
+        let reply: BindingReply = self
+            .call(Stream::Request {
+                membership_id: id.into(),
+                binding_only: true,
+                request: RoomRequest::State,
+            })
+            .await?;
+        Ok(reply.self_agent)
+    }
+
     pub async fn request(&self, id: &str, request: RoomRequest) -> Result<RoomProjection> {
         self.call(Stream::Request {
+            binding_only: false,
             membership_id: id.into(),
             request,
         })
@@ -1456,6 +1497,7 @@ impl RoomClient {
     ) -> Result<(String, Vec<u8>)> {
         let mut io = self
             .open(Stream::Request {
+                binding_only: false,
                 membership_id: id.into(),
                 request: RoomRequest::Attachment {
                     message_id: message_id.into(),

@@ -212,6 +212,29 @@ impl Owner {
                     .map_err(|e| e.to_string())?;
                 Ok(NativeMutation::Computed { change })
             }
+            RoomManageAction::ReadCore => {
+                let core = room
+                    .core(&input.session_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(NativeMutation::Returned(map(RoomManageResult::Core {
+                    core,
+                })))
+            }
+            RoomManageAction::SetLayout { layout } => {
+                if scope.identity.agent().is_some() {
+                    return Err("Only the Room owner can change its layout".into());
+                }
+                let statement = room.set_layout_statement(input.session_id, layout);
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(statement, move |layout| {
+                            map(RoomManageResult::LayoutUpdated { layout })
+                        }))
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
             RoomManageAction::SetTopic { topic } => {
                 let statement = room.set_topic_statement(input.session_id, topic);
                 let change = writer
@@ -458,7 +481,9 @@ impl Owner {
                     .map_err(|error| error.to_string())?;
                 Ok(NativeMutation::Computed { change })
             }
-            RoomManageAction::SetGuestAgent { .. } => {
+            RoomManageAction::AttachGuestAgent { .. }
+            | RoomManageAction::DetachGuestAgent { .. }
+            | RoomManageAction::SetGuestAgent { .. } => {
                 Err("Setting a guest agent is only supported in a joined Room".into())
             }
         }

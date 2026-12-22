@@ -74,6 +74,7 @@ members = [
     "platform/remote-client",
     "platform/operation-id",
     "platform/remote-pairing",
+    "platform/room-runtime",
     "platform/remote-transport",
     "platform/host-js",
     "platform/sandbox",
@@ -193,6 +194,7 @@ maka-providers = { path = "plugins/agent/providers" }
 maka-host-runtime = { path = "platform/host-runtime" }
 maka-remote-client = { path = "platform/remote-client" }
 maka-operation-id = { path = "platform/operation-id" }
+maka-room-runtime = { path = "platform/room-runtime" }
 maka-remote-pairing = { path = "platform/remote-pairing" }
 maka-remote-transport = { path = "platform/remote-transport" }
 maka-host-js = { path = "platform/host-js" }

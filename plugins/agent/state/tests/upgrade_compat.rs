@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use maka_agent_facts::durable::{RunOwner, UnixMillis};
+use maka_agent_facts::durable::RunOwner;
 use maka_agent_state::{MIGRATIONS, room::RoomStore};
 use maka_event_log::{
     ROOT_MIGRATIONS, RootStore,
@@ -73,17 +73,6 @@ async fn upgrade_renames_only_active_default_bot_titles_in_sessions_and_rooms()
     }
     old.create_session("room", "room", &json!({"title": "Room"}), 1)
         .await?;
-    {
-        let data = old.data_writer()?;
-        let rooms = RoomStore::new(data.clone(), run_owner.clone());
-        data.write(rooms.create_statement("room".into())).await?;
-        data.write(rooms.add_members_statement(
-            "room".into(),
-            cases.iter().map(|case| case.0.to_owned()).collect(),
-            UnixMillis(2),
-        ))
-        .await?;
-    }
     for id in ["former", "z_old"] {
         old.set_session_archived::<Value>(id, true, 3).await?;
     }
@@ -100,7 +89,19 @@ async fn upgrade_renames_only_active_default_bot_titles_in_sessions_and_rooms()
     };
     let before = {
         let c = Connection::open(&db)?;
+        let owner = serde_json::to_string(&run_owner)?;
+        c.execute(
+            "INSERT INTO agent_rooms(owner,session) VALUES(?,'room')",
+            [&owner],
+        )?;
+        c.execute(
+            "INSERT INTO agent_joined_remote_rooms(join_id,membership_id,invite_id,home_root_id,home_peer_id,
+             room_id,room_title,home_name,mode,routes_json,local_session_id,human_display_name,state,joined_at,updated_at)
+             VALUES('join','membership','invite','root','peer','remote','Remote','Home','collaborate','{}','plain','Ada','active',1,1)",
+            [],
+        )?;
         for (id, key, ..) in cases {
+            c.execute("INSERT INTO agent_room_members(owner,session,member_session,added_at) VALUES(?,'room',?,2)",params![owner,id])?;
             c.execute(
                 "INSERT INTO plugin_data(package_id, scope_id, key, revision, value_json)
                  VALUES ('maka.bot', 'profile', ?1, 1, json_object('sessionId', ?2))",
@@ -111,7 +112,17 @@ async fn upgrade_renames_only_active_default_bot_titles_in_sessions_and_rooms()
     };
 
     let root = RootStore::open(owner, &migrations).await?;
+    let guest = root
+        .data_writer()?
+        .query(maka_agent_state::room::guest::Joined("membership".into()))
+        .await?
+        .unwrap();
+    assert_eq!(guest.local_session_id.as_deref(), Some("plain"));
     let rooms = RoomStore::new(root.data_writer()?, run_owner);
+    assert_eq!(
+        rooms.core("room").await?.layout,
+        maka_room_runtime::RoomLayout::chat()
+    );
     let members = rooms.state("room").await?.members;
     for (id, _, _, expected, revision) in cases {
         let session = root.get_session::<Value>(id).await?.unwrap();

@@ -321,6 +321,7 @@ impl Handler for Agent {
                         SessionManageAction::JoinRoom { .. }
                             | SessionManageAction::CreateRoomInvite { .. }
                             | SessionManageAction::RevokeRoomInvite { .. }
+                            | SessionManageAction::RoomDetachGuestAgent { .. }
                             | SessionManageAction::LeaveRoom
                     )
                 {

@@ -4864,7 +4864,7 @@ async fn guest_agent_update_response_loss_and_restart_convergence_prevent_hol_li
         fn execute(self, db: &Connection) -> Result<Self::Output, maka_event_log::StoreError> {
             Ok(db
                 .query_row(
-                    "SELECT agent_title, agent_session_hint FROM agent_room_memberships WHERE membership_id=? AND status='active'",
+                    "SELECT a.title, a.session_hint FROM agent_room_memberships m LEFT JOIN agent_room_actors a ON a.membership_id=m.membership_id AND a.is_default=1 WHERE m.membership_id=? AND m.status='active'",
                     [self.0],
                     |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
                 )
@@ -6157,4 +6157,238 @@ async fn concurrent_rejoin_with_two_invites_supersedes_leaving_and_leaves_single
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custom_room_core_roundtrips_two_guest_actors_across_hosts() {
+    use crate::{
+        bot_watch::{save_connection, wait_completed},
+        host_support::Host as Process,
+    };
+    use maka_mock_ai::{
+        ControlPlaneConfig, FinishReason, MockAiBuilder, ModelEntry, NormalizedRequest,
+        NormalizedRole, TurnContext, TurnPlan, Usage,
+    };
+    let a = Sandbox::new().await.unwrap();
+    let b = Sandbox::new().await.unwrap();
+    let mut first = Process::spawn(&a).unwrap();
+    let mut second = Process::spawn(&b).unwrap();
+    let (home, _) = first.ready().await.unwrap();
+    let (guest, _) = second.ready().await.unwrap();
+    let layout = json!({"primary":"board","spaces":[{"id":"board","package":"demo.board","entry":"main","config":{},"authority":"home"}],"bindings":[]});
+    let created = agent(
+        &home,
+        "create",
+        json!({
+            "kind":"room","layout":layout,"title":"Board","labels":[],
+            "workspace":{"kind":"directory","path":a.workspace}
+        }),
+    )
+    .await;
+    let room = &created["session"]["id"];
+    let expires = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 120_000;
+    let invite = agent(
+        &home,
+        "createRoomInvite",
+        json!({"sessionId":room,"mode":"collaborate","maxUses":1,"expiresAtMs":expires}),
+    )
+    .await;
+    let joined = agent(
+        &guest,
+        "joinRoom",
+        json!({"uri":invite["uri"],"name":"Guest"}),
+    )
+    .await;
+    let (results, mut responses) = tokio::sync::mpsc::unbounded_channel();
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |req: &NormalizedRequest, _: &TurnContext| {
+            let plan = TurnPlan::new().with_usage(Usage::new(50, 10));
+            let last = req.messages.last().unwrap();
+            if last.tool_call_id.as_deref() == Some("room") {
+                results.send(last.text.clone()).unwrap();
+                return plan.push_text("done").finish(FinishReason::Stop);
+            }
+            let Some(command) = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == NormalizedRole::User)
+                .and_then(|m| {
+                    m.text
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Room command: "))
+                })
+            else {
+                return plan.push_text("done").finish(FinishReason::Stop);
+            };
+            let (tool, args) = command.split_once(' ').unwrap();
+            if !req.tools.iter().any(|t| t.name == tool)
+                && last.tool_call_id.as_deref() != Some("discover")
+            {
+                return plan
+                    .push_tool_call("discover", "tool_search", json!({"query":tool,"limit":4}))
+                    .finish(FinishReason::ToolCalls);
+            }
+            plan.push_tool_call("room", tool, serde_json::from_str(args).unwrap())
+                .finish(FinishReason::ToolCalls)
+        })
+        .start()
+        .await
+        .unwrap();
+    let connection = save_connection(&guest, &server.base_url()).await;
+    let model =
+        json!({"kind":"model","connectionId":connection,"modelId":"gpt-4.1","thinkingLevel":null});
+    let mut sessions = Vec::new();
+    for name in ["First", "Second"] {
+        let session = agent(
+            &guest,
+            "create",
+            json!({
+                "title":name,"labels":[],"backend":model,"workspace":{"kind":"directory","path":b.workspace}
+            }),
+        )
+        .await;
+        sessions.push(session["session"]["id"].clone());
+        agent(
+            &guest,
+            "roomManage",
+            json!({
+                "sessionId": joined["sessionId"],
+                "action": {
+                    "kind": "attach_guest_agent",
+                    "localSessionId": session["session"]["id"],
+                    "agentTitle": name
+                }
+            }),
+        )
+        .await;
+    }
+    let mut as_agent = async |index: usize, tool: &str, args: serde_json::Value| {
+        let session = &sessions[index];
+        let start = agent(
+            &guest,
+            "send",
+            json!({
+                "sessionId":session,"message":format!("Room command: {tool} {args}")
+            }),
+        )
+        .await;
+        wait_completed(&guest, session.as_str().unwrap(), &start["messageId"]).await;
+        responses
+            .try_recv()
+            .expect("Agent must have received the tool result")
+    };
+    let read = |id: &serde_json::Value| json!({"sessionId":id,"action":{"kind":"read_core"}});
+    let core = agent(&guest, "roomManage", read(&joined["sessionId"])).await;
+    assert_eq!(core["core"]["layout"], layout);
+    assert_eq!(agent(&home, "roomManage", read(room)).await, core);
+    let actors = core["core"]["actors"].as_array().unwrap();
+    let principal =
+        |name: &str| &actors.iter().find(|actor| actor["name"] == name).unwrap()["principal"];
+    assert_eq!(principal("Guest")["member"], principal("First")["member"]);
+    assert_eq!(principal("First")["member"], principal("Second")["member"]);
+    assert_ne!(principal("First")["actor"], principal("Second")["actor"]);
+    for index in [0, 1] {
+        let result = as_agent(
+            index,
+            "SessionManage",
+            json!({
+                "sessionId":joined["sessionId"],"action":{"kind":"room_read_core"}
+            }),
+        )
+        .await;
+        assert!(
+            result.contains("demo.board")
+                && result.contains(principal("First")["actor"].as_str().unwrap())
+                && result.contains(principal("Second")["actor"].as_str().unwrap()),
+            "{result}"
+        );
+    }
+    let detach = |index: usize| {
+        json!({
+            "sessionId":joined["sessionId"],
+            "action":{"kind":"room_detach_guest_agent","localSessionId":sessions[index]}
+        })
+    };
+    let denied = as_agent(1, "SessionManage", detach(0)).await;
+    assert!(
+        denied.contains("Agents can only detach themselves"),
+        "{denied}"
+    );
+    agent(
+        &guest,
+        "roomManage",
+        json!({
+            "sessionId": joined["sessionId"],
+            "action": {"kind":"set_guest_agent","localSessionId":sessions[0],"agentTitle":"First"}
+        }),
+    )
+    .await;
+    assert_eq!(agent(&home, "roomManage", read(room)).await, core);
+    let denied = as_agent(
+        1,
+        "SessionSend",
+        json!({
+            "sessionId":joined["sessionId"],"message":"wrong actor"
+        }),
+    )
+    .await;
+    assert!(denied.contains("Only the default Chat Agent"), "{denied}");
+    let archived = agent(
+        &guest,
+        "sessionManage",
+        json!({
+            "sessionId":sessions[0],"action":{"kind":"archive"}
+        }),
+    )
+    .await;
+    assert_eq!(archived["session"]["archived"], true, "{archived}");
+    let detached = agent(
+        &guest,
+        "roomManage",
+        json!({
+            "sessionId":joined["sessionId"],
+            "action":{"kind":"detach_guest_agent","localSessionId":format!(" {} ",sessions[0].as_str().unwrap())}
+        }),
+    )
+    .await;
+    let remaining = detached["core"]["actors"].as_array().unwrap();
+    assert_eq!(remaining.len(), 3);
+    assert!(
+        remaining
+            .iter()
+            .any(|p| &p["principal"] == principal("Second"))
+    );
+    let detached = as_agent(1, "SessionManage", detach(1)).await;
+    assert!(detached.contains("demo.board"), "{detached}");
+    let remaining = agent(&home, "roomManage", read(room)).await;
+    assert_eq!(remaining["core"]["actors"].as_array().unwrap().len(), 2);
+    let denied = as_agent(
+        1,
+        "SessionManage",
+        json!({
+            "sessionId":joined["sessionId"],"action":{"kind":"room_read_core"}
+        }),
+    )
+    .await;
+    assert!(
+        denied.contains("Room is not bound to this Agent"),
+        "{denied}"
+    );
+    agent(
+        &guest,
+        "leaveRoom",
+        json!({"sessionId":joined["sessionId"]}),
+    )
+    .await;
+    let remaining = agent(&home, "roomManage", read(room)).await;
+    assert_eq!(remaining["core"]["actors"].as_array().unwrap().len(), 1);
 }
