@@ -1616,6 +1616,10 @@ export type AgentPreviewSpreadsheetInput_AgentAttachmentImageSource =
       attachmentIndex: number;
     }
   | {
+      kind: 'room_avatar';
+      avatarId: string;
+    }
+  | {
       kind: 'uploaded';
       id: string;
     }
@@ -1803,6 +1807,10 @@ export type AgentReadDocxPreviewInput_AgentAttachmentImageSource =
       attachmentIndex: number;
     }
   | {
+      kind: 'room_avatar';
+      avatarId: string;
+    }
+  | {
       kind: 'uploaded';
       id: string;
     }
@@ -1869,6 +1877,10 @@ export type AgentReadFileInput_AgentAttachmentImageSource =
       kind: 'room';
       messageId: string;
       attachmentIndex: number;
+    }
+  | {
+      kind: 'room_avatar';
+      avatarId: string;
     }
   | {
       kind: 'uploaded';
@@ -1974,6 +1986,10 @@ export type AgentReadFileRangeInput_AgentAttachmentImageSource =
       kind: 'room';
       messageId: string;
       attachmentIndex: number;
+    }
+  | {
+      kind: 'room_avatar';
+      avatarId: string;
     }
   | {
       kind: 'uploaded';
@@ -2571,6 +2587,191 @@ export type AgentRoomManageInput_AgentRoomManageAction =
       membershipId: string;
       humanDisplayName?: string | null;
       agentTitle?: string | null;
+    }
+  | {
+      kind: 'rename_member';
+      rootId?: string | null;
+      sessionId: string;
+      displayName: string;
+    }
+  | {
+      kind: 'set_member_avatar';
+      target: AgentRoomManageInput_AgentRoomAvatarTarget;
+      dataBase64: string;
+    }
+  | {
+      kind: 'clear_member_avatar';
+      target: AgentRoomManageInput_AgentRoomAvatarTarget;
+    }
+  | {
+      kind: 'set_guest_agent';
+      localSessionId?: string | null;
+      agentTitle?: string | null;
+    };
+export type AgentRoomManageInput_AgentRoomAvatarTarget =
+  | {
+      kind: 'owner';
+    }
+  | {
+      kind: 'member';
+      sessionId: string;
+    }
+  | {
+      kind: 'remote_member';
+      rootId: string;
+      sessionId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
+    };
+export type AgentRoomManageOutput_AgentRoomAuthor =
+  | {
+      kind: 'human';
+    }
+  | {
+      kind: 'session';
+      execution: AgentRoomManageOutput_ExecutionIdentity;
+    }
+  | {
+      kind: 'remote';
+      rootId: string;
+      sessionId: string;
+    }
+  | {
+      kind: 'remote_human';
+      rootId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+      displayName: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
+      displayName: string;
+      ownerName?: string | null;
+    };
+export type AgentRoomManageOutput_RunId = string;
+export type AgentRoomManageOutput_AttachmentKind =
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'pdf'
+  | 'doc'
+  | 'code'
+  | 'other';
+export type AgentRoomManageOutput_RoomDelivery =
+  | {
+      kind: 'accepted';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'rejected';
+      sessionId: string;
+      reason: string;
+    }
+  | {
+      kind: 'remote_pending';
+      rootId: string;
+      sessionId: string;
+      opId: string;
+    };
+export type AgentRoomManageOutput_AgentRoomActor =
+  | {
+      kind: 'human';
+    }
+  | {
+      kind: 'session';
+      sessionId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
+    };
+/**
+ * Derived execution outcome for a Room mention delivery.
+ */
+export type AgentRoomManageOutput_AgentRoomDeliveryState =
+  | {
+      kind: 'queued';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'working';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'waiting';
+      sessionId: string;
+      messageId: string;
+      pendingCount: number;
+    }
+  | {
+      kind: 'replied';
+      sessionId: string;
+      messageId: string;
+      replyMessageId: string;
+    }
+  | {
+      kind: 'reacted';
+      sessionId: string;
+      messageId: string;
+      emoji: string;
+    }
+  | {
+      kind: 'silent';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'failed';
+      sessionId: string;
+      messageId: string;
+      reason?: string | null;
+    }
+  | {
+      kind: 'stopped';
+      sessionId: string;
+      messageId: string;
+    }
+  | {
+      kind: 'rejected';
+      sessionId: string;
+      reason: string;
+    };
+export type AgentRoomManageOutput_AgentRoomAvatarTarget =
+  | {
+      kind: 'owner';
+    }
+  | {
+      kind: 'member';
+      sessionId: string;
+    }
+  | {
+      kind: 'remote_member';
+      rootId: string;
+      sessionId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
     };
 export type AgentRoomSearchOutput_AgentRoomAuthor =
   | {
@@ -3447,6 +3648,24 @@ export type AgentSessionManageOutput_AgentRoomManageResult =
       membershipId: string;
       humanDisplayName: string;
       agentTitle?: string | null;
+    }
+  | {
+      kind: 'member_renamed';
+      rootId?: string | null;
+      sessionId: string;
+      displayName?: string | null;
+      title: string;
+    }
+  | {
+      kind: 'member_avatar_updated';
+      target: AgentSessionManageOutput_AgentRoomAvatarTarget;
+      avatarId?: string | null;
+    }
+  | {
+      kind: 'guest_agent_updated';
+      membershipId: string;
+      localSessionId?: string | null;
+      agentTitle?: string | null;
     };
 export type AgentSessionManageOutput_AgentRoomAuthor =
   | {
@@ -3569,6 +3788,27 @@ export type AgentSessionManageOutput_AgentRoomDeliveryState =
       kind: 'rejected';
       sessionId: string;
       reason: string;
+    };
+export type AgentSessionManageOutput_AgentRoomAvatarTarget =
+  | {
+      kind: 'owner';
+    }
+  | {
+      kind: 'member';
+      sessionId: string;
+    }
+  | {
+      kind: 'remote_member';
+      rootId: string;
+      sessionId: string;
+    }
+  | {
+      kind: 'guest_human';
+      membershipId: string;
+    }
+  | {
+      kind: 'guest_agent';
+      membershipId: string;
     };
 export type AgentSessionManageOutput_AgentRejection =
   | 'role_not_found'
@@ -7098,12 +7338,30 @@ export interface ServiceMethods {
           }
         | {
             kind: 'message_updated';
-            message: Runtime.AgentRoomMessage;
+            message: AgentRoomManageOutput_AgentRoomMessage;
           }
         | {
             kind: 'guest_member_renamed';
             membershipId: string;
             humanDisplayName: string;
+            agentTitle?: string | null;
+          }
+        | {
+            kind: 'member_renamed';
+            rootId?: string | null;
+            sessionId: string;
+            displayName?: string | null;
+            title: string;
+          }
+        | {
+            kind: 'member_avatar_updated';
+            target: AgentRoomManageOutput_AgentRoomAvatarTarget;
+            avatarId?: string | null;
+          }
+        | {
+            kind: 'guest_agent_updated';
+            membershipId: string;
+            localSessionId?: string | null;
             agentTitle?: string | null;
           };
     };
@@ -7136,6 +7394,8 @@ export interface ServiceMethods {
       output: {
         sessionId: string;
         topic: string;
+        ownerDisplayName?: string | null;
+        ownerAvatarId?: string | null;
         members: Runtime.AgentRoomMember[];
         pinned: Runtime.AgentRoomMessage[];
       };
@@ -11581,6 +11841,47 @@ export interface AgentRoomInvitesOutput_AgentActiveRoomInvite {
   uses: number;
   expiresAtMs: number;
 }
+export interface AgentRoomManageOutput_AgentRoomMessage {
+  id: string;
+  sequence: number;
+  at: number;
+  author: AgentRoomManageOutput_AgentRoomAuthor;
+  content: AgentRoomManageOutput_AgentRoomContent;
+  replyTo?: string | null;
+  mentions: string[];
+  deliveries: AgentRoomManageOutput_RoomDelivery[];
+  publishedEvidence?: AgentRoomManageOutput_AgentPublishedRoomEvidence[];
+  editedAt?: number | null;
+  deletedAt?: number | null;
+  reactions?: AgentRoomManageOutput_AgentRoomReaction[];
+  pinned?: boolean;
+  deliveryStates?: AgentRoomManageOutput_AgentRoomDeliveryState[];
+}
+export interface AgentRoomManageOutput_ExecutionIdentity {
+  sessionId: string;
+  turnId: string;
+  runId: AgentRoomManageOutput_RunId;
+}
+export interface AgentRoomManageOutput_AgentRoomContent {
+  text: string;
+  attachments: AgentRoomManageOutput_AgentHistoryAttachment[];
+}
+export interface AgentRoomManageOutput_AgentHistoryAttachment {
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: AgentRoomManageOutput_AttachmentKind;
+}
+export interface AgentRoomManageOutput_AgentPublishedRoomEvidence {
+  uri: string;
+  name: string;
+  digest: string;
+  bytes: number;
+}
+export interface AgentRoomManageOutput_AgentRoomReaction {
+  emoji: string;
+  actors: AgentRoomManageOutput_AgentRoomActor[];
+}
 export interface AgentRoomSearchOutput_AgentRoomSearchMatch {
   message: AgentRoomSearchOutput_AgentRoomMessage;
   snippet: string;
@@ -12261,6 +12562,7 @@ export interface AgentSessionReadOutput_AgentRoomMember {
   archived?: boolean;
   unavailable?: boolean;
   addedAt?: number | null;
+  avatarId?: string | null;
 }
 export interface AgentSessionReadOutput_AgentTranscriptEntry {
   role: string;

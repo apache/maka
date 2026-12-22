@@ -108,6 +108,11 @@ enum Stream {
         membership_id: String,
         post: Publication,
     },
+    SetAvatar {
+        membership_id: String,
+        agent: bool,
+        bytes: Option<u64>,
+    },
     Leave {
         membership_id: String,
     },
@@ -142,6 +147,8 @@ pub enum RoomMemberEvent {
         op_id: Uuid,
         message_id: String,
         hop: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_session: Option<String>,
     },
     Routes(RoomRoutes),
 }
@@ -155,10 +162,12 @@ impl From<MemberEvent> for RoomMemberEvent {
                 op_id,
                 message_id,
                 hop,
+                target_session,
             } => Self::Wake {
                 op_id,
                 message_id,
                 hop,
+                target_session,
             },
         }
     }
@@ -682,9 +691,7 @@ impl RoomHome {
         max_uses: u32,
         expires_at_ms: u64,
     ) -> Result<String> {
-        if max_uses == 0 {
-            return Err("Invite must allow at least one use".into());
-        }
+        maka_agent_state::room::invite::validate_invite_max_uses(max_uses)?;
         let rooms = self.rooms();
         let title = rooms.shared_title(room_id).await?;
         let (ticket, uri) = RoomInvite::issue(
@@ -983,6 +990,85 @@ impl RoomHome {
                     Err(error) => {
                         log::debug!("Room publish rejected: {error}");
                         room_send(io, &std::result::Result::<String, Denied>::Err(Denied)).await
+                    }
+                }
+            }
+            Stream::SetAvatar {
+                membership_id,
+                agent,
+                bytes,
+            } => {
+                const MAX_AVATAR_BYTES: u64 = 5 * 1024 * 1024;
+                let Some(receiver) = self.receiver() else {
+                    return room_send(
+                        io,
+                        &std::result::Result::<Option<String>, Denied>::Err(Denied),
+                    )
+                    .await;
+                };
+                if rooms.membership(peer, &membership_id).await.is_err() {
+                    return room_send(
+                        io,
+                        &std::result::Result::<Option<String>, Denied>::Err(Denied),
+                    )
+                    .await;
+                }
+                let raw = match bytes {
+                    Some(len) if len > 0 && len <= MAX_AVATAR_BYTES => {
+                        let Ok(payload) = io.reader_mut().read_to_end(len as usize + 1).await
+                        else {
+                            return room_send(
+                                io,
+                                &std::result::Result::<Option<String>, Denied>::Err(Denied),
+                            )
+                            .await;
+                        };
+                        if payload.len() as u64 != len {
+                            return room_send(
+                                io,
+                                &std::result::Result::<Option<String>, Denied>::Err(Denied),
+                            )
+                            .await;
+                        }
+                        Some(payload)
+                    }
+                    Some(_) => {
+                        return room_send(
+                            io,
+                            &std::result::Result::<Option<String>, Denied>::Err(Denied),
+                        )
+                        .await;
+                    }
+                    None => {
+                        let Ok(extra) = io.reader_mut().read_to_end(1).await else {
+                            return room_send(
+                                io,
+                                &std::result::Result::<Option<String>, Denied>::Err(Denied),
+                            )
+                            .await;
+                        };
+                        if !extra.is_empty() {
+                            return room_send(
+                                io,
+                                &std::result::Result::<Option<String>, Denied>::Err(Denied),
+                            )
+                            .await;
+                        }
+                        None
+                    }
+                };
+                match receiver
+                    .set_guest_avatar(peer, &membership_id, agent, raw)
+                    .await
+                {
+                    Ok(avatar_id) => reply(io, Ok(avatar_id)).await,
+                    Err(error) => {
+                        log::debug!("Room set_avatar rejected: {error}");
+                        room_send(
+                            io,
+                            &std::result::Result::<Option<String>, Denied>::Err(Denied),
+                        )
+                        .await
                     }
                 }
             }
@@ -1405,6 +1491,26 @@ impl RoomClient {
         io.write_all(&bytes).await?;
         io.shutdown().await?;
         Ok(room_recv::<_, std::result::Result<String, Denied>>(&mut io).await??)
+    }
+    pub async fn set_avatar(
+        &self,
+        id: &str,
+        agent: bool,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<Option<String>> {
+        let len = bytes.as_ref().map(|b| b.len() as u64);
+        let mut io = self
+            .open(Stream::SetAvatar {
+                membership_id: id.into(),
+                agent,
+                bytes: len,
+            })
+            .await?;
+        if let Some(payload) = bytes {
+            io.write_all(&payload).await?;
+        }
+        io.shutdown().await?;
+        Ok(room_recv::<_, std::result::Result<Option<String>, Denied>>(&mut io).await??)
     }
     pub async fn leave(&self, id: &str) -> Result<()> {
         self.call(Stream::Leave {

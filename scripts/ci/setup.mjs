@@ -38,6 +38,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, relative } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync } from 'node:zlib';
+import { rustTarget } from '../rust/build-cli.mjs';
 import { command } from './command.mjs';
 import { manifests } from './suites.mjs';
 
@@ -172,6 +173,53 @@ function toolRelease(spec, platform = process.platform, arch = process.arch) {
     };
   }
   throw new Error(`Unsupported CI tool: ${spec}`);
+}
+
+async function installForge() {
+  const suffix = `-${rustTarget()}.tar.gz`;
+  const { asset, bytes } = await downloadReleaseAsset(
+    '/repos/0xtlt/forge/releases/latest',
+    (entry) => entry.name.endsWith(suffix),
+  );
+  const home = mkdtempSync(join(tmpdir(), 'maka-forge-'));
+  console.log(`Installing ${asset.name}`);
+  writeFileSync(join(home, asset.name), bytes);
+  await command('tar', ['-xzf', asset.name], { cwd: home });
+  const { rustc_toolchain: toolchain, version } = JSON.parse(
+    readFileSync(join(home, 'manifest.json'), 'utf8'),
+  );
+  await command('rustup', [
+    'toolchain',
+    'install',
+    toolchain,
+    '--profile',
+    'minimal',
+    '--no-self-update',
+    '--component',
+    'llvm-tools,rustfmt,clippy',
+    ...(process.env.RUST_TARGETS ? ['--target', process.env.RUST_TARGETS] : []),
+  ]);
+  const cargo = await command('rustup', ['which', '--toolchain', toolchain, 'cargo'], {
+    capture: true,
+  });
+  const bin = join(home, 'bin');
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  linkSync(join(bin, `forge${ext}`), join(bin, `cargo${ext}`));
+  appendFileSync(process.env.GITHUB_PATH, `${bin}\n`);
+  appendFileSync(
+    process.env.GITHUB_ENV,
+    [
+      `RUSTUP_TOOLCHAIN=${toolchain}`,
+      `FORGE_HOME=${home}`,
+      `FORGE_CARGO=${cargo.trim()}`,
+      `MAKA_CI_FORGE_VERSION=${version}`,
+      'FORGE_NO_LLVM_FALLBACK=1',
+      // Parallel rustc queries overflow monty's strum FromRepr discriminant chain.
+      'FORGE_THREADS=1',
+      ...(process.platform === 'win32' ? ['FORGE_EXPERIMENTAL_WINDOWS=1'] : []),
+      '',
+    ].join('\n'),
+  );
 }
 
 async function installTool(spec) {
@@ -339,7 +387,9 @@ async function cleanPackages(manifest, packages) {
 }
 
 async function main(action) {
-  if (action === 'tool-list') {
+  if (action === 'forge') {
+    await installForge();
+  } else if (action === 'tool-list') {
     output({ tools: tools.join(' ') });
   } else if (action === 'tools') {
     for (const spec of tools) await installTool(spec);
@@ -372,6 +422,7 @@ async function main(action) {
       Buffer.concat([
         ...selectedManifests.map((manifest) => readFileSync(manifest)),
         readFileSync('.cargo/config.toml'),
+        Buffer.from(process.env.MAKA_CI_FORGE_VERSION),
         readFileSync('.github/actions/ci-setup/action.yml'),
         readFileSync('.github/actions/ci-cache/action.yml'),
         Buffer.from(katexLock),

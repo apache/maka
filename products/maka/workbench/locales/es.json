@@ -4956,5 +4956,16 @@
   "Workspace tools come from the remote device, but external agents run without Maka system sandboxing and may access your local files, commands, and network with your OS user permissions. Only share with people you fully trust.": "Las herramientas del espacio de trabajo provienen del dispositivo remoto, pero los agentes externos se ejecutan sin el aislamiento de sistema de Maka y pueden acceder a tus archivos locales, comandos y red con los permisos de tu usuario del sistema. Compártelo solo con personas de total confianza.",
   "Share link unavailable": "Enlace de uso compartido no disponible",
   "Your share was created, but the one-time link could not be delivered. Reissue a link to generate a fresh one.": "El recurso compartido se creó, pero no se pudo entregar el enlace de un solo uso. Reemite un enlace nuevo.",
-  "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "El enlace anterior se reemplazó, pero no se pudo entregar el nuevo enlace de un solo uso. Reemite un enlace nuevo."
+  "The previous link was replaced, but the new one-time link could not be delivered. Reissue a link to generate a fresh one.": "El enlace anterior se reemplazó, pero no se pudo entregar el nuevo enlace de un solo uso. Reemite un enlace nuevo.",
+  "Remove avatar": "Quitar avatar",
+  "Room owner": "Propietario de la sala",
+  "Avatar image must be 5 MiB or smaller.": "La imagen del avatar debe pesar 5 MiB o menos.",
+  "Add my Agent": "Añadir mi Agent",
+  "Change Agent": "Cambiar Agent",
+  "Unbind Agent": "Desvincular Agent",
+  "Change": "Cambiar",
+  "Unbind": "Desvincular",
+  "Custom uses": "Usos personalizados",
+  "Enter a whole number between 1 and {max}.": "Introduce un número entero entre 1 y {max}.",
+  "Maximum is {max} uses.": "El máximo es de {max} usos."
 }

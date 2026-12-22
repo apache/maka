@@ -120,6 +120,7 @@ import {
   type RoomComposerHandle,
   type RoomComposerPromptAction,
 } from './RoomComposer';
+import { RoomAvatar } from './RoomAvatar';
 import { RoomMessageRow } from './RoomMessageRow';
 import { exportMessageFromRoomMessage } from './messageExport';
 import {
@@ -140,6 +141,7 @@ import {
 import {
   roomDayKey,
   applyRoomWatchUpdate,
+  resolveRoomTimelineInitialSurface,
   createSerialQueue,
   isSameDayGroupContinuation,
   formatGuestMemberLabel,
@@ -147,10 +149,9 @@ import {
   guestMember,
   isOwnRoomMessage,
   roomMemberId,
+  roomOwnerLabel,
   qualifiedRoomSession,
   roomRootLabel,
-  roomAvatarColor,
-  roomAvatarInitial,
   roomResult,
   workspaceTailName,
   type RoomLink,
@@ -207,10 +208,12 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
       if (remote) {
         const p = participants().get(id);
         const title =
-          known().get(id)?.title ||
           (p ? (p.unavailable ? tr('Deleted session') : p.title) : '') ||
+          known().get(id)?.title ||
           tr('Untitled conversation');
-        return title + ' · ' + roomRootLabel(directory?.roots() ?? [], remote.rootId);
+        return (
+          title + ' · ' + (p?.rootName || roomRootLabel(directory?.roots() ?? [], remote.rootId))
+        );
       }
       const p = participants().get(id);
       if (p) return p.unavailable ? tr('Deleted session') : p.title;
@@ -270,7 +273,11 @@ export function createRoomPeople(host: Pick<Host, 'query'>, directory?: RoomDire
 }
 
 /** Mini overlapping avatar stack for a Room row in the left sidebar. */
-function SidebarRoomGlyph(props: { members: readonly AgentRoomMember[]; pinned: boolean }) {
+function SidebarRoomGlyph(props: {
+  sessionId?: string;
+  members: readonly AgentRoomMember[];
+  pinned: boolean;
+}) {
   const active = () => props.members.filter((m) => !m.unavailable).slice(0, 3);
   return (
     <If
@@ -286,22 +293,17 @@ function SidebarRoomGlyph(props: { members: readonly AgentRoomMember[]; pinned: 
       <View style={{ flexDirection: 'row', alignItems: 'center', minWidth: 16 }}>
         <Each of={active()} key={roomMemberId}>
           {(member, idx) => (
-            <View
-              style={{
-                marginLeft: idx() === 0 ? 0 : -5,
-                width: 14,
-                height: 14,
-                borderRadius: 7,
-                backgroundColor: roomAvatarColor(roomMemberId(member())),
-                borderWidth: lineWidth(),
-                borderColor: C.chrome,
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              <Text style={{ fontSize: 8, fontWeight: fontWeights.semibold, color: '#FFFFFF' }}>
-                {roomAvatarInitial(member().title)}
-              </Text>
+            <View style={{ marginLeft: idx() === 0 ? 0 : -5 }}>
+              <RoomAvatar
+                id={() => roomMemberId(member())}
+                name={() => member().title}
+                size={14}
+                fontSize={8}
+                borderWidth={lineWidth()}
+                borderColor={C.chrome}
+                sessionId={props.sessionId}
+                avatarId={() => member().avatarId}
+              />
             </View>
           )}
         </Each>
@@ -978,6 +980,7 @@ export function createRoomWorkspace(options: {
                           when={'membershipId' in session()}
                           else={
                             <SidebarRoomGlyph
+                              sessionId={session().id}
                               members={roomMembersMap().get(session().id) ?? []}
                               pinned={session().pinned}
                             />
@@ -1140,6 +1143,9 @@ export function createRoomWorkspace(options: {
               <RoomTimeline
                 sessionId={id}
                 guest={guest}
+                guestLocalSessionId={
+                  guest ? () => joined().get(id)?.localSessionId ?? undefined : undefined
+                }
                 onGuestUnavailable={guest ? loadJoined : undefined}
                 localOwner={local && !guest}
                 host={host}
@@ -1478,6 +1484,7 @@ type RoomVisit =
 
 export function RoomTimeline(props: {
   guest?: JoinedRoom;
+  guestLocalSessionId?(): string | undefined;
   onGuestUnavailable?(): void;
   localOwner?: boolean;
   directory?: RoomDirectory;
@@ -1526,6 +1533,8 @@ export function RoomTimeline(props: {
 
   const messages = signal<AgentRoomMessage[]>([]);
   const topic = signal('');
+  const ownerDisplayName = signal<string | undefined>(undefined);
+  const ownerAvatarId = signal<string | undefined>(undefined);
   const members = signal<AgentRoomMember[]>([]);
   const membersById = computed(() => new Map(members().map((m) => [roomMemberId(m), m])));
   const name = (id: string) => {
@@ -1534,8 +1543,23 @@ export function RoomTimeline(props: {
       guestAgent: tr('Guest agent'),
     });
     if (guestLabel) return guestLabel;
-    if (!guest) return props.name(id);
-    if (id === 'human') return guest.hostName;
+    if (!guest) {
+      if (id === 'human') return ownerDisplayName() || tr('You');
+      const local = membersById().get(id);
+      if (local) {
+        const title = local.unavailable ? tr('Deleted session') : local.title;
+        if (local.rootId) {
+          return (
+            title +
+            ' · ' +
+            (local.rootName || roomRootLabel(props.directory?.roots() ?? [], local.rootId))
+          );
+        }
+        return title;
+      }
+      return props.name(id);
+    }
+    if (id === 'human') return roomOwnerLabel(membersById().get('human')?.title, guest.hostName);
     return (membersById().get(id)?.title ?? tr('Deleted session')) + ' · ' + guest.hostName;
   };
   const pinnedMessages = signal<AgentRoomMessage[]>([]);
@@ -1548,7 +1572,21 @@ export function RoomTimeline(props: {
   const ready = signal(false);
   const showTimelineLoading = delayed(() => !ready(), LOADING_DELAY_MS);
   const error = signal('');
+  const connecting = signal(false);
   const streamBroken = signal(false);
+  const initialSurface = computed(() =>
+    resolveRoomTimelineInitialSurface({
+      ready: ready(),
+      showLoading: showTimelineLoading(),
+      connecting: connecting(),
+      error: error(),
+      updatingApp: appUpdater.isInstalling(),
+    }),
+  );
+  const initialError = computed(() => {
+    const surface = initialSurface();
+    return surface.kind === 'error' ? surface : null;
+  });
   const guestLink = signal<RoomLink | null>(null);
   const loadingEarlier = signal(false);
   const loadingNewer = signal(false);
@@ -1724,6 +1762,29 @@ export function RoomTimeline(props: {
   };
 
   const map = () => new Map(messages().map((message) => [message.id, message]));
+  const historicalAvatars = signal<Map<string, string>>(new Map());
+  const rememberHistoricalAvatars = (list: readonly AgentRoomMember[] | undefined) => {
+    if (!list || list.length === 0) return;
+    let next: Map<string, string> | null = null;
+    const current = historicalAvatars();
+    for (const member of list) {
+      if (!member.avatarId) continue;
+      const key = roomMemberId(member);
+      if (current.get(key) === member.avatarId) continue;
+      if (!next) next = new Map(current);
+      next.set(key, member.avatarId);
+    }
+    if (next) historicalAvatars.set(next);
+  };
+  const avatarId = (id: string): string | undefined => {
+    if (id === 'human') {
+      return ownerAvatarId() ?? membersById().get('human')?.avatarId ?? undefined;
+    }
+    const member = membersById().get(id);
+    if (member) return member.avatarId ?? undefined;
+    return historicalAvatars().get(id) ?? undefined;
+  };
+
   const waitingMembers = () =>
     members().filter(
       (m) => !m.unavailable && (m.activity === 'waiting' || (m.pendingInteractions ?? 0) > 0),
@@ -1743,6 +1804,8 @@ export function RoomTimeline(props: {
     if (!alive) return;
     batch(() => {
       topic.set(state.topic);
+      ownerDisplayName.set(state.ownerDisplayName ?? undefined);
+      ownerAvatarId.set(state.ownerAvatarId ?? undefined);
       members.set(state.members);
       pinnedMessages.set(state.pinned);
     });
@@ -1768,8 +1831,9 @@ export function RoomTimeline(props: {
     markLive = false,
   ) => {
     if (!alive) return;
-    if (!guest && page.participants && page.participants.length > 0) {
-      props.rememberParticipants?.(page.participants);
+    if (page.participants && page.participants.length > 0) {
+      rememberHistoricalAvatars(page.participants);
+      if (!guest) props.rememberParticipants?.(page.participants);
     }
     if (markLive) {
       const existingIds = new Set(messages().map((m) => m.id));
@@ -1976,7 +2040,10 @@ export function RoomTimeline(props: {
     for (let i = 0; i < maxPages && alive; i++) {
       const page = await read(position);
       if (!alive) return false;
-      if (!guest && page.participants?.length) props.rememberParticipants?.(page.participants);
+      if (page.participants?.length) {
+        rememberHistoricalAvatars(page.participants);
+        if (!guest) props.rememberParticipants?.(page.participants);
+      }
       for (const item of page.items) updated.set(item.id, item);
       const pageLast = page.items.at(-1);
       if (!pageLast || !page.after || pageLast.sequence >= stopSeq) break;
@@ -2115,18 +2182,20 @@ export function RoomTimeline(props: {
 
   let immediateRetry = true;
   const start = async (force = false) => {
+    if (connecting()) return;
+    if (stream && !force) return;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = undefined;
     }
-    if (stream) {
-      if (!force) return;
-      await closeStream();
-    }
-    error.set('');
-    streamBroken.set(false);
+    connecting.set(true);
     let retryNow = false;
+    let retryDelayMs: number | null = null;
     try {
+      if (stream) {
+        await closeStream();
+      }
+      if (!alive) return;
       // Subscribe and capture the baseline watch revision BEFORE reading history so any edit or
       // retraction committed around the initial read emits a newer revision on this same stream.
       const opened = guest
@@ -2226,13 +2295,22 @@ export function RoomTimeline(props: {
         const [page] = await Promise.all([loadInitialPage(), loadState(), boundaryReady]);
         if (!alive) return true;
         if (!pendingRestore) initialScrollDone = true;
-        publish(page, 'replace');
+        batch(() => {
+          publish(page, 'replace');
+          error.set('');
+          streamBroken.set(false);
+        });
         watchState.revision = first.revision;
         await settleVisitLocked();
         return true;
       });
       if (!initialOk && alive) throw new Error(tr('Live updates ended.'));
       if (!alive) return;
+      batch(() => {
+        error.set('');
+        streamBroken.set(false);
+        connecting.set(false);
+      });
       reconnectBackoff = 1000;
       for (;;) {
         const update = await opened.next();
@@ -2263,17 +2341,23 @@ export function RoomTimeline(props: {
           streamBroken.set(true);
           guestLink.set(null);
           if (guest) props.onGuestUnavailable?.();
-          const waitMs = reconnectBackoff;
+          retryDelayMs = reconnectBackoff;
           reconnectBackoff = Math.min(reconnectBackoff * 2, 10_000);
-          reconnectTimer = setTimeout(() => {
-            if (alive) void start(true);
-          }, waitMs);
         }
       }
     } finally {
       await closeStream();
+      connecting.set(false);
     }
-    if (retryNow && alive) void start(true);
+    if (!alive) return;
+    if (retryNow) {
+      void start(true);
+    } else if (retryDelayMs !== null) {
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined;
+        if (alive) void start(true);
+      }, retryDelayMs);
+    }
   };
   void start();
 
@@ -2554,14 +2638,29 @@ export function RoomTimeline(props: {
               </Button>
             </If>
 
-            <If when={showTimelineLoading()}>
+            <If when={initialSurface().kind === 'loading'}>
               <View style={{ padding: 24, alignItems: 'center' }}>
                 <LoadingIndicator />
               </View>
             </If>
 
+            <If when={initialError() !== null}>
+              <RegionEmptyError
+                tone="danger"
+                title={initialError()?.message ?? ''}
+                detail={initialError()?.reconnecting ? tr('Reconnecting…') : undefined}
+                action={{
+                  label: tr('Retry'),
+                  disabled: connecting(),
+                  onPress: () => void start(true),
+                }}
+                style={{ paddingVertical: 72 }}
+              />
+            </If>
+
             <If when={ready() && messages().length === 0 && visibleSending() === null}>
               <RoomEmptySeating
+                sessionId={props.sessionId}
                 members={members}
                 name={name}
                 onOpenAgent={openAgent}
@@ -2590,6 +2689,7 @@ export function RoomTimeline(props: {
                   <RoomMessageRow
                     guest={guest}
                     sessionId={props.sessionId}
+                    avatarId={avatarId}
                     roomTitle={props.title}
                     multiSelect={batchExport.selection}
                     through={throughSignal}
@@ -2660,6 +2760,7 @@ export function RoomTimeline(props: {
                     guest={guest}
                     sending
                     sessionId={props.sessionId}
+                    avatarId={avatarId}
                     through={throughSignal}
                     message={outgoing}
                     isFirst={() => messages().length === 0}
@@ -2709,7 +2810,11 @@ export function RoomTimeline(props: {
               </Button>
             </If>
 
-            <RoomWorkingFooter members={members} onOpenAgent={openAgent} />
+            <RoomWorkingFooter
+              sessionId={props.sessionId}
+              members={members}
+              onOpenAgent={openAgent}
+            />
           </View>
         </Scroll>
 
@@ -2759,19 +2864,22 @@ export function RoomTimeline(props: {
       <RoomComposer
         guest={guest}
         sessionId={props.sessionId}
+        avatarId={avatarId}
         workspacePath={props.workspacePath}
         activeStageContext={props.activeStageContext}
         members={members}
         waitingMembers={waitingMembers}
         promptHistory={promptHistory}
-        streamError={() => (appUpdater.isInstalling() ? '' : error())}
+        streamError={() => (ready() && !appUpdater.isInstalling() ? error() : '')}
         retryStream={() => {
-          error.set('');
-          if (streamBroken()) void start(true);
-          else
+          if (streamBroken()) {
+            void start(true);
+          } else {
+            error.set('');
             void refresh().catch((reason) => {
               if (alive) error.set(reasonText(reason));
             });
+          }
         }}
         name={name}
         resolveNames={props.resolveNames}
@@ -2818,6 +2926,10 @@ export function RoomTimeline(props: {
       <If when={props.visible() && membersOpen()}>
         <RoomMembersModal
           guest={Boolean(guest)}
+          guestMode={guest?.mode}
+          guestLocalSessionId={props.guestLocalSessionId}
+          guestReadOnly={guest ? () => streamBroken() : undefined}
+          onGuestChanged={props.onGuestUnavailable}
           membershipId={guest?.membershipId}
           hostName={guest?.hostName}
           link={guest ? guestLink : undefined}
@@ -2826,7 +2938,9 @@ export function RoomTimeline(props: {
           workspacePath={props.workspacePath?.()}
           host={props.host}
           directory={props.directory}
+          ownerDisplayName={ownerDisplayName}
           name={name}
+          ownerAvatarId={ownerAvatarId}
           members={members}
           searchSessions={props.searchSessions}
           onOpenAgent={openAgent}

@@ -141,5 +141,6 @@
   "No available projects": "沒有可用的項目",
   "Already in this project: {count}": "已在此項目中：{count} 項",
   "The project directory is unavailable.": "項目目錄無法使用。",
-  "You may not receive notifications when Maka is in the background or disconnected.": "Maka 在背景運作或連線中斷時，你可能收不到通知。"
+  "You may not receive notifications when Maka is in the background or disconnected.": "Maka 在背景運作或連線中斷時，你可能收不到通知。",
+  "Avatar image must be 5 MiB or smaller.": "頭像圖片不可超過 5 MiB。"
 }

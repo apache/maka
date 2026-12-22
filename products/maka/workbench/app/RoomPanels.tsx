@@ -30,6 +30,12 @@ import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbenc
 import type { Host, Output } from './host';
 import { Icon } from './Icon';
 import { RoomInvites } from './RoomInvites';
+import {
+  pickRoomAvatarBase64,
+  RoomAvatar,
+  roomAvatarTargetForMember,
+  type RoomAvatarTarget,
+} from './RoomAvatar';
 import { delayed } from './delayed';
 import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
 import { InteractionAction } from './InteractionComposer';
@@ -40,8 +46,6 @@ import {
   formatRoomLatency,
   formatRoomPreviewText,
   type RoomLink,
-  roomAvatarColor,
-  roomAvatarInitial,
   roomDeliveryReasonKey,
   guestMember,
   roomAuthorMember,
@@ -264,28 +268,23 @@ export function RoomHeaderControls(props: {
                       tooltip={textTooltip(tip)}
                       onPress={() => props.onOpenAgent(roomMemberId(member()))}
                       style={{
-                        width: 22,
-                        height: 22,
                         borderRadius: 11,
-                        backgroundColor: roomAvatarColor(roomMemberId(member())),
                         borderWidth: 2,
                         borderColor: isInspected() ? C.accent : C.background,
-                        alignItems: 'center',
-                        justifyContent: 'center',
+                        overflow: 'hidden',
                       }}
                       hoverStyle={{ borderColor: C.accent }}
                       activeStyle={{ borderColor: C.accent, opacity: 0.85 }}
                       focusStyle={quietFocusStyle()}
                     >
-                      <Text
-                        style={{
-                          fontSize: fontSizes.micro,
-                          fontWeight: fontWeights.semibold,
-                          color: '#FFFFFF',
-                        }}
-                      >
-                        {roomAvatarInitial(title())}
-                      </Text>
+                      <RoomAvatar
+                        id={() => roomMemberId(member())}
+                        name={title}
+                        size={18}
+                        fontSize={fontSizes.micro}
+                        sessionId={props.sessionId}
+                        avatarId={() => member().avatarId}
+                      />
                     </Button>
                     <If when={isWaiting()}>
                       <BreathingWaitingDot />
@@ -795,6 +794,7 @@ export function RoomDeliveryStrip(props: {
 
 /** Calm single-line organic presence indicator at the bottom of the timeline when Agents are working. */
 export function RoomWorkingFooter(props: {
+  sessionId?: string;
   members(): readonly AgentRoomMember[];
   onOpenAgent(id: string): void;
 }) {
@@ -827,27 +827,22 @@ export function RoomWorkingFooter(props: {
                   style={[
                     {
                       marginLeft: idx() === 0 ? 0 : -4,
-                      width: 18,
-                      height: 18,
                       borderRadius: 9,
-                      backgroundColor: roomAvatarColor(roomMemberId(member())),
                       borderWidth: 1.5,
                       borderColor: C.background,
-                      alignItems: 'center',
-                      justifyContent: 'center',
+                      overflow: 'hidden',
                     },
                     pulse,
                   ]}
                 >
-                  <Text
-                    style={{
-                      fontSize: fontSizes.micro,
-                      fontWeight: fontWeights.semibold,
-                      color: '#FFFFFF',
-                    }}
-                  >
-                    {roomAvatarInitial(member().title)}
-                  </Text>
+                  <RoomAvatar
+                    id={() => roomMemberId(member())}
+                    name={() => member().title}
+                    size={15}
+                    fontSize={fontSizes.micro}
+                    sessionId={props.sessionId}
+                    avatarId={() => member().avatarId}
+                  />
                 </Button>
               );
             }}
@@ -862,6 +857,7 @@ export function RoomWorkingFooter(props: {
 
 /** Distinctive quiet seating table shown in a fresh, empty Room. */
 export function RoomEmptySeating(props: {
+  sessionId?: string;
   name(id: string): string;
   members(): readonly AgentRoomMember[];
   onOpenAgent(id: string): void;
@@ -911,26 +907,19 @@ export function RoomEmptySeating(props: {
                 accessibilityLabel={props.name(roomMemberId(member()))}
                 tooltip={textTooltip(() => props.name(roomMemberId(member())))}
                 onPress={() => props.onOpenAgent(roomMemberId(member()))}
-                style={{
-                  width: 38,
-                  height: 38,
-                  borderRadius: 19,
-                  backgroundColor: roomAvatarColor(roomMemberId(member())),
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
+                style={{ borderRadius: 19, overflow: 'hidden' }}
                 hoverStyle={{ opacity: 0.9 }}
                 activeStyle={{ opacity: 0.78 }}
               >
-                <Text
-                  style={{
-                    fontSize: fontSizes.title,
-                    fontWeight: fontWeights.medium,
-                    color: '#FFFFFF',
-                  }}
-                >
-                  {roomAvatarInitial(props.name(roomMemberId(member())))}
-                </Text>
+                <RoomAvatar
+                  id={() => roomMemberId(member())}
+                  name={() => props.name(roomMemberId(member()))}
+                  size={38}
+                  fontSize={fontSizes.title}
+                  fontWeight={fontWeights.medium}
+                  sessionId={props.sessionId}
+                  avatarId={() => member().avatarId}
+                />
               </Button>
             )}
           </Each>
@@ -944,6 +933,10 @@ export function RoomEmptySeating(props: {
 /** Modal for managing Room roster: add existing sessions, remove members, or add from a Role. */
 export function RoomMembersModal(props: {
   guest?: boolean;
+  guestMode?: 'collaborate' | 'chat_only';
+  guestLocalSessionId?(): string | undefined;
+  guestReadOnly?(): boolean;
+  onGuestChanged?(): void;
   membershipId?: string;
   hostName?: string;
   link?: () => RoomLink | null;
@@ -952,7 +945,9 @@ export function RoomMembersModal(props: {
   workspacePath: string | undefined;
   host: Pick<Host, 'query' | 'control'> & Partial<Pick<Host, 'subscribe' | 'rootId'>>;
   directory?: RoomDirectory;
+  ownerDisplayName?: () => string | undefined;
   name(id: string): string;
+  ownerAvatarId?(): string | undefined;
   members(): readonly AgentRoomMember[];
   searchSessions(query: string): Promise<AgentSession[]>;
   onOpenAgent(id: string): void;
@@ -979,6 +974,14 @@ export function RoomMembersModal(props: {
   const error = signal('');
   const editingId = signal<string | null>(null);
   const renameDraft = signal('');
+  const pickingGuestAgent = signal(false);
+  const guestAgentQuery = signal('');
+  const guestAgentBot = signal<{ id: string; title: string } | null>(null);
+  const guestAgentCandidates = signal<AgentSession[]>([]);
+  const selectedGuestSession = signal<{ id: string; title: string } | null>(null);
+  const guestAgentTitleDraft = signal('');
+  let guestAgentGen = 0;
+  let guestBotLoaded = false;
   let gen = 0;
   let alive = true;
   let roleStream: { close(): Promise<void> } | null = null;
@@ -1034,15 +1037,225 @@ export function RoomMembersModal(props: {
       });
   });
 
+  effect(() => {
+    if (!props.guest || !pickingGuestAgent()) return;
+    const q = guestAgentQuery();
+    const current = ++guestAgentGen;
+    if (!guestBotLoaded) {
+      guestBotLoaded = true;
+      void props.host
+        .query('agent', 'botOutbox', { limit: 0 })
+        .then(async (head) => {
+          if (!alive || !head.sessionId) return;
+          let title = tr('Local Baka');
+          try {
+            const observed = await props.host.query('agent', 'observe', {
+              sessionId: head.sessionId,
+            });
+            if (observed.session.title) title = observed.session.title;
+          } catch {
+            // Keep fallback label.
+          }
+          if (alive) {
+            guestAgentBot.set({ id: head.sessionId, title });
+            if (!selectedGuestSession() && props.guestLocalSessionId?.() === head.sessionId) {
+              selectedGuestSession.set({ id: head.sessionId, title });
+            }
+          }
+        })
+        .catch(() => {});
+    }
+    void props
+      .searchSessions(q)
+      .then((list) => {
+        if (!alive || current !== guestAgentGen) return;
+        const filtered = list
+          .filter((s) => !s.archived && !s.incognito && s.kind !== 'room')
+          .slice(0, 8);
+        guestAgentCandidates.set(filtered);
+        if (!selectedGuestSession()) {
+          const currentBoundId = props.guestLocalSessionId?.();
+          const matched = currentBoundId
+            ? filtered.find((s) => s.id === currentBoundId)
+            : undefined;
+          if (matched) selectedGuestSession.set({ id: matched.id, title: matched.title });
+        }
+      })
+      .catch((reason) => {
+        if (alive && current === guestAgentGen) {
+          error.set(reason instanceof Error ? reason.message : String(reason));
+        }
+      });
+  });
+
   const activeMembers = () => props.members().filter((m) => !m.unavailable);
+  const ownerDisplayName = () => props.ownerDisplayName?.()?.trim() || undefined;
+  const canManageGuestAgent = () =>
+    Boolean(props.guest && props.membershipId && props.guestMode === 'collaborate');
+  const guestMutationsDisabled = () => busy() || Boolean(props.guestReadOnly?.());
+  const ownGuestAgent = () =>
+    activeMembers().find((m) => {
+      const visitor = guestMember(m.sessionId);
+      return visitor?.[1] === 'guest_agent' && visitor[2] === props.membershipId;
+    });
+  const openGuestAgentPicker = (currentAgent?: AgentRoomMember) => {
+    if (guestMutationsDisabled()) return;
+    cancelRename();
+    error.set('');
+    guestAgentQuery.set('');
+    guestAgentTitleDraft.set(currentAgent?.title ?? '');
+    const boundId = props.guestLocalSessionId?.();
+    const bot = guestAgentBot();
+    if (boundId && bot && bot.id === boundId) {
+      selectedGuestSession.set(bot);
+    } else if (boundId) {
+      const existing = guestAgentCandidates().find((s) => s.id === boundId);
+      selectedGuestSession.set(existing ? { id: existing.id, title: existing.title } : null);
+    } else {
+      selectedGuestSession.set(bot);
+    }
+    pickingGuestAgent.set(true);
+  };
+  const closeGuestAgentPicker = () => {
+    pickingGuestAgent.set(false);
+    guestAgentQuery.set('');
+    guestAgentTitleDraft.set('');
+    selectedGuestSession.set(null);
+  };
+  const saveGuestAgent = async () => {
+    const picked = selectedGuestSession();
+    if (!picked || guestMutationsDisabled()) return;
+    busy.set(true);
+    error.set('');
+    try {
+      const customTitle = guestAgentTitleDraft().trim();
+      roomResult(
+        (
+          await props.host.control('roomManage', {
+            sessionId: props.sessionId,
+            action: {
+              kind: 'set_guest_agent',
+              localSessionId: picked.id,
+              ...(customTitle ? { agentTitle: customTitle } : {}),
+            },
+          })
+        ).reply,
+      );
+      closeGuestAgentPicker();
+      await props.onChanged();
+      props.onGuestChanged?.();
+    } catch (reason) {
+      error.set(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      busy.set(false);
+    }
+  };
+  const unbindGuestAgent = async () => {
+    if (guestMutationsDisabled()) return;
+    busy.set(true);
+    error.set('');
+    try {
+      roomResult(
+        (
+          await props.host.control('roomManage', {
+            sessionId: props.sessionId,
+            action: {
+              kind: 'set_guest_agent',
+              localSessionId: null,
+            },
+          })
+        ).reply,
+      );
+      cancelRename();
+      closeGuestAgentPicker();
+      await props.onChanged();
+      props.onGuestChanged?.();
+    } catch (reason) {
+      error.set(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      busy.set(false);
+    }
+  };
   const memberLabel = (member: AgentRoomMember) =>
     props.guest || member.rootId || guestMember(member.sessionId)
       ? props.name(roomMemberId(member))
       : member.title;
   const canRenameMember = (member: AgentRoomMember) => {
+    if (member.unavailable) return false;
+    if (!props.guest) return true;
     const visitor = guestMember(member.sessionId);
-    if (!visitor) return false;
-    return !props.guest || visitor[2] === props.membershipId;
+    return Boolean(visitor && visitor[2] === props.membershipId);
+  };
+  const startRenameOwner = () => {
+    error.set('');
+    editingId.set('human');
+    renameDraft.set(ownerDisplayName() ?? '');
+  };
+  const avatarTarget = (member: AgentRoomMember) =>
+    roomAvatarTargetForMember(member, { guest: props.guest, membershipId: props.membershipId });
+  const uploadAvatar = async (target: RoomAvatarTarget) => {
+    if (busy()) return;
+    error.set('');
+    let dataBase64: string | null;
+    try {
+      dataBase64 = await pickRoomAvatarBase64();
+    } catch (reason) {
+      error.set(reason instanceof Error ? reason.message : String(reason));
+      return;
+    }
+    if (!dataBase64) return;
+    busy.set(true);
+    try {
+      roomResult(
+        (
+          await props.host.control('roomManage', {
+            sessionId: props.sessionId,
+            action: {
+              kind: 'set_member_avatar',
+              target,
+              dataBase64,
+            },
+          })
+        ).reply,
+      );
+      await props.onChanged();
+    } catch (reason) {
+      error.set(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      busy.set(false);
+    }
+  };
+  const clearAvatar = async (target: RoomAvatarTarget) => {
+    if (busy()) return;
+    busy.set(true);
+    error.set('');
+    try {
+      roomResult(
+        (
+          await props.host.control('roomManage', {
+            sessionId: props.sessionId,
+            action: {
+              kind: 'clear_member_avatar',
+              target,
+            },
+          })
+        ).reply,
+      );
+      await props.onChanged();
+    } catch (reason) {
+      error.set(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      busy.set(false);
+    }
+  };
+  const isOwnGuestAgent = (member: AgentRoomMember) => {
+    const visitor = guestMember(member.sessionId);
+    return Boolean(
+      canManageGuestAgent() &&
+        visitor &&
+        visitor[1] === 'guest_agent' &&
+        visitor[2] === props.membershipId,
+    );
   };
   const startRename = (member: AgentRoomMember) => {
     error.set('');
@@ -1053,16 +1266,13 @@ export function RoomMembersModal(props: {
     editingId.set(null);
     renameDraft.set('');
   };
-  const saveRename = async (member: AgentRoomMember) => {
-    const visitor = guestMember(member.sessionId);
-    if (!visitor || busy()) return;
+  const saveOwnerRename = async () => {
+    if (props.guest || busy()) return;
     const next = renameDraft().trim();
-    if (!next) return;
-    if (next === member.title) {
+    if (next === (ownerDisplayName() ?? '')) {
       cancelRename();
       return;
     }
-    const [, kind, membershipId] = visitor;
     busy.set(true);
     error.set('');
     try {
@@ -1070,18 +1280,62 @@ export function RoomMembersModal(props: {
         (
           await props.host.control('roomManage', {
             sessionId: props.sessionId,
-            action:
-              kind === 'guest_agent'
-                ? {
-                    kind: 'rename_guest_member',
-                    membershipId: membershipId!,
-                    agentTitle: next,
-                  }
-                : {
-                    kind: 'rename_guest_member',
-                    membershipId: membershipId!,
-                    humanDisplayName: next,
-                  },
+            action: {
+              kind: 'rename_member',
+              sessionId: 'human',
+              displayName: next,
+            },
+          })
+        ).reply,
+      );
+      cancelRename();
+      await props.onChanged();
+    } catch (reason) {
+      error.set(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      busy.set(false);
+    }
+  };
+  const saveRename = async (member: AgentRoomMember) => {
+    if (busy() || !canRenameMember(member)) return;
+    const visitor = guestMember(member.sessionId);
+    const next = renameDraft().trim();
+    if (visitor) {
+      if (!next) return;
+      if (next === member.title) {
+        cancelRename();
+        return;
+      }
+    } else if (next === member.title) {
+      cancelRename();
+      return;
+    }
+    busy.set(true);
+    error.set('');
+    try {
+      const action = visitor
+        ? visitor[1] === 'guest_agent'
+          ? {
+              kind: 'rename_guest_member' as const,
+              membershipId: visitor[2]!,
+              agentTitle: next,
+            }
+          : {
+              kind: 'rename_guest_member' as const,
+              membershipId: visitor[2]!,
+              humanDisplayName: next,
+            }
+        : {
+            kind: 'rename_member' as const,
+            ...(member.rootId ? { rootId: member.rootId } : {}),
+            sessionId: member.sessionId,
+            displayName: next,
+          };
+      roomResult(
+        (
+          await props.host.control('roomManage', {
+            sessionId: props.sessionId,
+            action,
           })
         ).reply,
       );
@@ -1198,6 +1452,10 @@ export function RoomMembersModal(props: {
           cancelRename();
           return;
         }
+        if (pickingGuestAgent()) {
+          closeGuestAgentPicker();
+          return;
+        }
         props.onClose();
       }}
     >
@@ -1247,6 +1505,129 @@ export function RoomMembersModal(props: {
             onClose={props.onClose}
           />
         </If>
+        <If when={!props.guest}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              paddingHorizontal: 8,
+              paddingVertical: 6,
+              borderRadius: radius(8),
+              backgroundColor: C.raised,
+            }}
+          >
+            <RoomAvatar
+              id="human"
+              name={() => ownerDisplayName() || tr('You')}
+              size={28}
+              fontSize={fontSizes.caption}
+              sessionId={props.sessionId}
+              avatarId={() => props.ownerAvatarId?.()}
+            />
+            <If
+              when={editingId() === 'human'}
+              else={
+                <>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
+                      {ownerDisplayName() || tr('You')}
+                    </Text>
+                    <Text style={{ ...captionTextStyle, color: C.muted }}>
+                      {ownerDisplayName() ? tr('You') : tr('Room owner')}
+                    </Text>
+                  </View>
+                  <If when={platform.idiom !== 'terminal'}>
+                    <Button
+                      accessibilityLabel={tr('Change avatar')}
+                      tooltip={textTooltip(() => tr('Change avatar'))}
+                      disabled={busy()}
+                      onPress={() => void uploadAvatar({ kind: 'owner' })}
+                      style={{ ...controlStyle(), minHeight: 24 }}
+                      surface="filled"
+                      fill={C.raised}
+                    >
+                      <Icon name="camera" size={13} color={C.muted} />
+                    </Button>
+                  </If>
+                  <If when={Boolean(props.ownerAvatarId?.())}>
+                    <Button
+                      accessibilityLabel={tr('Remove avatar')}
+                      tooltip={textTooltip(() => tr('Remove avatar'))}
+                      disabled={busy()}
+                      onPress={() => void clearAvatar({ kind: 'owner' })}
+                      style={{ ...controlStyle(), minHeight: 24 }}
+                      surface="filled"
+                      fill={C.raised}
+                    >
+                      <Icon name="trash" size={13} color={C.muted} />
+                    </Button>
+                  </If>
+                  <Button
+                    accessibilityLabel={tr('Rename')}
+                    tooltip={textTooltip(() => tr('Rename'))}
+                    disabled={busy()}
+                    onPress={startRenameOwner}
+                    style={{ ...controlStyle(), minHeight: 24 }}
+                    surface="filled"
+                    fill={C.raised}
+                  >
+                    <Icon name="edit" size={13} color={C.muted} />
+                  </Button>
+                </>
+              }
+            >
+              <Input
+                autoFocus
+                accessibilityLabel={tr('Display name')}
+                placeholder={tr('You')}
+                value={renameDraft()}
+                readonly={busy()}
+                onChange={({ value }) => {
+                  renameDraft.set(value);
+                  error.set('');
+                }}
+                onSubmit={() => void saveOwnerRename()}
+                style={{
+                  ...inputTextStyle,
+                  flex: 1,
+                  minWidth: 0,
+                  color: C.text,
+                  placeholderColor: C.muted,
+                  backgroundColor: C.sheet,
+                  borderWidth: lineWidth(),
+                  borderColor: C.line,
+                  borderRadius: inputBorderRadius(),
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                }}
+                focusStyle={{ borderColor: C.accent }}
+              />
+              <Button
+                accessibilityLabel={tr('Save')}
+                tooltip={textTooltip(() => tr('Save'))}
+                disabled={busy()}
+                onPress={() => void saveOwnerRename()}
+                style={{ ...controlStyle(), minHeight: 24 }}
+                surface="filled"
+                fill={C.raised}
+              >
+                <Icon name="check" size={13} color={C.accentText} />
+              </Button>
+              <Button
+                accessibilityLabel={tr('Cancel')}
+                tooltip={textTooltip(() => tr('Cancel'))}
+                disabled={busy()}
+                onPress={cancelRename}
+                style={{ ...controlStyle(), minHeight: 24 }}
+                surface="filled"
+                fill={C.raised}
+              >
+                <Icon name="close" size={13} color={C.muted} />
+              </Button>
+            </If>
+          </View>
+        </If>
         <If when={activeMembers().length === 0}>
           <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No members yet')}</Text>
         </If>
@@ -1263,26 +1644,14 @@ export function RoomMembersModal(props: {
                 backgroundColor: C.raised,
               }}
             >
-              <View
-                style={{
-                  width: 24,
-                  height: 24,
-                  borderRadius: 12,
-                  backgroundColor: roomAvatarColor(roomMemberId(member())),
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: fontSizes.caption,
-                    fontWeight: fontWeights.semibold,
-                    color: '#FFFFFF',
-                  }}
-                >
-                  {roomAvatarInitial(memberLabel(member()))}
-                </Text>
-              </View>
+              <RoomAvatar
+                id={() => roomMemberId(member())}
+                name={() => memberLabel(member())}
+                size={28}
+                fontSize={fontSizes.caption}
+                sessionId={props.sessionId}
+                avatarId={() => member().avatarId}
+              />
               <If
                 when={editingId() === roomMemberId(member())}
                 else={
@@ -1304,17 +1673,75 @@ export function RoomMembersModal(props: {
                         </Text>
                       </If>
                     </Button>
+                    <If when={avatarTarget(member()) !== null}>
+                      <If when={platform.idiom !== 'terminal'}>
+                        <Button
+                          accessibilityLabel={tr('Change avatar')}
+                          tooltip={textTooltip(() => tr('Change avatar'))}
+                          disabled={busy()}
+                          onPress={() => {
+                            const target = avatarTarget(member());
+                            if (target) void uploadAvatar(target);
+                          }}
+                          style={{ ...controlStyle(), minHeight: 24 }}
+                          surface="filled"
+                          fill={C.raised}
+                        >
+                          <Icon name="camera" size={13} color={C.muted} />
+                        </Button>
+                      </If>
+                      <If when={Boolean(member().avatarId)}>
+                        <Button
+                          accessibilityLabel={tr('Remove avatar')}
+                          tooltip={textTooltip(() => tr('Remove avatar'))}
+                          disabled={busy()}
+                          onPress={() => {
+                            const target = avatarTarget(member());
+                            if (target) void clearAvatar(target);
+                          }}
+                          style={{ ...controlStyle(), minHeight: 24 }}
+                          surface="filled"
+                          fill={C.raised}
+                        >
+                          <Icon name="trash" size={13} color={C.muted} />
+                        </Button>
+                      </If>
+                    </If>
                     <If when={canRenameMember(member())}>
                       <Button
                         accessibilityLabel={tr('Rename')}
                         tooltip={textTooltip(() => tr('Rename'))}
-                        disabled={busy()}
+                        disabled={props.guest ? guestMutationsDisabled() : busy()}
                         onPress={() => startRename(member())}
                         style={{ ...controlStyle(), minHeight: 24 }}
                         surface="filled"
                         fill={C.raised}
                       >
                         <Icon name="edit" size={13} color={C.muted} />
+                      </Button>
+                    </If>
+                    <If when={isOwnGuestAgent(member())}>
+                      <Button
+                        accessibilityLabel={tr('Change Agent')}
+                        tooltip={textTooltip(() => tr('Change Agent'))}
+                        disabled={guestMutationsDisabled()}
+                        onPress={() => openGuestAgentPicker(member())}
+                        style={{ ...controlStyle(), minHeight: 24 }}
+                        surface="filled"
+                        fill={C.raised}
+                      >
+                        <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Change')}</Text>
+                      </Button>
+                      <Button
+                        accessibilityLabel={tr('Unbind Agent')}
+                        tooltip={textTooltip(() => tr('Unbind Agent'))}
+                        disabled={guestMutationsDisabled()}
+                        onPress={() => void unbindGuestAgent()}
+                        style={{ ...controlStyle(), minHeight: 24 }}
+                        surface="filled"
+                        fill={C.raised}
+                      >
+                        <Text style={{ ...captionTextStyle, color: C.danger }}>{tr('Unbind')}</Text>
                       </Button>
                     </If>
                     <If
@@ -1351,6 +1778,7 @@ export function RoomMembersModal(props: {
                     flex: 1,
                     minWidth: 0,
                     color: C.text,
+                    placeholderColor: C.muted,
                     backgroundColor: C.sheet,
                     borderWidth: lineWidth(),
                     borderColor: C.line,
@@ -1363,7 +1791,9 @@ export function RoomMembersModal(props: {
                 <Button
                   accessibilityLabel={tr('Save')}
                   tooltip={textTooltip(() => tr('Save'))}
-                  disabled={busy() || !renameDraft().trim()}
+                  disabled={
+                    busy() || (Boolean(guestMember(member().sessionId)) && !renameDraft().trim())
+                  }
                   onPress={() => void saveRename(member())}
                   style={{ ...controlStyle(), minHeight: 24 }}
                   surface="filled"
@@ -1386,6 +1816,192 @@ export function RoomMembersModal(props: {
             </View>
           )}
         </Each>
+
+        <If when={canManageGuestAgent() && (pickingGuestAgent() || !ownGuestAgent())}>
+          <View style={{ gap: 8, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
+            <If
+              when={pickingGuestAgent()}
+              else={
+                <If when={!ownGuestAgent()}>
+                  <Button
+                    accessibilityLabel={tr('Add my Agent')}
+                    disabled={guestMutationsDisabled()}
+                    onPress={() => openGuestAgentPicker()}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 6,
+                      paddingHorizontal: 12,
+                      paddingVertical: 8,
+                      borderRadius: radius(8),
+                      backgroundColor: C.raised,
+                      opacity: guestMutationsDisabled() ? 0.5 : 1,
+                    }}
+                    surface="filled"
+                    fill={C.raised}
+                  >
+                    <Icon name="plus" size={14} color={C.accentText} />
+                    <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('Add my Agent')}</Text>
+                  </Button>
+                </If>
+              }
+            >
+              <Text style={sectionHeaderTextStyle()}>
+                {ownGuestAgent() ? tr('Change Agent') : tr('Add my Agent')}
+              </Text>
+              <View style={{ gap: 4 }}>
+                <If when={guestAgentBot()}>
+                  {(bot) => {
+                    const selected = () => selectedGuestSession()?.id === bot().id;
+                    return (
+                      <Button
+                        accessibilityLabel={tr('Local Baka')}
+                        selected={selected()}
+                        disabled={guestMutationsDisabled()}
+                        onPress={() => {
+                          selectedGuestSession.set(bot());
+                          error.set('');
+                        }}
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 8,
+                          paddingHorizontal: 10,
+                          paddingVertical: 7,
+                          borderRadius: radius(8),
+                          backgroundColor: selected() ? stateLayer('selected') : C.raised,
+                        }}
+                        hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                        activeStyle={{ backgroundColor: stateLayer('press') }}
+                      >
+                        <Icon
+                          name="baka"
+                          size={15}
+                          color={selected() ? C.accentText : C.secondary}
+                        />
+                        <Text
+                          style={[
+                            { ...bodyTextStyle, color: C.text, flex: 1 },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {tr('Local Baka')}
+                        </Text>
+                        <If when={selected()}>
+                          <Icon name="check" size={14} color={C.accentText} />
+                        </If>
+                      </Button>
+                    );
+                  }}
+                </If>
+                <Input
+                  accessibilityLabel={tr('Search sessions…')}
+                  placeholder={tr('Search sessions…')}
+                  value={guestAgentQuery()}
+                  readonly={guestMutationsDisabled()}
+                  onChange={({ value }) => guestAgentQuery.set(value)}
+                  style={{
+                    ...inputTextStyle,
+                    color: C.text,
+                    placeholderColor: C.muted,
+                    backgroundColor: C.raised,
+                    borderWidth: lineWidth(),
+                    borderColor: C.line,
+                    borderRadius: inputBorderRadius(),
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                  }}
+                  focusStyle={{ borderColor: C.accent }}
+                />
+                <Each
+                  of={guestAgentCandidates().filter((s) => s.id !== guestAgentBot()?.id)}
+                  key={(s) => s.id}
+                >
+                  {(session) => {
+                    const selected = () => selectedGuestSession()?.id === session().id;
+                    const label = () => session().title || tr('Untitled conversation');
+                    return (
+                      <Button
+                        accessibilityLabel={label()}
+                        selected={selected()}
+                        disabled={guestMutationsDisabled()}
+                        onPress={() => {
+                          selectedGuestSession.set({ id: session().id, title: label() });
+                          error.set('');
+                        }}
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 8,
+                          paddingHorizontal: 10,
+                          paddingVertical: 7,
+                          borderRadius: radius(8),
+                          backgroundColor: selected() ? stateLayer('selected') : 'transparent',
+                        }}
+                        hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                        activeStyle={{ backgroundColor: stateLayer('press') }}
+                      >
+                        <Text
+                          style={[
+                            { ...bodyTextStyle, color: C.text, flex: 1 },
+                            { numberOfLines: 1 },
+                          ]}
+                        >
+                          {label()}
+                        </Text>
+                        <If when={selected()}>
+                          <Icon name="check" size={14} color={C.accentText} />
+                        </If>
+                      </Button>
+                    );
+                  }}
+                </Each>
+              </View>
+              <View style={{ gap: 4 }}>
+                <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                  {tr('Agent display name')}
+                </Text>
+                <Input
+                  accessibilityLabel={tr('Agent display name')}
+                  placeholder={selectedGuestSession()?.title ?? ''}
+                  value={guestAgentTitleDraft()}
+                  readonly={guestMutationsDisabled()}
+                  onChange={({ value }) => {
+                    guestAgentTitleDraft.set(value);
+                    error.set('');
+                  }}
+                  onSubmit={() => void saveGuestAgent()}
+                  style={{
+                    ...inputTextStyle,
+                    color: C.text,
+                    placeholderColor: C.muted,
+                    backgroundColor: C.raised,
+                    borderWidth: lineWidth(),
+                    borderColor: C.line,
+                    borderRadius: inputBorderRadius(),
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                  }}
+                  focusStyle={{ borderColor: C.accent }}
+                />
+              </View>
+              <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
+                <InteractionAction
+                  label={tr('Cancel')}
+                  disabled={busy()}
+                  onPress={closeGuestAgentPicker}
+                />
+                <InteractionAction
+                  label={tr('Save')}
+                  primary
+                  disabled={guestMutationsDisabled() || !selectedGuestSession()}
+                  onPress={() => void saveGuestAgent()}
+                />
+              </View>
+            </If>
+          </View>
+        </If>
 
         <If when={!props.guest}>
           <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.lineSoft }}>

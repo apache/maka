@@ -50,6 +50,7 @@ mod driver_executor_publication;
 mod driver_external_effects;
 mod external_recovery;
 pub(crate) mod joined_rooms;
+pub(crate) mod room_avatar;
 mod rooms;
 mod send;
 pub(crate) mod session_tools;
@@ -359,6 +360,7 @@ pub(crate) struct Owner {
         )>,
     >,
     image_generation_cache: std::sync::Mutex<Option<image_generation::CandidateCache>>,
+    pub(crate) room_avatar_cache: room_avatar::AvatarCache,
     codex_video_cache: Arc<video_view::CodexVideoUploadCache>,
     mcp: crate::mcp::Servers,
     mcp_projects: Arc<crate::mcp::Projects>,
@@ -880,6 +882,7 @@ impl Owner {
             tool_catalog,
             selection_cache: std::sync::Mutex::new(Vec::new()),
             image_generation_cache: std::sync::Mutex::new(None),
+            room_avatar_cache: room_avatar::AvatarCache::default(),
             codex_video_cache: Arc::new(video_view::CodexVideoUploadCache::default()),
             mcp,
             mcp_projects,

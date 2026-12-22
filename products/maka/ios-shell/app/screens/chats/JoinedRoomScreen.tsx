@@ -40,6 +40,7 @@ import {
   isOwnRoomMessage,
   resolveGuestAgentOwner,
   roomAuthorMember,
+  roomOwnerLabel,
   type RoomLink,
 } from '../../../../workbench/app/roomMessage';
 import { watchHost, type AgentHistoryPage, type HistoryPosition } from '../../bridge';
@@ -58,7 +59,7 @@ import { RoomReplyBar, RoomTranscriptItem } from './RoomMessage';
 type RoomPage = Extract<AgentHistoryPage, { kind: 'room' }>['page'];
 
 export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; back(): void }) {
-  const { rootId, sessionId, membershipId, title } = props.room;
+  const { rootId, sessionId, membershipId, hostName, title } = props.room;
   const insets = safeAreaInsets();
   const info = signal(false);
   const work = settingsWork(rootId, props.active);
@@ -194,7 +195,8 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
       return formatGuestAgentName(author.displayName, owner, tr('Guest agent'));
     }
     const id = roomAuthorMember(message, true) ?? 'human';
-    if (id === 'human') return tr('Room owner');
+    if (id === 'human')
+      return roomOwnerLabel(members().get('human')?.title, hostName || tr('Room owner'));
     return members().get(id)?.title ?? tr('Unknown');
   };
   const post = () =>
@@ -329,8 +331,11 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
             const target = () => original(message().replyTo);
             return (
               <RoomTranscriptItem
+                rootId={rootId}
+                sessionId={sessionId}
                 onLink={(url) => openChatLink(url)}
                 membershipId={membershipId}
+                hostName={hostName}
                 message={message()}
                 members={members()}
                 pinned={!!message().pinned}

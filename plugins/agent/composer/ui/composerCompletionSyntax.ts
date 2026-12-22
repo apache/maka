@@ -210,6 +210,17 @@ export function referenceEdit(
   return { start, end, text: before + insert + after };
 }
 
+const pathDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+export function decodeFilePath(path: WorkspacePath): string | null {
+  try {
+    return pathDecoder.decode(Uint8Array.from(atob(path.bytesBase64), (ch) => ch.charCodeAt(0)));
+  } catch {
+    // Opaque bytes stay authoritative; display labels are never decoded back into paths.
+    return null;
+  }
+}
+
 /** File references remain text; quoting preserves spaces and literal path characters. */
 export function fileInvocation(path: string): string {
   return '@' + (!path || /[\s"'\\\u0000-\u001f\u007f]/.test(path) ? JSON.stringify(path) : path);

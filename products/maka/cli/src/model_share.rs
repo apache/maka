@@ -1032,7 +1032,7 @@ impl ModelShareService {
     fn start_background(self: &Arc<Self>) {
         let service = self.clone();
         let expiry_handle = tokio::spawn(async move {
-            let _ = tokio::join!(service.bootstrap_state(), service.expiry_loop());
+            let _ = tokio::join!(service.bootstrap_state(), service.expiry_loop(now_ms));
         });
         *self.expiry_task.lock().unwrap() = Some(expiry_handle);
     }
@@ -1129,9 +1129,9 @@ impl ModelShareService {
         }
     }
 
-    async fn expiry_loop(self: &Arc<Self>) {
+    async fn expiry_loop(self: &Arc<Self>, clock: impl Fn() -> u64) {
         loop {
-            let now = now_ms();
+            let now = clock();
             let mut next_deadline: Option<u64> = None;
             let states: Vec<_> = self
                 .provider_states
@@ -1171,7 +1171,7 @@ impl ModelShareService {
             }
             match next_deadline {
                 Some(deadline) => {
-                    let wait_ms = deadline.saturating_sub(now_ms()).max(1);
+                    let wait_ms = deadline.saturating_sub(clock()).max(1);
                     tokio::select! {
                         biased;
                         () = self.stop.cancelled() => break,
@@ -3229,6 +3229,13 @@ mod tests {
         service.shutdown().await;
     }
 
+    const EXPIRY_TTL: Duration = Duration::from_secs(DEFAULT_INVITE_TTL_SECS);
+
+    fn expiry_clock(now: u64) -> impl Fn() -> u64 {
+        let start = tokio::time::Instant::now();
+        move || now + start.elapsed().as_millis() as u64
+    }
+
     #[tokio::test]
     async fn ensure_provider_state_wakes_expiry_loop_on_demand_load() {
         let (_dir, config, root) = test_config_store().await;
@@ -3243,7 +3250,7 @@ mod tests {
                 },
                 note: "on-demand-expiry".into(),
                 secret_hash: [0x22u8; 32],
-                invite_expires_at_ms: now + 120,
+                invite_expires_at_ms: now + EXPIRY_TTL.as_millis() as u64,
                 grant_expires_at_ms: None,
                 created_at_ms: now,
             })
@@ -3252,33 +3259,27 @@ mod tests {
 
         let service = ModelShareService::new(config, root, RoomGrantSource::default());
         let mut ui_rx = service.ui_changes.subscribe();
-        let expiry_handle = {
-            let svc = service.clone();
-            tokio::spawn(async move { svc.expiry_loop().await })
-        };
-        // Let expiry_loop settle into idle wait before on-demand load.
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::join!(
+            biased;
+            service.expiry_loop(expiry_clock(now)),
+            async {
+                let state = service
+                    .ensure_provider_state(&share_id)
+                    .await
+                    .unwrap()
+                    .expect("persisted share must load on demand");
+                assert!(!state.inner.lock().unwrap().invite_expired_notified);
 
-        let state = service
-            .ensure_provider_state(&share_id)
-            .await
-            .unwrap()
-            .expect("persisted share must load on demand");
-        assert!(!state.inner.lock().unwrap().invite_expired_notified);
-
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if state.inner.lock().unwrap().invite_expired_notified {
-                    break;
-                }
-                let _ = ui_rx.changed().await;
+                tokio::time::pause();
+                tokio::time::sleep(EXPIRY_TTL).await;
+                tokio::time::timeout(Duration::from_secs(3), ui_rx.changed())
+                    .await
+                    .expect("expiry_loop must wake when ensure_provider_state loads a persisted share")
+                    .unwrap();
+                assert!(state.inner.lock().unwrap().invite_expired_notified);
+                service.stop();
             }
-        })
-        .await
-        .expect("expiry_loop must wake when ensure_provider_state loads a persisted share");
-
-        service.stop();
-        let _ = expiry_handle.await;
+        );
     }
 
     #[tokio::test]
@@ -3297,7 +3298,7 @@ mod tests {
                 note: "expiring-while-sources-retry".into(),
                 secret_hash,
                 invite_expires_at_ms: now + 60_000,
-                grant_expires_at_ms: Some(now + 150),
+                grant_expires_at_ms: Some(now + EXPIRY_TTL.as_millis() as u64),
                 created_at_ms: now,
             })
             .await
@@ -3316,46 +3317,38 @@ mod tests {
         assert!(matches!(redeemed, RedeemOutcome::Redeemed(_)));
 
         let service = ModelShareService::new(config.clone(), root, RoomGrantSource::default());
-        let cfg_shares = config.clone();
-        let source_attempts = Arc::new(AtomicUsize::new(0));
-        let sa = source_attempts.clone();
+        let (attempt, mut source_attempts) = watch::channel(());
         let bg = {
             let svc = service.clone();
             tokio::spawn(async move {
                 let _ = tokio::join!(
                     svc.bootstrap_with_retry(
                         move || {
-                            let cfg = cfg_shares.clone();
+                            let cfg = config.clone();
                             async move { cfg.list_model_shares().await.map_err(|e| e.to_string()) }
                         },
                         move || {
-                            sa.fetch_add(1, Ordering::SeqCst);
+                            attempt.send_replace(());
                             async move { Err("sources table still busy".into()) }
                         },
                         Duration::from_millis(20),
                     ),
-                    svc.expiry_loop(),
+                    svc.expiry_loop(expiry_clock(now)),
                 );
             })
         };
 
-        // Wait for shares to load and attach an active execution to verify expiry cancels it.
-        let state = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Some(st) = service
-                    .provider_states
-                    .lock()
-                    .unwrap()
-                    .get(&share_id)
-                    .cloned()
-                {
-                    break st;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("shares table must load even while sources table retries");
+        tokio::time::timeout(Duration::from_secs(2), source_attempts.changed())
+            .await
+            .expect("sources bootstrap must start")
+            .unwrap();
+        let state = service
+            .provider_states
+            .lock()
+            .unwrap()
+            .get(&share_id)
+            .cloned()
+            .expect("shares table must load even while sources table retries");
 
         let lease = ArcShareLease {
             state: state.clone(),
@@ -3371,17 +3364,20 @@ mod tests {
             )
             .expect("register active execution before expiry");
 
+        tokio::time::pause();
+        tokio::time::timeout(Duration::from_secs(3), source_attempts.changed())
+            .await
+            .expect("sources bootstrap must retry while the execution is active")
+            .unwrap();
+        assert!(!exec_guard.token().is_cancelled());
+        tokio::time::advance(EXPIRY_TTL).await;
         tokio::time::timeout(Duration::from_secs(3), exec_guard.token().cancelled())
             .await
             .expect("expiry_loop must cancel active execution on time while sources retry");
         assert!(state.inner.lock().unwrap().grant_expired_notified);
-        assert!(
-            source_attempts.load(Ordering::SeqCst) >= 2,
-            "sources bootstrap must still be retrying concurrently"
-        );
 
         drop(exec_guard);
         service.stop();
-        let _ = bg.await;
+        bg.await.unwrap();
     }
 }
