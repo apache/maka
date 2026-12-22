@@ -161,9 +161,7 @@ type ChatsRoute =
   | { name: 'sideDraft'; request: SideDraftRequest }
   | { name: 'files'; item: ScopedSession }
   | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile };
-type InboxRoute =
-  | { name: 'list' }
-  | { name: 'review'; item: InboxItem; binding?: string };
+type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem; binding?: string };
 type SettingsRoute =
   | { name: 'notifications' }
   | { name: 'serverSettings' }

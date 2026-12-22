@@ -929,7 +929,10 @@ test('request actions verify the exact new request, and retire a reminder indepe
   store.requestedReview.set(undefined);
   inbox.set({ root: [old] });
   await setImmediate();
-  assert.deepEqual(closed, shown.map((note) => note.id));
+  assert.deepEqual(
+    closed,
+    shown.map((note) => note.id),
+  );
   press({ id: shown[0].id + ':action:view' });
   await setImmediate();
   assert.equal(store.requestedReview(), undefined);
