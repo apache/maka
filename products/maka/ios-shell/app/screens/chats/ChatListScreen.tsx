@@ -18,6 +18,8 @@
  */
 
 import {
+  announce,
+  lifecycle,
   type AnimatedValue,
   cleanup,
   createAnimatedValue,
@@ -801,6 +803,12 @@ export function ChatListScreen(props: {
     props.active();
     selectionEpoch++;
     selection.reset();
+  });
+  const selectedCount = computed(() => (selection.editing() ? selection.count() : null));
+  effect(() => {
+    const count = selectedCount();
+    if (count !== null && props.active() && lifecycle() === 'active')
+      announce(tr('{count} selected', { count: formatCount(count) }));
   });
   const beginSelection = () => {
     if (selection.begin()) selectionEpoch++;

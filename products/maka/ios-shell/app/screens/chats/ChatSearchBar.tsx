@@ -17,7 +17,19 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, keymap, signal, Text, token, untracked, View } from 'nsh';
+import {
+  announce,
+  cleanup,
+  computed,
+  effect,
+  keymap,
+  lifecycle,
+  signal,
+  Text,
+  token,
+  untracked,
+  View,
+} from 'nsh';
 import { Input } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import { createChatSearch, type SearchHit, type SearchRow } from '../../state/chatSearch';
@@ -37,6 +49,7 @@ export function matchLabel(hit: SearchHit | null, hasEarlier: boolean) {
 }
 
 export function ChatSearchBar(props: {
+  active: boolean;
   rows: readonly SearchRow[];
   hasEarlier: boolean;
   busy: boolean;
@@ -75,6 +88,13 @@ export function ChatSearchBar(props: {
       if (next && jump) props.onJump(next.index);
     });
     previous = index;
+  });
+  const resultLabel = computed(() => matchLabel(props.hit, props.hasEarlier));
+  effect(() => {
+    if (!props.active || !normalized() || props.busy || lifecycle() !== 'active') return;
+    const result = resultLabel();
+    const timer = setTimeout(() => announce(result), 350);
+    cleanup(() => clearTimeout(timer));
   });
   const canMove = () => (props.hit?.total ?? 0) > 1;
   const move = (step: -1 | 1) => {

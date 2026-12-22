@@ -94,6 +94,7 @@ export function InboxScreen(props: {
   const feedback = approvalFeedback<{ item: InboxItem; index: number; accepted: boolean }>();
   const respond = async (item: InboxItem, answer: Record<string, unknown>) => {
     const index = allInboxItems().findIndex(({ key }) => key === item.key);
+    if (index < 0 || feedback.outcome()?.item.key === item.key) return;
     const result = await respondInboxItem(item, answer, props.active);
     const accepted = approvalOutcome(result?.outcome);
     if (accepted !== null) feedback.show({ item, index, accepted });
@@ -224,6 +225,7 @@ export function InboxScreen(props: {
                       .join(' · ');
                   return (
                     <ApprovalCard
+                      focusOutcome={props.active}
                       badge={interactionBadge(item().summary.kind)}
                       sourceLine={source()}
                       title={interactionTitle(item().record?.request, item().sessionTitle)}

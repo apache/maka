@@ -51,7 +51,10 @@ export type DeckFocus = {
   locked: boolean;
 };
 
-export function createApprovalDeck(publish: (focus: DeckFocus) => void) {
+export function createApprovalDeck(
+  publish: (focus: DeckFocus) => void,
+  handoff: (requestId: string | null) => void,
+) {
   let requestId: string | null = null;
   let index = -1;
   let disposed = false;
@@ -60,6 +63,7 @@ export function createApprovalDeck(publish: (focus: DeckFocus) => void) {
   const notify = () => publish({ requestId, index, locked: timer !== undefined });
 
   function settle() {
+    handoff(requestId);
     timer = undefined;
     notify();
   }

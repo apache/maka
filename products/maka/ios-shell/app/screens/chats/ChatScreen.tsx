@@ -18,6 +18,7 @@
  */
 
 import {
+  announce,
   batch,
   cleanup,
   computed,
@@ -30,6 +31,8 @@ import {
   network,
   reduceMotion,
   safeAreaInsets,
+  screenReaderEnabled,
+  setAccessibilityFocus,
   Scroll,
   signal,
   Text,
@@ -837,6 +840,14 @@ export function ChatScreen(
   );
   const isRunning = () => ctrl.runTarget() !== null;
   const hostOnline = () => isHostConnected(rootId);
+  let reconnecting = false;
+  effect(() => {
+    const active = props.active() && lifecycle() === 'active';
+    const progress = active && hostConnectionProgress(rootId);
+    if (progress === 'reconnecting' && !reconnecting) announce(tr('Reconnecting…'));
+    if (active && reconnecting && hostOnline()) announce(tr('Connected'));
+    reconnecting = !!progress;
+  });
   const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
   const quotes = computed(() => (sideDraft ? sideDraft.quotes() : draft().quotes));
@@ -1171,17 +1182,30 @@ export function ChatScreen(
     attachments?.remove(key);
   };
   const attachmentCount = () => attachments?.items().length ?? 0;
-  const attachmentFailed = () =>
-    attachments
-      ?.items()
-      .some(
-        (item) =>
-          item.kind === 'failed' || item.kind === 'encodeFailed' || item.kind === 'captureFailed',
-      ) ?? false;
+  const failedAttachments = computed(() => {
+    const keys: number[] = [];
+    for (const item of attachments?.items() ?? []) {
+      if (item.kind === 'failed' || item.kind === 'encodeFailed' || item.kind === 'captureFailed')
+        keys.push(item.key);
+    }
+    return keys;
+  });
+  const attachmentFailed = () => failedAttachments().length > 0;
   const attachmentLabel = () =>
     tr(attachmentFailed() ? 'Attachments ({count}) · Upload failed' : 'Attachments ({count})', {
       count: attachmentCount(),
     });
+  let previousFailures = failedAttachments();
+  effect(() => {
+    const failed = failedAttachments();
+    if (
+      failed.some((key) => !previousFailures.includes(key)) &&
+      props.active() &&
+      lifecycle() === 'active'
+    )
+      announce(attachmentLabel());
+    previousFailures = failed;
+  });
   const canBranch = computed(
     () =>
       !sideDraft && generation() != null && session().kind === 'agent' && !ctrl.isRoom() && !side(),
@@ -1577,6 +1601,7 @@ export function ChatScreen(
     !thinkingOpen() &&
     !composerSheet() &&
     moving() === null;
+  const deckAvailable = () => inlineAvailable() && !computer() && !queueEditor();
   const previewRun = () =>
     inlineAvailable() &&
     !hasInteractions() &&
@@ -1748,6 +1773,12 @@ export function ChatScreen(
     hasMoreBefore,
     expanded: (key) => expandedUserMessages().has(key),
     compact: () => windowSize().width < 600,
+  });
+  const selectedCount = computed(() => (selection.active() ? selection.count() : null));
+  effect(() => {
+    const count = selectedCount();
+    if (count !== null && props.active() && lifecycle() === 'active')
+      announce(tr('{count} selected', { count: formatCount(count) }));
   });
   const drop = attachments?.dropTarget(
     () =>
@@ -3739,10 +3770,13 @@ export function ChatScreen(
                 receipts={feedback.outcomes()}
                 sourceLine={savedHosts().length > 1 ? hostName() + ' · ' + session().title : ''}
                 sessionTitle={session().title}
-                disabled={
-                  !inlineAvailable() || !!computer() || !!queueEditor() || !ctrl.interactionsReady()
-                }
+                disabled={!deckAvailable() || !ctrl.interactionsReady()}
                 submitting={ctrl.responding() !== null}
+                onHandoff={(heading) => {
+                  const target = heading ?? inputRef;
+                  if (target && screenReaderEnabled() && deckAvailable())
+                    setAccessibilityFocus(target);
+                }}
                 onRespond={async (record, answer) => {
                   const connection = generation();
                   const inline = inlineInteractions().length === 1 && !feedback.outcome();
@@ -3867,6 +3901,7 @@ export function ChatScreen(
             }}
           >
             <ChatSearchBar
+              active={props.active()}
               rows={transcript()}
               hasEarlier={hasMoreBefore()}
               busy={ctrl.loadingEarlier() || ctrl.loading() || ctrl.jumping()}

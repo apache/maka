@@ -217,6 +217,7 @@ export function ReviewDetailScreen(props: {
           <If when={isResolvedRemotely()}>
             <View style={{ paddingHorizontal: spacing.pageX, marginBottom: 16 }}>
               <ApprovalOutcome
+                focusOutcome={props.active}
                 title={
                   settled()?.title ??
                   outcomeSummary(
