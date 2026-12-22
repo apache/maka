@@ -32,7 +32,14 @@ import { Button } from '../../app/ui';
 
 installWorkbenchLocaleCatalog();
 
-type Scenario = 'all' | 'no-prompt' | 'choice-only' | 'single-choice' | 'all-visible';
+type Scenario =
+  | 'all'
+  | 'no-prompt'
+  | 'prompt-choice'
+  | 'choice-only'
+  | 'prompt-worker-hidden-choice'
+  | 'single-choice'
+  | 'all-visible';
 
 const PINNED_TEMPLATES: readonly PromptTemplate[] = [
   {
@@ -109,14 +116,27 @@ mount(() => {
     lastFocusedKey.set(null);
   };
 
-  const pinnedTemplates = () => (scenario() === 'all' ? PINNED_TEMPLATES : []);
-  const workers = () => (scenario() === 'all' || scenario() === 'no-prompt' ? WORKERS : []);
+  const pinnedTemplates = () =>
+    scenario() === 'all' ||
+    scenario() === 'prompt-choice' ||
+    scenario() === 'prompt-worker-hidden-choice'
+      ? PINNED_TEMPLATES
+      : [];
+  const workers = () =>
+    scenario() === 'all' ||
+    scenario() === 'no-prompt' ||
+    scenario() === 'prompt-worker-hidden-choice'
+      ? WORKERS
+      : [];
   const openChoices = () => (scenario() === 'single-choice' ? [CHOICE_1] : [CHOICE_1, CHOICE_2]);
-  const visibility = () => (scenario() === 'all-visible' ? ALL_VISIBLE_SNAPSHOT : ALL_OFF_SNAPSHOT);
+  const visibility = () =>
+    scenario() === 'all-visible' || scenario() === 'prompt-worker-hidden-choice'
+      ? ALL_VISIBLE_SNAPSHOT
+      : ALL_OFF_SNAPSHOT;
 
   return (
     <View style={{ flex: 1, padding: 12, gap: 8 }}>
-      <View style={{ flexDirection: 'row', gap: 6 }}>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
         <Button accessibilityLabel="Scenario all" onPress={() => switchScenario('all')}>
           <Text>all</Text>
         </Button>
@@ -124,10 +144,22 @@ mount(() => {
           <Text>no-prompt</Text>
         </Button>
         <Button
+          accessibilityLabel="Scenario prompt-choice"
+          onPress={() => switchScenario('prompt-choice')}
+        >
+          <Text>prompt-choice</Text>
+        </Button>
+        <Button
           accessibilityLabel="Scenario choice-only"
           onPress={() => switchScenario('choice-only')}
         >
           <Text>choice-only</Text>
+        </Button>
+        <Button
+          accessibilityLabel="Scenario prompt-worker-hidden-choice"
+          onPress={() => switchScenario('prompt-worker-hidden-choice')}
+        >
+          <Text>prompt-worker-hidden-choice</Text>
         </Button>
         <Button
           accessibilityLabel="Scenario single-choice"

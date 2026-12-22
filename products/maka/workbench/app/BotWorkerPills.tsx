@@ -60,6 +60,7 @@ import {
   filledHoverStyle,
   floatingStyle,
   fontWeights,
+  isTouchIdiom,
   lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
@@ -233,11 +234,14 @@ export function BotWorkerPills(props: {
   const canSendPinned = () => props.canSendPinnedTemplate?.() ?? true;
   const canInsertPinned = () => props.canInsertPinnedTemplate?.() ?? true;
   const pinnedSendBlockMessage = () => props.pinnedSendBlockMessage?.() ?? null;
+  const pillHeight = () => (platform.idiom === 'terminal' ? undefined : isTouchIdiom() ? 36 : 28);
   const barLabel = () => {
     const hasPinned = pinned().length > 0;
     const hasWorkers = props.workers().length > 0;
-    if (hasPinned && (hasWorkers || hasChoicePill())) return tr('Baka shortcuts and active tasks');
+    const hasChoice = hasChoicePill();
+    if (hasPinned && (hasWorkers || hasChoice)) return tr('Baka shortcuts and active tasks');
     if (hasPinned) return tr('Pinned prompt shortcuts');
+    if (hasChoice && !hasWorkers) return tr('Jump to pending choice');
     return tr('Active Baka tasks');
   };
 
@@ -385,7 +389,7 @@ export function BotWorkerPills(props: {
                   }
                 }}
                 style={{
-                  height: platform.idiom === 'terminal' ? undefined : 28,
+                  height: pillHeight(),
                   paddingHorizontal: platform.idiom === 'terminal' ? 6 : 10,
                   paddingVertical: platform.idiom === 'terminal' ? 2 : 0,
                   borderRadius: radius(platform.idiom === 'terminal' ? 6 : PILL),
@@ -560,7 +564,7 @@ export function BotWorkerPills(props: {
                   clearSuppressedPress(id);
                 }}
                 style={{
-                  height: platform.idiom === 'terminal' ? undefined : 28,
+                  height: pillHeight(),
                   paddingHorizontal: platform.idiom === 'terminal' ? 6 : 10,
                   paddingVertical: platform.idiom === 'terminal' ? 2 : 0,
                   borderRadius: radius(platform.idiom === 'terminal' ? 6 : PILL),
@@ -693,7 +697,7 @@ export function BotWorkerPills(props: {
             tooltip={textTooltip(toggleLabel)}
             onPress={() => expanded.set(!expanded())}
             style={{
-              height: platform.idiom === 'terminal' ? undefined : 28,
+              height: pillHeight(),
               paddingHorizontal: 10,
               paddingVertical: platform.idiom === 'terminal' ? 2 : 0,
               borderRadius: radius(platform.idiom === 'terminal' ? 6 : PILL),

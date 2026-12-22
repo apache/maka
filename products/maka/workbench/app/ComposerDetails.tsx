@@ -433,7 +433,7 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
   const isTerminal = () => platform.idiom === 'terminal';
   const isTouch = () => !isTerminal() && isTouchIdiom();
   const canStep = () => strip().openCount > 1;
-  const controlSize = () => (isTerminal() ? 18 : isTouch() ? 28 : 22);
+  const controlSize = () => (isTerminal() ? 18 : isTouch() ? 36 : 22);
   const pillLabel = () => tr('botChoice.pillCount', { count: strip().openCount });
   const pendingCountLabel = () => tr('botChoice.pendingCount', { count: strip().openCount });
   const jumpActive = () => {
@@ -454,10 +454,10 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
   return (
     <If when={strip().visible}>
       <View
-        accessibilityLabel={tr('Jump to pending choice')}
+        accessibilityLabel={pillLabel()}
         style={{
           height: isTerminal() ? undefined : isTouch() ? 36 : 28,
-          paddingHorizontal: isTerminal() ? 4 : isTouch() ? 3 : 2,
+          paddingHorizontal: isTerminal() ? 4 : isTouch() ? 0 : 2,
           paddingVertical: isTerminal() ? 2 : 0,
           borderRadius: radius(isTerminal() ? 6 : PILL),
           backgroundColor: C.card,
@@ -465,8 +465,9 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
           borderColor: isTerminal() ? C.line : C.lineSoft,
           flexDirection: 'row',
           alignItems: 'center',
-          gap: isTerminal() ? 2 : isTouch() ? 2 : 1,
+          gap: isTerminal() ? 2 : isTouch() ? 0 : 1,
           flexShrink: 0,
+          overflow: isTouch() ? 'hidden' : undefined,
         }}
       >
         <Button
@@ -499,7 +500,7 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
           onPress={jumpActive}
           style={{
             height: controlSize(),
-            paddingHorizontal: isTerminal() ? 4 : isTouch() ? 6 : 4,
+            paddingHorizontal: isTerminal() ? 4 : isTouch() ? 8 : 4,
             borderRadius: radius(isTerminal() ? 4 : PILL),
             flexDirection: 'row',
             alignItems: 'center',
