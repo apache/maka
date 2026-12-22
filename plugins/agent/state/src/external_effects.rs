@@ -35,6 +35,12 @@ pub struct MissingReturn {
     pub cell: maka_agent_facts::cells::CellId,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingReturnScope {
+    AllPending,
+    SinceLastCompleted { before_run: RunId },
+}
+
 mod sql;
 pub(crate) use sql::{
     MissingReturns, PersistedExternalEffect, ReadDescriptor, ReadEffect, ReadReturn, load_run,

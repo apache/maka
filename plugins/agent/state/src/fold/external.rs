@@ -372,7 +372,7 @@ impl RunView {
             })
     }
 
-    fn is_sealed_closed_native_external(&self) -> bool {
+    pub(crate) fn is_sealed_closed_native_external(&self) -> bool {
         self.spec.origin == RunOrigin::Local
             && self.closed_native_process()
             && matches!(self.terminal, Some(Terminal::Failed | Terminal::Cancelled))
@@ -387,7 +387,14 @@ impl RunView {
                 || (matches!(
                     cell.status,
                     maka_agent_facts::cells::CellStatus::Interrupted { .. }
-                ) && cell.vm_uncertainty.is_none())
+                ) && cell.vm_uncertainty.is_none()
+                    && cell.children.values().all(|child| {
+                        child.physical_cleanup_confirmed()
+                            || (child.reference.is_none()
+                                && child.reply.is_none()
+                                && child.local_result.is_none()
+                                && child.provider_result.is_none())
+                    }))
         })
     }
 

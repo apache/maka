@@ -2120,8 +2120,16 @@ async fn settled_lost_bridge_return_unavailable_allows_quiescence_fork_and_cold_
     let t0 = 1_700_000_000_000u64;
     let stop = CancellationToken::new();
 
+    #[derive(Clone, Copy)]
+    enum ChildState {
+        AdmissionGap,
+        BoundCleanupConfirmedUnknown,
+        BoundCleanupUnconfirmed,
+    }
+
     struct Case {
         session: &'static str,
+        child: ChildState,
         interrupt_cell: bool,
         record_return_unavailable: bool,
         confirm_task_cleanup: bool,
@@ -2132,6 +2140,7 @@ async fn settled_lost_bridge_return_unavailable_allows_quiescence_fork_and_cold_
     let cases = [
         Case {
             session: "s_lost_bridge_settled",
+            child: ChildState::AdmissionGap,
             interrupt_cell: true,
             record_return_unavailable: true,
             confirm_task_cleanup: true,
@@ -2139,7 +2148,26 @@ async fn settled_lost_bridge_return_unavailable_allows_quiescence_fork_and_cold_
             expected_busy: None,
         },
         Case {
+            session: "s_lost_bridge_confirmed_unknown_child",
+            child: ChildState::BoundCleanupConfirmedUnknown,
+            interrupt_cell: true,
+            record_return_unavailable: true,
+            confirm_task_cleanup: true,
+            expect_quiescent: true,
+            expected_busy: None,
+        },
+        Case {
+            session: "s_lost_bridge_bound_unconfirmed_child",
+            child: ChildState::BoundCleanupUnconfirmed,
+            interrupt_cell: true,
+            record_return_unavailable: true,
+            confirm_task_cleanup: true,
+            expect_quiescent: false,
+            expected_busy: Some(SessionObligation::ExternalEffect),
+        },
+        Case {
             session: "s_lost_bridge_no_return_unavailable",
+            child: ChildState::AdmissionGap,
             interrupt_cell: true,
             record_return_unavailable: false,
             confirm_task_cleanup: true,
@@ -2148,6 +2176,7 @@ async fn settled_lost_bridge_return_unavailable_allows_quiescence_fork_and_cold_
         },
         Case {
             session: "s_lost_bridge_running_cell",
+            child: ChildState::AdmissionGap,
             interrupt_cell: false,
             record_return_unavailable: true,
             confirm_task_cleanup: true,
@@ -2156,6 +2185,7 @@ async fn settled_lost_bridge_return_unavailable_allows_quiescence_fork_and_cold_
         },
         Case {
             session: "s_lost_bridge_unconfirmed_task",
+            child: ChildState::AdmissionGap,
             interrupt_cell: true,
             record_return_unavailable: true,
             confirm_task_cleanup: false,
@@ -2164,6 +2194,7 @@ async fn settled_lost_bridge_return_unavailable_allows_quiescence_fork_and_cold_
         },
     ];
 
+    let mut settled_runs: Vec<(&'static str, RunId)> = Vec::new();
     for (idx, case) in cases.iter().enumerate() {
         let base = t0 + (idx as u64) * 10_000;
         let rev = fx.create_session(case.session, case.session, base).await;
@@ -2318,33 +2349,69 @@ async fn settled_lost_bridge_return_unavailable_allows_quiescence_fork_and_cold_
                 },
                 stamp(44),
             ),
-            Change::new(
-                Fact::Cell {
-                    event: CellEvent::ChildBound {
-                        cell,
-                        operation: child_op,
-                        reference: child_ref.clone(),
+        ];
+        let mut changes = changes;
+        match case.child {
+            ChildState::AdmissionGap => {}
+            ChildState::BoundCleanupConfirmedUnknown => {
+                changes.push(Change::new(
+                    Fact::Cell {
+                        event: CellEvent::ChildBound {
+                            cell,
+                            operation: child_op,
+                            reference: child_ref.clone(),
+                        },
                     },
-                },
-                stamp(46),
-            ),
-            Change::new(
-                Fact::Cell {
-                    event: CellEvent::ChildObserved {
-                        cell,
-                        operation: child_op,
-                        reply: RecordedOperationReply {
-                            reference: child_ref,
-                            receipt: Receipt::Recorded {
-                                outcome: OperationOutcome::Unresolved,
-                                cleanup: OperationCleanup::Unconfirmed,
+                    stamp(46),
+                ));
+                changes.push(Change::new(
+                    Fact::Cell {
+                        event: CellEvent::ChildObserved {
+                            cell,
+                            operation: child_op,
+                            reply: RecordedOperationReply {
+                                reference: child_ref,
+                                receipt: Receipt::Recorded {
+                                    outcome: OperationOutcome::Unknown {
+                                        diagnostic: "host process ended; outcome unknown".into(),
+                                    },
+                                    cleanup: OperationCleanup::Confirmed,
+                                },
                             },
                         },
                     },
-                },
-                stamp(48),
-            ),
-        ];
+                    stamp(48),
+                ));
+            }
+            ChildState::BoundCleanupUnconfirmed => {
+                changes.push(Change::new(
+                    Fact::Cell {
+                        event: CellEvent::ChildBound {
+                            cell,
+                            operation: child_op,
+                            reference: child_ref.clone(),
+                        },
+                    },
+                    stamp(46),
+                ));
+                changes.push(Change::new(
+                    Fact::Cell {
+                        event: CellEvent::ChildObserved {
+                            cell,
+                            operation: child_op,
+                            reply: RecordedOperationReply {
+                                reference: child_ref,
+                                receipt: Receipt::Recorded {
+                                    outcome: OperationOutcome::Unresolved,
+                                    cleanup: OperationCleanup::Unconfirmed,
+                                },
+                            },
+                        },
+                    },
+                    stamp(48),
+                ));
+            }
+        }
         let head = fx
             .store
             .append(
@@ -2435,12 +2502,11 @@ async fn settled_lost_bridge_return_unavailable_allows_quiescence_fork_and_cold_
                 .capture_fork_snapshot(SnapshotId::new(), ForkPosition::End, guard, stop.clone())
                 .await
                 .unwrap();
-            let forked = "s_lost_bridge_settled_fork";
-            fx.create_session(forked, "Settled Lost Bridge Fork", base + 2_000)
+            let forked = format!("{}_fork", case.session);
+            fx.create_session(&forked, &forked, base + 2_000).await;
+            fx.adopt_fork(case.session, rev, &forked, &captured, base + 2_100)
                 .await;
-            fx.adopt_fork(case.session, rev, forked, &captured, base + 2_100)
-                .await;
-            let forked_history = fx.history(forked);
+            let forked_history = fx.history(&forked);
             let forked_cut = forked_history.capture().await.unwrap();
             let tree = SourceTree::live(&forked_history, &forked_cut)
                 .await
@@ -2450,6 +2516,7 @@ async fn settled_lost_bridge_return_unavailable_allows_quiescence_fork_and_cold_
                 .await
                 .unwrap();
             assert_eq!(hits.matches.len(), 1);
+            settled_runs.push((case.session, run));
         } else {
             assert_eq!(
                 observed,
@@ -2498,6 +2565,15 @@ async fn settled_lost_bridge_return_unavailable_allows_quiescence_fork_and_cold_
         );
     }
 
+    let mut pre_freeze = Vec::new();
+    for &(session, run) in &settled_runs {
+        let history = fx.history(session);
+        let cut_before = history.capture().await.unwrap();
+        let page_before = history.page(&cut_before, 0, 100).await.unwrap();
+        let frontier_before = fx.store.frontier(run).await.unwrap();
+        pre_freeze.push((session, run, cut_before, page_before, frontier_before));
+    }
+
     let data = fx.root.data_writer().unwrap();
     let owner_json = serde_json::to_string(&fx.owner).unwrap();
     let policy = StorageLifecyclePolicy {
@@ -2516,6 +2592,44 @@ async fn settled_lost_bridge_return_unavailable_allows_quiescence_fork_and_cold_
             case.expect_quiescent,
             "{}",
             case.session
+        );
+    }
+
+    // Verify cold-archive unarchive (thaw) round-trip integrity for settled lost-bridge sessions.
+    for (session, run, cut_before, page_before, frontier_before) in pre_freeze {
+        let history = fx.history(session);
+        let cut_after = history.capture().await.unwrap();
+        assert_eq!(cut_after, cut_before, "{session}");
+        let page_after = history.page(&cut_after, 0, 100).await.unwrap();
+        assert_eq!(page_after.items.len(), page_before.items.len(), "{session}");
+        for (a, b) in page_after.items.iter().zip(page_before.items.iter()) {
+            assert_eq!(a.sequence, b.sequence, "{session}");
+            assert_eq!(a.recorded, b.recorded, "{session}");
+        }
+        assert!(
+            !data
+                .query(IsArchived(owner_json.clone(), session.into()))
+                .await
+                .unwrap(),
+            "{session} must be thawed after history capture"
+        );
+        let frontier_after = fx.store.frontier(run).await.unwrap();
+        assert_eq!(
+            frontier_after.external, frontier_before.external,
+            "{session}"
+        );
+        assert_eq!(frontier_after.cells, frontier_before.cells, "{session}");
+        assert_eq!(
+            frontier_after.terminal, frontier_before.terminal,
+            "{session}"
+        );
+        assert_eq!(
+            fx.store
+                .session_quiescence(fx.owner.clone(), session.into())
+                .await
+                .unwrap(),
+            SessionQuiescence::Quiescent,
+            "{session} must remain quiescent after thaw"
         );
     }
 }
@@ -2599,6 +2713,7 @@ async fn abandoned_host_interaction_and_ended_unknown_retire_and_missing_returns
 
     // 1. Abandoned Questions@1/ask on a closed external run (with dangling pending interaction row)
     //    vs. negative guard when external task cleanup is unconfirmed.
+    let mut abandoned_confirmed_run = None;
     for (idx, (session, confirm_cleanup)) in [
         ("s_ext_abandoned_question", true),
         ("s_ext_abandoned_question_unconfirmed", false),
@@ -2612,6 +2727,9 @@ async fn abandoned_host_interaction_and_ended_unknown_retire_and_missing_returns
         let (run, turn_id, head, claim) = fx
             .admit_external_run_with_mcp(session, "Ask user question", Some(mcp_rev), base + 100)
             .await;
+        if confirm_cleanup {
+            abandoned_confirmed_run = Some(run);
+        }
         let task = ExternalTaskId::new();
         let operation = Uuid::new_v4();
         let activation = Uuid::new_v4().to_string();
@@ -2924,7 +3042,7 @@ async fn abandoned_host_interaction_and_ended_unknown_retire_and_missing_returns
         .await
         .unwrap();
 
-    // Verify MCP retention and cold archive eligibility across all 3 sessions above.
+    // Verify MCP retention, cold archive eligibility, and unarchive round-trip across all 3 sessions.
     let retained_mcp = fx
         .store
         .referenced_mcp_revisions(fx.owner.clone())
@@ -2933,6 +3051,28 @@ async fn abandoned_host_interaction_and_ended_unknown_retire_and_missing_returns
     assert!(!retained_mcp.contains("mcp-s_ext_abandoned_question"));
     assert!(retained_mcp.contains("mcp-s_ext_abandoned_question_unconfirmed"));
     assert!(!retained_mcp.contains(&format!("mcp-{ended_session}")));
+
+    let thaw_targets = [
+        (
+            "s_ext_abandoned_question",
+            abandoned_confirmed_run.expect("abandoned run"),
+        ),
+        (ended_session, run),
+    ];
+    let mut pre_freeze = Vec::new();
+    for (session, target_run) in thaw_targets {
+        let history = fx.history(session);
+        let cut_before = history.capture().await.unwrap();
+        let page_before = history.page(&cut_before, 0, 100).await.unwrap();
+        let frontier_before = fx.store.frontier(target_run).await.unwrap();
+        pre_freeze.push((
+            session,
+            target_run,
+            cut_before,
+            page_before,
+            frontier_before,
+        ));
+    }
 
     let data = fx.root.data_writer().unwrap();
     let owner_json = serde_json::to_string(&fx.owner).unwrap();
@@ -2962,10 +3102,46 @@ async fn abandoned_host_interaction_and_ended_unknown_retire_and_missing_returns
             .unwrap()
     );
     assert!(
-        data.query(IsArchived(owner_json, ended_session.into()))
+        data.query(IsArchived(owner_json.clone(), ended_session.into()))
             .await
             .unwrap()
     );
+
+    for (session, target_run, cut_before, page_before, frontier_before) in pre_freeze {
+        let history = fx.history(session);
+        let cut_after = history.capture().await.unwrap();
+        assert_eq!(cut_after, cut_before, "{session}");
+        let page_after = history.page(&cut_after, 0, 100).await.unwrap();
+        assert_eq!(page_after.items.len(), page_before.items.len(), "{session}");
+        for (a, b) in page_after.items.iter().zip(page_before.items.iter()) {
+            assert_eq!(a.sequence, b.sequence, "{session}");
+            assert_eq!(a.recorded, b.recorded, "{session}");
+        }
+        assert!(
+            !data
+                .query(IsArchived(owner_json.clone(), session.into()))
+                .await
+                .unwrap(),
+            "{session} must be thawed"
+        );
+        let frontier_after = fx.store.frontier(target_run).await.unwrap();
+        assert_eq!(
+            frontier_after.external, frontier_before.external,
+            "{session}"
+        );
+        assert_eq!(
+            frontier_after.terminal, frontier_before.terminal,
+            "{session}"
+        );
+        assert_eq!(
+            fx.store
+                .session_quiescence(fx.owner.clone(), session.into())
+                .await
+                .unwrap(),
+            SessionQuiescence::Quiescent,
+            "{session} must remain quiescent after thaw"
+        );
+    }
 
     // 3. MissingReturns must remain visible across consecutive failed runs,
     //    then expire once a subsequent turn completes.
@@ -3097,15 +3273,19 @@ async fn abandoned_host_interaction_and_ended_unknown_retire_and_missing_returns
         .await
         .unwrap();
 
+    use maka_agent_state::external_effects::MissingReturnScope;
     let shared_binding_spec = fx.store.frontier(run1).await.unwrap().spec;
 
-    // Run 2 (failed follow-up): must still observe Run 1's missing return.
+    // Run 2 (failed follow-up): must still observe Run 1's missing return in both scopes.
     let (run2, _, head2, claim2) = fx
         .admit_external_run(scope_session, "Run 2 failed retry", scope_base + 500)
         .await;
     let missing_at_run2 = fx
         .store
-        .missing_external_returns(run2, &shared_binding_spec)
+        .missing_external_returns(
+            &shared_binding_spec,
+            MissingReturnScope::SinceLastCompleted { before_run: run2 },
+        )
         .await
         .unwrap();
     assert_eq!(missing_at_run2.len(), 1);
@@ -3133,7 +3313,10 @@ async fn abandoned_host_interaction_and_ended_unknown_retire_and_missing_returns
         .await;
     let missing_at_run3 = fx
         .store
-        .missing_external_returns(run3, &shared_binding_spec)
+        .missing_external_returns(
+            &shared_binding_spec,
+            MissingReturnScope::SinceLastCompleted { before_run: run3 },
+        )
         .await
         .unwrap();
     assert_eq!(missing_at_run3.len(), 1);
@@ -3154,14 +3337,26 @@ async fn abandoned_host_interaction_and_ended_unknown_retire_and_missing_returns
         .await
         .unwrap();
 
-    // Run 4 (after Run 3 completed): Run 1's missing return must no longer be injected.
+    // Run 4 (after Run 3 completed): recovery prompt notice expires, while
+    // AllPending execution protection retains Run 1 until settlement evidence.
     let (run4, _, _, _) = fx
         .admit_external_run(scope_session, "Run 4 normal turn", scope_base + 2_000)
         .await;
-    let missing_at_run4 = fx
+    let prompt_at_run4 = fx
         .store
-        .missing_external_returns(run4, &shared_binding_spec)
+        .missing_external_returns(
+            &shared_binding_spec,
+            MissingReturnScope::SinceLastCompleted { before_run: run4 },
+        )
         .await
         .unwrap();
-    assert_eq!(missing_at_run4.len(), 0);
+    assert_eq!(prompt_at_run4.len(), 0);
+    let protection_at_run4 = fx
+        .store
+        .missing_external_returns(&shared_binding_spec, MissingReturnScope::AllPending)
+        .await
+        .unwrap();
+    assert_eq!(protection_at_run4.len(), 1);
+    assert_eq!(protection_at_run4[0].run, run1);
+    assert_eq!(protection_at_run4[0].cell, cell1);
 }

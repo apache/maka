@@ -24,7 +24,8 @@ use maka_agent_facts::{
 };
 use maka_agent_state::{
     DriverClaim, SessionObligation, SessionQuiescence, SessionQuiescenceGuard, Store,
-    external_effects::MissingReturn, fold::RunView,
+    external_effects::{MissingReturn, MissingReturnScope},
+    fold::RunView,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -50,10 +51,24 @@ impl RunAccess {
         Ok(self
             .missing_returns
             .get_or_try_init(|| {
-                state.missing_external_returns(self.execution().run_id, self.spec())
+                state.missing_external_returns(self.spec(), MissingReturnScope::AllPending)
             })
             .await?
             .as_slice())
+    }
+
+    pub(super) async fn recent_missing_tool_returns(
+        &self,
+        state: &Store,
+    ) -> Result<Vec<MissingReturn>, RunError> {
+        Ok(state
+            .missing_external_returns(
+                self.spec(),
+                MissingReturnScope::SinceLastCompleted {
+                    before_run: self.execution().run_id,
+                },
+            )
+            .await?)
     }
 }
 

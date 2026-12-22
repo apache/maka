@@ -358,7 +358,24 @@ pub(crate) fn observe(
             return Ok(SessionQuiescence::Busy(obligation));
         }
     }
-    let mut loaded_runs: HashMap<RunId, crate::fold::RunView> = HashMap::new();
+    #[derive(Clone, Copy)]
+    struct RunRetirement {
+        closed_native_external: bool,
+        settled_interrupted_host_calls: bool,
+    }
+    let mut retirement_by_run: HashMap<RunId, RunRetirement> = HashMap::new();
+    let mut run_retirement = |run: RunId| -> Result<RunRetirement, StoreError> {
+        if let Some(&cached) = retirement_by_run.get(&run) {
+            return Ok(cached);
+        }
+        let view = crate::sql::load(c, run, &[], false)?;
+        let summary = RunRetirement {
+            closed_native_external: view.is_sealed_closed_native_external(),
+            settled_interrupted_host_calls: view.settled_interrupted_host_calls(),
+        };
+        retirement_by_run.insert(run, summary);
+        Ok(summary)
+    };
     let mut effects = c.prepare_cached(
         "SELECT r.run, e.body FROM agent_runs r JOIN agent_external_effects e ON e.run=r.run WHERE +r.owner=?1 AND r.session=?2 AND r.local=1 AND e.pending=1",
     )?;
@@ -371,10 +388,11 @@ pub(crate) fn observe(
                 return Ok(SessionQuiescence::Busy(SessionObligation::ExternalEffect));
             }
             let run: RunId = serde_json::from_value(serde_json::Value::String(row.get(0)?))?;
-            if let std::collections::hash_map::Entry::Vacant(slot) = loaded_runs.entry(run) {
-                slot.insert(crate::sql::load(c, run, &[], false)?);
-            }
-            if !loaded_runs[&run].external_effect_retired(&effect) {
+            let summary = run_retirement(run)?;
+            let retired = summary.closed_native_external
+                && (effect.is_host_interaction()
+                    || (effect.missing_return.is_some() && summary.settled_interrupted_host_calls));
+            if !retired {
                 return Ok(SessionQuiescence::Busy(SessionObligation::ExternalEffect));
             }
         }
@@ -383,10 +401,8 @@ pub(crate) fn observe(
     let mut publication_rows = publications.query(params![&owner, session])?;
     while let Some(row) = publication_rows.next()? {
         let run: RunId = serde_json::from_value(serde_json::Value::String(row.get(0)?))?;
-        if let std::collections::hash_map::Entry::Vacant(slot) = loaded_runs.entry(run) {
-            slot.insert(crate::sql::load(c, run, &[], false)?);
-        }
-        if !crate::external_publication::quiescent(&loaded_runs[&run]) {
+        let view = crate::sql::load(c, run, &[], false)?;
+        if !crate::external_publication::quiescent(&view) {
             return Ok(SessionQuiescence::Busy(
                 SessionObligation::ExternalPublication,
             ));
@@ -407,13 +423,7 @@ pub(crate) fn observe(
                 .map(|id| serde_json::from_value::<RunId>(serde_json::Value::String(id)))
                 .transpose()?;
             let retired = match run {
-                Some(run) => {
-                    if let std::collections::hash_map::Entry::Vacant(slot) = loaded_runs.entry(run)
-                    {
-                        slot.insert(crate::sql::load(c, run, &[], false)?);
-                    }
-                    loaded_runs[&run].settled_interrupted_host_calls()
-                }
+                Some(run) => run_retirement(run)?.settled_interrupted_host_calls,
                 None => false,
             };
             if !retired {
