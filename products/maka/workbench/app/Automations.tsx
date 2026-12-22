@@ -113,6 +113,7 @@ import {
   radius,
   raisedControlStyle,
   raisedShadow,
+  SearchClearButton,
   selectedRowStyle,
   stateLayer,
   textTooltip,
@@ -3273,15 +3274,10 @@ export function Automations(props: AutomationsProps) {
                     style={{ ...fieldInputStyle(), flex: 1, height: 30 }}
                     focusStyle={{ borderColor: C.accent }}
                   />
-                  <If when={search().trim()}>
-                    <ActionButton
-                      label={tr('Clear')}
-                      icon="close"
-                      iconOnly
-                      tone="quiet"
-                      onPress={() => search.set('')}
-                    />
-                  </If>
+                  <SearchClearButton
+                    visible={Boolean(search().trim())}
+                    onPress={() => search.set('')}
+                  />
                 </View>
               </If>
 

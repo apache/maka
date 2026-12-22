@@ -109,6 +109,7 @@ export function createGoalContent(props: {
     goalId = next;
     if (!editing()) resetEditing();
   });
+  const budgetErrorTick = signal(0);
   const parsedBudget = () => (budget().trim() === '' ? null : Number(budget().trim()));
   const validBudget = () =>
     parsedBudget() === null || (Number.isSafeInteger(parsedBudget()) && parsedBudget()! > 0);
@@ -117,7 +118,10 @@ export function createGoalContent(props: {
     const text = objective().trim();
     if (!text || stale() || props.goal.pending()) return;
     const edit = editing();
-    if (!edit && !validBudget()) return;
+    if (!edit && !validBudget()) {
+      budgetErrorTick.update((n) => n + 1);
+      return;
+    }
     const saved = edit
       ? await props.goal.edit(current()!, text)
       : await props.goal.create(text, parsedBudget());
@@ -135,7 +139,10 @@ export function createGoalContent(props: {
   };
   const applyBudget = async () => {
     validation.set(true);
-    if (!validBudget()) return;
+    if (!validBudget()) {
+      budgetErrorTick.update((n) => n + 1);
+      return;
+    }
     if (
       (await props.goal.change(current()?.status === 'budget_limited' ? 'resume' : 'set_budget', {
         tokenBudget: parsedBudget(),
@@ -301,19 +308,18 @@ export function createGoalContent(props: {
                   change={(value) => budget.set(value)}
                   autoFocus={changingBudget() && !creating()}
                   disabled={props.goal.pending() || (!creating() && ended())}
-                />
-                <Text
-                  style={{
-                    ...captionTextStyle,
-                    color: validation() && !validBudget() ? C.danger : C.muted,
-                  }}
-                >
-                  {tr(
+                  error={
                     validation() && !validBudget()
-                      ? 'Enter a positive whole number or leave the budget empty.'
-                      : 'The budget is checked between turns; a running turn can exceed it.',
-                  )}
-                </Text>
+                      ? tr('Enter a positive whole number or leave the budget empty.')
+                      : undefined
+                  }
+                  errorTick={budgetErrorTick()}
+                  hint={
+                    validation() && !validBudget()
+                      ? undefined
+                      : tr('The budget is checked between turns; a running turn can exceed it.')
+                  }
+                />
               </View>
             </If>
             <If when={props.goal.error()}>

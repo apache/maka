@@ -19,12 +19,14 @@
 
 import { tr } from './locale';
 import { Text, View } from 'nsh';
-import type { JSX, ViewRef, ViewStyle } from 'nsh';
+import type { JSX, TextStyle, ViewRef, ViewStyle } from 'nsh';
 import { Button as BaseButton, Menu, MenuItem, Presence, Tooltip } from 'nsh/base';
 import {
   cleanup,
   colorScheme,
   computed,
+  createAnimatedValue,
+  Easing,
   effect,
   keymap,
   LayoutAnimation,
@@ -410,6 +412,7 @@ export const motion = {
   indicatorOut: 100,
   feedbackDelay: 300,
   feedbackMin: 500,
+  shake: 280,
   spin: 800,
   pulse: 2000,
 
@@ -429,7 +432,7 @@ export const motion = {
   scaleTooltip: 0.98,
 } as const;
 
-const EASE_TW = 'ease-[cubic-bezier(0.22,1,0.36,1)]';
+const EASE_TW = 'ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none';
 
 export type DropdownPlacement = 'bottom' | 'top' | 'left' | 'right';
 export type DropdownAlign = 'start' | 'center' | 'end';
@@ -1055,10 +1058,16 @@ export function Button(props: ButtonProps) {
 }
 
 /**
- * Delays showing a loading indicator by `motion.feedbackDelay` (300ms) so fast tasks never
- * flash a 1-frame spinner, and once shown holds it for at least `motion.feedbackMin` (500ms).
+ * Delays showing a loading indicator by `delay` (default `motion.feedbackDelay`, 300ms) so fast
+ * tasks never flash a 1-frame spinner, and once shown holds it for at least `minHold`
+ * (default `motion.feedbackMin`, 500ms).
  */
-export function useDelayedLoading(loading: () => boolean): () => boolean {
+export function useDelayedLoading(
+  loading: () => boolean,
+  options?: { delay?: number; minHold?: number },
+): () => boolean {
+  const delay = options?.delay ?? motion.feedbackDelay;
+  const minHold = options?.minHold ?? motion.feedbackMin;
   const shown = signal(false);
   let shownAt: number | null = null;
   let revealTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1082,11 +1091,16 @@ export function useDelayedLoading(loading: () => boolean): () => boolean {
         hideTimer = null;
       }
       if (untracked(shown) || revealTimer !== null) return;
+      if (delay <= 0) {
+        shownAt = Date.now();
+        shown.set(true);
+        return;
+      }
       revealTimer = setTimeout(() => {
         revealTimer = null;
         shownAt = Date.now();
         shown.set(true);
-      }, motion.feedbackDelay);
+      }, delay);
       return;
     }
     if (revealTimer !== null) {
@@ -1094,8 +1108,8 @@ export function useDelayedLoading(loading: () => boolean): () => boolean {
       revealTimer = null;
     }
     if (!untracked(shown)) return;
-    const elapsed = shownAt === null ? motion.feedbackMin : Date.now() - shownAt;
-    const remaining = motion.feedbackMin - elapsed;
+    const elapsed = shownAt === null ? minHold : Date.now() - shownAt;
+    const remaining = minHold - elapsed;
     if (remaining <= 0) {
       shownAt = null;
       shown.set(false);
@@ -1229,7 +1243,7 @@ export function ActionButton(props: {
         }}
       >
         <If when={props.icon}>
-          <Icon
+          <IconSwap
             name={props.icon!}
             color={
               primaryFill()
@@ -1292,25 +1306,21 @@ export function ActionButton(props: {
 
 type IconName = Parameters<typeof Icon>[0]['name'];
 
-export function IconButton(props: {
-  compact?: boolean;
-  label: string;
-  tooltip?: string;
-  icon: IconName;
-  selected?: boolean;
-  disabled?: boolean;
-  focusable?: boolean;
-  onPressDown?: () => void;
-  onPressUp?: () => void;
-  onPress: () => void;
+/** Dual-slot icon cross-fade + scale swap (`motion.swapIcon`), plain icon on terminal. */
+export function IconSwap(props: {
+  name: IconName;
+  size?: number;
+  color: string;
+  filled?: boolean;
 }) {
   const terminal = platform.idiom === 'terminal';
-  const slotA = signal<IconName>(untracked(() => props.icon));
+  const size = () => props.size ?? 16;
+  const slotA = signal<IconName>(untracked(() => props.name));
   const slotB = signal<IconName | null>(null);
   const activeSlot = signal<'a' | 'b'>('a');
 
   effect(() => {
-    const next = props.icon;
+    const next = props.name;
     const current = untracked(activeSlot);
     const shown = untracked(current === 'a' ? slotA : slotB);
     if (next === shown) return;
@@ -1329,7 +1339,6 @@ export function IconButton(props: {
     }
   });
 
-  const iconColor = () => (props.selected ? C.accentText : C.muted);
   const slotStyle = (shown: boolean): ViewStyle => ({
     position: 'absolute',
     top: 0,
@@ -1343,6 +1352,147 @@ export function IconButton(props: {
     transition: `opacity ${motion.swapIcon}ms ${motion.easeSwap}, transform ${motion.swapIcon}ms ${motion.easeSwap}`,
   });
 
+  return (
+    <If
+      when={!terminal}
+      else={<Icon name={props.name} size={size()} color={props.color} filled={props.filled} />}
+    >
+      <View
+        accessibilityElementsHidden
+        style={[
+          {
+            width: size(),
+            height: size(),
+            position: 'relative',
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexShrink: 0,
+          },
+          { pointerEvents: 'none' },
+        ]}
+      >
+        <View style={slotStyle(activeSlot() === 'a')}>
+          <Icon name={slotA()} size={size()} color={props.color} filled={props.filled} />
+        </View>
+        <View style={slotStyle(activeSlot() === 'b')}>
+          <If when={slotB() !== null}>
+            <Icon name={slotB()!} size={size()} color={props.color} filled={props.filled} />
+          </If>
+        </View>
+      </View>
+    </If>
+  );
+}
+
+/** Subtle vertical slide + opacity nudge when a live counter updates; silent on initial mount. */
+export function SubtleNumber(props: { value: number | string; style?: TextStyle }) {
+  const terminal = platform.idiom === 'terminal';
+  if (terminal) return <Text style={props.style}>{String(props.value)}</Text>;
+  const progress = createAnimatedValue(1);
+  const direction = signal<1 | -1>(1);
+  let last = untracked(() => props.value);
+  effect(() => {
+    const next = props.value;
+    if (next === last) return;
+    const prevNum = Number(last);
+    const nextNum = Number(next);
+    direction.set(
+      Number.isFinite(prevNum) && Number.isFinite(nextNum) && nextNum < prevNum ? -1 : 1,
+    );
+    last = next;
+    if (reduceMotion()) {
+      progress.stop();
+      progress.set(1);
+      return;
+    }
+    progress.stop();
+    progress.set(0);
+    void progress.timing(1, {
+      duration: motion.swapText,
+      easing: Easing.bezier(...motion.easeCurve),
+    });
+  });
+  cleanup(() => progress.stop());
+  return (
+    <View
+      style={{
+        opacity: progress.interpolate({ inputRange: [0, 1], outputRange: [0.35, 1] }),
+        transform: [
+          {
+            translateY: progress.interpolate({
+              inputRange: [0, 1],
+              outputRange: [direction() * 3, 0],
+            }),
+          },
+        ],
+      }}
+    >
+      <Text style={props.style}>{String(props.value)}</Text>
+    </View>
+  );
+}
+
+/** Search/filter clear button with Presence scale/fade and exit-window press guard. */
+export function SearchClearButton(props: {
+  visible: boolean;
+  label?: string;
+  size?: number;
+  compact?: boolean;
+  onPress(): void;
+}) {
+  const terminal = platform.idiom === 'terminal';
+  const label = () => props.label ?? tr('Clear');
+  return (
+    <Presence
+      when={props.visible}
+      class={
+        terminal
+          ? undefined
+          : `transition-[opacity,transform] duration-${motion.indicatorIn} ${EASE_TW}`
+      }
+      startingClass={terminal ? undefined : 'opacity-0 scale-[0.75]'}
+      endingClass={terminal ? undefined : `opacity-0 scale-[0.75] duration-${motion.indicatorOut}`}
+      style={{ flexShrink: 0, pointerEvents: props.visible ? 'auto' : 'none' }}
+    >
+      <Button
+        pressScale="icon"
+        accessibilityLabel={label()}
+        tooltip={textTooltip(label)}
+        disabled={!props.visible}
+        onPress={() => {
+          if (props.visible) props.onPress();
+        }}
+        style={{
+          width: props.compact ? 20 : 24,
+          height: props.compact ? 20 : 24,
+          borderRadius: radius(PILL),
+          alignItems: 'center',
+          justifyContent: 'center',
+          flexShrink: 0,
+        }}
+        hoverStyle={quietHoverStyle()}
+        activeStyle={quietActiveStyle()}
+        focusVisibleStyle={quietFocusStyle()}
+      >
+        <Icon name="close" size={props.size ?? 12} color={C.muted} />
+      </Button>
+    </Presence>
+  );
+}
+
+export function IconButton(props: {
+  compact?: boolean;
+  label: string;
+  tooltip?: string;
+  icon: IconName;
+  selected?: boolean;
+  disabled?: boolean;
+  focusable?: boolean;
+  onPressDown?: () => void;
+  onPressUp?: () => void;
+  onPress: () => void;
+}) {
+  const iconColor = () => (props.selected ? C.accentText : C.muted);
   return (
     <Button
       pressScale="icon"
@@ -1364,33 +1514,7 @@ export function IconButton(props: {
         flexShrink: 0,
       }}
     >
-      <If
-        when={!terminal}
-        else={<Icon name={props.icon} color={iconColor()} filled={props.selected} />}
-      >
-        <View
-          accessibilityElementsHidden
-          style={[
-            {
-              width: 16,
-              height: 16,
-              position: 'relative',
-              alignItems: 'center',
-              justifyContent: 'center',
-            },
-            { pointerEvents: 'none' },
-          ]}
-        >
-          <View style={slotStyle(activeSlot() === 'a')}>
-            <Icon name={slotA()} color={iconColor()} filled={props.selected} />
-          </View>
-          <View style={slotStyle(activeSlot() === 'b')}>
-            <If when={slotB() !== null}>
-              <Icon name={slotB()!} color={iconColor()} filled={props.selected} />
-            </If>
-          </View>
-        </View>
-      </If>
+      <IconSwap name={props.icon} color={iconColor()} filled={props.selected} />
     </Button>
   );
 }

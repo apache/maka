@@ -43,7 +43,7 @@ import {
   type ViewRef,
   untracked,
 } from 'nsh';
-import { Input, MenuButton, NavPage, TextView, type MenuButtonItem } from 'nsh/base';
+import { Input, MenuButton, NavPage, Presence, TextView, type MenuButtonItem } from 'nsh/base';
 import { hasLiquidGlass, InputAccessoryView } from 'nsh/mobile';
 import { codeBlockOpen, Markdown } from '../../CodeBlockModal';
 import { pendingRequests } from '../../approvalDeck';
@@ -120,7 +120,7 @@ import {
   type SideDraftSource,
   type SideDraftRequest,
 } from '../../state/sideQuestions';
-import { spacing, type } from '../../theme/tokens';
+import { motion, spacing, type } from '../../theme/tokens';
 import {
   Button,
   ActionButton,
@@ -3941,7 +3941,7 @@ export function ChatScreen(
                 when={!dropHint() && contextPins().length}
                 else={
                   <View
-                    class="transition-opacity duration-150 motion-reduce:transition-none"
+                    class={`transition-opacity duration-${motion.indicatorIn} motion-reduce:transition-none`}
                     onLayout={({ bounds }) => pillHeight.set(Math.ceil(bounds.size.height))}
                     style={{
                       opacity:
@@ -4056,11 +4056,20 @@ export function ChatScreen(
                     onPress={() => (quoteJump() ? returnFromQuote() : returnFromSection())}
                   />
                 </If>
-                <If when={latestControl() !== 'absent'}>
+                <Presence
+                  when={latestControl() !== 'absent'}
+                  class={`transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`}
+                  startingClass="opacity-0 translate-y-[8px] scale-[0.94]"
+                  endingClass={`opacity-0 translate-y-[6px] scale-[0.94] duration-${motion.overlayExit}`}
+                  style={{ pointerEvents: latestControl() !== 'absent' ? 'auto' : 'none' }}
+                >
                   <Button
                     testID="chat-latest"
                     accessibilityLabel={latestLabel()}
-                    onPress={jumpToLatest}
+                    disabled={latestControl() === 'absent'}
+                    onPress={() => {
+                      if (latestControl() !== 'absent') jumpToLatest();
+                    }}
                     activeStyle={
                       hasLiquidGlass
                         ? undefined
@@ -4084,7 +4093,7 @@ export function ChatScreen(
                     </If>
                     <Icon name="arrowDown" color={token('glass-foreground')} size={20} />
                   </Button>
-                </If>
+                </Presence>
               </View>
             </If>
           </View>

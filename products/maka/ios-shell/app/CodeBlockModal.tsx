@@ -39,7 +39,7 @@ import { codeBlockReader } from './codeBlockReader';
 import { tr } from './locale';
 import { showToast } from './state/hostPool';
 import { hapticImpact, hapticSelection } from './state/preferences';
-import { spacing, type } from './theme/tokens';
+import { motion, spacing, type } from './theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from './ui';
 
 type Reader = ReturnType<typeof codeBlockReader>;
@@ -276,10 +276,49 @@ function ReaderBody(props: { block: Reader }) {
             gap: 8,
           }}
         >
-          <Icon
-            name={feedback() === 'Copied' ? 'check' : 'copy'}
-            color={token('glass-foreground')}
-          />
+          <View
+            accessibilityElementsHidden
+            style={{
+              width: 20,
+              height: 20,
+              position: 'relative',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <View
+              class={`transition-[opacity,transform] duration-${motion.swapIcon} ease-in-out motion-reduce:transition-none`}
+              style={{
+                position: 'absolute',
+                top: 0,
+                right: 0,
+                bottom: 0,
+                left: 0,
+                alignItems: 'center',
+                justifyContent: 'center',
+                opacity: feedback() === 'Copied' ? 0 : 1,
+                scale: feedback() === 'Copied' && !reduceMotion() ? 0.25 : 1,
+              }}
+            >
+              <Icon name="copy" color={token('glass-foreground')} />
+            </View>
+            <View
+              class={`transition-[opacity,transform] duration-${motion.swapIcon} ease-in-out motion-reduce:transition-none`}
+              style={{
+                position: 'absolute',
+                top: 0,
+                right: 0,
+                bottom: 0,
+                left: 0,
+                alignItems: 'center',
+                justifyContent: 'center',
+                opacity: feedback() === 'Copied' ? 1 : 0,
+                scale: feedback() === 'Copied' || reduceMotion() ? 1 : 0.25,
+              }}
+            >
+              <Icon name="check" color={token('glass-foreground')} />
+            </View>
+          </View>
           <Text
             style={{
               ...type.bodyMedium,
